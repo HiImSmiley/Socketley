@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dns_wire.h"
+#include "../../shared/dns/wire.h"
 #include "dns_zone.h"
 #include "../../shared/util/thread_buffer.h"
 

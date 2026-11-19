@@ -48,7 +48,7 @@
 #include "../shared/runtime/runtime_names.h"
 #include "../shared/crypto/cert_keeper.h"
 #include "../runtime/dns/dns_zone.h"
-#include "../runtime/dns/dns_wire.h"
+#include "../shared/dns/wire.h"
 #include "../shared/util/proc_stat.h"
 #include "../shared/ipc/one_command.h"
 #include "../shared/util/settings.h"

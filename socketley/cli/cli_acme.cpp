@@ -45,7 +45,7 @@
 #include "../shared/util/random_id.h"
 #include "../shared/util/number_parse.h"
 #include "../shared/util/text_list.h"
-#include "../runtime/dns/dns_wire.h"
+#include "../shared/dns/wire.h"
 #include "../shared/util/settings.h"
 
 namespace

@@ -16,7 +16,7 @@
 #include "mail_arc.h"
 #include "mail_compose.h"
 #include "mail_dkim.h"
-#include "../dns/dns_wire.h"
+#include "../../shared/dns/wire.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/net/idna.h"
 #include "../../shared/net/public_suffix.h"

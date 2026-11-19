@@ -27,7 +27,7 @@
 #include "mail_srs.h"
 #include "mail_verify.h"
 #include "mail_run.h"
-#include "../dns/dns_wire.h"
+#include "../../shared/dns/wire.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/https_client.h"
 #include "../../shared/loop/blocking_write.h"

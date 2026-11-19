@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 
-#include "dns_wire.h"
+#include "../../shared/dns/wire.h"
 #include "../../shared/crypto/jws.h"
 #include "../../shared/util/transparent_string.h"
 

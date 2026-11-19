@@ -1,4 +1,4 @@
-#include "dns_wire.h"
+#include "wire.h"
 
 namespace socketley::dns
 {

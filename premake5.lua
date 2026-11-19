@@ -1818,7 +1818,7 @@ project "fuzz_dns"
         "test/fuzz/fuzz_dns.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
-        "socketley/runtime/dns/dns_wire.cpp",
+        "socketley/shared/dns/wire.cpp",
         "socketley/runtime/dns/dns_zone.cpp",
         "socketley/runtime/dns/dns_answer.cpp",
         "socketley/runtime/dns/dns_sign.cpp",
@@ -3038,7 +3038,7 @@ project "test_dns"
 
     files {
         "test/unit/test_dns.cpp",
-        "socketley/runtime/dns/dns_wire.cpp",
+        "socketley/shared/dns/wire.cpp",
         "socketley/runtime/dns/dns_zone.cpp",
         "socketley/runtime/dns/dns_answer.cpp",
         "socketley/runtime/dns/dns_sign.cpp",
@@ -3818,7 +3818,7 @@ project "test_mail"
     files { "test/unit/test_mail.cpp", "socketley/runtime/mail/smtp_session.cpp", "socketley/runtime/mail/mail_compose.cpp",
             "socketley/runtime/mail/mail_dkim.cpp", "socketley/runtime/mail/mail_aliases.cpp",
             "socketley/runtime/mail/mail_verify.cpp", "socketley/runtime/mail/mail_arc.cpp",
-            "socketley/runtime/dns/dns_wire.cpp", "socketley/runtime/mail/mail_mime.cpp",
+            "socketley/shared/dns/wire.cpp", "socketley/runtime/mail/mail_mime.cpp",
             "test/unit/test_mail_sieve.cpp", "socketley/runtime/mail/mail_sieve.cpp",
             "socketley/shared/util/regex.cpp",
             "socketley/shared/util/base64.cpp", "socketley/runtime/mail/mail_tls_policy.cpp",

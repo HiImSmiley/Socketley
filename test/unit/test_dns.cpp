@@ -17,7 +17,7 @@
 
 #include "runtime/dns/dns_answer.h"
 #include "runtime/dns/dns_sign.h"
-#include "runtime/dns/dns_wire.h"
+#include "shared/dns/wire.h"
 #include "runtime/dns/dns_zone.h"
 
 using namespace socketley::dns;

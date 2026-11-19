@@ -1,5 +1,5 @@
 #include "dns_zone.h"
-#include "dns_wire.h"
+#include "../../shared/dns/wire.h"
 #include "../../shared/util/ascii.h"
 #include "../../shared/util/duration_parse.h"
 

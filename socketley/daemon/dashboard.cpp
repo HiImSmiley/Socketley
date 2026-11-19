@@ -33,7 +33,7 @@
 #include "../shared/runtime/runtime_definitions.h"
 #include "../runtime/dns/dns_instance.h"
 #include "../runtime/dns/dns_zone.h"
-#include "../runtime/dns/dns_wire.h"
+#include "../shared/dns/wire.h"
 #include "../runtime/mail/mail_instance.h"
 #include "../shared/json/json_escape.h"
 #include "../shared/http/url.h"

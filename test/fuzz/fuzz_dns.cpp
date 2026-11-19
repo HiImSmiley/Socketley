@@ -18,7 +18,7 @@
 //   * a zone accepted holds only names at or below its apex, and parsing it again gives the same zone.
 #include "fuzz_common.h"
 #include "runtime/dns/dns_answer.h"
-#include "runtime/dns/dns_wire.h"
+#include "shared/dns/wire.h"
 #include "runtime/dns/dns_zone.h"
 
 #include <memory>

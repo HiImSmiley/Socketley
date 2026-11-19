@@ -2,7 +2,7 @@
 #include "dns_answer.h"
 #include "dns_sign.h"
 #include "../../shared/net/socket_tuning.h"
-#include "dns_wire.h"
+#include "../../shared/dns/wire.h"
 #include "dns_zone.h"
 
 #include <algorithm>

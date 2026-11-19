@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../../runtime/dns/dns_wire.h"
+#include "../dns/wire.h"
 #include "../util/settings.h"
 
 namespace socketley
