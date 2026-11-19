@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 want() {
@@ -107,6 +107,11 @@ want fuzz_dns && build fuzz_dns "$ROOT/test/fuzz/fuzz_dns.cpp" "$ROOT/socketley/
     "$ROOT/socketley/runtime/dns/dns_sign.cpp" "$ROOT/socketley/shared/dns/canonical.cpp" "$ROOT/socketley/shared/crypto/jws.cpp" \
     "$ROOT/socketley/shared/crypto/key_file.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
     "$ROOT/socketley/shared/net/dns_feed.cpp" "$ROOT/socketley/shared/persist/paths.cpp" -lcrypto
+want fuzz_dns_resolver && build fuzz_dns_resolver "$ROOT/test/fuzz/fuzz_dns_resolver.cpp" \
+    "$ROOT/socketley/shared/dns/wire.cpp" "$ROOT/socketley/shared/dns/message.cpp" "$ROOT/socketley/shared/dns/cache.cpp" \
+    "$ROOT/socketley/shared/dns/filter.cpp" "$ROOT/socketley/shared/dns/resolver.cpp" \
+    "$ROOT/socketley/shared/dns/resolver_validate.cpp" "$ROOT/socketley/shared/dns/validator.cpp" \
+    "$ROOT/socketley/shared/dns/canonical.cpp" -lcrypto
 want fuzz_metrics_text && build fuzz_metrics_text "$ROOT/test/fuzz/fuzz_metrics_text.cpp" \
     "$ROOT/socketley/runtime/metrics/metrics_text.cpp"
 want fuzz_metrics_query && build fuzz_metrics_query "$ROOT/test/fuzz/fuzz_metrics_query.cpp" -I"$ROOT/test/unit" \

@@ -1829,6 +1829,28 @@ project "fuzz_dns"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the resolver's readers of upstream answers, queries, lists, the cache and record data ───
+
+project "fuzz_dns_resolver"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_dns_resolver.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/dns/wire.cpp", "socketley/shared/dns/message.cpp", "socketley/shared/dns/cache.cpp",
+        "socketley/shared/dns/filter.cpp", "socketley/shared/dns/resolver.cpp",
+        "socketley/shared/dns/resolver_validate.cpp", "socketley/shared/dns/validator.cpp",
+        "socketley/shared/dns/canonical.cpp"
+    }
+    links { "crypto" }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the db runtime's readers of a query, a patch, a document and a schema ───
 
 project "fuzz_db"

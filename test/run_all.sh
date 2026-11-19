@@ -293,6 +293,7 @@ for f in "$BIN_DIR"/fuzz_*; do
         fuzz_bucket_policy)  corpus=bucketpolicy ;;
         fuzz_storage_parsers) corpus=storageparsers ;;
         fuzz_dns)            corpus=dns ;;
+        fuzz_dns_resolver)   corpus=dnsresolver ;;
         fuzz_db)             corpus=db ;;
         fuzz_mcp)            corpus=mcp ;;
         fuzz_metrics_chunk)  corpus=metrics_chunk ;;

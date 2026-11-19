@@ -1,0 +1,9 @@
+0.0.0.0 ads.example tracker.example
+||adblock.example^
+@@||ok.adblock.example^
+*.wild.example
+plain.example
+# comment
+! comment
+||mod.example^$important
+/regex/

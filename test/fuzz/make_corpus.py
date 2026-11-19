@@ -2419,6 +2419,7 @@ KEPT_BUDGET = {
     "s3sigv4": 40,       # 34 kept, 32 of them lf-
     "bucketpolicy": 56,  # 50 kept, 44 of them lf-
     "dns": 56,           # 49 kept, all lf-
+    "dnsresolver": 8,    # 0 kept
     "mqtt": 68,          # 60 kept, all lf-
     "mail": 120,         # 110 kept, 90 of them lf-; the rest a seed each for the cases the generator writes none
                          # for (ARC, SRS, MTA-STS, mbox, POP3, ManageSieve, the DAV and JMAP readers, sorting)
@@ -2715,6 +2716,50 @@ def dns_seeds():
                                       b"c 60 CAA 0 issue \"ca.example\"\ns 60 SRV 1 2 3 ns\nh 60 HINFO a b\n",
         "zone_relative_origin": b"\1" + b"$ORIGIN example.\n$ORIGIN sub\n$TTL 1h30m\n@ SOA a b 1 1 1 1 1\n@ NS a\n",
         "zone_refused_include": b"\1" + b"$ORIGIN x.\n$INCLUDE /etc/passwd\n",
+    }
+
+
+# ─── fuzz_dns_resolver ──────────────────────────────────────────────────────
+# The first byte chooses: 0 an upstream answer (its ID and question are the target's), 1 a client's query, 2 a list,
+# 3 bytes written over a cache region, 4 record data.
+def _rr(owner, t, data, ttl=300):
+    return owner + struct.pack("!HHIH", t, 1, ttl, len(data)) + data
+
+
+def dnsresolver_seeds():
+    q = b"\xc0\x0c"
+    com = _dns_name("com")
+    referral = (struct.pack("!HHHHHH", 0, 0x8000, 1, 0, 1, 1) + _dns_name("www.example.com") + struct.pack("!HH", 1, 1)
+                + _rr(com, 2, _dns_name("a.gtld-servers.net"))
+                + _rr(_dns_name("a.gtld-servers.net"), 1, bytes([192, 5, 6, 30])))
+    answer = (struct.pack("!HHHHHH", 0, 0x8400, 1, 2, 0, 0) + _dns_name("www.example.com") + struct.pack("!HH", 1, 1)
+              + _rr(q, 5, _dns_name("cdn.example.com")) + _rr(_dns_name("cdn.example.com"), 1, bytes([192, 0, 2, 1])))
+    poison = (struct.pack("!HHHHHH", 0, 0x8400, 1, 2, 0, 0) + _dns_name("www.example.com") + struct.pack("!HH", 1, 1)
+              + _rr(q, 1, bytes([192, 0, 2, 1])) + _rr(_dns_name("bank.example.org"), 1, bytes([6, 6, 6, 6])))
+    nx = (struct.pack("!HHHHHH", 0, 0x8403, 1, 0, 1, 0) + _dns_name("www.example.com") + struct.pack("!HH", 1, 1)
+          + _rr(_dns_name(""), 6, _dns_name("a.root") + _dns_name("h.root") + struct.pack("!IIIII", 1, 2, 3, 4, 60)))
+    truncated = struct.pack("!HHHHHH", 0, 0x8200, 1, 0, 0, 0) + _dns_name("www.example.com") + struct.pack("!HH", 1, 1)
+    opt = b"\0" + struct.pack("!HHIH", 41, 4096, 0x8000, 12) + struct.pack("!HH", 10, 8) + b"cookie!!"
+    client = struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 1) + _dns_name("Ads.Example.com") + struct.pack("!HH", 28, 1) + opt
+    lists = (b"0.0.0.0 ads.example tracker.example\n||adblock.example^\n@@||ok.adblock.example^\n*.wild.example\n"
+             b"plain.example\n# comment\n! comment\n||mod.example^$important\n/regex/\n")
+    rrsig = (struct.pack("!HBBIIIH", 1, 13, 2, 300, 2000000000, 1700000000, 12345) + _dns_name("example.com") + b"s" * 64)
+    nsec3 = bytes([1, 1, 0, 12, 4, 0xaa, 0xbb, 0xcc, 0xdd, 20]) + b"h" * 20 + bytes([0, 1, 0x40])
+    return {
+        "referral": b"\0" + referral,
+        "answer_chain": b"\0" + answer,
+        "poison": b"\0" + poison,
+        "nxdomain": b"\0" + nx,
+        "truncated": b"\0" + truncated,
+        "client_cookie": b"\1" + client,
+        "client_short": b"\1" + client[:20],
+        "lists": b"\2" + lists,
+        "lists_crlf": b"\2" + lists.replace(b"\n", b"\r\n"),
+        "cache_zeros": b"\3" + b"\0" * 64,
+        "cache_pattern": b"\3" + bytes(range(256)),
+        "rrsig": b"\4" + rrsig,
+        "nsec3": b"\4" + nsec3,
+        "dnskey_ed25519": b"\4" + struct.pack("!HBB", 257, 3, 15) + b"k" * 32,
     }
 
 
@@ -3468,6 +3513,7 @@ def main(argv):
                         ("s3sigv4", s3sigv4_seeds()),
                         ("bucketpolicy", bucketpolicy_seeds()),
                         ("dns", dns_seeds()),
+                        ("dnsresolver", dnsresolver_seeds()),
                         ("mqtt", mqtt_seeds()),
                         ("mail", mail_seeds()),
                         ("tunnelmux", tunnelmux_seeds()),
