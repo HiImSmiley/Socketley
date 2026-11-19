@@ -1,5 +1,6 @@
 #include "wire.h"
 
+#include <algorithm>
 #include <cctype>
 
 namespace socketley::dns
@@ -188,6 +189,105 @@ std::string character_strings(const uint8_t* rd, size_t rdlen)
         i += 1 + n;
     }
     return text;
+}
+
+void write_rr(writer& w, std::string_view owner, uint16_t t, uint32_t ttl, std::string_view rd)
+{
+    w.name(owner);
+    w.put16(t);
+    w.put16(rclass::IN);
+    w.put32(ttl);
+    const size_t len_at = w.size();
+    w.put16(0);
+    const size_t start = w.size();
+    const auto* p = reinterpret_cast<const uint8_t*>(rd.data());
+    // The length of the uncompressed name at `off` of the data.
+    const auto name_len = [&](size_t off)
+    {
+        size_t i = off;
+        while (i < rd.size() && p[i])
+            i += 1 + p[i];
+        return std::min(i + 1, rd.size()) - off;
+    };
+    switch (t)
+    {
+        case type::NS:
+        case type::CNAME:
+        case type::PTR:
+            w.name(rd);
+            break;
+        case type::MX:
+            w.put(p, 2);
+            w.name(rd.substr(2));
+            break;
+        case type::SOA:
+        {
+            const size_t a = name_len(0);
+            const size_t b = name_len(a);
+            w.name(rd.substr(0, a));
+            w.name(rd.substr(a, b));
+            w.put(p + a + b, rd.size() - a - b);
+            break;
+        }
+        case type::SRV:
+            w.put(p, 6);
+            w.name(rd.substr(6), /*compress=*/false);
+            break;
+        default:
+            w.put(p, rd.size());
+            break;
+    }
+    if (!w.overflowed())
+        w.patch16(len_at, static_cast<uint16_t>(w.size() - start));
+}
+
+bool expand_rdata(const uint8_t* msg, size_t len, uint16_t t, size_t at, uint16_t rdlen, std::string& out)
+{
+    out.clear();
+    if (at > len || len - at < rdlen)
+        return false;
+    const uint8_t* rd = msg + at;
+    uint8_t name[max_name];
+    size_t next = 0;
+    // The name at `off` of the message, uncompressed and folded; false when it does not read or leaves the data.
+    const auto take_name = [&](size_t off, size_t& after) {
+        const size_t n = read_name(msg, at + rdlen, off, name, next);
+        if (n == 0)
+            return false;
+        out.append(reinterpret_cast<const char*>(name), n);
+        after = next;
+        return true;
+    };
+    size_t after = 0;
+    switch (t)
+    {
+        case type::NS:
+        case type::CNAME:
+        case type::PTR:
+        case type::DNAME:
+            return take_name(at, after) && after == at + rdlen;
+        case type::MX:
+            if (rdlen < 3)
+                return false;
+            out.append(reinterpret_cast<const char*>(rd), 2);
+            return take_name(at + 2, after) && after == at + rdlen;
+        case type::SRV:
+            if (rdlen < 7)
+                return false;
+            out.append(reinterpret_cast<const char*>(rd), 6);
+            return take_name(at + 6, after) && after == at + rdlen;
+        case type::SOA:
+        {
+            size_t mid = 0;
+            if (!take_name(at, mid) || !take_name(mid, after) || at + rdlen - after != 20)
+                return false;
+            out.append(reinterpret_cast<const char*>(msg + after), 20);
+            return true;
+        }
+        default:
+            out.assign(reinterpret_cast<const char*>(rd), rdlen);
+            return true;
+    }
 }
 
 void writer::offer(std::string_view wire, size_t at)

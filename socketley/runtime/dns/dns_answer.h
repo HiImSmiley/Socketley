@@ -68,10 +68,6 @@ size_t make_notify(const zone& z, uint16_t id, uint8_t* out, size_t cap);
 // matches answers). The caller's socket, connected to the secondary, has already taken it from that address alone.
 bool is_notify_answer(const uint8_t* msg, size_t len, uint16_t id, std::string_view origin);
 
-// One record written with its owner, compressing names in its data the way RFC 3597 allows for the types RFC 1035
-// defined, and SRV's target never.
-void write_rr(writer& w, std::string_view owner, uint16_t type, uint32_t ttl, std::string_view rdata);
-
 struct transfer_buffer_site;
 
 template <typename Emit>

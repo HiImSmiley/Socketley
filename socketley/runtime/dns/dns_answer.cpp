@@ -8,56 +8,6 @@
 namespace socketley::dns
 {
 
-void write_rr(writer& w, std::string_view owner, uint16_t t, uint32_t ttl, std::string_view rd)
-{
-    w.name(owner);
-    w.put16(t);
-    w.put16(rclass::IN);
-    w.put32(ttl);
-    const size_t len_at = w.size();
-    w.put16(0);
-    const size_t start = w.size();
-    const auto* p = reinterpret_cast<const uint8_t*>(rd.data());
-    // The length of the uncompressed name at `off` of the data.
-    const auto name_len = [&](size_t off)
-    {
-        size_t i = off;
-        while (i < rd.size() && p[i])
-            i += 1 + p[i];
-        return std::min(i + 1, rd.size()) - off;
-    };
-    switch (t)
-    {
-        case type::NS:
-        case type::CNAME:
-        case type::PTR:
-            w.name(rd);
-            break;
-        case type::MX:
-            w.put(p, 2);
-            w.name(rd.substr(2));
-            break;
-        case type::SOA:
-        {
-            const size_t a = name_len(0);
-            const size_t b = name_len(a);
-            w.name(rd.substr(0, a));
-            w.name(rd.substr(a, b));
-            w.put(p + a + b, rd.size() - a - b);
-            break;
-        }
-        case type::SRV:
-            w.put(p, 6);
-            w.name(rd.substr(6), /*compress=*/false);
-            break;
-        default:
-            w.put(p, rd.size());
-            break;
-    }
-    if (!w.overflowed())
-        w.patch16(len_at, static_cast<uint16_t>(w.size() - start));
-}
-
 namespace
 {
 

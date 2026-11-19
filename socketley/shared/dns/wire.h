@@ -195,6 +195,11 @@ private:
 // A TXT record's character-strings joined, as SPF and DKIM read them; a string running past the data ends it.
 std::string character_strings(const uint8_t* rd, size_t rdlen);
 
+// A record's data with the names in it uncompressed and folded to lower case, for the types whose data holds names
+// (NS, CNAME, PTR, DNAME, MX, SRV, SOA), and as it came for any other; false when a name does not read or the data
+// is not the length its type needs. Names are read only from within the message and the record.
+bool expand_rdata(const uint8_t* msg, size_t len, uint16_t type, size_t rdata_at, uint16_t rdlen, std::string& out);
+
 // ─── Writing a message ──────────────────────────────────────────────────────
 
 class writer
@@ -250,5 +255,9 @@ private:
     size_t   m_len{0};
     bool     m_over{false};
 };
+
+// One record written with its owner, compressing names in its data the way RFC 3597 allows for the types RFC 1035
+// defined, and SRV's target never.
+void write_rr(writer& w, std::string_view owner, uint16_t type, uint32_t ttl, std::string_view rdata);
 
 }   // namespace socketley::dns

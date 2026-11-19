@@ -614,3 +614,34 @@ TEST_CASE("filter: a million rules find each of their names and nothing else, an
     // Two builds of the same rules have different keys, so a name's hash in one says nothing of the other.
     CHECK(b.build().substr(8, 16) != image.substr(8, 16));
 }
+
+TEST_CASE("wire: a record's data comes out with its names whole, and data that lies about itself does not come out")
+{
+    // A message whose question is mx.example; an MX record pointing its exchange at the question's suffix.
+    std::string m("\x00\x01\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00", 12);
+    m += std::string("\x02mx\x07" "example\x00\x00\x0f\x00\x01", 16);
+    const size_t rr = m.size();
+    m += std::string("\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x07\x00\x0a\x04mail\xc0\x0f", 21);
+    const auto* b = reinterpret_cast<const uint8_t*>(m.data());
+    std::string out;
+    REQUIRE(expand_rdata(b, m.size(), type::MX, rr + 12, 9, out));
+    CHECK(out == std::string("\x00\x0a", 2) + wire_of("mail.example."));
+    // Its length one short or one long of the name: refused.
+    CHECK_FALSE(expand_rdata(b, m.size(), type::MX, rr + 12, 8, out));
+    CHECK_FALSE(expand_rdata(b, m.size() + 0, type::MX, rr + 12, 10, out));
+    // A pointer forwards, which a name may never have.
+    std::string fwd = m;
+    fwd[fwd.size() - 1] = static_cast<char>(fwd.size());
+    CHECK_FALSE(expand_rdata(reinterpret_cast<const uint8_t*>(fwd.data()), fwd.size(), type::MX, rr + 12, 9, out));
+    // Any other type comes as it is.
+    REQUIRE(expand_rdata(b, m.size(), type::TXT, rr + 12, 9, out));
+    CHECK(out.size() == 9);
+    // SOA: two names and twenty bytes, no more and no less.
+    std::string s("\x00\x01\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00", 12);
+    s += std::string("\x07" "example\x00\x00\x06\x00\x01", 13);
+    const size_t at = s.size();
+    s += std::string("\x02ns\xc0\x0c\x0a" "hostmaster\xc0\x0c", 18) + std::string(20, '\x01');
+    REQUIRE(expand_rdata(reinterpret_cast<const uint8_t*>(s.data()), s.size(), type::SOA, at, 38, out));
+    CHECK(out == wire_of("ns.example.") + wire_of("hostmaster.example.") + std::string(20, '\x01'));
+    CHECK_FALSE(expand_rdata(reinterpret_cast<const uint8_t*>(s.data()), s.size(), type::SOA, at, 37, out));
+}
