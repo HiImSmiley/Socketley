@@ -18,6 +18,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "memfd_region.h"
+
 namespace deadline_slot
 {
 
@@ -189,20 +191,10 @@ public:
     bool create()
     {
         close();
-        const int fd = static_cast<int>(::syscall(SYS_memfd_create, region_name, MFD_CLOEXEC));
-        if (fd < 0)
+        int   fd = -1;
+        void* p  = nullptr;
+        if (!memfd_region::create(region_name, region_size, fd, p))
             return false;
-        if (::ftruncate(fd, static_cast<off_t>(region_size)) < 0)
-        {
-            ::close(fd);
-            return false;
-        }
-        void* p = ::mmap(nullptr, region_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (p == MAP_FAILED)
-        {
-            ::close(fd);
-            return false;
-        }
         m_fd   = fd;
         m_slot = static_cast<slot*>(p);
         return true;
@@ -244,25 +236,11 @@ private:
 // descriptor somebody else owns.
 inline slot* adopt(int fd)
 {
-    struct stat st{};
-    if (fd < 0 || ::fstat(fd, &st) < 0 || st.st_size != static_cast<off_t>(region_size))
+    if (!memfd_region::is_named(fd, region_name, region_size))
         return nullptr;
-
-    char path[64];
-    const int n = std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-    if (n <= 0 || static_cast<size_t>(n) >= sizeof(path))
-        return nullptr;
-    char link[256];
-    const ssize_t len = ::readlink(path, link, sizeof(link) - 1);
-    if (len <= 0)
-        return nullptr;
-    static const std::string want = std::string("/memfd:") + region_name;
-    if (std::string_view(link, static_cast<size_t>(len)).substr(0, want.size()) != want)
-        return nullptr;
-
-    void* p = ::mmap(nullptr, region_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* p = memfd_region::map(fd, region_size);
     ::close(fd);
-    return p == MAP_FAILED ? nullptr : static_cast<slot*>(p);
+    return static_cast<slot*>(p);
 }
 
 }  // namespace deadline_slot

@@ -588,3 +588,63 @@ TEST_CASE("a reader never sees half of one shard's list")
     CHECK(reads > 0);
     CHECK(reads - empty > 0);
 }
+
+TEST_CASE("memfd_region: a region is told by its name and length, and a forked writer's stores reach the reader")
+{
+    int fd = -1;
+    void* base = nullptr;
+    REQUIRE(memfd_region::create("socketley-test-region", 4096, fd, base));
+    CHECK(memfd_region::is_named(fd, "socketley-test-region", 4096));
+    // Another length, another name, a longer or a shorter one, or a descriptor that is no memfd: none of them is it.
+    CHECK_FALSE(memfd_region::is_named(fd, "socketley-test-region", 8192));
+    CHECK_FALSE(memfd_region::is_named(fd, "socketley-other", 4096));
+    CHECK_FALSE(memfd_region::is_named(fd, "socketley-test-region-and-more", 4096));
+    CHECK_FALSE(memfd_region::is_named(fd, "socketley-test", 4096));
+    const int plain = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK_FALSE(memfd_region::is_named(plain, "socketley-test-region", 4096));
+    ::close(plain);
+    CHECK_FALSE(memfd_region::is_named(-1, "socketley-test-region", 4096));
+
+    auto* word = static_cast<std::atomic<uint64_t>*>(base);   // zeroed by the memfd, as every region here is
+    CHECK(in_child([&] {
+              void* again = memfd_region::map(fd, 4096);
+              if (!again)
+                  return 1;
+              auto* w = static_cast<std::atomic<uint64_t>*>(again);
+              const uint64_t v = memfd_region::begin_write(w[0]);
+              w[1].store(42, std::memory_order_relaxed);
+              memfd_region::end_write(w[0], v);
+              return 0;
+          }) == 0);
+    uint64_t seen = 0;
+    CHECK(memfd_region::read_consistent(word[0], 4, [&] { seen = word[1].load(std::memory_order_relaxed); }, [] {}));
+    CHECK(seen == 42);
+    CHECK(word[0].load() == 2);
+    ::munmap(base, 4096);
+    ::close(fd);
+}
+
+TEST_CASE("memfd_region: a read the writer moved under is undone and retried, and one inside a writer never succeeds")
+{
+    std::atomic<uint64_t> version{0};
+    int reads = 0, undone = 0;
+    // The first read sees a writer finish around it, the second does not.
+    CHECK(memfd_region::read_consistent(version, 4, [&] {
+              if (++reads == 1)
+                  memfd_region::end_write(version, memfd_region::begin_write(version));
+          },
+          [&] { ++undone; }));
+    CHECK(reads == 2);
+    CHECK(undone == 1);
+
+    // A writer killed inside left the word odd: every attempt is passed over and nothing is read.
+    version.store(5);
+    reads = 0;
+    CHECK_FALSE(memfd_region::read_consistent(version, 3, [&] { ++reads; }, [] {}));
+    CHECK(reads == 0);
+    // The next writer makes it odd from whatever is there and even after.
+    const uint64_t v = memfd_region::begin_write(version);
+    CHECK(v == 5);
+    memfd_region::end_write(version, v);
+    CHECK(version.load() == 6);
+}

@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "memfd_region.h"
 #include "../net/conn_identity.h"
 #include "../runtime/runtime_definitions.h"   // max_shards
 
@@ -79,14 +80,10 @@ public:
             return false;
 
         const size_t len = region_size(shard_count);
-        const int fd = static_cast<int>(::syscall(SYS_memfd_create,
-                                                  "socketley-shard-clients", MFD_CLOEXEC));
-        if (fd < 0)
+        int   fd = -1;
+        void* p  = nullptr;
+        if (!memfd_region::create("socketley-shard-clients", len, fd, p))
             return false;
-        if (::ftruncate(fd, static_cast<off_t>(len)) < 0) { ::close(fd); return false; }
-
-        void* p = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (p == MAP_FAILED) { ::close(fd); return false; }
 
         m_fd    = fd;
         m_base  = static_cast<uint8_t*>(p);
@@ -122,11 +119,8 @@ public:
         if (fd < 0 || shard_count == 0 || shard_count > max_shards) { if (fd >= 0) ::close(fd); return false; }
 
         const size_t len = region_size(shard_count);
-        struct stat st{};
-        if (::fstat(fd, &st) < 0 || st.st_size != static_cast<off_t>(len)) { ::close(fd); return false; }
-
-        void* p = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (p == MAP_FAILED) { ::close(fd); return false; }
+        void* p = memfd_region::has_size(fd, len) ? memfd_region::map(fd, len) : nullptr;
+        if (!p) { ::close(fd); return false; }
 
         m_base = static_cast<uint8_t*>(p);
         m_len  = len;
@@ -233,26 +227,17 @@ public:
         const auto* b = block(s);
         const auto* e = entries(s);
 
-        for (int attempt = 0; attempt < read_attempts; ++attempt)
-        {
-            const uint64_t v1 = b->version.load(std::memory_order_acquire);
-            if (v1 & 1u) continue;                   // a writer is inside
-
-            uint32_t n = b->count.load(std::memory_order_relaxed);
-            if (n > max_clients_per_shard) n = max_clients_per_shard;
-
-            const size_t before = out.size();
-            for (uint32_t i = 0; i < n; ++i)
-                out.push_back(conn_ref{e[i].owner.load(std::memory_order_relaxed),
-                                       e[i].serial.load(std::memory_order_relaxed)});
-
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (b->version.load(std::memory_order_acquire) == v1)
-                return true;                          // nothing moved underneath
-
-            out.resize(before);                       // torn; drop and retry
-        }
-        return false;
+        const size_t before = out.size();
+        return memfd_region::read_consistent(
+            b->version, read_attempts,
+            [&] {
+                uint32_t n = b->count.load(std::memory_order_relaxed);
+                if (n > max_clients_per_shard) n = max_clients_per_shard;
+                for (uint32_t i = 0; i < n; ++i)
+                    out.push_back(conn_ref{e[i].owner.load(std::memory_order_relaxed),
+                                           e[i].serial.load(std::memory_order_relaxed)});
+            },
+            [&] { out.resize(before); });
     }
 
     void close()
@@ -265,18 +250,8 @@ public:
     static constexpr uint32_t invalid_index = 0xFFFFFFFFu;
 
 private:
-    // Odd while a writer is inside, made so from whatever is there because a writer killed inside left it odd already;
-    // the fence keeps the entries' stores after it on a CPU that reorders stores, as ARM does.
-    static uint64_t begin_write(block_header* b)
-    {
-        const uint64_t v = b->version.load(std::memory_order_relaxed) | 1u;
-        b->version.store(v, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-        return v;
-    }
-
-    // Even again, once every entry and the count are stored.
-    static void end_write(block_header* b, uint64_t v) { b->version.store(v + 1, std::memory_order_release); }
+    static uint64_t begin_write(block_header* b) { return memfd_region::begin_write(b->version); }
+    static void end_write(block_header* b, uint64_t v) { memfd_region::end_write(b->version, v); }
 
     region_header* header() const
     { return reinterpret_cast<region_header*>(m_base); }

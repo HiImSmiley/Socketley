@@ -15,6 +15,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "memfd_region.h"
 #include "../runtime/runtime_definitions.h"   // max_shards
 #include "../crypto/ticket_keys.h"
 #include "../../cli/command_hashing.h" // fnv1a, for the channel filter
@@ -129,32 +130,10 @@ static_assert(sizeof(table) == line_size * (max_shards + 1)
                                + sizeof(channel_filter) * max_shards + sizeof(common_area)
                                + sizeof(ticket_keys::area));
 
-// "is fd 4 open" is the wrong test, because adopt() takes ownership and a guess
-// CLOSES somebody else's descriptor; memfd's name in /proc/self/fd is the test.
+// Whether `fd` is one of these regions; adopt() takes ownership, so a guess would close somebody else's descriptor.
 inline bool looks_like_region(int fd)
 {
-    if (fd < 0)
-        return false;
-
-    struct stat st{};
-    if (::fstat(fd, &st) < 0 || st.st_size != static_cast<off_t>(sizeof(table)))
-        return false;
-
-    char path[64];
-    const int n = ::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-    if (n <= 0 || static_cast<size_t>(n) >= sizeof(path))
-        return false;
-
-    char link[256];
-    const ssize_t len = ::readlink(path, link, sizeof(link) - 1);
-    if (len <= 0)
-        return false;
-    link[len] = '\0';
-
-    // "/memfd:<name> (deleted)", prefix-matched because the suffix is the
-    // kernel's and has changed shape between versions.
-    static const std::string want = std::string("/memfd:") + region_name;
-    return std::string_view(link, static_cast<size_t>(len)).substr(0, want.size()) == want;
+    return memfd_region::is_named(fd, region_name, sizeof(table));
 }
 
 // Both halves of one region: create() is the daemon's, adopt() the worker's,
@@ -176,25 +155,10 @@ public:
         if (shard_count == 0 || shard_count > max_shards)
             return false;
 
-        // MFD_CLOEXEC so it reaches only children dup2'd it deliberately.
-        const int fd = static_cast<int>(::syscall(SYS_memfd_create,
-                                                  region_name, MFD_CLOEXEC));
-        if (fd < 0)
+        int   fd = -1;
+        void* p  = nullptr;
+        if (!memfd_region::create(region_name, sizeof(table), fd, p))
             return false;
-
-        if (::ftruncate(fd, static_cast<off_t>(sizeof(table))) < 0)
-        {
-            ::close(fd);
-            return false;
-        }
-
-        void* p = ::mmap(nullptr, sizeof(table), PROT_READ | PROT_WRITE,
-                         MAP_SHARED, fd, 0);
-        if (p == MAP_FAILED)
-        {
-            ::close(fd);
-            return false;
-        }
 
         m_fd    = fd;
         m_table = static_cast<table*>(p);
@@ -247,16 +211,8 @@ public:
         if (fd < 0)
             return false;
 
-        struct stat st{};
-        if (::fstat(fd, &st) < 0 || st.st_size != static_cast<off_t>(sizeof(table)))
-        {
-            ::close(fd);
-            return false;
-        }
-
-        void* p = ::mmap(nullptr, sizeof(table), PROT_READ | PROT_WRITE,
-                         MAP_SHARED, fd, 0);
-        if (p == MAP_FAILED)
+        void* p = memfd_region::has_size(fd, sizeof(table)) ? memfd_region::map(fd, sizeof(table)) : nullptr;
+        if (!p)
         {
             ::close(fd);
             return false;
@@ -310,16 +266,8 @@ public:
         if (dup_fd < 0)
             return false;
 
-        struct stat st{};
-        if (::fstat(dup_fd, &st) < 0 || st.st_size != static_cast<off_t>(sizeof(table)))
-        {
-            ::close(dup_fd);
-            return false;
-        }
-
-        void* p = ::mmap(nullptr, sizeof(table), PROT_READ | PROT_WRITE,
-                         MAP_SHARED, dup_fd, 0);
-        if (p == MAP_FAILED)
+        void* p = memfd_region::has_size(dup_fd, sizeof(table)) ? memfd_region::map(dup_fd, sizeof(table)) : nullptr;
+        if (!p)
         {
             ::close(dup_fd);
             return false;
