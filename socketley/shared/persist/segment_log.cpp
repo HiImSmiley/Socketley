@@ -7,6 +7,8 @@
 #include <cstring>
 #include <iterator>
 
+#include <unordered_map>
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -929,6 +931,242 @@ uint64_t log::bytes() const
     return n;
 }
 
+// ─── compaction ─────────────────────────────────────────────────────────────
+
+compaction::~compaction()
+{
+    for (auto& s : sealed)
+        if (s.fd >= 0)
+            ::close(s.fd);
+    if (active.fd >= 0)
+        ::close(active.fd);
+}
+
+std::unique_ptr<compaction> log::plan_compaction(int64_t now_ms, int64_t delete_retention_ms) const
+{
+    if (m_offline || m_destroyed || m_segs.size() < 2)
+        return nullptr;
+    auto c = std::make_unique<compaction>();
+    c->dir = m_dir;
+    c->index_interval = m_opt.index_interval;
+    c->tombstone_horizon_ms = now_ms - std::max<int64_t>(0, delete_retention_ms);
+    // Every sealed segment below the durable end, each through a descriptor of the plan's own.
+    for (size_t i = 0; i + 1 < m_segs.size(); ++i)
+    {
+        const segment& s = m_segs[i];
+        if (s.base >= m_durable_seg)
+            break;
+        c->sealed.push_back({s.base, ::dup(s.fd), s.size});
+        c->bytes_before += s.size;
+    }
+    if (c->sealed.empty())
+        return nullptr;
+    const size_t last = segment_of(m_durable > 0 ? m_durable - 1 : 0);
+    c->active = {m_segs[last].base, ::dup(m_segs[last].fd), readable(last)};
+    for (const auto& s : c->sealed)
+        if (s.fd < 0)
+            return nullptr;
+    return c;
+}
+
+namespace
+{
+// Every batch of `fd` up to `size`, read whole: fn(p, view) for each.
+template <class F>
+bool each_batch(int fd, uint64_t size, F&& fn)
+{
+    std::string buf(size, '\0');
+    if (size && ::pread(fd, buf.data(), size, 0) != static_cast<ssize_t>(size))
+        return false;
+    size_t at = 0;
+    while (at + batch_header <= buf.size())
+    {
+        batch_view b;
+        const char* why = nullptr;
+        if (!batch_view::parse(buf.data() + at, buf.size() - at, b, why))
+            return false;
+        fn(buf.data() + at, b);
+        at += b.size();
+    }
+    return true;
+}
+
+void put_zz(std::string& out, int64_t v) { socketley::bytes::append_uvarint(out, socketley::bytes::zigzag(v)); }
+}   // namespace
+
+void compaction::run()
+{
+    // The newest offset of every key, over the sealed segments and what of the active one was durable.
+    std::unordered_map<std::string, int64_t> newest;
+    uint64_t key_bytes = 0;
+    bool over = false;
+    const auto note = [&](const char* p, const batch_view& b) {
+        if (b.compression() != codec::none || b.control())
+            return;
+        for_each_record(p, b, [&](const record_view& r) {
+            if (r.key_null)
+                return;
+            auto [it, fresh] = newest.try_emplace(std::string(r.key), r.offset);
+            if (fresh)
+                key_bytes += r.key.size() + 48;
+            else if (r.offset > it->second)
+                it->second = r.offset;
+            over = over || key_bytes > key_budget;
+        });
+    };
+    for (const auto& s : sealed)
+        if (!each_batch(s.fd, s.size, note))
+        {
+            why = "a sealed segment does not read";
+            return;
+        }
+    if (active.fd >= 0 && !each_batch(active.fd, active.size, note))
+    {
+        why = "the active segment does not read";
+        return;
+    }
+    if (over)
+    {
+        why = "more keys than the compaction's memory holds";
+        return;
+    }
+    for (const auto& s : sealed)
+    {
+        output o;
+        o.base = s.base;
+        o.old_size = s.size;
+        std::string file;
+        uint64_t since_index = 0;
+        const auto add = [&](const char* p, uint32_t len, const batch_view& b) {
+            const auto pos = static_cast<uint32_t>(file.size());
+            const auto rel = static_cast<uint32_t>(b.base_offset - s.base);
+            if (o.index.empty() || since_index >= index_interval)
+            {
+                o.index.emplace_back(rel, pos);
+                since_index = 0;
+            }
+            since_index += len;
+            if (b.max_ts > o.max_ts)
+            {
+                o.max_ts = b.max_ts;
+                o.tindex.emplace_back(b.max_ts, rel);
+            }
+            file.append(p, len);
+        };
+        const bool read = each_batch(s.fd, s.size, [&](const char* p, const batch_view& b) {
+            // What cannot be read record by record is kept whole: a compressed batch, a control batch.
+            if (b.compression() != codec::none || b.control())
+                return add(p, b.size(), b);
+            std::string records;
+            int32_t kept = 0, total = 0;
+            const std::string_view batch_records(p + batch_header, b.size() - batch_header);
+            size_t at = 0;
+            for_each_record(p, b, [&](const record_view& r) {
+                // Each record's bytes, walked again alongside the views, so a kept one is copied as it was.
+                record_reader rr(batch_records.data(), batch_records.size());
+                rr.seek(at);
+                const int32_t len = rr.varint();
+                const size_t end = rr.pos() + static_cast<size_t>(len);
+                const bool newest_of_key = r.key_null || newest[std::string(r.key)] == r.offset;
+                const bool live_tombstone = !r.value_null || b.max_ts >= tombstone_horizon_ms;
+                if (newest_of_key && live_tombstone)
+                {
+                    records.append(batch_records.data() + at, end - at);
+                    ++kept;
+                }
+                ++total;
+                at = end;
+            });
+            if (kept == total)
+                return add(p, b.size(), b);
+            if (kept == 0)
+                return;
+            // The batch again with the records kept, its base offset, last offset delta and producer as they were.
+            std::string nb(p, batch_header);
+            nb += records;
+            store_be32(nb.data() + 8, static_cast<int32_t>(nb.size() - batch_prefix));
+            store_be32(nb.data() + 57, kept);
+            reseal(nb.data(), static_cast<uint32_t>(nb.size()));
+            batch_view v = b;
+            v.length = static_cast<int32_t>(nb.size() - batch_prefix);
+            add(nb.data(), static_cast<uint32_t>(nb.size()), v);
+        });
+        if (!read)
+        {
+            why = "a sealed segment does not read";
+            return;
+        }
+        char name[40];
+        std::snprintf(name, sizeof name, "%020" PRId64 ".log.cleaned", s.base);
+        const std::string path = dir + "/" + name;
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0 || !write_all(fd, file) || ::fdatasync(fd) != 0)
+        {
+            if (fd >= 0)
+                ::close(fd);
+            ::unlink(path.c_str());
+            why = path + ": " + std::strerror(errno);
+            return;
+        }
+        ::close(fd);
+        o.size = file.size();
+        bytes_after += o.size;
+        out.push_back(std::move(o));
+    }
+    ok = true;
+}
+
+bool log::apply_compaction(compaction& c, int64_t now_ms)
+{
+    bool any = false;
+    for (auto& o : c.out)
+    {
+        char name[40];
+        std::snprintf(name, sizeof name, "%020" PRId64 ".log.cleaned", o.base);
+        const std::string cleaned = m_dir + "/" + name;
+        segment* s = nullptr;
+        for (auto& seg : m_segs)
+            if (seg.base == o.base)
+                s = &seg;
+        // A segment let go meanwhile, or one that changed, keeps what it is.
+        if (!c.ok || !s || s->size != o.old_size || m_destroyed || o.size == o.old_size)
+        {
+            ::unlink(cleaned.c_str());
+            continue;
+        }
+        const std::string path = path_of(o.base, ".log");
+        // The old indexes go first, so a crash before the new ones are written leaves none to mislead a start.
+        ::unlink(path_of(o.base, ".index").c_str());
+        ::unlink(path_of(o.base, ".timeindex").c_str());
+        if (::rename(cleaned.c_str(), path.c_str()) != 0)
+        {
+            ::unlink(cleaned.c_str());
+            continue;
+        }
+        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0)
+        {
+            go_offline(path + " could not be opened after its compaction: " + std::strerror(errno));
+            return any;
+        }
+        // The descriptor a send may still be reading from is closed only after the delay, its file already replaced.
+        segment old = *s;
+        old.base = -1;
+        m_doomed.emplace_back(now_ms + m_opt.delete_delay_ms, std::move(old));
+        s->fd = fd;
+        s->size = o.size;
+        s->max_ts = o.max_ts;
+        s->index = std::move(o.index);
+        s->tindex = std::move(o.tindex);
+        seal(*s);
+        any = true;
+    }
+    if (any)
+        for (auto& cur : m_cursor)
+            cur = {};
+    return any;
+}
+
 // ─── retention ──────────────────────────────────────────────────────────────
 
 void log::retain(int64_t now_ms)
@@ -942,7 +1180,9 @@ void log::retain(int64_t now_ms)
         }
         if (it->second.fd >= 0)
             ::close(it->second.fd);
-        ::unlink((path_of(it->second.base, ".log") + ".deleted").c_str());
+        // A descriptor kept for a compacted segment (base -1) has no file left to remove.
+        if (it->second.base >= 0)
+            ::unlink((path_of(it->second.base, ".log") + ".deleted").c_str());
         it = m_doomed.erase(it);
     }
     if (m_offline || m_destroyed)

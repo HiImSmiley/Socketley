@@ -66,6 +66,7 @@ inline constexpr int16_t fenced_instance_id = 82;
 inline constexpr int16_t group_subscribed_to_topic = 86;
 inline constexpr int16_t unstable_offset_commit = 88;
 inline constexpr int16_t throttling_quota_exceeded = 89;
+inline constexpr int16_t invalid_record = 87;
 inline constexpr int16_t unknown_topic_id = 100;
 inline constexpr int16_t fenced_leader_epoch = 74;
 inline constexpr int16_t unknown_leader_epoch = 75;

@@ -242,6 +242,8 @@ private:
     void append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
                     std::string_view header_lines);
     void tick();
+    // One compaction of a compacted topic's partition at a time, its files read and written on a thread.
+    void compact_next(int64_t now_ms);
     void arm_tick();
 
     stream_instance& m_owner;
@@ -287,6 +289,10 @@ private:
     std::string m_stand_in_hash;
     std::string m_stand_in_secret;
     socketley::hash_pool m_pool{1};
+    socketley::hash_pool m_cleaner{1};
+    bool m_compacting{false};
+    size_t m_compact_cursor{0};
+    uint64_t m_compactions{0}, m_compacted_bytes{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     socketley::failure_bar m_misses{10, std::chrono::minutes(5)};
     int64_t m_last_second_ms{0};

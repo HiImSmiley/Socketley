@@ -154,6 +154,9 @@ bool stream_run::start(std::string& why)
         std::from_chars(pid_text.data(), pid_text.data() + pid_text.size(), m_pid_next);
     m_pid_limit = m_pid_next;
 
+    m_cleaner.name("stream-clean");
+    if (!m_cleaner.attach(m_io))
+        m_cleaner.stop();
     m_loop.register_owner(this);
     const uint32_t addr = m_owner.get_bind_address().empty() ? htonl(INADDR_ANY) : m_owner.bind_in_addr();
     if (!m_boot.listen_tcp(addr, m_port, m_shards > 1, why))
@@ -177,6 +180,7 @@ void stream_run::stop()
     m_stopped = true;
     *m_alive = false;
     m_pool.retire(m_loop);
+    m_cleaner.retire(m_loop);
     m_boot.stop();
     if (m_own)
         m_own->stop();
@@ -300,6 +304,7 @@ void stream_run::tick()
             for (auto& p : parts)
                 if (p && p->log)
                     p->log->retain(now);
+        compact_next(now);
         const int64_t idle = m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : 600;
         m_boot.sweep(wall::now_sec_coarse(), idle);
         if (m_own)
@@ -830,6 +835,52 @@ int64_t stream_run::next_producer_id()
     return (static_cast<int64_t>(m_shard) << 40) + m_pid_next++;
 }
 
+// ─── compaction ─────────────────────────────────────────────────────────────
+
+void stream_run::compact_next(int64_t now_ms)
+{
+    if (m_compacting || m_stopped || !m_cleaner.enabled())
+        return;
+    // The partitions of compacted topics in turn, one each pass, so a large one does not starve the rest.
+    std::vector<partition*> candidates;
+    for (auto& [name, parts] : m_parts)
+        if (const topic_meta* t = m_topics.find(name); t && compacted(*t))
+            for (auto& p : parts)
+                if (p && p->log && p->log->segment_count() > 1)
+                    candidates.push_back(p.get());
+    if (candidates.empty())
+        return;
+    partition* p = candidates[m_compact_cursor++ % candidates.size()];
+    const topic_meta* t = m_topics.find(p->topic);
+    int64_t horizon = 86400000;
+    if (auto it = t->configs.find("delete.retention.ms"); it != t->configs.end())
+        std::from_chars(it->second.data(), it->second.data() + it->second.size(), horizon);
+    std::shared_ptr<seglog::compaction> plan = p->log->plan_compaction(now_ms, horizon);
+    if (!plan)
+        return;
+    m_compacting = true;
+    const std::string topic = p->topic;
+    const int32_t index = p->index;
+    m_cleaner.submit(0, [plan] { plan->run(); },
+                     [this, alive = m_alive, plan, topic, index] {
+                         if (!*alive)
+                             return;
+                         m_compacting = false;
+                         partition* q = local(topic, index);
+                         if (!plan->ok)
+                         {
+                             LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": the compaction of " + topic +
+                                       "/" + std::to_string(index) + " stopped: " + plan->why).c_str());
+                             return;
+                         }
+                         if (q && q->log && q->log->apply_compaction(*plan, wall::now_ms_coarse()))
+                         {
+                             ++m_compactions;
+                             m_compacted_bytes += plan->bytes_before - std::min(plan->bytes_before, plan->bytes_after);
+                         }
+                     });
+}
+
 // ─── accounts ───────────────────────────────────────────────────────────────
 
 void stream_run::load_users(bool first)
@@ -1310,6 +1361,8 @@ std::string stream_run::stats() const
     st::put(out, "offset_commits", m_c.offset_commits);
     st::put(out, "fetch_waits", m_c.fetch_waits);
     st::put(out, "rebalances", m_groups.rebalances);
+    st::put(out, "compaction_runs", m_compactions);
+    st::put(out, "compaction_bytes", m_compacted_bytes);
     st::put(out, "recovered_torn_bytes", m_c.torn_bytes);
     return out;
 }

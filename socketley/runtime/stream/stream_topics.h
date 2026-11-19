@@ -53,6 +53,8 @@ std::string config_value(const topic_meta& t, const broker_defaults& d, const co
 // The segment log's options for a topic's partitions.
 seglog::options log_options(const topic_meta& t, const broker_defaults& d);
 int32_t max_message_bytes(const topic_meta& t);
+// cleanup.policy names compact, so every record needs a key and the cleaner keeps the newest of each.
+bool compacted(const topic_meta& t);
 bool log_append_time(const topic_meta& t);
 
 class topic_store

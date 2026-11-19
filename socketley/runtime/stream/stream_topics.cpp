@@ -205,6 +205,12 @@ int32_t max_message_bytes(const topic_meta& t)
     return static_cast<int32_t>(std::clamp<int64_t>(number_of(t, "max.message.bytes", 1048588), 0, 1 << 30));
 }
 
+bool compacted(const topic_meta& t)
+{
+    auto it = t.configs.find("cleanup.policy");
+    return t.internal || (it != t.configs.end() && it->second.find("compact") != std::string::npos);
+}
+
 bool log_append_time(const topic_meta& t)
 {
     auto it = t.configs.find("message.timestamp.type");

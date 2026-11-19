@@ -90,6 +90,42 @@ struct segment
     bool sealed{false};
 };
 
+// A compaction of a log's sealed segments, made on the loop, run on a thread, applied on the loop: every segment is
+// written again with only the newest record of each key (and a tombstone only until its horizon), its offsets kept.
+struct compaction
+{
+    struct input
+    {
+        int64_t base{0};
+        int fd{-1};
+        uint64_t size{0};
+    };
+    struct output
+    {
+        int64_t base{0};
+        uint64_t old_size{0};
+        uint64_t size{0};
+        int64_t max_ts{-1};
+        std::vector<std::pair<uint32_t, uint32_t>> index;
+        std::vector<std::pair<int64_t, uint32_t>> tindex;
+    };
+    std::string dir;
+    std::vector<input> sealed;
+    // The segment being written, read only for its keys, up to what was durable when the plan was made.
+    input active;
+    int64_t tombstone_horizon_ms{0};
+    uint32_t index_interval{4096};
+    uint64_t key_budget{128u << 20};
+    std::vector<output> out;
+    uint64_t bytes_before{0}, bytes_after{0};
+    std::string why;
+    bool ok{false};
+
+    ~compaction();
+    // The thread's half: read, decide, write the .cleaned files.
+    void run();
+};
+
 // What recovery saw of a batch header, for a caller that rebuilds state from them (producers, epochs).
 using header_fn = std::function<void(const batch_view&)>;
 
@@ -151,6 +187,10 @@ public:
     void retain(int64_t now_ms);
     // DeleteRecords: the log starts at `offset` (bounded by the high watermark); false when it is out of range.
     bool delete_before(int64_t offset);
+    // A compaction of the sealed segments, null when there are none; its descriptors are its own.
+    std::unique_ptr<compaction> plan_compaction(int64_t now_ms, int64_t delete_retention_ms) const;
+    // The cleaned segments swapped in for those that are still as the plan saw them; false when nothing was.
+    bool apply_compaction(compaction& c, int64_t now_ms);
     // Every segment closed and its directory removed, for a deleted topic.
     void destroy();
     // A clean stop: the indexes of the active segment written.

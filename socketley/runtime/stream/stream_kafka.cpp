@@ -494,6 +494,18 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     e = err::transactional_id_authorization_failed;
                     break;
                 }
+                // A compacted topic keeps the newest record of each key, so a record without one has no place in it.
+                if (compacted(*tm) && b.compression() == seglog::codec::none)
+                {
+                    bool keyless = false;
+                    seglog::for_each_record(data + at, b, [&](const seglog::record_view& rec) { keyless |= rec.key_null; });
+                    if (keyless)
+                    {
+                        e = err::invalid_record;
+                        pr.error_message = "a compacted topic takes only records with a key";
+                        break;
+                    }
+                }
                 batches.emplace_back(at, b.size());
                 at += b.size();
             }
