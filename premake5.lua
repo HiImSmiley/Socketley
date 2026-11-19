@@ -1480,6 +1480,23 @@ project "fuzz_http_codecs"
 
 -- ─── Fuzz: the decoders no other target reaches: modified UTF-7, IDNA, MIME words, base64, %XX, a ZIP's layout, tar ───
 
+project "fuzz_smb2"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_smb2.cpp",
+        "socketley/runtime/storage/smb/smb_codec.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_decoders"
     kind "ConsoleApp"
     language "C++"
@@ -2874,6 +2891,37 @@ project "test_smb_crypto"
             "socketley/shared/util/der.cpp" }
 
     links(tls_libs())
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_smb_codec"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_smb_codec.cpp", "socketley/runtime/storage/smb/smb_codec.cpp", "socketley/shared/util/unicode.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
