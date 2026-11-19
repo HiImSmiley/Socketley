@@ -9658,6 +9658,14 @@ broadcasts each event to the server's clients.
 publishes each event on that broker's topic at QoS 1.
 The delivery counts as answered once the broker holds the event.
 .IP \(bu 2
+.BI stream:// runtime / topic
+appends each event to that stream's topic as a record whose value is the
+event's JSON and whose key is what it is about (the object, the mailbox, the
+alert), so a compacted topic keeps the latest of each. The delivery counts as
+answered once the record is durable. A topic named
+.B socketley.*
+is made on first use.
+.IP \(bu 2
 .BI mail:// runtime / address\fR[,\fIaddress\fR...]
 mails each event to those addresses through that mail runtime, with a subject
 that says what the event is.
@@ -17071,6 +17079,19 @@ publishes on that broker, at the message's QoS and retained as it was. A
 message that has passed eight such rules on its way is passed on by no more of
 them, so rules that lead to each other end.
 .IP \(bu 2
+.BI stream:// runtime / topic \fR[\fB?key=\fIkey\fR]
+appends the message to that stream's topic as a record, durable for as long as
+the topic keeps records, in the partition its key picks (with no key, each in
+turn). The key and the topic take the placeholders. Its headers say where it
+came from
+.RB ( mqtt.topic ", " mqtt.qos ", " mqtt.client )
+and carry the CloudEvents attributes of Kafka's binding
+.RB ( ce_specversion ", " ce_type ", " ce_source ", " ce_id ).
+.B "sensor/+/temp  stream://events/sensors?key=%1"
+keeps every reading a year when the topic does. A topic that does not exist is
+refused, unless the stream has
+.BR \-\-auto\-create .
+.IP \(bu 2
 .BR http:// " or " https:// " URL"
 POSTs
 .B {"topic":..,"payload":..,"qos":..,"retain":..,"client":..}
@@ -23821,6 +23842,16 @@ The daemon also publishes each alert while it holds, on
 as the JSON that the
 .B alert
 field above carries, and clears it when the alert clears.
+.IP
+When it is
+.BI stream:// runtime
+instead, the same events are records of the topic
+.B socketley.events
+of that stream, made on first use, keyed by the topic they would have had
+under
+.BR socketley/ ,
+so a consumer reads every change of every runtime in order, and a compacted
+topic keeps the latest state of each.
 A subscriber to
 .B socketley/#
 receives the current state as soon as it subscribes, and every change after

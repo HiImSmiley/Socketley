@@ -10239,11 +10239,20 @@ bool daemon_handler::open_notifications(const std::string& webhook, const std::s
     {
         // Every event is published under socketley/ on the broker, which may be made after the daemon starts: until
         // it runs, what is owed waits in the outbox.
+        // A stream named by stream://<runtime>, or a runtime that is a stream, keeps them as records of the topic
+        // socketley.events keyed by what they are about; a broker takes them under socketley/.
         socketley::notify_target t;
         t.name    = "events";
         t.k       = socketley::notify_target::kind::mqtt;
         t.runtime = events;
         t.topic   = "socketley";
+        const runtime_instance* named = m_manager.get(events);
+        if (events.starts_with("stream://") || (named && named->get_type() == runtime_stream))
+        {
+            t.k       = socketley::notify_target::kind::stream;
+            t.runtime = events.starts_with("stream://") ? events.substr(9) : events;
+            t.topic   = "socketley.events";
+        }
         targets.push_back(std::move(t));
         m_alert_out.set_runtimes(&m_manager, "daemon");
         m_events = true;

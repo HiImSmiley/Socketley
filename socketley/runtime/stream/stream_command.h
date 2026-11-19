@@ -25,12 +25,29 @@ enum class verb : uint8_t
     group_show = 9,      // name -> members and offsets with lag
     topics_changed = 10, // shard 0 to a sibling: read the topics file again
     kafka = 11,          // a sibling to shard 0: a Kafka request only it answers, as bytes -> the answer's bytes
+    publish = 12,        // another runtime's record: topic, key, key null, value, "k=v" header lines -> "<p> <offset>"
 };
 
 inline std::string command(verb v)
 {
     socketley::bytes::writer w(command_prefix);
     w.u8(static_cast<uint8_t>(v));
+    return w.take();
+}
+
+// A record another runtime hands a stream (an mqtt route, a notification, the daemon's events): the stream picks the
+// partition by the key, as the Java client would, and the shard that leads it appends it. A topic named socketley.*
+// is made on first use.
+inline std::string publish_request(std::string_view topic, std::string_view key, bool key_null, std::string_view value,
+                                   std::string_view header_lines = {})
+{
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::publish));
+    w.bytes(topic);
+    w.bytes(key);
+    w.flag(key_null);
+    w.bytes(value);
+    w.bytes(header_lines);
     return w.take();
 }
 

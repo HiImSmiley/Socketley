@@ -7,6 +7,7 @@
 //   log/#            storage://raw/mqtt/%Y/%m/%d/          an NDJSON object a minute
 //   chat/#           server://chat                         every client of a server
 //   ig/share/#       mqtt://threads-live/shared/%c         a message on another broker
+//   sensor/+/temp    stream://events/sensors?key=%1        a record in a stream's topic, keyed by the first level
 //
 // %1 to %9 stand for the levels the '+' of the filter matched, %c for the client that published and %t for the
 // whole topic; a storage prefix also takes %Y %m %d %H %M of the time its object is written. A line starting
@@ -27,7 +28,7 @@
 namespace socketley::mqtt
 {
 
-enum class target_kind : uint8_t { cache_stream, cache_channel, db, storage, server, mqtt, webhook };
+enum class target_kind : uint8_t { cache_stream, cache_channel, db, storage, server, mqtt, webhook, stream };
 
 // A request waiting for its target, numbered so one sent again goes back to where it stood.
 struct route_request

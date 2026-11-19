@@ -38,7 +38,7 @@ namespace socketley
 // runtime that mails each to its addresses.
 struct notify_target
 {
-    enum class kind : uint8_t { webhook, cache_stream, cache_channel, server, mqtt, mail };
+    enum class kind : uint8_t { webhook, cache_stream, cache_channel, server, mqtt, mail, stream };
     std::string name;
     kind        k{kind::webhook};
     http_target http;
@@ -49,7 +49,7 @@ struct notify_target
 
 // The targets a file's text names, one `name url [ca=file]` per line with '#' starting a comment, the url a webhook's
 // http(s) one or cache://<runtime>/stream/<key>, cache://<runtime>/channel/<channel>, server://<runtime>,
-// mqtt://<runtime>/<topic> or mail://<runtime>/<address>[,<address>...]; false with
+// mqtt://<runtime>/<topic>, stream://<runtime>/<topic> or mail://<runtime>/<address>[,<address>...]; false with
 // `why` for a line that is none of these or a name given twice.  Nothing is resolved.
 bool parse_notify_targets(std::string_view text, std::vector<notify_target>& out, std::string& why);
 

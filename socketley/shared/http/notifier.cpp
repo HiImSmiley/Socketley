@@ -5,6 +5,7 @@
 
 #include "../../runtime/cache/stream_log.h"
 #include "../../runtime/mqtt/mqtt_codec.h"
+#include "../../runtime/stream/stream_command.h"
 #include "../../runtime/mqtt/mqtt_command.h"
 #include "../../runtime/mail/mail_command.h"
 #include "../json/json_doc.h"
@@ -60,6 +61,20 @@ bool parse_notify_targets(std::string_view text, std::vector<notify_target>& out
                 t.topic.front() == '$')
             {
                 why = where + "a broker target is mqtt://<runtime>/<topic>, the topic without + or #";
+                return false;
+            }
+        }
+        else if (url.starts_with("stream://"))
+        {
+            // A record in a stream's topic, keyed by what the event is about: a bucket's object, a mailbox, an alert.
+            std::string_view rest = url.substr(9);
+            t.runtime = std::string(take_item(rest, '/'));
+            t.topic = std::string(rest);
+            t.k = notify_target::kind::stream;
+            if (t.runtime.empty() || fields.size() == 3 || t.topic.empty() ||
+                t.topic.find_first_of("/ \t?#") != std::string::npos)
+            {
+                why = where + "a stream target is stream://<runtime>/<topic>";
                 return false;
             }
         }
@@ -634,6 +649,8 @@ void notifier::start_runtime(lane& l, const pending& ev)
         cmd = socketley::mqtt::command_publish(ev.sub.empty() ? t.topic : t.topic + "/" + ev.sub, ev.json, 1, ev.retain);
     else if (t.k == notify_target::kind::mail)
         cmd = socketley::mail::command_send(mail_of(t, ev.json, ev.sub));
+    else if (t.k == notify_target::kind::stream)
+        cmd = socketley::stream::publish_request(t.topic, ev.sub, ev.sub.empty(), ev.json, "content-type=application/json\n");
     else if (t.k == notify_target::kind::cache_channel)
         cmd += "publish " + t.topic + " " + ev.json;
     else

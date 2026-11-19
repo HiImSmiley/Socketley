@@ -231,6 +231,11 @@ private:
     // The --users file read again when it changed; a file that does not read keeps the accounts it had.
     void load_users(bool first);
     void sign_in(const std::shared_ptr<kconn>& c, std::string user);
+    // A record from another runtime appended here, or passed on to the shard that leads its partition.
+    void publish(uint64_t ticket, std::string_view payload);
+    // One record built and appended to a partition this shard leads, `ticket` answered once it is durable.
+    void append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
+                    std::string_view header_lines);
     void tick();
     void arm_tick();
 
@@ -254,6 +259,9 @@ private:
     uint64_t m_total_bytes{0};
     // Requests passed on to shard 0, by the cookie its answer comes back with.
     std::unordered_map<uint64_t, std::weak_ptr<kconn>> m_forwards;
+    // Another runtime's records passed on to the shard leading their partition, by cookie, and the ticket they answer.
+    std::unordered_map<uint64_t, uint64_t> m_relays;
+    uint64_t m_round_robin{0};
     uint64_t m_next_cookie{1};
     std::vector<std::function<void()>> m_later;
     std::string m_state_dir;

@@ -9,6 +9,7 @@
 #include "mqtt_command.h"
 #include "mqtt_topics.h"
 #include "../cache/stream_log.h"
+#include "../stream/stream_command.h"
 #include "../../shared/http/http_url.h"
 #include "../../shared/ipc/one_command.h"
 #include "../../shared/json/json_doc.h"
@@ -17,6 +18,7 @@
 #include "../../shared/storage/storage_rpc.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/byte_codec.h"
+#include "../../shared/util/random_id.h"
 #include "../../shared/util/text_list.h"
 
 namespace socketley::mqtt
@@ -33,6 +35,7 @@ const char* target_kind_name(target_kind k)
         case target_kind::server:        return "server";
         case target_kind::mqtt:          return "mqtt";
         case target_kind::webhook:       return "webhook";
+        case target_kind::stream:        return "stream";
     }
     return "?";
 }
@@ -237,7 +240,7 @@ bool route_table::parse(std::string_view text, std::string& why)
         r.text   = std::string(filter) + " " + std::string(target);
         const size_t scheme_end = target.find("://");
         if (scheme_end == std::string_view::npos)
-            return refuse("`" + std::string(target) + "` is not cache://, db://, storage://, server://, mqtt:// or a URL");
+            return refuse("`" + std::string(target) + "` is not cache://, db://, storage://, server://, mqtt://, stream:// or a URL");
         const std::string_view scheme = target.substr(0, scheme_end);
         // A webhook names a host and not a runtime: the message is POSTed to it as JSON.
         if (scheme == "http" || scheme == "https")
@@ -313,9 +316,27 @@ bool route_table::parse(std::string_view text, std::string& why)
             if (!placeholders_ok(r.name, plus_count, false, true, problem))
                 return refuse(problem);
         }
+        else if (scheme == "stream")
+        {
+            // The topic, and after ?key= the record's key, both with the rule's placeholders.
+            const size_t q = path.find('?');
+            r.kind = target_kind::stream;
+            r.name = std::string(path.substr(0, q));
+            if (q != std::string_view::npos)
+            {
+                if (!path.substr(q).starts_with("?key="))
+                    return refuse("a stream target is stream://<runtime>/<topic>[?key=<key>]");
+                r.detail = std::string(path.substr(q + 5));
+            }
+            if (r.name.empty() || r.name.find_first_of("/ \t") != std::string::npos)
+                return refuse("a stream target is stream://<runtime>/<topic>[?key=<key>], the topic one name");
+            if (!placeholders_ok(r.name, plus_count, false, true, problem) ||
+                !placeholders_ok(r.detail, plus_count, false, true, problem))
+                return refuse(problem);
+        }
         else
-            return refuse("`" + std::string(scheme) + "://` is not cache://, db://, storage://, server://, mqtt:// or "
-                          "http(s)://");
+            return refuse("`" + std::string(scheme) + "://` is not cache://, db://, storage://, server://, mqtt://, "
+                          "stream:// or http(s)://");
         m_routes.push_back(std::move(r));
     }
     return true;
@@ -398,6 +419,17 @@ std::string route_table::request_for(const route& r, const message& m, const std
             socketley::json::quote_into(body, m.from_client);
             body += "}";
             return body;
+        }
+        case target_kind::stream:
+        {
+            // The record carries where it came from, and the CloudEvents attributes of Kafka's binding.
+            std::string headers = "mqtt.topic=" + m.topic + "\nmqtt.qos=" + std::to_string(m.qos) + "\nmqtt.client=" +
+                                  m.from_client + "\nce_specversion=1.0\nce_type=socketley.mqtt.message\nce_source=/mqtt/" +
+                                  m.topic + "\nce_id=" + socketley::random_hex(8) + "\n";
+            std::erase(headers, '\r');
+            const std::string key = expand(r.detail, m, plus, false, true);
+            return socketley::stream::publish_request(expand(r.name, m, plus, false, true), key, r.detail.empty(),
+                                                     m.payload, headers);
         }
         case target_kind::storage:
             break;
@@ -609,6 +641,16 @@ reply_verdict judge_reply(target_kind k, std::string_view reply, std::string& wh
             return reply_verdict::refused;
         case target_kind::server:
             return reply_verdict::delivered;
+        case target_kind::stream:
+            if (!reply.starts_with("error"))
+                return reply_verdict::delivered;
+            why = std::string(reply.substr(0, 200));
+            // A partition offline or a shard that did not answer may take it later; a topic that is not there will not.
+            return reply.find("offline") != std::string_view::npos || reply.find("not durable") != std::string_view::npos ||
+                           reply.find("did not answer") != std::string_view::npos ||
+                           reply.find("could not be reached") != std::string_view::npos
+                       ? reply_verdict::retry
+                       : reply_verdict::refused;
         case target_kind::webhook:
         {
             // The status alone, as a webhook says what it has to say in it.

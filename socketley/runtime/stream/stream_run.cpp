@@ -860,6 +860,15 @@ void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)
 
 void stream_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
+    if (auto r = m_relays.find(cookie); r != m_relays.end())
+    {
+        const uint64_t ticket = r->second;
+        m_relays.erase(r);
+        if (auto* mgr = m_owner.get_runtime_manager())
+            mgr->requests().complete_deferred(ticket, request_status::ok,
+                                              st == request_status::ok ? reply : std::string_view("error: the shard leading the partition did not answer"));
+        return;
+    }
     auto it = m_forwards.find(cookie);
     if (it == m_forwards.end())
         return;
@@ -995,40 +1004,13 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(key, 1u << 20) || !r.flag(key_null) ||
                 !r.bytes(value, m_owner.get_max_packet()) || !r.bytes(headers, 1u << 20))
                 return answer("error: the command is cut off");
-            const topic_meta* t = m_topics.find(name);
             partition* p = local(name, static_cast<int32_t>(part));
-            if (!t || !p)
+            if (!p)
                 return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
-            std::vector<std::pair<std::string, std::string>> owned;
-            for (size_t at = 0; at < headers.size();)
-            {
-                size_t nl = headers.find('\n', at);
-                if (nl == std::string::npos)
-                    nl = headers.size();
-                const std::string line = headers.substr(at, nl - at);
-                at = nl + 1;
-                const size_t eq = line.find('=');
-                if (!line.empty())
-                    owned.emplace_back(line.substr(0, eq), eq == std::string::npos ? "" : line.substr(eq + 1));
-            }
-            std::vector<std::pair<std::string_view, std::string_view>> hv(owned.begin(), owned.end());
-            const int64_t now = wall::now_ms();
-            seglog::batch_builder bb(now);
-            bb.add(now, key, key_null, value, false, hv);
-            seglog::log::appended a;
-            if (!p->log->append_copy(bb.finish(), now, a))
-                return answer("error: " + name + "/" + std::to_string(part) + " is offline: " + p->log->offline_why());
-            const std::string done = std::to_string(part) + " " + std::to_string(a.base);
-            partition* raw = p;
-            p->log->when_durable(a.last + 1, [this, mgr, ticket, done, raw](bool ok) {
-                later([this, mgr, ticket, done, raw, ok] {
-                    if (ok)
-                        wake_fetches(*raw);
-                    mgr->requests().complete_deferred(ticket, request_status::ok, ok ? done : "error: not durable");
-                });
-            });
-            return;
+            return append_one(ticket, *p, key, key_null, value, headers);
         }
+        case verb::publish:
+            return publish(ticket, payload);
         case verb::consume:
         {
             uint32_t part = 0, count = 0;
@@ -1131,6 +1113,108 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         }
     }
     answer("error: no such stream command");
+}
+
+void stream_run::append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
+                            std::string_view header_lines)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    std::vector<std::pair<std::string, std::string>> owned;
+    for (size_t at = 0; at < header_lines.size();)
+    {
+        size_t nl = header_lines.find('\n', at);
+        if (nl == std::string_view::npos)
+            nl = header_lines.size();
+        const std::string_view line = header_lines.substr(at, nl - at);
+        at = nl + 1;
+        const size_t eq = line.find('=');
+        if (!line.empty())
+            owned.emplace_back(std::string(line.substr(0, eq)),
+                               eq == std::string_view::npos ? std::string() : std::string(line.substr(eq + 1)));
+    }
+    std::vector<std::pair<std::string_view, std::string_view>> hv(owned.begin(), owned.end());
+    const int64_t now = wall::now_ms();
+    seglog::batch_builder bb(now);
+    bb.add(now, key, key_null, value, false, hv);
+    seglog::log::appended a;
+    if (!p.log->append_copy(bb.finish(), now, a))
+    {
+        mgr->requests().complete_deferred(ticket, request_status::ok,
+                                          "error: " + p.topic + "/" + std::to_string(p.index) + " is offline: " + p.log->offline_why());
+        return;
+    }
+    ++m_c.records_in;
+    ++m_c.batches_in;
+    const std::string done = std::to_string(p.index) + " " + std::to_string(a.base);
+    const std::string topic = p.topic;
+    const int32_t index = p.index;
+    p.log->when_durable(a.last + 1, [this, mgr, ticket, done, topic, index](bool ok) {
+        later([this, mgr, ticket, done, topic, index, ok] {
+            if (ok)
+                if (partition* q = local(topic, index))
+                    wake_fetches(*q);
+            mgr->requests().complete_deferred(ticket, request_status::ok, ok ? done : "error: not durable");
+        });
+    });
+}
+
+void stream_run::publish(uint64_t ticket, std::string_view payload)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    const auto answer = [&](std::string_view text) { mgr->requests().complete_deferred(ticket, request_status::ok, text); };
+    socketley::bytes::reader r(payload);
+    uint8_t v = 0;
+    std::string topic, key, value, headers;
+    bool key_null = false;
+    if (!r.marker(command_prefix) || !r.u8(v) || !r.bytes(topic, 255) || !r.bytes(key, 1u << 20) || !r.flag(key_null) ||
+        !r.bytes(value, m_owner.get_max_packet()) || !r.bytes(headers, 1u << 20))
+        return answer("error: the record is cut off");
+    const auto relay = [&](uint32_t shard, std::string body) {
+        const uint64_t cookie = m_next_cookie++;
+        m_relays[cookie] = ticket;
+        if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), shard), std::move(body)))
+        {
+            m_relays.erase(cookie);
+            answer("error: the shard leading the partition could not be reached");
+        }
+    };
+    const topic_meta* t = m_topics.find(topic);
+    if (!t)
+    {
+        const bool own = topic.starts_with("socketley.") || m_owner.get_auto_create();
+        if (!own)
+            return answer("error: no topic named " + topic + " (made on first use only with --auto-create)");
+        // Only shard 0 makes topics; another passes the record to it.
+        if (m_shard != 0)
+            return relay(0, std::string(payload));
+        std::string why;
+        if (create_topic(topic, -1, {}, false, why) != err::none)
+            return answer("error: " + why);
+        t = m_topics.find(topic);
+        if (!t)
+            return answer("error: " + topic + " could not be made");
+    }
+    if (t->internal || t->owners.empty())
+        return answer("error: " + topic + " is the broker's own");
+    const auto n = static_cast<uint32_t>(t->owners.size());
+    const uint32_t part = key_null ? static_cast<uint32_t>(m_round_robin++ % n) : partition_for_key(key, n);
+    const uint32_t owner = static_cast<uint32_t>(t->owners[part]) % m_shards;
+    if (owner != m_shard)
+    {
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::produce));
+        w.bytes(topic);
+        w.u32(part);
+        w.bytes(key);
+        w.flag(key_null);
+        w.bytes(value);
+        w.bytes(headers);
+        return relay(owner, w.take());
+    }
+    partition* p = local(topic, static_cast<int32_t>(part));
+    if (!p)
+        return answer("error: partition " + std::to_string(part) + " of " + topic + " is not open here");
+    append_one(ticket, *p, key, key_null, value, headers);
 }
 
 // ─── stats ──────────────────────────────────────────────────────────────────
