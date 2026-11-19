@@ -9,7 +9,8 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
-// HMACs under a secret and the comparison of what they make, never both by one caller's own hand.
+// HMACs under a secret, the digests and key derivation SCRAM is made of, and the comparison of what they make, never
+// both by one caller's own hand.
 namespace socketley::crypto
 {
 
@@ -41,6 +42,41 @@ inline std::string hmac_sha1(std::string_view key, std::string_view msg)
               msg.size(), out, &n))
         return {};
     return std::string(reinterpret_cast<const char*>(out), n);
+}
+
+// An HMAC of `msg` under `key` with the digest `md`, the bytes as a string; empty on failure.
+inline std::string hmac(const EVP_MD* md, std::string_view key, std::string_view msg)
+{
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned int  n = 0;
+    if (!HMAC(md, key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(msg.data()),
+              msg.size(), out, &n))
+        return {};
+    return std::string(reinterpret_cast<const char*>(out), n);
+}
+
+inline std::string hmac_sha512(std::string_view key, std::string_view msg) { return hmac(EVP_sha512(), key, msg); }
+
+// The digest of `msg` with `md`; empty on failure.
+inline std::string digest(const EVP_MD* md, std::string_view msg)
+{
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned int  n = 0;
+    if (!EVP_Digest(msg.data(), msg.size(), out, &n, md, nullptr))
+        return {};
+    return std::string(reinterpret_cast<const char*>(out), n);
+}
+
+// PBKDF2 of RFC 8018 with HMAC over `md`, `len` bytes of it (SCRAM's Hi()); empty on failure.
+inline std::string pbkdf2(const EVP_MD* md, std::string_view password, std::string_view salt, int iterations, size_t len)
+{
+    std::string out(len, '\0');
+    if (iterations < 1 ||
+        !PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
+                           reinterpret_cast<const unsigned char*>(salt.data()), static_cast<int>(salt.size()),
+                           iterations, md, static_cast<int>(len), reinterpret_cast<unsigned char*>(out.data())))
+        return {};
+    return out;
 }
 
 // Whether two secrets or MACs are the same bytes, in a time that tells nothing of where they differ; lengths are not

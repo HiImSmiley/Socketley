@@ -1,6 +1,6 @@
 #pragma once
-// The users of a runtime that keeps its own, a name and a scrypt hash a line as `socketley mqtt-passwd` writes them;
-// read by the mqtt runtime's --users and the mail runtime's.
+// The users of a runtime that keeps its own, a name and a scrypt hash a line as `socketley mqtt-passwd` writes them,
+// followed by the SCRAM credentials of the same password; read by the --users of mqtt, mail and stream.
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -15,10 +15,13 @@ public:
     bool parse(std::string_view text, std::string& why);
     // The hash kept for `user`, null when there is no such user.
     const std::string* hash_of(std::string_view user) const;
+    // The scram-sha-256= or scram-sha-512= field of `user`, null when the line has none.
+    const std::string* scram_of(std::string_view user, bool sha512) const;
     size_t size() const { return m_hashes.size(); }
 
 private:
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_hashes;
+    std::unordered_map<std::string, std::string, string_hash, string_equal> m_scram256, m_scram512;
 };
 
 }   // namespace socketley

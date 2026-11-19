@@ -16,11 +16,13 @@
 
 #include "../daemon/ipc_client.h"
 #include "../shared/crypto/password_hash.h"
+#include "../shared/crypto/sasl.h"
 #include "../shared/ipc/ipc_framing.h"
 #include "../shared/persist/read_file.h"
 #include "../shared/persist/replaced_file.h"
 #include "../shared/runtime/command_usage.h"
 #include "../shared/util/base64.h"
+#include "../shared/util/random_id.h"
 
 namespace
 {
@@ -223,7 +225,17 @@ int cli_mqtt_passwd(int argc, char** argv)
             std::cout << "no random salt could be drawn\n";
             return 2;
         }
-        line = std::string(user) + ":" + hash;
+        // The SCRAM credentials of the same password beside it, which a stream's SASL takes and mqtt and mail pass over.
+        std::string salt256(16, '\0'), salt512(16, '\0');
+        if (!socketley::random_bytes(salt256.data(), salt256.size()) || !socketley::random_bytes(salt512.data(), salt512.size()))
+        {
+            std::cout << "no random salt could be drawn\n";
+            return 2;
+        }
+        line = std::string(user) + ":" + hash + " scram-sha-256=" +
+               socketley::sasl::scram_text(socketley::sasl::scram_make(socketley::sasl::scram_hash::sha256, pw, salt256)) +
+               " scram-sha-512=" +
+               socketley::sasl::scram_text(socketley::sasl::scram_make(socketley::sasl::scram_hash::sha512, pw, salt512));
     }
     // Every other line kept as it was, the user's own replaced where it stood.
     std::string out;

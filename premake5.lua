@@ -2721,6 +2721,44 @@ project "test_storage_policy"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+project "test_sasl"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    links { "crypto" }
+
+    files {
+        "test/unit/test_sasl.cpp",
+        "socketley/shared/crypto/sasl.cpp",
+        "socketley/shared/crypto/password_file.cpp",
+        "socketley/shared/util/base64.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_s3_sigv4"
     kind "ConsoleApp"
     language "C++"

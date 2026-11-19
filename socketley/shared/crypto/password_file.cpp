@@ -22,6 +22,8 @@ std::string_view trim(std::string_view s)
 bool user_table::parse(std::string_view text, std::string& why)
 {
     m_hashes.clear();
+    m_scram256.clear();
+    m_scram512.clear();
     size_t n = 0;
     while (!text.empty())
     {
@@ -35,16 +37,43 @@ bool user_table::parse(std::string_view text, std::string& why)
             why = "line " + std::to_string(n) + " is not <user>:<hash>";
             return false;
         }
-        const std::string_view hash = line.substr(colon + 1);
+        // The hash, and after it the fields of the same password for SCRAM, which a reader that wants none passes over.
+        std::string_view rest = line.substr(colon + 1);
+        const size_t gap = rest.find_first_of(" \t");
+        const std::string_view hash = rest.substr(0, gap);
+        const std::string name(line.substr(0, colon));
         if (!hash.starts_with("$scrypt$"))
         {
-            why = "line " + std::to_string(n) + ": the password of " + std::string(line.substr(0, colon)) +
-                  " is not a hash `socketley mqtt-passwd` writes";
+            why = "line " + std::to_string(n) + ": the password of " + name + " is not a hash `socketley mqtt-passwd` writes";
             return false;
         }
-        m_hashes.insert_or_assign(std::string(line.substr(0, colon)), std::string(hash));
+        rest = gap == std::string_view::npos ? std::string_view() : trim(rest.substr(gap));
+        while (!rest.empty())
+        {
+            const size_t sp = rest.find_first_of(" \t");
+            const std::string_view f = rest.substr(0, sp);
+            if (f.starts_with("scram-sha-256="))
+                m_scram256.insert_or_assign(name, std::string(f.substr(14)));
+            else if (f.starts_with("scram-sha-512="))
+                m_scram512.insert_or_assign(name, std::string(f.substr(14)));
+            else
+            {
+                why = "line " + std::to_string(n) + ": " + std::string(f.substr(0, f.find('='))) + " is no field of a "
+                      "user's line; scram-sha-256= and scram-sha-512= are";
+                return false;
+            }
+            rest = sp == std::string_view::npos ? std::string_view() : trim(rest.substr(sp));
+        }
+        m_hashes.insert_or_assign(name, std::string(hash));
     }
     return true;
+}
+
+const std::string* user_table::scram_of(std::string_view user, bool sha512) const
+{
+    const auto& m = sha512 ? m_scram512 : m_scram256;
+    const auto it = m.find(std::string(user));
+    return it == m.end() ? nullptr : &it->second;
 }
 
 const std::string* user_table::hash_of(std::string_view user) const
