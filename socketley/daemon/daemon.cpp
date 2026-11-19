@@ -73,6 +73,8 @@ struct daemon_config
     std::string alert_mail;
     // The mqtt runtime the daemon publishes its alerts and its runtimes' states on, empty for none.
     std::string events;
+    // The dns runtime every process of this daemon resolves through, empty for /etc/resolv.conf as before.
+    std::string resolver;
     std::string name;
     std::string cluster;
     std::string cpus;
@@ -175,6 +177,10 @@ static daemon_config load_daemon_config(const std::string& config_path)
     sol::optional<std::string> di = text("dashboard_idp");
     if (di && !di->empty())
         out.dashboard_idp = *di;
+
+    sol::optional<std::string> rs = text("resolver");
+    if (rs && !rs->empty())
+        out.resolver = *rs;
 
     sol::optional<std::string> hook = text("alert_webhook");
     if (hook && !hook->empty())
@@ -787,6 +793,18 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
         return 1;
     }
     const uint16_t metrics_port = config.metrics_port;
+    // Every question this daemon and its workers ask goes to that dns runtime's mailbox, which they inherit by name;
+    // while the runtime is not running, the mailbox is not there and they ask resolv.conf's servers as before.
+    if (!config.resolver.empty())
+    {
+        if (config.resolver.find('/') != std::string::npos || config.resolver.size() > 64)
+        {
+            std::cout << "daemon.resolver must name a dns runtime, not '" << config.resolver << "'\n";
+            return 1;
+        }
+        const std::string box = (paths.state_dir / "dns" / (config.resolver + ".resolver")).string();
+        ::setenv("SOCKETLEY_DNS_RESOLVER", box.c_str(), 1);
+    }
 
     // The ring setting reaches the loop here because init() is a few lines
     // down, and only where the command line said nothing: a flag typed at the

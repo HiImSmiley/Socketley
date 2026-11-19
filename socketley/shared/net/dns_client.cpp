@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -10,6 +11,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "../dns/wire.h"
@@ -124,6 +126,29 @@ void dns_client::refresh()
         for (endpoint& e : c.servers)
             reinterpret_cast<sockaddr_in*>(&e.addr)->sin_port = htons(static_cast<uint16_t>(port));
         m_cfg = std::move(c);
+    }
+
+    // The mailbox of daemon.resolver, a socket a shard: this process asks the one its pid falls on.
+    m_mailbox = endpoint{};
+    if (const char* box = settings::text("SOCKETLEY_DNS_RESOLVER"))
+    {
+        int shards = 0;
+        struct stat st{};
+        while (shards < 64 &&
+               ::stat((std::string(box) + "/resolve-" + std::to_string(shards) + ".sock").c_str(), &st) == 0 &&
+               S_ISSOCK(st.st_mode))
+            ++shards;
+        if (shards > 0)
+        {
+            const std::string path = std::string(box) + "/resolve-" + std::to_string(::getpid() % shards) + ".sock";
+            auto& un = reinterpret_cast<sockaddr_un&>(m_mailbox.addr);
+            if (path.size() < sizeof un.sun_path)
+            {
+                un.sun_family = AF_UNIX;
+                std::memcpy(un.sun_path, path.c_str(), path.size() + 1);
+                m_mailbox.len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+            }
+        }
     }
 
     if (const int64_t mt = mtime_of(hosts_file); mt != m_hosts_mtime)
@@ -262,9 +287,9 @@ bool dns_client::send(job& j)
     while (j.at < j.names.size() && !dns::host_to_wire(j.names[j.at], wire))
         ++j.at;
     // No resolv.conf, as in a bare container, leaves no server to ask, and the modulo below would divide by zero.
-    if (j.at >= j.names.size() || m_cfg.servers.empty())
+    if (j.at >= j.names.size() || (m_cfg.servers.empty() && !m_mailbox.len))
         return false;
-    const endpoint& server = m_cfg.servers[j.server % m_cfg.servers.size()];
+    const endpoint& server = m_mailbox.len ? m_mailbox : m_cfg.servers[j.server % m_cfg.servers.size()];
     for (question& q : j.qs)
     {
         if (q.done)
@@ -274,6 +299,14 @@ bool dns_client::send(job& j)
         q.fd = ::socket(server.addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (q.fd < 0)
             return false;
+        // A unix datagram socket needs an address of its own for the answer to find: the kernel's autobind.
+        if (server.addr.ss_family == AF_UNIX)
+        {
+            sockaddr_un self{};
+            self.sun_family = AF_UNIX;
+            if (::bind(q.fd, reinterpret_cast<sockaddr*>(&self), sizeof(sa_family_t)) != 0)
+                return false;
+        }
         // Connected, so the kernel lets only that server's datagrams in.
         if (::connect(q.fd, reinterpret_cast<const sockaddr*>(&server.addr), server.len) != 0)
             return false;
@@ -308,7 +341,8 @@ bool dns_client::send(job& j)
 
 void dns_client::pump(job& j)
 {
-    uint8_t buf[dns::max_message < 4096 ? dns::max_message : 4096];
+    // As large as any message, since the mailbox never cuts an answer short.
+    uint8_t buf[dns::max_message];
     for (question& q : j.qs)
         while (!q.done && !j.over && q.fd >= 0)
         {
@@ -432,7 +466,7 @@ dns_client::state dns_client::ask_records(const std::string& name, uint16_t type
     if (it == m_jobs.end())
     {
         std::string wire;
-        if (m_cfg.servers.empty() || !dns::host_to_wire(n, wire))
+        if ((m_cfg.servers.empty() && !m_mailbox.len) || !dns::host_to_wire(n, wire))
         {
             ++m_c.unsure;
             return state::unsure;
@@ -464,10 +498,12 @@ dns_client::state dns_client::ask_records(const std::string& name, uint16_t type
         no_domain = j.qs.front().nxdomain;
         if (secure)
         {
-            // Every nameserver asked is on this machine, or the AD bit came across a network anyone may write to.
-            bool local = !m_cfg.servers.empty();
-            for (const endpoint& e : m_cfg.servers)
-                local = local && is_loopback(e.addr);
+            // The mailbox, or every nameserver asked on this machine; else the AD bit came across a network anyone
+            // may write to.
+            bool local = m_mailbox.len > 0 || !m_cfg.servers.empty();
+            if (!m_mailbox.len)
+                for (const endpoint& e : m_cfg.servers)
+                    local = local && is_loopback(e.addr);
             *secure = local && j.qs.front().authentic;
         }
         ++m_c.answered;
@@ -481,7 +517,7 @@ dns_client::state dns_client::ask_records(const std::string& name, uint16_t type
 
 void dns_client::pump_records(job& j)
 {
-    uint8_t buf[dns::max_message < 4096 ? dns::max_message : 4096];
+    uint8_t buf[dns::max_message];
     question& q = j.qs.front();
     while (!q.done && !j.over && q.fd >= 0)
     {

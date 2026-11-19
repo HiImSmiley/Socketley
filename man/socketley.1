@@ -17754,8 +17754,11 @@ DANE (RFC 7672): where DNSSEC signed a domain's MX records, the runtime looks
 up the TLSA records of each exchanger.
 If there are any, the mail goes over TLS only, and the certificate must be one
 that the records name (DANE\-TA or DANE\-EE).
-A record is trusted only if the resolver set the AD bit and every nameserver
-that
+A record is trusted only if the resolver set the AD bit and it was asked
+through
+.B daemon.resolver
+(a dns runtime of this machine that validates; see Daemon Configuration), or
+every nameserver that
 .B /etc/resolv.conf
 names is on this machine, such as a validating resolver like unbound.
 Otherwise no record is trusted and nothing is checked.
@@ -25709,6 +25712,16 @@ Default: the root's KSK\-2017 (20326) and KSK\-2024 (38696) (see Resolving).
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_DNS_RESOLVER
+The directory of the mailbox of the dns runtime that
+.B daemon.resolver
+names, which the daemon sets for itself and its workers; set by hand, it points
+one process at a resolver's mailbox the same way.
+Default: none, and names are asked of /etc/resolv.conf (see Daemon
+Configuration).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_MAIL_MX_PORT
 A test aid that sets the port on which a mail runtime hands mail to a domain's
 exchangers.
@@ -26756,6 +26769,8 @@ daemon = {
                              -- and mailed, by this mail runtime
     events = "bus",          -- an mqtt runtime the runtimes' states and
                              -- the alerts are published on
+    resolver = "resolve",    -- a dns runtime with --recursion every
+                             -- name this daemon resolves is asked of
     cpus = "0-3",            -- where this daemon's I/O runs
     settings = {             -- any SOCKETLEY_* knob, by its short name
         storage_hash_threads = 4,
@@ -26764,6 +26779,22 @@ daemon = {
     }
 }
 .fi
+.PP
+.B resolver
+names a dns runtime with
+.B \-\-recursion
+or
+.BR \-\-forward :
+every name the daemon and its runtimes resolve \(em MX, SPF, DKIM, DMARC, DNSBL,
+TLSA for DANE, ACME, proxy backends, webhooks, Lua's HTTP \(em is then asked of
+its mailbox, a unix datagram socket per shard under
+.IR state\-dir /dns/ name .resolver/,
+which takes questions only from this user, root and the packaged daemon's
+account. An answer's AD bit is then that runtime's own validation, so a mail
+runtime's DANE holds without a validating resolver of another program. While
+the runtime is not running, its mailbox is not there, and names are asked of
+.B /etc/resolv.conf
+as without the key.
 .PP
 .B config
 is the older name of the same table and still works. A file that sets both is

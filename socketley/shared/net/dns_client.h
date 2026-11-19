@@ -9,6 +9,10 @@
 //
 // A question goes on a socket of its own, from a port the kernel picks, under an identifier drawn at random, and an
 // answer counts only when it comes from the server asked, names the question asked and carries its identifier.
+//
+// With daemon.resolver set, the daemon names the mailbox of that dns runtime in SOCKETLEY_DNS_RESOLVER, and every
+// question goes there instead, over a unix datagram socket nobody else can write to; its AD bit is then the
+// resolver's own validation, so `secure` means what it says.
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -115,6 +119,8 @@ private:
     void settle(job& j);
 
     config                                      m_cfg;
+    // The resolver's mailbox this process asks when daemon.resolver names one and it is there; len 0 for none.
+    endpoint                                    m_mailbox{};
     std::unordered_map<std::string, std::vector<endpoint>, string_hash, string_equal> m_hosts;
     clock::time_point                           m_checked{};
     int64_t                                     m_conf_mtime{-1}, m_hosts_mtime{-1};

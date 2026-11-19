@@ -7,6 +7,7 @@
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/peer_address.h"
+#include "../../shared/ipc/daemon_client.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/settings.h"
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sstream>
 #include <unistd.h>
 
@@ -382,12 +384,126 @@ bool resolve_role::start(std::string& why)
             return false;
     }
     load_lists();
+    return open_mailbox(why);
+}
+
+bool resolve_role::open_mailbox(std::string& why)
+{
+    const auto dir = socketley_paths::resolve().state_dir / "dns" / (std::string(m_owner.get_name()) + ".resolver");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    m_box_path = (dir / ("resolve-" + std::to_string(m_owner.get_shard_index()) + ".sock")).string();
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (m_box_path.size() >= sizeof a.sun_path)
+    {
+        why = m_box_path + " is too long a path for a unix socket";
+        return false;
+    }
+    std::memcpy(a.sun_path, m_box_path.c_str(), m_box_path.size() + 1);
+    m_box_fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (m_box_fd < 0)
+    {
+        why = std::string("the resolver's mailbox could not be made: ") + std::strerror(errno);
+        return false;
+    }
+    // A socket a run before this one left behind is this runtime's own to replace.
+    ::unlink(m_box_path.c_str());
+    const int one = 1;
+    if (::bind(m_box_fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 ||
+        ::setsockopt(m_box_fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0)
+    {
+        why = m_box_path + ": " + std::strerror(errno);
+        ::close(m_box_fd);
+        m_box_fd = -1;
+        return false;
+    }
+    ::chmod(m_box_path.c_str(), 0660);
+    arm_mailbox();
     return true;
+}
+
+void resolve_role::arm_mailbox()
+{
+    if (m_box_armed || m_box_fd < 0 || m_stopped)
+        return;
+    m_box_iov.iov_base = m_box_buf;
+    m_box_iov.iov_len = sizeof m_box_buf;
+    m_box_msg = msghdr{};
+    m_box_msg.msg_name = &m_box_from;
+    m_box_msg.msg_namelen = sizeof m_box_from;
+    m_box_msg.msg_iov = &m_box_iov;
+    m_box_msg.msg_iovlen = 1;
+    m_box_msg.msg_control = m_box_cbuf;
+    m_box_msg.msg_controllen = sizeof m_box_cbuf;
+    m_box_req = io_request{};
+    m_box_req.owner = m_handler;
+    m_box_req.type = op_recvmsg;
+    m_box_req.fd = m_box_fd;
+    m_box_armed = m_loop.submit_recvmsg(m_box_fd, &m_box_msg, &m_box_req);
+    if (m_box_armed)
+        m_requests[&m_box_req] = 0;
+}
+
+void resolve_role::mailbox_done(int res)
+{
+    m_box_armed = false;
+    if (m_stopped || res <= 0)
+    {
+        arm_mailbox();
+        return;
+    }
+    // Only this user, root and the packaged daemon's account may ask: the credentials come with each datagram
+    // (SO_PASSCRED), since an unconnected socket has no one peer to ask about.
+    bool trusted = false;
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&m_box_msg); cm; cm = CMSG_NXTHDR(&m_box_msg, cm))
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS && cm->cmsg_len >= CMSG_LEN(sizeof(ucred)))
+        {
+            ucred cr{};
+            std::memcpy(&cr, CMSG_DATA(cm), sizeof cr);
+            trusted = peer_trusted(cr.uid);
+        }
+    const socklen_t from_len = m_box_msg.msg_namelen;
+    if (!trusted || from_len <= sizeof(sa_family_t))
+    {
+        arm_mailbox();
+        return;
+    }
+    const sockaddr_un from = m_box_from;
+    // The mailbox is this machine: admitted as local, its answers as large as TCP's, never cut short.
+    sockaddr_storage peer{};
+    peer.ss_family = AF_UNIX;
+    const auto reply = [fd = m_box_fd, from, from_len](const uint8_t* m, size_t n) {
+        if (fd >= 0 && n > 0 &&
+            ::sendto(fd, m, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&from), from_len) < 0) {}
+    };
+    std::vector<uint8_t> out(max_message);
+    size_t n = 0;
+    const size_t len = static_cast<size_t>(res);
+    switch (serve(m_box_buf, len, peer, /*tcp=*/true, out.data(), out.size(), n))
+    {
+        case outcome::answered:
+            reply(out.data(), n);
+            break;
+        case outcome::miss:
+            resolve(m_box_buf, len, peer, true, reply);
+            break;
+        case outcome::dropped:
+            break;
+    }
+    arm_mailbox();
 }
 
 void resolve_role::stop()
 {
     m_stopped = true;
+    if (m_box_fd >= 0)
+    {
+        if (m_box_armed && !m_loop.submit_cancel_request(&m_box_req)) {}
+        m_loop.close_fd(m_box_fd);
+        m_box_fd = -1;
+        ::unlink(m_box_path.c_str());
+    }
     for (auto& [ticket, x] : m_exchanges)
         if (!x->cancelled)
         {
@@ -617,7 +733,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
 void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, bool tcp, uint8_t rc, const char* how,
                             int64_t ms)
 {
-    char client[INET6_ADDRSTRLEN] = "?";
+    char client[INET6_ADDRSTRLEN] = "unix";
     if (peer.ss_family == AF_INET)
         ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(peer).sin_addr, client, sizeof client);
     else if (peer.ss_family == AF_INET6)
@@ -699,7 +815,7 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         ++m_c.refused;
         return outcome::answered;
     }
-    if (m_rate > 0 && !m_rates.take(client_key::of(peer), m_rate, m_rate, now_ms()))
+    if (m_rate > 0 && peer.ss_family != AF_UNIX && !m_rates.take(client_key::of(peer), m_rate, m_rate, now_ms()))
     {
         ++m_c.rate_limited;
         m_how = "limited";
@@ -961,6 +1077,12 @@ bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
     const auto r = m_requests.find(req);
     if (r == m_requests.end())
         return false;
+    if (req == &m_box_req)
+    {
+        m_requests.erase(r);
+        mailbox_done(cqe->res);
+        return true;
+    }
     if (req == &m_timer)
     {
         m_requests.erase(r);

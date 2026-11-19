@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <sys/socket.h>
+#include <sys/un.h>
 
 #include "../../shared/dns/cache.h"
 #include "../../shared/dns/filter.h"
@@ -126,6 +127,11 @@ private:
                          std::string_view ede_text) const;
     void prefetch(const query_view& q);
     void arm_timer();
+    // The mailbox the machine's own processes ask through (daemon.resolver): a unix datagram socket per shard, whose
+    // every sender is checked by its credentials.
+    bool open_mailbox(std::string& why);
+    void arm_mailbox();
+    void mailbox_done(int res);
     void finish_exchange(exchange& x, int res);
     void load_lists();
     int64_t now_ms() const;
@@ -169,6 +175,16 @@ private:
     bool m_timer_armed{false};
 
     std::unique_ptr<query_log> m_log;
+
+    int m_box_fd{-1};
+    std::string m_box_path;
+    io_request m_box_req{};
+    bool m_box_armed{false};
+    msghdr m_box_msg{};
+    iovec m_box_iov{};
+    sockaddr_un m_box_from{};
+    alignas(cmsghdr) char m_box_cbuf[64]{};
+    uint8_t m_box_buf[1024]{};
     // How the query being served was answered, for its log line.
     const char* m_how{"-"};
 
