@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_decompress fuzz_smb2 fuzz_smb_server"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 want() {
@@ -158,6 +158,8 @@ want fuzz_decoders && build fuzz_decoders "$ROOT/test/fuzz/fuzz_decoders.cpp" "$
     "$ROOT/socketley/shared/util/crc.cpp" -lpthread
 want fuzz_smb2 && build fuzz_smb2 "$ROOT/test/fuzz/fuzz_smb2.cpp" "$ROOT/socketley/runtime/storage/smb/smb_codec.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp"
+want fuzz_ndr_srvsvc && build fuzz_ndr_srvsvc "$ROOT/test/fuzz/fuzz_ndr_srvsvc.cpp" \
+    "$ROOT/socketley/runtime/storage/smb/smb_rpc.cpp" "$ROOT/socketley/shared/util/unicode.cpp"
 want fuzz_smb_server && build fuzz_smb_server "$ROOT/test/fuzz/fuzz_smb_server.cpp" -I"$ROOT/test/unit" \
     "$ROOT/socketley/runtime/storage/smb/smb_server.cpp" "$ROOT/socketley/runtime/storage/smb/smb_codec.cpp" \
     "$ROOT/socketley/runtime/storage/smb/smb_crypto.cpp" "$ROOT/socketley/runtime/storage/smb/smb_info.cpp" \

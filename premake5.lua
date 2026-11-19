@@ -1497,6 +1497,23 @@ project "fuzz_smb2"
 
     fuzz_target_settings()
 
+project "fuzz_ndr_srvsvc"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_ndr_srvsvc.cpp",
+        "socketley/runtime/storage/smb/smb_rpc.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_smb_server"
     kind "ConsoleApp"
     language "C++"
