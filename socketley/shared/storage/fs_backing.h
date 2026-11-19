@@ -78,9 +78,10 @@ public:
     virtual std::string nt_hash(std::string_view user) = 0;
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
-    // A folder's names after `after` (empty for the first), at most `max`, in order; `more` when there are others.
-    virtual void list(const who& w, const share& s, std::string folder, std::string after, size_t max,
-                      std::function<void(fs_err, std::vector<entry>, bool more)> cb) = 0;
+    // A folder's names from `cursor` on (empty for the first page), at most `max`, in the store's order; `next` the
+    // cursor of the page after, empty when there is none.
+    virtual void list(const who& w, const share& s, std::string folder, std::string cursor, size_t max,
+                      std::function<void(fs_err, std::vector<entry>, std::string next)> cb) = 0;
     virtual void read(const who& w, const share& s, std::string key, uint64_t off, uint32_t len,
                       std::function<void(fs_err, std::string)> cb) = 0;
     // A staging of `key`, empty or holding the object's bytes as they are now (`keep`).

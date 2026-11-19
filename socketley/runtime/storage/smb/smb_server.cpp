@@ -1199,7 +1199,7 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
     auto alive = m_alive;
     m_store.list(who_of(*o), *sh, o->key, o->list_after, list_page,
                  [this, alive, vid, q, out = std::move(out), last, first, r](fs::fs_err e, std::vector<fs::entry> page,
-                                                                            bool more) mutable
+                                                                            std::string next) mutable
     {
         if (!*alive)
             return;
@@ -1216,12 +1216,11 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         }
         p->listed.erase(p->listed.begin(), p->listed.begin() + static_cast<std::ptrdiff_t>(p->listed_at));
         p->listed_at = 0;
-        if (!page.empty())
-            p->list_after = page.back().name;
         for (fs::entry& x : page)
             p->listed.push_back(std::move(x));
-        p->listing_more = more;
-        fill_listing(vid, q, std::move(out), last, first && p->listed.empty() && !more, r);
+        p->listing_more = !next.empty();
+        p->list_after = std::move(next);
+        fill_listing(vid, q, std::move(out), last, first, r);
     });
 }
 
@@ -1365,7 +1364,8 @@ void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
                 r(status::file_closed, {});
                 return;
             }
-            m_store.list(who_of(*o), *sh, o->key, {}, 1, [this, alive, vid, r](fs::fs_err e, std::vector<fs::entry> page, bool)
+            m_store.list(who_of(*o), *sh, o->key, {}, 1, [this, alive, vid, r](fs::fs_err e, std::vector<fs::entry> page,
+                                                                            std::string)
             {
                 if (!*alive)
                     return;

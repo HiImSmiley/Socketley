@@ -62,7 +62,7 @@ public:
     }
 
     void list(const who&, const share&, std::string folder, std::string after, size_t max,
-              std::function<void(fs_err, std::vector<entry>, bool)> cb) override
+              std::function<void(fs_err, std::vector<entry>, std::string)> cb) override
     {
         std::vector<entry> out;
         std::string last;
@@ -87,7 +87,8 @@ public:
             e.n = node_of(folder + name);
             out.push_back(std::move(e));
         }
-        cb(fs_err::ok, std::move(out), more);
+        std::string next = more ? out.back().name : std::string{};
+        cb(fs_err::ok, std::move(out), std::move(next));
     }
 
     void read(const who&, const share&, std::string key, uint64_t off, uint32_t len,
