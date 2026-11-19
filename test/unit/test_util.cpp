@@ -305,3 +305,53 @@ TEST_CASE("the line index finds every newline and counts the lines on_message is
         CHECK(got == socketley::count_lines(data.data(), data.size()));
     }
 }
+
+TEST_CASE("big-endian loads and stores put the most significant byte first, at every width")
+{
+    namespace b = socketley::bytes;
+    unsigned char buf[8]{};
+    b::store_be16(buf, 0x1234);
+    CHECK((buf[0] == 0x12 && buf[1] == 0x34));
+    CHECK(b::load_be16(buf) == 0x1234);
+    b::store_be24(buf, 0xABCDEF);
+    CHECK((buf[0] == 0xAB && buf[1] == 0xCD && buf[2] == 0xEF));
+    CHECK(b::load_be24(buf) == 0xABCDEFu);
+    b::store_be32(buf, 0xDEADBEEF);
+    CHECK((buf[0] == 0xDE && buf[3] == 0xEF));
+    CHECK(b::load_be32(buf) == 0xDEADBEEFu);
+    b::store_be64(buf, 0x0102030405060708ull);
+    for (int i = 0; i < 8; ++i)
+        CHECK(buf[i] == i + 1);
+    CHECK(b::load_be64(buf) == 0x0102030405060708ull);
+    // A width's top bits beyond it are not written.
+    unsigned char guard[4]{0x55, 0x55, 0x55, 0x55};
+    b::store_be24(guard, 0xFF112233);
+    CHECK((guard[0] == 0x11 && guard[2] == 0x33 && guard[3] == 0x55));
+
+    std::string out;
+    b::append_be16(out, 0x0102);
+    b::append_be24(out, 0x030405);
+    b::append_be32(out, 0x06070809);
+    b::append_be64(out, 0x0A0B0C0D0E0F1011ull);
+    REQUIRE(out.size() == 17);
+    for (size_t i = 0; i < out.size(); ++i)
+        CHECK(static_cast<size_t>(static_cast<unsigned char>(out[i])) == i + 1);
+
+    // Bounds: a field that runs past the end is refused and leaves its target as it was.
+    uint16_t v16 = 7;
+    uint32_t v32 = 7;
+    uint64_t v64 = 7;
+    CHECK(b::load_be16(out, 0, v16));
+    CHECK(v16 == 0x0102);
+    CHECK(b::load_be24(out, 2, v32));
+    CHECK(v32 == 0x030405u);
+    CHECK(b::load_be64(out, 9, v64));
+    CHECK(v64 == 0x0A0B0C0D0E0F1011ull);
+    v16 = 7;
+    CHECK_FALSE(b::load_be16(out, 16, v16));
+    CHECK(v16 == 7);
+    CHECK_FALSE(b::load_be32(out, 14, v32));
+    CHECK_FALSE(b::load_be64(out, 10, v64));
+    CHECK_FALSE(b::load_be16(out, 100, v16));
+    CHECK(b::load_be16(std::string_view(out).substr(0, 2), 0, v16));
+}

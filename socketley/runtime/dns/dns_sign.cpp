@@ -16,18 +16,6 @@ namespace socketley::dns
 namespace
 {
 
-void put16(std::string& s, uint16_t v)
-{
-    s += static_cast<char>(v >> 8);
-    s += static_cast<char>(v & 0xff);
-}
-
-void put32(std::string& s, uint32_t v)
-{
-    put16(s, static_cast<uint16_t>(v >> 16));
-    put16(s, static_cast<uint16_t>(v & 0xffff));
-}
-
 // The labels of a wire name, the root left out, from the left.
 std::vector<std::string_view> labels_of(std::string_view name)
 {
@@ -92,13 +80,13 @@ bool sign_set(std::string_view owner, const rrset& s, std::string_view origin, c
               std::unordered_map<std::string, std::string, string_hash, string_equal>& next)
 {
     std::string rd;
-    put16(rd, s.type);
+    bytes::append_be16(rd, s.type);
     rd += static_cast<char>(13);
     rd += static_cast<char>(label_count(owner));
-    put32(rd, s.ttl);
-    put32(rd, expiration);
-    put32(rd, inception);
-    put16(rd, key.tag);
+    bytes::append_be32(rd, s.ttl);
+    bytes::append_be32(rd, expiration);
+    bytes::append_be32(rd, inception);
+    bytes::append_be16(rd, key.tag);
     rd.append(origin);
     std::vector<std::string> sorted = s.rdata;
     std::sort(sorted.begin(), sorted.end());
@@ -107,10 +95,10 @@ bool sign_set(std::string_view owner, const rrset& s, std::string_view origin, c
     for (const auto& r : sorted)
     {
         data.append(owner);
-        put16(data, s.type);
-        put16(data, rclass::IN);
-        put32(data, s.ttl);
-        put16(data, static_cast<uint16_t>(r.size()));
+        bytes::append_be16(data, s.type);
+        bytes::append_be16(data, rclass::IN);
+        bytes::append_be32(data, s.ttl);
+        bytes::append_be16(data, static_cast<uint16_t>(r.size()));
         data += r;
     }
     if (!cache)
@@ -199,7 +187,7 @@ bool load_or_make_key(const std::string& dir, std::string_view origin, zone_key&
         return false;
     }
     out.dnskey.clear();
-    put16(out.dnskey, 257);
+    bytes::append_be16(out.dnskey, 257);
     out.dnskey += static_cast<char>(3);
     out.dnskey += static_cast<char>(13);
     out.dnskey += point;

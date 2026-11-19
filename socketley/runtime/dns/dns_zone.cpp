@@ -276,8 +276,6 @@ bool parse_type(std::string_view s, uint16_t& out)
 
 bool is_class(std::string_view s) { return ascii::iequals(s, "IN") || ascii::iequals(s, "CH") || ascii::iequals(s, "HS") || ascii::iequals(s, "CS"); }
 
-void put16(std::string& o, uint16_t v) { o += static_cast<char>(v >> 8); o += static_cast<char>(v & 0xFF); }
-void put32(std::string& o, uint32_t v) { put16(o, static_cast<uint16_t>(v >> 16)); put16(o, static_cast<uint16_t>(v)); }
 
 // A character-string (RFC 1035 3.3): a length byte and at most 255 bytes; a longer text becomes several, which is how
 // a TXT record holds a DKIM key.
@@ -382,7 +380,7 @@ bool parse_rdata(uint16_t t, const std::vector<token>& tk, size_t from, std::str
             why = "'" + std::string(arg(k)) + "' is not a number from 0 to 65535";
             return false;
         }
-        put16(out, v);
+        bytes::append_be16(out, v);
         return true;
     };
 
@@ -469,7 +467,7 @@ bool parse_rdata(uint16_t t, const std::vector<token>& tk, size_t from, std::str
                 why = "the serial '" + std::string(arg(2)) + "' is not a number below 2^32";
                 return false;
             }
-            put32(out, serial);
+            bytes::append_be32(out, serial);
             for (size_t k = 3; k < 7; ++k)
             {
                 uint32_t v = 0;
@@ -478,7 +476,7 @@ bool parse_rdata(uint16_t t, const std::vector<token>& tk, size_t from, std::str
                     why = "'" + std::string(arg(k)) + "' is not a time";
                     return false;
                 }
-                put32(out, v);
+                bytes::append_be32(out, v);
             }
             return true;
         }

@@ -1,5 +1,6 @@
 #pragma once
-// Little-endian byte writer and bounds-checked reader shared by every binary format a daemon persists or sends to a peer.
+// Little-endian byte writer and bounds-checked reader shared by every binary format a daemon persists or sends to a peer,
+// and the big-endian loads and stores of the network protocols it speaks.
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -54,6 +55,59 @@ inline void append64(std::string& out, uint64_t v)
     store64(b, v);
     out.append(b, 8);
 }
+
+// Big-endian, the order of DNS, STUN, TLS, QUIC and most wire protocols: `n` bytes, most significant first.
+inline uint64_t load_be(const void* at, int n)
+{
+    const auto* p = static_cast<const unsigned char*>(at);
+    uint64_t    v = 0;
+    for (int i = 0; i < n; ++i)
+        v = v << 8 | p[i];
+    return v;
+}
+
+inline void store_be(void* at, uint64_t v, int n)
+{
+    auto* p = static_cast<unsigned char*>(at);
+    for (int i = n - 1; i >= 0; --i, v >>= 8)
+        p[i] = static_cast<unsigned char>(v);
+}
+
+inline uint16_t load_be16(const void* at) { return static_cast<uint16_t>(load_be(at, 2)); }
+inline uint32_t load_be24(const void* at) { return static_cast<uint32_t>(load_be(at, 3)); }
+inline uint32_t load_be32(const void* at) { return static_cast<uint32_t>(load_be(at, 4)); }
+inline uint64_t load_be64(const void* at) { return load_be(at, 8); }
+inline void store_be16(void* at, uint16_t v) { store_be(at, v, 2); }
+inline void store_be24(void* at, uint32_t v) { store_be(at, v, 3); }
+inline void store_be32(void* at, uint32_t v) { store_be(at, v, 4); }
+inline void store_be64(void* at, uint64_t v) { store_be(at, v, 8); }
+
+inline void append_be(std::string& out, uint64_t v, int n)
+{
+    char b[8];
+    store_be(b, v, n);
+    out.append(b, static_cast<size_t>(n));
+}
+
+inline void append_be16(std::string& out, uint16_t v) { append_be(out, v, 2); }
+inline void append_be24(std::string& out, uint32_t v) { append_be(out, v, 3); }
+inline void append_be32(std::string& out, uint32_t v) { append_be(out, v, 4); }
+inline void append_be64(std::string& out, uint64_t v) { append_be(out, v, 8); }
+
+// The same loads from `in` at `at`, false and `v` untouched when the field runs past the end.
+template <class T>
+bool load_be(std::string_view in, size_t at, int n, T& v)
+{
+    if (at > in.size() || in.size() - at < static_cast<size_t>(n))
+        return false;
+    v = static_cast<T>(load_be(in.data() + at, n));
+    return true;
+}
+
+inline bool load_be16(std::string_view in, size_t at, uint16_t& v) { return load_be(in, at, 2, v); }
+inline bool load_be24(std::string_view in, size_t at, uint32_t& v) { return load_be(in, at, 3, v); }
+inline bool load_be32(std::string_view in, size_t at, uint32_t& v) { return load_be(in, at, 4, v); }
+inline bool load_be64(std::string_view in, size_t at, uint64_t& v) { return load_be(in, at, 8, v); }
 
 class writer
 {

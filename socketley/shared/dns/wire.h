@@ -11,6 +11,8 @@
 #include <string>
 #include <string_view>
 
+#include "../util/byte_codec.h"
+
 namespace socketley::dns
 {
 
@@ -46,17 +48,10 @@ inline constexpr size_t max_message  = 65535;
 
 // ─── Bytes ──────────────────────────────────────────────────────────────────
 
-inline uint16_t rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
-inline uint32_t rd32(const uint8_t* p)
-{
-    return static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 | static_cast<uint32_t>(p[2]) << 8 | p[3];
-}
-inline void wr16(uint8_t* p, uint16_t v) { p[0] = static_cast<uint8_t>(v >> 8); p[1] = static_cast<uint8_t>(v); }
-inline void wr32(uint8_t* p, uint32_t v)
-{
-    p[0] = static_cast<uint8_t>(v >> 24); p[1] = static_cast<uint8_t>(v >> 16);
-    p[2] = static_cast<uint8_t>(v >> 8);  p[3] = static_cast<uint8_t>(v);
-}
+inline uint16_t rd16(const uint8_t* p) { return bytes::load_be16(p); }
+inline uint32_t rd32(const uint8_t* p) { return bytes::load_be32(p); }
+inline void wr16(uint8_t* p, uint16_t v) { bytes::store_be16(p, v); }
+inline void wr32(uint8_t* p, uint32_t v) { bytes::store_be32(p, v); }
 inline uint8_t lower(uint8_t c) { return c >= 'A' && c <= 'Z' ? static_cast<uint8_t>(c | 0x20) : c; }
 
 // ─── Names in wire form ─────────────────────────────────────────────────────
