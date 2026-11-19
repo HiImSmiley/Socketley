@@ -1,5 +1,7 @@
 #include "metrics_remote.h"
 
+#include "../../shared/util/protobuf_wire.h"
+
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -126,100 +128,17 @@ uint8_t* compress_block(const uint8_t* b, size_t len, uint8_t* op, uint16_t* tab
 
 // ── protobuf ────────────────────────────────────────────────────────────────
 
-enum wire : uint32_t { wire_varint = 0, wire_fixed64 = 1, wire_bytes = 2, wire_fixed32 = 5 };
-
-struct reader
-{
-    const uint8_t* p;
-    const uint8_t* end;
-
-    bool done() const { return p == end; }
-
-    bool varint(uint64_t& v)
-    {
-        v = 0;
-        for (int shift = 0; shift < 64; shift += 7)
-        {
-            if (p == end)
-                return false;
-            const uint8_t byte = *p++;
-            // The tenth byte holds the 64th bit and nothing above it.
-            if (shift == 63 && byte > 1)
-                return false;
-            v |= static_cast<uint64_t>(byte & 0x7f) << shift;
-            if (!(byte & 0x80))
-                return true;
-        }
-        return false;
-    }
-
-    bool tag(uint32_t& field, uint32_t& type)
-    {
-        uint64_t t;
-        if (!varint(t) || t > 0xffffffffu)
-            return false;
-        field = static_cast<uint32_t>(t >> 3);
-        type = static_cast<uint32_t>(t & 7);
-        return field != 0;
-    }
-
-    bool bytes(std::string_view& out)
-    {
-        uint64_t n;
-        if (!varint(n) || n > static_cast<uint64_t>(end - p))
-            return false;
-        out = {reinterpret_cast<const char*>(p), static_cast<size_t>(n)};
-        p += n;
-        return true;
-    }
-
-    bool fixed64(uint64_t& v)
-    {
-        if (end - p < 8)
-            return false;
-        std::memcpy(&v, p, 8);
-        if constexpr (std::endian::native == std::endian::big)
-            v = std::byteswap(v);
-        p += 8;
-        return true;
-    }
-
-    // A field this reader does not take, passed over as its wire type says; groups are refused.
-    bool skip(uint32_t type)
-    {
-        uint64_t v;
-        std::string_view s;
-        switch (type)
-        {
-            case wire_varint: return varint(v);
-            case wire_fixed64: return fixed64(v);
-            case wire_bytes: return bytes(s);
-            case wire_fixed32:
-                if (end - p < 4)
-                    return false;
-                p += 4;
-                return true;
-            default: return false;
-        }
-    }
-};
-
-reader sub(std::string_view s)
-{
-    const auto* b = reinterpret_cast<const uint8_t*>(s.data());
-    return {b, b + s.size()};
-}
-
-size_t varint_size(uint64_t v)
-{
-    // bit_width is int since LWG 3656 and the operand's type in GCC 12's library, so the sum is made an int here.
-    return static_cast<size_t>(std::max(1, static_cast<int>((std::bit_width(v) + 6) / 7)));
-}
+using socketley::protobuf::reader;
+using socketley::protobuf::sub;
+using socketley::protobuf::varint_size;
+using socketley::protobuf::wire_bytes;
+using socketley::protobuf::wire_fixed32;
+using socketley::protobuf::wire_fixed64;
+using socketley::protobuf::wire_varint;
 
 void put_varint(std::string& out, uint64_t v)
 {
-    uint8_t buf[10];
-    out.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(put_varint(buf, v) - buf));
+    socketley::protobuf::put_varint(out, v);
 }
 
 void put_bytes_field(std::string& out, uint8_t tag, std::string_view s)
