@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -134,6 +135,7 @@ private:
     void mailbox_done(int res);
     void finish_exchange(exchange& x, int res);
     void load_lists();
+    std::string lists_flags() const;
     int64_t now_ms() const;
 
     dns_instance& m_owner;
@@ -160,9 +162,26 @@ private:
         std::string image;
         std::string why;
         uint64_t rules{0};
+        std::vector<std::string> names;
     };
     std::unique_ptr<list_build> m_build;
+    // The files of the image in force, by the index a verdict names.
     std::vector<std::string> m_list_names;
+    // What the lists were compiled from: the flags' text and each file as stat saw it just before, so a file edited,
+    // replaced or removed, or an edit of the flags, compiles them again from the next tick.
+    struct list_stamp
+    {
+        dev_t dev{0};
+        ino_t ino{0};
+        off_t size{-1};
+        int64_t mtime_ns{0};
+        bool operator==(const list_stamp&) const = default;
+    };
+    std::string m_lists_from;
+    std::vector<std::string> m_list_sources;
+    std::vector<list_stamp> m_list_stamps;
+    static list_stamp stamp_of(const std::string& path);
+    bool lists_changed() const;
 
     rate_table m_rates{1u << 16};
     double m_rate{0};

@@ -518,12 +518,43 @@ void resolve_role::stop()
     if (m_timer_armed && !m_loop.submit_timeout_remove(&m_timer)) {}
 }
 
+std::string resolve_role::lists_flags() const
+{
+    return std::string(m_owner.get_blocklist()) + '\n' + std::string(m_owner.get_allowlist());
+}
+
+resolve_role::list_stamp resolve_role::stamp_of(const std::string& path)
+{
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+        return {};
+    return {st.st_dev, st.st_ino, st.st_size, int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec};
+}
+
+bool resolve_role::lists_changed() const
+{
+    if (lists_flags() != m_lists_from)
+        return true;
+    for (size_t i = 0; i < m_list_sources.size(); ++i)
+        if (!(stamp_of(m_list_sources[i]) == m_list_stamps[i]))
+            return true;
+    return false;
+}
+
 void resolve_role::load_lists()
 {
     const std::string blocks(m_owner.get_blocklist()), allows(m_owner.get_allowlist());
+    m_lists_from = lists_flags();
+    m_list_sources.clear();
+    m_list_stamps.clear();
     if (blocks.empty() && allows.empty())
+    {
+        // The last list taken away: nothing blocked from now on.
+        m_filter = filter_view{};
+        m_image.clear();
+        m_list_names.clear();
         return;
-    m_list_names.clear();
+    }
     std::vector<std::pair<std::string, bool>> sources;
     for (std::string_view rest = blocks; !rest.empty();)
         if (const std::string_view item = trim(take_item(rest)); !item.empty())
@@ -532,9 +563,13 @@ void resolve_role::load_lists()
         if (const std::string_view item = trim(take_item(rest)); !item.empty())
             sources.emplace_back(std::string(item), true);
     for (const auto& [src, allow] : sources)
-        m_list_names.push_back(src);
+    {
+        m_list_sources.push_back(src);
+        m_list_stamps.push_back(stamp_of(src));
+    }
     m_build = std::make_unique<list_build>();
     list_build* b = m_build.get();
+    b->names = m_list_sources;
     // Read and compiled off the loop: a million rules take a second, which no query should wait for.
     b->th = std::thread([b, sources] {
         filter_builder fb;
@@ -564,17 +599,22 @@ void resolve_role::tick()
         m_build->th.join();
         if (!m_build->why.empty())
             LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + m_build->why).c_str());
-        if (!m_build->image.empty())
+        // The new image replaces the one in force only when it reads back; until then the old one answers.
+        filter_view fresh;
+        if (!m_build->image.empty() && fresh.attach(m_build->image))
         {
             m_image = std::move(m_build->image);
-            if (!m_filter.attach(m_image))
-                LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the lists' image did not read back").c_str());
-            else
-                LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(m_filter.rules()) +
-                          " rules from " + std::to_string(m_list_names.size()) + " lists").c_str());
+            if (!m_filter.attach(m_image)) {}   // the same bytes that just read back
+            m_list_names = std::move(m_build->names);
+            LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(m_filter.rules()) +
+                      " rules from " + std::to_string(m_list_names.size()) + " lists").c_str());
         }
+        else if (!m_build->image.empty())
+            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the lists' image did not read back").c_str());
         m_build.reset();
     }
+    else if (!m_build && lists_changed())
+        load_lists();
 }
 
 // ─── Answers made here ──────────────────────────────────────────────────────
