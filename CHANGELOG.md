@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   KSK-2024, and the names RFC 6761 keeps answered locally. `--blocklist` and `--allowlist` take hosts, domain and
   `||name^` lists; `--block-answer` says what a blocked name gets; `--maxmemory` sizes the cache; `--rate-limit`
   limits each client. See DNS FLAGS, Resolving.
+- A list file a resolver reads is compiled again within a second of being edited, replaced or removed, the old lists
+  answering until the new ones are in place; `socketley edit` changes a resolver's flags on a stopped runtime, or a
+  running one with `--restart`.
+- A resolver keeps a query log by default (`--logs`, `--no-logs`, `--logs-keep 7d`): a line a question, a file a day
+  under the state directory, readable by this user alone.
+- `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
+  that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine.
 
 ### Changed
 
