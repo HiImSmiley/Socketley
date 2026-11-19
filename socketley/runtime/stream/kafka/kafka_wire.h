@@ -73,11 +73,12 @@ public:
     int32_t varint() { return static_cast<int32_t>(socketley::bytes::unzigzag(uvarint(5))); }
     int64_t varlong() { return socketley::bytes::unzigzag(uvarint(10)); }
 
-    // An array's count, -1 for null; one that claims more elements than bytes are left is refused before any is made.
+    // An array's count, -1 for null; one that claims more elements than bytes are left, or more than the request's
+    // budget of elements, is refused before any is made.
     int32_t count()
     {
         const int32_t n = i32();
-        if (n < -1 || static_cast<size_t>(n < 0 ? 0 : n) > left())
+        if (n < -1 || static_cast<size_t>(n < 0 ? 0 : n) > left() || !spend(n))
             return bad_count();
         return n;
     }
@@ -86,10 +87,13 @@ public:
         const uint32_t n = uvarint32();
         if (n == 0)
             return -1;
-        if (n - 1 > left() || n - 1 > INT32_MAX)
+        if (n - 1 > left() || n - 1 > INT32_MAX || !spend(static_cast<int32_t>(n - 1)))
             return bad_count();
         return static_cast<int32_t>(n - 1);
     }
+    // How many array elements one request may decode in all, so bytes of one-byte elements do not become a hundred
+    // times as much memory in structs; a nested reader shares what is left.
+    static constexpr int64_t element_budget = 1 << 18;
     uint32_t tag_count()
     {
         const uint32_t n = uvarint32();
@@ -116,6 +120,7 @@ public:
         if (!need(n))
             return bad_reader();
         reader r(std::string_view(m_p + m_off, n));
+        r.m_elements = m_elements;
         m_off += n;
         return r;
     }
@@ -169,6 +174,13 @@ private:
         m_bad = true;
         return 0;
     }
+    bool spend(int32_t n)
+    {
+        if (n <= 0)
+            return true;
+        m_elements -= n;
+        return m_elements >= 0;
+    }
     static reader bad_reader()
     {
         reader r;
@@ -181,6 +193,7 @@ private:
     size_t m_off{0};
     bool m_bad{false};
     bool m_null{false};
+    int64_t m_elements{element_budget};
 };
 
 // Where the bytes of a file go in an answer: after `at` bytes of what the writer wrote, `len` bytes of `fd` at `pos`.

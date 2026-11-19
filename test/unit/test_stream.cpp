@@ -425,3 +425,31 @@ TEST_CASE("an ACL allows what a rule grants and what it implies, and a deny beat
     CHECK(st::acl_table::kafka_op(op::read) == 3);
     CHECK(st::acl_table::kafka_resource(res::group) == 3);
 }
+
+TEST_CASE("a request may decode no more array elements in all than its budget, whatever bytes it brings")
+{
+    // DeleteGroups v0: an array of group names, each two bytes of an empty string.
+    const int32_t n = static_cast<int32_t>(k::reader::element_budget) + 1;
+    std::string body;
+    body += static_cast<char>(n >> 24);
+    body += static_cast<char>(n >> 16);
+    body += static_cast<char>(n >> 8);
+    body += static_cast<char>(n);
+    body.append(static_cast<size_t>(n) * 2, '\0');
+    k::reader r(body);
+    k::DeleteGroupsRequest q;
+    CHECK_FALSE(q.decode(r, 0));
+    CHECK(q.groups_names.empty());
+    // One element fewer is taken.
+    const int32_t m = n - 1;
+    std::string ok_body;
+    ok_body += static_cast<char>(m >> 24);
+    ok_body += static_cast<char>(m >> 16);
+    ok_body += static_cast<char>(m >> 8);
+    ok_body += static_cast<char>(m);
+    ok_body.append(static_cast<size_t>(m) * 2, '\0');
+    k::reader r2(ok_body);
+    k::DeleteGroupsRequest q2;
+    CHECK(q2.decode(r2, 0));
+    CHECK(q2.groups_names.size() == static_cast<size_t>(m));
+}
