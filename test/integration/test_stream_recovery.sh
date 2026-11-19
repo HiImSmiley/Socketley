@@ -7,6 +7,8 @@
 #   * an answer sent before the batch was synced (a record acknowledged and then gone)
 #   * a restart that appends behind what a kill left half written, so a later batch is unreadable
 #   * offsets reused after a restart, so two acknowledged records claim one offset
+#   * a batch the kill caught half written read back in part: every batch in the log is one send's five records,
+#     whole, and the offsets run without a gap
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -104,6 +106,8 @@ check("records were acknowledged at all", len(acked) > 100, len(acked))
 check("no offset was acknowledged for two records", dupes == 0, dupes)
 c = k.Conn(port)
 have = {}
+halves = []
+gaps = []
 for p in (0, 1):
     off = 0
     while True:
@@ -115,15 +119,26 @@ for p in (0, 1):
         if not batches:
             break
         for b in batches:
+            if b[0] != off:
+                gaps.append((p, off, b[0]))
+            vals = [r[2].decode() for r in b[2]]
+            tag = vals[0].rsplit("-", 1)[0] if vals else ""
+            first = int(vals[0].rsplit("-", 1)[1]) if vals else -1
+            if len(vals) != 5 or first % 5 or vals != ["%s-%d" % (tag, first + i) for i in range(5)]:
+                halves.append((p, b[0], vals))
             for r in b[2]:
                 have[(p, r[0])] = r[2].decode()
             off = b[1] + 1
 lost = [kv for kv in acked.items() if have.get(kv[0]) != kv[1]]
 check("every acknowledged record is there, at its offset", not lost, lost[:5])
-print("  %d acknowledged, %d in the log" % (len(acked), len(have)))
+check("every batch in the log is one send's five records, whole", not halves, halves[:3])
+check("the offsets run from 0 without a gap", not gaps, gaps[:3])
+print("  %d acknowledged, %d in the log, %d there whole though never acknowledged" %
+      (len(acked), len(have), len([kv for kv in have if kv not in acked])))
 PY
 )
 
+echo "  the restarts cut $("$BIN" stats rec 2>/dev/null | sed -n 's/.*recovered_torn_bytes[^0-9]*\([0-9]*\).*/\1/p' | head -1) torn bytes"
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
