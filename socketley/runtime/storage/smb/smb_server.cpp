@@ -1,0 +1,1493 @@
+#include "smb_server.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "../../../shared/crypto/ntlm.h"
+#include "../../../shared/crypto/spnego.h"
+#include "../../../shared/storage/fs_names.h"
+#include "../../../shared/util/random_id.h"
+#include "../../../shared/util/unicode.h"
+
+namespace socketley::storage::smb
+{
+
+namespace
+{
+
+// What a share lets a user do, as MaximalAccess and the create context MxAc report it.
+constexpr uint32_t access_all  = 0x001F01FF;
+constexpr uint32_t access_read = 0x001200A9;
+// DesiredAccess bits that write: data, append, EA, attributes, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE/ALL.
+constexpr uint32_t access_writes = 0x00000002 | 0x00000004 | 0x00000010 | 0x00000100 | 0x00010000 | 0x00040000 |
+                                   0x00080000 | 0x40000000 | 0x10000000 | 0x02000000;
+// A listing is read from the store a page at a time.
+constexpr size_t list_page = 1000;
+constexpr uint16_t credits_max = 256;
+
+void put16(std::string& out, uint16_t v)
+{
+    out += static_cast<char>(v & 0xff);
+    out += static_cast<char>(v >> 8);
+}
+
+void put32(std::string& out, uint32_t v)
+{
+    put16(out, static_cast<uint16_t>(v));
+    put16(out, static_cast<uint16_t>(v >> 16));
+}
+
+void put64(std::string& out, uint64_t v)
+{
+    put32(out, static_cast<uint32_t>(v));
+    put32(out, static_cast<uint32_t>(v >> 32));
+}
+
+uint16_t le16(std::string_view s, size_t at)
+{
+    return static_cast<uint16_t>(static_cast<uint8_t>(s[at]) | static_cast<uint8_t>(s[at + 1]) << 8);
+}
+
+uint32_t le32(std::string_view s, size_t at)
+{
+    return static_cast<uint32_t>(le16(s, at)) | static_cast<uint32_t>(le16(s, at + 2)) << 16;
+}
+
+std::string random_bytes(size_t n)
+{
+    std::string s(n, '\0');
+    if (!socketley::random_bytes(s.data(), n))
+        s.clear();
+    return s;
+}
+
+// The share's name from "\\server\share".
+std::string share_name(std::string_view path)
+{
+    const size_t slash = path.rfind('\\');
+    return std::string(slash == std::string_view::npos ? path : path.substr(slash + 1));
+}
+
+bool same_name(std::string_view a, std::string_view b)
+{
+    std::string fa, fb;
+    return unicode::fold(a, fa) && unicode::fold(b, fb) && fa == fb;
+}
+
+}   // namespace
+
+connection::connection(const server_config& cfg, fs::backing& store, std::string peer, send_fn send,
+                       std::function<uint64_t()> now)
+    : m_cfg(cfg), m_store(store), m_peer(std::move(peer)), m_send(std::move(send)), m_now(std::move(now))
+{
+}
+
+connection::~connection()
+{
+    *m_alive = false;
+}
+
+uint32_t connection::status_of(fs::fs_err e) const
+{
+    switch (e)
+    {
+        case fs::fs_err::ok:            return status::success;
+        case fs::fs_err::not_found:     return status::object_name_not_found;
+        case fs::fs_err::exists:        return status::object_name_collision;
+        case fs::fs_err::not_dir:       return status::not_a_directory;
+        case fs::fs_err::is_dir:        return status::file_is_a_directory;
+        case fs::fs_err::not_empty:     return status::directory_not_empty;
+        case fs::fs_err::access:        return status::access_denied;
+        case fs::fs_err::sharing:       return status::sharing_violation;
+        case fs::fs_err::lock_conflict: return status::file_lock_conflict;
+        case fs::fs_err::name_invalid:
+        case fs::fs_err::too_long:      return status::object_name_invalid;
+        case fs::fs_err::no_space:
+        case fs::fs_err::quota:         return status::disk_full;
+        case fs::fs_err::stale:         return status::file_closed;
+        case fs::fs_err::read_only:     return status::media_write_protected;
+        case fs::fs_err::not_supported: return status::not_supported;
+        case fs::fs_err::cross_share:   return status::not_same_device;
+        case fs::fs_err::busy:          return status::insufficient_resources;
+        default:                        return status::access_denied;
+    }
+}
+
+file_basics connection::basics_of(const fs::node& n) const
+{
+    file_basics b;
+    const uint64_t t = fs::filetime_of_ms(n.mtime_ms);
+    b.creation = b.last_access = b.last_write = b.change = t;
+    b.end_of_file = n.directory ? 0 : n.size;
+    b.allocation  = n.directory ? 0 : (n.size + 4095) & ~uint64_t{4095};
+    b.attributes  = n.directory ? attr_directory : attr_archive;
+    return b;
+}
+
+info_entry connection::entry_of(const open& o) const
+{
+    info_entry e;
+    e.name      = std::string(fs::leaf(o.key));
+    e.basics    = basics_of(o.n);
+    if (o.staging && !o.directory)
+    {
+        e.basics.end_of_file = o.staging->size();
+        e.basics.allocation  = (e.basics.end_of_file + 4095) & ~uint64_t{4095};
+    }
+    e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id;
+    e.directory      = o.directory;
+    e.delete_pending = o.delete_on_close;
+    e.access         = o.writable ? access_all : access_read;
+    return e;
+}
+
+connection::open* connection::open_of(uint64_t vid)
+{
+    const auto it = m_opens.find(vid);
+    return it == m_opens.end() ? nullptr : &it->second;
+}
+
+const fs::share* connection::share_of(const open& o)
+{
+    const auto s = m_sessions.find(o.session);
+    if (s == m_sessions.end())
+        return nullptr;
+    const auto t = s->second.trees.find(o.tree);
+    return t == s->second.trees.end() ? nullptr : &t->second.share;
+}
+
+fs::who connection::who_of(const open& o)
+{
+    const auto s = m_sessions.find(o.session);
+    return s == m_sessions.end() ? fs::who{} : s->second.who;
+}
+
+connection::open* connection::find_open(const std::shared_ptr<work>& w, const file_id& id, uint64_t session_id,
+                                        uint32_t tree_id)
+{
+    const file_id want = id == related_id ? w->last_id : id;
+    open* o = open_of(want.volatile_id);
+    if (!o || o->id.persistent != want.persistent || o->session != session_id || o->tree != tree_id)
+        return nullptr;
+    return o;
+}
+
+// ─── Frames ─────────────────────────────────────────────────────────────────
+
+void connection::take(std::string frame)
+{
+    auto w = std::make_shared<work>();
+    m_busy = true;
+    // A sealed frame is opened with the key of the session it names, and its answer is sealed for it.
+    uint64_t sid = 0;
+    if (transform_session(frame, sid))
+    {
+        const auto s = m_sessions.find(sid);
+        std::string plain;
+        if (s == m_sessions.end() || !s->second.valid || !open_message(m_cipher ? m_cipher : cipher_aes128_ccm,
+                                                                         s->second.keys.decrypt, frame, plain))
+        {
+            // A frame that cannot be opened cannot be answered; the connection is over.
+            m_busy = false;
+            m_send({});
+            return;
+        }
+        w->sealed = true;
+        w->sealed_session = sid;
+        w->frame = std::move(plain);
+    }
+    else
+        w->frame = std::move(frame);
+    if (const smb1_offer o = smb1_negotiate(w->frame); o != smb1_offer::none && !m_negotiated)
+    {
+        do_smb1_negotiate(o == smb1_offer::smb2_any, [this, w](uint32_t, std::string msg)
+        {
+            w->answers.push_back(std::move(msg));
+            finish(w);
+        });
+        return;
+    }
+    if (!split_compound(w->frame, w->parts) || w->parts.empty())
+    {
+        m_busy = false;
+        m_send({});
+        return;
+    }
+    next(w);
+}
+
+void connection::next(const std::shared_ptr<work>& w)
+{
+    if (w->at == w->parts.size())
+    {
+        finish(w);
+        return;
+    }
+    const std::string_view msg = w->parts[w->at];
+    header h;
+    if (!parse_header(msg, h))
+    {
+        finish(w);
+        return;
+    }
+    // A related message takes the session and tree its predecessor named.
+    if (h.flags & flag_related)
+    {
+        if (!h.session_id || h.session_id == ~uint64_t{0})
+            h.session_id = w->last_session;
+        if (!h.tree_id || h.tree_id == ~uint32_t{0})
+            h.tree_id = w->last_tree;
+    }
+    w->last_session = h.session_id;
+    w->last_tree    = h.tree_id;
+    auto alive = m_alive;
+    dispatch(w, h, msg, [this, alive, w, h](uint32_t status, std::string body)
+    {
+        if (!*alive)
+            return;
+        answer(w, h, status, std::move(body));
+        ++w->at;
+        next(w);
+    });
+}
+
+void connection::answer(const std::shared_ptr<work>& w, const header& req, uint32_t status, std::string body)
+{
+    // CANCEL has no answer.
+    if (req.command == static_cast<uint16_t>(cmd::cancel))
+        return;
+    header h;
+    h.command       = req.command;
+    h.status        = status;
+    h.flags         = flag_response | (req.flags & flag_related);
+    h.message_id    = req.message_id;
+    h.process_id    = req.process_id;
+    h.tree_id       = req.tree_id;
+    h.session_id    = req.session_id;
+    h.credit_charge = req.credit_charge;
+    h.credits       = static_cast<uint16_t>(std::clamp<uint16_t>(req.credits, 1, credits_max));
+    if (w->made_session)
+    {
+        h.session_id = w->last_session = w->made_session;
+        w->made_session = 0;
+    }
+    if (w->made_tree)
+    {
+        h.tree_id = w->last_tree = w->made_tree;
+        w->made_tree = 0;
+    }
+    std::string msg;
+    write_header(msg, h);
+    msg += body.empty() ? build_error() : body;
+    w->answers.push_back(std::move(msg));
+}
+
+void connection::finish(const std::shared_ptr<work>& w)
+{
+    // The answers as one compound, each 8-byte aligned before the next and signed where its session signs.
+    std::string frame;
+    for (size_t i = 0; i < w->answers.size(); ++i)
+    {
+        std::string& m = w->answers[i];
+        if (i + 1 < w->answers.size())
+        {
+            while (m.size() % 8)
+                m += '\0';
+            const uint32_t next = static_cast<uint32_t>(m.size());
+            for (int k = 0; k < 4; ++k)
+                m[20 + static_cast<size_t>(k)] = static_cast<char>((next >> (8 * k)) & 0xff);
+        }
+        header h;
+        const bool parsed = parse_header(m, h);
+        if (parsed && h.session_id)
+        {
+            const auto s = m_sessions.find(h.session_id);
+            // 3.1.1's sessions hash every SESSION_SETUP answer short of the last into their keys.
+            if (s != m_sessions.end() && h.command == static_cast<uint16_t>(cmd::session_setup) &&
+                h.status == status::more_processing_required && m_dialect == dialect_311)
+                s->second.preauth = preauth_next(s->second.preauth, m);
+            if (s != m_sessions.end() && s->second.valid && !s->second.guest && !w->sealed)
+                sign(m_dialect, m_signing, s->second.keys.signing, m);
+        }
+        if (parsed && h.command == static_cast<uint16_t>(cmd::negotiate) && m_dialect == dialect_311 && !m_preauth.empty())
+            m_preauth = preauth_next(m_preauth, m);
+        frame += m;
+    }
+    w->answers.clear();
+    if (w->sealed)
+    {
+        const auto s = m_sessions.find(w->sealed_session);
+        if (s != m_sessions.end())
+            frame = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
+                                 w->sealed_session, frame);
+    }
+    std::string out;
+    write_frame_length(out, frame.size());
+    out += frame;
+    m_busy = false;
+    m_send(std::move(out));
+    if (m_idle)
+        m_idle();
+}
+
+void connection::closing()
+{
+    for (auto& [vid, o] : m_opens)
+        if (o.dirty && o.staging)
+            o.staging->commit([](fs::fs_err) {});
+    m_opens.clear();
+    m_sessions.clear();
+}
+
+// ─── Dispatch ───────────────────────────────────────────────────────────────
+
+void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r)
+{
+    const auto c = static_cast<cmd>(h.command);
+    if (c == cmd::negotiate)
+    {
+        do_negotiate(msg, std::move(r));
+        return;
+    }
+    if (!m_negotiated)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (c == cmd::session_setup)
+    {
+        do_session_setup(w, h, msg, std::move(r));
+        return;
+    }
+    if (c == cmd::echo)
+    {
+        r(status::success, build_empty());
+        return;
+    }
+    if (c == cmd::cancel)
+    {
+        r(status::success, {});
+        return;
+    }
+    const auto s = m_sessions.find(h.session_id);
+    if (s == m_sessions.end() || !s->second.valid)
+    {
+        r(status::user_session_deleted, {});
+        return;
+    }
+    session& se = s->second;
+    // A session that signs takes nothing unsigned, and one that seals nothing unsealed.
+    if (se.encrypt && !w->sealed)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    if (!w->sealed && !se.guest && !signature_holds(m_dialect, m_signing, se.keys.signing, msg))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    if (c == cmd::logoff)
+    {
+        const uint64_t sid = se.id;
+        std::erase_if(m_opens, [sid](const auto& p) { return p.second.session == sid; });
+        // The answer is signed with the session's key, so the session goes once it is made.
+        r(status::success, build_empty());
+        m_sessions.erase(sid);
+        return;
+    }
+    if (c == cmd::tree_connect)
+    {
+        do_tree_connect(w, se.id, msg, std::move(r));
+        return;
+    }
+    const auto t = se.trees.find(h.tree_id);
+    if (t == se.trees.end())
+    {
+        r(status::network_name_deleted, {});
+        return;
+    }
+    if (c == cmd::tree_disconnect)
+    {
+        const uint64_t sid = se.id;
+        const uint32_t tid = h.tree_id;
+        std::erase_if(m_opens, [sid, tid](const auto& p) { return p.second.session == sid && p.second.tree == tid; });
+        se.trees.erase(t);
+        r(status::success, build_empty());
+        return;
+    }
+    if (c == cmd::create)
+    {
+        do_create(w, se.id, h.tree_id, msg, std::move(r));
+        return;
+    }
+    if (c == cmd::ioctl)
+    {
+        ioctl_req q;
+        if (!parse_ioctl(msg, q))
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        do_ioctl(q.id == file_id{~uint64_t{0}, ~uint64_t{0}} && !(h.flags & flag_related)
+                     ? nullptr : find_open(w, q.id, se.id, h.tree_id), msg, std::move(r));
+        return;
+    }
+    if (c == cmd::change_notify || c == cmd::oplock_break)
+    {
+        r(status::not_supported, {});
+        return;
+    }
+    // Every other command names an open file by its id, at the same place behind the StructureSize.
+    file_id id;
+    const size_t at = c == cmd::read || c == cmd::write ? 16 : c == cmd::query_info ? 24 : c == cmd::set_info ? 16 : 8;
+    if (msg.size() < header_size + at + 16)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    std::memcpy(&id.persistent, msg.data() + header_size + at, 8);
+    std::memcpy(&id.volatile_id, msg.data() + header_size + at + 8, 8);
+    open* o = find_open(w, id, se.id, h.tree_id);
+    if (!o)
+    {
+        r(status::file_closed, {});
+        return;
+    }
+    w->last_id = o->id;
+    const uint64_t vid = o->id.volatile_id;
+    switch (c)
+    {
+        case cmd::close:           do_close(vid, msg, std::move(r)); return;
+        case cmd::read:            do_read(vid, msg, std::move(r)); return;
+        case cmd::write:           do_write(vid, msg, std::move(r)); return;
+        case cmd::flush:           do_flush(vid, std::move(r)); return;
+        case cmd::query_directory: do_query_directory(vid, msg, std::move(r)); return;
+        case cmd::query_info:      do_query_info(vid, msg, std::move(r)); return;
+        case cmd::set_info:        do_set_info(vid, msg, std::move(r)); return;
+        // Byte-range locks are granted and not yet held against other clients.
+        case cmd::lock:            r(status::success, build_empty()); return;
+        default:                   r(status::not_supported, {}); return;
+    }
+}
+
+// ─── NEGOTIATE and SESSION_SETUP ────────────────────────────────────────────
+
+void connection::do_smb1_negotiate(bool any, reply r)
+{
+    negotiate_resp a;
+    a.dialect       = any ? dialect_wildcard : dialect_202;
+    a.server_guid   = m_cfg.guid;
+    a.security_mode = security_signing_enabled | security_signing_required;
+    a.capabilities  = cap_large_mtu;
+    a.system_time   = m_now();
+    a.security_blob = spnego::server_init({spnego::oid_ntlmssp});
+    header h;
+    h.command = static_cast<uint16_t>(cmd::negotiate);
+    h.flags   = flag_response;
+    h.credits = 1;
+    std::string msg;
+    write_header(msg, h);
+    msg += build_negotiate(a);
+    if (!any)
+    {
+        m_dialect    = dialect_202;
+        m_negotiated = true;
+    }
+    r(status::success, std::move(msg));
+}
+
+void connection::do_negotiate(std::string_view msg, reply r)
+{
+    negotiate_req q;
+    if (m_negotiated || !parse_negotiate(msg, q))
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    const uint16_t d = choose_dialect(q);
+    if (!d)
+    {
+        r(status::not_supported, {});
+        return;
+    }
+    m_dialect       = d;
+    m_offer         = q;
+    m_negotiated    = true;
+    m_security_mode = security_signing_enabled | security_signing_required;
+    negotiate_resp a;
+    a.dialect       = d;
+    a.security_mode = m_security_mode;
+    a.server_guid   = m_cfg.guid;
+    a.capabilities  = cap_large_mtu | (d >= dialect_210 ? cap_leasing : 0);
+    a.system_time   = m_now();
+    a.security_blob = spnego::server_init({spnego::oid_ntlmssp});
+    if (d >= dialect_300 && m_cfg.encrypt && (d == dialect_311 || (q.capabilities & cap_encryption)))
+        a.capabilities |= d == dialect_311 ? 0 : cap_encryption;
+    if (d == dialect_311)
+    {
+        m_cipher  = m_cfg.encrypt ? choose_cipher(q) : 0;
+        m_signing = choose_signing(q);
+        a.cipher  = m_cipher;
+        a.signing = m_signing;
+        a.has_signing = !q.signing.empty();
+        a.salt    = random_bytes(32);
+        m_preauth = preauth_next(preauth_start(), msg);
+    }
+    else if (d >= dialect_300)
+        m_cipher = (q.capabilities & cap_encryption) && m_cfg.encrypt ? cipher_aes128_ccm : 0;
+    m_capabilities = a.capabilities;
+    r(status::success, build_negotiate(a));
+}
+
+void connection::do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r)
+{
+    session_setup_req q;
+    if (!parse_session_setup(msg, q) || (q.flags & setup_binding))
+    {
+        r(q.flags & setup_binding ? status::request_not_accepted : status::invalid_parameter, {});
+        return;
+    }
+    spnego::client_token tok;
+    std::string ntlm_msg;
+    bool wrapped = true;
+    if (std::string_view(q.blob).starts_with(std::string_view("NTLMSSP\0", 8)))
+    {
+        wrapped = false;
+        ntlm_msg.assign(q.blob);
+    }
+    else if (spnego::parse_client(q.blob, tok))
+        ntlm_msg = tok.mech_token;
+    else
+    {
+        r(status::logon_failure, {});
+        return;
+    }
+    const auto wrap = [wrapped](spnego::neg_state st, std::string_view mech, std::string_view token)
+    {
+        return wrapped ? spnego::server_resp(st, mech, token) : std::string(token);
+    };
+    uint32_t flags = 0;
+    if (ntlm::parse_negotiate(ntlm_msg, flags))
+    {
+        // A new session, which the CHALLENGE answers.
+        session s;
+        s.id = m_next_session++;
+        s.preauth = m_preauth;
+        if (m_dialect == dialect_311)
+            s.preauth = preauth_next(s.preauth, msg);
+        s.server_challenge = random_bytes(8);
+        s.ntlm_negotiate = ntlm_msg;
+        ntlm::target t{m_cfg.netbios_domain, m_cfg.netbios_name, m_cfg.dns_name, m_cfg.dns_name};
+        s.ntlm_challenge = ntlm::make_challenge(flags, s.server_challenge, t, m_now());
+        s.who.address  = m_peer;
+        s.who.protocol = "smb";
+        const uint64_t sid = s.id;
+        const std::string challenge = s.ntlm_challenge;
+        m_sessions.emplace(sid, std::move(s));
+        w->made_session = sid;
+        r(status::more_processing_required,
+          build_session_setup(0, wrap(spnego::neg_state::accept_incomplete, spnego::oid_ntlmssp, challenge)));
+        return;
+    }
+    const auto it = m_sessions.find(h.session_id);
+    ntlm::authenticate a;
+    if (it == m_sessions.end() || it->second.valid || !ntlm::parse_authenticate(ntlm_msg, a))
+    {
+        if (it != m_sessions.end() && !it->second.valid)
+            m_sessions.erase(it);
+        r(status::logon_failure, {});
+        return;
+    }
+    session& s = it->second;
+    if (m_dialect == dialect_311)
+        s.preauth = preauth_next(s.preauth, msg);
+    bool ok = false;
+    if (a.anonymous())
+    {
+        ok      = m_cfg.guests;
+        s.guest = true;
+    }
+    else
+    {
+        const std::string nt = m_store.nt_hash(a.user);
+        std::string key;
+        ok = !nt.empty() && ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), s.server_challenge, key) &&
+             ntlm::mic_holds(a, key, s.ntlm_negotiate, s.ntlm_challenge, ntlm_msg);
+        s.key = key;
+        s.who.user = a.user;
+    }
+    if (!ok)
+    {
+        m_sessions.erase(it);
+        r(status::logon_failure, {});
+        return;
+    }
+    s.valid = true;
+    s.who.guest = s.guest;
+    uint16_t session_flags = 0;
+    if (s.guest)
+        session_flags |= session_guest;
+    else
+    {
+        s.keys = derive_keys(m_dialect, s.key, s.preauth, m_cipher);
+        s.encrypt = m_cfg.encrypt && m_cipher != 0 && m_dialect >= dialect_300;
+        if (s.encrypt)
+            session_flags |= session_encrypt;
+    }
+    if (m_cfg.encrypt_required && !s.encrypt)
+    {
+        m_sessions.erase(it);
+        r(status::access_denied, {});
+        return;
+    }
+    r(status::success, build_session_setup(session_flags, wrap(spnego::neg_state::accept_completed, {}, {})));
+}
+
+// ─── Trees and opens ────────────────────────────────────────────────────────
+
+void connection::do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, std::string_view msg, reply r)
+{
+    tree_connect_req q;
+    session* s = &m_sessions.at(sid);
+    if (!parse_tree_connect(msg, q))
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    const std::string name = share_name(q.path);
+    tree t;
+    t.id = m_next_tree++;
+    if (same_name(name, "IPC$"))
+        t.ipc = true;
+    else
+    {
+        bool found = false;
+        for (fs::share& sh : m_store.shares(s->who))
+            if (same_name(sh.name, name) && (!s->guest || sh.guest_ok))
+            {
+                t.share = std::move(sh);
+                found = true;
+                break;
+            }
+        if (!found)
+        {
+            r(status::bad_network_name, {});
+            return;
+        }
+    }
+    const bool ro = t.ipc || t.share.read_only || s->guest;
+    const uint32_t id = t.id;
+    const bool ipc = t.ipc;
+    s->trees.emplace(id, std::move(t));
+    w->made_tree = id;
+    r(status::success, build_tree_connect(ipc ? share_pipe : share_disk, s->encrypt ? shareflag_encrypt : 0, 0,
+                                          ro ? access_read : access_all));
+}
+
+void connection::do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, std::string_view msg, reply r)
+{
+    create_req q;
+    if (!parse_create(msg, q))
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    session& s = m_sessions.at(sid);
+    tree& t = s.trees.at(tid);
+    if (t.ipc)
+    {
+        r(status::object_name_not_found, {});
+        return;
+    }
+    const bool want_dir = q.options & opt_directory;
+    std::string key;
+    if (const fs::fs_err e = fs::path_to_key(q.name, '\\', t.share.prefix, false, key); e != fs::fs_err::ok)
+    {
+        r(status_of(e), {});
+        return;
+    }
+    const bool writes = q.desired_access & access_writes;
+    const bool ro = t.share.read_only || s.guest;
+    if (ro && writes)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    const fs::share share = t.share;
+    const fs::who who = s.who;
+    auto alive = m_alive;
+    m_store.stat(who, share, key, [this, alive, w, q, key, sid, tid, share, who, want_dir, writes, ro, r](fs::node n) mutable
+    {
+        if (!*alive)
+            return;
+        const bool root = key == share.prefix;
+        if (root)
+        {
+            n.err = fs::fs_err::ok;
+            n.directory = true;
+        }
+        const bool exists = n.err == fs::fs_err::ok;
+        if (n.err != fs::fs_err::ok && n.err != fs::fs_err::not_found)
+        {
+            r(status_of(n.err), {});
+            return;
+        }
+        if (exists && n.directory && (q.options & opt_non_directory))
+        {
+            r(status::file_is_a_directory, {});
+            return;
+        }
+        if (exists && !n.directory && want_dir)
+        {
+            r(status::not_a_directory, {});
+            return;
+        }
+        uint32_t action = action_opened;
+        bool fresh = false;
+        switch (q.disposition)
+        {
+            case disp_open:
+                if (!exists)
+                {
+                    r(status::object_name_not_found, {});
+                    return;
+                }
+                break;
+            case disp_create:
+                if (exists)
+                {
+                    r(status::object_name_collision, {});
+                    return;
+                }
+                action = action_created;
+                fresh = true;
+                break;
+            case disp_open_if:
+                if (!exists)
+                {
+                    action = action_created;
+                    fresh = true;
+                }
+                break;
+            case disp_overwrite:
+                if (!exists)
+                {
+                    r(status::object_name_not_found, {});
+                    return;
+                }
+                action = action_overwritten;
+                fresh = true;
+                break;
+            case disp_overwrite_if:
+            case disp_supersede:
+                action = exists ? (q.disposition == disp_supersede ? action_superseded : action_overwritten)
+                                : action_created;
+                fresh = true;
+                break;
+            default:
+                r(status::invalid_parameter, {});
+                return;
+        }
+        if (fresh && exists && n.directory)
+        {
+            r(status::file_is_a_directory, {});
+            return;
+        }
+        // A share that is read only makes nothing, whatever the disposition asked.
+        if (ro && fresh)
+        {
+            r(status::access_denied, {});
+            return;
+        }
+        const auto opened = [this, w, q, key, sid, tid, action, writes, ro, r](fs::node n2, bool fresh2, bool dir)
+        {
+            open o;
+            o.id = {m_next_open, m_next_open};
+            ++m_next_open;
+            o.session = sid;
+            o.tree = tid;
+            o.key = dir && !key.empty() && key.back() != '/' ? key + "/" : key;
+            o.directory = dir;
+            o.writable = writes || fresh2;
+            o.delete_on_close = q.options & opt_delete_on_close;
+            o.fresh = fresh2 && !dir;
+            o.dirty = o.fresh;
+            o.n = n2;
+            create_resp a;
+            a.action = action;
+            a.basics = basics_of(n2);
+            a.id = o.id;
+            for (const create_context& c : q.contexts)
+            {
+                if (c.name == "MxAc")
+                {
+                    std::string d;
+                    put32(d, 0);
+                    put32(d, ro ? access_read : access_all);
+                    a.contexts.emplace_back("MxAc", d);
+                }
+                else if (c.name == "QFid")
+                {
+                    std::string d;
+                    put64(d, n2.file_id ? n2.file_id : o.id.volatile_id);
+                    d.append(24, '\0');
+                    a.contexts.emplace_back("QFid", d);
+                }
+            }
+            w->last_id = o.id;
+            const uint64_t vid = o.id.volatile_id;
+            m_opens.emplace(vid, std::move(o));
+            r(status::success, build_create(a));
+        };
+        if (!fresh || !want_dir)
+        {
+            if (!exists)
+            {
+                fs::node made;
+                made.err = fs::fs_err::ok;
+                made.mtime_ms = static_cast<int64_t>(fs::ms_of_filetime(m_now()));
+                opened(made, true, false);
+            }
+            else
+                opened(n, fresh, n.directory);
+            return;
+        }
+        // A new folder is its marker, made before the answer.
+        m_store.make_folder(who, share, key + "/", [this, alive, opened, r](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok)
+            {
+                r(status_of(e), {});
+                return;
+            }
+            fs::node made;
+            made.err = fs::fs_err::ok;
+            made.directory = true;
+            made.mtime_ms = static_cast<int64_t>(fs::ms_of_filetime(m_now()));
+            opened(made, true, true);
+        });
+    });
+}
+
+void connection::staged(uint64_t vid, std::function<void(uint32_t)> then)
+{
+    open* o = open_of(vid);
+    if (!o)
+    {
+        then(status::file_closed);
+        return;
+    }
+    if (o->staging)
+    {
+        then(status::success);
+        return;
+    }
+    const fs::share* sh = share_of(*o);
+    if (!sh)
+    {
+        then(status::file_closed);
+        return;
+    }
+    auto alive = m_alive;
+    m_store.stage(who_of(*o), *sh, o->key, !o->fresh, [this, alive, vid, then](fs::fs_err e, std::shared_ptr<fs::staging> st)
+    {
+        if (!*alive)
+            return;
+        open* p = open_of(vid);
+        if (!p)
+        {
+            then(status::file_closed);
+            return;
+        }
+        if (e != fs::fs_err::ok || !st)
+        {
+            then(status_of(e == fs::fs_err::ok ? fs::fs_err::io : e));
+            return;
+        }
+        p->staging = std::move(st);
+        then(status::success);
+    });
+}
+
+void connection::commit(uint64_t vid, std::function<void(uint32_t)> then)
+{
+    open* o = open_of(vid);
+    if (!o || o->directory || !o->dirty)
+    {
+        then(status::success);
+        return;
+    }
+    // A file made and never written is committed empty.
+    staged(vid, [this, vid, then](uint32_t st)
+    {
+        open* p = open_of(vid);
+        if (st != status::success || !p)
+        {
+            then(st);
+            return;
+        }
+        auto alive = m_alive;
+        p->staging->commit([this, alive, vid, then](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            if (open* q = open_of(vid); q && e == fs::fs_err::ok)
+            {
+                q->dirty = false;
+                q->fresh = false;
+                q->n.size = q->staging->size();
+                q->n.err = fs::fs_err::ok;
+            }
+            then(status_of(e));
+        });
+    });
+}
+
+void connection::do_close(uint64_t vid, std::string_view msg, reply r)
+{
+    close_req q;
+    if (!parse_close(msg, q))
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    auto alive = m_alive;
+    commit(vid, [this, alive, vid, q, r](uint32_t st)
+    {
+        if (!*alive)
+            return;
+        open* o = open_of(vid);
+        if (!o)
+        {
+            r(status::file_closed, {});
+            return;
+        }
+        const file_basics b = entry_of(*o).basics;
+        const auto done = [this, vid, q, b, r](uint32_t st2)
+        {
+            m_opens.erase(vid);
+            r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});
+        };
+        if (st != status::success || !o->delete_on_close)
+        {
+            done(st);
+            return;
+        }
+        const fs::share* sh = share_of(*o);
+        if (!sh)
+        {
+            done(status::file_closed);
+            return;
+        }
+        m_store.remove(who_of(*o), *sh, o->key, false, [this, alive, done](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            done(status_of(e));
+        });
+    });
+}
+
+void connection::do_read(uint64_t vid, std::string_view msg, reply r)
+{
+    read_req q;
+    open* o = open_of(vid);
+    if (!parse_read(msg, q) || !o)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (o->directory)
+    {
+        r(status::invalid_device_request, {});
+        return;
+    }
+    if (q.length > max_io)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    const uint64_t size = o->staging ? o->staging->size() : o->n.size;
+    if (q.offset >= size && (q.length > 0 || q.offset > size))
+    {
+        r(status::end_of_file, {});
+        return;
+    }
+    auto alive = m_alive;
+    const auto give = [this, alive, q, r](fs::fs_err e, std::string data)
+    {
+        if (!*alive)
+            return;
+        if (e != fs::fs_err::ok)
+        {
+            r(status_of(e), {});
+            return;
+        }
+        if (data.size() < q.minimum)
+        {
+            r(status::end_of_file, {});
+            return;
+        }
+        std::string body = build_read_head(static_cast<uint32_t>(data.size()));
+        body += data;
+        r(status::success, std::move(body));
+    };
+    if (o->staging)
+    {
+        o->staging->read(q.offset, q.length, give);
+        return;
+    }
+    const fs::share* sh = share_of(*o);
+    if (!sh)
+    {
+        r(status::file_closed, {});
+        return;
+    }
+    m_store.read(who_of(*o), *sh, o->key, q.offset, q.length, give);
+}
+
+void connection::do_write(uint64_t vid, std::string_view msg, reply r)
+{
+    write_req q;
+    open* o = open_of(vid);
+    if (!parse_write(msg, q) || !o)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (o->directory || !o->writable)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    const std::string data(q.data);
+    auto alive = m_alive;
+    staged(vid, [this, alive, vid, q, data, r](uint32_t st)
+    {
+        if (!*alive)
+            return;
+        open* p = open_of(vid);
+        if (st != status::success || !p)
+        {
+            r(p ? st : status::file_closed, {});
+            return;
+        }
+        p->dirty = true;
+        p->staging->write(q.offset, data, [alive, n = data.size(), r](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            r(e == fs::fs_err::ok ? status::success : status::disk_full,
+              e == fs::fs_err::ok ? build_write(static_cast<uint32_t>(n)) : std::string{});
+        });
+    });
+}
+
+void connection::do_flush(uint64_t vid, reply r)
+{
+    auto alive = m_alive;
+    commit(vid, [alive, r](uint32_t st)
+    {
+        if (*alive)
+            r(st, st == status::success ? build_empty() : std::string{});
+    });
+}
+
+// ─── Listings and information ───────────────────────────────────────────────
+
+void connection::do_query_directory(uint64_t vid, std::string_view msg, reply r)
+{
+    query_directory_req q;
+    open* o = open_of(vid);
+    if (!parse_query_directory(msg, q) || !o)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (!o->directory)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (!listing_class(q.info_class))
+    {
+        r(status::invalid_info_class, {});
+        return;
+    }
+    bool first = false;
+    if ((q.flags & (dir_restart | dir_reopen)) || !o->listing_started || q.pattern != o->pattern)
+    {
+        o->listing_started = true;
+        o->listed.clear();
+        o->listed_at = 0;
+        o->list_after.clear();
+        o->listing_more = true;
+        o->pattern = q.pattern;
+        first = true;
+        // A folder lists itself and its parent first, as NTFS does.
+        for (const char* dot : {".", ".."})
+            if (fs::dos_match(q.pattern, dot))
+            {
+                fs::entry e;
+                e.name = dot;
+                e.n.err = fs::fs_err::ok;
+                e.n.directory = true;
+                e.n.mtime_ms = o->n.mtime_ms;
+                o->listed.push_back(std::move(e));
+            }
+    }
+    fill_listing(vid, q, {}, 0, first, std::move(r));
+}
+
+void connection::fill_listing(uint64_t vid, query_directory_req q, std::string out, size_t last, bool first, reply r)
+{
+    open* o = open_of(vid);
+    if (!o)
+    {
+        r(status::file_closed, {});
+        return;
+    }
+    const uint32_t max = std::min<uint32_t>(q.output_length, static_cast<uint32_t>(max_io));
+    while (o->listed_at < o->listed.size())
+    {
+        const fs::entry& e = o->listed[o->listed_at];
+        if (!fs::dos_match(o->pattern, e.name))
+        {
+            ++o->listed_at;
+            continue;
+        }
+        info_entry ie;
+        ie.name = e.name;
+        ie.basics = basics_of(e.n);
+        ie.directory = e.n.directory;
+        ie.file_id = e.n.file_id ? e.n.file_id : std::hash<std::string>{}(o->key + e.name);
+        if (!append_entry(out, last, q.info_class, ie, max))
+        {
+            if (out.empty())
+            {
+                r(status::buffer_overflow, {});
+                return;
+            }
+            r(status::success, build_buffer_resp(out));
+            return;
+        }
+        ++o->listed_at;
+        if (q.flags & dir_single)
+        {
+            r(status::success, build_buffer_resp(out));
+            return;
+        }
+    }
+    if (!o->listing_more)
+    {
+        if (out.empty())
+            r(first ? status::no_such_file : status::no_more_files, {});
+        else
+            r(status::success, build_buffer_resp(out));
+        return;
+    }
+    // The next page of the store's names.
+    const fs::share* sh = share_of(*o);
+    if (!sh)
+    {
+        r(status::file_closed, {});
+        return;
+    }
+    auto alive = m_alive;
+    m_store.list(who_of(*o), *sh, o->key, o->list_after, list_page,
+                 [this, alive, vid, q, out = std::move(out), last, first, r](fs::fs_err e, std::vector<fs::entry> page,
+                                                                            bool more) mutable
+    {
+        if (!*alive)
+            return;
+        open* p = open_of(vid);
+        if (!p)
+        {
+            r(status::file_closed, {});
+            return;
+        }
+        if (e != fs::fs_err::ok)
+        {
+            r(status_of(e), {});
+            return;
+        }
+        p->listed.erase(p->listed.begin(), p->listed.begin() + static_cast<std::ptrdiff_t>(p->listed_at));
+        p->listed_at = 0;
+        if (!page.empty())
+            p->list_after = page.back().name;
+        for (fs::entry& x : page)
+            p->listed.push_back(std::move(x));
+        p->listing_more = more;
+        fill_listing(vid, q, std::move(out), last, first && p->listed.empty() && !more, r);
+    });
+}
+
+void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
+{
+    query_info_req q;
+    open* o = open_of(vid);
+    if (!parse_query_info(msg, q) || !o)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    const auto give = [q, r](std::string data)
+    {
+        if (data.empty())
+        {
+            r(status::invalid_info_class, {});
+            return;
+        }
+        if (data.size() > q.output_length)
+        {
+            data.resize(q.output_length);
+            r(status::buffer_overflow, build_buffer_resp(data));
+            return;
+        }
+        r(status::success, build_buffer_resp(data));
+    };
+    if (q.type == info_file)
+    {
+        // The name from the share's root, '\' between names and before the first.
+        const fs::share* sh = share_of(*o);
+        std::string rel = o->key.substr(sh ? std::min(sh->prefix.size(), o->key.size()) : 0);
+        if (!rel.empty() && rel.back() == '/')
+            rel.pop_back();
+        std::replace(rel.begin(), rel.end(), '/', '\\');
+        give(file_info(q.info_class, entry_of(*o), "\\" + rel));
+        return;
+    }
+    if (q.type == info_filesystem)
+    {
+        const fs::share* sh = share_of(*o);
+        if (!sh)
+        {
+            r(status::file_closed, {});
+            return;
+        }
+        const std::string label = sh->name;
+        auto alive = m_alive;
+        m_store.space(who_of(*o), *sh, [this, alive, q, label, give](uint64_t total, uint64_t free)
+        {
+            if (!*alive)
+                return;
+            volume v;
+            v.label = label;
+            v.serial = static_cast<uint32_t>(std::hash<std::string>{}(label));
+            v.created = m_cfg.start_time;
+            // An unbounded share says 1 TiB, half of it free, as no client takes "unlimited".
+            v.total_units = (total ? total : (1ull << 40)) / 4096;
+            v.free_units = v.caller_free_units = (total ? free : (1ull << 39)) / 4096;
+            give(fs_info(q.info_class, v));
+        });
+        return;
+    }
+    r(status::not_supported, {});
+}
+
+void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
+{
+    set_info_req q;
+    open* o = open_of(vid);
+    if (!parse_set_info(msg, q) || !o)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (q.type != info_file)
+    {
+        r(status::success, build_set_info());
+        return;
+    }
+    auto alive = m_alive;
+    switch (q.info_class)
+    {
+        // Times and attributes the store does not keep yet are taken as set, as clients that stamp them expect.
+        case fi_basic:
+        case fi_allocation:
+            r(status::success, build_set_info());
+            return;
+        case fi_end_of_file:
+        {
+            if (q.buffer.size() < 8 || !o->writable || o->directory)
+            {
+                r(q.buffer.size() < 8 ? status::info_length_mismatch : status::access_denied, {});
+                return;
+            }
+            const uint64_t size = static_cast<uint64_t>(le32(q.buffer, 0)) | static_cast<uint64_t>(le32(q.buffer, 4)) << 32;
+            staged(vid, [this, alive, vid, size, r](uint32_t st)
+            {
+                if (!*alive)
+                    return;
+                open* p = open_of(vid);
+                if (st != status::success || !p)
+                {
+                    r(p ? st : status::file_closed, {});
+                    return;
+                }
+                p->dirty = true;
+                p->staging->truncate(size, [alive, r](fs::fs_err e)
+                {
+                    if (*alive)
+                        r(e == fs::fs_err::ok ? status::success : status::disk_full,
+                          e == fs::fs_err::ok ? build_set_info() : std::string{});
+                });
+            });
+            return;
+        }
+        case fi_disposition:
+        case fi_disposition_ex:
+        {
+            if (q.buffer.empty())
+            {
+                r(status::info_length_mismatch, {});
+                return;
+            }
+            const bool del = q.info_class == fi_disposition ? q.buffer[0] != 0 : (static_cast<uint8_t>(q.buffer[0]) & 1);
+            if (del && !o->writable)
+            {
+                r(status::access_denied, {});
+                return;
+            }
+            if (!del || !o->directory)
+            {
+                o->delete_on_close = del;
+                r(status::success, build_set_info());
+                return;
+            }
+            // A folder is removed on close only empty, which is said now as Windows says it.
+            const fs::share* sh = share_of(*o);
+            if (!sh)
+            {
+                r(status::file_closed, {});
+                return;
+            }
+            m_store.list(who_of(*o), *sh, o->key, {}, 1, [this, alive, vid, r](fs::fs_err e, std::vector<fs::entry> page, bool)
+            {
+                if (!*alive)
+                    return;
+                open* p = open_of(vid);
+                if (!p || e != fs::fs_err::ok)
+                {
+                    r(p ? status_of(e) : status::file_closed, {});
+                    return;
+                }
+                if (!page.empty())
+                {
+                    r(status::directory_not_empty, {});
+                    return;
+                }
+                p->delete_on_close = true;
+                r(status::success, build_set_info());
+            });
+            return;
+        }
+        case fi_rename:
+        {
+            // ReplaceIfExists, seven reserved bytes, RootDirectory, FileNameLength, FileName from the share's root.
+            if (q.buffer.size() < 20)
+            {
+                r(status::info_length_mismatch, {});
+                return;
+            }
+            const bool replace = q.buffer[0] != 0;
+            const uint32_t len = le32(q.buffer, 16);
+            std::string name;
+            if (len > q.buffer.size() - 20 || len % 2 || !unicode::from_utf16le(q.buffer.substr(20, len), name))
+            {
+                r(status::object_name_invalid, {});
+                return;
+            }
+            while (!name.empty() && name.front() == '\\')
+                name.erase(0, 1);
+            const fs::share* sh = share_of(*o);
+            if (!sh)
+            {
+                r(status::file_closed, {});
+                return;
+            }
+            std::string to;
+            if (const fs::fs_err e = fs::path_to_key(name, '\\', sh->prefix, o->directory, to); e != fs::fs_err::ok)
+            {
+                r(status_of(e), {});
+                return;
+            }
+            if (o->directory)
+            {
+                // A folder's rename moves what lies under it, which the drive's folder MOVE does; not here yet.
+                r(status::not_supported, {});
+                return;
+            }
+            const fs::share share = *sh;
+            commit(vid, [this, alive, vid, share, to, replace, r](uint32_t st)
+            {
+                if (!*alive)
+                    return;
+                open* p = open_of(vid);
+                if (st != status::success || !p)
+                {
+                    r(p ? st : status::file_closed, {});
+                    return;
+                }
+                m_store.move(who_of(*p), share, p->key, to, replace, [this, alive, vid, to, r](fs::fs_err e)
+                {
+                    if (!*alive)
+                        return;
+                    if (open* x = open_of(vid); x && e == fs::fs_err::ok)
+                        x->key = to;
+                    r(status_of(e), e == fs::fs_err::ok ? build_set_info() : std::string{});
+                });
+            });
+            return;
+        }
+        default:
+            r(status::invalid_info_class, {});
+            return;
+    }
+}
+
+void connection::do_ioctl(open*, std::string_view msg, reply r)
+{
+    ioctl_req q;
+    if (!parse_ioctl(msg, q))
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (q.ctl_code == fsctl_validate_negotiate_info)
+    {
+        // Capabilities, Guid, SecurityMode, DialectCount and the dialects, as the client sent them in NEGOTIATE.
+        if (q.input.size() < 24)
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        const uint32_t caps = le32(q.input, 0);
+        const uint16_t mode = le16(q.input, 20);
+        const uint16_t n = le16(q.input, 22);
+        std::vector<uint16_t> dialects;
+        for (size_t i = 0; i < n && 24 + 2 * i + 1 < q.input.size(); ++i)
+            dialects.push_back(le16(q.input, 24 + 2 * i));
+        // A difference is a man in the middle, and the connection goes.
+        if (caps != m_offer.capabilities || mode != m_offer.security_mode || dialects != m_offer.dialects ||
+            std::memcmp(q.input.data() + 4, m_offer.client_guid.data(), 16) != 0)
+        {
+            r(status::access_denied, {});
+            return;
+        }
+        std::string out;
+        put32(out, m_capabilities);
+        out.append(reinterpret_cast<const char*>(m_cfg.guid.data()), 16);
+        put16(out, m_security_mode);
+        put16(out, m_dialect);
+        r(status::success, build_ioctl(q.ctl_code, q.id, out));
+        return;
+    }
+    // No DFS, which a client is told as MS-SMB2 3.3.5.15.2 has it; no other control yet.
+    r(q.ctl_code == fsctl_dfs_get_referrals ? status::fs_driver_required : status::not_supported, {});
+}
+
+}   // namespace socketley::storage::smb

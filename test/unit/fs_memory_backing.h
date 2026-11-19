@@ -1,0 +1,202 @@
+#pragma once
+// fs::backing from memory, for the file layer's unit and fuzz targets: one bucket of keys and their bytes, a folder
+// being its marker or what lies under it, every answer given before the call returns.
+#include <map>
+#include <memory>
+#include <string>
+
+#include "shared/storage/fs_backing.h"
+
+namespace socketley::fs::test
+{
+
+class memory_backing : public backing
+{
+public:
+    std::map<std::string, std::string> objects;
+    std::vector<share> share_list{{"files", "b", "", false, false, "test files"}};
+    std::map<std::string, std::string> hashes;
+    uint64_t total{1u << 30}, free{1u << 29};
+
+    std::vector<share> shares(const who&) override { return share_list; }
+    std::string nt_hash(std::string_view user) override
+    {
+        const auto it = hashes.find(std::string(user));
+        return it == hashes.end() ? std::string{} : it->second;
+    }
+
+    node node_of(const std::string& key) const
+    {
+        node n;
+        if (key.empty())
+        {
+            n.err = fs_err::ok;
+            n.directory = true;
+            return n;
+        }
+        if (const auto it = objects.find(key); it != objects.end())
+        {
+            n.err = fs_err::ok;
+            n.size = it->second.size();
+            n.mtime_ms = 1'700'000'000'000;
+            n.etag = std::to_string(std::hash<std::string>{}(it->second));
+            n.file_id = std::hash<std::string>{}(key);
+            return n;
+        }
+        const std::string folder = key + "/";
+        const auto it = objects.lower_bound(folder);
+        if (it != objects.end() && it->first.starts_with(folder))
+        {
+            n.err = fs_err::ok;
+            n.directory = true;
+            n.file_id = std::hash<std::string>{}(folder);
+        }
+        return n;
+    }
+
+    void stat(const who&, const share&, std::string key, std::function<void(node)> cb) override
+    {
+        if (!key.empty() && key.back() == '/')
+            key.pop_back();
+        cb(node_of(key));
+    }
+
+    void list(const who&, const share&, std::string folder, std::string after, size_t max,
+              std::function<void(fs_err, std::vector<entry>, bool)> cb) override
+    {
+        std::vector<entry> out;
+        std::string last;
+        bool more = false;
+        for (auto it = objects.lower_bound(folder); it != objects.end() && it->first.starts_with(folder); ++it)
+        {
+            const std::string rest = it->first.substr(folder.size());
+            if (rest.empty())
+                continue;
+            const size_t slash = rest.find('/');
+            const std::string name = rest.substr(0, slash);
+            if (name == last || name <= after)
+                continue;
+            if (out.size() == max)
+            {
+                more = true;
+                break;
+            }
+            last = name;
+            entry e;
+            e.name = name;
+            e.n = node_of(folder + name);
+            out.push_back(std::move(e));
+        }
+        cb(fs_err::ok, std::move(out), more);
+    }
+
+    void read(const who&, const share&, std::string key, uint64_t off, uint32_t len,
+              std::function<void(fs_err, std::string)> cb) override
+    {
+        const auto it = objects.find(key);
+        if (it == objects.end())
+        {
+            cb(fs_err::not_found, {});
+            return;
+        }
+        cb(fs_err::ok, off >= it->second.size() ? std::string{} : it->second.substr(off, len));
+    }
+
+    struct mem_staging : staging
+    {
+        memory_backing* b;
+        std::string key, bytes;
+        void write(uint64_t off, std::string_view d, std::function<void(fs_err)> cb) override
+        {
+            if (bytes.size() < off + d.size())
+                bytes.resize(off + d.size(), '\0');
+            bytes.replace(off, d.size(), d);
+            cb(fs_err::ok);
+        }
+        void truncate(uint64_t n, std::function<void(fs_err)> cb) override
+        {
+            bytes.resize(n, '\0');
+            cb(fs_err::ok);
+        }
+        uint64_t size() const override { return bytes.size(); }
+        void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) override
+        {
+            cb(fs_err::ok, off >= bytes.size() ? std::string{} : bytes.substr(off, len));
+        }
+        void commit(std::function<void(fs_err)> cb) override
+        {
+            b->objects[key] = bytes;
+            ++b->commits;
+            cb(fs_err::ok);
+        }
+    };
+    size_t commits{0};
+
+    void stage(const who&, const share&, std::string key, bool keep,
+               std::function<void(fs_err, std::shared_ptr<staging>)> cb) override
+    {
+        auto s = std::make_shared<mem_staging>();
+        s->b = this;
+        s->key = key;
+        if (keep)
+            if (const auto it = objects.find(key); it != objects.end())
+                s->bytes = it->second;
+        cb(fs_err::ok, s);
+    }
+
+    void make_folder(const who&, const share&, std::string key, std::function<void(fs_err)> cb) override
+    {
+        objects[key] = {};
+        cb(fs_err::ok);
+    }
+
+    void remove(const who&, const share&, std::string key, bool tree, std::function<void(fs_err)> cb) override
+    {
+        if (!key.empty() && key.back() != '/' && objects.erase(key))
+        {
+            cb(fs_err::ok);
+            return;
+        }
+        const std::string folder = key.empty() || key.back() == '/' ? key : key + "/";
+        auto it = objects.lower_bound(folder);
+        size_t under = 0;
+        for (auto j = it; j != objects.end() && j->first.starts_with(folder); ++j)
+            under += j->first != folder;
+        if (under && !tree)
+        {
+            cb(fs_err::not_empty);
+            return;
+        }
+        while (it != objects.end() && it->first.starts_with(folder))
+            it = objects.erase(it);
+        cb(fs_err::ok);
+    }
+
+    void move(const who&, const share&, std::string from, std::string to, bool replace,
+              std::function<void(fs_err)> cb) override
+    {
+        const auto it = objects.find(from);
+        if (it == objects.end())
+        {
+            cb(fs_err::not_found);
+            return;
+        }
+        if (from == to)
+        {
+            cb(fs_err::ok);
+            return;
+        }
+        if (!replace && objects.contains(to))
+        {
+            cb(fs_err::exists);
+            return;
+        }
+        objects[to] = it->second;
+        objects.erase(from);
+        cb(fs_err::ok);
+    }
+
+    void space(const who&, const share&, std::function<void(uint64_t, uint64_t)> cb) override { cb(total, free); }
+};
+
+}   // namespace socketley::fs::test

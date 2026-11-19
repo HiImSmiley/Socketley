@@ -1,0 +1,99 @@
+#pragma once
+// What the file protocols ask of the store, and nothing more: the line between shared/storage/fs_* and the storage
+// runtime (share_P76 14, "Grenze"). runtime/storage/storage_fs.cpp answers it with the object store, its policies
+// and its users; a unit or fuzz target answers it from memory. Every call answers once, through its callback, on the
+// loop that asked, and may answer before it returns.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "fs_types.h"
+
+namespace socketley::fs
+{
+
+// Who asks: the user a sign-in names (empty for a guest) and where from.
+struct who
+{
+    std::string user;
+    bool        guest{false};
+    std::string address;
+    // "smb", "webdav", "nfs", "sftp", "ftp".
+    std::string protocol;
+};
+
+// A share as a client sees it: its name, the bucket and the key prefix it stands for, and what it lets be done.
+struct share
+{
+    std::string name;
+    std::string bucket;
+    std::string prefix;
+    bool        read_only{false};
+    bool        guest_ok{false};
+    std::string comment;
+};
+
+// What a key is: a file, a folder (its marker or what lies under it), or nothing.
+struct node
+{
+    fs_err      err{fs_err::not_found};
+    bool        directory{false};
+    uint64_t    size{0};
+    int64_t     mtime_ms{0};
+    std::string etag;
+    // Stable while the object is the same one, which a protocol's file id is made from.
+    uint64_t    file_id{0};
+};
+
+struct entry
+{
+    // The name under the folder, a folder's without its slash.
+    std::string name;
+    node        n;
+};
+
+// A file being written at any offset until it is committed as an object.
+class staging
+{
+public:
+    virtual ~staging() = default;
+    virtual void write(uint64_t off, std::string_view data, std::function<void(fs_err)> cb) = 0;
+    virtual void truncate(uint64_t size, std::function<void(fs_err)> cb) = 0;
+    virtual uint64_t size() const = 0;
+    virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
+    // Made the object at its key, unless the key changed since the staging began from it (fs_err::conflict).
+    virtual void commit(std::function<void(fs_err)> cb) = 0;
+};
+
+class backing
+{
+public:
+    virtual ~backing() = default;
+
+    // The shares `w` may see, and the NT hash a user signs in to SMB with (empty when none may be had).
+    virtual std::vector<share> shares(const who& w) = 0;
+    virtual std::string nt_hash(std::string_view user) = 0;
+
+    virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
+    // A folder's names after `after` (empty for the first), at most `max`, in order; `more` when there are others.
+    virtual void list(const who& w, const share& s, std::string folder, std::string after, size_t max,
+                      std::function<void(fs_err, std::vector<entry>, bool more)> cb) = 0;
+    virtual void read(const who& w, const share& s, std::string key, uint64_t off, uint32_t len,
+                      std::function<void(fs_err, std::string)> cb) = 0;
+    // A staging of `key`, empty or holding the object's bytes as they are now (`keep`).
+    virtual void stage(const who& w, const share& s, std::string key, bool keep,
+                       std::function<void(fs_err, std::shared_ptr<staging>)> cb) = 0;
+    virtual void make_folder(const who& w, const share& s, std::string key, std::function<void(fs_err)> cb) = 0;
+    // A file's key, or a folder's and everything under it with `tree` (a folder with anything under it and no
+    // `tree` is not_empty).
+    virtual void remove(const who& w, const share& s, std::string key, bool tree, std::function<void(fs_err)> cb) = 0;
+    virtual void move(const who& w, const share& s, std::string from, std::string to, bool replace,
+                      std::function<void(fs_err)> cb) = 0;
+    // The bytes a share holds at most and has free for `w`, 0 and 0 when it is not bounded.
+    virtual void space(const who& w, const share& s, std::function<void(uint64_t total, uint64_t free)> cb) = 0;
+};
+
+}   // namespace socketley::fs

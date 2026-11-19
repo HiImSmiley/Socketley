@@ -1,0 +1,567 @@
+// The SMB server's conversation, driven as a client drives it: NEGOTIATE, an NTLMv2 sign-in inside SPNEGO with the
+// client's own proof and keys, TREE_CONNECT, and files written, read, listed, renamed, made and removed in a share
+// the memory backing holds, every request signed as a signing session requires, over 3.1.1 and over 2.1.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <string>
+#include <vector>
+
+#include "fs_memory_backing.h"
+#include "runtime/storage/smb/smb_server.h"
+#include "shared/crypto/mac.h"
+#include "shared/crypto/ntlm.h"
+#include "shared/crypto/spnego.h"
+#include "shared/util/der.h"
+#include "shared/util/unicode.h"
+
+using namespace socketley::storage::smb;
+namespace ntlm = socketley::ntlm;
+
+namespace
+{
+
+void p16(std::string& o, uint16_t v) { o += static_cast<char>(v & 0xff); o += static_cast<char>(v >> 8); }
+void p32(std::string& o, uint32_t v) { p16(o, static_cast<uint16_t>(v)); p16(o, static_cast<uint16_t>(v >> 16)); }
+void p64(std::string& o, uint64_t v) { p32(o, static_cast<uint32_t>(v)); p32(o, static_cast<uint32_t>(v >> 32)); }
+uint16_t g16(std::string_view s, size_t at) { return static_cast<uint16_t>(static_cast<uint8_t>(s[at]) | static_cast<uint8_t>(s[at + 1]) << 8); }
+uint32_t g32(std::string_view s, size_t at) { return g16(s, at) | static_cast<uint32_t>(g16(s, at + 2)) << 16; }
+uint64_t g64(std::string_view s, size_t at) { return g32(s, at) | static_cast<uint64_t>(g32(s, at + 4)) << 32; }
+
+// A name as SMB carries it, UTF-16LE of the UTF-8 given.
+std::string u16(std::string_view utf8)
+{
+    std::string o;
+    REQUIRE(socketley::unicode::to_utf16le(utf8, o));
+    return o;
+}
+
+// A client of one connection: it builds each request, signs it once it has a key, and reads the answer back.
+struct client
+{
+    socketley::fs::test::memory_backing store;
+    server_config cfg;
+    std::vector<std::string> sent;
+    std::unique_ptr<connection> conn;
+    uint64_t mid{0}, session{0};
+    uint32_t tree{0};
+    uint16_t dialect{0};
+    std::string preauth = preauth_start();
+    // The connection's hash after NEGOTIATE, which every session's sign-in starts from.
+    std::string conn_preauth;
+    session_keys keys;
+    uint16_t signing{sign_aes_cmac};
+
+    client()
+    {
+        cfg.netbios_name = "NAS";
+        cfg.encrypt = false;
+        store.hashes["ann"] = ntlm::nt_hash("a-secret-of-twenty-chars-or-more");
+        store.objects["readme.txt"] = "hello from the store";
+        store.objects["docs/"] = "";
+        store.objects["docs/a.txt"] = "aaa";
+        conn = std::make_unique<connection>(cfg, store, "127.0.0.1:1234", [this](std::string f) { sent.push_back(std::move(f)); },
+                                            [] { return uint64_t{0x01d9000000000000ull}; });
+    }
+
+    std::string request(cmd c, const std::string& body, uint64_t sid, uint32_t tid)
+    {
+        header h;
+        h.command    = static_cast<uint16_t>(c);
+        h.message_id = mid++;
+        h.credits    = 32;
+        h.session_id = sid;
+        h.tree_id    = tid;
+        std::string m;
+        write_header(m, h);
+        return m + body;
+    }
+
+    // The answer of one request, its header read into `h`, its body the rest.
+    std::string send(cmd c, const std::string& body, header& h, bool sign_it = true)
+    {
+        std::string m = request(c, body, session, tree);
+        if (sign_it && !keys.signing.empty())
+            ::socketley::storage::smb::sign(dialect, signing, keys.signing, m);
+        sent.clear();
+        conn->take(m);
+        REQUIRE(sent.size() == 1);
+        const std::string& f = sent[0];
+        REQUIRE(f.size() > 4 + header_size);
+        const std::string answer = f.substr(4);
+        REQUIRE(parse_header(answer, h));
+        if (!keys.signing.empty() && h.status == status::success && c != cmd::session_setup)
+            CHECK_MESSAGE(signature_holds(dialect, signing, keys.signing, answer), "the answer to ", int(c), " is signed");
+        last_request = m;
+        last_answer  = answer;
+        return answer.substr(header_size);
+    }
+    std::string last_request, last_answer;
+
+    void negotiate(std::vector<uint16_t> dialects)
+    {
+        std::string b;
+        p16(b, 36);
+        p16(b, static_cast<uint16_t>(dialects.size()));
+        p16(b, security_signing_enabled);
+        p16(b, 0);
+        p32(b, cap_large_mtu);
+        b += std::string(16, '\x42');
+        const size_t ctx_field = b.size();
+        p32(b, 0);
+        p16(b, 0);
+        p16(b, 0);
+        for (const uint16_t d : dialects)
+            p16(b, d);
+        const bool v311 = std::find(dialects.begin(), dialects.end(), dialect_311) != dialects.end();
+        if (v311)
+        {
+            while ((header_size + b.size()) % 8)
+                b += '\0';
+            const uint32_t at = static_cast<uint32_t>(header_size + b.size());
+            for (int i = 0; i < 4; ++i)
+                b[ctx_field + static_cast<size_t>(i)] = static_cast<char>((at >> (8 * i)) & 0xff);
+            b[ctx_field + 4] = 2;
+            p16(b, ctx_preauth);
+            p16(b, 38);
+            p32(b, 0);
+            p16(b, 1);
+            p16(b, 32);
+            p16(b, hash_sha512);
+            b += std::string(32, 's');
+            while ((header_size + b.size()) % 8)
+                b += '\0';
+            p16(b, ctx_signing);
+            p16(b, 4);
+            p32(b, 0);
+            p16(b, 1);
+            p16(b, sign_aes_gmac);
+        }
+        header h;
+        const std::string body = send(cmd::negotiate, b, h, false);
+        REQUIRE(h.status == status::success);
+        dialect = g16(body, 4);
+        if (v311)
+        {
+            preauth = preauth_next(preauth, last_request);
+            preauth = preauth_next(preauth, last_answer);
+            signing = sign_aes_gmac;
+        }
+        else
+            signing = dialect >= dialect_300 ? sign_aes_cmac : sign_hmac_sha256;
+        conn_preauth = preauth;
+    }
+
+    uint32_t sign_in(const std::string& user, const std::string& password)
+    {
+        namespace d = socketley::der;
+        // NEGOTIATE inside a NegTokenInit.
+        std::string neg("NTLMSSP\0\x01\0\0\0", 12);
+        p32(neg, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
+        const std::string mechs = d::tlv(d::sequence, d::tlv(d::oid_tag, d::oid(socketley::spnego::oid_ntlmssp)));
+        const std::string init = d::tlv(d::sequence, d::tlv(d::context(0), mechs) + d::tlv(d::context(2), d::tlv(d::octets, neg)));
+        const std::string token = d::tlv(0x60, d::tlv(d::oid_tag, d::oid(socketley::spnego::oid_spnego)) + d::tlv(d::context(0), init));
+        const auto setup = [](const std::string& blob)
+        {
+            std::string b;
+            p16(b, 25);
+            b += '\0';
+            b += '\x01';
+            p32(b, 0);
+            p32(b, 0);
+            p16(b, 64 + 24);
+            p16(b, static_cast<uint16_t>(blob.size()));
+            p64(b, 0);
+            return b + blob;
+        };
+        preauth = conn_preauth;
+        header h;
+        std::string body = send(cmd::session_setup, setup(token), h, false);
+        REQUIRE(h.status == status::more_processing_required);
+        session = h.session_id;
+        CHECK(session != 0);
+        if (dialect == dialect_311)
+        {
+            preauth = preauth_next(preauth, last_request);
+            preauth = preauth_next(preauth, last_answer);
+        }
+        socketley::spnego::client_token resp;
+        REQUIRE(socketley::spnego::parse_client(std::string_view(body).substr(8), resp));
+        const std::string challenge = resp.mech_token;
+        REQUIRE(challenge.substr(0, 8) == std::string("NTLMSSP\0", 8));
+        const std::string server_challenge = challenge.substr(24, 8);
+        const uint16_t info_len = g16(challenge, 40);
+        const std::string info = challenge.substr(g32(challenge, 44), info_len);
+        // The client's proof, as MS-NLMP 3.3.2 has it.
+        std::string temp("\x01\x01\0\0\0\0\0\0", 8);
+        p64(temp, 0x01d9000000000000ull);
+        temp += std::string(8, '\xcc');
+        p32(temp, 0);
+        temp += info;
+        p32(temp, 0);
+        const std::string v2 = ntlm::ntowf_v2(ntlm::nt_hash(password), user, "WORKGROUP");
+        const std::string proof = socketley::crypto::hmac_md5(v2, server_challenge + temp);
+        const std::string session_key = socketley::crypto::hmac_md5(v2, proof);
+        // AUTHENTICATE inside a NegTokenResp.
+        const std::string nt = proof + temp, lm(24, '\0'), dom = u16("WORKGROUP"), usr = u16(user), ws = u16("PC");
+        std::string auth("NTLMSSP\0\x03\0\0\0", 12);
+        uint32_t at = 88;
+        std::string payload;
+        for (const std::string* f : {&lm, &nt, &dom, &usr, &ws})
+        {
+            p16(auth, static_cast<uint16_t>(f->size()));
+            p16(auth, static_cast<uint16_t>(f->size()));
+            p32(auth, at);
+            at += static_cast<uint32_t>(f->size());
+            payload += *f;
+        }
+        p16(auth, 0);
+        p16(auth, 0);
+        p32(auth, at);
+        p32(auth, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
+        auth += std::string(24, '\0');
+        auth += payload;
+        const std::string resp_token = d::tlv(d::context(1), d::tlv(d::sequence, d::tlv(d::context(2), d::tlv(d::octets, auth))));
+        const std::string req = request(cmd::session_setup, setup(resp_token), session, 0);
+        if (dialect == dialect_311)
+            preauth = preauth_next(preauth, req);
+        sent.clear();
+        conn->take(req);
+        REQUIRE(sent.size() == 1);
+        REQUIRE(parse_header(sent[0].substr(4), h));
+        if (h.status == status::success)
+        {
+            keys = derive_keys(dialect, session_key, preauth, 0);
+            CHECK(signature_holds(dialect, signing, keys.signing, sent[0].substr(4)));
+        }
+        return h.status;
+    }
+
+    uint32_t connect(const std::string& share)
+    {
+        const std::string path = u16("\\\\NAS\\" + share);
+        std::string b;
+        p16(b, 9);
+        p16(b, 0);
+        p16(b, 64 + 8);
+        p16(b, static_cast<uint16_t>(path.size()));
+        header h;
+        send(cmd::tree_connect, b + path, h);
+        tree = h.status == status::success ? h.tree_id : 0;
+        return h.status;
+    }
+
+    // A CREATE's status and file id.
+    uint32_t create(const std::string& name, uint32_t disposition, uint32_t options, file_id& id,
+                    uint32_t access = 0x0012019f)
+    {
+        const std::string n = u16(name);
+        std::string b;
+        p16(b, 57);
+        b += '\0';
+        b += '\0';
+        p32(b, 2);
+        p64(b, 0);
+        p64(b, 0);
+        p32(b, access);
+        p32(b, 0);
+        p32(b, 7);
+        p32(b, disposition);
+        p32(b, options);
+        p16(b, static_cast<uint16_t>(n.empty() ? 0 : 64 + 56));
+        p16(b, static_cast<uint16_t>(n.size()));
+        p32(b, 0);
+        p32(b, 0);
+        b += n.empty() ? std::string(1, '\0') : n;
+        header h;
+        const std::string body = send(cmd::create, b, h);
+        if (h.status == status::success)
+            id = {g64(body, 64), g64(body, 72)};
+        return h.status;
+    }
+
+    static std::string id_bytes(const file_id& id)
+    {
+        std::string s;
+        p64(s, id.persistent);
+        p64(s, id.volatile_id);
+        return s;
+    }
+
+    uint32_t write(const file_id& id, uint64_t off, const std::string& data)
+    {
+        std::string b;
+        p16(b, 49);
+        p16(b, 64 + 48);
+        p32(b, static_cast<uint32_t>(data.size()));
+        p64(b, off);
+        b += id_bytes(id);
+        p32(b, 0);
+        p32(b, 0);
+        p16(b, 0);
+        p16(b, 0);
+        p32(b, 0);
+        header h;
+        send(cmd::write, b + data, h);
+        return h.status;
+    }
+
+    uint32_t read(const file_id& id, uint64_t off, uint32_t len, std::string& data)
+    {
+        std::string b;
+        p16(b, 49);
+        b += '\0';
+        b += '\0';
+        p32(b, len);
+        p64(b, off);
+        b += id_bytes(id);
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        p16(b, 0);
+        p16(b, 0);
+        b += '\0';
+        header h;
+        const std::string body = send(cmd::read, b, h);
+        if (h.status == status::success)
+            data = body.substr(16, g32(body, 4));
+        return h.status;
+    }
+
+    uint32_t close(const file_id& id)
+    {
+        std::string b;
+        p16(b, 24);
+        p16(b, close_postquery);
+        p32(b, 0);
+        b += id_bytes(id);
+        header h;
+        send(cmd::close, b, h);
+        return h.status;
+    }
+
+    // The names a listing of `id` gives, one QUERY_DIRECTORY after another until the store has no more.
+    std::vector<std::string> list(const file_id& id, uint32_t& status_out)
+    {
+        std::vector<std::string> names;
+        for (int round = 0; round < 10; ++round)
+        {
+            std::string b;
+            p16(b, 33);
+            b += static_cast<char>(37);
+            b += static_cast<char>(round == 0 ? dir_restart : 0);
+            p32(b, 0);
+            b += id_bytes(id);
+            p16(b, 64 + 32);
+            p16(b, 2);
+            p32(b, 65536);
+            header h;
+            const std::string body = send(cmd::query_directory, b + u16("*"), h);
+            status_out = h.status;
+            if (h.status != status::success)
+                break;
+            const std::string buf = body.substr(8, g32(body, 4));
+            for (size_t at = 0;;)
+            {
+                const uint32_t next = g32(buf, at);
+                const uint32_t nlen = g32(buf, at + 60);
+                std::string name;
+                REQUIRE(socketley::unicode::from_utf16le(std::string_view(buf).substr(at + 104, nlen), name));
+                names.push_back(name);
+                if (!next)
+                    break;
+                at += next;
+            }
+        }
+        return names;
+    }
+
+    uint32_t rename(const file_id& id, const std::string& to, bool replace)
+    {
+        const std::string n = u16(to);
+        std::string info;
+        info += static_cast<char>(replace ? 1 : 0);
+        info += std::string(7, '\0');
+        p64(info, 0);
+        p32(info, static_cast<uint32_t>(n.size()));
+        info += n;
+        std::string b;
+        p16(b, 33);
+        b += static_cast<char>(info_file);
+        b += static_cast<char>(fi_rename);
+        p32(b, static_cast<uint32_t>(info.size()));
+        p16(b, 64 + 32);
+        p16(b, 0);
+        p32(b, 0);
+        b += id_bytes(id);
+        header h;
+        send(cmd::set_info, b + info, h);
+        return h.status;
+    }
+
+    uint32_t set_delete(const file_id& id)
+    {
+        std::string b;
+        p16(b, 33);
+        b += static_cast<char>(info_file);
+        b += static_cast<char>(fi_disposition);
+        p32(b, 1);
+        p16(b, 64 + 32);
+        p16(b, 0);
+        p32(b, 0);
+        b += id_bytes(id);
+        header h;
+        send(cmd::set_info, b + std::string(1, '\x01'), h);
+        return h.status;
+    }
+
+    uint32_t query_info(const file_id& id, uint8_t type, uint8_t cls, std::string& out)
+    {
+        std::string b;
+        p16(b, 41);
+        b += static_cast<char>(type);
+        b += static_cast<char>(cls);
+        p32(b, 4096);
+        p16(b, 0);
+        p16(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        b += id_bytes(id);
+        header h;
+        const std::string body = send(cmd::query_info, b, h);
+        if (h.status == status::success)
+            out = body.substr(8, g32(body, 4));
+        return h.status;
+    }
+};
+
+void conversation(std::vector<uint16_t> dialects, uint16_t want)
+{
+    client c;
+    c.negotiate(dialects);
+    CHECK(c.dialect == want);
+    CHECK(c.sign_in("ann", "a-wrong-secret") == status::logon_failure);
+    CHECK(c.conn->sessions() == 0);
+    c.keys = {};
+    CHECK(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    CHECK(c.connect("nope") == status::bad_network_name);
+    REQUIRE(c.connect("files") == status::success);
+
+    // Unsigned, a request of a signing session is refused.
+    {
+        const std::string saved = c.keys.signing;
+        c.keys.signing.clear();
+        file_id id;
+        CHECK(c.create("readme.txt", disp_open, 0, id) == status::access_denied);
+        c.keys.signing = saved;
+    }
+
+    file_id id;
+    REQUIRE(c.create("readme.txt", disp_open, opt_non_directory, id) == status::success);
+    std::string data;
+    REQUIRE(c.read(id, 0, 100, data) == status::success);
+    CHECK(data == "hello from the store");
+    CHECK(c.read(id, 100, 10, data) == status::end_of_file);
+    std::string info;
+    REQUIRE(c.query_info(id, info_file, fi_standard, info) == status::success);
+    CHECK(g64(info, 8) == 20);
+    REQUIRE(c.query_info(id, info_filesystem, fs_full_size, info) == status::success);
+    CHECK(info.size() == 32);
+    REQUIRE(c.close(id) == status::success);
+    CHECK(c.conn->opens() == 0);
+
+    // A new file written at two offsets, committed at its close.
+    REQUIRE(c.create("new\xc3\xa9.bin", disp_create, opt_non_directory, id) == status::success);
+    CHECK(c.write(id, 0, "abcdef") == status::success);
+    CHECK(c.write(id, 10, "XYZ") == status::success);
+    REQUIRE(c.read(id, 0, 64, data) == status::success);
+    CHECK(data == std::string("abcdef\0\0\0\0XYZ", 13));
+    CHECK(c.store.objects.count("new\xc3\xa9.bin") == 0);
+    REQUIRE(c.close(id) == status::success);
+    CHECK(c.store.objects["new\xc3\xa9.bin"] == std::string("abcdef\0\0\0\0XYZ", 13));
+    file_id again;
+    CHECK(c.create("new\xc3\xa9.bin", disp_create, 0, again) == status::object_name_collision);
+
+    // The share's root lists its names, a folder's its own.
+    file_id root;
+    REQUIRE(c.create("", disp_open, opt_directory, root) == status::success);
+    uint32_t st = 0;
+    const std::vector<std::string> names = c.list(root, st);
+    CHECK(st == status::no_more_files);
+    CHECK(names == std::vector<std::string>{".", "..", "docs", "new\xc3\xa9.bin", "readme.txt"});
+    REQUIRE(c.close(root) == status::success);
+    file_id docs;
+    REQUIRE(c.create("docs", disp_open, opt_directory, docs) == status::success);
+    CHECK(c.list(docs, st) == std::vector<std::string>{".", "..", "a.txt"});
+    CHECK(c.create("readme.txt", disp_open, opt_directory, again) == status::not_a_directory);
+    CHECK(c.create("docs", disp_open, opt_non_directory, again) == status::file_is_a_directory);
+
+    // A rename, refused onto a name that is there unless it replaces.
+    REQUIRE(c.create("docs\\a.txt", disp_open, 0, id, 0x0013019f) == status::success);
+    CHECK(c.rename(id, "readme.txt", false) == status::object_name_collision);
+    CHECK(c.rename(id, "docs\\b.txt", false) == status::success);
+    REQUIRE(c.close(id) == status::success);
+    CHECK(c.store.objects.count("docs/a.txt") == 0);
+    CHECK(c.store.objects["docs/b.txt"] == "aaa");
+
+    // A folder made, a file in it deleted on close, and a folder with something in it not deleted.
+    file_id made;
+    REQUIRE(c.create("made", disp_create, opt_directory, made) == status::success);
+    REQUIRE(c.close(made) == status::success);
+    CHECK(c.store.objects.count("made/") == 1);
+    REQUIRE(c.create("docs\\b.txt", disp_open, 0, id, 0x0013019f) == status::success);
+    REQUIRE(c.set_delete(id) == status::success);
+    REQUIRE(c.close(id) == status::success);
+    CHECK(c.store.objects.count("docs/b.txt") == 0);
+    c.store.objects["docs/keep.txt"] = "k";
+    REQUIRE(c.create("docs", disp_open, opt_directory, docs) == status::success);
+    CHECK(c.set_delete(docs) == status::directory_not_empty);
+    REQUIRE(c.close(docs) == status::success);
+    CHECK(c.store.objects.count("docs/keep.txt") == 1);
+
+    // A path that names nothing, and one that is no name at all.
+    CHECK(c.create("missing.txt", disp_open, 0, id) == status::object_name_not_found);
+    CHECK(c.create("a\\..\\b", disp_open, 0, id) == status::object_name_invalid);
+
+    header h;
+    c.send(cmd::logoff, std::string("\x04\0\0\0", 4), h);
+    CHECK(h.status == status::success);
+    CHECK(c.conn->sessions() == 0);
+}
+
+}   // namespace
+
+TEST_CASE("an SMB 3.1.1 conversation: GMAC signatures over a session whose keys the preauth hash made")
+{
+    conversation({dialect_210, dialect_300, dialect_311}, dialect_311);
+}
+
+TEST_CASE("an SMB 2.1 conversation: HMAC-SHA256 signatures with the session key itself")
+{
+    conversation({dialect_202, dialect_210}, dialect_210);
+}
+
+TEST_CASE("an old client's SMB1 NEGOTIATE is answered with SMB2's wildcard, and a guest has a share that takes one")
+{
+    client c;
+    std::string smb1("\xFFSMB\x72", 5);
+    smb1 += std::string(27, '\0');
+    smb1 += '\0';
+    const std::string dialects("\x02NT LM 0.12\0\x02SMB 2.002\0\x02SMB 2.???\0", 34);
+    p16(smb1, static_cast<uint16_t>(dialects.size()));
+    smb1 += dialects;
+    c.conn->take(smb1);
+    REQUIRE(c.sent.size() == 1);
+    header h;
+    REQUIRE(parse_header(c.sent[0].substr(4), h));
+    CHECK(g16(c.sent[0], 4 + 64 + 4) == dialect_wildcard);
+    CHECK(c.conn->dialect() == 0);
+    c.negotiate({dialect_202, dialect_210});
+    CHECK(c.dialect == dialect_210);
+    // A malformed frame is no conversation at all.
+    c.sent.clear();
+    c.conn->take("garbage");
+    REQUIRE(c.sent.size() == 1);
+    CHECK(c.sent[0].empty());
+}

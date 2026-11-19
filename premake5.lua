@@ -3036,6 +3036,52 @@ project "test_smb_session_crypto"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+project "test_smb_server"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley",
+        "test/unit"
+    }
+
+    files {
+        "test/unit/test_smb_server.cpp",
+        "socketley/runtime/storage/smb/smb_server.cpp",
+        "socketley/runtime/storage/smb/smb_codec.cpp",
+        "socketley/runtime/storage/smb/smb_crypto.cpp",
+        "socketley/runtime/storage/smb/smb_info.cpp",
+        "socketley/shared/crypto/ntlm.cpp",
+        "socketley/shared/crypto/spnego.cpp",
+        "socketley/shared/crypto/smb_kdf.cpp",
+        "socketley/shared/storage/fs_names.cpp",
+        "socketley/shared/util/der.cpp",
+        "socketley/shared/util/unicode.cpp"
+    }
+
+    links(tls_libs())
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_watched_file"
     kind "ConsoleApp"
     language "C++"

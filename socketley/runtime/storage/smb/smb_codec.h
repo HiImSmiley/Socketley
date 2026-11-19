@@ -72,6 +72,7 @@ inline constexpr uint32_t directory_not_empty     = 0xC0000101;
 inline constexpr uint32_t not_a_directory         = 0xC0000103;
 inline constexpr uint32_t cancelled               = 0xC0000120;
 inline constexpr uint32_t file_closed             = 0xC0000128;
+inline constexpr uint32_t fs_driver_required      = 0xC000019C;
 inline constexpr uint32_t user_session_deleted    = 0xC0000203;
 inline constexpr uint32_t network_session_expired = 0xC000035C;
 }   // namespace status

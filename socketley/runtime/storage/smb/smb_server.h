@@ -1,0 +1,186 @@
+#pragma once
+// One SMB 2/3 connection's conversation, as a server holds it: each message a client sends answered from the store
+// through fs::backing, its sessions signed in with NTLMv2 inside SPNEGO, its answers signed and, where the session
+// asks it, sealed. It owns no socket: frames come in by take() and go out through `send`, so a unit test drives it
+// with bytes and the storage worker with its connections.
+//
+// A frame is answered whole before the next is taken (busy()), and a compound's messages in order, a related one
+// taking the file, session and tree its predecessor named.
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "smb_codec.h"
+#include "smb_crypto.h"
+#include "smb_info.h"
+#include "../../../shared/storage/fs_backing.h"
+
+namespace socketley::storage::smb
+{
+
+struct server_config
+{
+    // The server's names, as NTLM's CHALLENGE and a share's UNC path give them.
+    std::string netbios_name{"SOCKETLEY"};
+    std::string netbios_domain{"WORKGROUP"};
+    std::string dns_name;
+    std::array<uint8_t, 16> guid{};
+    // A sign-in with no name and no proof is a guest's, which only a share that takes guests lets in.
+    bool guests{false};
+    // Sealed whenever the client can seal; a session that cannot is refused when `encrypt_required`.
+    bool encrypt{true};
+    bool encrypt_required{false};
+    uint64_t start_time{0};
+};
+
+class connection
+{
+public:
+    using send_fn = std::function<void(std::string frame)>;
+    // `now` gives the time as FILETIME, for NTLM's CHALLENGE and NEGOTIATE's answer.
+    connection(const server_config& cfg, fs::backing& store, std::string peer, send_fn send,
+               std::function<uint64_t()> now);
+    ~connection();
+    connection(const connection&) = delete;
+    connection& operator=(const connection&) = delete;
+
+    // A frame's bytes behind its 4-byte length; its answer goes out through `send`, perhaps before this returns.
+    void take(std::string frame);
+    bool busy() const { return m_busy; }
+    // Called when the answer a busy frame waited on has gone, so the caller may take the next.
+    void set_idle_listener(std::function<void()> fn) { m_idle = std::move(fn); }
+    // The connection is over: every open file's writes are committed as a close would.
+    void closing();
+
+    // What a test or the runtime's stats look at.
+    size_t sessions() const { return m_sessions.size(); }
+    size_t opens() const { return m_opens.size(); }
+    uint16_t dialect() const { return m_dialect; }
+
+private:
+    struct tree
+    {
+        uint32_t   id{0};
+        bool       ipc{false};
+        fs::share  share;
+    };
+    struct session
+    {
+        uint64_t   id{0};
+        bool       valid{false};
+        bool       guest{false};
+        bool       encrypt{false};
+        fs::who    who;
+        std::string preauth;
+        std::string server_challenge;
+        std::string ntlm_negotiate, ntlm_challenge;
+        std::string key;
+        session_keys keys;
+        uint64_t   nonce{0};
+        std::map<uint32_t, tree> trees;
+    };
+    struct open
+    {
+        file_id    id;
+        uint64_t   session{0};
+        uint32_t   tree{0};
+        std::string key;
+        bool       directory{false};
+        bool       writable{false};
+        bool       delete_on_close{false};
+        // The bytes are to be made new (a create or an overwrite) rather than staged from the object's.
+        bool       fresh{false};
+        bool       dirty{false};
+        std::shared_ptr<fs::staging> staging;
+        fs::node   n;
+        // A listing being given out: what was read and how far, and where the store's pages go on.
+        std::vector<fs::entry> listed;
+        size_t     listed_at{0};
+        bool       listing_started{false};
+        bool       listing_more{false};
+        std::string list_after;
+        std::string pattern;
+    };
+    // The compound being answered: its messages, each answer as it is made, and what a related one takes.
+    struct work
+    {
+        std::vector<std::string_view> parts;
+        std::string frame;
+        size_t at{0};
+        std::vector<std::string> answers;
+        file_id last_id{related_id};
+        uint64_t last_session{0};
+        uint32_t last_tree{0};
+        bool sealed{false};
+        uint64_t sealed_session{0};
+        // A session or tree the message being answered made, whose id its answer's header carries.
+        uint64_t made_session{0};
+        uint32_t made_tree{0};
+    };
+    using reply = std::function<void(uint32_t status, std::string body)>;
+
+    void next(const std::shared_ptr<work>& w);
+    void finish(const std::shared_ptr<work>& w);
+    void answer(const std::shared_ptr<work>& w, const header& h, uint32_t status, std::string body);
+    void dispatch(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
+
+    void do_negotiate(std::string_view msg, reply r);
+    void do_smb1_negotiate(bool any, reply r);
+    void do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
+    void do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, std::string_view msg, reply r);
+    void do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, std::string_view msg, reply r);
+    void do_close(uint64_t vid, std::string_view msg, reply r);
+    void do_read(uint64_t vid, std::string_view msg, reply r);
+    void do_write(uint64_t vid, std::string_view msg, reply r);
+    void do_flush(uint64_t vid, reply r);
+    void do_query_directory(uint64_t vid, std::string_view msg, reply r);
+    void do_query_info(uint64_t vid, std::string_view msg, reply r);
+    void do_set_info(uint64_t vid, std::string_view msg, reply r);
+    void do_ioctl(open* o, std::string_view msg, reply r);
+
+    // The open a request names, or the one its compound's last CREATE made; null when there is none of its tree.
+    open* find_open(const std::shared_ptr<work>& w, const file_id& id, uint64_t session_id, uint32_t tree_id);
+    // The open's staging, made from its object's bytes or empty, and its writes made the object; both by its id.
+    void staged(uint64_t vid, std::function<void(uint32_t)> then);
+    void commit(uint64_t vid, std::function<void(uint32_t)> then);
+    void fill_listing(uint64_t vid, query_directory_req q, std::string out, size_t last, bool first, reply r);
+    open* open_of(uint64_t vid);
+    const fs::share* share_of(const open& o);
+    fs::who who_of(const open& o);
+    info_entry entry_of(const open& o) const;
+    file_basics basics_of(const fs::node& n) const;
+    uint32_t status_of(fs::fs_err e) const;
+
+    // Whether the connection is still there when the store answers, which a callback looks at first.
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    const server_config& m_cfg;
+    fs::backing&         m_store;
+    std::string          m_peer;
+    send_fn              m_send;
+    std::function<uint64_t()> m_now;
+    std::function<void()> m_idle;
+    bool                 m_busy{false};
+
+    uint16_t             m_dialect{0};
+    uint16_t             m_cipher{0};
+    uint16_t             m_signing{sign_aes_cmac};
+    bool                 m_negotiated{false};
+    // 3.1.1's hash over NEGOTIATE, which each session's starts from.
+    std::string          m_preauth;
+    // What a 3.0 client's VALIDATE_NEGOTIATE_INFO is checked against.
+    negotiate_req        m_offer;
+    uint16_t             m_security_mode{0};
+    uint32_t             m_capabilities{0};
+    std::map<uint64_t, session> m_sessions;
+    std::map<uint64_t, open>    m_opens;
+    uint64_t             m_next_session{1};
+    uint32_t             m_next_tree{1};
+    uint64_t             m_next_open{1};
+};
+
+}   // namespace socketley::storage::smb
