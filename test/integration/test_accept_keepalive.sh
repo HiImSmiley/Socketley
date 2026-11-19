@@ -29,6 +29,7 @@ PORT_SERVER=$((SL_PORT_BASE+1431))
 PORT_PROXY=$((SL_PORT_BASE+1432))
 PORT_BACK=$((SL_PORT_BASE+1433))
 PORT_PLAIN=$((SL_PORT_BASE+1434))
+PORT_DNS=$((SL_PORT_BASE+1435))
 SOCK_UNIX="$SOCKETLEY_TMPD/unix-server.sock"
 
 PASS=0; FAIL=0; TOTAL=0
@@ -37,7 +38,8 @@ bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 
 cleanup() {
     exec 7<&- 8<&- 9<&- 2>/dev/null
-    for n in kv sv px ux; do "$BIN" remove "$n" >/dev/null 2>&1; done
+    exec 5<&- 2>/dev/null
+    for n in kv sv px ux dn; do "$BIN" remove "$n" >/dev/null 2>&1; done
     daemon_stop
 }
 trap cleanup EXIT
@@ -76,6 +78,16 @@ for pair in "cache:$PORT_CACHE" "server:$PORT_SERVER"; do
             "ss says '$got' for the socket with local port $port"
     fi
 done
+
+echo "--- 1b. the dns runtime's TCP, which had none either ---"
+"$BIN" create dns dn -p "$PORT_DNS" --bind 127.0.0.1 --zone example.test --publish 127.0.0.1 --proxy none -s >/dev/null 2>&1
+wait_port "$PORT_DNS" || { echo "  FATAL: dns never bound"; exit 2; }
+exec 5<>"/dev/tcp/127.0.0.1/$PORT_DNS" || { echo "  FATAL: cannot reach dns"; exit 2; }
+sleep 1
+got=$(keepalive_on "$PORT_DNS")
+if [ "$got" = "yes" ]; then ok; else
+    bad "an accepted dns TCP connection has keepalive armed" "ss says '$got' for the socket with local port $PORT_DNS"
+fi
 
 echo "--- 2. the two that already had it, after the decision moved to shared/ ---"
 "$BIN" create proxy px -p "$PORT_PROXY" --backend "127.0.0.1:$PORT_BACK" -s >/dev/null 2>&1

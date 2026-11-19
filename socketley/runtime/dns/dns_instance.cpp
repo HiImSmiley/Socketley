@@ -661,6 +661,8 @@ bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4)
     int one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+    // Every accepted connection inherits nodelay and the keepalive that reaps a peer which vanished without a FIN.
+    socket_tuning::tcp_listener_defaults(fd, 0, 0);
     int rc = -1;
     if (family == AF_INET)
     {
@@ -999,8 +1001,6 @@ void dns_run::accept_done(tcp_listener& l, struct io_uring_cqe* cqe)
             c->fd = fd;
             socklen_t len = sizeof c->peer;
             if (::getpeername(fd, reinterpret_cast<sockaddr*>(&c->peer), &len) < 0) {}
-            int one = 1;
-            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             c->last = steady_sec();
             m_conns.emplace(c->id, c);
             ++m_c.tcp_conns;
