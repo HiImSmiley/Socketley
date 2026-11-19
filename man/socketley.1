@@ -26788,7 +26788,8 @@ or
 every name the daemon and its runtimes resolve \(em MX, SPF, DKIM, DMARC, DNSBL,
 TLSA for DANE, ACME, proxy backends, webhooks, Lua's HTTP \(em is then asked of
 its mailbox, a unix datagram socket per shard under
-.IR state\-dir /dns/ name .resolver/,
+.IR daemon\-socket .rt/ name .resolver/
+(beside the daemon's socket, since a unix socket's path is short),
 which takes questions only from this user, root and the packaged daemon's
 account. An answer's AD bit is then that runtime's own validation, so a mail
 runtime's DANE holds without a validating resolver of another program. While

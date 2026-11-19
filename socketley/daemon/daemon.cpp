@@ -15,6 +15,7 @@
 #include "../shared/persist/state_persistence.h"
 #include "../shared/runtime/runtime_config_apply.h"
 #include "../shared/lua/lua_context.h"
+#include "../shared/net/dns_client.h"
 #include "../shared/net/fast_lo.h"
 #include "../runtime/server/server_instance.h"
 #include "../runtime/client/client_instance.h"
@@ -802,7 +803,7 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
             std::cout << "daemon.resolver must name a dns runtime, not '" << config.resolver << "'\n";
             return 1;
         }
-        const std::string box = (paths.state_dir / "dns" / (config.resolver + ".resolver")).string();
+        const std::string box = socketley::resolver_mailbox_dir(paths.socket_path.string(), config.resolver);
         ::setenv("SOCKETLEY_DNS_RESOLVER", box.c_str(), 1);
     }
 

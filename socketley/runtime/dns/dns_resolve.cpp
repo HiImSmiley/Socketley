@@ -4,6 +4,7 @@
 #include "../../shared/dns/special_use.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/ipc/memfd_region.h"
+#include "../../shared/net/dns_client.h"
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/peer_address.h"
@@ -389,9 +390,13 @@ bool resolve_role::start(std::string& why)
 
 bool resolve_role::open_mailbox(std::string& why)
 {
-    const auto dir = socketley_paths::resolve().state_dir / "dns" / (std::string(m_owner.get_name()) + ".resolver");
+    const std::filesystem::path dir =
+        resolver_mailbox_dir(socketley_paths::resolve().socket_path.string(), m_owner.get_name());
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+    // Passable for the daemon's group and nobody else, listable by nobody else: the socket's own mode and the
+    // credentials of each datagram decide the rest.
+    ::chmod(dir.c_str(), 0710);
     m_box_path = (dir / ("resolve-" + std::to_string(m_owner.get_shard_index()) + ".sock")).string();
     sockaddr_un a{};
     a.sun_family = AF_UNIX;

@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +25,18 @@
 
 namespace socketley
 {
+
+// The directory of the mailbox of dns runtime `runtime` of the daemon on `daemon_socket`, a socket a shard in it
+// (resolve-<shard>.sock): beside the daemon's own socket, in the directory its companion sockets use, since a unix
+// socket's path holds 107 bytes and a state directory may be deeper than that leaves room for.
+inline std::string resolver_mailbox_dir(std::string_view daemon_socket, std::string_view runtime)
+{
+    std::string d(daemon_socket);
+    d += ".rt/";
+    d += runtime;
+    d += ".resolver";
+    return d;
+}
 
 class dns_client
 {

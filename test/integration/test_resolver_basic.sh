@@ -158,7 +158,7 @@ if [ -n "$logf" ] && [ "$(stat -c %a "$(dirname "$logf")")" = "700" ]; then ok "
 else bad "its directory is this user's alone" "$(stat -c %a "$(dirname "$logf")" 2>&1)"; fi
 
 # ── the mailbox ─────────────────────────────────────────────────────────────
-box=$(find "$HOME" -name 'resolve-0.sock' -path '*rs.resolver*' 2>/dev/null | head -1)
+box="$SOCKETLEY_SOCKET.rt/rs.resolver/resolve-0.sock"
 mail_answer=$(python3 - "$box" <<'PY' 2>&1
 import socket, struct, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
