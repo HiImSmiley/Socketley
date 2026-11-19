@@ -23,6 +23,7 @@
 #include "s3_vhost.h"
 #include "s3_xml.h"
 #include "storage_instance.h"
+#include "smb/smb_listener.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/runtime/runtime_manager.h"
@@ -345,6 +346,8 @@ void storage_run::on_cqe(struct io_uring_cqe* cqe)
         m_io.on_cqe(cqe);
         return;
     }
+    if (m_smb && m_smb->on_cqe(req, cqe))
+        return;
     if (req == &m_accept_req)
     {
         accept_done(cqe);
@@ -575,6 +578,9 @@ void storage_run::sweep()
 {
     const auto now = std::chrono::steady_clock::now();
     const uint32_t idle = m_owner.get_idle_timeout();
+    // A drive's client keeps its connection quiet for hours between files, so only a long silence ends it.
+    if (m_smb)
+        m_smb->sweep(socketley::wall::now_sec_coarse(), std::max<int64_t>(idle, 7200));
     std::vector<std::shared_ptr<conn>> victims;
     std::vector<std::shared_ptr<conn>> sessions;
     auto judge = [&](const std::shared_ptr<conn>& c)
@@ -684,6 +690,8 @@ void storage_run::on_turn()
     }
     m_max_conns = m_owner.get_max_connections();
     m_node.flush_holds();
+    if (m_smb)
+        m_smb->on_loop_turn();
 }
 
 void storage_run::stop()
@@ -699,6 +707,8 @@ void storage_run::stop()
     m_log_deliveries.clear();
 
     h3_stop();
+    if (m_smb)
+        m_smb->stop();
     if (m_listen_fd >= 0)
     {
         ::shutdown(m_listen_fd, SHUT_RDWR);

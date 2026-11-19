@@ -123,6 +123,7 @@ constexpr config_key config_keys[] = {
     { "notify_targets",     "--notify-targets",     key_kind::text    },
     { "replication_targets", "--replication-targets", key_kind::text   },
     { "tiers",              "--tiers",              key_kind::text    },
+    { "smb",                "--smb",                key_kind::text    },
     { "federation",         "--federation",         key_kind::text    },
     { "tls_offloaded",      "--tls-offloaded",      key_kind::text    },
     { "nodes",              "--nodes",              key_kind::text    },

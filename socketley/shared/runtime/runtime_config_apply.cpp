@@ -531,6 +531,8 @@ void apply_storage_config(storage_instance& stg, const runtime_config& cfg, bool
         stg.set_replication_targets(cfg.storage_replication_targets);
     if (asked("tiers", !cfg.storage_tiers.empty()))
         stg.set_tiers_file(cfg.storage_tiers);
+    if (asked("smb", !cfg.storage_smb.empty()))
+        stg.set_smb(cfg.storage_smb);
     if (asked("federation", !cfg.storage_federation.empty()))
         stg.set_federation_file(cfg.storage_federation);
     if (asked("tls_offloaded", !cfg.storage_tls_offloaded.empty()))

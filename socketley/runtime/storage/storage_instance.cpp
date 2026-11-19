@@ -6,6 +6,7 @@
 #include <cstring>
 #include <sstream>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -59,6 +60,8 @@ uint16_t storage_instance::effective_port() const
 
 void storage_instance::listen_addresses(std::vector<std::string>& out) const
 {
+    if (const uint16_t smb = smb_port())
+        out.push_back("tcp:" + std::to_string(smb));
     const std::string listen_path(get_listen_path());
     if (!listen_path.empty())
     {
@@ -66,6 +69,30 @@ void storage_instance::listen_addresses(std::vector<std::string>& out) const
         return;
     }
     out.push_back("tcp:" + std::to_string(effective_port()));
+}
+
+uint16_t storage_instance::smb_port() const
+{
+    const std::string_view v = m_smb;
+    const size_t colon = v.rfind(':');
+    const std::string_view p = colon == std::string_view::npos ? v : v.substr(colon + 1);
+    uint32_t n = 0;
+    for (const char c : p)
+    {
+        if (c < '0' || c > '9' || n > 65535)
+            return 0;
+        n = n * 10 + static_cast<uint32_t>(c - '0');
+    }
+    return n >= 1 && n <= 65535 ? static_cast<uint16_t>(n) : 0;
+}
+
+uint32_t storage_instance::smb_address() const
+{
+    const size_t colon = m_smb.rfind(':');
+    if (colon == std::string::npos)
+        return 0;
+    in_addr a{};
+    return ::inet_pton(AF_INET, m_smb.substr(0, colon).c_str(), &a) == 1 ? a.s_addr : 0;
 }
 
 std::string storage_instance::config_refusal() const
@@ -416,6 +443,12 @@ bool storage_instance::setup(event_loop& loop)
     if (!run->open(err))
     {
         LOG_ERROR(("storage: " + err).c_str());
+        m_graveyard.retire(std::move(run));
+        return false;
+    }
+    if (!run->fs_start(err))
+    {
+        LOG_ERROR(err.c_str());
         m_graveyard.retire(std::move(run));
         return false;
     }

@@ -186,6 +186,7 @@ struct runtime_config
     std::string storage_notify_targets;
     std::string storage_replication_targets;
     std::string storage_tiers;
+    std::string storage_smb;
     std::string storage_federation;
     std::string storage_tls_offloaded;
     std::string storage_nodes;

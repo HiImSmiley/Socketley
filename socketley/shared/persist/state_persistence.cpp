@@ -1139,6 +1139,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.storage_notify_targets = std::string(stg->get_notify_targets());
             cfg.storage_replication_targets = std::string(stg->get_replication_targets());
             cfg.storage_tiers = std::string(stg->get_tiers_file());
+            cfg.storage_smb = std::string(stg->get_smb());
             cfg.storage_federation = std::string(stg->get_federation_file());
             cfg.storage_tls_offloaded = std::string(stg->get_tls_offloaded());
             cfg.storage_nodes = std::string(stg->get_nodes_file());
@@ -1465,6 +1466,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("replication_targets", cfg.storage_replication_targets);
             if (!cfg.storage_tiers.empty())
                 append_str_field("tiers", cfg.storage_tiers);
+            if (!cfg.storage_smb.empty())
+                append_str_field("smb", cfg.storage_smb);
             if (!cfg.storage_federation.empty())
                 append_str_field("federation", cfg.storage_federation);
             if (!cfg.storage_tls_offloaded.empty())
@@ -1978,6 +1981,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.storage_notify_targets = json_get_string(d, "notify_targets");
             cfg.storage_replication_targets = json_get_string(d, "replication_targets");
             cfg.storage_tiers = json_get_string(d, "tiers");
+            cfg.storage_smb = json_get_string(d, "smb");
             cfg.storage_federation = json_get_string(d, "federation");
             cfg.storage_tls_offloaded = json_get_string(d, "tls_offloaded");
             cfg.storage_nodes = json_get_string(d, "nodes");

@@ -139,6 +139,7 @@ constexpr row rows[] = {
     {"--notify-targets", "T", "path", "Webhooks", "The webhooks event notifications may go to.", "Storage extras"},
     {"--replication-targets", "T", "path", "Replication targets", "The S3 endpoints buckets may replicate to; only an admin may name one.", "Storage extras"},
     {"--tiers", "T", "path", "Tiers", "The S3 endpoints lifecycle may move versions to.", "Storage extras"},
+    {"--smb", "T", "text", "SMB port", "Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445.", "Network drives"},
     {"--federation", "T", "path", "Federation", "The OIDC provider and LDAP directory STS trusts.", "Storage extras"},
     {"--nodes", "T", "path", "Cluster nodes", "Make it a node of a storage cluster.", "Storage extras"},
 
@@ -420,6 +421,7 @@ constexpr state_key_row state_keys[] = {
     {"--notify-targets", "notify_targets"},
     {"--replication-targets", "replication_targets"},
     {"--tiers", "tiers"},
+    {"--smb", "smb"},
     {"--federation", "federation"},
     {"--nodes", "nodes"},
     {"--zone", "zones"},

@@ -307,6 +307,8 @@ enum class phase : uint8_t
 };
 
 class storage_run;
+class storage_backing;
+namespace smb { class listener; }
 struct iam_state;
 
 struct response;
@@ -650,6 +652,8 @@ public:
 
     // Opens the store, which blocks and so runs before anything is bound.
     bool open(std::string& err);
+    // The file protocols' ports (--smb), started once the store is open; false with `err` when one cannot be had.
+    bool fs_start(std::string& err);
     bool listen_on(int fd);
     // A descriptor accepted somewhere else (the companion node), which becomes a
     // connection exactly as one of this run's own accepts does.
@@ -1534,6 +1538,9 @@ private:
     // and answers one; a runtime of one shard never calls the transport.
     channel_transport m_transport;
     shard_node        m_node;
+    // The network drives: the store as the file layer sees it, and SMB's port.
+    std::shared_ptr<storage_backing> m_fs_backing;
+    std::shared_ptr<smb::listener>   m_smb;
     authenticator*    m_auth;
     // The --idp runtime's sessions, verified here against the key it publishes.
     socketley::idp::session_verifier m_idp;
@@ -1766,6 +1773,8 @@ private:
     socketley::ring_reader m_reads{m_loop, recv_ring};
 
     friend class ::storage_instance;
+    friend class storage_backing;
+    friend class storage_staging;
 };
 
 }   // namespace socketley::storage

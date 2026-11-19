@@ -102,6 +102,12 @@ public:
     // start; none refuses every replication configuration.
     void set_replication_targets(std::string_view f) { m_replication_targets = std::string(f); }
     std::string_view get_replication_targets() const { return m_replication_targets; }
+    // SMB's port (--smb), "445" or "address:port", empty for none.
+    void set_smb(std::string_view v) { m_smb = std::string(v); }
+    std::string_view get_smb() const { return m_smb; }
+    // The port of --smb, 0 for none, and its address in network order, 0 for every one of --bind's.
+    uint16_t smb_port() const;
+    uint32_t smb_address() const;
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.
     void set_tiers_file(std::string_view f) { m_tiers_file = std::string(f); }
     std::string_view get_tiers_file() const { return m_tiers_file; }
@@ -164,6 +170,7 @@ private:
     std::string m_dir;
     bool        m_anonymous{false};
     std::string m_idp;
+    std::string m_smb;
     bool        m_acls{false};
     uint64_t    m_max_bytes{0};
     std::string m_access_key;

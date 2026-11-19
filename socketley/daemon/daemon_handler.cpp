@@ -6475,6 +6475,11 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
                 conn->write_buf = "cannot change the tiers file while running; stop, import, and start\n";
                 return 1;
             }
+            if (cfg.has("smb") && cfg.storage_smb != std::string(stg->get_smb()))
+            {
+                conn->write_buf = "cannot change the SMB port while running; stop, import, and start\n";
+                return 1;
+            }
             if (cfg.has("nodes") && cfg.storage_nodes != std::string(stg->get_nodes_file()))
             {
                 conn->write_buf = "cannot change the nodes file while running; stop, import, and start\n";

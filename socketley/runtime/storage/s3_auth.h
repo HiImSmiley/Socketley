@@ -223,6 +223,8 @@ public:
     virtual std::string login_hash(std::string_view /*id*/) const { return {}; }
     // Every user the credentials and the IAM API declare.
     virtual std::vector<std::shared_ptr<const user_identity>> users() const { return {}; }
+    // The secret of `access_key`, which a network drive's NTLM sign-in proves it knows; empty for a key that is none.
+    virtual std::string smb_secret(std::string_view /*access_key*/) { return {}; }
     // Whether user `id` is an admin, by the credentials file or the IAM group of admins.
     virtual bool admin_user(std::string_view /*id*/) const { return false; }
     // The display name of user `id` as an Owner element gives it, the id itself for one no longer known.

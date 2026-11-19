@@ -1,0 +1,44 @@
+#pragma once
+// fs::backing answered by the storage runtime, in storage_fs.cpp.
+#include <memory>
+#include <string>
+#include <unordered_set>
+
+#include "../../shared/storage/fs_backing.h"
+
+namespace socketley::storage
+{
+
+class storage_run;
+struct conn;
+
+class storage_backing final : public fs::backing
+{
+public:
+    explicit storage_backing(storage_run& run);
+
+    std::vector<fs::share> shares(const fs::who& w) override;
+    std::string nt_hash(std::string_view user) override;
+    void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
+    void list(const fs::who& w, const fs::share& s, std::string folder, std::string cursor, size_t max,
+              std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb) override;
+    void read(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
+              std::function<void(fs::fs_err, std::string)> cb) override;
+    void stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
+               std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb) override;
+    void make_folder(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb) override;
+    void remove(const fs::who& w, const fs::share& s, std::string key, bool tree,
+                std::function<void(fs::fs_err)> cb) override;
+    void move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
+              std::function<void(fs::fs_err)> cb) override;
+    void space(const fs::who& w, const fs::share& s, std::function<void(uint64_t, uint64_t)> cb) override;
+
+private:
+    // A request's stand-in for `w`, which the policies judge as they judge an S3 request of that user.
+    std::shared_ptr<conn> judge(const fs::who& w);
+
+    storage_run& m_run;
+    std::unordered_set<std::string> m_short_said;
+};
+
+}   // namespace socketley::storage

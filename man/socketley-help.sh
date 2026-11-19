@@ -1989,6 +1989,8 @@ lua_config() {
     echo "│ --replication-targets  │ S3 endpoints buckets replicate to:  │"
     echo "│   <file>               │ 'name url region key secret' lines; │"
     echo "│                        │ only an admin key may name one      │"
+    echo "│ --smb <port>           │ The buckets as network drives over  │"
+    echo "│                        │ SMB 2/3, or address:port            │"
     echo "│ --tiers <file>         │ S3 endpoints a lifecycle moves      │"
     echo "│                        │ versions to, named as their class   │"
     echo "│ --federation <file>    │ OIDC and LDAP identities STS takes, │"
