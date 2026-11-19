@@ -263,6 +263,9 @@ grep -q 'partitions 4' <<<"$out" && grep -q 'retention.ms=31536000000' <<<"$out"
 
 # Kafka's own files: a segment per partition directory, named by its base offset.
 [ -f "$T/data/orders-0/00000000000000000000.log" ] && ok || bad "the segment is Kafka's file" "$(ls -la "$T/data" 2>&1)"
+out=$("$BIN" stream dump "$T/data/orders-0/00000000000000000000.log" --records 2>&1)
+grep -q '^baseOffset: 0 lastOffset: 2 count: 3 .* isvalid: true$' <<<"$out" && grep -q '^| offset: 0 .* key: k1 payload: v1$' <<<"$out" \
+    && ok || bad "stream dump reads the segment without a daemon, batches and records" "$out"
 
 "$BIN" stop events >/dev/null 2>&1
 "$BIN" start events >/dev/null 2>&1 || bad "the stream starts again" "$(tail -3 "$SOCKETLEY_DLOG")"

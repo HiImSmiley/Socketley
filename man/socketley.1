@@ -20442,6 +20442,15 @@ client that mixes the two sets to murmur2_random).
 Records from every partition in turn, or one, the values a line each, or each as
 a JSON object with its partition, offset, timestamp and key.
 .TP
+.BI "socketley stream dump " "segment file" " [\-\-records]"
+A segment file read without a daemon, a batch a line as
+.B kafka\-dump\-log.sh
+prints it (offsets, sequences, producer, timestamp, size, codec, CRC and
+whether it holds), and with
+.B \-\-records
+each record of an uncompressed batch; exit 2 when a batch does not read or its
+CRC does not hold.
+.TP
 .BI "socketley " stream " groups"
 .TP
 .BI "socketley " stream " group show " group

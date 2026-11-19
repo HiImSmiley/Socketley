@@ -766,6 +766,9 @@ int cli_dispatch(int argc, char** argv)
                 return cli_runtime_verb(argc, argv);
             return cli_forward(argc, argv);
         case fnv1a("stream"):
+            // A segment file read here, with no daemon, as kafka-dump-log.sh reads it.
+            if (argc >= 3 && std::string_view(argv[2]) == "dump")
+                return cli_stream_dump(argc, argv);
             // `socketley stream topics` is the runtime named stream; `stream <stream> topics` is what its verbs run.
             if (argc >= 3 && cli_names_runtime("stream", argv[2]))
                 return cli_runtime_verb(argc, argv);
