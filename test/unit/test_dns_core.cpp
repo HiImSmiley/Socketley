@@ -1,9 +1,17 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <csignal>
+#include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "shared/dns/cache.h"
 #include "shared/dns/message.h"
 #include "shared/dns/special_use.h"
 #include "shared/dns/wire.h"
@@ -245,4 +253,252 @@ TEST_CASE("special use: the reverse zones of private, loopback, link-local, shar
         CAPTURE(n);
         CHECK_FALSE(private_reverse(wire_of(n)));
     }
+}
+
+namespace
+{
+
+// A region shared with children, as the daemon's memfd is with shards.
+struct region
+{
+    size_t len;
+    void* base;
+    explicit region(size_t maxmemory) : len(cache::region_size(maxmemory))
+    {
+        base = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(base != MAP_FAILED);
+        REQUIRE(cache::format(base, len));
+    }
+    ~region() { ::munmap(base, len); }
+};
+
+// One A record for `owner` (written after a question at offset 12) and where its TTL is.
+struct one_answer
+{
+    std::string sections;
+    uint16_t ttl_at[1]{6};
+    cache::entry_in in;
+    explicit one_answer(uint32_t ttl, uint8_t last_byte = 1)
+    {
+        sections = std::string("\xc0\x0c\x00\x01\x00\x01", 6);
+        socketley::bytes::append_be32(sections, ttl);
+        sections += std::string("\x00\x04\xc0\x00\x02", 5);
+        sections += static_cast<char>(last_byte);
+        in.an = 1;
+        in.sections = sections;
+        in.ttl_at = ttl_at;
+        in.ttl_count = 1;
+        in.ttl = ttl;
+        in.stale = 3600;
+    }
+};
+
+struct answer_buf
+{
+    uint8_t b[4096]{};
+    size_t qend{0};
+    explicit answer_buf(const std::string& q)
+    {
+        std::memcpy(b, q.data(), q.size());
+        qend = q.size();
+    }
+};
+
+}   // namespace
+
+TEST_CASE("cache: an answer comes back with the client's question, its counts, and each TTL counted down")
+{
+    region r(4 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    const std::string name = wire_of("www.example.net.");
+    const cache::key k{name, type::A};
+    one_answer a(300);
+    REQUIRE(c.insert(k, a.in, 1000));
+
+    // The client asked as WWW.Example.NET: its spelling is what goes back, the record's pointer still at offset 12.
+    std::string q = query("WWW.Example.NET", type::A);
+    answer_buf out(q);
+    cache::hit_info info;
+    const size_t n = c.lookup(k, out.b, out.qend, sizeof out.b, 1100, info);
+    REQUIRE(n == out.qend + a.sections.size());
+    CHECK(info.how == cache::found::fresh);
+    CHECK(info.ttl_left == 200);
+    CHECK(rd16(out.b + 6) == 1);
+    CHECK(std::string(reinterpret_cast<char*>(out.b) + 12, 4) == "\x03WWW");
+    CHECK(rd32(out.b + out.qend + 6) == 200);
+    CHECK(out.b[n - 1] == 1);
+
+    // Another type, another view, DO set: other keys, nothing found.
+    CHECK(c.lookup(cache::key{name, type::AAAA}, out.b, out.qend, sizeof out.b, 1100, info) == 0);
+    CHECK(c.lookup(cache::key{name, type::A, 1, cache::key_do}, out.b, out.qend, sizeof out.b, 1100, info) == 0);
+    CHECK(c.lookup(cache::key{name, type::A, 1, 0, 3}, out.b, out.qend, sizeof out.b, 1100, info) == 0);
+
+    // Expired, it is stale: 30 seconds of TTL, and only when stale answers are asked for.
+    REQUIRE(c.lookup(k, out.b, out.qend, sizeof out.b, 1400, info) > 0);
+    CHECK(info.how == cache::found::stale);
+    CHECK(rd32(out.b + out.qend + 6) == 30);
+    CHECK(c.lookup(k, out.b, out.qend, sizeof out.b, 1400, info, false) == 0);
+    // Past its stale time it is gone.
+    CHECK(c.lookup(k, out.b, out.qend, sizeof out.b, 1000 + 300 + 3600, info) == 0);
+
+    // A newer answer for the key replaces the older.
+    one_answer b(60, 9);
+    REQUIRE(c.insert(k, b.in, 2000));
+    REQUIRE(c.lookup(k, out.b, out.qend, sizeof out.b, 2001, info) > 0);
+    CHECK(out.b[out.qend + b.sections.size() - 1] == 9);
+}
+
+TEST_CASE("cache: a refresh is claimed once, near the end of a hit entry's life")
+{
+    region r(4 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    const std::string name = wire_of("hot.example.");
+    const cache::key k{name, type::A};
+    one_answer a(100);
+    REQUIRE(c.insert(k, a.in, 0));
+    std::string q = query("hot.example", type::A);
+    answer_buf out(q);
+    cache::hit_info info;
+    REQUIRE(c.lookup(k, out.b, out.qend, sizeof out.b, 10, info) > 0);
+    CHECK_FALSE(info.prefetch);
+    REQUIRE(c.lookup(k, out.b, out.qend, sizeof out.b, 95, info) > 0);
+    CHECK(info.prefetch);
+    // Another shard sees it claimed.
+    cache other;
+    REQUIRE(other.attach(r.base, r.len, 1));
+    REQUIRE(other.lookup(k, out.b, out.qend, sizeof out.b, 96, info) > 0);
+    CHECK_FALSE(info.prefetch);
+}
+
+TEST_CASE("cache: the ring overwrites the oldest, keeps what is hit, and a flush forgets")
+{
+    region r(1 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    std::string q = query("n.example", type::A);
+    answer_buf out(q);
+    cache::hit_info info;
+    std::vector<std::string> names;
+    for (int i = 0; i < 20000; ++i)
+        names.push_back(wire_of(("n" + std::to_string(i) + ".example.").c_str()));
+    one_answer a(3600);
+    // The first name is asked for all along, so it is written again before the ring comes round.
+    for (int i = 0; i < 20000; ++i)
+    {
+        REQUIRE(c.insert(cache::key{names[i], type::A}, a.in, 1));
+        c.lookup(cache::key{names[0], type::A}, out.b, out.qend, sizeof out.b, 2, info);
+    }
+    CHECK(c.lookup(cache::key{names[0], type::A}, out.b, out.qend, sizeof out.b, 2, info) > 0);
+    // 20,000 entries of 128 bytes are more than a 1 MiB ring holds: the earliest are gone, the latest are there.
+    CHECK(c.lookup(cache::key{names[1], type::A}, out.b, out.qend, sizeof out.b, 2, info) == 0);
+    CHECK(c.lookup(cache::key{names[19999], type::A}, out.b, out.qend, sizeof out.b, 2, info) > 0);
+    CHECK(c.counted()->reinserted.load() > 0);
+
+    c.flush_name(names[19999]);
+    CHECK(c.lookup(cache::key{names[19999], type::A}, out.b, out.qend, sizeof out.b, 2, info) == 0);
+    CHECK(c.lookup(cache::key{names[19998], type::A}, out.b, out.qend, sizeof out.b, 2, info) > 0);
+    c.flush_all();
+    CHECK(c.lookup(cache::key{names[19998], type::A}, out.b, out.qend, sizeof out.b, 2, info) == 0);
+    // Written after the flush, it is found again.
+    REQUIRE(c.insert(cache::key{names[19998], type::A}, a.in, 3));
+    CHECK(c.lookup(cache::key{names[19998], type::A}, out.b, out.qend, sizeof out.b, 3, info) > 0);
+}
+
+TEST_CASE("cache: what one process writes another reads, and a shard that died holding a bucket does not keep it")
+{
+    region r(4 << 20);
+    const std::string name = wire_of("shared.example.");
+    const cache::key k{name, type::A};
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0)
+    {
+        cache w;
+        if (!w.attach(r.base, r.len, 3))
+            ::_exit(1);
+        one_answer a(300, 7);
+        ::_exit(w.insert(k, a.in, 50) ? 0 : 2);
+    }
+    int st = 0;
+    REQUIRE(::waitpid(pid, &st, 0) == pid);
+    REQUIRE(WIFEXITED(st));
+    REQUIRE(WEXITSTATUS(st) == 0);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    std::string q = query("shared.example", type::A);
+    answer_buf out(q);
+    cache::hit_info info;
+    const size_t n = c.lookup(k, out.b, out.qend, sizeof out.b, 60, info);
+    REQUIRE(n > 0);
+    CHECK(out.b[n - 1] == 7);
+
+    // A shard killed while it holds a bucket leaves it odd: inserts that land there are skipped, not waited for,
+    // until the next process at that shard's index attaches and gives it back.
+    std::vector<std::string> names;
+    for (int i = 0; i < 4000; ++i)
+        names.push_back(wire_of(("k" + std::to_string(i) + ".example.").c_str()));
+    one_answer a(300, 8);
+    const auto failures = [&] {
+        int f = 0;
+        for (const auto& nm : names)
+            f += c.insert(cache::key{nm, type::A}, a.in, 61) ? 0 : 1;
+        return f;
+    };
+    int held_dead = 0;
+    for (int attempt = 0; attempt < 30 && held_dead == 0; ++attempt)
+    {
+        const pid_t victim = ::fork();
+        REQUIRE(victim >= 0);
+        if (victim == 0)
+        {
+            cache w;
+            if (!w.attach(r.base, r.len, 5))
+                ::_exit(1);
+            // Every bucket taken and given back in turn, for ever, until it is killed inside one.
+            for (;;)
+                w.flush_name(name);
+        }
+        ::usleep(20000);
+        ::kill(victim, SIGKILL);
+        REQUIRE(::waitpid(victim, &st, 0) == victim);
+        held_dead = failures();
+        if (held_dead == 0)
+            continue;
+        // Not waited for: the failures came back at once, and they stay until the successor attaches.
+        CHECK(failures() == held_dead);
+        cache successor;
+        REQUIRE(successor.attach(r.base, r.len, 5));
+        CHECK(failures() == 0);
+    }
+    CHECK(held_dead > 0);
+}
+
+TEST_CASE("cache: a region full of garbage is read as misses, never as a fault")
+{
+    region r(1 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    one_answer a(300);
+    std::vector<std::string> names;
+    for (int i = 0; i < 500; ++i)
+    {
+        names.push_back(wire_of(("g" + std::to_string(i) + ".example.").c_str()));
+        REQUIRE(c.insert(cache::key{names.back(), type::A}, a.in, 1));
+    }
+    // Everything past the header scribbled over: slots point anywhere, entries say any length.
+    std::mt19937_64 rng(42);
+    auto* bytes = static_cast<uint8_t*>(r.base);
+    for (size_t i = 4096; i < r.len; ++i)
+        bytes[i] = static_cast<uint8_t>(rng());
+    std::string q = query("g1.example", type::A);
+    answer_buf out(q);
+    cache::hit_info info;
+    for (const auto& n : names)
+        c.lookup(cache::key{n, type::A}, out.b, out.qend, sizeof out.b, 2, info);
+    // And inserting into it still works for a name it can then find.
+    const std::string fresh = wire_of("after.example.");
+    REQUIRE(c.insert(cache::key{fresh, type::A}, a.in, 2) || c.counted()->insert_skipped.load() > 0);
+    CHECK(c.attach(r.base, r.len, 1));
 }

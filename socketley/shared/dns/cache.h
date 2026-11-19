@@ -1,0 +1,144 @@
+#pragma once
+// The resolver's cache, one region of memory every shard maps (a memfd the daemon makes before it forks them), read
+// without a lock and written without waiting.
+//
+//   header   magic, version, sizes, the hash key, the ring's head, counters, the bucket each shard is writing
+//   buckets  2^k of 128 bytes: a seqlock word and seven slots { tag, expiry, position in the ring }
+//   arena    a ring of 64-byte-aligned entries, written once at the head and never moved
+//
+// A reader hashes the key to a bucket, copies its slots between two reads of the bucket's word, and for a slot whose
+// tag matches copies the entry, then checks that the entry still names the position it was written at and that the
+// head has not come round to it meanwhile. Anything torn, stale or out of bounds is a miss, never a fault: the region
+// is shared with other processes and is read as data from strangers.
+//
+// A writer takes space at the head with one atomic add, writes the entry, and then tries the bucket's word: odd from
+// even with a compare-and-swap. A bucket another shard is writing is not waited for; the insert is skipped and
+// counted. A shard that died holding a bucket left its index in the header, and its successor releases it.
+//
+// Eviction is the ring's: the oldest entries are written over. An entry hit at least twice in the last tenth of the
+// ring before it is overwritten is written again at the head, so what is asked for often stays (FIFO with
+// reinsertion, the second chance of CLOCK without a hand).
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+namespace socketley::dns
+{
+
+class cache
+{
+public:
+    // What an entry is.
+    enum class kind : uint8_t
+    {
+        answer = 1,      // a whole answer to a question: its three sections, counts and rcode
+        delegation = 2,  // a zone's NS records in the authority section, their addresses in the additional
+    };
+
+    struct key
+    {
+        std::string_view qname;   // lower case wire form
+        uint16_t qtype{0};
+        uint16_t qclass{1};
+        uint8_t  flags{0};        // DO and CD of the question, which change what an answer holds
+        uint8_t  view{0};         // the client group's view, for answers that differ by who asks
+        kind     what{kind::answer};
+    };
+    static constexpr uint8_t key_do = 1, key_cd = 2;
+
+    // What goes in: the sections as an answer to this question holds them after its question, written by a writer
+    // whose question sat at offset 12, so a compression pointer into the question still points at the same name.
+    struct entry_in
+    {
+        uint8_t  rcode{0};
+        bool     ad{false};
+        uint8_t  status{0};          // the validator's verdict, kept for the log
+        uint16_t an{0}, ns{0}, ar{0};
+        std::string_view sections;   // the records, OPT left out
+        // Where each record's TTL field is in `sections`, in record order.
+        const uint16_t* ttl_at{nullptr};
+        uint16_t ttl_count{0};
+        uint32_t ttl{0};             // how long the entry is fresh
+        uint32_t stale{0};           // how long after that it may still be served stale (RFC 8767)
+    };
+
+    enum class found : uint8_t
+    {
+        none,
+        fresh,
+        stale,   // expired but within its stale time; served only when nothing fresher comes
+    };
+
+    struct hit_info
+    {
+        found    how{found::none};
+        uint8_t  rcode{0};
+        bool     ad{false};
+        uint8_t  status{0};
+        uint32_t ttl_left{0};
+        // The first time this entry is found in the last tenth of its life, after two hits, so one shard refreshes it.
+        bool     prefetch{false};
+        uint16_t an{0}, ns{0}, ar{0};
+    };
+
+    struct counters
+    {
+        std::atomic<uint64_t> hits, stale_hits, misses, inserts, insert_skipped, torn, reinserted, flushed;
+    };
+
+    // How many bytes a region for `maxmemory` of entries takes, the index and header included.
+    static size_t region_size(size_t maxmemory);
+
+    // A fresh region over `len` zeroed bytes at `base`, which every shard then attaches; false when it is too small.
+    static bool format(void* base, size_t len);
+
+    cache() = default;
+    // Attach to a formatted region as shard `shard` (the bucket a predecessor at this index died holding is
+    // released); false when the region is not one, or of another version or size.
+    bool attach(void* base, size_t len, uint32_t shard);
+    bool attached() const { return m_h != nullptr; }
+
+    // The answer to `k` written to `out` (`cap` bytes) after the client's header and question, which the caller has
+    // already put at out[0..question_end): counts set, each TTL the time left (30 s for a stale answer), the header's
+    // rcode and AD set from the entry. Its length, 0 for none.
+    size_t lookup(const key& k, uint8_t* out, size_t question_end, size_t cap, uint32_t now_s, hit_info& info,
+                  bool allow_stale = true);
+
+    // `e` kept for `k`; false when it was not (too large, or its bucket was being written by another shard).
+    bool insert(const key& k, const entry_in& e, uint32_t now_s);
+
+    // Every entry forgotten, or every entry for one name (each of its types).
+    void flush_all();
+    void flush_name(std::string_view qname);
+
+    const counters* counted() const;
+    uint64_t entries_bytes() const;
+
+    // The clock every shard reads the region's times by: whole seconds since boot.
+    static uint32_t now();
+
+    static constexpr uint32_t max_entry = 65535 + 256;
+
+private:
+    struct header;
+    struct bucket;
+
+    // The bucket a key falls in and the tag that tells it from the bucket's other keys.
+    uint64_t hash(const key& k) const;
+    bool lock(bucket& b);
+    void unlock(bucket& b);
+    // The entry at ring position `pos` copied to `scratch` when it is still there and whole; its length or 0.
+    size_t read_entry(uint64_t pos, uint8_t* scratch, size_t cap) const;
+    bool reinsert(uint64_t pos);
+    uint64_t take_space(uint32_t len);
+
+    header*  m_h{nullptr};
+    bucket*  m_buckets{nullptr};
+    uint8_t* m_arena{nullptr};
+    uint64_t m_arena_len{0};
+    uint64_t m_mask{0};
+    uint32_t m_shard{0};
+};
+
+}   // namespace socketley::dns
