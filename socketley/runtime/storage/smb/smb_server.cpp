@@ -330,11 +330,36 @@ void connection::finish(const std::shared_ptr<work>& w)
         m_idle();
 }
 
+void connection::let_go(open& o)
+{
+    const fs::share* sh = share_of(o);
+    if (o.pipe || o.directory || !sh)
+        return;
+    // As a CLOSE would: removed when it was to be, its writes made the object otherwise. A staging holds itself
+    // through its commit, so neither waits for this connection.
+    if (o.delete_on_close)
+    {
+        m_store.remove(who_of(o), *sh, o.key, false, [](fs::fs_err) {});
+        return;
+    }
+    if (!o.dirty)
+        return;
+    if (o.staging)
+    {
+        o.staging->commit([](fs::fs_err) {});
+        return;
+    }
+    m_store.stage(who_of(o), *sh, o.key, false, [](fs::fs_err e, std::shared_ptr<fs::staging> st)
+    {
+        if (e == fs::fs_err::ok && st)
+            st->commit([](fs::fs_err) {});
+    });
+}
+
 void connection::closing()
 {
     for (auto& [vid, o] : m_opens)
-        if (o.dirty && o.staging)
-            o.staging->commit([](fs::fs_err) {});
+        let_go(o);
     m_opens.clear();
     m_sessions.clear();
 }
@@ -390,7 +415,13 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     if (c == cmd::logoff)
     {
         const uint64_t sid = se.id;
-        std::erase_if(m_opens, [sid](const auto& p) { return p.second.session == sid; });
+        std::erase_if(m_opens, [this, sid](auto& p)
+        {
+            if (p.second.session != sid)
+                return false;
+            let_go(p.second);
+            return true;
+        });
         // The answer is signed with the session's key, so the session goes once it is made.
         r(status::success, build_empty());
         m_sessions.erase(sid);
@@ -411,7 +442,13 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     {
         const uint64_t sid = se.id;
         const uint32_t tid = h.tree_id;
-        std::erase_if(m_opens, [sid, tid](const auto& p) { return p.second.session == sid && p.second.tree == tid; });
+        std::erase_if(m_opens, [this, sid, tid](auto& p)
+        {
+            if (p.second.session != sid || p.second.tree != tid)
+                return false;
+            let_go(p.second);
+            return true;
+        });
         se.trees.erase(t);
         r(status::success, build_empty());
         return;

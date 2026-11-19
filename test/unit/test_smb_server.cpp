@@ -673,3 +673,32 @@ TEST_CASE("IPC$'s \\srvsvc lists the shares over IOCTL and over WRITE and READ, 
     transceive(f, rpc_bind(), 4280, h);
     CHECK(h.status == status::invalid_device_request);
 }
+
+TEST_CASE("a file left open is settled as its CLOSE would be: by TREE_DISCONNECT, LOGOFF and a connection's end")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id a, b, gone;
+    REQUIRE(c.create("left-by-tree.txt", disp_overwrite_if, 0, a) == status::success);
+    REQUIRE(c.write(a, 0, "written, never closed") == status::success);
+    REQUIRE(c.create("made-and-left.txt", disp_create, 0, b) == status::success);
+    REQUIRE(c.create("readme.txt", disp_open, opt_delete_on_close, gone, 0x00010000) == status::success);
+    std::string body;
+    p16(body, 4);
+    p16(body, 0);
+    header h;
+    c.send(cmd::tree_disconnect, body, h);
+    REQUIRE(h.status == status::success);
+    CHECK(c.store.objects["left-by-tree.txt"] == "written, never closed");
+    CHECK(c.store.objects.contains("made-and-left.txt"));
+    CHECK_FALSE(c.store.objects.contains("readme.txt"));
+    // A connection that ends with a file open stores what was written to it.
+    REQUIRE(c.connect("files") == status::success);
+    file_id d;
+    REQUIRE(c.create("left-by-close.txt", disp_overwrite_if, 0, d) == status::success);
+    REQUIRE(c.write(d, 0, "the client went away") == status::success);
+    c.conn->closing();
+    CHECK(c.store.objects["left-by-close.txt"] == "the client went away");
+}

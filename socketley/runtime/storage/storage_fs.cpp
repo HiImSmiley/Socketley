@@ -70,7 +70,7 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
 
 // ─── Staging ────────────────────────────────────────────────────────────────
 
-class storage_staging final : public fs::staging
+class storage_staging final : public fs::staging, public std::enable_shared_from_this<storage_staging>
 {
 public:
     storage_staging(storage_run& run, std::string bucket, std::string key, int fd, std::string tmp)
@@ -158,14 +158,21 @@ public:
         pm->op = std::move(op);
         pm->buf.resize(chunk);
         pm->cb = std::move(cb);
+        // The staging lives until its commit is over, whoever lets go of it meanwhile (a connection that closes).
+        pm->self = shared_from_this();
+        m_pump = pm;
+        // The put's callbacks hold the pump weakly, or the pump that owns the put would keep both forever.
+        std::weak_ptr<pump> weak = pm;
         auto alive = m_alive;
-        pm->op->on_ready([this, alive, pm]() { if (*alive) step(pm); });
-        pm->op->on_failed([alive, pm](st why)
+        pm->op->on_ready([this, alive, weak]()
         {
-            if (!*alive || pm->done)
-                return;
-            pm->done = true;
-            pm->cb(err_of(why));
+            if (auto p = weak.lock(); p && *alive)
+                step(p);
+        });
+        pm->op->on_failed([this, alive, weak](st why)
+        {
+            if (auto p = weak.lock(); p && *alive && !p->done)
+                end(p, err_of(why));
         });
         step(pm);
     }
@@ -213,6 +220,7 @@ private:
         size_t   fill{0}, at{0};
         bool     reading{false}, finishing{false}, done{false};
         std::function<void(fs::fs_err)> cb;
+        std::shared_ptr<storage_staging> self;
     };
     struct copy
     {
@@ -222,14 +230,24 @@ private:
         std::function<void(fs::fs_err)> cb;
     };
 
+    // The commit's answer, once: the pump and the staging's hold on itself let go of before it is given.
+    void end(const std::shared_ptr<pump>& p, fs::fs_err e)
+    {
+        p->done = true;
+        auto cb = std::move(p->cb);
+        p->cb = nullptr;
+        auto self = std::move(p->self);
+        m_pump.reset();
+        cb(e);
+    }
+
     void step(const std::shared_ptr<pump>& p)
     {
         if (p->done || p->reading || p->finishing)
             return;
         if (p->op->failed())
         {
-            p->done = true;
-            p->cb(err_of(p->op->status()));
+            end(p, err_of(p->op->status()));
             return;
         }
         // What was read goes to the put first, as far as it takes it.
@@ -244,14 +262,15 @@ private:
         {
             p->finishing = true;
             auto alive = m_alive;
-            p->op->finish(nullptr, [this, alive, p](put_result pr)
+            std::weak_ptr<pump> weak = p;
+            p->op->finish(nullptr, [this, alive, weak](put_result pr)
             {
-                if (!*alive || p->done)
+                auto q = weak.lock();
+                if (!q || !*alive || q->done)
                     return;
-                p->done = true;
                 if (pr.status == st::ok)
                     m_run.notify_put(m_bucket, m_key, pr.meta);
-                p->cb(err_of(pr.status));
+                end(q, err_of(pr.status));
             });
             return;
         }
@@ -266,9 +285,8 @@ private:
                 p->reading = false;
                 if (r <= 0)
                 {
-                    p->done = true;
                     p->op->abort();
-                    p->cb(fs::fs_err::io);
+                    end(p, fs::fs_err::io);
                     return;
                 }
                 p->read += static_cast<uint64_t>(r);
@@ -276,9 +294,8 @@ private:
                 step(p);
             }))
         {
-            p->done = true;
             p->op->abort();
-            p->cb(fs::fs_err::io);
+            end(p, fs::fs_err::io);
         }
     }
 
@@ -330,6 +347,8 @@ private:
     int          m_fd{-1};
     std::string  m_tmp;
     uint64_t     m_size{0};
+    // The commit under way, held here so the put waiting for room has an owner.
+    std::shared_ptr<pump> m_pump;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

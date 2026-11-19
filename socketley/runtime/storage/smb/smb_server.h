@@ -155,6 +155,8 @@ private:
     void commit(uint64_t vid, std::function<void(uint32_t)> then);
     void fill_listing(uint64_t vid, query_directory_req q, std::string out, size_t last, bool first, reply r);
     open* open_of(uint64_t vid);
+    // An open the client leaves without a CLOSE (a disconnect, LOGOFF, TREE_DISCONNECT), settled as its CLOSE would be.
+    void let_go(open& o);
     const fs::share* share_of(const open& o);
     fs::who who_of(const open& o);
     info_entry entry_of(const open& o) const;
