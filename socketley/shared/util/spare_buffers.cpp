@@ -7,9 +7,10 @@ namespace socketley::spare
 namespace
 {
 
-// 64 KiB to 8 MiB, at most 32 of them and 32 MiB: below that malloc is cheap, above it a buffer is rare.
+// 64 KiB to 8 MiB and the headers of an answer that carries 8 MiB (an SMB READ of MaxReadSize), at most 32 of them and
+// 32 MiB: below that malloc is cheap, above it a buffer is rare.
 constexpr size_t keep_min = 64u << 10;
-constexpr size_t keep_max = 8u << 20;
+constexpr size_t keep_max = (8u << 20) + (64u << 10);
 constexpr size_t total_max = 32u << 20;
 constexpr size_t count_max = 32;
 
