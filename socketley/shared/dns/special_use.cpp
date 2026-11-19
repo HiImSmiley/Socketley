@@ -16,21 +16,22 @@ struct suffix
     special_name     what;
 };
 
-// Each with its root's zero, so a comparison is of whole labels.
+// Each with its root's zero, so a comparison is of whole labels. A length byte is a literal of its own: "\x04" "arpa",
+// since "\x04arpa" reads as the one byte 0x4a followed by "rpa".
 constexpr suffix suffixes[] = {
     {{"\x09localhost\x00", 11}, special_name::localhost},
     {{"\x07invalid\x00", 9}, special_name::no_such},
     {{"\x04test\x00", 6}, special_name::no_such},
     {{"\x05onion\x00", 7}, special_name::no_such},
     {{"\x05local\x00", 7}, special_name::no_such},
-    {{"\x03alt\x00", 5}, special_name::no_such},
+    {{"\x03" "alt\x00", 5}, special_name::no_such},
     {{"\x08internal\x00", 10}, special_name::no_such},
-    {{"\x04home\x04arpa\x00", 11}, special_name::no_such},
-    {{"\x08resolver\x04arpa\x00", 15}, special_name::resolver},
+    {{"\x04home\x04" "arpa\x00", 11}, special_name::no_such},
+    {{"\x08resolver\x04" "arpa\x00", 15}, special_name::resolver},
 };
 
-constexpr std::string_view in_addr{"\x07in-addr\x04arpa\x00", 14};
-constexpr std::string_view ip6{"\x03ip6\x04arpa\x00", 10};
+constexpr std::string_view in_addr{"\x07in-addr\x04" "arpa\x00", 14};
+constexpr std::string_view ip6{"\x03ip6\x04" "arpa\x00", 10};
 
 // Whether the `bits`-long prefix `addr` lies wholly within a block whose reverse zone is answered here.
 bool prefix_is_private(int family, const uint8_t* addr, unsigned bits)

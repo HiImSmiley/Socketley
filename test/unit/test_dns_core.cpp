@@ -213,7 +213,8 @@ TEST_CASE("special use: the names a resolver answers itself, and only those")
 {
     std::string_view zone;
     CHECK(classify_special(wire_of("localhost."), &zone) == special_name::localhost);
-    CHECK(classify_special(wire_of("a.b.localhost."), &zone) == special_name::localhost);
+    const std::string below = wire_of("a.b.localhost.");
+    CHECK(classify_special(below, &zone) == special_name::localhost);
     CHECK(zone == wire_of("localhost."));
     for (const char* n : {"x.invalid.", "foo.test.", "hidden.onion.", "printer.local.", "x.alt.", "router.internal.",
                           "nas.home.arpa.", "home.arpa."})
