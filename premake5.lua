@@ -781,9 +781,9 @@ project "test_resp_parser"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
--- ─── Test: name resolver ───
+-- ─── Test: runtime name globs ───
 
-project "test_name_resolver"
+project "test_name_glob"
     kind "ConsoleApp"
     language "C++"
     cppdialect "C++latest"
@@ -795,7 +795,7 @@ project "test_name_resolver"
         "socketley"
     }
 
-    files { "test/unit/test_name_resolver.cpp" }
+    files { "test/unit/test_name_glob.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

@@ -144,7 +144,7 @@ jobs:
         run: |
           missing=0
           for b in socketley test_command_hashing test_cache_store test_resp_parser \
-                   test_name_resolver test_ws_parser; do
+                   test_name_glob test_ws_parser; do
             if [ ! -x "bin/Debug/$b" ]; then
               echo "missing: bin/Debug/$b"
               missing=1

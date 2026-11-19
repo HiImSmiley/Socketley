@@ -103,7 +103,7 @@ static std::string names_refusal(runtime_manager& manager, const runtime_instanc
 #include <grp.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include "../shared/net/name_resolver.h"
+#include "../shared/runtime/name_glob.h"
 #include <iomanip>
 #include <sstream>
 #include <iostream>

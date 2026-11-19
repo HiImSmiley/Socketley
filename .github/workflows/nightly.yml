@@ -132,7 +132,7 @@ jobs:
       - name: Verify the build
         run: |
           for b in socketley test_command_hashing test_cache_store test_resp_parser \
-                   test_name_resolver test_ws_parser; do
+                   test_name_glob test_ws_parser; do
             test -x "bin/Sanitize/$b" || { echo "missing bin/Sanitize/$b"; exit 1; }
           done
           # Prove the binary is actually instrumented.  A Sanitize build that
