@@ -1,6 +1,7 @@
 #include "dns_instance.h"
 #include "dns_answer.h"
 #include "dns_sign.h"
+#include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/dns/wire.h"
 #include "dns_zone.h"
@@ -206,8 +207,8 @@ bool parse_publish(std::string_view csv, std::vector<std::string>& v4, std::vect
     return true;
 }
 
-// This machine's addresses the internet can reach, from its interfaces: IPv4 outside the private, shared, loopback
-// and link-local blocks, IPv6 in 2000::/3. A host behind NAT has none, and is given its address with --publish.
+// This machine's addresses the internet can reach, from its interfaces. A host behind NAT has none, and is given its
+// address with --publish.
 void public_addresses(std::vector<std::string>& v4, std::vector<std::string>& v6)
 {
     ifaddrs* list = nullptr;
@@ -215,23 +216,20 @@ void public_addresses(std::vector<std::string>& v4, std::vector<std::string>& v6
         return;
     for (ifaddrs* i = list; i; i = i->ifa_next)
     {
-        if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK))
+        if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK) || !is_public_address(i->ifa_addr))
             continue;
         if (i->ifa_addr->sa_family == AF_INET)
         {
-            const auto* a = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in*>(i->ifa_addr)->sin_addr);
-            const bool priv = a[0] == 10 || a[0] == 127 || a[0] == 0 || (a[0] == 172 && (a[1] & 0xF0) == 16) ||
-                              (a[0] == 192 && a[1] == 168) || (a[0] == 169 && a[1] == 254) ||
-                              (a[0] == 100 && (a[1] & 0xC0) == 64) || a[0] >= 224;
-            std::string w(reinterpret_cast<const char*>(a), 4);
-            if (!priv && std::find(v4.begin(), v4.end(), w) == v4.end())
+            const auto* a = reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in*>(i->ifa_addr)->sin_addr);
+            std::string w(a, 4);
+            if (std::find(v4.begin(), v4.end(), w) == v4.end())
                 v4.push_back(std::move(w));
         }
         else if (i->ifa_addr->sa_family == AF_INET6)
         {
-            const auto* a = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in6*>(i->ifa_addr)->sin6_addr);
-            std::string w(reinterpret_cast<const char*>(a), 16);
-            if ((a[0] & 0xE0) == 0x20 && std::find(v6.begin(), v6.end(), w) == v6.end())
+            const auto* a = reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6*>(i->ifa_addr)->sin6_addr);
+            std::string w(a, 16);
+            if (std::find(v6.begin(), v6.end(), w) == v6.end())
                 v6.push_back(std::move(w));
         }
     }
