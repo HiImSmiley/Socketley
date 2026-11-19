@@ -462,6 +462,10 @@ struct conn
     // the next request behind this one.
     std::string in;
     s3_request  req;
+    // The ETags the If header's conditions name of keys other shards own, fetched before the request is judged
+    // (bucket, NUL, key to the quoted ETag, empty when there is no such object).
+    std::map<std::string, std::string> dav_if_etags;
+    bool        dav_if_fetched{false};
     std::chrono::steady_clock::time_point last_progress{};
     std::chrono::steady_clock::time_point request_began{};
 
@@ -1042,6 +1046,8 @@ public:
                         bool binding, bool request_uri = true);
     // Whether the request's If header holds, `path` being its own resource; false after answering 400 or 412.
     bool dav_if_holds(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path);
+    // True when the If header's ETags are all at hand; otherwise false, and `again` once they are.
+    bool dav_if_fetch(const std::shared_ptr<conn>& c, std::function<void(const std::shared_ptr<conn>&)> again);
     void dav_lock(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     void dav_unlock(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     // The locks rooted at `path`, or under it with `tree`, go with what was removed or moved there; `then` once every

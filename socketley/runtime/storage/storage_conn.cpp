@@ -1815,6 +1815,8 @@ void storage_run::store_doc(const std::shared_ptr<conn>& c, bucket_doc kind, std
 void storage_run::reset_request(const std::shared_ptr<conn>& c)
 {
     c->req.reset();
+    c->dav_if_etags.clear();
+    c->dav_if_fetched = false;
     c->body.clear();
     c->body.shrink_to_fit();
     c->body_left = 0;

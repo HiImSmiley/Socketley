@@ -17,6 +17,8 @@
 #   * a lock left on what was deleted or moved away, which would keep the next
 #     file of the name from being written
 #   * a LOCK of an unmapped name that makes no file (RFC 4918 9.10.4)
+#   * an If header's ETag judged by which shard took the request: a wrong one
+#     let by, or the right one refused, on a shard that does not own the key
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -137,6 +139,16 @@ check "and takes none to its new one" "$(code -u "$B" -T "$T/v1" "$U/~dav/docs/m
 tok=$(lock "$A" exclusive docs/unmapped.txt)
 check "a LOCK of an unmapped name gives a token" "${tok%%:*}" opaquelocktoken
 check "and makes it an empty file" "$(curl -s -u "$A" -o /dev/null -w '%{http_code} %{size_download}' "$U/~dav/docs/unmapped.txt")" "200 0"
+
+# ── an If header's ETag ─────────────────────────────────────────────────────
+code -u "$A" -T "$T/v1" "$U/~dav/docs/etag.txt" >/dev/null
+et=$(s3 "$A" -I "$U/docs/etag.txt" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p')
+check "a PUT whose If names another ETag is 412 on every shard" \
+    "$(eight -u "$A" -T "$T/v1" -H 'If: (["not-its-etag"])' "$U/~dav/docs/etag.txt")" "412 412 412 412 412 412 412 412"
+check "and one whose If names its ETag is made on every shard" \
+    "$(eight -u "$A" -T "$T/v1" -H "If: ([$et])" "$U/~dav/docs/etag.txt")" "201 201 201 201 201 201 201 201"
+check "and Not of its ETag is 412 on every shard" \
+    "$(eight -u "$A" -T "$T/v1" -H "If: (Not [$et])" "$U/~dav/docs/etag.txt")" "412 412 412 412 412 412 412 412"
 
 # Locks are memory: a restart of the runtime ends them.
 tok=$(lock "$A" exclusive docs/report.docx)

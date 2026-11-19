@@ -532,6 +532,18 @@ void storage_run::dav_put(const std::shared_ptr<conn>& c, std::string bucket, st
 {
     // A file written over is changed; one made also changes its folder, which is asked only when a lock there is
     // in the way, and the body waits unread until it is known. A refused body is not read, so its connection closes.
+    // The If header's ETags of other shards' keys come first, the body unread meanwhile.
+    const phase was = c->ph;
+    c->ph = phase::hook_wait;
+    if (!dav_if_fetch(c, [this, bucket, key, was](const std::shared_ptr<conn>& cc)
+    {
+        if (cc->ph != phase::hook_wait)
+            return;
+        cc->ph = was;
+        dav_put(cc, bucket, key);
+    }))
+        return;
+    c->ph = was;
     const bool keep = c->req.keep_alive;
     c->req.keep_alive = false;
     if (!dav_may_change(c, bucket, key, false, false))
@@ -577,6 +589,8 @@ void storage_run::dav_put_now(const std::shared_ptr<conn>& c, std::string bucket
 
 void storage_run::dav_body(const std::shared_ptr<conn>& c)
 {
+    if (!dav_if_fetch(c, [this](const std::shared_ptr<conn>& cc) { dav_body(cc); }))
+        return;
     s3_request& r = c->req;
     std::string bucket, key;
     split_dav(r.key, bucket, key);

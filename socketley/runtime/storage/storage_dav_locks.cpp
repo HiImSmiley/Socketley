@@ -20,6 +20,8 @@ namespace
 constexpr std::string_view ns_dav = "DAV:";
 // A dump of the table sent to a starting shard stops short of this, which is far past what a drive holds.
 constexpr size_t dump_max = 4u << 20;
+// The longest token this server hands out is well under this, and a lock's owner is a client's note about itself.
+constexpr size_t max_token = 64, max_owner = 8192;
 
 uint32_t timeout_of(std::string_view h)
 {
@@ -222,7 +224,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         case 'L':
         {
             if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.flag(infinite) || !r.u8(scope) || scope > 1 ||
-                !r.u32(timeout) || !r.bytes(owner, 8192) || !r.bytes(principal, 1024))
+                !r.u32(timeout) || !r.bytes(owner, max_owner) || !r.bytes(principal, 1024))
                 break;
             fs::lock_entry e;
             const fs::fs_err s = m_locks.lock(bucket, root, infinite, static_cast<fs::lock_scope>(scope), timeout,
@@ -237,7 +239,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         }
         case 'R':
         {
-            if (!r.bytes(token, 64) || !r.bytes(principal, 1024) || !r.u32(timeout))
+            if (!r.bytes(token, max_token) || !r.bytes(principal, 1024) || !r.u32(timeout))
                 break;
             fs::lock_entry e;
             const fs::fs_err s = m_locks.refresh(token, principal, timeout, now, e);
@@ -251,7 +253,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         }
         case 'U':
         {
-            if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.bytes(token, 64) || !r.bytes(principal, 1024))
+            if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.bytes(token, max_token) || !r.bytes(principal, 1024))
                 break;
             const fs::fs_err s = m_locks.unlock(bucket, root, token, principal, now);
             if (s != fs::fs_err::ok)
@@ -312,6 +314,72 @@ void storage_run::lock_op(std::string body, std::function<void(fs::fs_err, fs::l
     });
 }
 
+namespace
+{
+
+// The bucket and key an If list is about: its tag's, or the request's own; false for a tag that is no drive's URL.
+bool if_resource(const fs::if_list& l, const std::string& bucket, const std::string& path, std::string& b,
+                 std::string& k)
+{
+    b = bucket;
+    k = path;
+    if (l.resource.empty())
+        return true;
+    const size_t at = l.resource.find("/~dav/");
+    std::string decoded;
+    if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
+        return false;
+    split_dav(decoded, b, k);
+    return true;
+}
+
+}   // namespace
+
+bool storage_run::dav_if_fetch(const std::shared_ptr<conn>& c, std::function<void(const std::shared_ptr<conn>&)> again)
+{
+    if (c->dav_if_fetched)
+        return true;
+    c->dav_if_fetched = true;
+    const std::string_view ih = c->req.header("if");
+    if (ih.find('[') == std::string_view::npos)
+        return true;
+    const fs::if_header h = fs::parse_if(ih);
+    if (!h.ok)
+        return true;
+    std::string bucket, path;
+    split_dav(c->req.key, bucket, path);
+    std::vector<std::pair<std::string, std::string>> want;
+    for (const fs::if_list& l : h.lists)
+    {
+        std::string b, k;
+        if (!if_resource(l, bucket, path, b, k) || m_store.owns(b, k))
+            continue;
+        for (const fs::if_condition& cond : l.conditions)
+            if (cond.etag && c->dav_if_etags.try_emplace(b + '\0' + k).second)
+            {
+                want.emplace_back(b, k);
+                break;
+            }
+    }
+    if (want.empty())
+        return true;
+    // Every shard judges another's key by the ETag its owner has, so the answer is the same wherever it lands.
+    auto left = std::make_shared<size_t>(want.size());
+    std::weak_ptr<conn> weak = c;
+    for (auto& [b, k] : want)
+        m_store.stat_foreign(b, k, [weak, left, again, at = b + '\0' + k](st s, const object_meta& m)
+        {
+            auto cc = weak.lock();
+            if (!cc)
+                return;
+            if (s == st::ok)
+                cc->dav_if_etags[at] = "\"" + m.etag() + "\"";
+            if (--*left == 0 && !cc->dead)
+                again(cc);
+        });
+    return false;
+}
+
 bool storage_run::dav_if_holds(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path)
 {
     const std::string_view ih = c->req.header("if");
@@ -327,24 +395,25 @@ bool storage_run::dav_if_holds(const std::shared_ptr<conn>& c, const std::string
     // The header holds when one of its lists does: each token a live lock of its resource, each ETag its ETag.
     for (const fs::if_list& l : h.lists)
     {
-        std::string b = bucket, k = path;
-        if (!l.resource.empty())
-        {
-            const size_t at = l.resource.find("/~dav/");
-            std::string decoded;
-            if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
-                continue;
-            split_dav(decoded, b, k);
-        }
+        std::string b, k;
+        if (!if_resource(l, bucket, path, b, k))
+            continue;
         bool all = true;
         for (const fs::if_condition& cond : l.conditions)
         {
             bool yes;
             if (cond.etag)
             {
-                const object_meta* m = m_store.owns(b, k) ? m_store.find(b, k) : nullptr;
-                // Another shard's key is taken at its word, since its ETag is not here to compare.
-                yes = m ? cond.value == "\"" + m->etag() + "\"" : !m_store.owns(b, k);
+                if (m_store.owns(b, k))
+                {
+                    const object_meta* m = m_store.find(b, k);
+                    yes = m && cond.value == "\"" + m->etag() + "\"";
+                }
+                else
+                {
+                    const auto it = c->dav_if_etags.find(b + '\0' + k);
+                    yes = it != c->dav_if_etags.end() && !it->second.empty() && cond.value == it->second;
+                }
             }
             else
                 yes = m_locks.covers(cond.value, b, k, now);
@@ -453,6 +522,12 @@ void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, s
             app_reply(c, 400, "A LOCK without a body refreshes the one lock its If header names.\n");
             return;
         }
+        // A token longer than any this server hands out names no lock of it.
+        if (tokens[0].size() > max_token)
+        {
+            app_reply(c, 412, "No such lock.\n");
+            return;
+        }
         bytes::writer w;
         w.bytes(tokens[0]);
         w.bytes(lock_principal(*c));
@@ -484,6 +559,11 @@ void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, s
     }
     const bool shared = scope->child("shared", ns_dav) != nullptr;
     std::string owner = lock_owner_xml(info->child("owner", ns_dav));
+    if (owner.size() > max_owner)
+    {
+        app_reply(c, 400, "A lock's owner is at most 8 KiB.\n");
+        return;
+    }
     // What the path is decides what the lock covers: a folder's to the bottom unless Depth says 0, and an unmapped name
     // is made an empty file, as RFC 4918 9.10.4 has it.
     const auto take = [this, weak, bucket, timeout, shared, depth = std::string(depth), owner, answer, failed](
@@ -558,6 +638,12 @@ void storage_run::dav_unlock(const std::shared_ptr<conn>& c, std::string bucket,
     if (t.empty())
     {
         app_reply(c, 400, "UNLOCK names its lock in a Lock-Token header.\n");
+        return;
+    }
+    if (t.size() > max_token)
+    {
+        app_reply(c, 409, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:lock-token-matches-request-uri/>"
+                          "</D:error>\n");
         return;
     }
     // A folder named without its slash is unlocked by the lock it is under all the same.
