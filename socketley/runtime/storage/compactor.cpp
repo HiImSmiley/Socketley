@@ -42,11 +42,6 @@ bool eligible(const object_meta& m)
            m.size >= compactor::min_size;
 }
 
-bool same_version(const object_meta& a, const object_meta& b)
-{
-    return a.size == b.size && a.mtime_ms == b.mtime_ms && a.md5 == b.md5 && a.parts == b.parts;
-}
-
 }   // namespace
 
 struct compactor::job

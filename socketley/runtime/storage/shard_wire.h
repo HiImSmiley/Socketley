@@ -59,6 +59,8 @@ enum class op : uint8_t
     doc_abort     = 25,
     // From a sibling to the owner of a key: may I keep this version, and tell me when it changes.
     hot_hold      = 26,
+    // A rename, to the owner of the old key.
+    move          = 27,
 };
 
 // The op of a request, false when the payload is not one of ours.
@@ -95,6 +97,11 @@ std::string encode_version_page(st s, const version_page& page);
 bool        decode_version_page(std::string_view reply, st& s, version_page& page);
 // The page one shard holding every key would give, from each shard's; shorter than max_keys when a shard's was cut short.
 version_page merge_version_pages(std::vector<version_page> pages, size_t max_keys);
+
+std::string encode_move(std::string_view bucket, std::string_view from, std::string_view to, bool replace,
+                        const change_origin& who);
+bool        decode_move(std::string_view payload, std::string& bucket, std::string& from, std::string& to,
+                        bool& replace, change_origin& who);
 
 std::string encode_hot_drop(std::string_view bucket, std::string_view key);
 bool        decode_hot_drop(std::string_view payload, std::string& bucket, std::string& key);

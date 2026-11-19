@@ -143,6 +143,26 @@ void shard_node::change_header(uint32_t owner, std::string bucket, std::string k
     });
 }
 
+void shard_node::move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace,
+                      change_origin who, std::function<void(st)> cb)
+{
+    ++m_c.moves_out;
+    auto alive = m_alive;
+    m_transport.call(owner, wire::encode_move(bucket, from, to, replace, who),
+                     [this, alive, cb](bool ok, std::string_view reply)
+    {
+        if (!*alive)
+            return;
+        st s = st::io_error;
+        if (!ok || !wire::decode_status(reply, s))
+        {
+            ++m_c.peer_failures;
+            s = st::io_error;
+        }
+        cb(s);
+    });
+}
+
 void shard_node::invalidate(std::string bucket, std::string key, std::function<void()> done)
 {
     if (m_store.shards() <= 1)
@@ -1203,6 +1223,21 @@ void shard_node::serve(std::string_view payload, std::function<void(bool, std::s
             m_store.remove_version_local(bucket, key, std::move(version_id),
                 [reply](remove_result r) { reply(true, wire::encode_removed(r)); }, {}, bypass,
                 change_cause::remove, std::move(who), std::move(cond));
+            return;
+        }
+        case wire::op::move:
+        {
+            std::string bucket, from, to;
+            bool replace = false;
+            change_origin who;
+            if (!wire::decode_move(payload, bucket, from, to, replace, who))
+            {
+                reply(false, {});
+                return;
+            }
+            ++m_c.moves_in;
+            m_store.move_local(bucket, from, to, replace, std::move(who),
+                               [reply](st s) { reply(true, wire::encode_status(s)); });
             return;
         }
         case wire::op::set_tags:

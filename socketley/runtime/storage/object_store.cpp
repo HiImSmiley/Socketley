@@ -46,11 +46,6 @@ std::string prefix_successor(std::string s)
 namespace
 {
 
-st errno_status(int64_t res)
-{
-    return (res == -ENOSPC || res == -EDQUOT) ? st::storage_full : st::io_error;
-}
-
 constexpr size_t compact_chunk = 256 * 1024;
 // Journal bytes written and unsynced that force a sync under a load that never idles.
 constexpr uint64_t journal_sync_bytes = 1u << 20;
@@ -90,6 +85,7 @@ const char* status_name(st s)
         case st::invalid_bucket_state: return "invalid bucket state";
         case st::quota_exceeded:      return "quota exceeded";
         case st::invalid_key_name:    return "invalid key name";
+        case st::not_supported:       return "not supported here";
     }
     return "unknown";
 }
@@ -126,12 +122,6 @@ const std::string& object_store::hot_id(std::string_view bucket_name, std::strin
     m_hot_scratch.push_back('\0');
     m_hot_scratch.append(key);
     return m_hot_scratch;
-}
-
-// Same size, bytes and time: the version the index names, whatever wrote it.
-static bool same_version(const object_meta& a, const object_meta& b)
-{
-    return a.size == b.size && a.mtime_ms == b.mtime_ms && a.md5 == b.md5 && a.parts == b.parts;
 }
 
 const std::string* object_store::hot_get(std::string_view bucket_name, std::string_view key,
@@ -1511,7 +1501,7 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
         // Another node's write is made when it is newer than what this node has of the key, and past the quotas,
         // which that node judged it by.
         cluster_stamp stamp;
-        const bool cluster = cluster_stamp_of(rq.meta, stamp);
+        const bool cluster = !rq.moved && cluster_stamp_of(rq.meta, stamp);
         if (cluster)
             if (const st cv = cluster_verdict(*bp, rq.key, rq.meta, stamp); cv != st::ok)
             {
@@ -1520,7 +1510,7 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
             }
         // The landing shard judged the quota from its own bytes, which is only a
         // sample of the owner's, so the owner judges it again for the key it holds.
-        if (m_opts.nshards > 1 && m_opts.max_bytes)
+        if (m_opts.nshards > 1 && m_opts.max_bytes && !rq.moved)
         {
             const auto old = bp->objects.find(rq.key);
             const uint64_t held = old == bp->objects.end() || versioned(*bp, rq.key) ? 0 : old->second.size;
@@ -1531,7 +1521,7 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
             }
         }
         // The bucket's quota and its owner's are judged here, where every write of the key is, one at a time.
-        if (!cluster)
+        if (!cluster && !rq.moved)
         {
             const auto old = bp->objects.find(rq.key);
             const bool keeps_old = versioned(*bp, rq.key);
@@ -2265,6 +2255,12 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
                     }
                     tc->head.resize(static_cast<size_t>(n));
                     const decoded_header d = decode_object_header(tc->head);
+                    // A file being renamed away is the new key's to change, once the rename is over or undone.
+                    if (d.status == header_status::ok && d.key != tc->key && d.moved_from == tc->key)
+                    {
+                        tags_written(tc, st::busy, false);
+                        return;
+                    }
                     // Under the key's lane the file is the version the index names, or the store is not what it thinks.
                     if (d.status != header_status::ok || d.key != tc->key || !same_version(d.meta, tc->meta))
                     {
@@ -2643,7 +2639,8 @@ void object_store::open_file(int dir_fd, std::string rel, std::string key, size_
                             cb({st::io_error, -1, {}, 0, {}});
                             return;
                         }
-                        if (d.key != key)
+                        // A file being renamed away is still the old key's until the rename removes that.
+                        if (d.key != key && d.moved_from != key)
                         {
                             // Two keys of one hash, which is the case the key in
                             // the header is there to tell apart.

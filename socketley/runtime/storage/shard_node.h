@@ -41,6 +41,8 @@ struct shard_counters
     uint64_t commits_in{0};
     uint64_t removes_out{0};
     uint64_t removes_in{0};
+    uint64_t moves_out{0};
+    uint64_t moves_in{0};
     uint64_t tags_out{0};
     uint64_t tags_in{0};
     // Listings this shard fanned out, and pages it gave to a sibling's.
@@ -77,6 +79,8 @@ public:
                        header_change change, std::function<void(st, std::string)> cb) override;
     // Sent by the owner before it answers a commit or a delete, so no sibling answers the old bytes after it.
     void invalidate(std::string bucket, std::string key, std::function<void()> done) override;
+    void move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace, change_origin who,
+              std::function<void(st)> cb) override;
     void hold(uint32_t owner, std::string bucket, std::string key, const object_meta& read,
               std::function<void(bool)> cb) override;
     // Tells the siblings this shard has started, so they drop the copies they hold of its keys, which a

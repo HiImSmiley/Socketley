@@ -32,6 +32,7 @@
 // written behind it and synced in a group.
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -146,9 +147,23 @@ enum class st : uint8_t
     quota_exceeded,
     // A new object's key is not well-formed UTF-8, which every listing would write out as it is.
     invalid_key_name,
+    // The store cannot do it where the object lies (a rename in a versioned bucket, say), so the caller copies.
+    not_supported,
 };
 
 const char* status_name(st s);
+
+// What a failed disk call returns comes to: storage_full when the disk or its quota is, io_error otherwise.
+inline st errno_status(int64_t res)
+{
+    return (res == -ENOSPC || res == -EDQUOT) ? st::storage_full : st::io_error;
+}
+
+// Same size, bytes and time: the version the index names, whatever wrote it.
+inline bool same_version(const object_meta& a, const object_meta& b)
+{
+    return a.size == b.size && a.mtime_ms == b.mtime_ms && a.md5 == b.md5 && a.parts == b.parts;
+}
 
 // Whether `key` may name a new object: st::ok, st::key_too_long for none or past max_key_bytes, or st::invalid_key_name.
 st key_name_status(std::string_view key);
@@ -278,6 +293,8 @@ struct store_totals
     // Tag changes written into their object's header, and those that needed the object written again.
     uint64_t tag_writes{0};
     uint64_t tag_rewrites{0};
+    // Renames made without a copy.
+    uint64_t moves{0};
     // Object and version files whose headers the start read, zero when every journal was trusted.
     uint64_t start_files_read{0};
     // Empty files every bucket's pool holds ready for a small put, durable in pool/.
@@ -457,6 +474,8 @@ struct commit_request
     change_origin who;
     // The body's descriptor when its sync is left to the owner's commit, which runs it beside the event's record.
     int         body_fd{-1};
+    // A rename's: the bytes are an object already, counted in the quotas and stamped by whoever wrote them.
+    bool        moved{false};
 };
 
 // A body being written, from the first byte to the commit.
@@ -683,6 +702,9 @@ public:
     // Asks the owner whether `read` is the version it indexes, which also has it tell this shard when that changes.
     virtual void hold(uint32_t owner, std::string bucket, std::string key, const object_meta& read,
                       std::function<void(bool)> cb) = 0;
+    // Renames the object `from`, which `owner` holds, to `to`; object_store::move says how.
+    virtual void move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace,
+                      change_origin who, std::function<void(st)> cb) = 0;
 };
 
 class object_store
@@ -960,6 +982,17 @@ public:
     {
         set_tags(bucket, key, {}, std::move(tags), [cb = std::move(cb)](st s, std::string) { cb(s); });
     }
+
+    // Gives the object `from` the key `to` without copying a byte: its file takes the new key in a header slot, a link
+    // of it is committed as `to` by that key's owner, and `from` is then removed. An object already at `to` is
+    // replaced only with `replace` (precondition_failed otherwise); not_supported is a bucket that ever kept versions,
+    // a tiered object or a header with no room for the slot, which the caller copies instead. A crash in between
+    // leaves one of the two names, decided at the next start by whether `to` is the same file.
+    void move(std::string_view bucket, std::string_view from, std::string_view to, bool replace,
+              change_origin who, std::function<void(st)> cb);
+    // The step itself, which only the owner of `from` may run.
+    void move_local(std::string_view bucket, std::string_view from, std::string_view to, bool replace,
+                    change_origin who, std::function<void(st)> cb);
 
     // A new body made of an existing object's, or of its version `src_version` when that is not empty, with the
     // metadata `meta` names and the checksum `algo` of its bytes, or none.
@@ -1269,6 +1302,12 @@ private:
     // The bytes of noncurrent versions, counted with the bucket's.
     void version_bytes(bucket& b, int64_t delta);
     // A header change whose header is read: written into one of its slots, or the object written again with it.
+    struct move_state;
+    void move_slot(std::shared_ptr<move_state> mv);
+    void move_commit(std::shared_ptr<move_state> mv);
+    void move_back(std::shared_ptr<move_state> mv, st why);
+    void move_drop_old(std::shared_ptr<move_state> mv);
+    void move_end(std::shared_ptr<move_state> mv, st s);
     struct tag_change;
     void tags_in_place(std::shared_ptr<tag_change> tc, std::string slot, uint64_t at);
     void tags_rewrite(std::shared_ptr<tag_change> tc, uint64_t data_off);
@@ -1408,6 +1447,9 @@ private:
     // Set false when the store goes away, so a callback still in the ring finds out.
     std::shared_ptr<bool> m_alive;
     uint32_t m_inflight{0};
+    // Renames left with their slot written and neither made nor undone, which only a start that reads the headers
+    // settles: a stop with any leaves no clean marker.
+    uint32_t m_unsettled_moves{0};
     uint32_t m_puts_active{0};
     bool     m_clean_start{false};
     // A journal write or sync failed, so a stop is not a clean one.

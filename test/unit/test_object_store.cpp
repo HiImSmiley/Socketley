@@ -188,6 +188,15 @@ struct rig : io_handler
         return got;
     }
 
+    st move(const std::string& bucket, const std::string& from, const std::string& to, bool replace = false)
+    {
+        st got = st::io_error;
+        bool fired = false;
+        store->move(bucket, from, to, replace, {}, [&](st s) { got = s; fired = true; });
+        REQUIRE(until([&] { return fired; }));
+        return got;
+    }
+
     st tag(const std::string& bucket, const std::string& key, const std::string& tags)
     {
         st got = st::io_error;
@@ -1113,6 +1122,144 @@ TEST_CASE("a start after a crash removes temporary files and drops records whose
     list_page p;
     REQUIRE(again.store->list("bkt", {}, p) == st::ok);
     CHECK(keys_of(p) == std::vector<std::string>{"keep"});
+}
+
+TEST_CASE("a rename gives an object its new key with its bytes, ETag and time, and copies nothing")
+{
+    tmpdir d;
+    std::string etag;
+    int64_t mtime = 0;
+    {
+        rig r(d.path);
+        REQUIRE(r.make_bucket("bkt") == st::ok);
+        const std::string body = pattern(300000);
+        REQUIRE(r.put("bkt", "docs/a.bin", body).status == st::ok);
+        REQUIRE(r.tag("bkt", "docs/a.bin", std::string("k\0" "v\0", 4)) == st::ok);
+        const object_meta before = *r.store->find("bkt", "docs/a.bin");
+        etag  = before.etag();
+        mtime = before.mtime_ms;
+        struct stat a{};
+        REQUIRE(::stat(data_path(d.path, "bkt", "docs/a.bin").c_str(), &a) == 0);
+
+        CHECK(r.move("bkt", "docs/a.bin", "moved/b.bin") == st::ok);
+        CHECK(r.store->find("bkt", "docs/a.bin") == nullptr);
+        const object_meta* m = r.store->find("bkt", "moved/b.bin");
+        REQUIRE(m != nullptr);
+        CHECK(m->etag() == etag);
+        CHECK(m->mtime_ms == mtime);
+        CHECK(tags_of(*m) == std::string("k\0" "v\0", 4));
+        std::string got;
+        REQUIRE(r.get("bkt", "moved/b.bin", got) == st::ok);
+        CHECK(got == body);
+        CHECK(r.get("bkt", "docs/a.bin", got) == st::no_such_key);
+        // The same file under its new name, and the old name and the link gone.
+        struct stat b{};
+        REQUIRE(::stat(data_path(d.path, "bkt", "moved/b.bin").c_str(), &b) == 0);
+        CHECK(b.st_ino == a.st_ino);
+        CHECK(b.st_nlink == 1);
+        CHECK_FALSE(fs::exists(data_path(d.path, "bkt", "docs/a.bin")));
+        CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+        CHECK(r.store->totals().moves == 1);
+        CHECK(r.store->totals().objects == 1);
+
+        // Onto an object that is there: refused unless replacing, which leaves one object of the moved bytes.
+        REQUIRE(r.put("bkt", "other", "other").status == st::ok);
+        CHECK(r.move("bkt", "other", "moved/b.bin") == st::precondition_failed);
+        CHECK(r.get("bkt", "other", got) == st::ok);
+        CHECK(got == "other");
+        CHECK(fs::is_empty(d.path + "/bkt/tmp"));
+        CHECK(r.move("bkt", "moved/b.bin", "other", true) == st::ok);
+        REQUIRE(r.get("bkt", "other", got) == st::ok);
+        CHECK(got == body);
+        CHECK(r.store->totals().objects == 1);
+        CHECK(r.move("bkt", "nothing", "x") == st::no_such_key);
+        r.settle();
+    }
+    // An unclean start reads every header, and every one says the key it now has.
+    rig again(d.path);
+    CHECK_FALSE(again.report.clean_start);
+    std::string got;
+    REQUIRE(again.get("bkt", "other", got) == st::ok);
+    CHECK(got == pattern(300000));
+    CHECK(again.store->find("bkt", "other")->etag() == etag);
+    CHECK(again.store->find("bkt", "moved/b.bin") == nullptr);
+    CHECK(again.report.corrupt_files == 0);
+    // And a tag change after the rename keeps the key.
+    CHECK(again.tag("bkt", "other", std::string("t\0" "2\0", 4)) == st::ok);
+    again.settle();
+    again.crash();
+    rig third(d.path);
+    REQUIRE(third.store->find("bkt", "other") != nullptr);
+    CHECK(tags_of(*third.store->find("bkt", "other")) == std::string("t\0" "2\0", 4));
+}
+
+TEST_CASE("a rename in a versioned bucket is left to a copy")
+{
+    tmpdir d;
+    rig r(d.path);
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    REQUIRE(r.put("bkt", "a", "a").status == st::ok);
+    r.set_doc(bucket_doc::versioning, "bkt", "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
+    CHECK(r.move("bkt", "a", "b") == st::not_supported);
+    CHECK(r.store->find("bkt", "a") != nullptr);
+    CHECK(r.store->find("bkt", "b") == nullptr);
+}
+
+TEST_CASE("a rename a crash cut short is undone before its commit and finished after it")
+{
+    tmpdir d;
+    const std::string body = pattern(9000, 3);
+    {
+        rig r(d.path);
+        REQUIRE(r.make_bucket("bkt") == st::ok);
+        REQUIRE(r.put("bkt", "before", body).status == st::ok);
+        REQUIRE(r.put("bkt", "after", body + "2").status == st::ok);
+        r.settle();
+    }
+    // What the rename leaves when the crash comes after the slot and before the commit, and after the commit and before
+    // the old name's removal: a slot naming the new key, and for the second the new key's path the same file.
+    const auto rename_slot = [&](const std::string& from, const std::string& to)
+    {
+        const std::string path = data_path(d.path, "bkt", from);
+        std::string head = slurp(path).substr(0, 64 * 1024);
+        const decoded_header h = decode_object_header(head);
+        REQUIRE(h.status == header_status::ok);
+        uint64_t at = 0;
+        const std::string slot = encode_rename_slot(h, to, from, at);
+        REQUIRE_FALSE(slot.empty());
+        const int fd = ::open(path.c_str(), O_WRONLY);
+        REQUIRE(fd >= 0);
+        REQUIRE(::pwrite(fd, slot.data(), slot.size(), static_cast<off_t>(at)) == static_cast<ssize_t>(slot.size()));
+        ::close(fd);
+    };
+    rename_slot("before", "before-new");
+    rename_slot("after", "after-new");
+    const std::string to = data_path(d.path, "bkt", "after-new");
+    fs::create_directories(fs::path(to).parent_path());
+    REQUIRE(::link(data_path(d.path, "bkt", "after").c_str(), to.c_str()) == 0);
+
+    rig again(d.path);
+    CHECK_FALSE(again.report.clean_start);
+    CHECK(again.report.corrupt_files == 0);
+    std::string got;
+    // Undone: the old key with its bytes, and a header that says so again.
+    REQUIRE(again.get("bkt", "before", got) == st::ok);
+    CHECK(got == body);
+    CHECK(again.store->find("bkt", "before-new") == nullptr);
+    CHECK(decode_object_header(slurp(data_path(d.path, "bkt", "before")).substr(0, 4096)).key == "before");
+    // Finished: the new key alone.
+    REQUIRE(again.get("bkt", "after-new", got) == st::ok);
+    CHECK(got == body + "2");
+    CHECK(again.store->find("bkt", "after") == nullptr);
+    CHECK_FALSE(fs::exists(data_path(d.path, "bkt", "after")));
+    // And a GET of the old key while its rename is in flight still reads it.
+    REQUIRE(again.put("bkt", "mid", "mid-body").status == st::ok);
+    again.settle();
+    rename_slot("mid", "mid-new");
+    REQUIRE(again.get("bkt", "mid", got) == st::ok);
+    CHECK(got == "mid-body");
+    // A tag change meanwhile waits for the rename to be over, and is no damaged header.
+    CHECK(again.tag("bkt", "mid", std::string("k\0" "v\0", 4)) == st::busy);
 }
 
 TEST_CASE("a file renamed into place whose journal record never landed is adopted")

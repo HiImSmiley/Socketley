@@ -222,6 +222,8 @@ struct walker
     uint32_t         nshards{1};
     // The directory walked is one of versions/, whose files are named <hash>.<id>.
     bool             versions{false};
+    // The bucket's directory, which a rename the last run left unfinished is settled in.
+    int              bucket_fd{-1};
 
     walker() = default;
     walker(const walker&)            = delete;
@@ -257,6 +259,41 @@ bool named_right(walker& w, const decoded_header& d, std::string_view name)
     return name.size() > 65 && w.named_for(d.key, name.substr(0, 64)) && version_id_of(d.meta) == name.substr(65);
 }
 
+// A file at the path of the key `d` says it was renamed from: the old name of a rename that was made when the new key's
+// path holds this same file, and unlinked; otherwise the rename never was, and the header is given its old key back.
+// True when `d` is the old key's object again.
+bool settle_rename(walker& w, const struct stat& sb, const char* name, std::string& head, decoded_header& d)
+{
+    const std::string here = "data/" + std::string(name, 2) + "/" + name;
+    struct stat tb{};
+    if (::fstatat(w.bucket_fd, ("data/" + object_rel_path(d.key)).c_str(), &tb, 0) == 0 && tb.st_ino == sb.st_ino &&
+        tb.st_dev == sb.st_dev)
+    {
+        if (::unlinkat(w.bucket_fd, here.c_str(), 0) < 0 && errno != ENOENT)
+            LOG_WARN(("storage: the old name " + here + " of a rename to \"" + d.key + "\" in bucket " +
+                      std::string(w.bucket) + " could not be removed: " + std::strerror(errno)).c_str());
+        return false;
+    }
+    uint64_t at = 0;
+    const std::string slot = encode_rename_slot(d, d.moved_from, {}, at);
+    const int fd = slot.empty() ? -1 : ::openat(w.bucket_fd, here.c_str(), O_RDWR | O_CLOEXEC);
+    const bool written = fd >= 0 && ::pwrite(fd, slot.data(), slot.size(), static_cast<off_t>(at)) ==
+                                        static_cast<ssize_t>(slot.size()) && ::fdatasync(fd) == 0;
+    if (fd >= 0)
+        ::close(fd);
+    if (!written)
+    {
+        LOG_WARN(("storage: the unfinished rename of \"" + d.moved_from + "\" in bucket " + std::string(w.bucket) +
+                  " could not be undone; its file is left unserved").c_str());
+        return false;
+    }
+    if (head.size() < at + slot.size())
+        head.resize(at + slot.size());
+    head.replace(at, slot.size(), slot);
+    d = decode_object_header(head);
+    return d.status == header_status::ok;
+}
+
 // The verdict on an open object file whose first `n` bytes are in `head`, or -errno, which closes it.
 file_verdict judge_object_file(walker& w, int fd, const struct stat& sb, const char* name, std::string& head,
                                ssize_t n, decoded_header& d, int& why)
@@ -285,6 +322,15 @@ file_verdict judge_object_file(walker& w, int fd, const struct stat& sb, const c
     {
         why = static_cast<int>(-n);
         return file_verdict::failed;
+    }
+    // A rename the last run did not finish is the old key's owner's to settle, before the file is judged by either key.
+    if (n >= 0 && d.status == header_status::ok && !w.versions && !d.moved_from.empty() && d.key != d.moved_from &&
+        w.named_for(d.moved_from, name))
+    {
+        if (w.nshards > 1 && object_owner(w.bucket, d.moved_from, w.nshards) != w.shard)
+            return file_verdict::skip;
+        if (!settle_rename(w, sb, name, head, d))
+            return file_verdict::skip;
     }
     if (n >= 0 && d.status == header_status::ok && w.ignores(d.key))
         return file_verdict::skip;
@@ -1319,6 +1365,7 @@ bool object_store::reconcile_with_files(std::vector<recovering>& rs, recovery_re
             dir_scan&     o = out[i];
             w.bucket   = b.name;
             w.versions = items[i].sub >= 256;
+            w.bucket_fd = b.dir_fd;
             scan_object_dir(w, b.dir_fd, items[i].sub & 255, dents.get(), head, o,
                 [&](decoded_header& d)
                 {
@@ -1611,7 +1658,8 @@ void object_store::close(bool clean)
     // A mode that skips syncs syncs everything here, since the marker says the files need not be read again.
     const bool synced = m_opts.sync == sync_mode::always ||
                         (m_root_fd >= 0 && ::syncfs(m_root_fd) == 0 && m_syncfs_failed.load() == 0);
-    if (clean && synced && !working() && !m_journal_lost && !m_sync_lost && settle_journals() && m_root_fd >= 0)
+    if (clean && synced && !working() && !m_journal_lost && !m_sync_lost && m_unsettled_moves == 0 && settle_journals() &&
+        m_root_fd >= 0)
     {
         const std::string marker = m_opts.dir + "/.clean." + std::to_string(m_opts.shard);
         const int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);

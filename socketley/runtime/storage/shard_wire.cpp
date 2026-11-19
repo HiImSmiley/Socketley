@@ -61,7 +61,7 @@ bool get_origin(bytes::reader& r, change_origin& who)
 bool status_byte(bytes::reader& r, st& s)
 {
     uint8_t b = 0;
-    if (!r.u8(b) || b > static_cast<uint8_t>(st::invalid_key_name))
+    if (!r.u8(b) || b > static_cast<uint8_t>(st::not_supported))
         return false;
     s = static_cast<st>(b);
     return true;
@@ -75,7 +75,7 @@ bool request_op(std::string_view payload, op& out)
     uint32_t m = 0;
     uint8_t  o = 0;
     if (!r.u32(m) || m != magic || !r.u8(o) || o < static_cast<uint8_t>(op::commit) ||
-        o > static_cast<uint8_t>(op::hot_hold))
+        o > static_cast<uint8_t>(op::move))
         return false;
     out = static_cast<op>(o);
     return true;
@@ -98,6 +98,7 @@ std::string encode_commit(const commit_request& req)
     w.bytes(rec);
     w.u8(static_cast<uint8_t>(req.cause));
     put_origin(w, req.who);
+    w.flag(req.moved);
     return w.take();
 }
 
@@ -112,10 +113,30 @@ bool decode_commit(std::string_view payload, commit_request& out)
         !r.bytes(out.tmp_name, name_cap) || !r.flag(conditional) ||
         (conditional && (!r.bytes(out.cond.if_match, name_cap) || !r.bytes(out.cond.if_none_match, name_cap))) ||
         !r.view(rec, record_cap) || !r.u8(cause) || cause > static_cast<uint8_t>(change_cause::lifecycle) ||
-        !get_origin(r, out.who))
+        !get_origin(r, out.who) || !r.flag(out.moved))
         return false;
     out.cause = static_cast<change_cause>(cause);
     return decode_record(rec, key, out.meta) && key == out.key;
+}
+
+std::string encode_move(std::string_view bucket, std::string_view from, std::string_view to, bool replace,
+                        const change_origin& who)
+{
+    bytes::writer w = begin(op::move);
+    w.bytes(bucket);
+    w.bytes(from);
+    w.bytes(to);
+    w.flag(replace);
+    put_origin(w, who);
+    return w.take();
+}
+
+bool decode_move(std::string_view payload, std::string& bucket, std::string& from, std::string& to, bool& replace,
+                 change_origin& who)
+{
+    bytes::reader r(payload);
+    return open_request(r, op::move) && r.bytes(bucket, name_cap) && r.bytes(from, name_cap) &&
+           r.bytes(to, name_cap) && r.flag(replace) && get_origin(r, who) && r.left() == 0;
 }
 
 std::string encode_remove(std::string_view bucket, std::string_view key, std::string_view version_id, bool bypass,

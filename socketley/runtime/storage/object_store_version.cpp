@@ -31,11 +31,6 @@ namespace socketley::storage
 namespace
 {
 
-st errno_status(int64_t res)
-{
-    return (res == -ENOSPC || res == -EDQUOT) ? st::storage_full : st::io_error;
-}
-
 // How far ahead of this clock a replica's source may have dated its version.
 constexpr uint64_t replica_ahead_us = 15ull * 60 * 1000 * 1000;
 

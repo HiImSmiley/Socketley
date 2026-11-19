@@ -181,6 +181,7 @@ inline s3_error error_for(st s)
             return e;
         }
         case st::busy:                return make_error("OperationAborted");
+        case st::not_supported:       return make_error("NotImplemented");
         // A part whose upload was aborted while its body was arriving, which is
         // the only way a cancelled body still has someone to answer.
         case st::cancelled:           return make_error("NoSuchUpload");
