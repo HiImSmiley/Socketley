@@ -5,6 +5,7 @@
 #
 #   * a share that is not the bucket, a name that is no bucket taken as a
 #     share, or a bucket the user may not list let in
+#   * a share list (srvsvc on IPC$) that names a bucket its user may not list
 #   * a sign-in that takes a wrong secret, or refuses the right one
 #   * a file put over SMB that S3 does not read back byte for byte, or one put
 #     over S3 that SMB does not
@@ -51,6 +52,8 @@ smb() { local proto=$1; shift; smbclient "//127.0.0.1/fotos" -p "$PS" -U "$KA%$S
 check "a wrong secret is refused" "$(smbclient //127.0.0.1/fotos -p "$PS" -U "$KA%wrong-secret-wrong-secret" -c ls 2>&1 | grep -c NT_STATUS_LOGON_FAILURE)" 1
 check "a bucket the user lists is a share of its name" "$(smb SMB3_11 ls | grep -c 'from-s3.txt')" 1
 check "a name that is no bucket is no share" "$(smbclient //127.0.0.1/nope -p "$PS" -U "$KA%$SA" -c ls 2>&1 | grep -c NT_STATUS_BAD_NETWORK_NAME)" 1
+check "smbclient -L lists the bucket the user may list" "$(smbclient -L 127.0.0.1 -p "$PS" -U "$KA%$SA" -m SMB3_11 2>&1 | grep -cE '^\s+fotos\s+Disk')" 1
+check "and not to a user who may not" "$(smbclient -L 127.0.0.1 -p "$PS" -U "$KB%$SB" -m SMB3_11 2>&1 | grep -cE '^\s+fotos\s+Disk')" 0
 check "ben's tree connect to it is refused" "$(smbclient //127.0.0.1/fotos -p "$PS" -U "$KB%$SB" -c ls 2>&1 | grep -c NT_STATUS_BAD_NETWORK_NAME)" 1
 
 head -c 3000000 /dev/urandom > "$T/big.bin"

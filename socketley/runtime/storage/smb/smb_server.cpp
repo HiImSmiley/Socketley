@@ -697,7 +697,7 @@ void connection::do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_
     tree& t = s.trees.at(tid);
     if (t.ipc)
     {
-        r(status::object_name_not_found, {});
+        open_pipe(w, sid, tid, q, std::move(r));
         return;
     }
     const bool want_dir = q.options & opt_directory;
@@ -872,6 +872,44 @@ void connection::do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_
     });
 }
 
+void connection::open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q, reply r)
+{
+    std::string_view name = q.name;
+    while (!name.empty() && name.front() == '\\')
+        name.remove_prefix(1);
+    if (name.size() > 5 && same_name(name.substr(0, 5), "PIPE\\"))
+        name.remove_prefix(5);
+    // \srvsvc is the one pipe there is, through which the shares are listed.
+    if (!same_name(name, "srvsvc"))
+    {
+        r(status::object_name_not_found, {});
+        return;
+    }
+    const session& s = m_sessions.at(sid);
+    open o;
+    o.id = {m_next_open, m_next_open};
+    ++m_next_open;
+    o.session = sid;
+    o.tree = tid;
+    o.key = "srvsvc";
+    o.writable = true;
+    o.n.err = fs::fs_err::ok;
+    o.n.mtime_ms = static_cast<int64_t>(fs::ms_of_filetime(m_now()));
+    o.pipe = std::make_shared<rpc::pipe>();
+    o.pipe->server_name = m_cfg.netbios_name;
+    for (const fs::share& sh : m_store.shares(s.who))
+        if (!s.guest || sh.guest_ok)
+            o.pipe->shares.push_back({sh.name, rpc::stype_disk, sh.comment});
+    o.pipe->shares.push_back({"IPC$", rpc::stype_ipc_special, "IPC Service"});
+    create_resp a;
+    a.action = action_opened;
+    a.basics = basics_of(o.n);
+    a.id = o.id;
+    w->last_id = o.id;
+    m_opens.emplace(o.id.volatile_id, std::move(o));
+    r(status::success, build_create(a));
+}
+
 void connection::staged(uint64_t vid, std::function<void(uint32_t)> then)
 {
     open* o = open_of(vid);
@@ -1000,6 +1038,21 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
         r(status::invalid_parameter, {});
         return;
     }
+    if (o->pipe)
+    {
+        // A message longer than the read is given in parts, each but the last with BUFFER_OVERFLOW.
+        if (o->pipe_out.empty())
+        {
+            r(status::pipe_empty, {});
+            return;
+        }
+        const size_t n = std::min<size_t>(q.length, o->pipe_out.size());
+        std::string body = build_read_head(static_cast<uint32_t>(n));
+        body.append(o->pipe_out, 0, n);
+        o->pipe_out.erase(0, n);
+        r(o->pipe_out.empty() ? status::success : status::buffer_overflow, std::move(body));
+        return;
+    }
     if (o->directory)
     {
         r(status::invalid_device_request, {});
@@ -1056,6 +1109,18 @@ void connection::do_write(uint64_t vid, std::string_view msg, reply r)
     if (!parse_write(msg, q) || !o)
     {
         r(status::invalid_parameter, {});
+        return;
+    }
+    if (o->pipe)
+    {
+        std::string a = o->pipe->answer(q.data);
+        if (a.empty())
+        {
+            r(status::pipe_disconnected, {});
+            return;
+        }
+        o->pipe_out += a;
+        r(status::success, build_write(static_cast<uint32_t>(q.data.size())));
         return;
     }
     if (o->directory || !o->writable)
@@ -1449,12 +1514,32 @@ void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
     }
 }
 
-void connection::do_ioctl(open*, std::string_view msg, reply r)
+void connection::do_ioctl(open* o, std::string_view msg, reply r)
 {
     ioctl_req q;
     if (!parse_ioctl(msg, q))
     {
         r(status::invalid_parameter, {});
+        return;
+    }
+    if (q.ctl_code == fsctl_pipe_transceive)
+    {
+        if (!o || !o->pipe)
+        {
+            r(o ? status::invalid_device_request : status::file_closed, {});
+            return;
+        }
+        std::string a = o->pipe->answer(q.input);
+        if (a.empty())
+        {
+            r(status::pipe_disconnected, {});
+            return;
+        }
+        // What does not fit the client's output buffer it reads after, as MS-SMB2 3.3.5.15.1 lets it.
+        const size_t n = std::min<size_t>(q.max_output, a.size());
+        o->pipe_out = a.substr(n);
+        a.resize(n);
+        r(o->pipe_out.empty() ? status::success : status::buffer_overflow, build_ioctl(q.ctl_code, o->id, a));
         return;
     }
     if (q.ctl_code == fsctl_validate_negotiate_info)

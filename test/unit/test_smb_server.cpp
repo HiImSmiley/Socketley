@@ -565,3 +565,111 @@ TEST_CASE("an old client's SMB1 NEGOTIATE is answered with SMB2's wildcard, and 
     REQUIRE(c.sent.size() == 1);
     CHECK(c.sent[0].empty());
 }
+
+namespace
+{
+
+// A DCE/RPC fragment as a client writes it: BIND for srvsvc over NDR20, or a REQUEST of `opnum`.
+std::string rpc_pdu(uint8_t type, const std::string& body)
+{
+    std::string p("\x05\x00", 2);
+    p += static_cast<char>(type);
+    p += '\x03';
+    p += std::string("\x10\0\0\0", 4);
+    p16(p, static_cast<uint16_t>(16 + body.size()));
+    p16(p, 0);
+    p32(p, 1);
+    return p + body;
+}
+
+std::string rpc_bind()
+{
+    std::string b;
+    p16(b, 4280);
+    p16(b, 4280);
+    p32(b, 0);
+    b += std::string("\x01\0\0\0", 4);
+    p16(b, 0);
+    b += std::string("\x01\0", 2);
+    b += std::string("\xc8\x4f\x32\x4b\x70\x16\xd3\x01\x12\x78\x5a\x47\xbf\x6e\xe1\x88", 16);
+    p32(b, 3);
+    b += std::string("\x04\x5d\x88\x8a\xeb\x1c\xc9\x11\x9f\xe8\x08\x00\x2b\x10\x48\x60", 16);
+    p32(b, 2);
+    return rpc_pdu(11, b);
+}
+
+std::string rpc_request(uint16_t opnum, const std::string& stub)
+{
+    std::string b;
+    p32(b, static_cast<uint32_t>(stub.size()));
+    p16(b, 0);
+    p16(b, opnum);
+    return rpc_pdu(0, b + stub);
+}
+
+}   // namespace
+
+TEST_CASE("IPC$'s \\srvsvc lists the shares over IOCTL and over WRITE and READ, a long answer read in parts")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("IPC$") == status::success);
+    file_id pipe_id;
+    CHECK(c.create("lsarpc", disp_open, 0, pipe_id) == status::object_name_not_found);
+    REQUIRE(c.create("srvsvc", disp_open, 0, pipe_id) == status::success);
+    const auto transceive = [&c](const file_id& id, const std::string& in, uint32_t max_out, header& h)
+    {
+        std::string b;
+        p16(b, 57);
+        p16(b, 0);
+        p32(b, fsctl_pipe_transceive);
+        b += client::id_bytes(id);
+        p32(b, 64 + 56);
+        p32(b, static_cast<uint32_t>(in.size()));
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, max_out);
+        p32(b, 1);
+        p32(b, 0);
+        const std::string body = c.send(cmd::ioctl, b + in, h);
+        return body.size() >= 48 ? body.substr(48, g32(body, 36)) : std::string{};
+    };
+    header h;
+    const std::string ack = transceive(pipe_id, rpc_bind(), 4280, h);
+    CHECK(h.status == status::success);
+    REQUIRE(ack.size() > 3);
+    CHECK(static_cast<uint8_t>(ack[2]) == 12);
+    // NetShareEnumAll written, and its answer read 32 bytes first: BUFFER_OVERFLOW with the bytes, then the rest.
+    CHECK(c.write(pipe_id, 0, rpc_request(15, std::string(4, '\0') + std::string("\x01\0\0\0\x01\0\0\0", 8))) ==
+          status::success);
+    std::string b;
+    p16(b, 49);
+    b += '\0';
+    b += '\0';
+    p32(b, 32);
+    p64(b, 0);
+    b += client::id_bytes(pipe_id);
+    b += std::string(17, '\0');
+    std::string body = c.send(cmd::read, b, h);
+    CHECK(h.status == status::buffer_overflow);
+    std::string answer = body.substr(16, g32(body, 4));
+    CHECK(answer.size() == 32);
+    std::string rest;
+    CHECK(c.read(pipe_id, 0, 65536, rest) == status::success);
+    answer += rest;
+    CHECK(g16(answer, 8) == answer.size());
+    CHECK(answer.find(u16("files")) != std::string::npos);
+    CHECK(answer.find(u16("test files")) != std::string::npos);
+    CHECK(answer.find(u16("IPC$")) != std::string::npos);
+    CHECK(c.read(pipe_id, 0, 65536, rest) == status::pipe_empty);
+    // A fragment the pipe does not take disconnects it, and a file of a disk share is no pipe.
+    CHECK(c.write(pipe_id, 0, "not dce/rpc at all") == status::pipe_disconnected);
+    CHECK(c.close(pipe_id) == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    REQUIRE(c.create("readme.txt", disp_open, 0, f) == status::success);
+    transceive(f, rpc_bind(), 4280, h);
+    CHECK(h.status == status::invalid_device_request);
+}

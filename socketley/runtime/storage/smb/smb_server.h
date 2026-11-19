@@ -18,6 +18,7 @@
 #include "smb_codec.h"
 #include "smb_crypto.h"
 #include "smb_info.h"
+#include "smb_rpc.h"
 #include "../../../shared/storage/fs_backing.h"
 
 namespace socketley::storage::smb
@@ -105,6 +106,9 @@ private:
         bool       listing_more{false};
         std::string list_after;
         std::string pattern;
+        // IPC$'s \srvsvc, and what it answered that the client has not read yet.
+        std::shared_ptr<rpc::pipe> pipe;
+        std::string pipe_out;
     };
     // The compound being answered: its messages, each answer as it is made, and what a related one takes.
     struct work
@@ -142,6 +146,7 @@ private:
     void do_query_info(uint64_t vid, std::string_view msg, reply r);
     void do_set_info(uint64_t vid, std::string_view msg, reply r);
     void do_ioctl(open* o, std::string_view msg, reply r);
+    void open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q, reply r);
 
     // The open a request names, or the one its compound's last CREATE made; null when there is none of its tree.
     open* find_open(const std::shared_ptr<work>& w, const file_id& id, uint64_t session_id, uint32_t tree_id);

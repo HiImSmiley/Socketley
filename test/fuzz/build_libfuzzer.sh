@@ -161,6 +161,7 @@ want fuzz_smb2 && build fuzz_smb2 "$ROOT/test/fuzz/fuzz_smb2.cpp" "$ROOT/socketl
 want fuzz_smb_server && build fuzz_smb_server "$ROOT/test/fuzz/fuzz_smb_server.cpp" -I"$ROOT/test/unit" \
     "$ROOT/socketley/runtime/storage/smb/smb_server.cpp" "$ROOT/socketley/runtime/storage/smb/smb_codec.cpp" \
     "$ROOT/socketley/runtime/storage/smb/smb_crypto.cpp" "$ROOT/socketley/runtime/storage/smb/smb_info.cpp" \
+    "$ROOT/socketley/runtime/storage/smb/smb_rpc.cpp" \
     "$ROOT/socketley/shared/crypto/ntlm.cpp" "$ROOT/socketley/shared/crypto/spnego.cpp" \
     "$ROOT/socketley/shared/crypto/smb_kdf.cpp" "$ROOT/socketley/shared/storage/fs_names.cpp" \
     "$ROOT/socketley/shared/util/der.cpp" "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
