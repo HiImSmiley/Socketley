@@ -1018,6 +1018,19 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(from, 64) || !r.u32(count))
                 return answer("error: the command is cut off");
             partition* p = local(name, static_cast<int32_t>(part));
+            const topic_meta* tm = m_topics.find(name);
+            // A script asks whichever shard the channel gives it; the shard that leads the partition answers.
+            if (!p && tm && part < tm->owners.size() && static_cast<uint32_t>(tm->owners[part]) % m_shards != m_shard)
+            {
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), static_cast<uint32_t>(tm->owners[part]) % m_shards), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: the shard leading the partition could not be reached");
+                }
+                return;
+            }
             if (!p)
                 return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
             int64_t off = p->log->start();

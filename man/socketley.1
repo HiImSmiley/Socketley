@@ -20403,6 +20403,22 @@ a JSON object with its partition, offset, timestamp and key.
 .TP
 .BI "socketley " stream " group show " group
 A group's members and its committed offsets with their lag.
+.PP
+A script of any runtime reaches a stream through
+.BR socketley.stream ,
+each call waiting for its answer, or answering a callback passed last:
+.PP
+.nf
+local r, why = socketley.stream.produce("events", "orders", json, { key = id, headers = { source = "shop" } })
+\-\- r.partition, r.offset once the record is durable
+local got = socketley.stream.read("events", "orders", 0, 1200, { max = 50 })
+for _, rec in ipairs(got.records) do print(rec.offset, rec.key, rec.value) end \-\- then from got.next
+local topics = socketley.stream.topics("events")  \-\- { orders = 6, ... }
+.fi
+.PP
+A record is keyed into its partition as a Java producer would key it, and a
+read is answered by the shard that leads the partition, whichever the script
+asked.
 .SH REGISTERED TYPES
 A runtime type beyond the built-in fifteen is delivered as a manifest plus a
 worker binary.
