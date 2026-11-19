@@ -17,8 +17,13 @@
 
 #include "runtime/dns/dns_answer.h"
 #include "runtime/dns/dns_sign.h"
+#include "shared/dns/validator.h"
 #include "shared/dns/wire.h"
 #include "runtime/dns/dns_zone.h"
+
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
 
 using namespace socketley::dns;
 
@@ -1032,4 +1037,212 @@ TEST_CASE("dns feed: each change notes the names it reached, so a zone's serial 
     // Without the names a change reached, every zone takes the directory's second, as a feed an older build wrote.
     x.reached.clear();
     CHECK(extra_within(b, x) != fb);
+}
+
+namespace
+{
+
+// The data of an RRSIG over `owner`'s set of `covered`, signed with `pkey` under algorithm `alg` (tag `tag`), signer
+// `zone`, valid around `now`.
+std::string sign_with(EVP_PKEY* pkey, uint8_t alg, uint16_t tag, const std::string& zone, const std::string& owner,
+                      uint16_t covered, const std::vector<std::string>& rdata, uint32_t now)
+{
+    std::string fields;
+    socketley::bytes::append_be16(fields, covered);
+    fields += static_cast<char>(alg);
+    fields += static_cast<char>(rrsig_labels(owner));
+    socketley::bytes::append_be32(fields, 300);
+    socketley::bytes::append_be32(fields, now + 86400);
+    socketley::bytes::append_be32(fields, now - 86400);
+    socketley::bytes::append_be16(fields, tag);
+    fields += zone;
+    std::string data;
+    signed_data(fields, owner, covered, rclass::IN, 300, rdata, data);
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    const EVP_MD* md = alg == 8 ? EVP_sha256() : nullptr;
+    size_t len = 0;
+    std::string sig;
+    if (EVP_DigestSignInit(ctx, nullptr, md, nullptr, pkey) == 1 &&
+        EVP_DigestSign(ctx, nullptr, &len, reinterpret_cast<const unsigned char*>(data.data()), data.size()) == 1)
+    {
+        sig.resize(len);
+        if (EVP_DigestSign(ctx, reinterpret_cast<unsigned char*>(sig.data()), &len,
+                           reinterpret_cast<const unsigned char*>(data.data()), data.size()) != 1)
+            sig.clear();
+        sig.resize(len);
+    }
+    EVP_MD_CTX_free(ctx);
+    return sig.empty() ? std::string() : fields + sig;
+}
+
+std::string bn_bytes(EVP_PKEY* k, const char* name)
+{
+    BIGNUM* b = nullptr;
+    if (EVP_PKEY_get_bn_param(k, name, &b) != 1)
+        return {};
+    std::string out(static_cast<size_t>(BN_num_bytes(b)), '\0');
+    BN_bn2bin(b, reinterpret_cast<unsigned char*>(out.data()));
+    BN_free(b);
+    return out;
+}
+
+}   // namespace
+
+TEST_CASE("validator: a set our signer signed is secure, and every way it can be wrong says which")
+{
+    zone_key key;
+    const zone z = signed_example(key);
+    const uint32_t now = 1800000000;
+    const node* mail = z.find(wire("mail.example.com."));
+    const node* apex = z.find(z.origin);
+    REQUIRE(mail);
+    REQUIRE(apex);
+    const rrset* a = mail->find(type::A);
+    const rrset* sig = mail->sig(type::A);
+    const rrset* keys = apex->find(type::DNSKEY);
+    REQUIRE(a);
+    REQUIRE(sig);
+    REQUIRE(keys);
+    const std::string owner = wire("mail.example.com.");
+    validation_budget b;
+    verdict r = validate_rrset(rrset_view{owner, type::A, rclass::IN, &a->rdata}, sig->rdata, keys->rdata, z.origin, now, b);
+    CHECK(r.state == security::secure);
+    CHECK(r.ttl_cap <= 3600);
+    CHECK_FALSE(r.wildcard);
+
+    // Another address, a clock past the window or before it, no signature, another zone's name as signer.
+    std::vector<std::string> other = a->rdata;
+    other[0][3] = static_cast<char>(other[0][3] ^ 1);
+    r = validate_rrset(rrset_view{owner, type::A, rclass::IN, &other}, sig->rdata, keys->rdata, z.origin, now, b);
+    CHECK(r.state == security::bogus);
+    CHECK(r.ede == ede::bogus);
+    r = validate_rrset(rrset_view{owner, type::A, rclass::IN, &a->rdata}, sig->rdata, keys->rdata, z.origin,
+                       now + 60 * 86400, b);
+    CHECK(r.ede == ede::signature_expired);
+    r = validate_rrset(rrset_view{owner, type::A, rclass::IN, &a->rdata}, sig->rdata, keys->rdata, z.origin,
+                       now - 60 * 86400, b);
+    CHECK(r.ede == ede::signature_not_yet_valid);
+    r = validate_rrset(rrset_view{owner, type::A, rclass::IN, &a->rdata}, {}, keys->rdata, z.origin, now, b);
+    CHECK(r.ede == ede::rrsigs_missing);
+    r = validate_rrset(rrset_view{owner, type::A, rclass::IN, &a->rdata}, sig->rdata, keys->rdata, wire("com."), now, b);
+    CHECK(r.state == security::bogus);
+    CHECK(r.ede == ede::rrsigs_missing);
+    // Keys of no tag the signature names.
+    r = validate_rrset(rrset_view{owner, type::A, rclass::IN, &a->rdata}, sig->rdata, {}, z.origin, now, b);
+    CHECK(r.ede == ede::dnskey_missing);
+
+    // A name a wildcard answered is checked as the wildcard, and says so.
+    const node* wild = z.find(wire("*.apps.example.com."));
+    REQUIRE(wild);
+    r = validate_rrset(rrset_view{wire("x.apps.example.com."), type::A, rclass::IN, &wild->find(type::A)->rdata},
+                       wild->sig(type::A)->rdata, keys->rdata, z.origin, now, b);
+    CHECK(r.state == security::secure);
+    CHECK(r.wildcard);
+    CHECK(r.wildcard_labels == 3);
+
+    // The DNSKEY set is secure through a DS that names its key, and through nothing else.
+    std::string ds;
+    socketley::bytes::append_be16(ds, key.tag);
+    ds += '\x0d';
+    ds += '\x02';
+    ds += socketley::jws::sha256(z.origin + key.dnskey);
+    CHECK(ds_matches(z.origin, key.dnskey, ds) == 1);
+    const rrset* ksig = apex->sig(type::DNSKEY);
+    REQUIRE(ksig);
+    r = validate_dnskeys(z.origin, keys->rdata, ksig->rdata, {ds}, now, b);
+    CHECK(r.state == security::secure);
+    std::string wrong = ds;
+    wrong.back() = static_cast<char>(wrong.back() ^ 1);
+    CHECK(ds_matches(z.origin, key.dnskey, wrong) == 0);
+    r = validate_dnskeys(z.origin, keys->rdata, ksig->rdata, {wrong}, now, b);
+    CHECK(r.state == security::bogus);
+    CHECK(r.ede == ede::dnskey_missing);
+    // A digest this build does not know (GOST, 3) makes the zone insecure rather than bogus.
+    std::string gost = ds;
+    gost[3] = 3;
+    r = validate_dnskeys(z.origin, keys->rdata, ksig->rdata, {gost}, now, b);
+    CHECK(r.state == security::insecure);
+    CHECK(r.ede == ede::unsupported_ds_digest);
+    std::string dsa = ds;
+    dsa[2] = 3;
+    r = validate_dnskeys(z.origin, keys->rdata, ksig->rdata, {dsa}, now, b);
+    CHECK(r.state == security::insecure);
+}
+
+TEST_CASE("validator: RSA/SHA-256 and Ed25519 signatures made by OpenSSL here verify, and a budget stops the checking")
+{
+    const uint32_t now = 1800000000;
+    const std::string zone = wire("example.net."), owner = wire("www.example.net.");
+    const std::vector<std::string> rdata{std::string("\xc0\x00\x02\x01", 4)};
+    // Ed25519 (RFC 8080): the key is its 32 raw bytes.
+    EVP_PKEY* ed = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519");
+    REQUIRE(ed);
+    std::string pub(32, '\0');
+    size_t publen = pub.size();
+    REQUIRE(EVP_PKEY_get_raw_public_key(ed, reinterpret_cast<unsigned char*>(pub.data()), &publen) == 1);
+    const std::string ed_key = std::string("\x01\x01\x03\x0f", 4) + pub;
+    const std::string ed_sig = sign_with(ed, 15, key_tag(ed_key), zone, owner, type::A, rdata, now);
+    REQUIRE_FALSE(ed_sig.empty());
+    validation_budget b;
+    CHECK(validate_rrset(rrset_view{owner, type::A, rclass::IN, &rdata}, {ed_sig}, {ed_key}, zone, now, b).state ==
+          security::secure);
+    // RSA/SHA-256 (RFC 5702): the exponent's length, the exponent, the modulus (RFC 3110).
+    EVP_PKEY* rsa = EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", static_cast<size_t>(2048));
+    REQUIRE(rsa);
+    const std::string e = bn_bytes(rsa, OSSL_PKEY_PARAM_RSA_E), n = bn_bytes(rsa, OSSL_PKEY_PARAM_RSA_N);
+    const std::string rsa_key = std::string("\x01\x00\x03\x08", 4) + static_cast<char>(e.size()) + e + n;
+    const std::string rsa_sig = sign_with(rsa, 8, key_tag(rsa_key), zone, owner, type::A, rdata, now);
+    REQUIRE_FALSE(rsa_sig.empty());
+    CHECK(validate_rrset(rrset_view{owner, type::A, rclass::IN, &rdata}, {rsa_sig}, {rsa_key}, zone, now, b).state ==
+          security::secure);
+    // Signed by one, checked against the other's key under the same tag is not proof.
+    CHECK(verify_signature(15, pub, "x", "y") == 0);
+    CHECK(verify_signature(99, pub, "x", "y") == -1);
+    // A key flagged as no zone key, or revoked, signs nothing.
+    std::string not_zone = ed_key;
+    not_zone[0] = 0;
+    CHECK(validate_rrset(rrset_view{owner, type::A, rclass::IN, &rdata}, {ed_sig}, {not_zone}, zone, now, b).state ==
+          security::bogus);
+    // Once the budget is spent nothing more is checked, and the answer is bogus rather than slow (KeyTrap).
+    validation_budget none{0};
+    const verdict spent =
+        validate_rrset(rrset_view{owner, type::A, rclass::IN, &rdata}, {ed_sig}, {ed_key}, zone, now, none);
+    CHECK(spent.state == security::bogus);
+    CHECK(spent.ede == ede::other);
+    EVP_PKEY_free(ed);
+    EVP_PKEY_free(rsa);
+}
+
+TEST_CASE("validator: NSEC spans, NSEC3 hashes of RFC 5155's example and their spans")
+{
+    CHECK(nsec_covers(wire("a.example."), wire("c.example."), wire("b.example.")));
+    CHECK_FALSE(nsec_covers(wire("a.example."), wire("c.example."), wire("d.example.")));
+    CHECK_FALSE(nsec_covers(wire("a.example."), wire("c.example."), wire("a.example.")));
+    // The last span wraps to the apex.
+    CHECK(nsec_covers(wire("z.example."), wire("example."), wire("zz.example.")));
+    CHECK_FALSE(nsec_covers(wire("z.example."), wire("example."), wire("b.example.")));
+
+    std::string salt;
+    REQUIRE(socketley::base64::decode("qrvM3Q==", salt));   // aabbccdd
+    CHECK(base32hex_encode(nsec3_hash(wire("example."), salt, 12)) == "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom");
+    CHECK(base32hex_encode(nsec3_hash(wire("a.example."), salt, 12)) == "35mthgpgcu1qg68fab165klnsnk3dpvl");
+    std::string raw;
+    REQUIRE(base32hex_decode("0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM", raw));
+    CHECK(raw == nsec3_hash(wire("example."), salt, 12));
+    CHECK_FALSE(base32hex_decode("0p9mhaveqvm6t7vbl5lop2u3t2rp3to!", raw));
+    CHECK(nsec3_covers("\x10", "\x30", "\x20"));
+    CHECK_FALSE(nsec3_covers("\x10", "\x30", "\x40"));
+    CHECK(nsec3_covers("\x30", "\x10", "\x40"));
+    CHECK(nsec3_covers("\x30", "\x10", "\x05"));
+
+    // An NSEC3 record's data: hash 1, flags (opt-out), iterations, salt, next hash, bitmap.
+    std::string rd("\x01\x01\x00\x0c\x04\xaa\xbb\xcc\xdd\x02\xab\xcd\x00\x01\x40", 15);
+    nsec3_fields f;
+    REQUIRE(parse_nsec3(rd, f));
+    CHECK(f.opt_out());
+    CHECK(f.iterations == 12);
+    CHECK(f.salt.size() == 4);
+    CHECK(f.next == std::string_view("\xab\xcd", 2));
+    CHECK(bitmap_has(f.bitmap, type::A));
+    CHECK_FALSE(parse_nsec3(rd.substr(0, 10), f));
 }
