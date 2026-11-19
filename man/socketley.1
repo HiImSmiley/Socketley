@@ -15707,7 +15707,9 @@ each shard keeps its share. Read at start.
 Keeps a line for every question a resolving client asks, the default for a
 resolver:
 .BI client= address
-.BI proto= udp|tcp
+.BI proto= udp|tcp|unix
+(unix: through the mailbox of
+.BR daemon.resolver )
 .BI q= name
 .BI t= type
 .BI rc= rcode

@@ -805,7 +805,7 @@ void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, b
     name[at] = 0;
     char line[1400];
     const int len = std::snprintf(line, sizeof line, "client=%s proto=%s q=%s t=%u rc=%s st=%s ms=%lld", client,
-                                  tcp ? "tcp" : "udp", name, q.qtype, rcodes[rc & 15], how,
+                                  peer.ss_family == AF_UNIX ? "unix" : tcp ? "tcp" : "udp", name, q.qtype, rcodes[rc & 15], how,
                                   static_cast<long long>(ms));
     if (len > 0)
         m_log->add(wall::now_ms_coarse(), std::string_view(line, std::min<size_t>(static_cast<size_t>(len), sizeof line - 1)));
