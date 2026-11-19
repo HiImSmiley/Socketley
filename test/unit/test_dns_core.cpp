@@ -477,6 +477,16 @@ TEST_CASE("cache: what one process writes another reads, and a shard that died h
     CHECK(held_dead > 0);
 }
 
+TEST_CASE("cache: a base that is not a page's start is no region")
+{
+    region r(1 << 20);
+    uint8_t* off = static_cast<uint8_t*>(r.base) + 2048;
+    CHECK_FALSE(cache::format(off, r.len - 4096));
+    cache c;
+    CHECK_FALSE(c.attach(off, r.len - 4096, 0));
+    CHECK(c.attach(r.base, r.len, 0));
+}
+
 TEST_CASE("cache: a region full of garbage is read as misses, never as a fault")
 {
     region r(1 << 20);

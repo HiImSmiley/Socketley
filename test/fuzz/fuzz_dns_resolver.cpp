@@ -21,6 +21,7 @@
 
 #include <arpa/inet.h>
 #include <cstring>
+#include <sys/mman.h>
 #include <string>
 #include <vector>
 
@@ -41,15 +42,24 @@ struct one_shot : dn::resolver_transport
     void cancel(uint64_t) override {}
 };
 
+// Page-aligned, as the daemon's mapping of a region is.
 struct region
 {
-    std::vector<uint8_t> bytes;
+    size_t len;
+    uint8_t* base;
     dn::cache c;
-    explicit region(size_t maxmemory) : bytes(dn::cache::region_size(maxmemory))
+    explicit region(size_t maxmemory) : len(dn::cache::region_size(maxmemory))
     {
-        if (!dn::cache::format(bytes.data(), bytes.size()) || !c.attach(bytes.data(), bytes.size(), 0))
+        void* p = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+            abort();
+        base = static_cast<uint8_t*>(p);
+        if (!dn::cache::format(base, len) || !c.attach(base, len, 0))
             abort();
     }
+    ~region() { ::munmap(base, len); }
+    region(const region&) = delete;
+    region& operator=(const region&) = delete;
 };
 
 std::string wire(const char* text)
@@ -179,6 +189,10 @@ void list(const uint8_t* d, size_t n)
         if (line.empty() || line.find_first_of(" \t#!*|@$/[") != std::string_view::npos || line.back() == '.' ||
             !dn::host_to_wire(line, w))
             continue;
+        // An address alone is a hosts line that names nothing.
+        uint8_t a[16];
+        if (const std::string l(line); ::inet_pton(AF_INET, l.c_str(), a) == 1 || ::inet_pton(AF_INET6, l.c_str(), a) == 1)
+            continue;
         FUZZ_CHECK(f.check(w).what != dn::filter_view::verdict_kind::none, "a name a list took is found");
     }
 }
@@ -198,8 +212,8 @@ void scribbled_cache(const uint8_t* d, size_t n)
     for (const auto& nm : names)
         r.c.insert(dn::cache::key{nm, dn::type::A}, e, 1);
     // The input written over everything after the header, round and round.
-    for (size_t i = 4096, k = 0; n && i < r.bytes.size() && k < 1u << 20; i += 1, ++k)
-        r.bytes[i] = d[k % n];
+    for (size_t i = 4096, k = 0; n && i < r.len && k < 1u << 20; i += 1, ++k)
+        r.base[i] = d[k % n];
     for (const auto& nm : names)
     {
         std::vector<uint8_t> out(dn::max_message);

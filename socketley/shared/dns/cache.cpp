@@ -114,7 +114,9 @@ size_t cache::region_size(size_t maxmemory)
 bool cache::format(void* base, size_t len)
 {
     static_assert(sizeof(bucket) == 128);
-    if (!base || len < sizeof(header) + sizeof(bucket) + (1u << 20))
+    // A region is a mapping, page-aligned as the header's type says; anything else is not one.
+    if (!base || reinterpret_cast<uintptr_t>(base) % alignof(header) ||
+        len < sizeof(header) + sizeof(bucket) + (1u << 20))
         return false;
     // The largest power of two of buckets that leaves an arena of about arena_per_bucket bytes each.
     uint32_t bits = 0;
@@ -148,8 +150,10 @@ bool cache::format(void* base, size_t len)
 bool cache::attach(void* base, size_t len, uint32_t shard)
 {
     m_h = nullptr;
+    if (!base || reinterpret_cast<uintptr_t>(base) % alignof(header))
+        return false;
     auto* h = static_cast<header*>(base);
-    if (!base || len < sizeof(header) || h->magic.load(std::memory_order_acquire) != magic_value ||
+    if (len < sizeof(header) || h->magic.load(std::memory_order_acquire) != magic_value ||
         h->version != format_version || h->total_len != len || h->bucket_bits > 40 || shard >= shard_slots)
         return false;
     const size_t buckets = size_t(1) << h->bucket_bits;
