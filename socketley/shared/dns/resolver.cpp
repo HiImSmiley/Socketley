@@ -206,9 +206,12 @@ void resolver::start(job& j, int64_t now_ms)
     j.servers.clear();
     j.recursive = false;
     j.minimise_labels = 1;
+    // A DS is the parent's to give, so its question follows the parent's rule, not the zone's own.
+    const std::string_view match =
+        j.qtype == type::DS && j.target.size() > 1 ? parent(std::string_view(j.target)) : std::string_view(j.target);
     const forward_rule* fr = nullptr;
     for (const forward_rule& f : m_o.forwards)
-        if (is_subdomain(j.target, f.zone) && (!fr || f.zone.size() > fr->zone.size()))
+        if (is_subdomain(match, f.zone) && (!fr || f.zone.size() > fr->zone.size()))
             fr = &f;
     if (fr)
     {
