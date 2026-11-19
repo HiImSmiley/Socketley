@@ -256,7 +256,7 @@ void put_op::staged(size_t n)
     if (s.fill - s.hashed >= hash_batch || s.fill == limit(s) || !m_async)
         hash_staged(false);
 
-    if (m_received > m_store->m_opts.max_object_bytes)
+    if (m_received > m_limit)
     {
         fail(st::too_large);
         return;

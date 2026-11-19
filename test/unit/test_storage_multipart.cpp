@@ -413,13 +413,17 @@ struct rig : io_handler
     std::unique_ptr<object_store>     store;
     std::unique_ptr<multipart_store>  mp;
 
-    explicit rig(const std::string& dir, uint64_t max_bytes = 0)
+    explicit rig(const std::string& dir, uint64_t max_bytes = 0, uint64_t max_put = 0, uint64_t max_object = 0)
     {
         REQUIRE(loop.init());
         io = std::make_unique<file_io>(loop, this);
         store_options o;
         o.dir       = dir;
         o.max_bytes = max_bytes;
+        if (max_put)
+            o.max_put_bytes = max_put;
+        if (max_object)
+            o.max_object_bytes = max_object;
         store = std::make_unique<object_store>(loop, *io, o);
         std::string err;
         REQUIRE(store->open(err));
@@ -629,6 +633,39 @@ TEST_CASE("parts are assembled into one object with the multipart ETag and the m
     CHECK(!fs::exists(d.path + "/bkt/mpu/" + id));
     CHECK(r.mp->totals().uploads == 0);
     CHECK(names_in(d.path + "/bkt/tmp").empty());
+}
+
+TEST_CASE("an object of parts may outgrow what one put takes, up to the bound of an object")
+{
+    tmpdir d;
+    // The store's bounds of 5 GiB a put and 5 TiB an object, brought down to sizes a test writes.
+    rig r(d.path, 0, 6 * MiB, 16 * MiB);
+    r.bucket("bkt");
+    st why = st::ok;
+    CHECK_FALSE(r.store->begin_put("bkt", "one", {}, 7 * MiB, true, why));
+    CHECK(why == st::too_large);
+    CHECK(r.store->begin_put("bkt", "whole", {}, 7 * MiB, true, why, false, nullptr, true));
+
+    const std::string id = r.create("bkt", "k");
+    const std::string p1 = pattern(5 * MiB, 1), p2 = pattern(5 * MiB, 2), p3 = pattern(5 * MiB, 3);
+    REQUIRE(r.part("bkt", id, 1, p1).status == st::ok);
+    REQUIRE(r.part("bkt", id, 2, p2).status == st::ok);
+    REQUIRE(r.part("bkt", id, 3, p3).status == st::ok);
+    const complete_result done =
+        r.finish("bkt", id, {{1, hex(md5_of(p1)), {}, {}}, {2, hex(md5_of(p2)), {}, {}}, {3, hex(md5_of(p3)), {}, {}}});
+    CHECK(done.error.code.empty());
+    std::string body;
+    REQUIRE(r.object("bkt", "k", body) == st::ok);
+    CHECK(body.size() == 15 * MiB);
+    CHECK(body == p1 + p2 + p3);
+
+    // A fourth part takes the object past its own bound, which completion refuses.
+    const std::string id2 = r.create("bkt", "k2");
+    for (uint32_t n = 1; n <= 4; ++n)
+        REQUIRE(r.part("bkt", id2, n, p1).status == st::ok);
+    const std::string e = hex(md5_of(p1));
+    CHECK(r.finish("bkt", id2, {{1, e, {}, {}}, {2, e, {}, {}}, {3, e, {}, {}}, {4, e, {}, {}}}).error.code ==
+          "EntityTooLarge");
 }
 
 TEST_CASE("completion is refused for the parts it cannot use, and leaves the upload open")

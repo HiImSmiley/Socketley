@@ -2686,7 +2686,8 @@ void object_store::open_file(int dir_fd, std::string rel, std::string key, size_
 
 std::shared_ptr<put_op> object_store::begin_put(std::string_view bucket_name, std::string_view key,
                                                 object_meta meta, uint64_t expected,
-                                                bool size_known, st& why, bool plain, const sse_seal_spec* seal)
+                                                bool size_known, st& why, bool plain, const sse_seal_spec* seal,
+                                                bool whole)
 {
     bucket* b = find_bucket(bucket_name);
     if (!b || b->closing)
@@ -2709,7 +2710,8 @@ std::shared_ptr<put_op> object_store::begin_put(std::string_view bucket_name, st
         why = st::metadata_too_large;
         return nullptr;
     }
-    if (size_known && expected > m_opts.max_object_bytes)
+    const uint64_t limit = whole ? m_opts.max_object_bytes : m_opts.max_put_bytes;
+    if (size_known && expected > limit)
     {
         why = st::too_large;
         return nullptr;
@@ -2733,6 +2735,7 @@ std::shared_ptr<put_op> object_store::begin_put(std::string_view bucket_name, st
         }
     }
     std::shared_ptr<put_op> op(new put_op);
+    op->m_limit = limit;
     op->begin(this, std::string(bucket_name), std::string(key), std::move(meta), expected, size_known, plain, seal);
     why = st::ok;
     return op;

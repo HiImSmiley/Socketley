@@ -1393,7 +1393,8 @@ void storage_run::start_put(const std::shared_ptr<conn>& c, std::string key, obj
     }
 
     st why = st::ok;
-    auto op = m_store.begin_put(r.bucket, key, std::move(meta), expected, known, why, !committer && !cond.any(), seal);
+    auto op = m_store.begin_put(r.bucket, key, std::move(meta), expected, known, why, !committer && !cond.any(), seal,
+                                c->cluster || c->replica);
     if (!op)
     {
         // The body is not read, so the connection cannot be reused.
@@ -1648,6 +1649,15 @@ void storage_run::op_copy_from(const std::shared_ptr<conn>& c, std::string src_b
     // And whose replication is its own bucket's.
     replication_mark(r.bucket, r.key, meta, dst.mode == sse_mode::c, false);
 
+    // An object of parts may outgrow what one request copies, which S3 refuses before a byte is read.
+    if (src.size > m_store.options().max_put_bytes)
+    {
+        s3_error err = make_error("InvalidRequest");
+        err.message = "The specified copy source is larger than the maximum allowable size for a copy source: " +
+                      std::to_string(m_store.options().max_put_bytes);
+        send_error(c, err);
+        return;
+    }
     ++m_c.copies;
     std::weak_ptr<conn> weak = c;
     // The version copied, which a source in a bucket that never kept versions has none of.

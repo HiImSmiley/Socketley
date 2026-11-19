@@ -313,8 +313,10 @@ struct store_options
     uint32_t    nshards{1};
     // Zero means no quota.
     uint64_t    max_bytes{0};
-    // Named so a test can lower it.
-    uint64_t    max_object_bytes{5ull << 30};
+    // A body one request sends (a PUT, a part, a copy) and an object of parts, S3's two bounds; named so a test can
+    // lower them.
+    uint64_t    max_put_bytes{5ull << 30};
+    uint64_t    max_object_bytes{5ull << 40};
     // A journal is rewritten once it holds this many records more than the
     // live objects need, and no sooner than the floor below.
     uint64_t    compact_floor{4096};
@@ -617,6 +619,7 @@ private:
     uint64_t              m_reserved{0};
 
     uint64_t   m_received{0};
+    uint64_t   m_limit{0};
     // The body's length when it was promised, and never reached otherwise.
     uint64_t   m_whole{UINT64_MAX};
     // Where the next buffer to be filled begins in the file.
@@ -894,10 +897,12 @@ public:
     // Content-Length promised, and 0 with size_known false when it is not
     // known.  `plain` is a put of an object with no condition and no
     // committer, which may take a file from the pool.  `seal`, when given, is
-    // the key the body is encrypted with, whose record `meta` already carries.
+    // the key the body is encrypted with, whose record `meta` already carries.  `whole` is a body that is an object
+    // made elsewhere, another node's or a replica, bounded as an object is rather than as one put.
     std::shared_ptr<put_op> begin_put(std::string_view bucket, std::string_view key,
                                       object_meta meta, uint64_t expected, bool size_known,
-                                      st& why, bool plain = false, const sse_seal_spec* seal = nullptr);
+                                      st& why, bool plain = false, const sse_seal_spec* seal = nullptr,
+                                      bool whole = false);
 
     // The largest body a pooled file takes, since a start reads it whole to roll it forward.
     static constexpr uint64_t pooled_max = 1u << 20;
