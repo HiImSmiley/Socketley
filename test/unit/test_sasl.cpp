@@ -3,6 +3,7 @@
 
 #include <string>
 
+#include "shared/crypto/mac.h"
 #include "shared/crypto/password_file.h"
 #include "shared/crypto/sasl.h"
 #include "shared/util/base64.h"
@@ -82,6 +83,35 @@ TEST_CASE("a SCRAM proof of another password, another nonce or another header is
     CHECK(user == "a=b,c");
     sa::scram_server u(sa::scram_hash::sha512);
     CHECK_FALSE(u.client_first("n,a=root,n=alice,r=abc", user, why));
+}
+
+// librdkafka writes its own nonce before the server's whole one; Kafka takes a nonce that ends in the server's.
+TEST_CASE("a client-final nonce that ends in the server's, as librdkafka sends it, is taken; one that does not is refused")
+{
+    const std::string salt = "0123456789abcdef";
+    const sa::scram_credential cred = sa::scram_make(sa::scram_hash::sha256, "pencil", salt, 4096);
+    const std::string cnonce = "ad9wog75W\\iB{m~u<NAIQ8SB=q[SvCgz";
+    const auto run = [&](const std::string& final_nonce, std::string& answer) {
+        sa::scram_server s(sa::scram_hash::sha256);
+        std::string user, why;
+        REQUIRE(s.client_first("n,,n=shop,r=" + cnonce, user, why));
+        const std::string first = s.server_first(cred, "nZNnULrt7lOD7N7yzkeQjQCJ");
+        const std::string full = first.substr(2, first.find(',') - 2);
+        const std::string wo = "c=biws,r=" + (final_nonce.empty() ? cnonce + full : final_nonce);
+        const std::string auth = "n=shop,r=" + cnonce + "," + first + "," + wo;
+        const std::string salted = socketley::crypto::pbkdf2(EVP_sha256(), "pencil", salt, 4096, 32);
+        const std::string client_key = socketley::crypto::hmac_sha256(salted, "Client Key");
+        const std::string sig = socketley::crypto::hmac_sha256(socketley::crypto::digest(EVP_sha256(), client_key), auth);
+        std::string proof = client_key;
+        for (size_t i = 0; i < proof.size(); ++i)
+            proof[i] = static_cast<char>(proof[i] ^ sig[i]);
+        return s.client_final(wo + ",p=" + socketley::base64::encode(proof), answer, why);
+    };
+    std::string answer;
+    CHECK(run("", answer));
+    CHECK(answer.starts_with("v="));
+    CHECK_FALSE(run(cnonce + "nZNnULrt7lOD7N7yzkeQjQCX", answer));
+    CHECK_FALSE(run(cnonce, answer));
 }
 
 TEST_CASE("a SCRAM-SHA-512 credential written as Kafka prints it reads back, and proves its own password")

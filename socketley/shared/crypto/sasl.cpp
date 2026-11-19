@@ -233,7 +233,8 @@ bool scram_server::client_final(std::string_view msg, std::string& server_final,
         server_final = "e=channel-bindings-dont-match";
         return false;
     }
-    if (attr(without_proof, 'r', found) != m_nonce || !found)
+    // librdkafka writes its own nonce again before the server's, and Kafka takes any nonce that ends in the server's.
+    if (!attr(without_proof, 'r', found).ends_with(m_nonce) || !found)
     {
         why = "the nonce is not the exchange's";
         return false;
