@@ -1,5 +1,7 @@
 #include "segment_log.h"
 
+#include "../util/nh_hash.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cinttypes>
@@ -996,8 +998,13 @@ void put_zz(std::string& out, int64_t v) { socketley::bytes::append_uvarint(out,
 
 void compaction::run()
 {
-    // The newest offset of every key, over the sealed segments and what of the active one was durable.
-    std::unordered_map<std::string, int64_t> newest;
+    // The newest offset of every key, over the sealed segments and what of the active one was durable, by the key's
+    // 128-bit keyed hash, so a pass holds 24 bytes a key however long the keys a client chose.
+    struct by_hash
+    {
+        size_t operator()(const socketley::nh128& h) const noexcept { return static_cast<size_t>(h.lo); }
+    };
+    std::unordered_map<socketley::nh128, int64_t, by_hash> newest;
     uint64_t key_bytes = 0;
     bool over = false;
     const auto note = [&](const char* p, const batch_view& b) {
@@ -1006,9 +1013,9 @@ void compaction::run()
         for_each_record(p, b, [&](const record_view& r) {
             if (r.key_null)
                 return;
-            auto [it, fresh] = newest.try_emplace(std::string(r.key), r.offset);
+            auto [it, fresh] = newest.try_emplace(socketley::nh_hash128(r.key), r.offset);
             if (fresh)
-                key_bytes += r.key.size() + 48;
+                key_bytes += 64;
             else if (r.offset > it->second)
                 it->second = r.offset;
             over = over || key_bytes > key_budget;
@@ -1067,7 +1074,7 @@ void compaction::run()
                 rr.seek(at);
                 const int32_t len = rr.varint();
                 const size_t end = rr.pos() + static_cast<size_t>(len);
-                const bool newest_of_key = r.key_null || newest[std::string(r.key)] == r.offset;
+                const bool newest_of_key = r.key_null || newest[socketley::nh_hash128(r.key)] == r.offset;
                 const bool live_tombstone = !r.value_null || b.max_ts >= tombstone_horizon_ms;
                 if (newest_of_key && live_tombstone)
                 {
