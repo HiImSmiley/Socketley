@@ -474,3 +474,23 @@ TEST_CASE("a varint is the shortest LEB128, and one that runs out or overflows i
     CHECK(v == 150u);
     CHECK(r.left() == 0);
 }
+
+#include "shared/util/nh_hash.h"
+
+TEST_CASE("nh_hash128 is two independent keyed halves, the first of them nh_hash")
+{
+    const std::string_view inputs[] = {"", "a", "orders-4711", std::string_view("\0\0\0", 3), "x"};
+    for (const auto s : inputs)
+    {
+        const socketley::nh128 h = socketley::nh_hash128(s);
+        CHECK(h.lo == socketley::nh_hash(s));
+        CHECK(h == socketley::nh_hash128(s));
+        CHECK(h.lo != h.hi);
+    }
+    const std::string long_a(1000, 'a');
+    std::string long_b = long_a;
+    long_b[999] = 'b';
+    CHECK_FALSE(socketley::nh_hash128(long_a) == socketley::nh_hash128(long_b));
+    CHECK_FALSE(socketley::nh_hash128("ab") == socketley::nh_hash128("ba"));
+    CHECK(&socketley::process_nh_key() != &socketley::process_nh_key2());
+}

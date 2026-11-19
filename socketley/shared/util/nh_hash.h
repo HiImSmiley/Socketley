@@ -24,18 +24,27 @@ struct nh_key
     uint64_t fin;
 };
 
+inline nh_key draw_nh_key() noexcept
+{
+    nh_key k;
+    for (uint64_t& w : k.k)
+        w = random_u64();
+    k.r   = random_u64() & ((uint64_t{1} << 61) - 1);
+    k.fin = random_u64();
+    return k;
+}
+
 // This process's key, drawn at its first use; a worker forked after that shares it, which no client can learn.
 inline const nh_key& process_nh_key() noexcept
 {
-    static const nh_key key = []
-    {
-        nh_key k;
-        for (uint64_t& w : k.k)
-            w = random_u64();
-        k.r   = random_u64() & ((uint64_t{1} << 61) - 1);
-        k.fin = random_u64();
-        return k;
-    }();
+    static const nh_key key = draw_nh_key();
+    return key;
+}
+
+// A second key, independent of the first, for the other half of nh_hash128.
+inline const nh_key& process_nh_key2() noexcept
+{
+    static const nh_key key = draw_nh_key();
     return key;
 }
 
@@ -96,9 +105,8 @@ inline unsigned __int128 block(const nh_key& K, const unsigned char* p, size_t n
 }   // namespace nh_detail
 
 // A string longer than 256 bytes is its blocks' NH sums as a polynomial mod 2^61-1 in the secret root.
-inline uint64_t nh_hash(std::string_view s) noexcept
+inline uint64_t nh_hash_with(const nh_key& K, std::string_view s) noexcept
 {
-    const nh_key& K = process_nh_key();
     const auto* p = reinterpret_cast<const unsigned char*>(s.data());
     const size_t n = s.size();
     uint64_t h;
@@ -125,6 +133,24 @@ inline uint64_t nh_hash(std::string_view s) noexcept
         h = acc ^ n;
     }
     return nh_detail::fmix(h ^ K.fin);
+}
+
+inline uint64_t nh_hash(std::string_view s) noexcept
+{
+    return nh_hash_with(process_nh_key(), s);
+}
+
+// 128 bits under two independent keys, for a table that keeps a key's hash in place of the key itself (a compaction's
+// newest offset of each record key): two strings agree on both halves only by chance of both.
+struct nh128
+{
+    uint64_t lo, hi;
+    bool operator==(const nh128&) const = default;
+};
+
+inline nh128 nh_hash128(std::string_view s) noexcept
+{
+    return {nh_hash_with(process_nh_key(), s), nh_hash_with(process_nh_key2(), s)};
 }
 
 }   // namespace socketley
