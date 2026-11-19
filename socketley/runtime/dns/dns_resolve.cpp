@@ -312,6 +312,45 @@ bool resolve_role::start(std::string& why)
     }
     else
         o.root = resolver::root_hints(port);
+    // The root's anchors, or a lab's own; "none" turns validation off, and every answer is then insecure.
+    if (const char* anchor = settings::text("SOCKETLEY_DNS_TRUST_ANCHOR"))
+    {
+        if (std::string_view(anchor) == "none")
+            o.validate = false;
+        else
+        {
+            std::string text;
+            if (!socketley::read_file(anchor, text))
+            {
+                why = std::string("SOCKETLEY_DNS_TRUST_ANCHOR: ") + anchor + " could not be read";
+                return false;
+            }
+            // DS lines as `socketley <dns> dnssec` prints them: "<zone> IN DS <tag> <alg> <type> <hex>".
+            std::istringstream lines(text);
+            for (std::string line; std::getline(lines, line);)
+            {
+                std::istringstream w(line);
+                std::string zone, cls, kind, hex;
+                unsigned tag = 0, alg = 0, dt = 0;
+                if (!(w >> zone >> cls >> kind >> tag >> alg >> dt >> hex) || kind != "DS" || zone != ".")
+                    continue;
+                std::string ds;
+                bytes::append_be16(ds, static_cast<uint16_t>(tag));
+                ds += static_cast<char>(alg);
+                ds += static_cast<char>(dt);
+                for (size_t i = 0; i + 1 < hex.size(); i += 2)
+                    ds += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+                o.anchors.push_back(std::move(ds));
+            }
+            if (o.anchors.empty())
+            {
+                why = std::string("SOCKETLEY_DNS_TRUST_ANCHOR: ") + anchor + " holds no DS line for the root";
+                return false;
+            }
+        }
+    }
+    else
+        o.anchors = root_anchors();
 
     // This shard's own cache, a region the size --maxmemory gives each shard's share of.
     const uint32_t shards = std::max<uint32_t>(m_owner.get_shards(), 1);
@@ -441,12 +480,14 @@ size_t resolve_role::compose(const query_view& q, const uint8_t* query, const re
     std::memcpy(out, query, q.question_end);
     finish_header(q, out, r.rcode, r.ad);
     size_t n = q.question_end;
-    if (n + r.sections.size() <= cap)
+    const bool dnssec = q.do_bit && !r.sections_do.empty();
+    const std::string& sections = dnssec ? r.sections_do : r.sections;
+    if (n + sections.size() <= cap)
     {
-        std::memcpy(out + n, r.sections.data(), r.sections.size());
-        n += r.sections.size();
-        wr16(out + 6, r.an);
-        wr16(out + 8, r.ns);
+        std::memcpy(out + n, sections.data(), sections.size());
+        n += sections.size();
+        wr16(out + 6, dnssec ? r.an_do : r.an);
+        wr16(out + 8, dnssec ? r.ns_do : r.ns);
     }
     else
     {
@@ -517,7 +558,9 @@ size_t resolve_role::from_cache(const query_view& q, const uint8_t* query, uint8
 {
     std::memcpy(out, query, q.question_end);
     cache::hit_info info;
-    const size_t n = m_cache.lookup(cache::key{q.name(), q.qtype}, out, q.question_end, cap, cache::now(), info, stale);
+    // A client with DO is given the signatures and proofs, which it may check itself.
+    const size_t n = m_cache.lookup(cache::key{q.name(), q.qtype, rclass::IN, q.do_bit ? cache::key_do : uint8_t(0)},
+                                    out, q.question_end, cap, cache::now(), info, stale);
     if (n == 0)
         return 0;
     finish_header(q, out, info.rcode, info.ad);
@@ -897,6 +940,10 @@ std::string resolve_role::stats_lines() const
         << "referrals_followed:" << rc.referrals << "\n"
         << "lame_answers:" << rc.lame << "\n"
         << "questions_joined:" << rc.joined << "\n"
+        << "validated_secure:" << rc.secure << "\n"
+        << "validated_insecure:" << rc.insecure << "\n"
+        << "validated_bogus:" << rc.bogus << "\n"
+        << "trust_fetches:" << rc.trust_fetches << "\n"
         << "jobs_busy:" << (m_resolver ? m_resolver->busy() : 0) << "\n"
         << "list_rules:" << m_filter.rules() << "\n";
     const auto tops = [&](const char* label, const top_k& t) {

@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 
 #include "cache.h"
+#include "validator.h"
 #include "../util/transparent_string.h"
 
 namespace socketley::dns
@@ -58,7 +59,16 @@ struct resolver_options
     int max_ns_lookups{3};
     int64_t max_ms{10000};
     int64_t attempt_ms{800};
+    // DNSSEC: answers validated from these DS records of the root down (KSK-2017 and KSK-2024 unless replaced);
+    // empty turns validation off, and every answer is then insecure.
+    bool validate{true};
+    std::vector<std::string> anchors;
+    // The time signatures are judged at, in seconds since 1970; 0 for the clock's.
+    uint32_t fixed_time{0};
 };
+
+// The root's trust anchors as DS data, KSK-2017 (20326) and KSK-2024 (38696), as IANA publishes them.
+std::vector<std::string> root_anchors();
 
 // A finished resolution, its sections as an answer holds them after a question at offset 12 for the name asked.
 struct resolution
@@ -73,6 +83,11 @@ struct resolution
     uint32_t ttl{0};
     // The names a CNAME chain led through after the first, which a filter asks about too (CNAME cloaking).
     std::vector<std::string> chain;
+    // What validation found, and the same answer with its RRSIG, NSEC and NSEC3 records for a client with DO.
+    security sec{security::indeterminate};
+    std::string sections_do;
+    std::vector<uint16_t> ttl_at_do;
+    uint16_t an_do{0}, ns_do{0};
 };
 
 class resolver_transport
@@ -116,6 +131,7 @@ public:
     {
         uint64_t jobs{0}, joined{0}, queries{0}, answers{0}, timeouts{0}, tcp{0}, referrals{0}, lame{0},
             mismatched{0}, budget{0}, servfail{0}, cname{0}, minimised{0};
+        uint64_t secure{0}, insecure{0}, bogus{0}, trust_fetches{0};
     };
     const counters& counted() const { return m_c; }
 
@@ -127,6 +143,7 @@ private:
     struct budget;
     struct rr;
     struct waiter;
+    struct trust;
 
     job* find(uint64_t id);
     void start(job& j, int64_t now_ms);
@@ -134,7 +151,19 @@ private:
     bool send(job& j, size_t server_index, size_t addr_index, bool tcp, int64_t now_ms);
     void take(job& j, const uint8_t* msg, size_t len, int64_t now_ms);
     void finish(job& j, uint8_t rcode, const std::vector<rr>& answer, const std::vector<rr>& authority,
-                uint16_t ede, std::string_view ede_text, bool cache_it, int64_t now_ms);
+                uint16_t ede, std::string_view ede_text, bool cache_it, int64_t now_ms,
+                security sec = security::indeterminate);
+    // A job's answer judged before it is given: validated where the chain of trust reaches, else given as it is.
+    void settle(job& j, uint8_t rcode, std::vector<rr> answer, std::vector<rr> authority, int64_t now_ms);
+    void evaluate(job& j, int64_t now_ms);
+    // The trust of `zone`, null while it is being found, the job then woken when it is.
+    const trust* want_trust(const std::string& zone, uint64_t job, int64_t now_ms);
+    void trust_step(const std::string& zone, uint8_t stage, uint8_t rcode, const std::vector<rr>& answer,
+                    const std::vector<rr>& authority, security sec, uint16_t ede, int64_t now_ms);
+    void trust_done(const std::string& zone, int64_t now_ms);
+    // The jobs a found trust woke, judged once the call that found it has unwound.
+    void wake(int64_t now_ms);
+    uint32_t wall_now() const;
     void fail(job& j, uint16_t ede, std::string_view why, int64_t now_ms);
     void attempt_failed(job& j, int64_t now_ms);
     bool closest_delegation(job& j, uint32_t now_s);
@@ -155,6 +184,8 @@ private:
     std::unordered_map<uint64_t, std::unique_ptr<job>> m_jobs;
     std::unordered_map<std::string, uint64_t, string_hash, string_equal> m_by_question;
     std::unordered_map<uint64_t, uint64_t> m_by_ticket;
+    std::unordered_map<std::string, std::unique_ptr<trust>, string_hash, string_equal> m_trust;
+    std::vector<uint64_t> m_woken;
 };
 
 }   // namespace socketley::dns

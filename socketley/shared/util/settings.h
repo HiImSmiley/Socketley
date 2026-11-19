@@ -198,6 +198,8 @@ inline constexpr setting table[] = {
      "the servers a dns runtime's resolver starts from, as addresses with :port, comma-separated"},
     {"SOCKETLEY_DNS_UPSTREAM_PORT", kind::number, audience::test, 1, 65535, "53",
      "the port a dns runtime's resolver asks the servers a referral names on"},
+    {"SOCKETLEY_DNS_TRUST_ANCHOR", kind::text, audience::test, 0, 0, "the root's KSK-2017 and KSK-2024",
+     "a file of the root's DS records a dns runtime's resolver validates from, or none"},
     {"SOCKETLEY_MAIL_MX_PORT", kind::number, audience::test, 1, 65535, "25",
      "the port a mail runtime delivers to a domain's mail exchangers on"},
     {"SOCKETLEY_MAIL_LOCAL_EXCHANGERS", kind::flag, audience::test, 0, 0, "off",

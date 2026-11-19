@@ -203,6 +203,8 @@ struct lab
         REQUIRE(cache::format(region, region_len));
         REQUIRE(c.attach(region, region_len, 0));
         o.root = {at("10.0.0.1")};
+        // The lab's zones are unsigned: validated, every answer would be bogus at the root.
+        o.validate = false;
     }
     ~lab() { ::munmap(region, region_len); }
 

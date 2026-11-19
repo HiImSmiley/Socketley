@@ -15759,8 +15759,18 @@ answered here and never asked about:
 .BR internal ,
 .B home.arpa
 and the reverse zones of the private, loopback, link\-local, shared and
-documentation blocks (RFC 6303) as names that do not exist. DNSSEC is not
-validated yet: an answer never carries AD.
+documentation blocks (RFC 6303) as names that do not exist.
+.PP
+Every answer is validated (DNSSEC, RFC 4033 to 4035): each set checked with
+the keys of the zone that signs it, each zone's keys with the DS records its
+parent signed, from the root's KSK\-2017 and KSK\-2024 down; a negative answer
+by the NSEC or NSEC3 records that prove it. RSA (algorithms 5, 7, 8, 10), ECDSA
+(13, 14) and EdDSA (15, 16) are checked, DS digests 1, 2 and 4; a zone signed
+with anything else, or with NSEC3 of more than 50 iterations, counts as
+unsigned. An answer that validates carries AD to a client that sets AD or DO;
+one that does not is answered SERVFAIL with the Extended DNS Error that says
+why (6 to 12). A client with DO is given the RRSIG, NSEC and NSEC3 records too.
+At most 16 signatures are checked for one question.
 .SS Names runtimes are reached by
 Whenever the names of its runtimes change, the daemon writes them into
 .IR state\-dir /.dns/names .
@@ -15886,6 +15896,10 @@ and
 .BR referrals_followed ,
 .BR lame_answers ,
 .BR questions_joined ,
+.BR validated_secure ,
+.BR validated_insecure ,
+.BR validated_bogus ,
+.BR trust_fetches ,
 .BR jobs_busy ,
 .B list_rules
 and the ten names asked most and blocked most
@@ -25657,6 +25671,17 @@ Inherited by worker processes, which have no command line of their own.
 A test aid that sets the port on which a dns runtime's resolver asks the
 servers a referral names, which a referral gives no port for.
 Default: 53 (see Resolving).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_TRUST_ANCHOR
+A test aid that names a file of DS records for the root, in the form
+.B socketley dnssec
+prints them, that a dns runtime's resolver validates from instead of the root's
+own keys; or
+.BR none ,
+which turns validation off so that every answer is insecure.
+Default: the root's KSK\-2017 (20326) and KSK\-2024 (38696) (see Resolving).
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

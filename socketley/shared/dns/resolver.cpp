@@ -1,4 +1,5 @@
 #include "resolver.h"
+#include "resolver_parts.h"
 #include "message.h"
 #include "wire.h"
 #include "../net/endpoint.h"
@@ -72,67 +73,6 @@ server from_rdata(uint16_t t, std::string_view rd, uint16_t port)
 
 }   // namespace
 
-struct resolver::rr
-{
-    std::string owner;
-    uint16_t type{0};
-    uint32_t ttl{0};
-    std::string rdata;
-};
-
-struct resolver::budget
-{
-    int queries{0};
-    int ns_lookups{0};
-    int64_t deadline{0};
-};
-
-struct resolver::waiter
-{
-    done_fn done;
-    uint64_t parent{0};
-    std::string ns_name;
-};
-
-struct resolver::job
-{
-    uint64_t id{0};
-    uint64_t parent{0};
-    std::string key;
-    std::string qname;
-    uint16_t qtype{0};
-    std::string target;
-    std::vector<waiter> waiters;
-    std::shared_ptr<budget> b;
-
-    struct ns
-    {
-        std::string name;
-        std::vector<server> addrs;
-        std::vector<int> tries;
-        bool looking{false};
-        bool looked{false};
-    };
-    std::string zone;
-    bool recursive{false};
-    std::vector<ns> servers;
-    int depth{0};
-    int cnames{0};
-    int minimise_labels{1};
-    bool no_minimise{false};
-    std::vector<rr> chain;
-    int pending_ns{0};
-
-    uint64_t ticket{0};
-    int64_t ticket_deadline{0};
-    size_t srv{0}, addr{0};
-    bool tcp{false};
-    uint16_t qid{0};
-    std::string sent_name;   // in the case it went out with
-    uint16_t sent_type{0};
-    bool sent_full{true};
-};
-
 std::vector<server> resolver::root_hints(uint16_t port)
 {
     static constexpr const char* addrs[] = {
@@ -179,7 +119,8 @@ bool resolver::is_ancestor(uint64_t maybe, uint64_t of) const
 
 void resolver::resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms)
 {
-    spawn(qname, qtype, nullptr, waiter{std::move(done), 0, {}}, now_ms);
+    spawn(qname, qtype, nullptr, waiter{std::move(done), 0, {}, {}, 0}, now_ms);
+    wake(now_ms);
 }
 
 uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms)
@@ -204,6 +145,8 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
     j->b = b ? std::move(b) : std::make_shared<budget>();
     if (j->b->deadline == 0)
         j->b->deadline = now_ms + m_o.max_ms;
+    // A DNSKEY set is what a zone's trust is made of, so it is judged by that, not through it.
+    j->unvalidated = qtype == type::DNSKEY || !m_o.validate;
     const bool internal = w.parent != 0;
     j->waiters.push_back(std::move(w));
     job& ref = *j;
@@ -294,7 +237,9 @@ bool resolver::closest_delegation(job& j, uint32_t now_s)
     if (!m_cache)
         return false;
     uint8_t buf[answer_cap];
-    for (std::string_view z = j.target; !z.empty() && z[0] != 0; z = parent(z))
+    // A DS lives on the parent's side of a cut, so its question goes to the parent's servers (RFC 4035 3.1.4.1).
+    const std::string_view from = j.qtype == type::DS ? parent(std::string_view(j.target)) : std::string_view(j.target);
+    for (std::string_view z = from; !z.empty() && z[0] != 0; z = parent(z))
     {
         writer w(buf, sizeof buf);
         w.put16(0);
@@ -444,7 +389,7 @@ void resolver::lookup_ns(job& j, size_t s, int64_t now_ms)
     ++j.pending_ns;
     const std::string name = n.name;
     const uint64_t id = j.id;
-    if (spawn(name, type::A, j.b, waiter{nullptr, id, name}, now_ms) == 0)
+    if (spawn(name, type::A, j.b, waiter{nullptr, id, name, {}, 0}, now_ms) == 0)
     {
         // The name is being resolved by a question this one is part of: it cannot help.
         if (job* again = find(id))
@@ -548,7 +493,8 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     uint8_t msg[header_len + max_name + 4 + 11];
     writer w(msg, sizeof msg);
     w.put16(j.qid);
-    w.put16(j.recursive ? 0x0100 : 0x0000);
+    // RD for a forwarder, and CD with it when validating here: its own verdict is not taken, the data is.
+    w.put16(static_cast<uint16_t>((j.recursive ? 0x0100 : 0) | (j.recursive && m_o.validate ? 0x0010 : 0)));
     w.put16(1);
     w.put16(0);
     w.put16(0);
@@ -560,7 +506,8 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     w.put8(0);
     w.put16(type::OPT);
     w.put16(udp_payload);
-    w.put32(0);
+    // DO: the signatures and proofs come with the records.
+    w.put32(m_o.validate ? 0x8000 : 0);
     w.put16(0);
     w.patch16(10, 1);
     const uint64_t ticket = m_next_ticket++;
@@ -597,6 +544,7 @@ void resolver::answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t n
     j->ticket = 0;
     ++m_c.answers;
     take(*j, msg, len, now_ms);
+    wake(now_ms);
 }
 
 void resolver::failed(uint64_t ticket, int64_t now_ms)
@@ -611,6 +559,7 @@ void resolver::failed(uint64_t ticket, int64_t now_ms)
         return;
     j->ticket = 0;
     next(*j, now_ms);
+    wake(now_ms);
 }
 
 void resolver::attempt_failed(job& j, int64_t now_ms)
@@ -668,7 +617,7 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
                 continue;
             if (!expand_rdata(msg, len, v.type, v.rdata_at, v.rdlen, data))
                 continue;
-            rr r{std::string(v.owner_name()), v.type, v.ttl, data};
+            rr r{std::string(v.owner_name()), v.type, v.ttl, data, j.recursive ? std::string() : j.zone};
             (v.section == 0 ? an : v.section == 1 ? au : ad).push_back(std::move(r));
         }
         if (!rd.ok() || (rd.cut() && rd.section() == 0))
@@ -746,6 +695,26 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
         return;
     }
 
+    // The RRSIGs of a set given with it, and every record a negative answer's proof is made of.
+    const auto with_sigs = [&](std::vector<rr> set) {
+        std::vector<rr> out = set;
+        for (const rr& s : set)
+            for (const rr& g : an)
+                if (g.type == type::RRSIG && g.owner == s.owner && g.rdata.size() >= 2 &&
+                    rd16(reinterpret_cast<const uint8_t*>(g.rdata.data())) == s.type &&
+                    std::none_of(out.begin(), out.end(), [&](const rr& o) { return o.type == type::RRSIG && o.rdata == g.rdata; }))
+                    out.push_back(g);
+        return out;
+    };
+    const auto proof_of = [&](const std::vector<rr>& from) {
+        std::vector<rr> out = soa_of(from);
+        for (const rr& r : from)
+            if ((r.type == type::NSEC || r.type == type::NSEC3 || r.type == type::RRSIG) && in_zone(r))
+                out.push_back(r);
+        return out;
+    };
+    const size_t plain = static_cast<size_t>(std::count_if(an.begin(), an.end(), [](const rr& r) { return r.type != type::RRSIG; }));
+
     // The chain from the name asked to the records of its type, as far as this answer goes.
     std::vector<rr> links, final_set;
     std::string cur = j.target;
@@ -771,9 +740,11 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
     if (!final_set.empty())
     {
         std::vector<rr> all = j.chain;
-        all.insert(all.end(), links.begin(), links.end());
-        all.insert(all.end(), final_set.begin(), final_set.end());
-        finish(j, rcode::NOERROR, all, {}, ede::none, {}, true, now_ms);
+        const std::vector<rr> l = with_sigs(links), f = with_sigs(final_set);
+        all.insert(all.end(), l.begin(), l.end());
+        all.insert(all.end(), f.begin(), f.end());
+        // A set expanded from a wildcard comes with the proof that no closer name exists.
+        settle(j, rcode::NOERROR, std::move(all), proof_of(au), now_ms);
         return;
     }
     if (!links.empty())
@@ -785,12 +756,13 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
             fail(j, ede::other, "a CNAME chain longer than 8", now_ms);
             return;
         }
-        j.chain.insert(j.chain.end(), links.begin(), links.end());
+        const std::vector<rr> l = with_sigs(links);
+        j.chain.insert(j.chain.end(), l.begin(), l.end());
         // The chain ends in a name this answer says nothing more of: NXDOMAIN or NODATA there, else resolved anew.
-        if (rc == rcode::NXDOMAIN || (an.size() == links.size() && j.recursive))
+        if (rc == rcode::NXDOMAIN || (plain == links.size() && j.recursive))
         {
             j.target = cur;
-            finish(j, rc, j.chain, soa_of(au), ede::none, {}, true, now_ms);
+            settle(j, rc, j.chain, proof_of(au), now_ms);
             return;
         }
         j.target = cur;
@@ -799,7 +771,7 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
     }
     if (rc == rcode::NXDOMAIN)
     {
-        finish(j, rcode::NXDOMAIN, j.chain, soa_of(au), ede::none, {}, true, now_ms);
+        settle(j, rcode::NXDOMAIN, j.chain, proof_of(au), now_ms);
         return;
     }
     if (!j.recursive && !cut.empty())
@@ -811,7 +783,7 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
     const std::vector<rr> soa = soa_of(au);
     if (!soa.empty() || j.recursive || (msg[2] & 0x04))
     {
-        finish(j, rcode::NOERROR, j.chain, soa, ede::none, {}, true, now_ms);
+        settle(j, rcode::NOERROR, j.chain, proof_of(au), now_ms);
         return;
     }
     ++m_c.lame;
@@ -825,46 +797,67 @@ void resolver::fail(job& j, uint16_t code, std::string_view why, int64_t now_ms)
 }
 
 void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const std::vector<rr>& authority,
-                      uint16_t code, std::string_view text, bool cache_it, int64_t now_ms)
+                      uint16_t code, std::string_view text, bool cache_it, int64_t now_ms, security sec)
 {
     resolution r;
     r.rcode = rc;
     r.ede = code;
     r.ede_text = std::string(text);
-    uint8_t buf[answer_cap];
-    writer w(buf, sizeof buf);
-    w.put16(0);
-    w.put16(0x8180);
-    w.put16(1);
-    w.put16(0);
-    w.put16(0);
-    w.put16(0);
-    w.put(j.qname.data(), j.qname.size());
-    w.offer(j.qname, header_len);
-    w.put16(j.qtype);
-    w.put16(rclass::IN);
-    const size_t qend = w.size();
-    uint32_t ttl = m_o.max_ttl;
-    uint8_t tmp[max_name];
-    const auto put = [&](const rr& x, uint32_t t) {
-        const size_t at = w.size();
-        write_rr(w, x.owner, x.type, t, x.rdata);
-        size_t next = 0;
-        if (!w.overflowed() && read_name(buf, w.size(), at, tmp, next))
-            r.ttl_at.push_back(static_cast<uint16_t>(next + 4 - qend));
-        ttl = std::min(ttl, t);
+    r.sec = sec;
+    r.ad = sec == security::secure;
+    const auto is_dnssec = [](uint16_t t) { return t == type::RRSIG || t == type::NSEC || t == type::NSEC3; };
+    // The sections written after a question for the name asked at offset 12, with the DNSSEC records or without.
+    const auto write = [&](bool dnssec, std::string& out, std::vector<uint16_t>& ttl_at, uint16_t& an, uint16_t& ns,
+                           uint32_t& ttl) {
+        uint8_t buf[answer_cap];
+        writer w(buf, sizeof buf);
+        w.put16(0);
+        w.put16(0x8180);
+        w.put16(1);
+        w.put16(0);
+        w.put16(0);
+        w.put16(0);
+        w.put(j.qname.data(), j.qname.size());
+        w.offer(j.qname, header_len);
+        w.put16(j.qtype);
+        w.put16(rclass::IN);
+        const size_t qend = w.size();
+        ttl = m_o.max_ttl;
+        an = ns = 0;
+        uint8_t tmp[max_name];
+        const auto put = [&](const rr& x, uint32_t t) {
+            const size_t at = w.size();
+            write_rr(w, x.owner, x.type, t, x.rdata);
+            size_t next = 0;
+            if (!w.overflowed() && read_name(buf, w.size(), at, tmp, next))
+                ttl_at.push_back(static_cast<uint16_t>(next + 4 - qend));
+            ttl = std::min(ttl, t);
+        };
+        for (const rr& x : answer)
+            if (dnssec || !is_dnssec(x.type))
+            {
+                put(x, std::min(x.ttl, m_o.max_ttl));
+                ++an;
+            }
+        for (const rr& x : authority)
+        {
+            if (!dnssec && x.type != type::SOA)
+                continue;
+            // A negative answer lives as long as the lesser of the SOA's TTL and its minimum (RFC 2308 5).
+            uint32_t t = x.ttl;
+            if (x.type == type::SOA && x.rdata.size() >= 4)
+                t = std::min(t, rd32(reinterpret_cast<const uint8_t*>(x.rdata.data()) + x.rdata.size() - 4));
+            put(x, std::min(t, m_o.max_negative_ttl));
+            ++ns;
+        }
+        if (w.overflowed())
+            return false;
+        out.assign(reinterpret_cast<const char*>(buf) + qend, w.size() - qend);
+        return true;
     };
-    for (const rr& x : answer)
-        put(x, std::min(x.ttl, m_o.max_ttl));
-    for (const rr& x : authority)
-    {
-        // A negative answer lives as long as the lesser of the SOA's TTL and its minimum (RFC 2308 5).
-        uint32_t t = x.ttl;
-        if (x.type == type::SOA && x.rdata.size() >= 4)
-            t = std::min(t, rd32(reinterpret_cast<const uint8_t*>(x.rdata.data()) + x.rdata.size() - 4));
-        put(x, std::min(t, m_o.max_negative_ttl));
-    }
-    if (w.overflowed())
+    uint32_t ttl = 0, ttl_do = 0;
+    if (!write(false, r.sections, r.ttl_at, r.an, r.ns, ttl) ||
+        !write(true, r.sections_do, r.ttl_at_do, r.an_do, r.ns_do, ttl_do))
     {
         r = resolution{};
         r.rcode = rcode::SERVFAIL;
@@ -874,29 +867,56 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
     }
     else
     {
-        r.an = static_cast<uint16_t>(answer.size());
-        r.ns = static_cast<uint16_t>(authority.size());
-        r.sections.assign(reinterpret_cast<const char*>(buf) + qend, w.size() - qend);
         // A negative answer without an SOA says nothing about how long it holds, so it is not kept.
-        r.ttl = (answer.empty() && authority.empty()) ? 0 : ttl;
-        for (size_t i = 0; i < answer.size(); ++i)
-            if (answer[i].type == type::CNAME)
-                r.chain.push_back(answer[i].rdata);
+        r.ttl = (r.an == 0 && r.ns == 0) ? 0 : ttl;
+        for (const rr& x : answer)
+            if (x.type == type::CNAME)
+                r.chain.push_back(x.rdata);
     }
     if (cache_it && m_cache && r.ttl > 0)
     {
-        cache::entry_in e;
-        e.rcode = r.rcode;
-        e.an = r.an;
-        e.ns = r.ns;
-        e.sections = r.sections;
-        e.ttl_at = r.ttl_at.data();
-        e.ttl_count = static_cast<uint16_t>(r.ttl_at.size());
-        e.ttl = r.ttl;
-        e.stale = m_o.stale;
-        m_cache->insert(cache::key{j.qname, j.qtype}, e, static_cast<uint32_t>(now_ms / 1000));
+        const auto keep = [&](uint8_t flags, const std::string& sections, const std::vector<uint16_t>& at, uint16_t an,
+                              uint16_t ns) {
+            cache::entry_in e;
+            e.rcode = r.rcode;
+            e.ad = r.ad;
+            e.status = static_cast<uint8_t>(r.sec);
+            e.an = an;
+            e.ns = ns;
+            e.sections = sections;
+            e.ttl_at = at.data();
+            e.ttl_count = static_cast<uint16_t>(at.size());
+            e.ttl = r.ttl;
+            e.stale = m_o.stale;
+            m_cache->insert(cache::key{j.qname, j.qtype, rclass::IN, flags}, e, static_cast<uint32_t>(now_ms / 1000));
+        };
+        keep(0, r.sections, r.ttl_at, r.an, r.ns);
+        if (m_o.validate && r.sections_do != r.sections)
+            keep(cache::key_do, r.sections_do, r.ttl_at_do, r.an_do, r.ns_do);
+    }
+    else if (m_o.validate)
+    {
+        // Without a DO variant of its own, a DO client is given what there is.
+        r.sections_do = r.sections;
+        r.ttl_at_do = r.ttl_at;
+        r.an_do = r.an;
+        r.ns_do = r.ns;
+    }
+    switch (sec)
+    {
+        case security::secure: ++m_c.secure; break;
+        case security::insecure: ++m_c.insecure; break;
+        case security::bogus: ++m_c.bogus; break;
+        default: break;
     }
     std::vector<waiter> ws = std::move(j.waiters);
+    // What a step of finding trust is handed outlives the job.
+    std::vector<rr> kept_answer, kept_auth;
+    if (std::any_of(ws.begin(), ws.end(), [](const waiter& x) { return x.trust_stage != 0; }))
+    {
+        kept_answer = answer;
+        kept_auth = authority;
+    }
     if (j.ticket)
     {
         m_io.cancel(j.ticket);
@@ -905,7 +925,9 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
     m_by_question.erase(j.key);
     m_jobs.erase(j.id);
     for (waiter& x : ws)
-        if (x.parent)
+        if (x.trust_stage)
+            trust_step(x.trust_zone, x.trust_stage, rc, kept_answer, kept_auth, sec, code, now_ms);
+        else if (x.parent)
             ns_found(x.parent, x.ns_name, r, now_ms);
         else if (x.done)
             x.done(r);
@@ -917,6 +939,7 @@ void resolver::tick(int64_t now_ms)
     for (const auto& [id, j] : m_jobs)
         if ((j->ticket && now_ms >= j->ticket_deadline) || now_ms >= j->b->deadline)
             due.push_back(id);
+    // A job waiting for trust has no question out; only its deadline ends it.
     for (const uint64_t id : due)
     {
         job* j = find(id);
@@ -931,6 +954,7 @@ void resolver::tick(int64_t now_ms)
         ++m_c.timeouts;
         attempt_failed(*j, now_ms);
     }
+    wake(now_ms);
 }
 
 int64_t resolver::next_deadline() const
