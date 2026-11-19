@@ -1423,6 +1423,7 @@ std::string stream_run::stats() const
     st::put(out, "fsyncs", m_ring.fsyncs);
     st::put(out, "storage_errors", m_ring.write_errors);
     st::put(out, "duplicate_batches", m_c.duplicates);
+    st::put(out, "auth_failures", m_c.auth_failed);
     st::put(out, "offset_commits", m_c.offset_commits);
     st::put(out, "fetch_waits", m_c.fetch_waits);
     st::put(out, "rebalances", m_groups.rebalances);

@@ -515,6 +515,7 @@ constexpr field stream_fields[] = {
     counter("fsyncs", "socketley_stream_fsyncs_total", "fdatasyncs the logs' group commits ran."),
     counter("storage_errors", "socketley_stream_storage_errors_total", "Writes or syncs that failed and took a log offline."),
     counter("duplicate_batches", "socketley_stream_duplicate_batches_total", "Batches an idempotent producer sent again, answered with their first offsets."),
+    counter("auth_failures", "socketley_stream_auth_failures_total", "SASL sign-ins refused for a wrong password, a name or a proof."),
     counter("offset_commits", "socketley_stream_offset_commits_total", "Offsets consumer groups committed."),
     counter("fetch_waits", "socketley_stream_fetch_waits_total", "Fetches that waited for records at the end of a log."),
     counter("rebalances", "socketley_stream_group_rebalances_total", "Rebalances of the groups a stream coordinates."),
