@@ -45,7 +45,10 @@ struct server_conn
     // The far side's end, met by the standing recv while no read was wanted, and taken up when one is.
     bool eof_seen{false};
     bool keep_alive{true};
+    // `in` is read by a write in flight (conn_server::hold_in), so what arrives meanwhile goes to `in_side`.
+    bool in_held{false};
     std::string in;
+    std::string in_side;
     // What the runtime has answered and is not yet going out; it appends here at any time.
     std::string out;
     // What the ring is sending, swapped in from `out`, which nothing touches until it has gone: an append to the
@@ -131,6 +134,19 @@ public:
     }
     // A connection whose answer waited takes up its requests again.
     void resume(const std::shared_ptr<server_conn>& c);
+    // `in` stays where it is, byte for byte, until release_in(): a runtime that writes a request to disk straight from
+    // it holds it, and the bytes a pipelining client sends meanwhile wait beside it.
+    static void hold_in(server_conn& c) { c.in_held = true; }
+    // What arrived while `in` was held, after what is left of it.
+    static void release_in(server_conn& c)
+    {
+        c.in_held = false;
+        if (!c.in_side.empty())
+        {
+            c.in.append(c.in_side);
+            c.in_side.clear();
+        }
+    }
     // A connection whose answers the runtime sends itself, a file at a time: every ACK of them would wake a standing
     // recv's poll, which costs more than the single recv armed after each answer that it saves.
     void reads_singly(const std::shared_ptr<server_conn>& c);

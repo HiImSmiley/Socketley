@@ -383,8 +383,8 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
     if (!c->keep_alive && !m_hooks.keeps_open(*c))
         return;
     c->last = wall::now_sec_coarse();
-    // Copied, since every runtime's serve() parses `in`.
-    c->in.append(got.data(), n);
+    // Copied, since every runtime's serve() parses `in`; beside it while a write still reads it.
+    (c->in_held ? c->in_side : c->in).append(got.data(), n);
     got.give_back();
     c->rd_heard = true;
     c->rbuf.took(n);
@@ -394,7 +394,7 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
     if (!wants_read(*c))
     {
         // Kept for the request that is taken next, up to a bound, past which the socket holds the rest.
-        if (got.more && c->in.size() > in_max)
+        if (got.more && c->in.size() + c->in_side.size() > in_max)
             m_reads.withdraw(c->rd);
         return;
     }
@@ -427,7 +427,8 @@ void conn_server::after_serve(const std::shared_ptr<server_conn>& c)
     // A request after one that closes the connection is not answered (RFC 9112 9.6), so none is read.
     if (!c->keep_alive && !m_hooks.keeps_open(*c))
     {
-        c->in.clear();
+        if (!c->in_held)
+            c->in.clear();
         m_reads.withdraw(c->rd);
         return;
     }
@@ -564,8 +565,10 @@ void conn_server::trim(int64_t now, int64_t quiet_secs)
     {
         if (c->dead || now - c->last < quiet_secs)
             continue;
-        if (c->in.empty() && c->in.capacity() > keep)
+        if (c->in.empty() && c->in.capacity() > keep && !c->in_held)
             std::string().swap(c->in);
+        if (c->in_side.empty() && c->in_side.capacity() > keep)
+            std::string().swap(c->in_side);
         if (!c->wr_pending && c->unsent() == 0)
         {
             if (c->sending.capacity() > keep)
