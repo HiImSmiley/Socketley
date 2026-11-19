@@ -22,6 +22,8 @@
 #               and never for a put that was refused
 #   on_delete   once for each object that was there, from DeleteObject and from
 #               DeleteObjects, and not for a key that was not
+#   drive MOVE  a WebDAV MOVE within a bucket is seen as the CopyObject it stands
+#               for, and a refusal of that leaves the file where it was
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -71,6 +73,7 @@ function on_request(req)
     if req.operation == "PutObject" and req.key:sub(1, 7) == "denied/" then return false end
     if req.headers["x-block"] == "1" then return "SlowDown" end
     if req.key == "table-deny" then return { deny = "AccessDenied", message = "custom message", status = 403 } end
+    if req.operation == "CopyObject" and req.key:sub(1, 7) == "nomove/" then return false end
     if req.key == "raises" then error("boom") end
     if req.key == "weird" then return 42 end
     if req.key:sub(1, 8) == "blocked-" then
@@ -212,6 +215,19 @@ code -X POST --data-binary '<Delete><Object><Key>m1</Key></Object><Object><Key>m
 sleep 0.5
 dl=$(grep '^delete|' "$SL_HOOKLOG" | sort | tr '\n' ' ')
 expect "DeleteObjects tells on_delete of each object that was there and no other" "$dl" "delete|bkt|m1 delete|bkt|m2 "
+
+
+# ── a drive's MOVE goes through on_request as the copy it stands for ────────
+curl -s -X PUT --data-binary moving "$S/bkt/mv-src" -o /dev/null
+: > "$SL_HOOKLOG"
+expect "a MOVE the hook refuses as a CopyObject is 403" \
+    "$(code -X MOVE -H "Destination: $S/~dav/bkt/nomove/x" "$S/~dav/bkt/mv-src")" 403
+expect "and leaves the file where it was" "$(code "$S/bkt/mv-src")" 200
+expect "and makes nothing at the Destination" "$(code "$S/bkt/nomove/x")" 404
+expect "a MOVE the hook lets go is made" "$(code -X MOVE -H "Destination: $S/~dav/bkt/moved-ok" "$S/~dav/bkt/mv-src")" 201
+contains "and the hook saw it as a CopyObject" "$(grep '^req|PUT|CopyObject|bkt|moved-ok|' "$SL_HOOKLOG" | head -1)" "CopyObject"
+expect "the moved file is at its new key" "$(code "$S/bkt/moved-ok")" 200
+expect "and no longer at its old one" "$(code "$S/bkt/mv-src")" 404
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

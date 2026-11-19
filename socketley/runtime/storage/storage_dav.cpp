@@ -1162,7 +1162,7 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
     w->keep_source = keep_source;
     w->removing = removing;
     w->renames  = !keep_source && !removing && w->dst_bucket == w->bucket &&
-                 m_store.bucket_versioning(w->bucket) == versioning::off;
+                 m_store.bucket_versioning(w->bucket) == versioning::off && !request_hooked();
     w->q.prefix = w->prefix;
     w->q.max_keys = 1000;
     walk* raw = w.get();
@@ -1220,10 +1220,13 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
                     done(0);
                     return;
                 }
-                // What the store cannot rename where it lies is copied, one at a time, as every key was.
+                // What the store cannot rename where it lies is copied as every key was, its bytes held against the
+                // bound, and so is every key after it.
                 if (s == st::not_supported)
                 {
-                    raw->copy(e, dst_key, 0);
+                    raw->renames = false;
+                    raw->inflight_bytes += e.meta.size;
+                    raw->copy(e, dst_key, e.meta.size);
                     return;
                 }
                 ++raw->failed;
@@ -1418,6 +1421,12 @@ void storage_run::dav_copy_file(const std::shared_ptr<conn>& c, std::string b, s
 
 void storage_run::dav_rename(const std::shared_ptr<conn>& c, std::string b, std::string k, std::string dst_k)
 {
+    // A script's on_request sees a MOVE as the CopyObject and DeleteObject it was before renames, and may refuse it.
+    if (request_hooked())
+    {
+        dav_copy_file(c, b, std::move(k), b, std::move(dst_k), true);
+        return;
+    }
     // Judged as the copy and removal it stands for: read the source with its own grants, write the Destination.
     if (!app_allowed(c, "PUT", b, dst_k))
     {
@@ -1444,15 +1453,24 @@ void storage_run::dav_rename(const std::shared_ptr<conn>& c, std::string b, std:
         const bool replace = o != "F" && o != "f";
         m_store.move(b, k, dst_k, replace, origin_of(*cc), [this, weak, b, k, dst_k, m](st r)
         {
+            // What a rename made is told and its locks let go of, whether or not the client is still there.
+            if (r == st::ok)
+            {
+                notify_delete(b, k);
+                notify_put(b, dst_k, m);
+            }
             auto c2 = weak.lock();
+            if (r == st::ok && (!c2 || c2->dead))
+            {
+                dav_locks_gone(b, k, false, [] {});
+                return;
+            }
             if (!c2 || c2->dead)
                 return;
             switch (r)
             {
                 case st::ok:
                 {
-                    notify_delete(b, k);
-                    notify_put(b, dst_k, m);
                     dav_locks_gone(b, k, false, [this, weak]()
                     {
                         if (auto c3 = weak.lock(); c3 && !c3->dead)

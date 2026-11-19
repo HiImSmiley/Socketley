@@ -888,6 +888,8 @@ public:
     // ── Scripts ─────────────────────────────────────────────────────────────
     // Asks on_request whether the request goes on, then routes it or refuses.
     void hook_request(const std::shared_ptr<conn>& c);
+    // Whether a script's on_request judges requests, which a drive's rename must then go through as a copy.
+    bool request_hooked();
     // The hook has answered: `deny` refuses the request with that error, and null lets it go on.
     void hook_done(uint64_t id, const s3_error* deny);
     // Told after the commit: the media cache, and the script if it has the hook.

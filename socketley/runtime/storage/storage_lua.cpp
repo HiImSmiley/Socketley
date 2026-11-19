@@ -230,6 +230,12 @@ bool read_verdict(lua_State* th, int n, const char* error, std::string_view name
 
 }   // namespace
 
+bool storage_run::request_hooked()
+{
+    lua_context* lua = m_owner.lua();
+    return lua && lua->has_on_request();
+}
+
 void storage_run::hook_request(const std::shared_ptr<conn>& c)
 {
     lua_context* lua = m_owner.lua();
@@ -318,6 +324,7 @@ void storage_run::notify_delete(std::string_view bucket, std::string_view key)
 
 #else   // SOCKETLEY_NO_LUA
 
+bool storage_run::request_hooked() { return false; }
 void storage_run::hook_request(const std::shared_ptr<conn>& c) { route(c); }
 void storage_run::hook_done(uint64_t, const s3_error*) {}
 void storage_run::notify_put(std::string_view bucket, std::string_view key, const object_meta& m) { media_put(bucket, key, m); }
