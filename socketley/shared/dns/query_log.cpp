@@ -70,7 +70,7 @@ bool query_log::open_day(int64_t day, std::string& why)
             std::memcpy(&len, data.data() + good, 4);
             std::memcpy(&crc, data.data() + good + 4, 4);
             if (len < 11 || len > max_text + 512 || good + record_head + len > data.size() ||
-                crc::crc32c(data.data() + good + record_head, len) != crc)
+                crc::crc32c(static_cast<const void*>(data.data() + good + record_head), size_t(len)) != crc)
                 break;
             good += record_head + len;
         }
@@ -113,7 +113,7 @@ void query_log::add(int64_t wall_ms, std::string_view text)
     std::memcpy(p + record_head + 9, &rl, 2);
     m_pending += m_runtime;
     m_pending += text;
-    const uint32_t crc = crc::crc32c(m_pending.data() + at + record_head, len);
+    const uint32_t crc = crc::crc32c(static_cast<const void*>(m_pending.data() + at + record_head), size_t(len));
     std::memcpy(m_pending.data() + at + 4, &crc, 4);
     ++m_c.lines;
 }

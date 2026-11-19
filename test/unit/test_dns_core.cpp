@@ -500,7 +500,7 @@ TEST_CASE("cache: a region full of garbage is read as misses, never as a fault")
         c.lookup(cache::key{n, type::A}, out.b, out.qend, sizeof out.b, 2, info);
     // And inserting into it still works for a name it can then find.
     const std::string fresh = wire_of("after.example.");
-    REQUIRE(c.insert(cache::key{fresh, type::A}, a.in, 2) || c.counted()->insert_skipped.load() > 0);
+    REQUIRE((c.insert(cache::key{fresh, type::A}, a.in, 2) || c.counted()->insert_skipped.load() > 0));
     CHECK(c.attach(r.base, r.len, 1));
 }
 

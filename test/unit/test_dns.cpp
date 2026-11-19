@@ -17,6 +17,7 @@
 
 #include "runtime/dns/dns_answer.h"
 #include "runtime/dns/dns_sign.h"
+#include "shared/dns/message.h"
 #include "shared/dns/validator.h"
 #include "shared/dns/wire.h"
 #include "runtime/dns/dns_zone.h"
