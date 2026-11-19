@@ -20,6 +20,7 @@
 #include "stream_topics.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
+#include "../../shared/crypto/tls_context.h"
 #include "../../shared/crypto/sasl.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/loop/hash_pool.h"
@@ -280,6 +281,9 @@ private:
     int64_t m_pid_next{0};
     int64_t m_pid_limit{0};
     bool m_stopped{false};
+    // The certificate every port presents with --tls, and with --ca the clients' it checks.
+    tls_context m_tls;
+    bool m_mtls{false};
     socketley::user_table m_users;
     acl_table m_acl;
     std::string m_acl_stamp;

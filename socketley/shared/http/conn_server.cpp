@@ -12,6 +12,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "../crypto/tls_context.h"
 #include "../net/socket_tuning.h"
 #include "../runtime/runtime_instance.h"
 #include "../util/wall_clock.h"
@@ -256,6 +257,11 @@ void conn_server::accept_done(struct io_uring_cqe* cqe)
             int one = 1;
             ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             c->last = wall::now_sec_coarse();
+            if (m_tls && !(c->ssl = m_tls->create_ssl_server()))
+            {
+                m_loop.close_fd(fd);
+                return;
+            }
             m_conns.emplace(c->id, c);
             runtime_instance::stat_add(m_rt.m_stat_total_connections, 1);
             m_rt.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
@@ -384,8 +390,21 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
         return;
     c->last = wall::now_sec_coarse();
     // Copied, since every runtime's serve() parses `in`; beside it while a write still reads it.
-    (c->in_held ? c->in_side : c->in).append(got.data(), n);
-    got.give_back();
+    if (c->ssl)
+    {
+        const bool alive = tls_in(c, got.data(), n);
+        got.give_back();
+        if (!alive)
+        {
+            close_conn(c);
+            return;
+        }
+    }
+    else
+    {
+        (c->in_held ? c->in_side : c->in).append(got.data(), n);
+        got.give_back();
+    }
     c->rd_heard = true;
     c->rbuf.took(n);
     // A recv that filled the ring's buffer is a stream, which reads the larger sizes into its own buffer.
@@ -443,24 +462,77 @@ void conn_server::after_serve(const std::shared_ptr<server_conn>& c)
     arm_read(c);
 }
 
+bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, size_t n)
+{
+    if (tls_context::bio_write_in(c->ssl, p, static_cast<int>(n)) < 0)
+        return false;
+    if (!c->handshaken)
+    {
+        const int r = tls_context::do_handshake(c->ssl);
+        if (r < 0)
+            return false;
+        if (r == 0)
+        {
+            // The handshake's own records go out while it waits for the client's next flight.
+            flush(c);
+            return true;
+        }
+        c->handshaken = true;
+    }
+    char buf[16384];
+    for (;;)
+    {
+        const int r = tls_context::ssl_read(c->ssl, buf, sizeof buf);
+        if (r < 0)
+            return false;
+        if (r == 0)
+            break;
+        (c->in_held ? c->in_side : c->in).append(buf, static_cast<size_t>(r));
+    }
+    if (tls_context::has_pending_out(c->ssl))
+        flush(c);
+    return true;
+}
+
+void conn_server::tls_seal(server_conn& c)
+{
+    if (c.handshaken)
+        for (size_t off = 0; off < c.out.size();)
+        {
+            const int w = tls_context::ssl_write(c.ssl, c.out.data() + off,
+                                                 static_cast<int>(std::min<size_t>(c.out.size() - off, 1u << 20)));
+            tls_context::take_out(c.ssl, c.tls_out);
+            if (w <= 0)
+                break;
+            off += static_cast<size_t>(w);
+        }
+    if (c.handshaken)
+        c.out.clear();
+    tls_context::take_out(c.ssl, c.tls_out);
+}
+
 void conn_server::flush(const std::shared_ptr<server_conn>& c)
 {
     if (c->dead || c->wr_pending || c->cn_pending)
         return;
-    if (!c->keep_alive && finish_now(c))
+    if (c->ssl)
+        tls_seal(*c);
+    else if (!c->keep_alive && finish_now(c))
         return;
+    // What goes out next: the answers themselves, or the records a TLS connection made of them.
+    std::string& next = c->ssl ? c->tls_out : c->out;
     if (c->sent >= c->sending.size())
     {
         // The last send is done with its buffer, which takes what was answered since and keeps its capacity.
         c->sending.clear();
         c->sent = 0;
-        if (c->out.empty())
+        if (next.empty())
         {
-            if (!c->keep_alive && !c->waiting && !m_hooks.keeps_open(*c))
+            if (!c->keep_alive && !c->waiting && !m_hooks.keeps_open(*c) && c->out.empty())
                 close_conn(c);
             return;
         }
-        c->sending.swap(c->out);
+        c->sending.swap(next);
     }
     c->wr = io_request{};
     c->wr.owner = m_owner;
@@ -542,6 +614,11 @@ void conn_server::close_conn(const std::shared_ptr<server_conn>& c)
         return;
     c->dead = true;
     m_hooks.closing(c);
+    if (c->ssl)
+    {
+        tls_context::free_ssl(c->ssl);
+        c->ssl = nullptr;
+    }
     // Not shut down here: with our FIN out and the read side shut, a byte the client still sends resets the
     // connection and throws away what the kernel has not delivered of the answer, which orderly_close keeps.
     if (c->fd >= 0)

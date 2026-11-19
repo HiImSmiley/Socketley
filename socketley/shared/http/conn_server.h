@@ -18,6 +18,8 @@
 #include "../loop/ring_read.h"
 
 class runtime_instance;
+class tls_context;
+struct ssl_st;
 
 namespace socketley::http
 {
@@ -54,6 +56,10 @@ struct server_conn
     // What the ring is sending, swapped in from `out`, which nothing touches until it has gone: an append to the
     // buffer a send still reads could move it under the kernel.
     std::string sending;
+    // A TLS connection's session, and the records `out` was encrypted into, which take its place in the swap.
+    ssl_st* ssl{nullptr};
+    bool handshaken{false};
+    std::string tls_out;
     size_t sent{0};
     int64_t last{0};
     // 16 KiB a read, growing to 256 KiB for a connection that streams (shared/net/read_buffer.h); its bytes are
@@ -61,7 +67,7 @@ struct server_conn
     socketley::read_buffer<16384> rbuf;
 
     // The bytes answered and not yet gone, in flight or after it.
-    size_t unsent() const { return sending.size() - sent + out.size(); }
+    size_t unsent() const { return sending.size() - sent + out.size() + tls_out.size(); }
 
     virtual ~server_conn() = default;
 };
@@ -107,6 +113,9 @@ public:
     static constexpr socketley::ring_group ring{0, 256, 16384};
     conn_server(event_loop& loop, io_handler* owner, runtime_instance& rt, conn_hooks& hooks, size_t max_conns);
 
+    // Every connection accepted from here on speaks TLS with `ctx`'s certificate, the runtime reading and writing
+    // plaintext as before; `ctx` outlives the server.
+    void use_tls(const tls_context* ctx) { m_tls = ctx; }
     // The port on `addr` (network order), every shard's at once when `shared`; -1 with `why` when it cannot be.
     bool listen_tcp(uint32_t addr, uint16_t port, bool shared, std::string& why);
     // A Unix socket at `path`, made 0660 in place of whatever was there; false with `why` when it cannot be.
@@ -184,6 +193,11 @@ private:
     void read_done(const std::shared_ptr<server_conn>& c, struct io_uring_cqe* cqe);
     void write_done(const std::shared_ptr<server_conn>& c, int res);
     void connect_done(const std::shared_ptr<server_conn>& c, int res);
+    // Ciphertext read: the handshake taken a step, what it decrypts appended as the plain read would be; false when
+    // the connection must end.
+    bool tls_in(const std::shared_ptr<server_conn>& c, const char* p, size_t n);
+    // `out` encrypted onto `tls_out`, with whatever records the handshake left.
+    void tls_seal(server_conn& c);
     // After serve(): the next read, unless the connection waits, closes, or owes its client too much.
     void after_serve(const std::shared_ptr<server_conn>& c);
     // A connection that is not kept alive, its last answer sent by a direct send() and closed in this turn, so the FIN
@@ -195,6 +209,7 @@ private:
     event_loop& m_loop;
     io_handler* m_owner;
     runtime_instance& m_rt;
+    const tls_context* m_tls{nullptr};
     conn_hooks& m_hooks;
     size_t m_max_conns;
 

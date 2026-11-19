@@ -161,6 +161,13 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
             r.skip(r.uvarint32());
         }
     }
+    // A client certificate the handshake verified is who the client is, as Kafka's ssl.principal.mapping has it.
+    if (!c->authed && m_mtls && c->ssl)
+        if (std::string cn = tls_context::peer_principal(c->ssl); !cn.empty())
+        {
+            c->authed = true;
+            c->principal = "User:" + cn;
+        }
     if (!c->authed && api != k::ApiVersionsRequest::api_key && api != k::SaslHandshakeRequest::api_key &&
         api != k::SaslAuthenticateRequest::api_key)
     {
@@ -2004,13 +2011,13 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
     if (!q.decode(r, v))
         return bad_request(c);
     k::SaslHandshakeResponse resp;
-    // SCRAM gives no password away and is offered on any port; PLAIN sends it, so only from this machine.
+    // SCRAM gives no password away and is offered on any port; PLAIN sends it, so only over TLS or from this machine.
     const bool accounts = !m_owner.get_users().empty();
     if (accounts)
     {
         resp.mechanisms.push_back("SCRAM-SHA-256");
         resp.mechanisms.push_back("SCRAM-SHA-512");
-        if (c->loopback)
+        if (c->loopback || c->ssl)
             resp.mechanisms.push_back("PLAIN");
     }
     c->scram.reset();
@@ -2019,7 +2026,7 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         c->sasl = 2;
     else if (accounts && q.mechanism == "SCRAM-SHA-512")
         c->sasl = 3;
-    else if (accounts && q.mechanism == "PLAIN" && c->loopback)
+    else if (accounts && q.mechanism == "PLAIN" && (c->loopback || c->ssl))
         c->sasl = 1;
     else
         resp.error_code = err::unsupported_sasl_mechanism;

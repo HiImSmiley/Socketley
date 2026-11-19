@@ -20406,10 +20406,32 @@ unless given; a client that has not signed in may send 1 MiB.
 The most bytes the logs of a shard hold before a produce is refused with
 POLICY_VIOLATION.
 .TP
-.B "\-\-listen, \-\-tls, \-\-lua"
+.BR \-\-tls ", " \-\-cert " " \fIfile\fR ", " \-\-key " " \fIfile\fR
+Every port speaks TLS with that certificate (clients'
+.B security.protocol=SSL
+or
+.BR SASL_SSL );
+PLAIN is then offered on every connection, since its password no longer
+crosses in the clear. A fetch's records are encrypted on their way, so they go
+through memory rather than by
+.BR sendfile .
+.TP
+.BI "\-\-ca " file
+Clients present a certificate that CA signed, and its common name is who they
+are
+.RB ( User: CN ,
+as Kafka's default principal mapping), signed in without SASL; a client with
+none does not complete the handshake. One of
+.BR \-\-users ,
+.B \-\-ca
+and
+.B \-\-anonymous
+is required.
+.TP
+.B "\-\-listen, \-\-lua"
 Refused:
 a Kafka client finds a broker by host and port, so a Unix path is none, and the
-stream terminates no TLS and runs no script of its own yet.
+stream runs no script of its own.
 .PP
 A record is restored after a crash up to the last batch that is whole: a start
 reads the segment written last batch by batch with its CRC\-32C and cuts the

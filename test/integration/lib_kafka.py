@@ -236,8 +236,10 @@ class W:
 
 
 class Conn:
-    def __init__(self, port, host="127.0.0.1", timeout=10):
+    def __init__(self, port, host="127.0.0.1", timeout=10, tls=None):
         self.s = socket.create_connection((host, port), timeout=timeout)
+        if tls is not None:
+            self.s = tls.wrap_socket(self.s, server_hostname=host)
         self.corr = 0
 
     def close(self):

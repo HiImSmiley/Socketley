@@ -59,7 +59,7 @@ inline bool tls_role_has_handshake(runtime_type type)
 {
     return type == runtime_server || type == runtime_proxy ||
            type == runtime_client || type == runtime_cache ||
-           type == runtime_storage || type == runtime_mqtt || type == runtime_mail;
+           type == runtime_storage || type == runtime_mqtt || type == runtime_mail || type == runtime_stream;
 }
 
 // TLS context wrapper for server/client runtimes
@@ -194,6 +194,8 @@ public:
     // IP address), for a server that learns whom to expect only from what the
     // peer says after the handshake.
     static bool peer_name_matches(SSL* ssl, std::string_view name);
+    // The common name of a client certificate the handshake verified, empty without one: who an mTLS client is.
+    static std::string peer_principal(SSL* ssl);
 
     bool is_initialized() const { return m_ctx != nullptr; }
     // The context itself, for a server whose transport is not this wrapper's -- QUIC, which takes OpenSSL's own

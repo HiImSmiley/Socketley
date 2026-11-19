@@ -1848,6 +1848,23 @@ void tls_context::withhold_close_notify(SSL* ssl)
 #endif
 }
 
+std::string tls_context::peer_principal(SSL* ssl)
+{
+    X509* cert = SSL_get1_peer_certificate(ssl);
+    if (!cert)
+        return {};
+    std::string out;
+    // Only a certificate the chain was verified for names anyone.
+    if (SSL_get_verify_result(ssl) == X509_V_OK)
+    {
+        char cn[256] = {};
+        if (X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn, sizeof cn) > 0)
+            out = cn;
+    }
+    X509_free(cert);
+    return out;
+}
+
 bool tls_context::peer_name_matches(SSL* ssl, std::string_view name)
 {
 #if SOCKETLEY_HAS_TLS

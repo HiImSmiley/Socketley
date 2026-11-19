@@ -154,6 +154,17 @@ bool stream_run::start(std::string& why)
         std::from_chars(pid_text.data(), pid_text.data() + pid_text.size(), m_pid_next);
     m_pid_limit = m_pid_next;
 
+    if (m_owner.get_tls())
+    {
+        if (!m_tls.init_server(m_owner.get_cert_path(), m_owner.get_key_path(), m_owner.get_ca_path()))
+        {
+            why = "--cert " + std::string(m_owner.get_cert_path()) + " and --key " + std::string(m_owner.get_key_path()) +
+                  " do not make a certificate to present";
+            return false;
+        }
+        m_mtls = !m_owner.get_ca_path().empty();
+        m_boot.use_tls(&m_tls);
+    }
     m_cleaner.name("stream-clean");
     if (!m_cleaner.attach(m_io))
         m_cleaner.stop();
@@ -164,6 +175,8 @@ bool stream_run::start(std::string& why)
     if (m_shards > 1)
     {
         m_own = std::make_unique<socketley::http::conn_server>(m_loop, this, m_owner, *this, 100000);
+        if (m_owner.get_tls())
+            m_own->use_tls(&m_tls);
         if (!m_own->listen_tcp(addr, broker_port(m_shard), false, why))
             return false;
         m_own->start_accepting();
@@ -448,7 +461,8 @@ bool stream_run::pump(const std::shared_ptr<kconn>& c)
             c->pieces.pop_front();
             continue;
         }
-        if (!socketley::file_send::cold(p.fd, p.pos, p.len))
+        // Over TLS the bytes are encrypted here, so they come through memory; in the clear they go by sendfile.
+        if (!c->ssl && !socketley::file_send::cold(p.fd, p.pos, p.len))
         {
             uint64_t sent = 0;
             const auto r = socketley::file_send::send(c->fd, c->sock_flags, p.fd, p.pos, p.len, sent);

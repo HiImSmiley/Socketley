@@ -60,18 +60,7 @@ std::string peer_text(const sockaddr_in& a)
 // The common name a verified client certificate carries, empty without one.
 std::string peer_common_name(SSL* ssl)
 {
-    X509* cert = SSL_get1_peer_certificate(ssl);
-    if (!cert)
-        return {};
-    std::string out;
-    if (SSL_get_verify_result(ssl) == X509_V_OK)
-    {
-        char cn[256] = {};
-        if (X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn, sizeof cn) > 0)
-            out = cn;
-    }
-    X509_free(cert);
-    return out;
+    return tls_context::peer_principal(ssl);
 }
 
 // A header's value from an HTTP request head, its name compared without case; empty when absent.
