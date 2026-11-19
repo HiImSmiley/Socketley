@@ -3405,6 +3405,11 @@ bool apply_create_flags(runtime_instance* instance, runtime_manager& manager, st
         flag_out() << "web: --lua is not run; a .lua file under --root is a page with --lua-pages\n";
         return false;
     }
+    if (type == runtime_stream)
+    {
+        flag_out() << "stream: --lua is refused: the stream runs no script of its own\n";
+        return false;
+    }
     if (!instance->load_lua_script(lua_script))
     {
         flag_out() << "could not load Lua script: " << lua_script << "\n";

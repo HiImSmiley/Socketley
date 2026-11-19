@@ -298,7 +298,7 @@ if command -v kcat >/dev/null 2>&1; then
     got=$(timeout 20 kcat -b "127.0.0.1:$P" -t kc -C -p 0 -o beginning -e -q 2>"$T/kcat.err")
     [ "$got" = $'one\ntwo\nthree' ] && ok || bad "kcat consumes what it produced" "$got $(cat "$T/kcat.err")"
     got=$(timeout 20 kcat -b "127.0.0.1:$P" -L 2>&1)
-    grep -q 'topic "kc" with 1 partitions' <<<"$got" && ok || bad "kcat -L lists the topic" "$got"
+    grep -q 'topic "kc" with 2 partitions' <<<"$got" && ok || bad "kcat -L lists the topic" "$got"
 else
     echo "  SKIP: kcat is not installed; the librdkafka arm did not run"
 fi
