@@ -721,29 +721,29 @@ void resolve_role::resolve(const uint8_t* query, size_t len, bool tcp, later_fn 
                 return;
             std::vector<uint8_t> buf(tcp ? max_message : 4096);
             const auto* qb = reinterpret_cast<const uint8_t*>(kept.data());
-            size_t len = 0;
+            size_t out_len = 0;
             // A name the chain led through that a list blocks is blocked as the name asked (CNAME cloaking).
             if (m_filter.attached())
                 for (const std::string& name : r.chain)
                     if (const auto fv = m_filter.check(name); fv.what == filter_view::verdict_kind::blocked)
                     {
                         ++m_c.blocked;
-                        len = blocked_answer(q, qb, fv, buf.data(), buf.size(), tcp);
-                        later(buf.data(), len);
+                        out_len = blocked_answer(q, qb, fv, buf.data(), buf.size(), tcp);
+                        later(buf.data(), out_len);
                         return;
                     }
             if (r.rcode == rcode::SERVFAIL)
             {
                 ++m_c.servfail;
                 // An expired answer is better than none when no server answers (RFC 8767).
-                if ((len = from_cache(q, qb, buf.data(), buf.size(), tcp, true)) != 0)
+                if ((out_len = from_cache(q, qb, buf.data(), buf.size(), tcp, true)) != 0)
                 {
-                    later(buf.data(), len);
+                    later(buf.data(), out_len);
                     return;
                 }
             }
-            len = compose(q, qb, r, buf.data(), buf.size(), tcp);
-            later(buf.data(), len);
+            out_len = compose(q, qb, r, buf.data(), buf.size(), tcp);
+            later(buf.data(), out_len);
         },
         now_ms());
     arm_timer();
