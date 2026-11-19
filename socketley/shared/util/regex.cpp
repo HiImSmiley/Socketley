@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 
+#include "unicode.h"
+
 namespace socketley
 {
 
@@ -23,29 +25,10 @@ using ranges = std::vector<std::pair<uint32_t, uint32_t>>;
 // The rune at s[i] and its width; a byte that starts no valid UTF-8 sequence is U+FFFD of width 1, as in Go.
 uint32_t decode(std::string_view s, size_t i, size_t& w)
 {
-    const auto b0 = static_cast<unsigned char>(s[i]);
-    w = 1;
-    if (b0 < 0x80)
-        return b0;
-    int len = 0;
-    uint32_t r = 0, lo = 0;
-    if ((b0 & 0xE0) == 0xC0) { len = 2; r = b0 & 0x1F; lo = 0x80; }
-    else if ((b0 & 0xF0) == 0xE0) { len = 3; r = b0 & 0x0F; lo = 0x800; }
-    else if ((b0 & 0xF8) == 0xF0) { len = 4; r = b0 & 0x07; lo = 0x10000; }
-    else return bad_rune;
-    if (i + static_cast<size_t>(len) > s.size())
-        return bad_rune;
-    for (int k = 1; k < len; ++k)
-    {
-        const auto b = static_cast<unsigned char>(s[i + static_cast<size_t>(k)]);
-        if ((b & 0xC0) != 0x80)
-            return bad_rune;
-        r = (r << 6) | (b & 0x3F);
-    }
-    if (r < lo || r > max_rune || (r >= 0xD800 && r <= 0xDFFF))
-        return bad_rune;
-    w = static_cast<size_t>(len);
-    return r;
+    size_t at = i;
+    const uint32_t r = unicode::decode(s, at);
+    w = at - i;
+    return r == unicode::invalid ? bad_rune : r;
 }
 
 void encode(std::string& out, uint32_t r)

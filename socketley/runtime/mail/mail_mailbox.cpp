@@ -10,6 +10,7 @@
 #include "../../shared/util/ascii.h"
 #include "../../shared/util/size_suffix.h"
 #include "../../shared/util/wall_clock.h"
+#include "../../shared/util/unicode.h"
 
 namespace socketley::mail
 {
@@ -56,12 +57,7 @@ namespace
 // `s` cut to at most `n` bytes between whole UTF-8 characters, so metadata and an event hold no broken one.
 std::string utf8_cut(std::string s, size_t n)
 {
-    if (s.size() <= n)
-        return s;
-    size_t k = n;
-    while (k > 0 && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80)
-        --k;
-    s.resize(k);
+    s.resize(unicode::cut(s, n));
     return s;
 }
 
