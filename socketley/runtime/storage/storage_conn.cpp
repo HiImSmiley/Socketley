@@ -346,8 +346,6 @@ void storage_run::on_cqe(struct io_uring_cqe* cqe)
         m_io.on_cqe(cqe);
         return;
     }
-    if (m_smb && m_smb->on_cqe(req, cqe))
-        return;
     if (req == &m_accept_req)
     {
         accept_done(cqe);
@@ -671,7 +669,7 @@ void storage_run::sweep()
     if (!m_conns.empty() || m_mpu_expire_secs != 0 || m_start_note != start_note::told || m_lc ||
         m_store.lifecycle_buckets() != 0 || m_store.any_doubt() || !m_access_logs.empty() || m_scrub.enabled() ||
         m_compact.enabled() || m_tier.enabled() || m_git.enabled() || m_burns != 0 || !m_burning.empty() || m_share_hooks.enabled() ||
-        !m_locks_synced || m_locks.size() != 0)
+        !m_locks_synced || m_locks.size() != 0 || (m_smb && m_smb->connections() != 0))
         arm_sweep();
 }
 

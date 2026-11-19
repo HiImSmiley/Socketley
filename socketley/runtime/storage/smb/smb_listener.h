@@ -3,6 +3,7 @@
 // Direct TCP frames cut out of what it read and handed over whole, and its answers written back. A frame whose answer
 // waits on the store holds the connection's reading until it is sent.
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -12,17 +13,19 @@
 namespace socketley::storage::smb
 {
 
-class listener : public http::conn_hooks
+// Its own owner of what it submits, so the loop hands it its completions and the storage worker never looks at them.
+class listener : public http::conn_hooks, public io_handler
 {
 public:
-    listener(event_loop& loop, io_handler* owner, runtime_instance& rt, fs::backing& store, server_config cfg,
-             size_t max_conns);
+    listener(event_loop& loop, runtime_instance& rt, fs::backing& store, server_config cfg, size_t max_conns);
     ~listener() override;
 
     // The port on `addr` (network order), every shard's at once; false with `why` when it cannot be had.
     bool listen(uint32_t addr, uint16_t port, std::string& why);
     void stop();
-    bool on_cqe(io_request* req, struct io_uring_cqe* cqe) { return m_server.on_cqe(req, cqe); }
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    // Told of each connection taken, so the worker's sweep, which closes the silent ones, runs while there are any.
+    void set_on_accept(std::function<void()> fn) { m_on_accept = std::move(fn); }
     void on_loop_turn() { m_server.on_loop_turn(); }
     // A connection silent for longer than `idle_secs` closed; Windows sends an ECHO well inside two minutes.
     void sweep(int64_t now, int64_t idle_secs) { m_server.sweep(now, idle_secs); }
@@ -41,8 +44,10 @@ private:
         std::unique_ptr<smb::connection> smb;
     };
 
+    event_loop&       m_loop;
     fs::backing&      m_store;
     server_config     m_cfg;
+    std::function<void()> m_on_accept;
     http::conn_server m_server;
 };
 

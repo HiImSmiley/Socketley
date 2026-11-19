@@ -14,10 +14,10 @@
 #include "storage_instance.h"
 #include "storage_run.h"
 #include "smb/smb_listener.h"
+#include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/storage/fs_locks.h"
 #include "../../shared/util/logging.h"
-#include "../../shared/util/random_id.h"
 
 namespace socketley::storage
 {
@@ -731,12 +731,17 @@ bool storage_run::fs_start(std::string& err)
     cfg.netbios_name = name.substr(0, 15);
     const std::string domains(m_owner.get_domain());
     cfg.dns_name = domains.substr(0, domains.find(','));
-    if (!socketley::random_bytes(cfg.guid.data(), cfg.guid.size()))
-        cfg.guid.fill(0x5c);
+    // The same on every shard and at every start, as a client that meets the name again expects.
+    const std::string g = crypto::hmac_sha256("socketley smb server guid", std::string(m_owner.get_name()) + '\0' +
+                                                                            m_store.options().dir);
+    for (size_t i = 0; i < cfg.guid.size(); ++i)
+        cfg.guid[i] = g.size() > i ? static_cast<uint8_t>(g[i]) : 0x5c;
     cfg.guests = m_owner.get_anonymous();
     cfg.start_time = 116444736000000000ull + static_cast<uint64_t>(m_store.now_ms()) * 10000;
     // --max-connections bounds it when given; otherwise a thousand drives per shard, far past a household or an office.
-    m_smb = std::make_shared<smb::listener>(m_loop, this, m_owner, *m_fs_backing, cfg, 1024);
+    const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
+    m_smb = std::make_shared<smb::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns);
+    m_smb->set_on_accept([this] { arm_sweep(); });
     std::string why;
     if (!m_smb->listen(m_owner.smb_address(), port, why))
     {

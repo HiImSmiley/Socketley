@@ -37,15 +37,24 @@ uint64_t filetime_now()
 
 }   // namespace
 
-listener::listener(event_loop& loop, io_handler* owner, runtime_instance& rt, fs::backing& store, server_config cfg,
-                   size_t max_conns)
-    : m_store(store), m_cfg(std::move(cfg)), m_server(loop, owner, rt, *this, max_conns)
+listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, server_config cfg, size_t max_conns)
+    : m_loop(loop), m_store(store), m_cfg(std::move(cfg)), m_server(loop, this, rt, *this, max_conns)
 {
 }
 
 listener::~listener()
 {
     stop();
+    m_loop.deregister_owner(this);
+}
+
+void listener::on_cqe(struct io_uring_cqe* cqe)
+{
+    auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+    if (!req || m_server.on_cqe(req, cqe))
+        return;
+    // A buffer the ring lent to a completion nobody can take is still the ring's.
+    m_loop.return_cqe_buf(cqe, req);
 }
 
 bool listener::listen(uint32_t addr, uint16_t port, std::string& why)
@@ -80,6 +89,8 @@ std::shared_ptr<http::server_conn> listener::make_conn()
 
 void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
 {
+    if (m_on_accept)
+        m_on_accept();
     auto* c = static_cast<conn*>(sc.get());
     std::weak_ptr<http::server_conn> weak = sc;
     c->smb = std::make_unique<smb::connection>(m_cfg, m_store, peer_text(c->peer),
