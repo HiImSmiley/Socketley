@@ -370,3 +370,58 @@ TEST_CASE("a topic setting is checked against its kind, and retention follows th
     // A topic that only compacts deletes nothing by age.
     CHECK(st::log_options(t, d).retention_ms == -1);
 }
+
+// ─── access rules ───────────────────────────────────────────────────────────
+
+#include "runtime/stream/stream_acl.h"
+#include <netinet/in.h>
+
+TEST_CASE("an ACL allows what a rule grants and what it implies, and a deny beats every allow")
+{
+    st::acl_table a;
+    std::string why;
+    REQUIRE(a.parse("allow User:shop write topic:orders\n"
+                    "allow User:billing read topic:orders\n"
+                    "allow User:billing read group:billing\n"
+                    "allow User:kunde-a all topic:kunde-a.*   # a tenant's own topics\n"
+                    "deny  User:*     delete topic:audit\n"
+                    "allow User:ops   all    topic:*\n"
+                    "allow User:lan   read   topic:metrics 10.0.0.0/8\n",
+                    why));
+    const auto may = [&](const char* who, st::acl_op op, st::acl_resource r, const char* name, const sockaddr* peer = nullptr) {
+        return a.allows(who, op, r, name, peer);
+    };
+    using op = st::acl_op;
+    using res = st::acl_resource;
+    CHECK(may("User:shop", op::write, res::topic, "orders"));
+    CHECK(may("User:shop", op::describe, res::topic, "orders"));
+    CHECK_FALSE(may("User:shop", op::read, res::topic, "orders"));
+    CHECK_FALSE(may("User:shop", op::write, res::topic, "orders2"));
+    CHECK(may("User:billing", op::read, res::group, "billing"));
+    CHECK_FALSE(may("User:billing", op::read, res::group, "other"));
+    CHECK(may("User:kunde-a", op::del, res::topic, "kunde-a.invoices"));
+    CHECK_FALSE(may("User:kunde-a", op::read, res::topic, "kunde-b.invoices"));
+    // The deny of User:* takes delete away from ops, who may do all else to every topic.
+    CHECK(may("User:ops", op::alter_configs, res::topic, "audit"));
+    CHECK_FALSE(may("User:ops", op::del, res::topic, "audit"));
+    CHECK(may("User:ops", op::del, res::topic, "orders"));
+    CHECK_FALSE(may("User:nobody", op::describe, res::topic, "orders"));
+    sockaddr_in in{};
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(0x0a010203);
+    CHECK(may("User:lan", op::read, res::topic, "metrics", reinterpret_cast<const sockaddr*>(&in)));
+    in.sin_addr.s_addr = htonl(0xc0a80001);
+    CHECK_FALSE(may("User:lan", op::read, res::topic, "metrics", reinterpret_cast<const sockaddr*>(&in)));
+    CHECK_FALSE(may("User:lan", op::read, res::topic, "metrics"));
+
+    st::acl_table b;
+    CHECK_FALSE(b.parse("allow shop write topic:x\n", why));
+    CHECK(why.find("line 1") != std::string::npos);
+    CHECK_FALSE(b.parse("allow User:x scribble topic:x\n", why));
+    CHECK_FALSE(b.parse("allow User:x read queue:x\n", why));
+    CHECK_FALSE(b.parse("allow User:x read topic:x 300.1.1.1\n", why));
+    // A failed parse keeps the rules it had.
+    CHECK(a.allows("User:shop", op::write, res::topic, "orders", nullptr));
+    CHECK(st::acl_table::kafka_op(op::read) == 3);
+    CHECK(st::acl_table::kafka_resource(res::group) == 3);
+}

@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "stream_acl.h"
 #include "stream_groups.h"
 #include "stream_topics.h"
 #include "kafka/kafka_messages.h"
@@ -231,6 +232,10 @@ private:
     // The --users file read again when it changed; a file that does not read keeps the accounts it had.
     void load_users(bool first);
     void sign_in(const std::shared_ptr<kconn>& c, std::string user);
+    // The --acl file read again when it changed; one that does not read keeps the rules it had.
+    void load_acl(bool first);
+    // Whether the connection's principal may do `op` to the resource; everything when there is no --acl.
+    bool may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const;
     // A record from another runtime appended here, or passed on to the shard that leads its partition.
     void publish(uint64_t ticket, std::string_view payload);
     // One record built and appended to a partition this shard leads, `ticket` answered once it is durable.
@@ -274,6 +279,9 @@ private:
     int64_t m_pid_limit{0};
     bool m_stopped{false};
     socketley::user_table m_users;
+    acl_table m_acl;
+    std::string m_acl_stamp;
+    uint64_t m_acl_denied{0};
     std::string m_users_stamp;
     // A hash no password matches, checked for a name nobody has so it costs what a real one does.
     std::string m_stand_in_hash;

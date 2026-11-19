@@ -1,0 +1,62 @@
+#pragma once
+// Who may do what to which topic, group or the cluster, in Kafka's own words, a rule a line:
+//
+//   allow  User:shop        write     topic:orders
+//   allow  User:billing     read      group:billing
+//   allow  User:kunde-a     all       topic:kunde-a.*
+//   deny   User:*           delete    topic:audit
+//   allow  User:ops         all       cluster          10.0.0.0/8
+//
+// A name ending in '*' is a prefix (Kafka's PREFIXED), '*' alone any; a deny beats every allow; read, write, delete
+// and alter imply describe, and alter-configs implies describe-configs, as they do in Kafka; the host is an address
+// or a block, any when left out.
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <sys/socket.h>
+
+#include "../../shared/net/ip_block.h"
+
+namespace socketley::stream
+{
+
+enum class acl_op : uint8_t
+{
+    read, write, create, del, alter, describe, cluster_action, describe_configs, alter_configs, idempotent_write, all
+};
+enum class acl_resource : uint8_t { topic, group, cluster, transactional_id, delegation_token, user };
+
+struct acl_rule
+{
+    bool allow{true};
+    std::string principal;
+    acl_op op{acl_op::all};
+    acl_resource resource{acl_resource::topic};
+    std::string name;
+    bool prefixed{false};
+    bool any_host{true};
+    socketley::ip_block host;
+    std::string host_text;
+};
+
+class acl_table
+{
+public:
+    // The rules of `text`; false with `why` naming the line that is not one, and the rules kept as they were.
+    bool parse(std::string_view text, std::string& why);
+    // Whether `principal` from `peer` may do `op` to the resource `name` of `kind`.
+    bool allows(std::string_view principal, acl_op op, acl_resource kind, std::string_view name, const sockaddr* peer) const;
+    const std::vector<acl_rule>& rules() const { return m_rules; }
+    bool empty() const { return m_rules.empty(); }
+
+    // Kafka's numbers for these, as DescribeAcls carries them.
+    static int8_t kafka_op(acl_op op);
+    static int8_t kafka_resource(acl_resource r);
+
+private:
+    std::vector<acl_rule> m_rules;
+};
+
+}   // namespace socketley::stream

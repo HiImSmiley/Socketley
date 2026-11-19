@@ -20284,6 +20284,49 @@ that fails ten times within five minutes is refused until they have passed.
 The file is read again within a second of a change; one that does not read
 keeps the accounts it had.
 .TP
+.BI "\-\-acl " file
+Who may do what, absolute, a rule a line in Kafka's words:
+.RS
+.PP
+.nf
+# allow|deny  principal     operation   resource          [host]
+allow  User:shop          write       topic:orders
+allow  User:billing       read        topic:orders
+allow  User:billing       read        group:billing
+allow  User:kunde\-a       all         topic:kunde\-a.*
+deny   User:*             delete      topic:audit
+allow  User:ops           all         cluster           10.0.0.0/8
+.fi
+.PP
+The operations are Kafka's
+.RB ( read ", " write ", " create ", " delete ", " alter ", " describe ", "
+.BR describe\-configs ", " alter\-configs ", " idempotent\-write ", "
+.BR cluster\-action ", " all );
+a resource is
+.BR topic: ,
+.BR group: ,
+.BR transactional\-id: ,
+.B user:
+and a name, or
+.BR cluster ;
+a name ending in
+.B *
+is a prefix and
+.B *
+alone any;
+.B User:*
+is every user, and an anonymous client is
+.BR User:ANONYMOUS .
+A deny beats every allow; read, write, delete and alter imply describe and
+alter\-configs implies describe\-configs, as in Kafka. A client is shown in
+Metadata only the topics it may describe, a group's join and commit need read
+on the group, and creating a topic needs create on it or on the cluster. The
+file is read again within a second of a change, and DescribeAcls lists it.
+Without
+.BR \-\-acl ,
+whoever signs in may do everything, a group of another client's included.
+.RE
+.TP
 .B \-\-anonymous
 Any client that reaches the port produces, consumes and administers, without
 signing in. One of

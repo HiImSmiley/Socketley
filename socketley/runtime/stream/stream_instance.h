@@ -30,6 +30,9 @@ public:
     // The accounts SASL signs in, `socketley mqtt-passwd` lines with their SCRAM fields (--users).
     void set_users(std::string_view path) { m_users = std::string(path); }
     std::string_view get_users() const { return m_users; }
+    // Who may do what to which topic, group or the cluster, a rule a line (--acl).
+    void set_acl(std::string_view path) { m_acl = std::string(path); }
+    std::string_view get_acl() const { return m_acl; }
     void set_anonymous(bool on) { m_anonymous = on; }
     bool get_anonymous() const { return m_anonymous; }
     // The data directory, absolute; empty for <state>/stream/<name>/data.
@@ -76,6 +79,7 @@ public:
 private:
     bool m_anonymous{false};
     std::string m_users;
+    std::string m_acl;
     std::string m_dir;
     int64_t m_keep_ms{7ll * 86400 * 1000};
     std::string m_fsync{"always"};

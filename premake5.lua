@@ -3505,6 +3505,7 @@ project "test_stream"
 
     files { "test/unit/test_stream.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp",
             "socketley/runtime/stream/stream_groups.cpp", "socketley/runtime/stream/stream_topics.cpp",
+            "socketley/runtime/stream/stream_acl.cpp",
             "socketley/shared/util/crc.cpp", "socketley/shared/util/base64.cpp" }
 
     filter "configurations:Debug"

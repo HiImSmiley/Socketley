@@ -31,6 +31,8 @@ std::string stream_instance::config_refusal() const
     if (!m_anonymous && m_users.empty())
         return "stream: who may connect is not said: give --users with the accounts SASL signs in, or --anonymous, "
                "which lets any client that reaches the port produce and consume\n";
+    if (!m_acl.empty() && m_acl.front() != '/')
+        return "stream: --acl requires the absolute path of a file of allow and deny rules\n";
     if (!m_users.empty() && m_users.front() != '/')
         return "stream: --users requires the absolute path of a file socketley mqtt-passwd writes\n";
     const uint32_t port = effective_port();

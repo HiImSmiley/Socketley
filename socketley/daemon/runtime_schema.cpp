@@ -203,6 +203,7 @@ constexpr row rows[] = {
     // ── stream ──────────────────────────────────────────────────────────────
     {"--users", "L", "path", "Users", "The accounts SASL signs in: socketley mqtt-passwd lines, whose SCRAM fields SCRAM-SHA-256 and -512 check.", "Stream", {}, "/etc/socketley/stream.users"},
     {"--anonymous", "L", "switch", "Anonymous", "Any client that reaches the port produces and consumes, without signing in.", "Stream"},
+    {"--acl", "L", "path", "Access rules", "Who may do what: allow|deny <principal> <operation> <resource> [host] a line, in Kafka's words; without it whoever signs in may do everything.", "Stream", {}, "/etc/socketley/stream.acl"},
     {"--dir", "L", "path", "Directory", "Where the logs are kept; <state>/stream/<name>/data unless given.", "Stream", {}, "/var/lib/socketley/stream/events"},
     {"--keep", "L", "duration", "Keep", "How long a topic that says nothing keeps its records, or forever; 7d unless given.", "Stream", {}, "30d"},
     {"--partitions", "L", "int", "Partitions", "Partitions of a topic made without saying how many.", "Stream", {}, "6"},

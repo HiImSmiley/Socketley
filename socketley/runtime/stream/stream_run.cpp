@@ -138,6 +138,16 @@ bool stream_run::start(std::string& why)
             m_pool.stop();
     }
 
+    if (!m_owner.get_acl().empty())
+    {
+        load_acl(true);
+        if (m_acl_stamp.empty())
+        {
+            why = "--acl " + std::string(m_owner.get_acl()) + " could not be read";
+            return false;
+        }
+    }
+
     std::string pid_text;
     const std::string pid_path = m_state_dir + "/meta/producer-ids." + std::to_string(m_shard);
     if (socketley::read_file(pid_path, pid_text))
@@ -262,6 +272,8 @@ void stream_run::tick()
         m_last_second_ms = now;
         if (!m_owner.get_users().empty())
             load_users(false);
+        if (!m_owner.get_acl().empty())
+            load_acl(false);
         // A client that has not signed in within ten seconds of connecting is let go.
         std::vector<std::shared_ptr<socketley::http::server_conn>> late;
         const auto pick = [&](const std::shared_ptr<socketley::http::server_conn>& sc) {
@@ -848,6 +860,35 @@ void stream_run::load_users(bool first)
     m_users_stamp = stamp;
 }
 
+void stream_run::load_acl(bool first)
+{
+    const std::string path(m_owner.get_acl());
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+        return;
+    const std::string stamp = std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+                              std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+    if (stamp == m_acl_stamp)
+        return;
+    std::string text, why;
+    if (!socketley::read_file(path, text) || !m_acl.parse(text, why))
+    {
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": --acl " + path + ": " +
+                  (why.empty() ? std::string("unreadable") : why) + "; the rules it had are kept").c_str());
+        if (!first)
+            m_acl_stamp = stamp;
+        return;
+    }
+    m_acl_stamp = stamp;
+}
+
+bool stream_run::may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const
+{
+    if (m_owner.get_acl().empty())
+        return true;
+    return m_acl.allows(c.principal, op, kind, name, reinterpret_cast<const sockaddr*>(&c.peer));
+}
+
 void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)
 {
     c->authed = true;
@@ -904,12 +945,15 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::kafka:
         {
             // A sibling's client asked what only shard 0 writes; answered here as if it had asked here.
-            std::string frame;
-            if (!r.bytes(frame, 256u << 20))
+            std::string frame, principal, peer;
+            if (!r.bytes(frame, 256u << 20) || !r.bytes(principal, 1024) || !r.bytes(peer, sizeof(sockaddr_storage)))
                 return answer("");
             auto c = std::make_shared<kconn>();
             c->authed = true;
             c->forwarded = true;
+            // Judged as the client the sibling serves, by its principal and from its address.
+            c->principal = principal;
+            std::memcpy(&c->peer, peer.data(), std::min(peer.size(), sizeof c->peer));
             handle(c, frame);
             return answer(c->out);
         }

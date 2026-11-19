@@ -227,6 +227,8 @@ bool stream_run::forward(const std::shared_ptr<kconn>& c, std::string_view frame
     socketley::bytes::writer w(command_prefix);
     w.u8(static_cast<uint8_t>(verb::kafka));
     w.bytes(frame);
+    w.bytes(c->principal);
+    w.bytes(std::string_view(reinterpret_cast<const char*>(&c->peer), sizeof c->peer));
     const uint64_t cookie = m_next_cookie++;
     m_forwards[cookie] = c;
     if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), 0), w.take()))
@@ -290,14 +292,18 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
     const bool all = v >= 1 ? q.topics_null : q.topics.empty();
     if (all)
     {
+        // Only the topics the principal may describe, so tenants do not see each other's.
         for (const auto& [n, t] : m_topics.all())
-            add(t);
+            if (may(*c, acl_op::describe, acl_resource::topic, n))
+                add(t);
     }
     else
         for (const auto& rt : q.topics)
         {
             const topic_meta* t = !rt.name_null && !rt.name.empty() ? m_topics.find(rt.name) : m_topics.find(rt.topic_id);
-            const bool may_create = m_owner.get_auto_create() && (v < 4 || q.allow_auto_topic_creation);
+            const bool may_create = m_owner.get_auto_create() && (v < 4 || q.allow_auto_topic_creation) &&
+                                    (may(*c, acl_op::create, acl_resource::topic, rt.name) ||
+                                     may(*c, acl_op::create, acl_resource::cluster, "kafka-cluster"));
             if (!t && may_create && !rt.name_null && topic_store::name_refusal(rt.name).empty())
             {
                 if (m_shard == 0)
@@ -319,6 +325,15 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
                     e.name = rt.name;
                     continue;
                 }
+            }
+            if (t && !may(*c, acl_op::describe, acl_resource::topic, t->name))
+            {
+                auto& e = resp.topics.emplace_back();
+                e.error_code = err::topic_authorization_failed;
+                e.name = rt.name;
+                e.name_null = rt.name_null;
+                e.topic_authorized_operations = INT32_MIN;
+                continue;
             }
             if (!t)
             {
@@ -431,7 +446,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 e = err::transactional_id_authorization_failed;
             else if (!tm || pq.index < 0 || static_cast<size_t>(pq.index) >= tm->owners.size())
                 e = err::unknown_topic_or_partition;
-            else if (tm->internal)
+            else if (tm->internal || !may(*c, acl_op::write, acl_resource::topic, tm->name))
                 e = err::topic_authorization_failed;
             else if (!(part = local(tm->name, pq.index)))
                 e = err::not_leader_or_follower;
@@ -599,8 +614,11 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
             pd.preferred_read_replica = -1;
             pd.aborted_transactions_null = q.isolation_level == 0;
             partition* p = tm ? local(tm->name, fp.partition) : nullptr;
+            const auto cc = w.conn.lock();
             if (!tm || fp.partition < 0 || static_cast<size_t>(fp.partition) >= tm->owners.size())
                 pd.error_code = v >= 13 ? err::unknown_topic_id : err::unknown_topic_or_partition;
+            else if (!cc || !may(*cc, acl_op::read, acl_resource::topic, tm->name))
+                pd.error_code = err::topic_authorization_failed;
             else if (!p)
                 pd.error_code = err::not_leader_or_follower;
             else if (v >= 9 && fp.current_leader_epoch > 0)
@@ -738,6 +756,11 @@ bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_
                 pr.error_code = err::unknown_topic_or_partition;
                 continue;
             }
+            if (!may(*c, acl_op::describe, acl_resource::topic, tm->name))
+            {
+                pr.error_code = err::topic_authorization_failed;
+                continue;
+            }
             if (!p)
             {
                 pr.error_code = err::not_leader_or_follower;
@@ -859,10 +882,10 @@ bool stream_run::join_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t 
     k::JoinGroupRequest q;
     if (!q.decode(r, v))
         return bad_request(c);
-    if (coordinator_shard(q.group_id) != m_shard)
+    if (coordinator_shard(q.group_id) != m_shard || !may(*c, acl_op::read, acl_resource::group, q.group_id))
     {
         k::JoinGroupResponse resp;
-        resp.error_code = err::not_coordinator;
+        resp.error_code = coordinator_shard(q.group_id) != m_shard ? err::not_coordinator : err::group_authorization_failed;
         resp.generation_id = -1;
         resp.member_id = q.member_id;
         resp.protocol_name_null = true;
@@ -917,10 +940,10 @@ bool stream_run::sync_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t 
     k::SyncGroupRequest q;
     if (!q.decode(r, v))
         return bad_request(c);
-    if (coordinator_shard(q.group_id) != m_shard)
+    if (coordinator_shard(q.group_id) != m_shard || !may(*c, acl_op::read, acl_resource::group, q.group_id))
     {
         k::SyncGroupResponse resp;
-        resp.error_code = err::not_coordinator;
+        resp.error_code = coordinator_shard(q.group_id) != m_shard ? err::not_coordinator : err::group_authorization_failed;
         resp.protocol_type_null = resp.protocol_name_null = true;
         respond(c, 14, v, corr, resp);
         return true;
@@ -957,6 +980,8 @@ bool stream_run::heartbeat(const std::shared_ptr<kconn>& c, int16_t v, int32_t c
     k::HeartbeatResponse resp;
     resp.error_code = coordinator_shard(q.group_id) != m_shard
                           ? err::not_coordinator
+                      : !may(*c, acl_op::read, acl_resource::group, q.group_id)
+                          ? err::group_authorization_failed
                           : m_groups.heartbeat(now_ms(), q.group_id, q.generation_id, q.member_id);
     respond(c, 12, v, corr, resp);
     return true;
@@ -1024,7 +1049,9 @@ bool stream_run::offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32
     op->group = std::string(q.group_id);
     const int32_t gen = v >= 1 ? q.generation_id_or_member_epoch : -1;
     int16_t e = coordinator_shard(q.group_id) != m_shard ? err::not_coordinator
-                                                         : m_groups.may_commit(q.group_id, gen, v >= 1 ? q.member_id : "");
+                : !may(*c, acl_op::read, acl_resource::group, q.group_id)
+                    ? err::group_authorization_failed
+                    : m_groups.may_commit(q.group_id, gen, v >= 1 ? q.member_id : "");
     const int64_t now = now_ms();
     std::vector<std::pair<std::string, std::string>> records;
     for (const auto& t : q.topics)
@@ -1042,6 +1069,11 @@ bool stream_run::offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32
             if (!tm || p.partition_index < 0 || static_cast<size_t>(p.partition_index) >= tm->owners.size())
             {
                 pr.error_code = err::unknown_topic_or_partition;
+                continue;
+            }
+            if (!may(*c, acl_op::read, acl_resource::topic, tm->name))
+            {
+                pr.error_code = err::topic_authorization_failed;
                 continue;
             }
             if (!p.committed_metadata_null && p.committed_metadata.size() > 4096)
@@ -1107,6 +1139,12 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
         respond(c, 9, v, corr, resp);
         return true;
     }
+    if (!may(*c, acl_op::describe, acl_resource::group, q.group_id))
+    {
+        resp.error_code = err::group_authorization_failed;
+        respond(c, 9, v, corr, resp);
+        return true;
+    }
     const group* g = m_groups.find(q.group_id);
     const auto entry = [&](std::string_view topic, int32_t p, k::OffsetFetchResponse::OffsetFetchResponsePartition& out) {
         out.partition_index = p;
@@ -1157,6 +1195,8 @@ bool stream_run::offset_delete(const std::shared_ptr<kconn>& c, int16_t v, int32
     const group* g = m_groups.find(q.group_id);
     if (coordinator_shard(q.group_id) != m_shard)
         resp.error_code = err::not_coordinator;
+    else if (!may(*c, acl_op::del, acl_resource::group, q.group_id))
+        resp.error_code = err::group_authorization_failed;
     else if (!g)
         resp.error_code = err::group_id_not_found;
     std::vector<std::pair<std::string, std::string>> tombstones;
@@ -1222,6 +1262,11 @@ bool stream_run::describe_groups(const std::shared_ptr<kconn>& c, int16_t v, int
             d.error_code = err::not_coordinator;
             continue;
         }
+        if (!may(*c, acl_op::describe, acl_resource::group, id))
+        {
+            d.error_code = err::group_authorization_failed;
+            continue;
+        }
         const group* g = m_groups.find(id);
         if (!g)
         {
@@ -1258,6 +1303,8 @@ bool stream_run::list_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t
     for (const auto& [id, g] : m_groups.all())
     {
         const std::string_view state = group_state_name(g->state);
+        if (!may(*c, acl_op::describe, acl_resource::group, id))
+            continue;
         if (!q.states_filter.empty() &&
             std::none_of(q.states_filter.begin(), q.states_filter.end(), [&](std::string_view s) { return s == state; }))
             continue;
@@ -1286,6 +1333,11 @@ bool stream_run::delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32
         if (coordinator_shard(id) != m_shard)
         {
             d.error_code = err::not_coordinator;
+            continue;
+        }
+        if (!may(*c, acl_op::del, acl_resource::group, id))
+        {
+            d.error_code = err::group_authorization_failed;
             continue;
         }
         std::vector<std::pair<std::string, int32_t>> had;
@@ -1385,6 +1437,12 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
         for (const auto& cf : t.configs)
             if (!cf.value_null)
                 configs[std::string(cf.name)] = std::string(cf.value);
+        if (!e && !may(*c, acl_op::create, acl_resource::topic, t.name) &&
+            !may(*c, acl_op::create, acl_resource::cluster, "kafka-cluster"))
+        {
+            e = err::topic_authorization_failed;
+            why = "the principal may not create " + std::string(t.name);
+        }
         if (!e)
             e = create_topic(t.name, parts, configs, q.validate_only, why);
         tr.error_code = e;
@@ -1435,6 +1493,11 @@ bool stream_run::delete_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
             d.error_code = name.empty() ? err::unknown_topic_id : err::unknown_topic_or_partition;
             return;
         }
+        if (!may(*c, acl_op::del, acl_resource::topic, tm->name))
+        {
+            d.error_code = err::topic_authorization_failed;
+            return;
+        }
         d.error_code = delete_topic(keep.back(), why);
         if (d.error_code)
         {
@@ -1471,6 +1534,8 @@ bool stream_run::create_partitions(const std::shared_ptr<kconn>& c, int16_t v, i
         std::string why;
         if (!tm)
             tr.error_code = err::unknown_topic_or_partition;
+        else if (!may(*c, acl_op::alter, acl_resource::topic, tm->name))
+            tr.error_code = err::topic_authorization_failed;
         else if (t.count <= static_cast<int32_t>(tm->owners.size()) || t.count > 10000)
         {
             tr.error_code = err::invalid_partitions;
@@ -1529,6 +1594,8 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
             partition* part = tm ? local(tm->name, p.partition_index) : nullptr;
             if (!tm)
                 pr.error_code = err::unknown_topic_or_partition;
+            else if (!may(*c, acl_op::del, acl_resource::topic, tm->name))
+                pr.error_code = err::topic_authorization_failed;
             else if (!part)
                 pr.error_code = err::not_leader_or_follower;
             else if (!part->log->delete_before(p.offset == -1 ? part->log->high_watermark() : p.offset))
@@ -1568,6 +1635,11 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
             if (!tm)
             {
                 rr.error_code = err::unknown_topic_or_partition;
+                continue;
+            }
+            if (!may(*c, acl_op::describe_configs, acl_resource::topic, tm->name))
+            {
+                rr.error_code = err::topic_authorization_failed;
                 continue;
             }
             for (const auto& key : topic_config_keys())
@@ -1640,6 +1712,8 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
         else if (!tm)
             res.error = err::unknown_topic_or_partition;
+        else if (!may(*c, acl_op::alter_configs, acl_resource::topic, tm->name))
+            res.error = err::topic_authorization_failed;
         else
         {
             std::map<std::string, std::string> next = incremental ? tm->configs : std::map<std::string, std::string>{};
@@ -1882,9 +1956,32 @@ bool stream_run::describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32
     if (!q.decode(r, v))
         return bad_request(c);
     k::DescribeAclsResponse resp;
-    resp.error_code = err::security_disabled;
-    resp.error_message = "this stream keeps no ACLs: who signs in may do everything";
-    resp.error_message_null = false;
+    resp.error_message_null = true;
+    if (m_owner.get_acl().empty())
+    {
+        resp.error_code = err::security_disabled;
+        resp.error_message = "this stream keeps no ACLs: who signs in may do everything";
+        resp.error_message_null = false;
+    }
+    else if (!may(*c, acl_op::describe, acl_resource::cluster, "kafka-cluster"))
+        resp.error_code = err::cluster_authorization_failed;
+    else
+        // The rules of the file, a resource each, as kafka-acls.sh --list prints them; the filter's type alone is applied.
+        for (const auto& rule : m_acl.rules())
+        {
+            const int8_t type = acl_table::kafka_resource(rule.resource);
+            if (q.resource_type_filter != 1 && q.resource_type_filter != type)
+                continue;
+            auto& res = resp.resources.emplace_back();
+            res.resource_type = type;
+            res.resource_name = rule.prefixed && rule.name.empty() ? std::string_view("*") : std::string_view(rule.name);
+            res.pattern_type = rule.prefixed ? 4 : 3;
+            auto& a = res.acls.emplace_back();
+            a.principal = rule.principal;
+            a.host = rule.any_host ? std::string_view("*") : std::string_view(rule.host_text);
+            a.operation = acl_table::kafka_op(rule.op);
+            a.permission_type = rule.allow ? 3 : 2;
+        }
     respond(c, 29, v, corr, resp);
     return true;
 }

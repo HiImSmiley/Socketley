@@ -2288,6 +2288,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             }
             sm->set_users(pa.args[++i]);
             return 0;
+        // Who may do what, in Kafka's operations and resources, read again when it changes.
+        case fnv1a("--acl"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--acl requires the absolute path of a file of allow and deny rules\n";
+                return 1;
+            }
+            sm->set_acl(pa.args[++i]);
+            return 0;
         // Where the logs are kept, as storage keeps its buckets under --dir.
         case fnv1a("--dir"):
             if (next.empty() || next.front() != '/')

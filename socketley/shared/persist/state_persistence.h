@@ -272,6 +272,7 @@ struct runtime_config
     // Stream
     bool stream_anonymous = false;
     std::string stream_users;
+    std::string stream_acl;
     std::string stream_dir;
     uint64_t stream_keep_secs = 7ull * 86400;
     bool stream_keep_forever = false;
