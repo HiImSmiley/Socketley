@@ -2434,6 +2434,7 @@ KEPT_BUDGET = {
     "respdispatch": 68,  # 60 kept, all lf-
     "sievebudget": 76,   # 71 kept, 69 of them lf-
     "decoders": 24,      # 18 kept, all lf-
+    "kafka": 8,          # 0 kept
 }
 
 
@@ -2940,6 +2941,108 @@ def mqtt_seeds():
     }
     return seeds
 
+
+# ─────────────────────────────── Kafka ───────────────────────────────────────
+#
+# fuzz_kafka_request: byte 0 the API key (high bit: the response), byte 1 the version less the API's lowest, then the
+# body as a client sends it. Built here by hand in both forms, flexible and not, and record batches with their CRC.
+
+def _kafka_crc32c(b):
+    t = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        t.append(c)
+    c = 0xFFFFFFFF
+    for x in b:
+        c = t[(c ^ x) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+def _kafka_uv(v):
+    out = bytearray()
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+def _kafka_zz(v):
+    return _kafka_uv((v << 1) ^ (v >> 63) if v < 0 else v << 1)
+
+def _kafka_batch(values, pid=-1, epoch=-1, seq=-1):
+    body = b""
+    for i, v in enumerate(values):
+        r = b"\x00" + _kafka_zz(0) + _kafka_zz(i) + _kafka_zz(-1) + _kafka_zz(len(v)) + v + _kafka_zz(1) + \
+            _kafka_zz(1) + b"h" + _kafka_zz(1) + b"x"
+        body += _kafka_zz(len(r)) + r
+    after = struct.pack(">hiqqqhii", 0, len(values) - 1, 1700000000000, 1700000000000, pid, epoch, seq,
+                        len(values)) + body
+    return struct.pack(">qiib", 0, 9 + len(after), 0, 2) + struct.pack(">I", _kafka_crc32c(after)) + after
+
+def _ks(s, flex):
+    s = s.encode() if isinstance(s, str) else s
+    if s is None:
+        return b"\x00" if flex else struct.pack(">h", -1)
+    return (_kafka_uv(len(s) + 1) if flex else struct.pack(">h", len(s))) + s
+
+def _kb(b, flex):
+    return (_kafka_uv(len(b) + 1) if flex else struct.pack(">i", len(b))) + b
+
+def _kn(n, flex):
+    return _kafka_uv(n + 1) if flex else struct.pack(">i", n)
+
+def kafka_seeds():
+    t = lambda f: b"\x00" if f else b""
+    b = _kafka_batch([b"v1", b"v2", b"v3"])
+    out = {}
+    for v, f in ((0, False), (6, True), (8, True)):
+        # Produce v3, v9, v11 (min 3)
+        out["produce_v%d" % (v + 3)] = bytes([0, v]) + _ks(None, f) + struct.pack(">hi", -1, 30000) + _kn(1, f) + \
+            _ks("orders", f) + _kn(1, f) + struct.pack(">i", 0) + _kb(b, f) + t(f) + t(f) + t(f)
+    for v, f in ((0, False), (8, True)):
+        ver = v + 4
+        body = struct.pack(">iiii", -1, 500, 1, 1 << 20) + b"\x00"
+        if ver >= 7:
+            body += struct.pack(">ii", 0, -1)
+        body += _kn(1, f) + _ks("orders", f) + _kn(1, f) + struct.pack(">i", 0)
+        if ver >= 9:
+            body += struct.pack(">i", -1)
+        body += struct.pack(">q", 0)
+        if ver >= 12:
+            body += struct.pack(">i", -1)
+        body += struct.pack(">qi", -1, 1 << 20) + t(f) + t(f)
+        if ver >= 7:
+            body += _kn(0, f)
+        if ver >= 11:
+            body += _ks("", f)
+        out["fetch_v%d" % ver] = bytes([1, v]) + body + t(f)
+    out["metadata_v1_all"] = bytes([3, 1]) + struct.pack(">i", -1)
+    out["metadata_v9_two"] = bytes([3, 9]) + _kn(2, True) + _ks("orders", True) + b"\x00" + _ks("x", True) + \
+        b"\x00" + b"\x01\x00\x00\x00"
+    out["apiversions_v3"] = bytes([18, 3]) + _ks("kcat", True) + _ks("1.7", True) + b"\x00"
+    out["joingroup_v5"] = bytes([11, 5]) + _ks("g", False) + struct.pack(">ii", 10000, 30000) + _ks("", False) + \
+        _ks(None, False) + _ks("consumer", False) + _kn(1, False) + _ks("range", False) + _kb(b"\x00\x01md", False)
+    out["joingroup_v9"] = bytes([11, 9]) + _ks("g", True) + struct.pack(">ii", 10000, 30000) + _ks("m-1", True) + \
+        _ks(None, True) + _ks("consumer", True) + _kn(1, True) + _ks("cooperative-sticky", True) + \
+        _kb(b"md", True) + b"\x00" + _ks(None, True) + b"\x00"
+    out["syncgroup_v3"] = bytes([14, 3]) + _ks("g", False) + struct.pack(">i", 1) + _ks("m-1", False) + \
+        _ks(None, False) + _kn(1, False) + _ks("m-1", False) + _kb(b"assign", False)
+    out["createtopics_v2"] = bytes([19, 0]) + _kn(1, False) + _ks("t", False) + struct.pack(">ih", 3, -1) + \
+        _kn(0, False) + _kn(1, False) + _ks("retention.ms", False) + _ks("1000", False) + struct.pack(">ib", 1000, 0)
+    out["offsetcommit_v2"] = bytes([8, 0]) + _ks("g", False) + struct.pack(">i", 1) + _ks("m", False) + \
+        struct.pack(">q", -1) + _kn(1, False) + _ks("orders", False) + _kn(1, False) + struct.pack(">iq", 0, 5) + \
+        _ks("", False)
+    out["findcoordinator_v4"] = bytes([10, 4]) + struct.pack(">b", 0) + _kn(2, True) + _ks("a", True) + \
+        _ks("b", True) + b"\x00"
+    out["header_v2"] = bytes([127, 1]) + struct.pack(">hhi", 0, 9, 7) + _ks("client", False) + b"\x00"
+    out["batch_three"] = bytes([126, 0]) + b
+    out["batch_idempotent"] = bytes([126, 0]) + _kafka_batch([b"once"], pid=5, epoch=0, seq=0) + b
+    out["batch_torn"] = bytes([126, 0]) + b[:-3]
+    out["count_forged"] = bytes([3, 1]) + struct.pack(">i", 0x7fffffff)
+    # Responses, the high bit set: an ApiVersions v0 answer and a fetch answer carrying a batch.
+    out["resp_apiversions_v0"] = bytes([0x80 | 18, 0]) + struct.pack(">hi", 35, 1) + struct.pack(">hhh", 0, 3, 11)
+    return out
 
 def tunnelmux_frame(t, stream, payload=b""):
     return struct.pack(">IBI", len(payload), t, stream) + payload
@@ -3526,7 +3629,8 @@ def main(argv):
                         ("wsreassembly", wsreassembly_seeds()),
                         ("respdispatch", respdispatch_seeds()),
                         ("sievebudget", sievebudget_seeds()),
-                        ("decoders", decoders_seeds())):
+                        ("decoders", decoders_seeds()),
+                        ("kafka", kafka_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count
         print("%-8s %3d seeds -> %s (%d new/changed)" % (name, count, d, written))

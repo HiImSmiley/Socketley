@@ -1740,6 +1740,23 @@ project "fuzz_tunnel_mux"
 
     fuzz_target_settings()
 
+project "fuzz_kafka_request"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_kafka_request.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/kafka/kafka_messages.cpp",
+        "socketley/shared/util/crc.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_ssh_cert"
     kind "ConsoleApp"
     language "C++"
