@@ -25631,6 +25631,29 @@ The
 .B was_running
 field records whether a runtime should be started automatically when the daemon
 starts.
+.PP
+A stream keeps, besides its state file,
+.BR <state>/stream/<name>/ ,
+mode 0700:
+.B meta/topics
+(every topic, its id, the shard leading each partition and the settings given
+it, written by shard 0 and synced with its directory before it answers) and
+.B meta/producer\-ids.<shard>
+(the next block of producer ids, so none is handed out twice across a
+restart), and without
+.B \-\-dir
+its data under
+.BR data/ :
+a directory per partition,
+.BR <topic>\-<partition>/ ,
+of Kafka's segment files, and one per shard,
+.BR __consumer_offsets\-<shard>/ ,
+of the offsets its groups committed.
+.B socketley export \-\-full
+takes all of it with the state directory, and a
+.B \-\-dir
+outside it as the absolute path of the state file; a segment copied while it
+was written is cut at its last whole batch when the archive is restored.
 .SS A State File Is A Secret
 A runtime's state file is not a note about the runtime: it
 .I is
