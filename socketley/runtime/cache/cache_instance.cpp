@@ -1766,11 +1766,7 @@ bool cache_instance::adopt_client(int client_fd, bool from_cluster, bool from_un
     // Initialize rate limiting
     auto now_tp = std::chrono::steady_clock::now();
     if (m_rate_limit_cached > 0)
-    {
-        ptr->rl_max = m_rate_limit_cached;
-        ptr->rl_tokens = m_rate_limit_cached;
-        ptr->rl_last = now_tp;
-    }
+        ptr->rl.start(m_rate_limit_cached, m_rate_limit_cached, socketley::rate_clock_ms());
 
     ptr->last_activity = now_tp;
 
@@ -3322,7 +3318,7 @@ void cache_instance::serve_payload(std::string_view payload, std::string& out, b
     {
         client_connection nested{};
         nested.fd = -1;
-        nested.rl_max = 0;
+        nested.rl.stop();
         if (split) run_request_lines(&nested, payload);
         else if (!payload.empty()) process_command(&nested, payload);
         out.append(nested.response_buf);
@@ -3372,8 +3368,7 @@ void cache_instance::serve_payload(std::string_view payload, std::string& out, b
 
     auto* conn = m_request_conn.get();
     conn->fd = -1;
-    conn->rl_max = 0;
-    conn->rl_tokens = 0.0;
+    conn->rl.stop();
     conn->batches.clear();
     conn->crossing_bytes = 0;
     conn->response_buf.clear();
@@ -4828,8 +4823,7 @@ void cache_instance::run_deferred(uint64_t ticket, std::string_view payload)
 
     auto* conn = m_request_conn.get();
     conn->fd        = -1;
-    conn->rl_max    = 0;
-    conn->rl_tokens = 0.0;
+    conn->rl.stop();
     conn->batches.clear();
     conn->crossing_bytes = 0;
     conn->closing   = false;
@@ -5288,8 +5282,7 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
 
     auto* conn = m_request_conn.get();
     conn->fd        = -1;
-    conn->rl_max    = 0;
-    conn->rl_tokens = 0.0;
+    conn->rl.stop();
     conn->batches.clear();
     conn->crossing_bytes = 0;
     conn->response_buf.clear();
@@ -6244,20 +6237,10 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
     }
 
     // Rate limit check (usually disabled)
-    if (SOCKETLEY_UNLIKELY(conn->rl_max > 0))
+    if (SOCKETLEY_UNLIKELY(conn->rl.limited()) && !conn->rl.take(socketley::rate_clock_ms()))
     {
-        auto now = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(now - conn->rl_last).count();
-        conn->rl_last = now;
-        conn->rl_tokens += elapsed * conn->rl_max;
-        if (conn->rl_tokens > conn->rl_max)
-            conn->rl_tokens = conn->rl_max;
-        if (conn->rl_tokens < 1.0)
-        {
-            conn->response_buf.append("error: rate limited\n", 20);
-            return;
-        }
-        conn->rl_tokens -= 1.0;
+        conn->response_buf.append("error: rate limited\n", 20);
+        return;
     }
 
     m_stat_commands++;
@@ -9796,21 +9779,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         return;
     }
 
-    // Rate limit check (usually disabled — rl_max == 0)
-    if (SOCKETLEY_UNLIKELY(conn->rl_max > 0))
+    // Rate limit check (usually disabled)
+    if (SOCKETLEY_UNLIKELY(conn->rl.limited()) && !conn->rl.take(socketley::rate_clock_ms()))
     {
-        auto now = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(now - conn->rl_last).count();
-        conn->rl_last = now;
-        conn->rl_tokens += elapsed * conn->rl_max;
-        if (conn->rl_tokens > conn->rl_max)
-            conn->rl_tokens = conn->rl_max;
-        if (conn->rl_tokens < 1.0)
-        {
-            resp::encode_error_into(conn->response_buf, "rate limited");
-            return;
-        }
-        conn->rl_tokens -= 1.0;
+        resp::encode_error_into(conn->response_buf, "rate limited");
+        return;
     }
 
     m_stat_commands++;
@@ -14259,7 +14232,7 @@ void cache_instance::handoff_send_now(client_connection* conn, int fd)
     socketley::bytes::append64(payload, conn->ho_id);
     payload.push_back(static_cast<char>((conn->resp_mode ? 1 : 0) | (conn->resp_detected ? 2 : 0)));
     payload.push_back(static_cast<char>(conn->ho_hops));
-    socketley::bytes::append64(payload, std::bit_cast<uint64_t>(conn->rl_tokens));
+    socketley::bytes::append64(payload, std::bit_cast<uint64_t>(conn->rl.tokens));
     socketley::bytes::append32(payload, static_cast<uint32_t>(conn->partial.size()));
     payload.append(conn->partial);
 
@@ -14413,8 +14386,8 @@ bool cache_instance::adopt_handoff(uint32_t /*from*/, std::string_view payload, 
     ++m_stat_ho_in;
     conn->resp_mode     = (flags & 1) != 0;
     conn->resp_detected = (flags & 2) != 0;
-    if (conn->rl_max > 0)
-        conn->rl_tokens = std::min(conn->rl_max, std::bit_cast<double>(tokens));
+    if (conn->rl.limited())
+        conn->rl.tokens = std::min(conn->rl.burst, std::bit_cast<double>(tokens));
     conn->ho_hops = static_cast<uint8_t>(std::min<int>(hops + 1, 30));
     conn->ho_not_before_ns = socketley::turn_clock::now_ns() + (HO_SECOND_NS << std::min<int>(conn->ho_hops - 1, 6));
     conn->partial.assign(r.p, n);

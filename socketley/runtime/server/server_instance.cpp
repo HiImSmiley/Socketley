@@ -3665,11 +3665,7 @@ bool server_instance::adopt_client(int client_fd, bool from_unix)
 
     // Initialize rate limiting
     if (m_rate_limit_cached > 0)
-    {
-        ptr->rl_max = m_rate_limit_cached;
-        ptr->rl_tokens = m_rate_limit_cached;
-        ptr->rl_last = now_tp;
-    }
+        ptr->rl.start(m_rate_limit_cached, m_rate_limit_cached, socketley::rate_clock_ms());
 
     // The term is the failure table itself, because `!m_master_pw.empty()`
     // skipped the whole lockout for a server using the documented
@@ -5464,21 +5460,9 @@ static constexpr uint8_t MAX_AUTH_FAILURES = 5;
 
 static inline __attribute__((always_inline)) bool check_rate_limit(server_connection* conn)
 {
-    if (SOCKETLEY_LIKELY(conn->rl_max <= 0))
+    if (SOCKETLEY_LIKELY(!conn->rl.limited()))
         return true;
-
-    auto now = std::chrono::steady_clock::now();
-    double elapsed = std::chrono::duration<double>(now - conn->rl_last).count();
-    conn->rl_last = now;
-    conn->rl_tokens += elapsed * conn->rl_max;
-    if (conn->rl_tokens > conn->rl_max)
-        conn->rl_tokens = conn->rl_max;
-
-    if (conn->rl_tokens < 1.0)
-        return false;
-
-    conn->rl_tokens -= 1.0;
-    return true;
+    return conn->rl.take(socketley::rate_clock_ms());
 }
 
 // ─── Cache requests ─────────────────────────────────────────────────────────
@@ -5770,7 +5754,7 @@ void server_instance::on_request_reply(uint64_t cookie, request_status st,
 
 bool server_instance::batches_lines(const server_connection* conn) const
 {
-    return wants_on_client_messages() && m_mode != mode_master && conn->rl_max <= 0
+    return wants_on_client_messages() && m_mode != mode_master && !conn->rl.limited()
            && get_global_rate_limit() <= 0.0 && !conn->routed && conn->pipe_peer_fd < 0;
 }
 

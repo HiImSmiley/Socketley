@@ -30,6 +30,7 @@
 #include "mail_reports.h"
 #include "pop3_session.h"
 #include "jmap_session.h"
+#include "../../shared/net/rate_bucket.h"
 #include "../../shared/util/deflate.h"
 #include "../../shared/util/inflate.h"
 #include "mail_sieve_store.h"
@@ -509,8 +510,7 @@ private:
         uint32_t failures{0};
         int64_t first_failure_ms{0};
         int64_t locked_until_ms{0};
-        double tokens{0};
-        int64_t tokens_ms{0};
+        socketley::rate_bucket rate;
     };
     std::unordered_map<std::string, client, string_hash, string_equal> m_clients;
     // Failed sign-ins by account, from how many addresses, and the addresses it signed in from, for a spray of

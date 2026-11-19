@@ -1,4 +1,5 @@
 #pragma once
+#include "../../shared/net/rate_bucket.h"
 #include "../../shared/loop/fd_table.h"
 #include "../../shared/net/async_resolver.h"
 #include "../../shared/net/conn_reachability.h"
@@ -324,9 +325,7 @@ struct alignas(64) server_connection
     std::string ws_auth;      // Authorization
 
     // Rate limiting (token bucket)
-    double rl_tokens{0.0};
-    double rl_max{0.0};
-    std::chrono::steady_clock::time_point rl_last{};
+    socketley::rate_bucket rl;
 
     // Master auth attempt tracking
     uint8_t auth_failures{0};
@@ -484,8 +483,7 @@ struct alignas(64) server_connection
         ws_origin.clear();
         ws_protocol.clear();
         ws_auth.clear();
-        rl_tokens = 0.0;
-        rl_max = 0.0;
+        rl.stop();
         auth_failures = 0;
         cache_pending = 0;
         ws_frag_len = 0;

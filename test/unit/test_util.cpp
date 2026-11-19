@@ -8,6 +8,7 @@
 #include "shared/util/settings.h"
 #include "shared/util/proc_stat.h"
 #include "shared/util/byte_codec.h"
+#include "shared/net/rate_bucket.h"
 #include "shared/runtime/stats_text.h"
 #include "shared/loop/line_framing.h"
 #include "shared/util/logging.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <arpa/inet.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -354,4 +356,65 @@ TEST_CASE("big-endian loads and stores put the most significant byte first, at e
     CHECK_FALSE(b::load_be64(out, 10, v64));
     CHECK_FALSE(b::load_be16(out, 100, v16));
     CHECK(b::load_be16(std::string_view(out).substr(0, 2), 0, v16));
+}
+
+TEST_CASE("rate_bucket: full at the start, refilled by time, never past its burst, and a refusal takes nothing")
+{
+    socketley::rate_bucket b;
+    CHECK_FALSE(b.limited());
+    b.start(2.0, 3.0, 1000);
+    CHECK(b.limited());
+    CHECK(b.take(1000));
+    CHECK(b.take(1000));
+    CHECK(b.take(1000));
+    CHECK_FALSE(b.take(1000));
+    CHECK(b.tokens == doctest::Approx(0.0));
+    // Half a second at two a second is one token.
+    CHECK(b.take(1500));
+    CHECK_FALSE(b.take(1500));
+    // A clock that went back refills nothing and takes nothing away.
+    CHECK_FALSE(b.take(1200));
+    CHECK(b.tokens == doctest::Approx(0.0));
+    // A long quiet gives the burst and no more.
+    CHECK(b.take(100000));
+    CHECK(b.tokens == doctest::Approx(2.0));
+    b.give_back(5);
+    CHECK(b.tokens == doctest::Approx(3.0));
+    b.stop();
+    CHECK_FALSE(b.limited());
+    CHECK(b.tokens == 0.0);
+}
+
+TEST_CASE("rate_table: a client is its IPv4 address or its IPv6 /64, and a full table forgets the idle first")
+{
+    const auto addr = [](const char* text) {
+        sockaddr_storage ss{};
+        if (::inet_pton(AF_INET, text, &reinterpret_cast<sockaddr_in&>(ss).sin_addr) == 1)
+            ss.ss_family = AF_INET;
+        else if (::inet_pton(AF_INET6, text, &reinterpret_cast<sockaddr_in6&>(ss).sin6_addr) == 1)
+            ss.ss_family = AF_INET6;
+        return socketley::client_key::of(ss);
+    };
+    CHECK(addr("2001:db8:1:2::1") == addr("2001:db8:1:2:ffff::9"));
+    CHECK_FALSE(addr("2001:db8:1:2::1") == addr("2001:db8:1:3::1"));
+    CHECK(addr("::ffff:192.0.2.7") == addr("192.0.2.7"));
+    CHECK_FALSE(addr("192.0.2.7") == addr("192.0.2.8"));
+    // An IPv4 address whose bytes equal an IPv6 /64's first four is another client.
+    CHECK_FALSE(addr("32.1.13.184") == addr("2001:db8::"));
+
+    socketley::rate_table t(2);
+    const auto a = addr("192.0.2.1"), b = addr("192.0.2.2"), c = addr("192.0.2.3");
+    CHECK(t.take(a, 1, 1, 1000));
+    CHECK_FALSE(t.take(a, 1, 1, 1000));
+    CHECK(t.take(b, 1, 1, 1000));
+    // Full, with both buckets empty: nothing is idle to forget, so the table starts over and c is let in.
+    CHECK(t.take(c, 1, 1, 1000));
+    CHECK(t.size() == 1);
+    // a was forgotten with the rest, which is the price of a table that cannot grow.
+    CHECK(t.take(a, 1, 1, 1000));
+    CHECK(t.size() == 2);
+    // Later both are full again, so they are what a newcomer pushes out, and the newcomer is limited as anyone.
+    CHECK(t.take(b, 1, 1, 2500));
+    CHECK(t.size() == 1);
+    CHECK_FALSE(t.take(b, 1, 1, 2500));
 }

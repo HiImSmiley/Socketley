@@ -1,6 +1,7 @@
 #pragma once
 #include "../../shared/loop/fd_table.h"
 #include "../../shared/net/async_resolver.h"
+#include "../../shared/net/rate_bucket.h"
 #include "../../shared/net/conn_reachability.h"
 #include <initializer_list>
 #include <string>
@@ -247,9 +248,7 @@ struct client_connection
     client_connection& operator=(const client_connection&) = delete;
 
     // Rate limiting (token bucket)
-    double rl_tokens{0.0};
-    double rl_max{0.0};
-    std::chrono::steady_clock::time_point rl_last{};
+    socketley::rate_bucket rl;
 
     // Idle connection tracking
     std::chrono::steady_clock::time_point last_activity{};
@@ -316,8 +315,7 @@ struct client_connection
         tls_state = tls_conn_none;
         tls_peer_closed = false;
         tls_kernel = false;
-        rl_tokens = 0.0;
-        rl_max = 0.0;
+        rl.stop();
         SKL_TRACE_RESET(*this);
     }
 };

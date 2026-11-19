@@ -1817,7 +1817,7 @@ void mail_run::close_conn(conn& c)
     if (const auto it = m_clients.find(c.net); it != m_clients.end())
     {
         it->second.conns -= std::min<uint32_t>(it->second.conns, 1);
-        if (it->second.conns == 0 && it->second.failures == 0 && it->second.tokens_ms == 0)
+        if (it->second.conns == 0 && it->second.failures == 0 && it->second.rate.last_ms == 0)
             m_clients.erase(it);
     }
     if (c.smtp)
@@ -2106,18 +2106,16 @@ bool mail_run::may_send(const std::string& who)
         const int64_t now = wall::now_ms_coarse();
         client& cl = m_clients[who];
         const double burst = std::max(1.0, rate);
-        if (cl.tokens_ms == 0)
-            cl.tokens = burst;
-        else
-            cl.tokens = std::min(burst, cl.tokens + rate * static_cast<double>(now - cl.tokens_ms) / 1000.0);
-        cl.tokens_ms = now;
-        if (cl.tokens < 1.0)
+        if (cl.rate.last_ms == 0)
+            cl.rate.start(rate, burst, now);
+        cl.rate.rate  = rate;
+        cl.rate.burst = burst;
+        if (!cl.rate.take(now))
             return false;
-        cl.tokens -= 1.0;
         if (m_owner.get_global_rate_limit() > 0 && !m_owner.take_global_token())
         {
             // Refused by the shared bucket, the sender keeps its own token.
-            cl.tokens += 1.0;
+            cl.rate.give_back();
             return false;
         }
         return true;
@@ -3069,7 +3067,7 @@ void mail_run::tick()
         std::erase_if(m_clients, [now](const auto& kv) {
             const client& cl = kv.second;
             return cl.conns == 0 && cl.locked_until_ms <= now && now - cl.first_failure_ms > auth_window_ms &&
-                   now - cl.tokens_ms > 60000;
+                   now - cl.rate.last_ms > 60000;
         });
         refresh_files();
         refresh_domains();

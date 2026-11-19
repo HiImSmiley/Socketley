@@ -2,6 +2,7 @@
 #include "../../shared/persist/file_stamp.h"
 #include "../../shared/loop/fd_table.h"
 #include "../../shared/net/async_resolver.h"
+#include "../../shared/net/rate_bucket.h"
 #include "../../shared/net/mesh_defaults.h"
 #include <string>
 #include <string_view>
@@ -397,12 +398,9 @@ struct alignas(64) proxy_client_connection
     // completion and nowhere else, on both the copy and the splice path.
     bool client_eof{false};
 
-    // Rate limiting per connection, with the same three fields and names the
-    // server and the cache carry, and rl_max of 0 the common case the check
-    // leaves on first.
-    double rl_tokens{0.0};
-    double rl_max{0.0};
-    std::chrono::steady_clock::time_point rl_last{};
+    // Rate limiting per connection, the same bucket the server and the cache carry, unlimited the common case the
+    // check leaves on first.
+    socketley::rate_bucket rl;
 
     // Async connect state, with deliberately no copy of the target:
     // ::connect() has taken the address and what waits is a poll on the

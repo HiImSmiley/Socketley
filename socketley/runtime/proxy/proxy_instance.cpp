@@ -346,9 +346,7 @@ void proxy_client_connection::reset(int new_fd)
     client_eof = false;
     // A struct out of the pool must not carry the previous connection's
     // allowance, nor a limit this proxy is not configured with.
-    rl_tokens = 0.0;
-    rl_max = 0.0;
-    rl_last = {};
+    rl.stop();
     connect_pending = false;
     connect_fd = -1;
     connect_req = {};
@@ -3304,11 +3302,7 @@ void proxy_instance::handle_accept(struct io_uring_cqe* cqe)
         // allowed, because a limiter that started empty would delay every
         // first request on every connection.
         if (m_rate_limit_cached > 0)
-        {
-            ptr->rl_max = m_rate_limit_cached;
-            ptr->rl_tokens = m_rate_limit_cached;
-            ptr->rl_last = std::chrono::steady_clock::now();
-        }
+            ptr->rl.start(m_rate_limit_cached, m_rate_limit_cached, socketley::rate_clock_ms());
 
         SKL_TRACE_SET(ptr, opened_ms, ::skl_trace::now_ms());
         invoke_on_connect(client_fd);
@@ -3634,26 +3628,15 @@ void proxy_instance::handle_client_read(struct io_uring_cqe* cqe, io_request* re
     // reported while nothing read it, charged per read completion so the two
     // limiters agree -- and exceeding it costs the connection, because a
     // silently dropped request is a hang rather than a refusal.
-    if (SOCKETLEY_UNLIKELY(conn->rl_max > 0))
+    if (SOCKETLEY_UNLIKELY(conn->rl.limited()) && !conn->rl.take(socketley::rate_clock_ms()))
     {
-        const auto rl_now = std::chrono::steady_clock::now();
-        const double elapsed = std::chrono::duration<double>(rl_now - conn->rl_last).count();
-        conn->rl_last = rl_now;
-        conn->rl_tokens += elapsed * conn->rl_max;
-        if (conn->rl_tokens > conn->rl_max)
-            conn->rl_tokens = conn->rl_max;
-
-        if (conn->rl_tokens < 1.0)
+        if (is_provided && (cqe->flags & IORING_CQE_F_BUFFER))
         {
-            if (is_provided && (cqe->flags & IORING_CQE_F_BUFFER))
-            {
-                uint16_t buf_id_rl = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
-                m_loop->return_buf(BUF_GROUP_ID, buf_id_rl);
-            }
-            close_pair(fd, conn->ex.backend_fd);
-            return;
+            uint16_t buf_id_rl = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
+            m_loop->return_buf(BUF_GROUP_ID, buf_id_rl);
         }
-        conn->rl_tokens -= 1.0;
+        close_pair(fd, conn->ex.backend_fd);
+        return;
     }
 
     // Global rate limiting
@@ -7389,7 +7372,7 @@ bool proxy_instance::splice_eligible(proxy_client_connection* conn, const proxy_
                         (m_protocol == protocol_http && conn_tunnelled(conn) && !m_cb_on_proxy_request &&
                          !m_cb_on_proxy_response);
     if (!stream || bconn->ssl != nullptr || conn->h2_parent != nullptr ||
-        conn->h3s != nullptr || m_fastcgi || conn->rl_max > 0 || get_global_rate_limit() > 0.0 ||
+        conn->h3s != nullptr || m_fastcgi || conn->rl.limited() || get_global_rate_limit() > 0.0 ||
         on_fast_lo(conn->fd, bconn->fd))
         return false;
 #ifndef SOCKETLEY_NO_LUA
@@ -7471,7 +7454,7 @@ bool proxy_instance::http_body_spliceable(proxy_backend_connection* conn)
     if (ce.side != conn_client || ce.client->ex.backend_fd != conn->fd)
         return false;
     proxy_client_connection* c = ce.client;
-    if (c->closing || c->h2_parent != nullptr || c->h3s != nullptr || c->file != nullptr || c->rl_max > 0 ||
+    if (c->closing || c->h2_parent != nullptr || c->h3s != nullptr || c->file != nullptr || c->rl.limited() ||
         on_fast_lo(c->fd, conn->fd))
         return false;
 #ifndef SOCKETLEY_NO_LUA
