@@ -791,6 +791,86 @@ TEST_CASE("DNSSEC: an answer to DO carries the signatures and the proofs of what
     CHECK(a.r.section(0)[0].rdata == key.dnskey);
 }
 
+TEST_CASE("wire: the record reader walks every section, checks every length and says where it stopped")
+{
+    using namespace socketley::dns;
+    // A header with one question, one answer, one authority record and one additional, built by hand.
+    std::string m("\x12\x34\x81\x80\x00\x01\x00\x01\x00\x01\x00\x01", 12);
+    m += std::string("\x03www\x04Test\x00\x00\x01\x00\x01", 14);
+    m += std::string("\xc0\x0c\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04\x0a\x00\x00\x01", 16);
+    m += std::string("\xc0\x10\x00\x02\x00\x01\x00\x01\x51\x80\x00\x05\x02ns\xc0\x10", 17);
+    m += std::string("\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00", 11);
+    const auto* b = reinterpret_cast<const uint8_t*>(m.data());
+    {
+        record_reader rr(b, m.size());
+        REQUIRE(rr.ok());
+        record_view r;
+        REQUIRE(rr.next(r));
+        CHECK(r.section == 0);
+        CHECK(r.type == type::A);
+        CHECK(r.ttl == 3600);
+        CHECK(r.owner_name() == std::string_view("\x03www\x04test\x00", 10));
+        REQUIRE(rr.next(r));
+        CHECK(r.section == 1);
+        CHECK(r.type == type::NS);
+        CHECK(rr.name_text(r.rdata_at) == "ns.test.");
+        REQUIRE(rr.next(r));
+        CHECK(r.section == 2);
+        CHECK(r.type == type::OPT);
+        CHECK(r.rclass == 1232);
+        CHECK_FALSE(rr.next(r));
+        CHECK_FALSE(rr.cut());
+        CHECK(rr.section() == 3);
+    }
+    // Cut inside the authority record's data: the answer still reads, and the walk says where it stopped.
+    {
+        record_reader rr(b, 12 + 14 + 16 + 15);
+        record_view r;
+        REQUIRE(rr.next(r));
+        CHECK_FALSE(rr.next(r));
+        CHECK(rr.cut());
+        CHECK(rr.section() == 1);
+    }
+    // Cut inside the question: no records at all.
+    CHECK_FALSE(record_reader(b, 12 + 12).ok());
+    CHECK_FALSE(record_reader(b, 11).ok());
+    // Counts larger than the message: the walk ends at its end rather than reading past it.
+    {
+        std::string big = m;
+        big[7] = 9;
+        record_reader rr(reinterpret_cast<const uint8_t*>(big.data()), big.size());
+        record_view r;
+        int n = 0;
+        while (rr.next(r))
+            ++n;
+        CHECK(n == 3);
+        CHECK(rr.cut());
+    }
+    CHECK(character_strings(reinterpret_cast<const uint8_t*>("\x03" "abc\x02" "de\x05x"), 9) == "abcde");
+}
+
+TEST_CASE("wire: a host name for a question is labels of letters, digits, '-' and '_'")
+{
+    using socketley::dns::host_to_wire;
+    std::string w;
+    REQUIRE(host_to_wire("Mail.Example.TEST", w));
+    CHECK(w == std::string("\x04mail\x07" "example\x04test\x00", 19));
+    REQUIRE(host_to_wire("_dmarc.example.test.", w));
+    CHECK(w == std::string("\x06_dmarc\x07" "example\x04test\x00", 21));
+    for (const char* bad : {"", ".", "a..b", ".a", "a b", "a\\.b", "@", "a/b"})
+    {
+        CAPTURE(bad);
+        CHECK_FALSE(host_to_wire(bad, w));
+    }
+    CHECK(host_to_wire(std::string(63, 'a') + ".test", w));
+    CHECK_FALSE(host_to_wire(std::string(64, 'a') + ".test", w));
+    std::string long_name;
+    for (int i = 0; i < 4; ++i)
+        long_name += std::string(62, 'a') + ".";
+    CHECK(host_to_wire(long_name.substr(0, 253), w));
+    CHECK_FALSE(host_to_wire(long_name + "aa", w));
+}
+
 TEST_CASE("dns feed: changes in one second each move the directory's time a second on, so each raises the serial")
 {
     const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-feed-" + std::to_string(::getpid()));

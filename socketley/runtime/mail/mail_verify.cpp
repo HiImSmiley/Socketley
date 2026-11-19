@@ -424,80 +424,47 @@ std::string check_host(const std::string& domain, spf_state& s, int depth)
 // An answer the system's resolver gave, its records of `type` as text: addresses, exchanges, or TXT strings joined.
 bool parse(const uint8_t* msg, int len, uint16_t type, std::vector<std::string>& out)
 {
-    if (len < static_cast<int>(dns::header_len))
+    if (len < 0)
         return false;
-    const auto n = static_cast<size_t>(len);
-    uint8_t name[dns::max_name];
-    size_t next = 0, at = dns::header_len;
-    for (uint16_t q = dns::rd16(msg + 4); q > 0; --q)
+    dns::record_reader rr(msg, static_cast<size_t>(len));
+    if (!rr.ok())
+        return false;
+    const auto host = [](std::string h) {
+        if (!h.empty() && h.back() == '.')
+            h.pop_back();
+        return h;
+    };
+    dns::record_view r;
+    while (rr.next(r) && r.section == 0)
     {
-        if (dns::read_name(msg, n, at, name, next) == 0)
-            return false;
-        at = next + 4;
-    }
-    for (uint16_t an = dns::rd16(msg + 6); an > 0; --an)
-    {
-        if (dns::read_name(msg, n, at, name, next) == 0 || next + 10 > n)
-            return false;
-        const uint16_t t = dns::rd16(msg + next);
-        const uint16_t rdlen = dns::rd16(msg + next + 8);
-        const uint8_t* rd = msg + next + 10;
-        if (next + 10 + rdlen > n)
-            return false;
-        if (t == type)
+        if (r.type != type)
+            continue;
+        const uint8_t* rd = rr.rdata(r);
+        if (r.type == dns::type::A && r.rdlen == 4)
         {
-            if (t == dns::type::A && rdlen == 4)
-            {
-                char buf[INET_ADDRSTRLEN];
-                out.emplace_back(::inet_ntop(AF_INET, rd, buf, sizeof buf));
-            }
-            else if (t == dns::type::AAAA && rdlen == 16)
-            {
-                char buf[INET6_ADDRSTRLEN];
-                out.emplace_back(::inet_ntop(AF_INET6, rd, buf, sizeof buf));
-            }
-            else if (t == dns::type::PTR && rdlen > 0)
-            {
-                uint8_t pn[dns::max_name];
-                size_t after = 0;
-                if (const size_t pl = dns::read_name(msg, n, next + 10, pn, after))
-                {
-                    std::string h = dns::to_text(std::string_view(reinterpret_cast<char*>(pn), pl));
-                    if (!h.empty() && h.back() == '.')
-                        h.pop_back();
-                    out.push_back(std::move(h));
-                }
-            }
-            else if (t == dns::type::MX && rdlen > 2)
-            {
-                uint8_t ex[dns::max_name];
-                size_t after = 0;
-                const size_t el = dns::read_name(msg, n, next + 12, ex, after);
-                if (el)
-                {
-                    std::string h = dns::to_text(std::string_view(reinterpret_cast<char*>(ex), el));
-                    if (!h.empty() && h.back() == '.')
-                        h.pop_back();
-                    out.push_back(std::move(h));
-                }
-            }
-            else if (t == dns::type::TXT)
-            {
-                std::string text;
-                for (size_t i = 0; i < rdlen;)
-                {
-                    const size_t l = rd[i];
-                    if (i + 1 + l > rdlen)
-                        break;
-                    text.append(reinterpret_cast<const char*>(rd + i + 1), l);
-                    i += 1 + l;
-                }
-                out.push_back(std::move(text));
-            }
+            char buf[INET_ADDRSTRLEN];
+            out.emplace_back(::inet_ntop(AF_INET, rd, buf, sizeof buf));
         }
-        at = next + 10 + rdlen;
+        else if (r.type == dns::type::AAAA && r.rdlen == 16)
+        {
+            char buf[INET6_ADDRSTRLEN];
+            out.emplace_back(::inet_ntop(AF_INET6, rd, buf, sizeof buf));
+        }
+        else if (r.type == dns::type::PTR && r.rdlen > 0)
+        {
+            if (std::string h = rr.name_text(r.rdata_at); !h.empty())
+                out.push_back(host(std::move(h)));
+        }
+        else if (r.type == dns::type::MX && r.rdlen > 2)
+        {
+            if (std::string h = rr.name_text(r.rdata_at + 2); !h.empty())
+                out.push_back(host(std::move(h)));
+        }
+        else if (r.type == dns::type::TXT)
+            out.push_back(dns::character_strings(rd, r.rdlen));
     }
-    return true;
+    // A record cut short in the answer section makes the answer unreadable, as it did before.
+    return !(rr.cut() && rr.section() == 0);
 }
 
 // A helper thread's resolver state, made once and kept, with the answers it had in the last minute.

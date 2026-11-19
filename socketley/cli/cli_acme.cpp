@@ -259,47 +259,19 @@ std::string dns_ask(const std::string& host, const std::string& port, const std:
     return answer;
 }
 
-// The name at `off` in a DNS message as text without its trailing dot, read by the dns runtime's own rules, which
-// refuse a pointer forwards and a name past 255 bytes from a server this does not control; `off` moves past it.
-bool dns_name(const std::string& m, size_t& off, std::string& out)
-{
-    uint8_t wire[socketley::dns::max_name];
-    size_t next = off;
-    const size_t n = socketley::dns::read_name(reinterpret_cast<const uint8_t*>(m.data()), m.size(), off, wire, next);
-    if (n == 0)
-        return false;
-    out = socketley::dns::to_text(std::string_view(reinterpret_cast<const char*>(wire), n));
-    if (!out.empty() && out.back() == '.')
-        out.pop_back();
-    off = next;
-    return true;
-}
-
 // The NS names an answer holds.
 std::vector<std::string> dns_ns_names(const std::string& m)
 {
     std::vector<std::string> out;
-    if (m.size() < 12)
-        return out;
-    const auto* b = reinterpret_cast<const uint8_t*>(m.data());
-    const unsigned qd = socketley::dns::rd16(b + 4), an = socketley::dns::rd16(b + 6);
-    size_t off = 12;
-    std::string name;
-    for (unsigned i = 0; i < qd; ++i)
-        if (!dns_name(m, off, name) || (off += 4) > m.size())
-            return out;
-    for (unsigned i = 0; i < an; ++i)
-    {
-        if (!dns_name(m, off, name) || off + 10 > m.size())
-            return out;
-        const unsigned type = socketley::dns::rd16(b + off);
-        const size_t rdlen = socketley::dns::rd16(b + off + 8);
-        off += 10;
-        size_t rd = off;
-        if (type == 2 && dns_name(m, rd, name))
-            out.push_back(name);
-        off += rdlen;
-    }
+    socketley::dns::record_reader rr(reinterpret_cast<const uint8_t*>(m.data()), m.size());
+    socketley::dns::record_view r;
+    while (rr.next(r) && r.section == 0)
+        if (r.type == socketley::dns::type::NS)
+            if (std::string name = rr.name_text(r.rdata_at); !name.empty())
+            {
+                name.pop_back();
+                out.push_back(std::move(name));
+            }
     return out;
 }
 

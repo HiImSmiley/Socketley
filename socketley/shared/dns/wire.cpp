@@ -1,5 +1,7 @@
 #include "wire.h"
 
+#include <cctype>
+
 namespace socketley::dns
 {
 
@@ -34,6 +36,158 @@ std::string to_text(std::string_view wire)
         i += 1 + l;
     }
     return out.empty() ? std::string(".") : out;
+}
+
+bool name_from_text(std::string_view text, std::string_view origin, std::string& out)
+{
+    out.clear();
+    if (text == "@")
+    {
+        if (origin.empty())
+            return false;
+        out = origin;
+        return true;
+    }
+    if (text == ".")
+    {
+        out.assign(1, '\0');
+        return true;
+    }
+    if (text.empty())
+        return false;
+    std::string label;
+    bool absolute = false;
+    const auto push = [&]() -> bool
+    {
+        if (label.empty() || label.size() > max_label)
+            return false;
+        out += static_cast<char>(label.size());
+        out += label;
+        label.clear();
+        return true;
+    };
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        char c = text[i];
+        if (c == '.')
+        {
+            // An empty label is no label: a name has no ".." and begins with none.
+            if (!push())
+                return false;
+            if (i + 1 == text.size())
+                absolute = true;
+            continue;
+        }
+        if (c == '\\')
+        {
+            if (i + 1 >= text.size())
+                return false;
+            if (i + 3 < text.size() && std::isdigit(static_cast<unsigned char>(text[i + 1])) &&
+                std::isdigit(static_cast<unsigned char>(text[i + 2])) &&
+                std::isdigit(static_cast<unsigned char>(text[i + 3])))
+            {
+                const int v = (text[i + 1] - '0') * 100 + (text[i + 2] - '0') * 10 + (text[i + 3] - '0');
+                if (v > 255)
+                    return false;
+                c = static_cast<char>(v);
+                i += 3;
+            }
+            else
+                c = text[++i];
+        }
+        label += static_cast<char>(lower(static_cast<uint8_t>(c)));
+    }
+    if (!absolute)
+    {
+        if (!push() || origin.empty())
+            return false;
+        out += origin;
+    }
+    else
+        out += '\0';
+    return out.size() <= max_name;
+}
+
+bool host_to_wire(std::string_view name, std::string& out)
+{
+    out.clear();
+    for (char c : name)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '.')
+            return false;
+    return !name.empty() && name != "." && name_from_text(name, std::string_view("\0", 1), out);
+}
+
+record_reader::record_reader(const uint8_t* msg, size_t len) : m_msg(msg), m_len(len)
+{
+    if (len < header_len)
+        return;
+    for (int s = 0; s < 3; ++s)
+        m_left[s] = rd16(msg + 6 + 2 * s);
+    uint8_t name[max_name];
+    size_t at = header_len, next = 0;
+    for (uint16_t q = rd16(msg + 4); q > 0; --q)
+    {
+        if (read_name(msg, len, at, name, next) == 0 || next + 4 > len)
+            return;
+        at = next + 4;
+    }
+    m_at = at;
+    m_ok = true;
+}
+
+bool record_reader::next(record_view& r)
+{
+    if (!m_ok || m_cut)
+        return false;
+    while (m_section < 3 && m_left[m_section] == 0)
+        ++m_section;
+    if (m_section == 3)
+        return false;
+    size_t next = 0;
+    r.owner_len = read_name(m_msg, m_len, m_at, r.owner, next);
+    if (r.owner_len == 0 || next + 10 > m_len)
+    {
+        m_cut = true;
+        return false;
+    }
+    r.type     = rd16(m_msg + next);
+    r.rclass   = rd16(m_msg + next + 2);
+    r.ttl      = rd32(m_msg + next + 4);
+    r.rdlen    = rd16(m_msg + next + 8);
+    r.rdata_at = next + 10;
+    r.section  = m_section;
+    if (r.rdata_at + r.rdlen > m_len)
+    {
+        m_cut = true;
+        return false;
+    }
+    m_at = r.rdata_at + r.rdlen;
+    --m_left[m_section];
+    return true;
+}
+
+std::string record_reader::name_text(size_t off) const
+{
+    uint8_t name[max_name];
+    size_t next = 0;
+    const size_t n = read_name(m_msg, m_len, off, name, next);
+    if (n == 0)
+        return {};
+    return to_text(std::string_view(reinterpret_cast<const char*>(name), n));
+}
+
+std::string character_strings(const uint8_t* rd, size_t rdlen)
+{
+    std::string text;
+    for (size_t i = 0; i < rdlen;)
+    {
+        const size_t n = rd[i];
+        if (i + 1 + n > rdlen)
+            break;
+        text.append(reinterpret_cast<const char*>(rd + i + 1), n);
+        i += 1 + n;
+    }
+    return text;
 }
 
 void writer::offer(std::string_view wire, size_t at)

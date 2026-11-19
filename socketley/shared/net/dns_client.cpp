@@ -2,7 +2,6 @@
 #include "peer_address.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
@@ -47,32 +46,6 @@ std::string lower_copy(std::string_view s)
     for (char& c : out)
         c = static_cast<char>(dns::lower(static_cast<uint8_t>(c)));
     return out;
-}
-
-// `name` in wire form, folded to lower case; false for one that is no host name a question may carry.
-bool to_wire(std::string_view name, std::string& out)
-{
-    out.clear();
-    if (name.empty() || name.size() > 253)
-        return false;
-    while (!name.empty())
-    {
-        const size_t dot = name.find('.');
-        const std::string_view label = name.substr(0, dot);
-        if (label.empty() || label.size() > dns::max_label)
-            return false;
-        out += static_cast<char>(label.size());
-        for (char c : label)
-        {
-            // A name a resolver is asked for, not a zone's data: letters, digits, '-' and '_'.
-            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_')
-                return false;
-            out += static_cast<char>(dns::lower(static_cast<uint8_t>(c)));
-        }
-        name = dot == std::string_view::npos ? std::string_view() : name.substr(dot + 1);
-    }
-    out += '\0';
-    return true;
 }
 
 }  // namespace
@@ -186,7 +159,7 @@ bool dns_client::from_hosts(const std::string& host, int family, std::vector<end
     return !out.empty();
 }
 
-dns_client::state dns_client::ask(const std::string& host, int family, std::vector<endpoint>& out)
+dns_client::state dns_client::ask(const std::string& host, int family, std::vector<endpoint>& out, uint32_t* ttl)
 {
     endpoint lit;
     if (literal_endpoint(host, 0, lit))
@@ -194,12 +167,16 @@ dns_client::state dns_client::ask(const std::string& host, int family, std::vect
         if (family != AF_UNSPEC && lit.addr.ss_family != family)
             return state::unsure;
         out.assign(1, lit);
+        if (ttl)
+            *ttl = UINT32_MAX;
         return state::ready;
     }
     refresh();
     if (from_hosts(host, family, out))
     {
         ++m_c.from_hosts;
+        if (ttl)
+            *ttl = UINT32_MAX;
         return state::ready;
     }
 
@@ -229,7 +206,7 @@ dns_client::state dns_client::ask(const std::string& host, int family, std::vect
         if (absolute)
             n.pop_back();
         std::string wire;
-        if (!to_wire(n, wire))
+        if (!dns::host_to_wire(n, wire))
         {
             ++m_c.unsure;
             return state::unsure;
@@ -267,6 +244,8 @@ dns_client::state dns_client::ask(const std::string& host, int family, std::vect
     if (st == state::ready)
     {
         out = std::move(j.addrs);
+        if (ttl)
+            *ttl = j.ttl;
         ++m_c.answered;
     }
     else
@@ -280,7 +259,7 @@ bool dns_client::send(job& j)
 {
     std::string wire;
     // A candidate the search list made too long to be a name is passed over.
-    while (j.at < j.names.size() && !to_wire(j.names[j.at], wire))
+    while (j.at < j.names.size() && !dns::host_to_wire(j.names[j.at], wire))
         ++j.at;
     // No resolv.conf, as in a bare container, leaves no server to ask, and the modulo below would divide by zero.
     if (j.at >= j.names.size() || m_cfg.servers.empty())
@@ -373,11 +352,10 @@ void dns_client::take(job& j, question& q, const uint8_t* msg, size_t len)
     size_t next = 0;
     const size_t nl = dns::read_name(msg, len, dns::header_len, name, next);
     std::string asked;
-    if (nl == 0 || next + 4 > len || !to_wire(j.names[j.at], asked) ||
+    if (nl == 0 || next + 4 > len || !dns::host_to_wire(j.names[j.at], asked) ||
         std::string_view(reinterpret_cast<const char*>(name), nl) != asked || dns::rd16(msg + next) != q.type ||
         dns::rd16(msg + next + 2) != dns::rclass::IN)
         return;
-    size_t at = next + 4;
 
     const uint8_t rc = msg[3] & 0x0F;
     q.authentic = (msg[3] & 0x20) != 0;
@@ -393,42 +371,30 @@ void dns_client::take(job& j, question& q, const uint8_t* msg, size_t len)
         return;
     }
     std::vector<endpoint> got;
-    for (uint16_t an = dns::rd16(msg + 6); an > 0; --an)
+    dns::record_reader rr(msg, len);
+    dns::record_view r;
+    while (rr.next(r) && r.section == 0)
     {
-        if (dns::read_name(msg, len, at, name, next) == 0 || next + 10 > len)
-            break;
-        const uint16_t type = dns::rd16(msg + next), cls = dns::rd16(msg + next + 2);
-        const uint16_t rdlen = dns::rd16(msg + next + 8);
-        const uint8_t* rd = msg + next + 10;
-        if (next + 10 + rdlen > len)
-            break;
-        // The chain of aliases is the server's to follow; what it ends in is every record of the type asked.
+        // The chain of aliases is the server's to follow; what it ends in is every record of the type asked, and the
+        // answer lives as long as the shortest-lived of them all.
+        if (r.rclass != dns::rclass::IN || (r.type != q.type && r.type != dns::type::CNAME))
+            continue;
+        q.ttl = std::min(q.ttl, r.ttl);
+        if (r.type != q.type)
+            continue;
+        const uint8_t* rd = rr.rdata(r);
+        const uint32_t ttl = r.ttl;
         endpoint e;
-        if (cls == dns::rclass::IN && type == q.type && type == dns::type::MX && rdlen > 2)
+        if (r.type == dns::type::MX && r.rdlen > 2)
         {
-            uint8_t ex[dns::max_name];
-            size_t after = 0;
-            const size_t el = dns::read_name(msg, len, next + 12, ex, after);
-            if (el > 0)
-                q.records.push_back({dns::rd16(rd), dns::to_text(std::string_view(reinterpret_cast<char*>(ex), el))});
+            if (std::string ex = rr.name_text(r.rdata_at + 2); !ex.empty())
+                q.records.push_back({dns::rd16(rd), std::move(ex), ttl});
         }
-        else if (cls == dns::rclass::IN && type == q.type && type == dns::type::TXT)
-        {
-            // Character strings, each a length and its bytes, one record's joined as SPF and DKIM read them.
-            std::string text;
-            for (size_t i = 0; i < rdlen;)
-            {
-                const size_t n = rd[i];
-                if (i + 1 + n > rdlen)
-                    break;
-                text.append(reinterpret_cast<const char*>(rd + i + 1), n);
-                i += 1 + n;
-            }
-            q.records.push_back({0, std::move(text)});
-        }
-        else if (cls == dns::rclass::IN && type == q.type && type == dns::type::TLSA && rdlen >= 3)
-            q.records.push_back({0, std::string(reinterpret_cast<const char*>(rd), rdlen)});
-        else if (cls == dns::rclass::IN && type == q.type && type == dns::type::A && rdlen == 4)
+        else if (r.type == dns::type::TXT)
+            q.records.push_back({0, dns::character_strings(rd, r.rdlen), ttl});
+        else if (r.type == dns::type::TLSA && r.rdlen >= 3)
+            q.records.push_back({0, std::string(reinterpret_cast<const char*>(rd), r.rdlen), ttl});
+        else if (r.type == dns::type::A && r.rdlen == 4)
         {
             auto* v4 = reinterpret_cast<sockaddr_in*>(&e.addr);
             v4->sin_family = AF_INET;
@@ -436,7 +402,7 @@ void dns_client::take(job& j, question& q, const uint8_t* msg, size_t len)
             e.len = sizeof(sockaddr_in);
             got.push_back(e);
         }
-        else if (cls == dns::rclass::IN && type == q.type && type == dns::type::AAAA && rdlen == 16)
+        else if (r.type == dns::type::AAAA && r.rdlen == 16)
         {
             auto* v6 = reinterpret_cast<sockaddr_in6*>(&e.addr);
             v6->sin6_family = AF_INET6;
@@ -444,7 +410,6 @@ void dns_client::take(job& j, question& q, const uint8_t* msg, size_t len)
             e.len = sizeof(sockaddr_in6);
             got.push_back(e);
         }
-        at = next + 10 + rdlen;
     }
     q.addrs = std::move(got);
     q.done  = true;
@@ -467,7 +432,7 @@ dns_client::state dns_client::ask_records(const std::string& name, uint16_t type
     if (it == m_jobs.end())
     {
         std::string wire;
-        if (m_cfg.servers.empty() || !to_wire(n, wire))
+        if (m_cfg.servers.empty() || !dns::host_to_wire(n, wire))
         {
             ++m_c.unsure;
             return state::unsure;
@@ -548,13 +513,19 @@ void dns_client::pump_records(job& j)
 void dns_client::settle(job& j)
 {
     std::vector<endpoint> all;
+    uint32_t ttl = UINT32_MAX;
     for (const question& q : j.qs)
+    {
         all.insert(all.end(), q.addrs.begin(), q.addrs.end());
+        if (!q.addrs.empty())
+            ttl = std::min(ttl, q.ttl);
+    }
     if (!all.empty())
     {
         j.over   = true;
         j.result = state::ready;
         j.addrs  = std::move(all);
+        j.ttl    = ttl;
         return;
     }
     // No address under this candidate: the next, from the first server again.

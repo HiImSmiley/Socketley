@@ -135,6 +135,64 @@ inline bool is_subdomain(std::string_view name, std::string_view zone)
 // A wire name as text, with the trailing dot; for logs and the zone parser's messages.
 std::string to_text(std::string_view wire);
 
+// A name in presentation form -- relative to `origin` unless it ends in a dot, "@" for the origin itself -- in lower
+// case wire form; false when it is not one.
+bool name_from_text(std::string_view text, std::string_view origin, std::string& out);
+
+// A host name a resolver may be asked for -- labels of letters, digits, '-' and '_', the trailing dot optional -- in
+// lower case wire form; false for any other name.
+bool host_to_wire(std::string_view name, std::string& out);
+
+// ─── Reading a message ──────────────────────────────────────────────────────
+
+// One record as a message holds it: the owner folded to lower case, the data as where it lies in the message, since a
+// name inside it may point anywhere before.
+struct record_view
+{
+    uint8_t  owner[max_name];
+    size_t   owner_len{0};
+    uint16_t type{0}, rclass{0};
+    uint32_t ttl{0};
+    size_t   rdata_at{0};
+    uint16_t rdlen{0};
+    uint8_t  section{0};   // 0 answer, 1 authority, 2 additional
+    std::string_view owner_name() const { return {reinterpret_cast<const char*>(owner), owner_len}; }
+};
+
+// The records of a message after its questions, in order. Every length is checked against the message: a record that
+// runs past it ends the walk, and cut() says so.
+class record_reader
+{
+public:
+    record_reader(const uint8_t* msg, size_t len);
+
+    // Whether the header and every question could be read; a message cut inside them gives no records.
+    bool ok() const { return m_ok; }
+    // The next record, false at the end of the message's counts or at one cut short.
+    bool next(record_view& r);
+    bool cut() const { return m_cut; }
+    // The section the walk is in, or stopped in: 0 answer, 1 authority, 2 additional, 3 past them all.
+    uint8_t section() const { return m_section; }
+
+    const uint8_t* rdata(const record_view& r) const { return m_msg + r.rdata_at; }
+    // The name at `off` of the message as text with its trailing dot, empty when it does not read.
+    std::string name_text(size_t off) const;
+    const uint8_t* message() const { return m_msg; }
+    size_t size() const { return m_len; }
+
+private:
+    const uint8_t* m_msg;
+    size_t         m_len;
+    size_t         m_at{0};
+    uint16_t       m_left[3]{};
+    uint8_t        m_section{0};
+    bool           m_ok{false};
+    bool           m_cut{false};
+};
+
+// A TXT record's character-strings joined, as SPF and DKIM read them; a string running past the data ends it.
+std::string character_strings(const uint8_t* rd, size_t rdlen);
+
 // ─── Writing a message ──────────────────────────────────────────────────────
 
 class writer

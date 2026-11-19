@@ -115,35 +115,15 @@ bool parse_answer(const uint8_t* msg, size_t len, uint16_t type, std::vector<dns
         nx = true;
         return true;
     }
-    uint8_t name[dns::max_name];
-    size_t next = 0;
-    size_t at = dns::header_len;
-    for (uint16_t q = dns::rd16(msg + 4); q > 0; --q)
-    {
-        if (dns::read_name(msg, len, at, name, next) == 0)
-            return false;
-        at = next + 4;
-    }
-    for (uint16_t an = dns::rd16(msg + 6); an > 0; --an)
-    {
-        if (dns::read_name(msg, len, at, name, next) == 0 || next + 10 > len)
-            return false;
-        const uint16_t t = dns::rd16(msg + next);
-        const uint16_t rdlen = dns::rd16(msg + next + 8);
-        const uint8_t* rd = msg + next + 10;
-        if (next + 10 + rdlen > len)
-            return false;
-        if (t == type && type == dns::type::MX && rdlen > 2)
-        {
-            uint8_t ex[dns::max_name];
-            size_t after = 0;
-            const size_t el = dns::read_name(msg, len, next + 12, ex, after);
-            if (el)
-                out.push_back({dns::rd16(rd), dns::to_text(std::string_view(reinterpret_cast<char*>(ex), el))});
-        }
-        at = next + 10 + rdlen;
-    }
-    return true;
+    dns::record_reader rr(msg, len);
+    if (!rr.ok())
+        return false;
+    dns::record_view r;
+    while (rr.next(r) && r.section == 0)
+        if (r.type == type && type == dns::type::MX && r.rdlen > 2)
+            if (std::string ex = rr.name_text(r.rdata_at + 2); !ex.empty())
+                out.push_back({dns::rd16(rr.rdata(r)), std::move(ex), r.ttl});
+    return !(rr.cut() && rr.section() == 0);
 }
 
 // Lines that begin with a dot have one more put ahead (RFC 5321 4.5.2), `bol` saying whether a line begins here.

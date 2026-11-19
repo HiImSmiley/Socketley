@@ -138,10 +138,6 @@ bool load_zone(const std::string& path, std::string_view origin_hint, zone& out,
 // The same, from text already read, for tests and for a zone given whole.
 bool parse_zone(std::string_view text, std::string_view origin_hint, zone& out, std::string& why);
 
-// A name in presentation form -- relative to `origin` unless it ends in a dot, "@" for the origin itself -- in lower
-// case wire form; false when it is not one.
-bool name_from_text(std::string_view text, std::string_view origin, std::string& out);
-
 // Records a zone is given beside its file: the names runtimes are reached by, with the addresses --publish names, and
 // ACME DNS-01 answers. What the file says of a name wins: a name with addresses of its own, or an alias, keeps them.
 struct extra_records

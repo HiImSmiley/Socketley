@@ -30,8 +30,9 @@ public:
     static dns_client& here();
 
     // What is known of `host` for `family` (AF_INET, AF_INET6 or AF_UNSPEC): a question is sent when none is out,
-    // and `out` holds its addresses, the port left 0, once the state is ready.
-    state ask(const std::string& host, int family, std::vector<endpoint>& out);
+    // and `out` holds its addresses, the port left 0, once the state is ready; `ttl`, when given, how many seconds
+    // the shortest-lived record of the answer may be kept (a name from /etc/hosts or a literal says UINT32_MAX).
+    state ask(const std::string& host, int family, std::vector<endpoint>& out, uint32_t* ttl = nullptr);
 
     // A record set other than addresses, for an absolute name: MX with its preference and exchange, TXT with the
     // strings of a record joined, TLSA with its record data as it came.  Ready with none for a name with none of the
@@ -42,6 +43,7 @@ public:
     {
         uint16_t    pref{0};
         std::string text;
+        uint32_t    ttl{0};
     };
     state ask_records(const std::string& name, uint16_t type, std::vector<record>& out, bool& no_domain,
                       bool* secure = nullptr);
@@ -81,6 +83,7 @@ private:
         std::vector<record>   records;
         bool        nxdomain{false};
         bool        authentic{false};
+        uint32_t    ttl{UINT32_MAX};  // the shortest-lived record the answer holds
     };
     struct job
     {
@@ -94,6 +97,7 @@ private:
         bool                     over{false};
         state                    result{state::pending};
         std::vector<endpoint>    addrs;
+        uint32_t                 ttl{UINT32_MAX};
     };
 
     // /etc/resolv.conf and /etc/hosts read again when either changed, looked at once a second.
