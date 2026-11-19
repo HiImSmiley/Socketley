@@ -765,6 +765,8 @@ int cli_dispatch(int argc, char** argv)
             if (argc >= 3 && cli_names_runtime("metrics", argv[2]))
                 return cli_runtime_verb(argc, argv);
             return cli_forward(argc, argv);
+        case fnv1a("stream-check"):
+            return cli_stream_check(argc, argv);
         case fnv1a("stream"):
             // A segment file read here, with no daemon, as kafka-dump-log.sh reads it.
             if (argc >= 3 && std::string_view(argv[2]) == "dump")

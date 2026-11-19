@@ -89,6 +89,9 @@ out=$("$BIN" events consume spread --count 10 2>&1)
     || bad "the CLI reads every partition, each from the shard that leads it" "$out"
 "$BIN" events produce spread --key k1 "keyed" >/dev/null 2>&1 && ok || bad "the CLI produces by key to the leading shard" ""
 
+out=$("$BIN" events check 2>&1)
+[ "$(grep -c ': answers Kafka$' <<<"$out")" = 3 ] && ok || bad "check dials the bootstrap port and both brokers" "$out"
+
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

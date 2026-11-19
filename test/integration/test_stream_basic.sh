@@ -261,6 +261,9 @@ out=$("$BIN" events topic show cli-made 2>&1)
 grep -q 'partitions 4' <<<"$out" && grep -q 'retention.ms=31536000000' <<<"$out" && ok \
     || bad "topic show gives the partitions and the retention --keep 1y asked for" "$out"
 
+out=$("$BIN" events check 2>&1) && grep -q "bootstrap at 127.0.0.1:$P: answers Kafka" <<<"$out" && ok \
+    || bad "check dials the advertised address and is answered Kafka" "$out"
+
 # Kafka's own files: a segment per partition directory, named by its base offset.
 [ -f "$T/data/orders-0/00000000000000000000.log" ] && ok || bad "the segment is Kafka's file" "$(ls -la "$T/data" 2>&1)"
 out=$("$BIN" stream dump "$T/data/orders-0/00000000000000000000.log" --records 2>&1)

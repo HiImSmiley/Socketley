@@ -7,6 +7,17 @@
 #include <string>
 #include <string_view>
 
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include "../daemon/ipc_client.h"
+#include "../shared/json/json_doc.h"
 #include "../shared/persist/read_file.h"
 #include "../shared/persist/segment_log_batch.h"
 #include "../shared/runtime/command_usage.h"
@@ -98,4 +109,88 @@ int cli_stream_dump(int argc, char** argv)
         at += b.size();
     }
     return bad_crc ? 2 : 0;
+}
+
+// `socketley <stream> check`: every broker address the metadata gives clients dialled from here, as a client would
+// dial it, and asked for its API versions; Kafka's commonest mistake, an advertised address nobody reaches, is a line.
+int cli_stream_check(int argc, char** argv)
+{
+    if (argc != 3)
+    {
+        std::cout << "usage: socketley <stream> check\n";
+        return 1;
+    }
+    std::string shown;
+    if (ipc_send(std::string("show ") + argv[2], shown) != 0)
+    {
+        std::cout << shown;
+        return 1;
+    }
+    socketley::json::jvalue v;
+    if (!socketley::json::json_reader(shown).document(v) || socketley::json::string_of(v, "type") != "stream")
+    {
+        std::cout << argv[2] << " is no stream runtime\n";
+        return 1;
+    }
+    const int64_t port = socketley::json::int_of(v, "port", 9092) ? socketley::json::int_of(v, "port", 9092) : 9092;
+    const int64_t shards = std::max<int64_t>(1, socketley::json::int_of(v, "shards", 1));
+    std::string host(socketley::json::string_of(v, "domain"));
+    host = host.substr(0, host.find(','));
+    const std::string bind(socketley::json::string_of(v, "bind"));
+    if (host.empty())
+        host = bind.empty() || bind == "0.0.0.0" ? "127.0.0.1" : bind;
+    const bool tls = socketley::json::member(v, "tls") && socketley::json::member(v, "tls")->k == socketley::json::jvalue::kind::boolean
+                         ? socketley::json::member(v, "tls")->b
+                         : false;
+    int failed = 0;
+    const auto probe = [&](const std::string& what, int64_t p) {
+        addrinfo hints{};
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        if (::getaddrinfo(host.c_str(), std::to_string(p).c_str(), &hints, &res) != 0 || !res)
+        {
+            std::cout << what << " at " << host << ":" << p << ": the name does not resolve here\n";
+            ++failed;
+            return;
+        }
+        const int fd = ::socket(res->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        timeval tv{3, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        const bool connected = fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0;
+        ::freeaddrinfo(res);
+        if (!connected)
+        {
+            std::cout << what << " at " << host << ":" << p << ": " << std::strerror(errno)
+                      << "; a client given this address cannot reach it\n";
+            ++failed;
+            if (fd >= 0)
+                ::close(fd);
+            return;
+        }
+        if (tls)
+        {
+            std::cout << what << " at " << host << ":" << p << ": reached (TLS, not asked further)\n";
+            ::close(fd);
+            return;
+        }
+        // ApiVersions v0, correlation 7, client "check".
+        const unsigned char req[] = {0, 0, 0, 15, 0, 18, 0, 0, 0, 0, 0, 7, 0, 5, 'c', 'h', 'e', 'c', 'k'};
+        unsigned char head[8] = {};
+        const bool answered = ::send(fd, req, sizeof req, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof req) &&
+                              ::recv(fd, head, sizeof head, MSG_WAITALL) == static_cast<ssize_t>(sizeof head) && head[7] == 7;
+        ::close(fd);
+        if (answered)
+            std::cout << what << " at " << host << ":" << p << ": answers Kafka\n";
+        else
+        {
+            std::cout << what << " at " << host << ":" << p << ": reached but does not answer Kafka\n";
+            ++failed;
+        }
+    };
+    probe("bootstrap", port);
+    if (shards > 1)
+        for (int64_t s = 0; s < shards; ++s)
+            probe("broker " + std::to_string(s), port + 1 + s);
+    return failed ? 1 : 0;
 }

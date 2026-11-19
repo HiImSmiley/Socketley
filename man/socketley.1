@@ -20464,6 +20464,14 @@ client that mixes the two sets to murmur2_random).
 Records from every partition in turn, or one, the values a line each, or each as
 a JSON object with its partition, offset, timestamp and key.
 .TP
+.BI "socketley " stream " check"
+Every address the metadata gives clients (the bootstrap port and each shard's,
+at the first name of
+.B \-\-domain
+or the bound address) dialled from here as a client would, and asked for its
+API versions; exit 1 when one is not reached or does not answer Kafka, the
+setup mistake behind most clients that connect once and then hang.
+.TP
 .BI "socketley stream dump " "segment file" " [\-\-records]"
 A segment file read without a daemon, a batch a line as
 .B kafka\-dump\-log.sh

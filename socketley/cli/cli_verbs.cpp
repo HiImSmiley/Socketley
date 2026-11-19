@@ -80,6 +80,7 @@ constexpr verb verbs[] = {
     {"stream", "consume", "stream", shape::name_verb_rest, {},
      "consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json]"},
     {"stream", "groups", "stream", shape::name_verb_rest, {}, "groups"},
+    {"stream", "check", "stream-check", shape::name_rest, {}, "check"},
     {"stream", "group", "stream", shape::name_verb_rest, {}, "group show <group>"},
     {"server", "send", "send", shape::name_rest, {}, "send <message>"},
     {"client", "send", "send", shape::name_rest, {}, "send <message>"},
