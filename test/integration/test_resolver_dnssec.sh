@@ -134,9 +134,14 @@ out=$(q +adflag www.broken.lab A)
 has "a zone whose DS names no key of it is SERVFAIL" "$out" "status: SERVFAIL"
 has "with an Extended DNS Error" "$out" "EDE:"
 
-st=$("$BIN" stats rs 2>/dev/null)
-sec=$(awk -F: '$1=="validated_secure"{print $2}' <<<"$st")
-bog=$(awk -F: '$1=="validated_bogus"{print $2}' <<<"$st")
+# A worker reports its figures between turns, so the last answers' may come a moment after them.
+for _ in $(seq 1 30); do
+    st=$("$BIN" stats rs 2>/dev/null)
+    sec=$(awk -F: '$1=="validated_secure"{print $2}' <<<"$st")
+    bog=$(awk -F: '$1=="validated_bogus"{print $2}' <<<"$st")
+    [ "${sec:-0}" -gt 0 ] && [ "${bog:-0}" -gt 0 ] && break
+    sleep 0.1
+done
 if [ "${sec:-0}" -gt 0 ] && [ "${bog:-0}" -gt 0 ]; then ok "stats counts secure and bogus answers"; else
     bad "stats counts secure and bogus answers" "secure '$sec' bogus '$bog'"; fi
 
