@@ -13,7 +13,10 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 #include "stream_acl.h"
 #include "stream_groups.h"
@@ -60,12 +63,39 @@ struct partition
     std::vector<std::weak_ptr<fetch_wait>> waiting;
 };
 
+// Memory, or a span of a segment through a descriptor of its own (a dup), so a topic deleted or compacted while the
+// answer is still going out leaves the send reading the file it began with.
 struct piece
 {
     std::string mem;
     int fd{-1};
     uint64_t pos{0};
     uint64_t len{0};
+
+    piece() = default;
+    explicit piece(std::string m) : mem(std::move(m)) {}
+    piece(int file, uint64_t at, uint64_t n) : fd(::dup(file)), pos(at), len(n) {}
+    piece(piece&& o) noexcept : mem(std::move(o.mem)), fd(std::exchange(o.fd, -1)), pos(o.pos), len(o.len) {}
+    piece& operator=(piece&& o) noexcept
+    {
+        if (this != &o)
+        {
+            if (fd >= 0)
+                ::close(fd);
+            mem = std::move(o.mem);
+            fd = std::exchange(o.fd, -1);
+            pos = o.pos;
+            len = o.len;
+        }
+        return *this;
+    }
+    piece(const piece&) = delete;
+    piece& operator=(const piece&) = delete;
+    ~piece()
+    {
+        if (fd >= 0)
+            ::close(fd);
+    }
 };
 
 struct kconn : socketley::http::server_conn

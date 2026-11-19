@@ -276,11 +276,19 @@ def read_prim(f, fx, r):
     }[b]
 
 
+def null_expr(f, src):
+    """A field's null flag as written: only in a version that may carry null, the empty value otherwise."""
+    if not f.has_null_flag():
+        return "false"
+    c = cond(f.nullable)
+    return f"{src}_null" if c is None else f"({src}_null && {c})"
+
+
 def emit_encode_value(f, src, msg_flex, out, ind, w="w"):
     fx = flex_expr(f, msg_flex)
     if f.array:
         if f.has_null_flag():
-            out.append(f"{ind}if ({src}_null)\n{ind}    ({fx}) ? {w}.compact_count(-1) : {w}.count(-1);\n{ind}else\n{ind}{{\n")
+            out.append(f"{ind}if ({null_expr(f, src)})\n{ind}    ({fx}) ? {w}.compact_count(-1) : {w}.count(-1);\n{ind}else\n{ind}{{\n")
         else:
             out.append(f"{ind}{{\n")
         out.append(f"{ind}    ({fx}) ? {w}.compact_count(static_cast<int32_t>({src}.size())) : {w}.count(static_cast<int32_t>({src}.size()));\n")
@@ -293,17 +301,20 @@ def emit_encode_value(f, src, msg_flex, out, ind, w="w"):
         return
     if f.struct:
         if f.nullable is not None:
-            out.append(f"{ind}if ({src}_null)\n{ind}    {w}.i8(-1);\n{ind}else\n{ind}{{\n{ind}    {w}.i8(1);\n{ind}    {src}.encode({w}, v);\n{ind}}}\n")
+            # The marker byte is written only in the versions that may carry null, as it is read.
+            c = cond(f.nullable)
+            nv = "true" if c is None else c
+            out.append(f"{ind}if ({null_expr(f, src)})\n{ind}    {w}.i8(-1);\n{ind}else\n{ind}{{\n{ind}    if ({nv})\n{ind}        {w}.i8(1);\n{ind}    {src}.encode({w}, v);\n{ind}}}\n")
         else:
             out.append(f"{ind}{src}.encode({w}, v);\n")
         return
     if f.base in ("string", "bytes"):
         kind = f.base
-        nul = f"{src}_null" if f.has_null_flag() else "false"
+        nul = null_expr(f, src)
         out.append(f"{ind}({fx}) ? {w}.compact_{kind}({src}, {nul}) : {w}.{kind}({src}, {nul});\n")
         return
     if f.base == "records":
-        nul = f"{src}_null" if f.has_null_flag() else "false"
+        nul = null_expr(f, src)
         out.append(f"{ind}{w}.records({src}, {nul}, {fx});\n")
         return
     out.append(f"{ind}{write_prim(f, src, fx, w)};\n")

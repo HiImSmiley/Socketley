@@ -547,7 +547,7 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
 
 void log::when_durable(int64_t end, std::function<void(bool)> fn)
 {
-    if (m_offline)
+    if (m_offline || m_destroyed)
         return fn(false);
     if (end <= m_durable)
         return fn(true);
@@ -570,13 +570,16 @@ void log::end_of_turn(int64_t now_ms)
         f->writes.push_back(std::move(m_queued[i]));
     m_queued.erase(m_queued.begin(), m_queued.begin() + static_cast<std::ptrdiff_t>(n));
     std::vector<int> fds;
-    if (always || (f->writes.empty() && sync_due))
+    if (always || sync_due)
     {
         for (const auto& w : f->writes)
             if (std::find(fds.begin(), fds.end(), w.fd) == fds.end())
                 fds.push_back(w.fd);
-        if (fds.empty())
-            fds.push_back(m_segs.back().fd);
+        // An interval's sync covers what was written since the last one, a segment that rolled meanwhile included.
+        if (sync_due)
+            for (size_t i = m_segs.size() >= 2 ? m_segs.size() - 2 : 0; i < m_segs.size(); ++i)
+                if (std::find(fds.begin(), fds.end(), m_segs[i].fd) == fds.end())
+                    fds.push_back(m_segs[i].fd);
     }
     const size_t ops = f->writes.size() + fds.size();
     f->reqs.resize(ops);
@@ -678,12 +681,24 @@ void log::flight_done(flight* f)
 
 void log::answer_waiters()
 {
+    // Taken out first, so a callback that lets the log go leaves nothing here to read.
+    std::vector<std::function<void(bool)>> ready;
     while (!m_waiters.empty() && m_waiters.front().first <= m_durable)
     {
-        auto fn = std::move(m_waiters.front().second);
+        ready.push_back(std::move(m_waiters.front().second));
         m_waiters.pop_front();
-        fn(true);
     }
+    for (auto& fn : ready)
+        fn(true);
+}
+
+void log::abandon()
+{
+    m_queued.clear();
+    auto waiters = std::move(m_waiters);
+    m_waiters.clear();
+    for (auto& [end, fn] : waiters)
+        fn(false);
 }
 
 void log::go_offline(const std::string& why)
@@ -734,7 +749,7 @@ bool log::read_at(int fd, char* buf, size_t n, uint64_t pos)
 read_status log::read(int64_t offset, uint32_t max_bytes, span& out)
 {
     out = span{};
-    if (m_offline)
+    if (m_offline || m_destroyed || m_segs.empty())
         return read_status::offline;
     if (offset < m_start || offset > m_durable)
         return read_status::out_of_range;
@@ -993,7 +1008,6 @@ bool each_batch(int fd, uint64_t size, F&& fn)
     return true;
 }
 
-void put_zz(std::string& out, int64_t v) { socketley::bytes::append_uvarint(out, socketley::bytes::zigzag(v)); }
 }   // namespace
 
 void compaction::run()

@@ -314,7 +314,7 @@ void ApiVersionsRequest::encode(writer& w, int16_t v) const
     }
     if (v >= 5)
     {
-        (v >= 3) ? w.compact_string(cluster_id, cluster_id_null) : w.string(cluster_id, cluster_id_null);
+        (v >= 3) ? w.compact_string(cluster_id, (cluster_id_null && v >= 5)) : w.string(cluster_id, (cluster_id_null && v >= 5));
     }
     if (v >= 5)
     {
@@ -1157,7 +1157,7 @@ void CreateTopicsResponse::CreatableTopicConfigs::encode(writer& w, int16_t v) c
     }
     if (v >= 5)
     {
-        (v >= 5) ? w.compact_string(value, value_null) : w.string(value, value_null);
+        (v >= 5) ? w.compact_string(value, (value_null && v >= 5)) : w.string(value, (value_null && v >= 5));
     }
     if (v >= 5)
     {
@@ -1276,7 +1276,7 @@ void CreateTopicsResponse::CreatableTopicResult::encode(writer& w, int16_t v) co
     }
     if (v >= 5)
     {
-        if (configs_null)
+        if ((configs_null && v >= 5))
             (v >= 5) ? w.compact_count(-1) : w.count(-1);
         else
         {
@@ -1443,7 +1443,7 @@ void DeleteGroupsResponse::DeletableGroupResult::encode(writer& w, int16_t v) co
     w.i16(error_code);
     if (v >= 3)
     {
-        (v >= 2) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+        (v >= 2) ? w.compact_string(error_message, (error_message_null && v >= 3)) : w.string(error_message, (error_message_null && v >= 3));
     }
     if (v >= 2)
     {
@@ -1802,7 +1802,7 @@ void DeleteTopicsRequest::DeleteTopicState::encode(writer& w, int16_t v) const
     (void)v;
     if (v >= 6)
     {
-        (v >= 4) ? w.compact_string(name, name_null) : w.string(name, name_null);
+        (v >= 4) ? w.compact_string(name, (name_null && v >= 6)) : w.string(name, (name_null && v >= 6));
     }
     if (v >= 6)
     {
@@ -1937,7 +1937,7 @@ bool DeleteTopicsResponse::DeletableTopicResult::decode(reader& r, int16_t v)
 void DeleteTopicsResponse::DeletableTopicResult::encode(writer& w, int16_t v) const
 {
     (void)v;
-    (v >= 4) ? w.compact_string(name, name_null) : w.string(name, name_null);
+    (v >= 4) ? w.compact_string(name, (name_null && v >= 6)) : w.string(name, (name_null && v >= 6));
     if (v >= 6)
     {
         w.uuid_(topic_id);
@@ -1945,7 +1945,7 @@ void DeleteTopicsResponse::DeletableTopicResult::encode(writer& w, int16_t v) co
     w.i16(error_code);
     if (v >= 5)
     {
-        (v >= 4) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+        (v >= 4) ? w.compact_string(error_message, (error_message_null && v >= 5)) : w.string(error_message, (error_message_null && v >= 5));
     }
     if (v >= 4)
     {
@@ -2946,7 +2946,7 @@ void DescribeGroupsResponse::DescribedGroupMember::encode(writer& w, int16_t v) 
     (v >= 5) ? w.compact_string(member_id, false) : w.string(member_id, false);
     if (v >= 4)
     {
-        (v >= 5) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 5) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 4)) : w.string(group_instance_id, (group_instance_id_null && v >= 4));
     }
     (v >= 5) ? w.compact_string(client_id, false) : w.string(client_id, false);
     (v >= 5) ? w.compact_string(client_host, false) : w.string(client_host, false);
@@ -3040,7 +3040,7 @@ void DescribeGroupsResponse::DescribedGroup::encode(writer& w, int16_t v) const
     w.i16(error_code);
     if (v >= 6)
     {
-        (v >= 5) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+        (v >= 5) ? w.compact_string(error_message, (error_message_null && v >= 6)) : w.string(error_message, (error_message_null && v >= 6));
     }
     (v >= 5) ? w.compact_string(group_id, false) : w.string(group_id, false);
     (v >= 5) ? w.compact_string(group_state, false) : w.string(group_state, false);
@@ -3864,7 +3864,8 @@ void DescribeTopicPartitionsRequest::encode(writer& w, int16_t v) const
         w.i8(-1);
     else
     {
-        w.i8(1);
+        if (true)
+            w.i8(1);
         cursor.encode(w, v);
     }
     if (true)
@@ -4163,7 +4164,8 @@ void DescribeTopicPartitionsResponse::encode(writer& w, int16_t v) const
         w.i8(-1);
     else
     {
-        w.i8(1);
+        if (true)
+            w.i8(1);
         next_cursor.encode(w, v);
     }
     if (true)
@@ -4604,7 +4606,7 @@ void FetchRequest::encode(writer& w, int16_t v) const
         if (put_0)
         {
             writer tw;
-            (v >= 12) ? tw.compact_string(cluster_id, cluster_id_null) : tw.string(cluster_id, cluster_id_null);
+            (v >= 12) ? tw.compact_string(cluster_id, (cluster_id_null && v >= 12)) : tw.string(cluster_id, (cluster_id_null && v >= 12));
             w.uvarint(0);
             w.tagged(tw);
         }
@@ -4876,7 +4878,7 @@ void FetchResponse::PartitionData::encode(writer& w, int16_t v) const
     }
     if (v >= 4)
     {
-        if (aborted_transactions_null)
+        if ((aborted_transactions_null && v >= 4))
             (v >= 12) ? w.compact_count(-1) : w.count(-1);
         else
         {
@@ -5055,7 +5057,7 @@ void FetchResponse::NodeEndpoint::encode(writer& w, int16_t v) const
     }
     if (v >= 16)
     {
-        (v >= 12) ? w.compact_string(rack, rack_null) : w.string(rack, rack_null);
+        (v >= 12) ? w.compact_string(rack, (rack_null && v >= 16)) : w.string(rack, (rack_null && v >= 16));
     }
     if (v >= 12)
     {
@@ -5328,7 +5330,7 @@ void FindCoordinatorResponse::Coordinator::encode(writer& w, int16_t v) const
     }
     if (v >= 4)
     {
-        (v >= 3) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+        (v >= 3) ? w.compact_string(error_message, (error_message_null && v >= 4)) : w.string(error_message, (error_message_null && v >= 4));
     }
     if (v >= 3)
     {
@@ -5421,7 +5423,7 @@ void FindCoordinatorResponse::encode(writer& w, int16_t v) const
     }
     if (v >= 1 && v <= 3)
     {
-        (v >= 3) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+        (v >= 3) ? w.compact_string(error_message, (error_message_null && v >= 1 && v <= 3)) : w.string(error_message, (error_message_null && v >= 1 && v <= 3));
     }
     if (v <= 3)
     {
@@ -5500,7 +5502,7 @@ void HeartbeatRequest::encode(writer& w, int16_t v) const
     (v >= 4) ? w.compact_string(member_id, false) : w.string(member_id, false);
     if (v >= 3)
     {
-        (v >= 4) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 4) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 3)) : w.string(group_instance_id, (group_instance_id_null && v >= 3));
     }
     if (v >= 4)
     {
@@ -6041,7 +6043,7 @@ void JoinGroupRequest::encode(writer& w, int16_t v) const
     (v >= 6) ? w.compact_string(member_id, false) : w.string(member_id, false);
     if (v >= 5)
     {
-        (v >= 6) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 6) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 5)) : w.string(group_instance_id, (group_instance_id_null && v >= 5));
     }
     (v >= 6) ? w.compact_string(protocol_type, false) : w.string(protocol_type, false);
     {
@@ -6051,7 +6053,7 @@ void JoinGroupRequest::encode(writer& w, int16_t v) const
     }
     if (v >= 8)
     {
-        (v >= 6) ? w.compact_string(reason, reason_null) : w.string(reason, reason_null);
+        (v >= 6) ? w.compact_string(reason, (reason_null && v >= 8)) : w.string(reason, (reason_null && v >= 8));
     }
     if (v >= 6)
     {
@@ -6107,7 +6109,7 @@ void JoinGroupResponse::JoinGroupResponseMember::encode(writer& w, int16_t v) co
     (v >= 6) ? w.compact_string(member_id, false) : w.string(member_id, false);
     if (v >= 5)
     {
-        (v >= 6) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 6) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 5)) : w.string(group_instance_id, (group_instance_id_null && v >= 5));
     }
     (v >= 6) ? w.compact_bytes(metadata, false) : w.bytes(metadata, false);
     if (v >= 6)
@@ -6202,9 +6204,9 @@ void JoinGroupResponse::encode(writer& w, int16_t v) const
     w.i32(generation_id);
     if (v >= 7)
     {
-        (v >= 6) ? w.compact_string(protocol_type, protocol_type_null) : w.string(protocol_type, protocol_type_null);
+        (v >= 6) ? w.compact_string(protocol_type, (protocol_type_null && v >= 7)) : w.string(protocol_type, (protocol_type_null && v >= 7));
     }
-    (v >= 6) ? w.compact_string(protocol_name, protocol_name_null) : w.string(protocol_name, protocol_name_null);
+    (v >= 6) ? w.compact_string(protocol_name, (protocol_name_null && v >= 7)) : w.string(protocol_name, (protocol_name_null && v >= 7));
     (v >= 6) ? w.compact_string(leader, false) : w.string(leader, false);
     if (v >= 9)
     {
@@ -6280,11 +6282,11 @@ void LeaveGroupRequest::MemberIdentity::encode(writer& w, int16_t v) const
     }
     if (v >= 3)
     {
-        (v >= 4) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 4) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 3)) : w.string(group_instance_id, (group_instance_id_null && v >= 3));
     }
     if (v >= 5)
     {
-        (v >= 4) ? w.compact_string(reason, reason_null) : w.string(reason, reason_null);
+        (v >= 4) ? w.compact_string(reason, (reason_null && v >= 5)) : w.string(reason, (reason_null && v >= 5));
     }
     if (v >= 4)
     {
@@ -6417,7 +6419,7 @@ void LeaveGroupResponse::MemberResponse::encode(writer& w, int16_t v) const
     }
     if (v >= 3)
     {
-        (v >= 4) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 4) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 3)) : w.string(group_instance_id, (group_instance_id_null && v >= 3));
     }
     if (v >= 3)
     {
@@ -7047,7 +7049,7 @@ void MetadataRequest::MetadataRequestTopic::encode(writer& w, int16_t v) const
     {
         w.uuid_(topic_id);
     }
-    (v >= 9) ? w.compact_string(name, name_null) : w.string(name, name_null);
+    (v >= 9) ? w.compact_string(name, (name_null && v >= 10)) : w.string(name, (name_null && v >= 10));
     if (v >= 9)
     {
         w.uvarint(0);
@@ -7102,7 +7104,7 @@ bool MetadataRequest::decode(reader& r, int16_t v)
 void MetadataRequest::encode(writer& w, int16_t v) const
 {
     (void)v;
-    if (topics_null)
+    if ((topics_null && v >= 1))
         (v >= 9) ? w.compact_count(-1) : w.count(-1);
     else
     {
@@ -7173,7 +7175,7 @@ void MetadataResponse::MetadataResponseBroker::encode(writer& w, int16_t v) cons
     w.i32(port);
     if (v >= 1)
     {
-        (v >= 9) ? w.compact_string(rack, rack_null) : w.string(rack, rack_null);
+        (v >= 9) ? w.compact_string(rack, (rack_null && v >= 1)) : w.string(rack, (rack_null && v >= 1));
     }
     if (v >= 9)
     {
@@ -7341,7 +7343,7 @@ void MetadataResponse::MetadataResponseTopic::encode(writer& w, int16_t v) const
 {
     (void)v;
     w.i16(error_code);
-    (v >= 9) ? w.compact_string(name, name_null) : w.string(name, name_null);
+    (v >= 9) ? w.compact_string(name, (name_null && v >= 12)) : w.string(name, (name_null && v >= 12));
     if (v >= 10)
     {
         w.uuid_(topic_id);
@@ -7453,7 +7455,7 @@ void MetadataResponse::encode(writer& w, int16_t v) const
     }
     if (v >= 2)
     {
-        (v >= 9) ? w.compact_string(cluster_id, cluster_id_null) : w.string(cluster_id, cluster_id_null);
+        (v >= 9) ? w.compact_string(cluster_id, (cluster_id_null && v >= 2)) : w.string(cluster_id, (cluster_id_null && v >= 2));
     }
     if (v >= 1)
     {
@@ -7675,7 +7677,7 @@ void OffsetCommitRequest::encode(writer& w, int16_t v) const
     }
     if (v >= 7)
     {
-        (v >= 8) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 8) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 7)) : w.string(group_instance_id, (group_instance_id_null && v >= 7));
     }
     if (v >= 2 && v <= 4)
     {
@@ -8232,7 +8234,7 @@ void OffsetFetchRequest::OffsetFetchRequestGroup::encode(writer& w, int16_t v) c
     }
     if (v >= 9)
     {
-        (v >= 6) ? w.compact_string(member_id, member_id_null) : w.string(member_id, member_id_null);
+        (v >= 6) ? w.compact_string(member_id, (member_id_null && v >= 9)) : w.string(member_id, (member_id_null && v >= 9));
     }
     if (v >= 9)
     {
@@ -8240,7 +8242,7 @@ void OffsetFetchRequest::OffsetFetchRequestGroup::encode(writer& w, int16_t v) c
     }
     if (v >= 8)
     {
-        if (topics_null)
+        if ((topics_null && v >= 8))
             (v >= 6) ? w.compact_count(-1) : w.count(-1);
         else
         {
@@ -8332,7 +8334,7 @@ void OffsetFetchRequest::encode(writer& w, int16_t v) const
     }
     if (v <= 7)
     {
-        if (topics_null)
+        if ((topics_null && v >= 2 && v <= 7))
             (v >= 6) ? w.compact_count(-1) : w.count(-1);
         else
         {
@@ -8420,7 +8422,7 @@ void OffsetFetchResponse::OffsetFetchResponsePartition::encode(writer& w, int16_
     }
     if (v <= 7)
     {
-        (v >= 6) ? w.compact_string(metadata, metadata_null) : w.string(metadata, metadata_null);
+        (v >= 6) ? w.compact_string(metadata, (metadata_null && v <= 7)) : w.string(metadata, (metadata_null && v <= 7));
     }
     if (v <= 7)
     {
@@ -8559,7 +8561,7 @@ void OffsetFetchResponse::OffsetFetchResponsePartitions::encode(writer& w, int16
     }
     if (v >= 8)
     {
-        (v >= 6) ? w.compact_string(metadata, metadata_null) : w.string(metadata, metadata_null);
+        (v >= 6) ? w.compact_string(metadata, (metadata_null && v >= 8)) : w.string(metadata, (metadata_null && v >= 8));
     }
     if (v >= 8)
     {
@@ -9262,7 +9264,7 @@ void ProduceRequest::encode(writer& w, int16_t v) const
     (void)v;
     if (v >= 3)
     {
-        (v >= 9) ? w.compact_string(transactional_id, transactional_id_null) : w.string(transactional_id, transactional_id_null);
+        (v >= 9) ? w.compact_string(transactional_id, (transactional_id_null && v >= 3)) : w.string(transactional_id, (transactional_id_null && v >= 3));
     }
     w.i16(acks);
     w.i32(timeout_ms);
@@ -9318,7 +9320,7 @@ void ProduceResponse::BatchIndexAndErrorMessage::encode(writer& w, int16_t v) co
     }
     if (v >= 8)
     {
-        (v >= 9) ? w.compact_string(batch_index_error_message, batch_index_error_message_null) : w.string(batch_index_error_message, batch_index_error_message_null);
+        (v >= 9) ? w.compact_string(batch_index_error_message, (batch_index_error_message_null && v >= 8)) : w.string(batch_index_error_message, (batch_index_error_message_null && v >= 8));
     }
     if (v >= 9)
     {
@@ -9460,7 +9462,7 @@ void ProduceResponse::PartitionProduceResponse::encode(writer& w, int16_t v) con
     }
     if (v >= 8)
     {
-        (v >= 9) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+        (v >= 9) ? w.compact_string(error_message, (error_message_null && v >= 8)) : w.string(error_message, (error_message_null && v >= 8));
     }
     if (v >= 9)
     {
@@ -9609,7 +9611,7 @@ void ProduceResponse::NodeEndpoint::encode(writer& w, int16_t v) const
     }
     if (v >= 10)
     {
-        (v >= 9) ? w.compact_string(rack, rack_null) : w.string(rack, rack_null);
+        (v >= 9) ? w.compact_string(rack, (rack_null && v >= 10)) : w.string(rack, (rack_null && v >= 10));
     }
     if (v >= 9)
     {
@@ -9747,7 +9749,7 @@ void RequestHeader::encode(writer& w, int16_t v) const
     w.i32(correlation_id);
     if (v >= 1)
     {
-        (false) ? w.compact_string(client_id, client_id_null) : w.string(client_id, client_id_null);
+        (false) ? w.compact_string(client_id, (client_id_null && v >= 1)) : w.string(client_id, (client_id_null && v >= 1));
     }
     if (v >= 2)
     {
@@ -10051,15 +10053,15 @@ void SyncGroupRequest::encode(writer& w, int16_t v) const
     (v >= 4) ? w.compact_string(member_id, false) : w.string(member_id, false);
     if (v >= 3)
     {
-        (v >= 4) ? w.compact_string(group_instance_id, group_instance_id_null) : w.string(group_instance_id, group_instance_id_null);
+        (v >= 4) ? w.compact_string(group_instance_id, (group_instance_id_null && v >= 3)) : w.string(group_instance_id, (group_instance_id_null && v >= 3));
     }
     if (v >= 5)
     {
-        (v >= 4) ? w.compact_string(protocol_type, protocol_type_null) : w.string(protocol_type, protocol_type_null);
+        (v >= 4) ? w.compact_string(protocol_type, (protocol_type_null && v >= 5)) : w.string(protocol_type, (protocol_type_null && v >= 5));
     }
     if (v >= 5)
     {
-        (v >= 4) ? w.compact_string(protocol_name, protocol_name_null) : w.string(protocol_name, protocol_name_null);
+        (v >= 4) ? w.compact_string(protocol_name, (protocol_name_null && v >= 5)) : w.string(protocol_name, (protocol_name_null && v >= 5));
     }
     {
         (v >= 4) ? w.compact_count(static_cast<int32_t>(assignments.size())) : w.count(static_cast<int32_t>(assignments.size()));
@@ -10133,11 +10135,11 @@ void SyncGroupResponse::encode(writer& w, int16_t v) const
     w.i16(error_code);
     if (v >= 5)
     {
-        (v >= 4) ? w.compact_string(protocol_type, protocol_type_null) : w.string(protocol_type, protocol_type_null);
+        (v >= 4) ? w.compact_string(protocol_type, (protocol_type_null && v >= 5)) : w.string(protocol_type, (protocol_type_null && v >= 5));
     }
     if (v >= 5)
     {
-        (v >= 4) ? w.compact_string(protocol_name, protocol_name_null) : w.string(protocol_name, protocol_name_null);
+        (v >= 4) ? w.compact_string(protocol_name, (protocol_name_null && v >= 5)) : w.string(protocol_name, (protocol_name_null && v >= 5));
     }
     (v >= 4) ? w.compact_bytes(assignment, false) : w.bytes(assignment, false);
     if (v >= 4)

@@ -243,6 +243,11 @@ void stream_run::on_loop_turn()
         m_fetch_wake.clear();
         for (auto& w : wake)
         {
+            w->queued = false;
+            // A connection gone takes the request's bytes with it, which the parked fetch's views point into.
+            const auto alive = w->conn.lock();
+            if (!alive || alive->dead)
+                w->done = true;
             if (w->done)
                 continue;
             k::FetchResponse probe;
@@ -284,6 +289,13 @@ void stream_run::tick()
     const int64_t now = wall::now_ms_coarse();
     m_groups.tick(now);
     std::erase_if(m_parked, [](const std::shared_ptr<fetch_wait>& w) { return w->done; });
+    for (auto& [name, parts] : m_parts)
+        for (auto& p : parts)
+            if (p)
+                std::erase_if(p->waiting, [](const std::weak_ptr<fetch_wait>& w) {
+                    const auto f = w.lock();
+                    return !f || f->done;
+                });
     if (now - m_last_second_ms >= 1000)
     {
         m_last_second_ms = now;
@@ -486,7 +498,15 @@ bool stream_run::pump(const std::shared_ptr<kconn>& c)
         const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(p.len, cold_chunk));
         auto buf = std::make_shared<std::string>(n, '\0');
         std::weak_ptr<kconn> weak = c;
-        if (!m_io.pread(p.fd, buf->data(), n, p.pos, [this, weak, buf](int64_t res) {
+        // The read's own descriptor, so a connection closed meanwhile does not leave the ring reading a closed one.
+        const int rfd = ::dup(p.fd);
+        if (rfd < 0)
+        {
+            server_of(c)->close_conn(c);
+            return true;
+        }
+        if (!m_io.pread(rfd, buf->data(), n, p.pos, [this, weak, buf, rfd](int64_t res) {
+                ::close(rfd);
                 auto cc = weak.lock();
                 if (!cc || cc->dead || cc->pieces.empty())
                     return;
@@ -506,7 +526,10 @@ bool stream_run::pump(const std::shared_ptr<kconn>& c)
                 cc->out.append(*buf);
                 server_of(cc)->flush(cc);
             }))
+        {
+            ::close(rfd);
             server_of(c)->close_conn(c);
+        }
         return true;
     }
     return false;
@@ -548,11 +571,7 @@ void stream_run::send_frame(const std::shared_ptr<kconn>& c, int16_t, int16_t, i
             c->out.append(mem, at, s.at - at);
         else
             c->pieces.push_back(piece{mem.substr(at, s.at - at)});
-        piece f;
-        f.fd = s.fd;
-        f.pos = s.pos;
-        f.len = s.len;
-        c->pieces.push_back(std::move(f));
+        c->pieces.emplace_back(s.fd, s.pos, s.len);
         at = s.at;
     }
     if (c->pieces.empty())
@@ -662,7 +681,10 @@ void stream_run::topics_changed()
         {
             for (auto& p : it->second)
                 if (p && p->log)
+                {
+                    p->log->abandon();
                     m_ring.retire(std::move(p->log));
+                }
             it = m_parts.erase(it);
         }
         else
@@ -683,7 +705,7 @@ void stream_run::tell_siblings()
     auto* mgr = m_owner.get_runtime_manager();
     if (!mgr || m_shards < 2)
         return;
-    const std::string payload = command(verb::topics_changed);
+    const std::string payload = socketley::stream::command(verb::topics_changed);
     for (uint32_t s = 0; s < m_shards; ++s)
         if (s != m_shard)
             mgr->requests().post(this, 0, shard_target(m_owner.get_name(), s), payload, request_class::background);

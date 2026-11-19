@@ -338,7 +338,7 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
                 auto& e = resp.topics.emplace_back();
                 e.error_code = err::topic_authorization_failed;
                 e.name = rt.name;
-                e.name_null = rt.name_null;
+                e.name_null = rt.name_null && v >= 12;
                 e.topic_authorized_operations = INT32_MIN;
                 continue;
             }
@@ -347,7 +347,7 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
                 auto& e = resp.topics.emplace_back();
                 e.error_code = rt.name_null || rt.name.empty() ? err::unknown_topic_id : err::unknown_topic_or_partition;
                 e.name = rt.name;
-                e.name_null = rt.name_null;
+                e.name_null = rt.name_null && v >= 12;
                 e.topic_id = rt.topic_id;
                 e.topic_authorized_operations = INT32_MIN;
                 continue;
@@ -613,6 +613,10 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
 {
     const k::FetchRequest& q = w.req;
     const int16_t v = w.version;
+    out.responses.clear();
+    // The request's names are views into its connection's bytes, read only while that connection lives.
+    if (const auto alive = w.conn.lock(); !alive || alive->dead)
+        return 0;
     int64_t remaining = v >= 3 && q.max_bytes > 0 ? q.max_bytes : INT32_MAX;
     size_t total = 0;
     w.has_error = false;
@@ -907,7 +911,7 @@ bool stream_run::join_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t 
         resp.error_code = coordinator_shard(q.group_id) != m_shard ? err::not_coordinator : err::group_authorization_failed;
         resp.generation_id = -1;
         resp.member_id = q.member_id;
-        resp.protocol_name_null = true;
+        resp.protocol_name_null = v >= 7;
         respond(c, 11, v, corr, resp);
         return true;
     }
@@ -1504,7 +1508,7 @@ bool stream_run::delete_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
         d.error_message_null = true;
         const topic_meta* tm = !name.empty() ? m_topics.find(name) : m_topics.find(id);
         d.name = tm ? std::string_view(keep.emplace_back(tm->name)) : name;
-        d.name_null = d.name.empty();
+        d.name_null = d.name.empty() && v >= 6;
         d.topic_id = tm ? tm->id : id;
         std::string why;
         if (!tm)
@@ -2074,6 +2078,8 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
             return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
         }
         // scrypt costs tens of milliseconds, which the loop does not spend; a name nobody has costs the same.
+        if (!m_pool.enabled())
+            return refuse(err::sasl_authentication_failed, "PLAIN cannot be checked now; sign in with SCRAM");
         const std::string* hash = m_users.hash_of(m.user);
         auto matched = std::make_shared<bool>(false);
         std::weak_ptr<kconn> weak = c;

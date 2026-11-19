@@ -143,14 +143,14 @@ struct batch_view
     // Whether the CRC-32C over attributes to the end is the one the batch carries.
     bool crc_ok(const char* p) const
     {
-        return socketley::crc::crc32c(p + 21, size() - 21) == crc;
+        return socketley::crc::crc32c(p + 21, static_cast<size_t>(size() - 21)) == crc;
     }
 };
 
 // The CRC a batch must carry, after its fields past the CRC were changed in place.
 inline void reseal(char* p, uint32_t size)
 {
-    store_be32(p + 17, static_cast<int32_t>(socketley::crc::crc32c(p + 21, size - 21)));
+    store_be32(p + 17, static_cast<int32_t>(socketley::crc::crc32c(p + 21, static_cast<size_t>(size - 21))));
 }
 
 struct header_view

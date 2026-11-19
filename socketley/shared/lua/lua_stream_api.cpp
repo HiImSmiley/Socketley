@@ -11,7 +11,7 @@
 namespace
 {
 
-enum tag : int { produce = 0, read = 1, topics = 2 };
+enum tag : int { tag_produce = 0, tag_read = 1, tag_topics = 2 };
 
 constexpr const char* produce_usage =
     "usage: socketley.stream.produce(runtime, topic, value [, {key=, headers={name=value}}] [, callback])";
@@ -38,7 +38,7 @@ lua_stream_client::lua_stream_client(lua_context& ctx, runtime_instance& owner)
 
 void lua_stream_client::install(sol::state& lua, sol::table& sk)
 {
-    static constexpr function fns[] = {{"produce", produce}, {"read", read}, {"topics", topics}};
+    static constexpr function fns[] = {{"produce", tag_produce}, {"read", tag_read}, {"topics", tag_topics}};
     install_table(lua, sk, "stream", fns);
 }
 
@@ -50,14 +50,14 @@ lua_stream_client::mode lua_stream_client::begin(lua_State* L, int t)
     const int logical = has_cb ? nargs - 1 : nargs;
     std::string target;
     if (logical < 1 || lua_type(L, 1) != LUA_TSTRING || !bytes_at(L, 1, target) || target.empty())
-        return refuse(t == produce ? produce_usage : t == read ? read_usage : topics_usage);
-    if (t == topics)
+        return refuse(t == tag_produce ? produce_usage : t == tag_read ? read_usage : topics_usage);
+    if (t == tag_topics)
     {
         if (logical != 1)
             return refuse(topics_usage);
         return send(L, t, target, sm::command(sm::verb::topics));
     }
-    if (t == produce)
+    if (t == tag_produce)
     {
         std::string topic, value, key, headers;
         bool keyed = false;
@@ -140,7 +140,7 @@ int lua_stream_client::push_values(lua_State* L, int t, request_status st, std::
         lua_pushlstring(L, reply.data(), reply.size());
         return 2;
     }
-    if (t == produce)
+    if (t == tag_produce)
     {
         long long p = 0, off = 0;
         const std::string text(reply);
@@ -157,7 +157,7 @@ int lua_stream_client::push_values(lua_State* L, int t, request_status st, std::
         lua_setfield(L, -2, "offset");
         return 1;
     }
-    if (t == topics)
+    if (t == tag_topics)
     {
         // A line a topic: "<name> partitions=<n> ...".
         lua_newtable(L);

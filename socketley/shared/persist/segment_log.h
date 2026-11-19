@@ -191,6 +191,8 @@ public:
     std::unique_ptr<compaction> plan_compaction(int64_t now_ms, int64_t delete_retention_ms) const;
     // The cleaned segments swapped in for those that are still as the plan saw them; false when nothing was.
     bool apply_compaction(compaction& c, int64_t now_ms);
+    // Let go by a shard that no longer leads it: what waits is told no, what is queued is not written.
+    void abandon();
     // Every segment closed and its directory removed, for a deleted topic.
     void destroy();
     // A clean stop: the indexes of the active segment written.
