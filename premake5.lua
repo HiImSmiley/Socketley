@@ -3064,6 +3064,44 @@ project "test_dns"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Test: the resolver's core in shared/dns ───
+
+project "test_dns_core"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_dns_core.cpp",
+        "socketley/shared/dns/wire.cpp",
+        "socketley/shared/dns/message.cpp",
+        "socketley/shared/dns/special_use.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Test: the most frequent items in fixed memory ───
 
 project "test_top_k"

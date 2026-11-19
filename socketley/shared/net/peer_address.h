@@ -45,26 +45,29 @@ struct address_block
     address_scope scope;
     uint8_t       v4_at{0};   // embedded: the byte the IPv4 address begins at
     uint8_t       v4_xor{0};  // and what its bytes are xored with, as Teredo hides its client's
+    // A resolver answers the reverse zone of this block itself and never asks the internet (RFC 6303, 7793).
+    bool          reverse_here{false};
 };
 
 // The one table every "is this address public" question reads: webhooks, git hosts, --publish, --recursion lan and the
 // resolver's reverse zones. The first block that holds an address decides, so a narrower block comes before a wider.
 inline constexpr address_block special_blocks[] = {
-    {AF_INET, 8, {0}, address_scope::reserved},
-    {AF_INET, 8, {10}, address_scope::local},
-    {AF_INET, 10, {100, 64}, address_scope::shared},
-    {AF_INET, 8, {127}, address_scope::host},
-    {AF_INET, 16, {169, 254}, address_scope::local},
-    {AF_INET, 12, {172, 16}, address_scope::local},
+    {AF_INET, 8, {0}, address_scope::reserved, 0, 0, true},
+    {AF_INET, 8, {10}, address_scope::local, 0, 0, true},
+    {AF_INET, 10, {100, 64}, address_scope::shared, 0, 0, true},
+    {AF_INET, 8, {127}, address_scope::host, 0, 0, true},
+    {AF_INET, 16, {169, 254}, address_scope::local, 0, 0, true},
+    {AF_INET, 12, {172, 16}, address_scope::local, 0, 0, true},
     {AF_INET, 24, {192, 0, 0}, address_scope::reserved},
-    {AF_INET, 24, {192, 0, 2}, address_scope::reserved},
-    {AF_INET, 16, {192, 168}, address_scope::local},
+    {AF_INET, 24, {192, 0, 2}, address_scope::reserved, 0, 0, true},
+    {AF_INET, 16, {192, 168}, address_scope::local, 0, 0, true},
     {AF_INET, 15, {198, 18}, address_scope::reserved},
-    {AF_INET, 24, {198, 51, 100}, address_scope::reserved},
-    {AF_INET, 24, {203, 0, 113}, address_scope::reserved},
+    {AF_INET, 24, {198, 51, 100}, address_scope::reserved, 0, 0, true},
+    {AF_INET, 24, {203, 0, 113}, address_scope::reserved, 0, 0, true},
+    {AF_INET, 32, {255, 255, 255, 255}, address_scope::reserved, 0, 0, true},
     {AF_INET, 3, {224}, address_scope::reserved},
-    {AF_INET6, 128, {0}, address_scope::reserved},
-    {AF_INET6, 128, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, address_scope::host},
+    {AF_INET6, 128, {0}, address_scope::reserved, 0, 0, true},
+    {AF_INET6, 128, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, address_scope::host, 0, 0, true},
     {AF_INET6, 96, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff}, address_scope::embedded, 12},
     {AF_INET6, 96, {0}, address_scope::embedded, 12},
     {AF_INET6, 96, {0x00, 0x64, 0xff, 0x9b}, address_scope::embedded, 12},
@@ -73,12 +76,13 @@ inline constexpr address_block special_blocks[] = {
     {AF_INET6, 64, {0x01, 0x00}, address_scope::reserved},
     {AF_INET6, 32, {0x20, 0x01}, address_scope::embedded, 12, 0xff},
     {AF_INET6, 23, {0x20, 0x01}, address_scope::reserved},
-    {AF_INET6, 32, {0x20, 0x01, 0x0d, 0xb8}, address_scope::reserved},
+    {AF_INET6, 32, {0x20, 0x01, 0x0d, 0xb8}, address_scope::reserved, 0, 0, true},
     {AF_INET6, 16, {0x20, 0x02}, address_scope::embedded, 2},
     {AF_INET6, 20, {0x3f, 0xff}, address_scope::reserved},
     {AF_INET6, 16, {0x5f, 0x00}, address_scope::reserved},
+    {AF_INET6, 8, {0xfd}, address_scope::local, 0, 0, true},
     {AF_INET6, 7, {0xfc}, address_scope::local},
-    {AF_INET6, 10, {0xfe, 0x80}, address_scope::local},
+    {AF_INET6, 10, {0xfe, 0x80}, address_scope::local, 0, 0, true},
     {AF_INET6, 10, {0xfe, 0xc0}, address_scope::local},
     {AF_INET6, 8, {0xff}, address_scope::reserved},
 };
