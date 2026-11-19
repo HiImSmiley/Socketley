@@ -11,6 +11,7 @@
 //   5  a photo's first bytes (JPEG, TIFF, HEIF), and the same read as a HEIF's Exif item
 // and a first byte of 0xF8 or more (which the six above never took from the corpus) picks a bucket configuration:
 //      a LifecycleConfiguration (even byte) or a ReplicationConfiguration (odd)
+// and 0xF4 to 0xF7 what the disk holds: an object file's first bytes (0xF4, 0xF5) or a journal record (0xF6, 0xF7)
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -19,7 +20,9 @@
 //   * an ACL that parses encodes and decodes back to itself, and grants nothing a grantee it does not name;
 //   * a photo's facts are a time or a place on the globe, and a HEIF's boxes end however large they say they are;
 //   * a bucket configuration that parses is written as one that parses to the same text, a lifecycle rule names at
-//     most 10 tags, and neither is read in more than a second (PUT ?lifecycle runs on the storage's loop).
+//     most 10 tags, and neither is read in more than a second (PUT ?lifecycle runs on the storage's loop);
+//   * a header that decodes takes a tag slot and a rename slot written into it and decodes to what they say, its
+//     other fields carried, and a journal record that decodes encodes to one that decodes to itself.
 
 #include <chrono>
 
@@ -28,6 +31,7 @@
 #include "runtime/storage/exif.h"
 #include "runtime/storage/lifecycle.h"
 #include "runtime/storage/lz4_block.h"
+#include "runtime/storage/object_format.h"
 #include "runtime/storage/s3_acl.h"
 #include "runtime/storage/s3_federation.h"
 #include "runtime/storage/s3_replication.h"
@@ -222,6 +226,65 @@ void bucket_config(std::string_view in, bool replication)
                "a bucket configuration took more than a second to read");
 }
 
+void object_header(std::string_view in)
+{
+    const decoded_header d = decode_object_header(in);
+    if (d.status != header_status::ok)
+        return;
+    FUZZ_CHECK(d.meta_end <= d.header_len && d.header_len % object_header_align == 0,
+               "a header decoded with its fields past its length");
+    // A slot is written where the header's padding is, which the input holds up to its length or not at all.
+    std::string h(in.substr(0, std::min(in.size(), d.header_len)));
+    h.resize(std::max(h.size(), std::min<size_t>(d.header_len, object_header_align)), '\0');
+    uint64_t at = 0;
+    std::string slot = encode_tag_slot(d, std::string("t\0" "v\0", 4), at);
+    if (!slot.empty())
+    {
+        FUZZ_CHECK(at + slot.size() <= h.size(), "a tag slot written past the header's padding");
+        std::string t = h;
+        t.replace(at, slot.size(), slot);
+        const decoded_header e = decode_object_header(t);
+        FUZZ_CHECK(e.status == header_status::ok && tags_of(e.meta) == std::string("t\0" "v\0", 4),
+                   "a header did not read back the tags its slot was given");
+        FUZZ_CHECK(e.key == d.key && e.moved_from == d.moved_from && e.slot_kind == d.slot_kind &&
+                   e.slot_fields == d.slot_fields, "a tag slot lost the fields of the slot before it");
+    }
+    slot = encode_rename_slot(d, "renamed/key", d.key, at);
+    if (!slot.empty())
+    {
+        h.replace(at, slot.size(), slot);
+        const decoded_header e = decode_object_header(h);
+        FUZZ_CHECK(e.status == header_status::ok && e.key == "renamed/key" && e.moved_from == d.key &&
+                   e.slot_kind >= 4 && tags_of(e.meta) == tags_of(d.meta),
+                   "a header did not read back the key its rename slot gave it");
+    }
+}
+
+void journal_record(std::string_view in)
+{
+    const decoded_record d = decode_journal_record(in);
+    FUZZ_CHECK(d.consumed <= in.size(), "a record took more bytes than it was given");
+    if (d.status != record_status::ok)
+        return;
+    const auto encode = [](const journal_record& r)
+    {
+        std::string out;
+        switch (r.type)
+        {
+            case record_type::put:  encode_put_record(out, r.key, r.meta); break;
+            case record_type::vput: encode_version_record(out, r.key, r.meta); break;
+            case record_type::del:  encode_delete_record(out, r.key, r.mtime_ms); break;
+            case record_type::vdel: encode_version_drop_record(out, r.key, r.version_id); break;
+        }
+        return out;
+    };
+    // What it encodes to may be written another way than the input was, and then it stays that way.
+    const std::string out = encode(d.rec);
+    const decoded_record e = decode_journal_record(out);
+    FUZZ_CHECK(e.status == record_status::ok && e.consumed == out.size() && e.rec.type == d.rec.type &&
+               e.rec.key == d.rec.key && encode(e.rec) == out, "a journal record did not encode back to itself");
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -233,6 +296,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (data[0] >= 0xF8)
     {
         bucket_config(in, data[0] & 1);
+        return 0;
+    }
+    if (data[0] >= 0xF4)
+    {
+        if (data[0] < 0xF6)
+            object_header(in);
+        else
+            journal_record(in);
         return 0;
     }
     switch (data[0] % 6)

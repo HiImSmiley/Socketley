@@ -32,6 +32,8 @@ constexpr std::string_view slot_magic = std::string_view("SKLTAG\x01\x00", 8);
 constexpr std::string_view lock_slot_magic = std::string_view("SKLTAG\x02\x00", 8);
 // The same with the replication status after them.
 constexpr std::string_view repl_slot_magic = std::string_view("SKLTAG\x03\x00", 8);
+// SKLTAG\x04 and every later kind: the replication slot's payload, then fields an older reader carries unread.
+constexpr uint8_t          fields_slot_kind = 4;
 constexpr std::string_view part_list_magic = std::string_view("SKLPRT\x01\x00", 8);
 // A part list that carries each part's checksum after its number and size.
 constexpr std::string_view part_list_sums_magic = std::string_view("SKLPRT\x02\x00", 8);
@@ -1078,9 +1080,12 @@ decoded_header decode_object_header(std::string_view bytes)
     for (int i = 0; i < 2 && l.room; ++i)
     {
         const size_t off = l.off[i];
-        if (bytes.size() < off + slot_head ||
-            (bytes.substr(off, 8) != slot_magic && bytes.substr(off, 8) != lock_slot_magic &&
-             bytes.substr(off, 8) != repl_slot_magic))
+        if (bytes.size() < off + slot_head)
+            continue;
+        const std::string_view magic = bytes.substr(off, 8);
+        const uint8_t kind = magic.substr(0, 6) == slot_magic.substr(0, 6) && magic[7] == '\0'
+                                 ? static_cast<uint8_t>(magic[6]) : 0;
+        if (kind < 1)
             continue;
         uint64_t seq;
         uint32_t len, scrc;
@@ -1094,8 +1099,9 @@ decoded_header decode_object_header(std::string_view bytes)
         c          = crc::crc32c(payload.data(), payload.size(), c);
         if (c != scrc)
             continue;
-        const bool repl = bytes.substr(off, 8) == repl_slot_magic;
-        if (repl || bytes.substr(off, 8) == lock_slot_magic)
+        const bool repl = kind >= 3;
+        std::string_view fields;
+        if (kind >= 2)
         {
             reader r{payload};
             r.str();
@@ -1103,17 +1109,39 @@ decoded_header decode_object_header(std::string_view bytes)
             r.str();
             if (repl)
                 r.str();
-            if (!r.ok || !r.in.empty())
+            if (!r.ok || (kind < fields_slot_kind && !r.in.empty()))
+                continue;
+            // A field list that does not parse is a slot no writer made, as a bad checksum would be.
+            fields = r.in;
+            for (reader f{fields}; f.ok && !f.in.empty();)
+            {
+                f.raw(1);
+                f.str();
+                if (!f.ok)
+                    fields = {};
+            }
+            if (fields.size() != r.in.size())
                 continue;
         }
-        d.tag_slot  = static_cast<int8_t>(i);
-        d.tag_seq   = seq;
-        d.repl_slot = repl;
-        d.lock_slot = repl || bytes.substr(off, 8) == lock_slot_magic;
-        tags        = payload;
+        d.tag_slot    = static_cast<int8_t>(i);
+        d.tag_seq     = seq;
+        d.repl_slot   = repl;
+        d.lock_slot   = kind >= 2;
+        d.slot_kind   = kind >= fields_slot_kind ? kind : 0;
+        d.slot_fields = std::string(fields);
+        tags          = kind >= 2 ? payload.substr(0, payload.size() - fields.size()) : payload;
     }
     if (d.tag_slot < 0)
         return d;
+    for (reader f{d.slot_fields}; !f.in.empty();)
+    {
+        const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
+        const std::string_view v = f.str();
+        if (tag == static_cast<uint8_t>(slot_field::key) && !v.empty())
+            d.key.assign(v);
+        else if (tag == static_cast<uint8_t>(slot_field::moved_from))
+            d.moved_from.assign(v);
+    }
     if (!d.lock_slot)
     {
         set_tags_extra(d.meta, tags);
@@ -1133,13 +1161,19 @@ decoded_header decode_object_header(std::string_view bytes)
     return d;
 }
 
-std::string encode_tag_slot(const decoded_header& d, const object_meta& want, uint64_t& at)
+namespace
+{
+
+std::string slot_with(const decoded_header& d, const object_meta& want, uint8_t kind, std::string_view fields,
+                      uint64_t& at)
 {
     const slot_layout l = layout_of(d.meta_end, d.header_len);
-    if (d.status != header_status::ok || l.room == 0)
+    // A slot whose sequence is the last there is has no successor the decoder would take over it.
+    if (d.status != header_status::ok || l.room == 0 || d.tag_seq == UINT64_MAX)
         return {};
     // The tags alone while no lock was ever recorded, so a header no version of the lock touched reads as it did.
-    const bool repl = d.repl_slot || !replication_status_of(d.meta).empty() || !replication_status_of(want).empty();
+    const bool repl = kind >= fields_slot_kind || d.repl_slot || !replication_status_of(d.meta).empty() ||
+                      !replication_status_of(want).empty();
     const bool lock = repl || d.lock_slot || has_lock_extra(d.meta) || has_lock_extra(want);
     std::string payload;
     if (lock)
@@ -1156,9 +1190,12 @@ std::string encode_tag_slot(const decoded_header& d, const object_meta& want, ui
     }
     else
         payload = std::string(tags_of(want));
+    payload.append(fields);
     if (slot_head + payload.size() > l.room)
         return {};
     std::string s(repl ? repl_slot_magic : lock ? lock_slot_magic : slot_magic);
+    if (kind >= fields_slot_kind)
+        s[6] = static_cast<char>(kind);
     bytes::append64(s, d.tag_seq + 1);
     bytes::append32(s, static_cast<uint32_t>(payload.size()));
     uint32_t c = crc::crc32c(s.data(), s.size());
@@ -1167,6 +1204,36 @@ std::string encode_tag_slot(const decoded_header& d, const object_meta& want, ui
     s.append(payload);
     at = l.off[d.tag_slot == 0 ? 1 : 0];
     return s;
+}
+
+void put_field(std::string& out, uint8_t tag, std::string_view v)
+{
+    out.push_back(static_cast<char>(tag));
+    put_str(out, v);
+}
+
+}   // namespace
+
+std::string encode_tag_slot(const decoded_header& d, const object_meta& want, uint64_t& at)
+{
+    // A slot of fields stays one, of its own kind, with its fields as they were.
+    return slot_with(d, want, d.slot_kind, d.slot_fields, at);
+}
+
+std::string encode_rename_slot(const decoded_header& d, std::string_view key, std::string_view from, uint64_t& at)
+{
+    std::string fields;
+    put_field(fields, static_cast<uint8_t>(slot_field::key), key);
+    if (!from.empty())
+        put_field(fields, static_cast<uint8_t>(slot_field::moved_from), from);
+    for (reader f{d.slot_fields}; !f.in.empty();)
+    {
+        const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
+        const std::string_view v = f.str();
+        if (tag != static_cast<uint8_t>(slot_field::key) && tag != static_cast<uint8_t>(slot_field::moved_from))
+            put_field(fields, tag, v);
+    }
+    return slot_with(d, d.meta, std::max(d.slot_kind, fields_slot_kind), fields, at);
 }
 
 std::string encode_tag_slot(const decoded_header& d, std::string_view tags, uint64_t& at)

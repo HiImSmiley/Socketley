@@ -564,6 +564,111 @@ TEST_CASE("tag slots in a header's padding take changes in turn, and a torn one 
     CHECK(encode_tag_slot(decode_object_header(encode_object_header("key", fat)), "t", at).empty());
 }
 
+TEST_CASE("a rename slot gives the header its new key, and every later slot keeps it and fields it does not know")
+{
+    object_meta m;
+    m.size     = 5;
+    m.mtime_ms = 1700000000000;
+    m.md5      = md5_of("hello");
+    set_tags_extra(m, std::string("a\0" "1\0", 4));
+    std::string h = encode_object_header("old/name.txt", m);
+    decoded_header d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.slot_kind == 0);
+    CHECK(d.moved_from.empty());
+
+    uint64_t at = 0;
+    std::string slot = encode_rename_slot(d, "new/name.txt", "old/name.txt", at);
+    REQUIRE_FALSE(slot.empty());
+    CHECK(slot.substr(0, 8) == std::string_view("SKLTAG\x04\x00", 8));
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.key == "new/name.txt");
+    CHECK(d.moved_from == "old/name.txt");
+    CHECK(d.slot_kind == 4);
+    CHECK(d.meta == m);
+
+    // A tag change after it is a slot of the same kind: the key, the old name and the tags all hold.
+    slot = encode_tag_slot(d, std::string("b\0" "2\0", 4), at);
+    REQUIRE_FALSE(slot.empty());
+    CHECK(slot.substr(0, 8) == std::string_view("SKLTAG\x04\x00", 8));
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(d.key == "new/name.txt");
+    CHECK(d.moved_from == "old/name.txt");
+    CHECK(tags_of(d.meta) == std::string("b\0" "2\0", 4));
+
+    // The rename finished: the old name goes and the key stays.
+    slot = encode_rename_slot(d, "new/name.txt", {}, at);
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(d.key == "new/name.txt");
+    CHECK(d.moved_from.empty());
+    // Torn, the slot before is the truth again, the rename still in flight.
+    h[at + 30] ^= 0x01;
+    d = decode_object_header(h);
+    CHECK(d.key == "new/name.txt");
+    CHECK(d.moved_from == "old/name.txt");
+
+    // A later kind with a field this version does not know: read for what it knows, and written back whole.
+    std::string later = h;
+    {
+        decoded_header base = decode_object_header(encode_object_header("k", m));
+        std::string fields;
+        fields.push_back(1);
+        fields.append(std::string("\x05\0\0\0", 4)).append("k-new");
+        fields.push_back(9);
+        fields.append(std::string("\x03\0\0\0", 4)).append("xyz");
+        base.slot_fields = fields;
+        base.slot_kind   = 7;
+        later = encode_object_header("k", m);
+        slot  = encode_tag_slot(base, std::string("c\0" "3\0", 4), at);
+        REQUIRE_FALSE(slot.empty());
+        CHECK(slot[6] == 7);
+        later.replace(at, slot.size(), slot);
+    }
+    d = decode_object_header(later);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.slot_kind == 7);
+    CHECK(d.key == "k-new");
+    CHECK(tags_of(d.meta) == std::string("c\0" "3\0", 4));
+    slot = encode_tag_slot(d, std::string("e\0" "5\0", 4), at);
+    later.replace(at, slot.size(), slot);
+    d = decode_object_header(later);
+    CHECK(d.slot_kind == 7);
+    CHECK(d.key == "k-new");
+    CHECK(d.slot_fields.find("xyz") != std::string::npos);
+    // A rename of it keeps the unknown field too.
+    slot = encode_rename_slot(d, "k-newer", {}, at);
+    later.replace(at, slot.size(), slot);
+    d = decode_object_header(later);
+    CHECK(d.key == "k-newer");
+    CHECK(d.slot_kind == 7);
+    CHECK(d.slot_fields.find("xyz") != std::string::npos);
+
+    // A field list cut short is no slot at all, and the one before it holds.
+    std::string bad = later;
+    {
+        decoded_header base = decode_object_header(encode_object_header("k", m));
+        base.slot_kind   = 4;
+        base.slot_fields = std::string("\x01\x09\0\0\0abc", 8);
+        bad = encode_object_header("k", m);
+        slot = encode_tag_slot(base, std::string_view{}, at);
+        REQUIRE_FALSE(slot.empty());
+        bad.replace(at, slot.size(), slot);
+    }
+    d = decode_object_header(bad);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.tag_slot == -1);
+    CHECK(d.key == "k");
+
+    // No room for the slot, no rename slot.
+    object_meta fat = m;
+    fat.extra.emplace_back("x-amz-meta-big", std::string(3500, 'm'));
+    CHECK(encode_rename_slot(decode_object_header(encode_object_header("key", fat)), "other", "key", at).empty());
+}
+
 TEST_CASE("a tag change keeps the object's bytes, ETag and time, and its file alone brings it back after a crash")
 {
     tmpdir d;

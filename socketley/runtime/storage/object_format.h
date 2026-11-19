@@ -579,7 +579,16 @@ struct decoded_header
     bool          lock_slot{false};
     // And the replication status, as only one written for a version with a status does.
     bool          repl_slot{false};
+    // The kind byte of a slot of fields (SKLTAG\x04 and after), 0 for an older one, and its fields after the
+    // replication status, each `u8 tag | u32 len | bytes`, kept whole for a writer that knows none of them.
+    uint8_t       slot_kind{0};
+    std::string   slot_fields;
+    // The key the file had before a rename, while the file may still be at that key's path; `key` is the new one.
+    std::string   moved_from;
 };
+
+// The fields of a slot of fields this version knows; any other tag is carried as it is.
+enum class slot_field : uint8_t { key = 1, moved_from = 2 };
 
 // Tags, a retention, a legal hold and a replication status changed after an object was written go
 // into one of two slots in the padding of its header's first 4 KiB, whole
@@ -592,6 +601,9 @@ decoded_header decode_object_header(std::string_view bytes);
 std::string encode_tag_slot(const decoded_header& d, const object_meta& want, uint64_t& at);
 // The same for a change of the tags alone.
 std::string encode_tag_slot(const decoded_header& d, std::string_view tags, uint64_t& at);
+// The slot that renames the object `d` decoded to `key`, from `from` while the file is still at that key's path
+// (empty once it is not), keeping its tags, lock, replication status and other fields; empty when there is no room.
+std::string encode_rename_slot(const decoded_header& d, std::string_view key, std::string_view from, uint64_t& at);
 
 // ─── The index journal ──────────────────────────────────────────────────────
 inline constexpr std::string_view journal_magic = std::string_view("SKLIDX\x01\x00", 8);
