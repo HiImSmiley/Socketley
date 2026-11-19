@@ -5,7 +5,8 @@
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a user having the storage fetch a repository from this machine or its network into a library of theirs,
-#     by an address, by a name that resolves to one, over git:// or over http://
+#     by an address, by a name that resolves to one, over git:// or over http://, or by an IPv6 address that
+#     carries a private IPv4 one (NAT64, 6to4, Teredo)
 #   * the refusal not said where the page shows it, or a run that fails for another reason passing for it
 #   * the operator's own git-sync, which names no such bound, no longer fetching from this machine
 set -uo pipefail
@@ -92,6 +93,12 @@ expect "over http:// it is refused before anything is asked of the host" "$rc" 2
 has "for the same reason" "$out" "private network"
 out=$(run "git://[::1]:$GP/demo.git" oversix --public-only 2>&1); rc=$?
 expect "and so is this machine's IPv6 address" "$rc" 2
+# An IPv6 address that carries 127.0.0.1 or 169.254.169.254 is that address: NAT64, 6to4, Teredo (N64).
+for six in "64:ff9b::7f00:1" "64:ff9b::a9fe:a9fe" "2002:7f00:1::1" "2001:0:4136:e378:8000:63bf:80ff:fffe"; do
+    out=$(run "git://[$six]:$GP/demo.git" "carried" --public-only 2>&1); rc=$?
+    expect "[$six], which carries a private IPv4 address, is refused" "$rc" 2
+    has "and named private" "$out" "private network"
+done
 # The operator's own run names no such bound, and fetches from where the operator says.
 run "git://127.0.0.1:$GP/demo.git" byhand >/dev/null 2>&1
 expect "git-sync run by hand still fetches from this machine" "$(s3 "http://127.0.0.1:$ST/hand/byhand/README.md")" "internal only"
