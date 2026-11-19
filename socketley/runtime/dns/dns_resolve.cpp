@@ -1,0 +1,911 @@
+#include "dns_resolve.h"
+#include "dns_instance.h"
+
+#include "../../shared/dns/special_use.h"
+#include "../../shared/dns/wire.h"
+#include "../../shared/ipc/memfd_region.h"
+#include "../../shared/net/dns_feed.h"
+#include "../../shared/net/endpoint.h"
+#include "../../shared/net/peer_address.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/settings.h"
+#include "../../shared/util/text_list.h"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <charconv>
+#include <cstring>
+#include <poll.h>
+#include <sstream>
+#include <unistd.h>
+
+namespace socketley::dns
+{
+
+namespace
+{
+
+constexpr uint32_t blocked_ttl = 10;
+constexpr uint32_t local_ttl = 300;
+
+std::string_view trim(std::string_view s)
+{
+    while (!s.empty() && s.front() == ' ')
+        s.remove_prefix(1);
+    while (!s.empty() && s.back() == ' ')
+        s.remove_suffix(1);
+    return s;
+}
+
+// host:port, [v6]:port or a bare address, `port` when none is given; literal addresses only, since a forwarder named
+// by a name would need a resolver to be found.
+bool parse_address(std::string_view s, uint16_t port, server& out)
+{
+    std::string host(s);
+    if (!s.empty() && s.front() == '[')
+    {
+        const size_t close = s.find(']');
+        if (close == std::string_view::npos)
+            return false;
+        host = std::string(s.substr(1, close - 1));
+        std::string_view rest = s.substr(close + 1);
+        if (!rest.empty())
+        {
+            if (rest.front() != ':')
+                return false;
+            rest.remove_prefix(1);
+            const auto [e, ec] = std::from_chars(rest.data(), rest.data() + rest.size(), port);
+            if (ec != std::errc{} || e != rest.data() + rest.size() || port == 0)
+                return false;
+        }
+    }
+    else if (std::count(s.begin(), s.end(), ':') == 1)
+    {
+        const size_t colon = s.find(':');
+        host = std::string(s.substr(0, colon));
+        const std::string_view p = s.substr(colon + 1);
+        const auto [e, ec] = std::from_chars(p.data(), p.data() + p.size(), port);
+        if (ec != std::errc{} || e != p.data() + p.size() || port == 0)
+            return false;
+    }
+    endpoint e;
+    if (!literal_endpoint(host, port, e))
+        return false;
+    out.addr = e.addr;
+    out.len = e.len;
+    return true;
+}
+
+}   // namespace
+
+bool recursion_access::admits(const sockaddr_storage& peer) const
+{
+    if (local && is_loopback(peer))
+        return true;
+    if (lan)
+    {
+        const address_scope s = scope_of(reinterpret_cast<const sockaddr*>(&peer));
+        if (s == address_scope::host || s == address_scope::local || s == address_scope::shared)
+            return true;
+    }
+    return ip_block::any_contains(blocks, reinterpret_cast<const sockaddr*>(&peer));
+}
+
+bool parse_recursion(std::string_view text, recursion_access& out, std::string& why)
+{
+    out = recursion_access{};
+    for (std::string_view rest = text; !rest.empty();)
+    {
+        const std::string_view item = trim(take_item(rest));
+        if (item.empty())
+            continue;
+        if (item == "local")
+        {
+            out.local = true;
+            continue;
+        }
+        if (item == "lan")
+        {
+            out.local = out.lan = true;
+            continue;
+        }
+        if (item == "mesh")
+        {
+            why = "--recursion mesh needs a mesh runtime, which this machine does not have yet";
+            return false;
+        }
+        ip_block b;
+        if (item == "all" || item == "any" || item == "*" || !ip_block::parse(item, b))
+        {
+            why = "--recursion requires local, lan, or addresses and blocks such as 192.168.1.0/24, not '" +
+                  std::string(item) + "'";
+            return false;
+        }
+        // A block wider than this answers strangers: a resolver open to the internet is a weapon against others.
+        if ((b.family == AF_INET && b.bits < 8) || (b.family == AF_INET6 && b.bits < 16))
+        {
+            why = "--recursion refuses '" + std::string(item) +
+                  "': a block wider than /8 (IPv4) or /16 (IPv6) opens the resolver to the internet, and an open "
+                  "resolver answers forged sources; name the networks that use it";
+            return false;
+        }
+        out.blocks.push_back(b);
+    }
+    if (!out.any())
+    {
+        why = "--recursion requires local, lan, or addresses and blocks such as 192.168.1.0/24";
+        return false;
+    }
+    return true;
+}
+
+bool parse_forward(std::string_view text, uint16_t default_port, std::vector<forward_rule>& out, std::string& why)
+{
+    out.clear();
+    std::string zone(1, '\0');
+    for (std::string_view rest = text; !rest.empty();)
+    {
+        std::string_view item = trim(take_item(rest));
+        if (item.empty())
+            continue;
+        if (const size_t eq = item.find('='); eq != std::string_view::npos)
+        {
+            const std::string_view z = trim(item.substr(0, eq));
+            std::string w;
+            const std::string zt = z.empty() || z.back() == '.' ? std::string(z) : std::string(z) + ".";
+            if (z.empty() || !name_from_text(zt, {}, w))
+            {
+                why = "--forward: '" + std::string(z) + "' is not a zone's name";
+                return false;
+            }
+            zone = w;
+            item = trim(item.substr(eq + 1));
+        }
+        bool recursive = true;
+        if (item.starts_with("ns://"))
+        {
+            recursive = false;
+            item.remove_prefix(5);
+        }
+        else if (item.starts_with("tls://") || item.starts_with("https://") || item.starts_with("quic://") ||
+                 item.starts_with("h3://"))
+        {
+            why = "--forward: '" + std::string(item) +
+                  "' is an encrypted target, which this build does not carry yet; give host[:port] or ns://host[:port]";
+            return false;
+        }
+        server s;
+        if (!parse_address(item, default_port, s))
+        {
+            why = "--forward requires [zone=]host[:port] or ns://host[:port] with an address, not '" +
+                  std::string(item) + "'";
+            return false;
+        }
+        auto it = std::find_if(out.begin(), out.end(),
+                               [&](const forward_rule& f) { return f.zone == zone && f.recursive == recursive; });
+        if (it == out.end())
+        {
+            out.push_back(forward_rule{zone, {}, recursive});
+            it = out.end() - 1;
+        }
+        it->to.push_back(s);
+    }
+    if (out.empty())
+    {
+        why = "--forward requires [zone=]host[:port], comma-separated";
+        return false;
+    }
+    return true;
+}
+
+bool parse_block_answer(std::string_view text, block_answer& out)
+{
+    out = block_answer{};
+    if (text.empty() || text == "null")
+        return true;
+    if (text == "nxdomain")
+        out.what = block_answer::kind::nxdomain;
+    else if (text == "nodata")
+        out.what = block_answer::kind::nodata;
+    else if (text == "refused")
+        out.what = block_answer::kind::refused;
+    else
+    {
+        const std::string t(text);
+        if (::inet_pton(AF_INET, t.c_str(), out.addr) == 1)
+            out.family = AF_INET;
+        else if (::inet_pton(AF_INET6, t.c_str(), out.addr) == 1)
+            out.family = AF_INET6;
+        else
+            return false;
+        out.what = block_answer::kind::address;
+    }
+    return true;
+}
+
+struct resolve_role::exchange
+{
+    uint64_t ticket{0};
+    int fd{-1};
+    bool tcp{false};
+    bool cancelled{false};
+    bool connected{false};
+    io_request req{};
+    msghdr msg{};
+    iovec iov{};
+    std::string out;
+    std::vector<uint8_t> in;
+    size_t got{0};
+    uint8_t buf[4096];
+};
+
+resolve_role::resolve_role(dns_instance& owner, event_loop& loop, io_handler* handler)
+    : m_owner(owner), m_loop(loop), m_handler(handler)
+{
+}
+
+resolve_role::~resolve_role()
+{
+    // The resolver first: it lets go of the exchanges it still holds, which must be there to be let go of.
+    m_resolver.reset();
+    if (m_build && m_build->th.joinable())
+        m_build->th.join();
+    if (m_cache_base)
+        ::munmap(m_cache_base, m_cache_len);
+    if (m_cache_fd >= 0)
+        ::close(m_cache_fd);
+}
+
+int64_t resolve_role::now_ms() const
+{
+    return rate_clock_ms();
+}
+
+bool resolve_role::start(std::string& why)
+{
+    if (!m_owner.get_recursion().empty() && !parse_recursion(m_owner.get_recursion(), m_access, why))
+        return false;
+    // A forwarder alone answers this machine: --recursion says who else.
+    if (m_owner.get_recursion().empty())
+        m_access.local = true;
+    if (!parse_block_answer(m_owner.get_block_answer(), m_block))
+    {
+        why = "--block-answer requires null, nxdomain, nodata, refused or an address";
+        return false;
+    }
+
+    resolver_options o;
+    const uint16_t port = settings::number<uint16_t>("SOCKETLEY_DNS_UPSTREAM_PORT").value_or(53);
+    o.port = port;
+    if (!m_owner.get_forward().empty() && !parse_forward(m_owner.get_forward(), 53, o.forwards, why))
+        return false;
+    // The zones the machine's other dns runtimes serve are asked of them directly, as their authority, never
+    // through the root; this runtime's own are answered before the resolver is asked at all.
+    for (const auto& z : dns_feed::read_zones())
+    {
+        std::string w;
+        server s;
+        if (z.runtime == m_owner.get_name() || z.address.empty() || !name_from_text(z.origin, {}, w) ||
+            !parse_address(z.address, 53, s))
+            continue;
+        const bool given = std::any_of(o.forwards.begin(), o.forwards.end(),
+                                       [&](const forward_rule& f) { return f.zone == w; });
+        if (!given)
+            o.forwards.push_back(forward_rule{w, {s}, false});
+    }
+    if (const char* hints = settings::text("SOCKETLEY_DNS_ROOT_HINTS"))
+    {
+        for (std::string_view rest = hints; !rest.empty();)
+        {
+            const std::string_view item = trim(take_item(rest));
+            server s;
+            if (!item.empty() && parse_address(item, port, s))
+                o.root.push_back(s);
+        }
+        if (o.root.empty())
+        {
+            why = std::string("SOCKETLEY_DNS_ROOT_HINTS names no address: '") + hints + "'";
+            return false;
+        }
+    }
+    else
+        o.root = resolver::root_hints(port);
+
+    // This shard's own cache, a region the size --maxmemory gives each shard's share of.
+    const uint32_t shards = std::max<uint32_t>(m_owner.get_shards(), 1);
+    m_cache_len = cache::region_size(std::max<size_t>(m_owner.get_max_memory() / shards, 1u << 20));
+    if (!memfd_region::create("socketley-dns-cache", m_cache_len, m_cache_fd, m_cache_base) ||
+        !cache::format(m_cache_base, m_cache_len) || !m_cache.attach(m_cache_base, m_cache_len, 0))
+    {
+        why = "the resolver's cache of " + std::to_string(m_cache_len >> 20) + " MiB could not be made";
+        return false;
+    }
+    m_resolver = std::make_unique<resolver>(*this, &m_cache, std::move(o));
+    m_rate = m_owner.get_rate_limit() > 0 ? std::max(1.0, m_owner.get_rate_limit() / shards) : 0;
+    load_lists();
+    return true;
+}
+
+void resolve_role::stop()
+{
+    m_stopped = true;
+    for (auto& [ticket, x] : m_exchanges)
+        if (!x->cancelled)
+        {
+            x->cancelled = true;
+            if (!m_loop.submit_cancel_request(&x->req)) {}
+        }
+    if (m_timer_armed && !m_loop.submit_timeout_remove(&m_timer)) {}
+}
+
+void resolve_role::load_lists()
+{
+    const std::string blocks(m_owner.get_blocklist()), allows(m_owner.get_allowlist());
+    if (blocks.empty() && allows.empty())
+        return;
+    m_list_names.clear();
+    std::vector<std::pair<std::string, bool>> sources;
+    for (std::string_view rest = blocks; !rest.empty();)
+        if (const std::string_view item = trim(take_item(rest)); !item.empty())
+            sources.emplace_back(std::string(item), false);
+    for (std::string_view rest = allows; !rest.empty();)
+        if (const std::string_view item = trim(take_item(rest)); !item.empty())
+            sources.emplace_back(std::string(item), true);
+    for (const auto& [src, allow] : sources)
+        m_list_names.push_back(src);
+    m_build = std::make_unique<list_build>();
+    list_build* b = m_build.get();
+    // Read and compiled off the loop: a million rules take a second, which no query should wait for.
+    b->th = std::thread([b, sources] {
+        filter_builder fb;
+        for (size_t i = 0; i < sources.size(); ++i)
+        {
+            std::string text;
+            if (!socketley::read_file(sources[i].first, text, socketley::read_options{false, size_t(256) << 20, false}))
+            {
+                b->why += sources[i].first + " could not be read; ";
+                continue;
+            }
+            filter_builder::counts c;
+            if (!fb.add_list(static_cast<uint16_t>(i), text, sources[i].second, c))
+                b->why += sources[i].first + " holds more rules than a resolver takes; ";
+        }
+        b->image = fb.build();
+        b->rules = fb.size();
+        b->done.store(true, std::memory_order_release);
+    });
+}
+
+void resolve_role::tick()
+{
+    if (m_build && m_build->done.load(std::memory_order_acquire))
+    {
+        m_build->th.join();
+        if (!m_build->why.empty())
+            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + m_build->why).c_str());
+        if (!m_build->image.empty())
+        {
+            m_image = std::move(m_build->image);
+            if (!m_filter.attach(m_image))
+                LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the lists' image did not read back").c_str());
+            else
+                LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(m_filter.rules()) +
+                          " rules from " + std::to_string(m_list_names.size()) + " lists").c_str());
+        }
+        m_build.reset();
+    }
+}
+
+// ─── Answers made here ──────────────────────────────────────────────────────
+
+void resolve_role::finish_header(const query_view& q, uint8_t* out, uint8_t rcode, bool ad) const
+{
+    out[2] = static_cast<uint8_t>(0x80 | (q.rd ? 0x01 : 0));
+    // AD only to a client that says it understands it (RFC 6840 5.7).
+    out[3] = static_cast<uint8_t>(0x80 | (ad && (q.ad || q.do_bit) ? 0x20 : 0) | (q.cd ? 0x10 : 0) | (rcode & 0x0F));
+    wr16(out + 4, 1);
+}
+
+size_t resolve_role::finish_answer(const query_view& q, uint8_t* out, size_t n, size_t cap, bool tcp,
+                                   uint16_t ede_code, std::string_view ede_text) const
+{
+    const size_t limit = std::min(cap, tcp ? size_t(max_message) : q.edns ? std::min<size_t>(q.udp_size, udp_payload) : 512);
+    writer w(out, limit);
+    w.resume(n);
+    wr16(out + 10, 0);
+    opt_out o;
+    o.do_bit = q.do_bit;
+    o.ede_code = ede_code;
+    o.ede_text = ede_text;
+    if (n <= limit && (!q.edns || write_opt(w, o)))
+        return q.edns ? w.size() : n;
+    // Too large for its transport: the header and question alone, truncated, so the client asks over TCP.
+    out[2] = static_cast<uint8_t>(out[2] | 0x02);
+    wr16(out + 6, 0);
+    wr16(out + 8, 0);
+    w.resume(q.question_end);
+    if (q.edns)
+    {
+        o.ede_text = {};
+        if (!write_opt(w, o))
+            return q.question_end;
+    }
+    return w.size();
+}
+
+size_t resolve_role::compose(const query_view& q, const uint8_t* query, const resolution& r, uint8_t* out,
+                             size_t cap, bool tcp, uint16_t ede_code, std::string_view ede_text) const
+{
+    std::memcpy(out, query, q.question_end);
+    finish_header(q, out, r.rcode, r.ad);
+    size_t n = q.question_end;
+    if (n + r.sections.size() <= cap)
+    {
+        std::memcpy(out + n, r.sections.data(), r.sections.size());
+        n += r.sections.size();
+        wr16(out + 6, r.an);
+        wr16(out + 8, r.ns);
+    }
+    else
+    {
+        wr16(out + 6, 0);
+        wr16(out + 8, 0);
+    }
+    return finish_answer(q, out, n, cap, tcp, ede_code != ede::none ? ede_code : r.ede,
+                         ede_code != ede::none ? ede_text : std::string_view(r.ede_text));
+}
+
+size_t resolve_role::local_answer(const query_view& q, const uint8_t* query, uint8_t rcode, uint16_t type,
+                                  const uint8_t* rd, uint16_t rdlen, uint32_t ttl, uint16_t ede_code,
+                                  std::string_view ede_text, uint8_t* out, size_t cap, bool tcp) const
+{
+    std::memcpy(out, query, q.question_end);
+    finish_header(q, out, rcode, false);
+    size_t n = q.question_end;
+    wr16(out + 6, 0);
+    wr16(out + 8, 0);
+    if (rd && n + 12 + rdlen <= cap)
+    {
+        // The owner is the question's name, by a pointer to it.
+        wr16(out + n, 0xC00C);
+        wr16(out + n + 2, type);
+        wr16(out + n + 4, rclass::IN);
+        wr32(out + n + 6, ttl);
+        wr16(out + n + 10, rdlen);
+        std::memcpy(out + n + 12, rd, rdlen);
+        n += 12 + rdlen;
+        wr16(out + 6, 1);
+    }
+    return finish_answer(q, out, n, cap, tcp, ede_code, ede_text);
+}
+
+size_t resolve_role::blocked_answer(const query_view& q, const uint8_t* query, const filter_view::verdict& v,
+                                    uint8_t* out, size_t cap, bool tcp) const
+{
+    char why[160];
+    const std::string list = v.list < m_list_names.size() ? m_list_names[v.list] : std::string("a list");
+    const int len = std::snprintf(why, sizeof why, "blocked by %s line %u", list.c_str(), v.line);
+    const std::string_view text(why, len > 0 ? std::min<size_t>(static_cast<size_t>(len), sizeof why - 1) : 0);
+    static constexpr uint8_t zeros[16]{};
+    switch (m_block.what)
+    {
+        case block_answer::kind::nxdomain:
+            return local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
+        case block_answer::kind::nodata:
+            return local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
+        case block_answer::kind::refused:
+            return local_answer(q, query, rcode::REFUSED, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
+        case block_answer::kind::address:
+            if ((q.qtype == type::A && m_block.family == AF_INET) || (q.qtype == type::AAAA && m_block.family == AF_INET6))
+                return local_answer(q, query, rcode::NOERROR, q.qtype, m_block.addr, q.qtype == type::A ? 4 : 16,
+                                    blocked_ttl, ede::blocked, text, out, cap, tcp);
+            return local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
+        case block_answer::kind::null:
+        default:
+            // 0.0.0.0 and ::, which a client fails to reach at once (Pi-hole's default).
+            if (q.qtype == type::A || q.qtype == type::AAAA)
+                return local_answer(q, query, rcode::NOERROR, q.qtype, zeros, q.qtype == type::A ? 4 : 16, blocked_ttl,
+                                    ede::blocked, text, out, cap, tcp);
+            return local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
+    }
+}
+
+size_t resolve_role::from_cache(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp,
+                                bool stale)
+{
+    std::memcpy(out, query, q.question_end);
+    cache::hit_info info;
+    const size_t n = m_cache.lookup(cache::key{q.name(), q.qtype}, out, q.question_end, cap, cache::now(), info, stale);
+    if (n == 0)
+        return 0;
+    finish_header(q, out, info.rcode, info.ad);
+    if (info.prefetch)
+        prefetch(q);
+    if (info.how == cache::found::stale)
+    {
+        ++m_c.stale;
+        return finish_answer(q, out, n, cap, tcp, info.rcode == rcode::NXDOMAIN ? ede::stale_nxdomain : ede::stale_answer,
+                             {});
+    }
+    return finish_answer(q, out, n, cap, tcp, ede::none, {});
+}
+
+void resolve_role::prefetch(const query_view& q)
+{
+    ++m_c.prefetch;
+    m_resolver->resolve(q.name(), q.qtype, [](const resolution&) {}, now_ms());
+    arm_timer();
+}
+
+resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, const sockaddr_storage& peer, bool tcp,
+                                          uint8_t* out, size_t cap, size_t& n)
+{
+    query_view q;
+    const query_verdict v = read_query(query, len, q);
+    if (v == query_verdict::drop)
+        return outcome::dropped;
+    ++m_c.queries;
+    if (v != query_verdict::ok)
+    {
+        // A refusal with the header and, where it was read, the question.
+        const size_t keep = q.question_end ? q.question_end : header_len;
+        std::memcpy(out, query, keep);
+        q.question_end = keep;
+        finish_header(q, out, v == query_verdict::notimp ? rcode::NOTIMP : rcode::FORMERR, false);
+        if (keep == header_len)
+            wr16(out + 4, 0);
+        wr16(out + 6, 0);
+        wr16(out + 8, 0);
+        wr16(out + 10, 0);
+        if (v == query_verdict::badvers)
+        {
+            // BADVERS is 16: 0 in the header, 1 in the OPT's upper bits (RFC 6891 6.1.3).
+            out[3] = static_cast<uint8_t>(out[3] & 0xF0);
+            writer w(out, cap);
+            w.resume(keep);
+            opt_out o;
+            o.ext_rcode = 1;
+            n = write_opt(w, o) ? w.size() : keep;
+        }
+        else
+            n = keep;
+        return outcome::answered;
+    }
+    if (q.qclass != rclass::IN)
+    {
+        n = local_answer(q, query, rcode::REFUSED, 0, nullptr, 0, 0, ede::not_supported, {}, out, cap, tcp);
+        ++m_c.refused;
+        return outcome::answered;
+    }
+    if (m_rate > 0 && !m_rates.take(client_key::of(peer), m_rate, m_rate, now_ms()))
+    {
+        ++m_c.rate_limited;
+        // Over UDP the surplus is dropped, since an answer to a forged source is what a limit stops; over TCP a
+        // silent drop would leave the client hanging, so it is told.
+        if (!tcp)
+            return outcome::dropped;
+        n = local_answer(q, query, rcode::REFUSED, 0, nullptr, 0, 0, ede::prohibited, "rate limited", out, cap, tcp);
+        return outcome::answered;
+    }
+    m_top_names.add(q.name());
+
+    // Names answered here and never asked about.
+    std::string_view zone;
+    switch (classify_special(q.name(), &zone))
+    {
+        case special_name::localhost:
+        {
+            ++m_c.local;
+            static constexpr uint8_t v4[4] = {127, 0, 0, 1};
+            static constexpr uint8_t v6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+            if (q.qtype == type::A)
+                n = local_answer(q, query, rcode::NOERROR, type::A, v4, 4, local_ttl, ede::none, {}, out, cap, tcp);
+            else if (q.qtype == type::AAAA)
+                n = local_answer(q, query, rcode::NOERROR, type::AAAA, v6, 16, local_ttl, ede::none, {}, out, cap, tcp);
+            else
+                n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+            return outcome::answered;
+        }
+        case special_name::no_such:
+            ++m_c.local;
+            // A zone's own apex exists, if empty; every name below it does not.
+            n = local_answer(q, query, q.name() == zone ? rcode::NOERROR : rcode::NXDOMAIN, 0, nullptr, 0, 0,
+                             ede::none, {}, out, cap, tcp);
+            return outcome::answered;
+        case special_name::resolver:
+            ++m_c.local;
+            n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+            return outcome::answered;
+        case special_name::none:
+            break;
+    }
+    if (m_filter.attached())
+    {
+        // Mozilla's signal that this network filters, so Firefox does not turn DNS over HTTPS on by itself.
+        if (q.name() == use_application_dns)
+        {
+            ++m_c.local;
+            n = local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+            return outcome::answered;
+        }
+        const filter_view::verdict fv = m_filter.check(q.name());
+        if (fv.what == filter_view::verdict_kind::blocked)
+        {
+            ++m_c.blocked;
+            m_top_blocked.add(q.name());
+            n = blocked_answer(q, query, fv, out, cap, tcp);
+            return outcome::answered;
+        }
+    }
+    if (const size_t got = from_cache(q, query, out, cap, tcp, false); got)
+    {
+        ++m_c.hits;
+        n = got;
+        // A chain cached before a list named its target is blocked as the name asked, as on the way in.
+        if (m_filter.attached() && rd16(out + 6) > 1)
+        {
+            record_reader rr(out, got);
+            record_view r;
+            std::string target;
+            while (rr.next(r) && r.section == 0)
+                if (r.type == type::CNAME && expand_rdata(out, got, r.type, r.rdata_at, r.rdlen, target))
+                    if (const auto fv = m_filter.check(target); fv.what == filter_view::verdict_kind::blocked)
+                    {
+                        ++m_c.blocked;
+                        n = blocked_answer(q, query, fv, out, cap, tcp);
+                        break;
+                    }
+        }
+        return outcome::answered;
+    }
+    ++m_c.misses;
+    return outcome::miss;
+}
+
+void resolve_role::resolve(const uint8_t* query, size_t len, bool tcp, later_fn later)
+{
+    query_view q;
+    if (read_query(query, len, q) != query_verdict::ok)
+        return;
+    // The question kept for the answer, and the client's view of it.
+    std::string kept(reinterpret_cast<const char*>(query), q.question_end);
+    m_resolver->resolve(
+        q.name(), q.qtype,
+        [this, q, kept = std::move(kept), tcp, later = std::move(later)](const resolution& r) {
+            if (m_stopped)
+                return;
+            std::vector<uint8_t> buf(tcp ? max_message : 4096);
+            const auto* qb = reinterpret_cast<const uint8_t*>(kept.data());
+            size_t len = 0;
+            // A name the chain led through that a list blocks is blocked as the name asked (CNAME cloaking).
+            if (m_filter.attached())
+                for (const std::string& name : r.chain)
+                    if (const auto fv = m_filter.check(name); fv.what == filter_view::verdict_kind::blocked)
+                    {
+                        ++m_c.blocked;
+                        len = blocked_answer(q, qb, fv, buf.data(), buf.size(), tcp);
+                        later(buf.data(), len);
+                        return;
+                    }
+            if (r.rcode == rcode::SERVFAIL)
+            {
+                ++m_c.servfail;
+                // An expired answer is better than none when no server answers (RFC 8767).
+                if ((len = from_cache(q, qb, buf.data(), buf.size(), tcp, true)) != 0)
+                {
+                    later(buf.data(), len);
+                    return;
+                }
+            }
+            len = compose(q, qb, r, buf.data(), buf.size(), tcp);
+            later(buf.data(), len);
+        },
+        now_ms());
+    arm_timer();
+}
+
+// ─── Upstream questions over the ring ───────────────────────────────────────
+
+void resolve_role::arm_timer()
+{
+    if (m_timer_armed || m_stopped || !m_resolver || m_resolver->busy() == 0)
+        return;
+    m_timer = io_request{};
+    m_timer.owner = m_handler;
+    m_timer.type = op_timeout;
+    m_timer_armed = m_loop.submit_timeout(&m_timer_ts, &m_timer);
+    if (m_timer_armed)
+        m_requests[&m_timer] = 0;
+}
+
+bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp)
+{
+    if (m_stopped)
+        return false;
+    auto x = std::make_unique_for_overwrite<exchange>();
+    x->ticket = ticket;
+    x->tcp = tcp;
+    x->fd = ::socket(to.addr.ss_family, (tcp ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (x->fd < 0)
+        return false;
+    x->req.owner = m_handler;
+    x->req.fd = x->fd;
+    bool armed = false;
+    if (!tcp)
+    {
+        // Connected, so the kernel lets in only that server's datagrams, to a port it drew (RFC 5452).
+        if (::connect(x->fd, reinterpret_cast<const sockaddr*>(&to.addr), to.len) != 0 ||
+            (::send(x->fd, query, len, MSG_DONTWAIT) < 0 && errno != EAGAIN))
+        {
+            ::close(x->fd);
+            return false;
+        }
+        x->iov.iov_base = x->buf;
+        x->iov.iov_len = sizeof x->buf;
+        x->msg.msg_iov = &x->iov;
+        x->msg.msg_iovlen = 1;
+        x->req.type = op_recvmsg;
+        armed = m_loop.submit_recvmsg(x->fd, &x->msg, &x->req);
+    }
+    else
+    {
+        x->out.resize(2);
+        wr16(reinterpret_cast<uint8_t*>(x->out.data()), static_cast<uint16_t>(len));
+        x->out.append(reinterpret_cast<const char*>(query), len);
+        x->in.resize(2 + max_message);
+        if (::connect(x->fd, reinterpret_cast<const sockaddr*>(&to.addr), to.len) != 0 && errno != EINPROGRESS)
+        {
+            ::close(x->fd);
+            return false;
+        }
+        x->req.type = op_poll;
+        armed = m_loop.submit_poll_add(x->fd, POLLOUT, &x->req);
+    }
+    if (!armed)
+    {
+        ::close(x->fd);
+        return false;
+    }
+    ++m_c.upstream_sent;
+    m_requests[&x->req] = ticket;
+    m_exchanges.emplace(ticket, std::move(x));
+    arm_timer();
+    return true;
+}
+
+void resolve_role::cancel(uint64_t ticket)
+{
+    const auto it = m_exchanges.find(ticket);
+    if (it == m_exchanges.end() || it->second->cancelled)
+        return;
+    it->second->cancelled = true;
+    if (!m_loop.submit_cancel_request(&it->second->req)) {}
+}
+
+void resolve_role::finish_exchange(exchange& x, int res)
+{
+    const uint64_t ticket = x.ticket;
+    m_requests.erase(&x.req);
+    m_loop.close_fd(x.fd);
+    x.fd = -1;
+    const bool cancelled = x.cancelled;
+    // What the resolver is handed is copied out first, since what it does next may send and receive again.
+    std::string answer;
+    if (!cancelled && res > 0)
+        answer.assign(reinterpret_cast<const char*>(x.tcp ? x.in.data() + 2 : x.buf), static_cast<size_t>(res));
+    m_exchanges.erase(ticket);
+    if (cancelled || m_stopped)
+        return;
+    if (!answer.empty())
+        m_resolver->answer(ticket, reinterpret_cast<const uint8_t*>(answer.data()), answer.size(), now_ms());
+    else
+    {
+        ++m_c.upstream_failed;
+        m_resolver->failed(ticket, now_ms());
+    }
+    arm_timer();
+}
+
+bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
+{
+    const auto r = m_requests.find(req);
+    if (r == m_requests.end())
+        return false;
+    if (req == &m_timer)
+    {
+        m_requests.erase(r);
+        m_timer_armed = false;
+        if (!m_stopped)
+        {
+            m_resolver->tick(now_ms());
+            arm_timer();
+        }
+        return true;
+    }
+    const auto it = m_exchanges.find(r->second);
+    if (it == m_exchanges.end())
+    {
+        m_requests.erase(r);
+        return true;
+    }
+    exchange& x = *it->second;
+    const int res = cqe->res;
+    if (x.cancelled || m_stopped || !x.tcp)
+    {
+        finish_exchange(x, x.tcp ? -1 : res);
+        return true;
+    }
+    if (!x.connected)
+    {
+        // The connection made, or refused: SO_ERROR says which.
+        int err = 0;
+        socklen_t l = sizeof err;
+        if (res < 0 || ::getsockopt(x.fd, SOL_SOCKET, SO_ERROR, &err, &l) != 0 || err != 0 ||
+            ::send(x.fd, x.out.data(), x.out.size(), MSG_DONTWAIT | MSG_NOSIGNAL) != static_cast<ssize_t>(x.out.size()))
+        {
+            finish_exchange(x, -1);
+            return true;
+        }
+        x.connected = true;
+    }
+    else
+    {
+        if (res <= 0)
+        {
+            finish_exchange(x, -1);
+            return true;
+        }
+        x.got += static_cast<size_t>(res);
+        if (x.got >= 2)
+        {
+            const size_t want = rd16(x.in.data());
+            if (x.got >= 2 + want)
+            {
+                finish_exchange(x, static_cast<int>(want));
+                return true;
+            }
+        }
+    }
+    x.req.type = op_read;
+    if (!m_loop.submit_read(x.fd, reinterpret_cast<char*>(x.in.data() + x.got), static_cast<uint32_t>(x.in.size() - x.got),
+                            &x.req))
+        finish_exchange(x, -1);
+    return true;
+}
+
+std::string resolve_role::stats_lines() const
+{
+    std::ostringstream out;
+    const auto& rc = m_resolver ? m_resolver->counted() : resolver::counters{};
+    out << "resolver_queries:" << m_c.queries << "\n"
+        << "cache_hits:" << m_c.hits << "\n"
+        << "cache_misses:" << m_c.misses << "\n"
+        << "cache_stale:" << m_c.stale << "\n"
+        << "cache_prefetch:" << m_c.prefetch << "\n"
+        << "cache_bytes:" << m_cache.entries_bytes() << "\n"
+        << "local_answers:" << m_c.local << "\n"
+        << "blocked:" << m_c.blocked << "\n"
+        << "rate_limited:" << m_c.rate_limited << "\n"
+        << "resolver_servfail:" << m_c.servfail << "\n"
+        << "upstream_queries:" << rc.queries << "\n"
+        << "upstream_failed:" << m_c.upstream_failed << "\n"
+        << "upstream_timeouts:" << rc.timeouts << "\n"
+        << "upstream_tcp:" << rc.tcp << "\n"
+        << "upstream_mismatched:" << rc.mismatched << "\n"
+        << "referrals_followed:" << rc.referrals << "\n"
+        << "lame_answers:" << rc.lame << "\n"
+        << "questions_joined:" << rc.joined << "\n"
+        << "jobs_busy:" << (m_resolver ? m_resolver->busy() : 0) << "\n"
+        << "list_rules:" << m_filter.rules() << "\n";
+    const auto tops = [&](const char* label, const top_k& t) {
+        for (const auto& e : t.top(10))
+            out << label << ":" << to_text(e.item) << " " << e.count << "\n";
+    };
+    tops("top_name", m_top_names);
+    tops("top_blocked", m_top_blocked);
+    return out.str();
+}
+
+}   // namespace socketley::dns

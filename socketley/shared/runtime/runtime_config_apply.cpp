@@ -137,6 +137,18 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_rrl(cfg.dns_rrl);
     if (asked("dnssec", cfg.dns_dnssec))
         dns.set_dnssec(cfg.dns_dnssec);
+    if (asked("recursion", !cfg.dns_recursion.empty()))
+        dns.set_recursion(cfg.dns_recursion);
+    if (asked("forward", !cfg.dns_forward.empty()))
+        dns.set_forward(cfg.dns_forward);
+    if (asked("blocklist", !cfg.dns_blocklist.empty()))
+        dns.set_blocklist(cfg.dns_blocklist);
+    if (asked("allowlist", !cfg.dns_allowlist.empty()))
+        dns.set_allowlist(cfg.dns_allowlist);
+    if (asked("block_answer", !cfg.dns_block_answer.empty()))
+        dns.set_block_answer(cfg.dns_block_answer.empty() ? std::string_view("null") : std::string_view(cfg.dns_block_answer));
+    if (asked("max_memory", cfg.max_memory > 0))
+        dns.set_max_memory(cfg.max_memory > 0 ? cfg.max_memory : dns_default_max_memory);
 }
 
 void apply_sync_config(sync_instance& sy, const runtime_config& cfg, bool by_presence)

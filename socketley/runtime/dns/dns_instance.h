@@ -1,8 +1,9 @@
 #pragma once
-// The DNS runtime: an authoritative name server for the zones in its files, over UDP and TCP on one port.
+// The DNS runtime: an authoritative name server for the zones in its files, over UDP and TCP on one port, and with
+// --recursion or --forward a resolver for the clients that list names.
 //
-// It answers for its zones and for nothing else -- no recursion, no cache, nothing asked of another server -- so it
-// can be no open resolver and nobody's cache can be poisoned through it. A zone file it is given is checked whole
+// Without them it answers for its zones and for nothing else -- no recursion, no cache, nothing asked of another
+// server -- so it can be no open resolver and nobody's cache can be poisoned through it. A zone file it is given is checked whole
 // and taken only when it is a zone; edited while the runtime runs, it is read again within a second and the new one
 // served if it is sound, the old one kept if it is not. Secondaries named by --notify are told of a new serial and
 // may copy the zone by AXFR from the addresses --transfer allows.
@@ -27,6 +28,8 @@ class dns_run;
 inline constexpr uint16_t dns_default_port = 53;
 // Responses a second to one client block before the rest are dropped or sent truncated (--rrl), 0 for no limit.
 inline constexpr uint32_t dns_default_rrl = 100;
+// The resolver's cache when --maxmemory does not say.
+inline constexpr size_t dns_default_max_memory = 64u << 20;
 
 // Where a runtime's DNSSEC keys are kept, one file a zone, the same for every shard.
 std::string dns_dnssec_dir(std::string_view runtime_name);
@@ -93,6 +96,47 @@ public:
     void set_dnssec(bool on) { m_dnssec = on; }
     bool get_dnssec() const { return m_dnssec; }
 
+    // Who may ask it to resolve a name outside its zones (--recursion): local, lan, addresses and blocks. Empty, as
+    // by default, it asks no other server and caches nothing.
+    void set_recursion(std::string_view v)
+    {
+        const auto held = config_lock();
+        m_recursion = std::string(v);
+    }
+    std::string_view get_recursion() const { return m_recursion; }
+    // Where questions go instead of down from the root (--forward): [zone=]target, comma-separated.
+    void set_forward(std::string_view v)
+    {
+        const auto held = config_lock();
+        m_forward = std::string(v);
+    }
+    std::string_view get_forward() const { return m_forward; }
+    // The lists of names it blocks and allows for its resolving clients (--blocklist, --allowlist): files.
+    void set_blocklist(std::string_view v)
+    {
+        const auto held = config_lock();
+        m_blocklist = std::string(v);
+    }
+    std::string_view get_blocklist() const { return m_blocklist; }
+    void set_allowlist(std::string_view v)
+    {
+        const auto held = config_lock();
+        m_allowlist = std::string(v);
+    }
+    std::string_view get_allowlist() const { return m_allowlist; }
+    // What a blocked name is answered with (--block-answer): null, nxdomain, nodata, refused or an address.
+    void set_block_answer(std::string_view v)
+    {
+        const auto held = config_lock();
+        m_block_answer = std::string(v);
+    }
+    std::string_view get_block_answer() const { return m_block_answer; }
+    // The resolver's cache (--maxmemory), for all shards together.
+    void set_max_memory(size_t bytes) { m_max_memory = bytes; }
+    size_t get_max_memory() const { return m_max_memory; }
+    // Whether it resolves at all: --recursion or --forward given.
+    bool resolves() const { return !m_recursion.empty() || !m_forward.empty(); }
+
     void on_cqe(struct io_uring_cqe* cqe) override;
     bool setup(event_loop& loop) override;
     void teardown(event_loop& loop) override;
@@ -114,6 +158,12 @@ private:
     uint16_t m_proxy_port{443};
     uint32_t    m_rrl{dns_default_rrl};
     bool        m_dnssec{false};
+    std::string m_recursion;
+    std::string m_forward;
+    std::string m_blocklist;
+    std::string m_allowlist;
+    std::string m_block_answer{"null"};
+    size_t      m_max_memory{dns_default_max_memory};
 
     std::unique_ptr<socketley::dns::dns_run> m_run;
     // Runs the ring still owes completions to, freed once it owes them none.

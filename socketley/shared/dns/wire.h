@@ -228,6 +228,8 @@ public:
     struct mark { size_t len; uint8_t ndict; };
     mark save() const { return {m_len, m_ndict}; }
     void restore(mark m) { m_len = m.len; m_ndict = m.ndict; m_over = false; }
+    // Writing goes on after the `len` bytes a message already has in the buffer, with no names offered from them.
+    void resume(size_t len) { m_len = len; m_ndict = 0; m_over = false; }
 
     // The question's name is in the query's own case at offset 12; its suffixes are offered as if written here.
     void offer(std::string_view wire_lower, size_t at);

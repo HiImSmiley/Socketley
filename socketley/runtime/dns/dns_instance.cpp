@@ -1,5 +1,6 @@
 #include "dns_instance.h"
 #include "dns_answer.h"
+#include "dns_resolve.h"
 #include "dns_sign.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
@@ -290,6 +291,7 @@ public:
     uint64_t signatures_kept() const { return m_sigs_kept.load(std::memory_order_relaxed); }
     size_t tcp_count() const { return m_conns.size(); }
     std::shared_ptr<const zone_set> zones() const { return m_zones; }
+    const resolve_role* role() const { return m_role.get(); }
 
 private:
     struct udp_ep
@@ -329,6 +331,10 @@ private:
         int64_t last{0};
         // What the kernel held unsent or unacknowledged at the last tick while a write waited on it.
         int queued{0};
+        // Answers the resolver still owes this connection, which come in whatever order they are found (RFC 7766).
+        uint32_t resolving{0};
+        // Inside tcp_answer, where an answer that came at once is appended and flushed with the rest.
+        bool in_answer{false};
 
         // Where the next answer goes: `out` unless the ring is reading it.
         std::string& tail() { return wr_pending ? later : out; }
@@ -367,7 +373,12 @@ private:
     void udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr_storage& src, socklen_t srclen,
                    const msghdr& in_msg);
     void udp_flush(udp_ep& ep);
+    // One answer into the next slot of the send batch, from the address the query came to.
+    void udp_push(udp_ep& ep, size_t n, const sockaddr_storage& src, socklen_t srclen, const msghdr& in_msg);
     bool rrl_limited(const sockaddr_storage& src, bool& slip);
+    // Whether a query names a name in one of this runtime's own zones, which only the authoritative path answers.
+    bool own_name(const uint8_t* q, size_t len) const;
+    void tcp_later(const std::weak_ptr<tcp_conn>& wc, const uint8_t* msg, size_t len);
 
     void arm_accept(tcp_listener& l);
     void accept_done(tcp_listener& l, struct io_uring_cqe* cqe);
@@ -411,6 +422,8 @@ private:
 
     std::shared_ptr<const zone_set> m_zones;
     std::vector<std::string> m_paths;
+    // The resolver role, with --recursion or --forward.
+    std::unique_ptr<resolve_role> m_role;
     // The addresses runtimes' names are given (--publish), and when the feed was last read.
     std::vector<std::string> m_v4, m_v6;
     int64_t m_feed_stamp{-1};
@@ -547,6 +560,12 @@ bool dns_run::start(std::string& why)
             return false;
         }
         m_notify_to.emplace_back(ss, len);
+    }
+    if (m_owner.resolves())
+    {
+        m_role = std::make_unique<resolve_role>(m_owner, m_loop, this);
+        if (!m_role->start(why))
+            return false;
     }
     // Each datagram goes to a shard drawn at random, so one network's queries reach every shard alike and each keeps
     // its share.
@@ -699,6 +718,8 @@ void dns_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    if (m_role)
+        m_role->stop();
     for (auto& ep : m_udp)
         if (ep->fd >= 0)
         {
@@ -831,6 +852,15 @@ bool dns_run::rrl_limited(const sockaddr_storage& src, bool& slip)
     return true;
 }
 
+bool dns_run::own_name(const uint8_t* q, size_t len) const
+{
+    uint8_t name[max_name];
+    size_t next = 0;
+    const size_t n = read_name(q, len, header_len, name, next);
+    // One that does not read is the authoritative path's to refuse.
+    return n == 0 || m_zones->find(std::string_view(reinterpret_cast<const char*>(name), n)) != nullptr;
+}
+
 void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr_storage& src, socklen_t srclen,
                         const msghdr& in_msg)
 {
@@ -840,6 +870,80 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
         udp_flush(ep);
     const unsigned slot = m_tx_n;
     uint8_t* out = m_tx_bufs.get() + static_cast<size_t>(slot) * reply_buf;
+
+    // A name outside the zones, from a client that may have it resolved: the resolver's, never the cache's own zones.
+    if (m_role && len >= header_len && !(q[2] & 0x80) && !own_name(q, len) && m_role->admits(src))
+    {
+        ++m_c.udp_queries;
+        size_t n = 0;
+        switch (m_role->serve(q, len, src, /*tcp=*/false, out, reply_buf, n))
+        {
+            case resolve_role::outcome::answered:
+                udp_push(ep, n, src, srclen, in_msg);
+                return;
+            case resolve_role::outcome::dropped:
+                ++m_c.dropped;
+                return;
+            case resolve_role::outcome::miss:
+                break;
+        }
+        // The answer goes from the address the query came to, when it comes.
+        struct reply_to
+        {
+            sockaddr_storage to;
+            socklen_t len;
+            bool v4{false}, v6{false};
+            in_pktinfo pi4{};
+            in6_pktinfo pi6{};
+        } r{src, srclen};
+        if (ep.pktinfo)
+            for (cmsghdr* cm = CMSG_FIRSTHDR(&in_msg); cm; cm = CMSG_NXTHDR(const_cast<msghdr*>(&in_msg), cm))
+            {
+                if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO)
+                {
+                    in_pktinfo pi{};
+                    std::memcpy(&pi, CMSG_DATA(cm), sizeof pi);
+                    r.pi4.ipi_spec_dst = pi.ipi_addr;
+                    r.v4 = true;
+                }
+                else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO)
+                {
+                    std::memcpy(&r.pi6, CMSG_DATA(cm), sizeof r.pi6);
+                    r.v6 = true;
+                }
+            }
+        udp_ep* e = &ep;
+        m_role->resolve(q, len, false, [this, e, r](const uint8_t* m, size_t n) mutable {
+            if (m_stopped || e->fd < 0 || n == 0)
+                return;
+            iovec iov{const_cast<uint8_t*>(m), n};
+            msghdr h{};
+            h.msg_name = &r.to;
+            h.msg_namelen = r.len;
+            h.msg_iov = &iov;
+            h.msg_iovlen = 1;
+            alignas(cmsghdr) char cbuf[64]{};
+            if (r.v4 || r.v6)
+            {
+                h.msg_control = cbuf;
+                h.msg_controllen = r.v4 ? CMSG_SPACE(sizeof r.pi4) : CMSG_SPACE(sizeof r.pi6);
+                cmsghdr* oc = CMSG_FIRSTHDR(&h);
+                oc->cmsg_level = r.v4 ? IPPROTO_IP : IPPROTO_IPV6;
+                oc->cmsg_type = r.v4 ? IP_PKTINFO : IPV6_PKTINFO;
+                oc->cmsg_len = r.v4 ? CMSG_LEN(sizeof r.pi4) : CMSG_LEN(sizeof r.pi6);
+                if (r.v4)
+                    std::memcpy(CMSG_DATA(oc), &r.pi4, sizeof r.pi4);
+                else
+                    std::memcpy(CMSG_DATA(oc), &r.pi6, sizeof r.pi6);
+            }
+            if (::sendmsg(e->fd, &h, MSG_DONTWAIT) < 0)
+                ++m_c.send_failed;
+            else
+                runtime_instance::stat_add(m_owner.m_stat_bytes_out, n);
+        });
+        return;
+    }
+
     answer_meta meta;
     const bool xfr = !m_transfer.empty() && ip_block::any_contains(m_transfer, reinterpret_cast<const sockaddr*>(&src));
     size_t n = answer(*m_zones, q, len, out, reply_buf, /*tcp=*/false, xfr, meta);
@@ -871,7 +975,13 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
         wr16(out + 8, 0);
         wr16(out + 10, 0);
     }
+    udp_push(ep, n, src, srclen, in_msg);
+}
 
+void dns_run::udp_push(udp_ep& ep, size_t n, const sockaddr_storage& src, socklen_t srclen, const msghdr& in_msg)
+{
+    const unsigned slot = m_tx_n;
+    uint8_t* out = m_tx_bufs.get() + static_cast<size_t>(slot) * reply_buf;
     m_tx_iov[slot].iov_base = out;
     m_tx_iov[slot].iov_len = n;
     std::memcpy(&m_tx_dst[slot], &src, srclen);
@@ -1044,7 +1154,7 @@ void dns_run::arm_read(const std::shared_ptr<tcp_conn>& c)
         return;
     if (c->eof_seen)
     {
-        if (c->waiting() == 0 && !c->wr_pending)
+        if (c->waiting() == 0 && !c->wr_pending && c->resolving == 0)
             close_conn(c);
         return;
     }
@@ -1121,6 +1231,12 @@ void dns_run::tcp_serve(const std::shared_ptr<tcp_conn>& c)
 // to be written is past tcp_out_high; the bytes taken from `src`.
 size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view src)
 {
+    struct answering
+    {
+        tcp_conn& conn;
+        explicit answering(tcp_conn& t) : conn(t) { conn.in_answer = true; }
+        ~answering() { conn.in_answer = false; }
+    } answering_now{*c};
     size_t off = 0;
     struct tcp_answer_site;
     uint8_t* const out = thread_buffer<uint8_t, max_message + 2, tcp_answer_site>();
@@ -1133,6 +1249,33 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
         const auto* q = reinterpret_cast<const uint8_t*>(src.data()) + off + 2;
         off += 2 + len;
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
+        if (m_role && len >= header_len && !(q[2] & 0x80) && !own_name(q, len) && m_role->admits(c->peer))
+        {
+            ++m_c.tcp_queries;
+            size_t n = 0;
+            const auto o = m_role->serve(q, len, c->peer, /*tcp=*/true, out + 2, max_message, n);
+            if (o == resolve_role::outcome::miss)
+            {
+                // Answered when found, after whatever is found sooner.
+                ++c->resolving;
+                std::weak_ptr<tcp_conn> wc = c;
+                m_role->resolve(q, len, true, [this, wc](const uint8_t* m, size_t mlen) { tcp_later(wc, m, mlen); });
+                if (c->dead)
+                    return 0;
+                continue;
+            }
+            if (o == resolve_role::outcome::answered && n > 0)
+            {
+                wr16(out, static_cast<uint16_t>(n));
+                c->tail().append(reinterpret_cast<const char*>(out), n + 2);
+                if (c->waiting() > tcp_out_max)
+                {
+                    close_conn(c);
+                    return 0;
+                }
+            }
+            continue;
+        }
         answer_meta meta;
         const size_t n = answer(*m_zones, q, len, out + 2, max_message, /*tcp=*/true, xfr_ok, meta);
         if (meta.xfr)
@@ -1187,6 +1330,28 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
     if (off > 0)
         c->last = steady_sec();
     return off;
+}
+
+void dns_run::tcp_later(const std::weak_ptr<tcp_conn>& wc, const uint8_t* msg, size_t len)
+{
+    const auto c = wc.lock();
+    if (!c || c->dead || m_stopped)
+        return;
+    if (c->resolving > 0)
+        --c->resolving;
+    if (len > 0 && len <= max_message)
+    {
+        uint8_t pre[2];
+        wr16(pre, static_cast<uint16_t>(len));
+        c->tail().append(reinterpret_cast<const char*>(pre), 2);
+        c->tail().append(reinterpret_cast<const char*>(msg), len);
+    }
+    // Called from inside tcp_answer when the answer was at hand after all; the flush after its loop sends it.
+    if (c->in_answer)
+        return;
+    tcp_flush(c);
+    if (!c->dead && c->eof_seen && c->waiting() == 0 && !c->wr_pending && c->resolving == 0)
+        close_conn(c);
 }
 
 void dns_run::tcp_flush(const std::shared_ptr<tcp_conn>& c)
@@ -1298,6 +1463,8 @@ void dns_run::tick()
         arm_udp(*ep);
     for (auto& l : m_tcp)
         arm_accept(*l);
+    if (m_role)
+        m_role->tick();
     // Connections quiet for too long with nothing left to write, and those whose peer has stopped reading.
     std::vector<std::shared_ptr<tcp_conn>> idle;
     for (auto& [id, c] : m_conns)
@@ -1309,7 +1476,8 @@ void dns_run::tick()
                 c->last = now;
             c->queued = q;
         }
-        if ((now - c->last > tcp_idle_secs && c->waiting() == 0) || now - c->last > tcp_stall_secs)
+        // One the resolver still owes an answer is waiting on us, not idle.
+        if ((now - c->last > tcp_idle_secs && c->waiting() == 0 && c->resolving == 0) || now - c->last > tcp_stall_secs)
             idle.push_back(c);
     }
     for (auto& c : idle)
@@ -1641,6 +1809,8 @@ void dns_run::on_cqe(struct io_uring_cqe* cqe)
     auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
     if (!req)
         return;
+    if (m_role && m_role->on_cqe(req, cqe))
+        return;
     if (req == &m_wake_req)
     {
         m_wake_armed = false;
@@ -1851,12 +2021,43 @@ size_t dns_instance::get_connection_count() const
 std::string dns_instance::config_refusal() const
 {
     const auto paths = zone_paths();
-    if (paths.empty())
-        return "dns: --zone is required: the zone's name, such as example.com, or a zone file\n";
+    if (paths.empty() && !resolves())
+        return "dns: --zone is required: the zone's name, such as example.com, or a zone file; or --recursion or "
+               "--forward for a resolver\n";
     if (!get_listen_path().empty())
         return "dns: --listen unix: is not served; DNS is asked over UDP and TCP\n";
     if (get_tls())
-        return "dns: --tls is not served; DNS over TLS is not part of this runtime\n";
+        return "dns: --tls is not served; port 53 never speaks TLS\n";
+    socketley::dns::recursion_access access;
+    if (std::string why; !m_recursion.empty() && !socketley::dns::parse_recursion(m_recursion, access, why))
+        return "dns: " + why + "\n";
+    std::vector<socketley::dns::forward_rule> forwards;
+    if (std::string why; !m_forward.empty() && !socketley::dns::parse_forward(m_forward, 53, forwards, why))
+        return "dns: " + why + "\n";
+    if (socketley::dns::block_answer b; !socketley::dns::parse_block_answer(m_block_answer, b))
+        return "dns: --block-answer takes null, nxdomain, nodata, refused or an address, not '" + m_block_answer +
+               "'\n";
+    if ((!m_blocklist.empty() || !m_allowlist.empty()) && !resolves())
+        return "dns: --blocklist and --allowlist filter what it resolves, and without --recursion or --forward it "
+               "resolves nothing\n";
+    // Zones the world asks and a resolver for some networks on one public listener: one wrong rule opens the
+    // resolver to everyone, so the two are two runtimes there.
+    if (!paths.empty() && resolves())
+    {
+        bool public_bind = false;
+        if (get_bind_address().empty())
+        {
+            std::vector<std::string> v4, v6;
+            socketley::dns::public_addresses(v4, v6);
+            public_bind = !v4.empty() || !v6.empty();
+        }
+        else if (socketley::endpoint e; socketley::literal_endpoint(std::string(get_bind_address()), 0, e))
+            public_bind = socketley::is_public_address(reinterpret_cast<const sockaddr*>(&e.addr));
+        if (public_bind)
+            return "dns: --zone with --recursion or --forward is served only on a private address, and this one "
+                   "listens on a public one; make one dns runtime for the zones and another, with --bind on a "
+                   "private address, for resolving\n";
+    }
     std::vector<socketley::ip_block> blocks;
     if (std::string bad; !m_transfer.empty() && !socketley::ip_block::parse_list(m_transfer, blocks, bad))
         return "dns: --transfer takes addresses or blocks such as 192.0.2.7 or 2001:db8::/32, not '" + bad + "'\n";
@@ -1955,5 +2156,7 @@ std::string dns_instance::stats_lines() const
     if (get_dnssec())
         out << "signatures_made:" << m_run->signatures_made() << "\n"
             << "signatures_kept:" << m_run->signatures_kept() << "\n";
+    if (const auto* role = m_run->role())
+        out << role->stats_lines();
     return out.str();
 }

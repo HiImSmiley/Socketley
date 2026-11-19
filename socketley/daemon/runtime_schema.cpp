@@ -46,7 +46,7 @@ constexpr row rows[] = {
 
     // ── limits ──────────────────────────────────────────────────────────────
     {"--max-connections", "SPKTIBMEXW", "int", "Max connections", "The most clients at once.", "Limits", {}, "10000", "--max-conn"},
-    {"--rate-limit", "SPK", "int", "Rate limit", "Messages a second per connection.", "Limits", {}, "100"},
+    {"--rate-limit", "SPKD", "int", "Rate limit", "Messages a second per connection; a resolver's questions a second per client.", "Limits", {}, "100"},
     {"--global-rate-limit", "SPK", "int", "Global rate limit", "Messages a second over all connections.", "Limits", {}, "10000"},
     {"--congestion", "SPKTIBMEURXW", "text", "Congestion control", "The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss.", "Limits", {}, "bbr"},
     {"--idle-timeout", "SPKT", "duration", "Idle timeout", "Close a connection that has received nothing for this long; off unless given.", "Limits", {}, "5m"},
@@ -110,7 +110,7 @@ constexpr row rows[] = {
     {"--mode", "K", "choice", "Access", "What its clients may do: read, read and write, or everything.", "Cache", "readonly,readwrite,admin"},
     {"--persistent", "K", "path", "Persist to", "The file it is kept in across restarts.", "Cache", {}, "/var/lib/socketley/store.bin"},
     {"--persistent-interval", "K", "duration", "Journal every", "How often accepted writes reach the journal.", "Cache", {}, "1s"},
-    {"--maxmemory", "K", "size", "Max memory", "The most memory its data may take.", "Cache", {}, "512M"},
+    {"--maxmemory", "KD", "size", "Max memory", "The most memory its data may take: a cache's keys, a resolver's answers (64M unless given).", "Cache", {}, "512M"},
     {"--eviction", "K", "choice", "When full", "Refuse writes, or evict keys.", "Cache", "noeviction,allkeys-lru,allkeys-random"},
     {"--resp", "K", "switch", "Redis protocol only", "Speak RESP to every client, without detecting it.", "Cache"},
     {"--replicate", "K", "text", "Follow", "The leader cache it follows, host:port.", "Cache", {}, "10.0.0.5:9000"},
@@ -151,6 +151,10 @@ constexpr row rows[] = {
     {"--notify", "D", "list", "Notify", "Secondaries told of each change.", "DNS", {}, "203.0.113.53"},
     {"--rrl", "D", "int", "Rate limit", "Response rate limit: answers a second to one network; 0 turns it off.", "DNS", {}, "100"},
     {"--dnssec", "D", "switch", "DNSSEC", "Signs its zones; the parent takes the DS that socketley <name> dnssec prints.", "DNS", {}, ""},
+    {"--recursion", "D", "list", "Resolve for", "Who may have names outside its zones resolved: local, lan, addresses and blocks. Without it, it resolves nothing.", "Resolver", {}, "lan"},
+    {"--blocklist", "D", "list", "Block lists", "Files of names it answers 0.0.0.0 for: hosts, one domain a line, ||name^.", "Resolver", {}, "/etc/socketley/lists/ads.txt"},
+    {"--allowlist", "D", "list", "Allow lists", "Files of names never blocked, whatever a block list says.", "Resolver", {}, "/etc/socketley/lists/ok.txt"},
+    {"--block-answer", "D", "choice", "Block answer", "What a blocked name is answered with: null (0.0.0.0 and ::), nxdomain, nodata, refused, or an address.", "Resolver", "null,nxdomain,nodata,refused"},
 
     // ── sync ────────────────────────────────────────────────────────────────
     {"--dir", "Y", "path", "Directory", "The directory whose files are carried. Required.", "Sync", {}, "/srv/photos"},
@@ -168,7 +172,7 @@ constexpr row rows[] = {
     {"--to", "U", "text", "Edge", "The edge an agent dials, its https address.", "Tunnel", {}, "https://t.example.com"},
     {"--join", "U", "text", "Invitation", "What `socketley tunnel <edge> invite` printed, used once to join.", "Tunnel", {}, "pi.Xw3..."},
     {"--offer", "U", "list", "Offers", "What an agent carries the edge's streams to: service=host:port each.", "Tunnel", {}, "pi=127.0.0.1:8123"},
-    {"--forward", "U", "list", "Forward", "Where an edge forwards a signed-in user's stream, as ssh's ProxyCommand needs.", "Tunnel", {}, "127.0.0.1:22"},
+    {"--forward", "UD", "list", "Forward", "Where it carries what it is given: a tunnel edge's signed-in streams, a resolver's questions ([zone=]host[:port], ns:// for an authoritative server).", "Tunnel", {}, "127.0.0.1:22"},
     {"--idp", "U", "text", "Identity provider", "The idp runtime whose signed-in people may use --forward; a link ends with its sign-in.", "Tunnel", {}, "auth"},
     {"--idp-audience", "U", "list", "Audiences", "The clients whose access tokens --forward takes.", "Tunnel", {}, "socketley"},
     {"--resources", "I", "list", "Resource servers", "Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document.", "Identity", {}, "https://mcp.example.com/mcp"},
@@ -408,6 +412,10 @@ constexpr state_key_row state_keys[] = {
     {"--notify", "notify"},
     {"--rrl", "rrl"},
     {"--dnssec", "dnssec"},
+    {"--recursion", "recursion"},
+    {"--blocklist", "blocklist"},
+    {"--allowlist", "allowlist"},
+    {"--block-answer", "block_answer"},
     {"--clients", "clients"},
     {"--issuer", "issuer"},
     {"--cookie-domain", "cookie_domain"},

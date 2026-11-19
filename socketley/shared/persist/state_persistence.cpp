@@ -923,6 +923,13 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.dns_proxy = std::string(d->get_proxy());
             cfg.dns_rrl = d->get_rrl();
             cfg.dns_dnssec = d->get_dnssec();
+            cfg.dns_recursion = std::string(d->get_recursion());
+            cfg.dns_forward = std::string(d->get_forward());
+            cfg.dns_blocklist = std::string(d->get_blocklist());
+            cfg.dns_allowlist = std::string(d->get_allowlist());
+            cfg.dns_block_answer = std::string(d->get_block_answer());
+            if (d->get_max_memory() != dns_default_max_memory)
+                cfg.max_memory = d->get_max_memory();
             break;
         }
         case runtime_sync:
@@ -1468,6 +1475,18 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             append_int_field("rrl", cfg.dns_rrl);
             if (cfg.dns_dnssec)
                 append_bool_field("dnssec", true);
+            if (!cfg.dns_recursion.empty())
+                append_str_field("recursion", cfg.dns_recursion);
+            if (!cfg.dns_forward.empty())
+                append_str_field("forward", cfg.dns_forward);
+            if (!cfg.dns_blocklist.empty())
+                append_str_field("blocklist", cfg.dns_blocklist);
+            if (!cfg.dns_allowlist.empty())
+                append_str_field("allowlist", cfg.dns_allowlist);
+            if (!cfg.dns_block_answer.empty() && cfg.dns_block_answer != "null")
+                append_str_field("block_answer", cfg.dns_block_answer);
+            if (cfg.max_memory > 0)
+                append_int_field("max_memory", cfg.max_memory);
             break;
         case runtime_sync:
             append_str_field("mode", sync_mode_name(static_cast<sync_mode>(cfg.mode)));
@@ -1925,6 +1944,12 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.dns_proxy = json_get_string(d, "proxy");
             cfg.dns_rrl = json_get_uint32(d, "rrl", 100);
             cfg.dns_dnssec = json_get_bool(d, "dnssec");
+            cfg.dns_recursion = json_get_string(d, "recursion");
+            cfg.dns_forward = json_get_string(d, "forward");
+            cfg.dns_blocklist = json_get_string(d, "blocklist");
+            cfg.dns_allowlist = json_get_string(d, "allowlist");
+            cfg.dns_block_answer = json_get_string(d, "block_answer");
+            cfg.max_memory = json_get_size(d, "max_memory");
             break;
         case runtime_sync:
         {

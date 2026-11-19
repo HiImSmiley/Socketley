@@ -1975,7 +1975,10 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
             {
                 auto* dns = static_cast<dns_instance*>(instance);
                 const std::string proxy(dns->get_proxy());
-                dns->set_proxy(proxy == "none" ? std::string() : proxy.empty() ? std::string(name) + "-proxy" : proxy);
+                const bool resolver_only = dns->get_zones().empty() && dns->resolves();
+                dns->set_proxy(proxy == "none" ? std::string()
+                               : proxy.empty() && !resolver_only ? std::string(name) + "-proxy"
+                                                                 : proxy);
             }
             *m_plan_out = m_persistence->format_json_pretty(m_persistence->read_from_instance(instance));
         }
@@ -2062,9 +2065,11 @@ std::vector<std::string> daemon_handler::resolve_names(const parsed_args& pa, si
 int daemon_handler::make_dns_entrance(dns_instance* dns, bool start)
 {
     std::string proxy(dns->get_proxy());
-    if (proxy == "none")
+    // A resolver that serves no zone of its own has no names to route; one it is told of is one that exists.
+    if (proxy == "none" || (dns->get_zones().empty() && dns->resolves()))
     {
-        dns->set_proxy("");
+        if (proxy == "none")
+            dns->set_proxy("");
         return 0;
     }
     if (proxy.empty())

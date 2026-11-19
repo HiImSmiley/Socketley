@@ -206,6 +206,11 @@ struct runtime_config
     // Written always, since 0 is a setting (no rate limit) and not "not given".
     uint32_t dns_rrl = 100;
     bool dns_dnssec = false;
+    std::string dns_recursion;
+    std::string dns_forward;
+    std::string dns_blocklist;
+    std::string dns_allowlist;
+    std::string dns_block_answer;
 
     // Sync
     std::string sync_dir;

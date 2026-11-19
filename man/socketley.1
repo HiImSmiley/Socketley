@@ -15367,7 +15367,11 @@ Use the S3 port for larger objects.
 A
 .B dns
 runtime is an authoritative name server. It answers queries over UDP and TCP on
-one port, and only for the zones in the files it is given.
+one port, and only for the zones in the files it is given. With
+.B \-\-recursion
+or
+.B \-\-forward
+it is also a resolver for the clients those flags name (see Resolving).
 .PP
 .nf
 socketley create dns ns \-\-zone example.com \-\-publish 203.0.113.7 \-s
@@ -15398,7 +15402,11 @@ A load test from a single host therefore sees most answers dropped unless it
 gives
 .BR "\-\-rrl 0" .
 .PP
-The runtime asks no other server and caches nothing. A name that is in none of
+Without
+.B \-\-recursion
+or
+.BR \-\-forward ,
+the runtime asks no other server and caches nothing. A name that is in none of
 its zones is answered REFUSED and is never looked up. So the runtime cannot be
 used as an open resolver, and every answer it gives is its own. Like every other
 runtime, it runs in a worker process of its own. It may run as
@@ -15423,8 +15431,12 @@ and
 are refused.
 .TP
 .BI \-\-zone " name\fR|\fIfile"
-A zone to serve, given by its name or as a zone file. Required. Give the flag
-once for each zone, or give several zones separated by commas.
+A zone to serve, given by its name or as a zone file. Required unless
+.B \-\-recursion
+or
+.B \-\-forward
+is given. Give the flag once for each zone, or give several zones separated by
+commas.
 .IP
 A name, such as
 .BR example.com ,
@@ -15619,6 +15631,136 @@ exist is answered with the NSEC records that prove it. A zone transfer carries
 them too. Give the parent zone the DS record that
 .B socketley dnssec
 prints.
+.TP
+.BI \-\-recursion " list"
+Makes the runtime a resolver for these clients, comma\-separated:
+.B local
+(this machine),
+.B lan
+(this machine and its private networks: 10/8, 172.16/12, 192.168/16,
+100.64/10, fc00::/7 and the link\-local blocks), and addresses or blocks such
+as 192.168.1.0/24. A block wider than /8 (IPv4) or /16 (IPv6), and every
+address at once, is refused: a resolver anyone may ask answers forged sources
+too and is a weapon against others. Everyone else is answered as without the
+flag. Read at start.
+.TP
+.BI \-\-forward " list"
+Where questions go instead of down from the root, comma\-separated:
+.IB host [: port ]
+for a forwarder, which is asked with RD set and whose answer is taken as it
+stands, or
+.BI ns:// host [: port ]
+for an authoritative server, asked as one. A target given as
+.IB zone = target
+holds for the names in that zone, and the targets after it without a zone go
+with it; a target before any zone holds for every name. The longest zone that
+holds a name wins:
+.B "\-\-forward 9.9.9.9,fritz.box=192.168.1.1,168.192.in\-addr.arpa=192.168.1.1"
+asks the router about its own names and addresses and 9.9.9.9 about the rest.
+Targets are addresses. Without
+.BR \-\-recursion ,
+the forwarder answers this machine alone. Read at start.
+.TP
+.BI \-\-blocklist " files"
+Files of names that a resolving client is answered for with
+.B \-\-block\-answer
+instead of their records, comma\-separated. A line is a hosts line
+(an address, then names; each name itself), a name (itself),
+.BI *. name
+(every name below it), or
+.BI || name ^
+(the name and every name below it). Lines that begin with # or ! are
+comments. Lines with modifiers
+.RB ( $ ),
+regular expressions and element hiding are skipped and counted. The lists are
+read and compiled away from the queries when the runtime starts; until they are
+in place nothing is blocked. A name an answer's CNAME chain leads through is
+checked too, so a tracker behind an alias is blocked as itself. While a list is
+in place,
+.B use\-application\-dns.net
+is answered NXDOMAIN, the signal that keeps Firefox from turning on DNS over
+HTTPS by itself.
+.TP
+.BI \-\-allowlist " files"
+Files of names never blocked, in the same format; a line without
+.B @@
+allows here. An allowing rule wins over any blocking one, wherever each sits.
+.TP
+.BI \-\-block\-answer " answer"
+What a blocked name is answered with:
+.B null
+(the default: 0.0.0.0 for A, :: for AAAA, no records for other types),
+.BR nxdomain ,
+.BR nodata ,
+.BR refused ,
+or an address, given for its own type and no records for the other. Each such
+answer carries Extended DNS Error 15 (Blocked) naming the list and its line,
+and lives 10 seconds.
+.TP
+.BI \-\-maxmemory " size"
+The resolver's cache (K, M, G). Default: 64M. With
+.BR \-\-shards ,
+each shard keeps its share. Read at start.
+.PP
+.B \-\-rate\-limit
+.I n
+limits each resolving client (an IPv4 address, an IPv6 /64) to
+.I n
+questions a second, a share of it on each shard. Over UDP the rest are dropped;
+over TCP they are answered REFUSED with Extended DNS Error 18.
+.SS Resolving
+With
+.B \-\-recursion
+or
+.BR \-\-forward ,
+a query from a client they name for a name outside the runtime's zones is
+resolved: from the cache, else from a forwarder, else from the root down. The
+runtime's own zones are answered first, to anyone, and never from or into the
+cache. A runtime that serves zones and resolves too is refused on a public
+address, since one rule wrong opens the resolver to the world; there, make one
+runtime for the zones and another, with
+.B \-\-bind
+on a private address, for resolving. The zones that this machine's other
+.B dns
+runtimes serve are asked of them directly, as their authority, and never through
+the root.
+.PP
+.nf
+socketley create dns home \-\-recursion lan \-\-blocklist /etc/socketley/ads.txt \-s
+socketley create dns resolve \-p 5353 \-\-forward 9.9.9.9,1.1.1.1 \-s
+dig @127.0.0.1 \-p 5353 example.org
+.fi
+.PP
+From the root, each referral is followed with the addresses of its servers
+taken only from the server that may give them, and a server's name without an
+address is resolved as a question of its own. The name asked is revealed one
+label at a time (RFC 9156). Every question goes out from a port of its own,
+under a random ID, with its letters in random case; an answer counts only when
+it gives all three back. A truncated answer is asked again over TCP. A server
+that refuses, fails or stays silent for 800 milliseconds is passed over. One
+question may cost at most 32 questions upstream, 30 delegations and 10 seconds;
+past them it is answered SERVFAIL with Extended DNS Error 22. Questions for the
+same name and type are asked once while one is out.
+.PP
+An answer is cached for its records' shortest TTL, at most a day; NXDOMAIN and
+NODATA for the lesser of their SOA's TTL and its minimum, at most an hour
+(RFC 2308). An answer from the cache counts its TTLs down. When no server
+answers, an answer up to a day past its TTL is given with TTL 30 and Extended
+DNS Error 3 (RFC 8767). An answer asked for twice in the last tenth of its life
+is asked again before it expires. The names of RFC 6761 and its successors are
+answered here and never asked about:
+.B localhost
+(127.0.0.1 and ::1), and
+.BR invalid ,
+.BR test ,
+.BR onion ,
+.BR local ,
+.BR alt ,
+.BR internal ,
+.B home.arpa
+and the reverse zones of the private, loopback, link\-local, shared and
+documentation blocks (RFC 6303) as names that do not exist. DNSSEC is not
+validated yet: an answer never carries AD.
 .SS Names runtimes are reached by
 Whenever the names of its runtimes change, the daemon writes them into
 .IR state\-dir /.dns/names .
@@ -15676,7 +15818,8 @@ gets the whole answer. A response is never answered. A malformed query is
 answered FORMERR, and opcodes other than QUERY are answered NOTIMP.
 .SS TCP
 A connection may carry several queries one after another, and they are answered
-in order (RFC 7766). A connection that is quiet for 10 seconds, with nothing
+in order (RFC 7766); a resolver answers each as it is found, so a cached answer
+does not wait behind one being resolved. A connection that is quiet for 10 seconds, with nothing
 left to write, is closed. Only a whole query or a write counts as activity, so a
 query begun and not finished leaves the connection quiet. A shard holds at most
 .B \-\-max\-connections
@@ -15723,7 +15866,31 @@ and, with
 .B signatures_made
 and
 .B signatures_kept
-(taken unchanged from the signing before).
+(taken unchanged from the signing before). A resolver adds
+.BR resolver_queries ,
+.BR cache_hits ,
+.BR cache_misses ,
+.BR cache_stale ,
+.BR cache_prefetch ,
+.BR cache_bytes ,
+.B local_answers
+(names answered here),
+.BR blocked ,
+.BR rate_limited ,
+.BR resolver_servfail ,
+.BR upstream_queries ,
+.BR upstream_failed ,
+.BR upstream_timeouts ,
+.BR upstream_tcp ,
+.BR upstream_mismatched ,
+.BR referrals_followed ,
+.BR lame_answers ,
+.BR questions_joined ,
+.BR jobs_busy ,
+.B list_rules
+and the ten names asked most and blocked most
+.RB ( top_name ,
+.BR top_blocked ).
 .SH SYNC FLAGS
 A
 .B sync
@@ -25475,6 +25642,21 @@ The file uses the
 format, so a test can point the resolver at a nameserver of its own. Default:
 /etc/resolv.conf (see What can stop the event loop). A mail runtime's SPF, DKIM
 and DMARC lookups also ask these nameservers.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_ROOT_HINTS
+A test aid that names the servers a dns runtime's resolver starts from instead
+of the root servers: addresses with an optional :port, comma-separated, so a
+test can build a namespace of its own from dns runtimes.
+Default: the root servers' own addresses (see Resolving).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_UPSTREAM_PORT
+A test aid that sets the port on which a dns runtime's resolver asks the
+servers a referral names, which a referral gives no port for.
+Default: 53 (see Resolving).
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

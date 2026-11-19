@@ -14,7 +14,7 @@ namespace
 {
 
 constexpr std::string_view root_name{"\0", 1};
-// Questions out at once for the names a referral gave no address for, and how far a minimised name is revealed.
+// How many times a minimised name is revealed one label further before it is asked whole.
 constexpr int max_minimise = 10;
 constexpr size_t answer_cap = max_message;
 

@@ -21,6 +21,7 @@
 #include "../runtime/cache/cache_instance.h"
 #include "../runtime/storage/storage_instance.h"
 #include "../runtime/dns/dns_instance.h"
+#include "../runtime/dns/dns_resolve.h"
 #include "../runtime/sync/sync_instance.h"
 #include "../runtime/idp/idp_instance.h"
 #include "../runtime/tunnel/tunnel_instance.h"
@@ -1748,6 +1749,70 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
         case fnv1a("--dnssec"):
             dns->set_dnssec(true);
             return 0;
+        // Who may have names outside the zones resolved; checked whole when the runtime is made.
+        case fnv1a("--recursion"):
+        {
+            socketley::dns::recursion_access access;
+            std::string why;
+            if (i + 1 >= pa.count || !socketley::dns::parse_recursion(pa.args[i + 1], access, why))
+            {
+                flag_out() << (why.empty() ? std::string("--recursion requires local, lan, or addresses and blocks "
+                                                         "such as 192.168.1.0/24")
+                                           : why)
+                           << "\n";
+                return 1;
+            }
+            dns->set_recursion(pa.args[++i]);
+            return 0;
+        }
+        case fnv1a("--forward"):
+        {
+            std::vector<socketley::dns::forward_rule> rules;
+            std::string why;
+            if (i + 1 >= pa.count || !socketley::dns::parse_forward(pa.args[i + 1], 53, rules, why))
+            {
+                flag_out() << (why.empty() ? std::string("--forward requires [zone=]host[:port], comma-separated") : why)
+                           << "\n";
+                return 1;
+            }
+            dns->set_forward(pa.args[++i]);
+            return 0;
+        }
+        case fnv1a("--blocklist"):
+        case fnv1a("--allowlist"):
+        {
+            const bool block = pa.hashes[i] == fnv1a("--blocklist");
+            const char* flag = block ? "--blocklist" : "--allowlist";
+            if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].starts_with('-'))
+            {
+                flag_out() << flag << " requires files of names, comma-separated\n";
+                return 1;
+            }
+            if (block)
+                dns->set_blocklist(pa.args[++i]);
+            else
+                dns->set_allowlist(pa.args[++i]);
+            return 0;
+        }
+        case fnv1a("--block-answer"):
+        {
+            socketley::dns::block_answer b;
+            if (i + 1 >= pa.count || !socketley::dns::parse_block_answer(pa.args[i + 1], b))
+            {
+                flag_out() << "--block-answer requires null, nxdomain, nodata, refused or an address\n";
+                return 1;
+            }
+            dns->set_block_answer(pa.args[++i]);
+            return 0;
+        }
+        case fnv1a("--maxmemory"):
+        {
+            size_t bytes;
+            if (!take_size(pa, i, "--maxmemory", bytes))
+                return 1;
+            dns->set_max_memory(bytes);
+            return 0;
+        }
         default:
             return -1;
     }

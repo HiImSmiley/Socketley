@@ -1,0 +1,169 @@
+#pragma once
+// The resolver role of a dns runtime (--recursion, --forward): who may ask, what is answered here, what the lists
+// block, the cache, and the resolver of shared/dns driven from the runtime's own ring.
+//
+// The runtime's own zones are answered before any of this, to anyone, and never from or into the cache; a client
+// outside --recursion is answered by the authoritative path alone, so a name outside the zones is REFUSED to it.
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <sys/socket.h>
+
+#include "../../shared/dns/cache.h"
+#include "../../shared/dns/filter.h"
+#include "../../shared/dns/message.h"
+#include "../../shared/dns/resolver.h"
+#include "../../shared/loop/event_loop.h"
+#include "../../shared/net/ip_block.h"
+#include "../../shared/net/rate_bucket.h"
+#include "../../shared/util/top_k.h"
+
+class dns_instance;
+
+namespace socketley::dns
+{
+
+// Who may ask a dns runtime to resolve (--recursion): this machine, its local networks, blocks of addresses.
+struct recursion_access
+{
+    bool local{false};
+    bool lan{false};
+    std::vector<ip_block> blocks;
+
+    bool admits(const sockaddr_storage& peer) const;
+    bool any() const { return local || lan || !blocks.empty(); }
+};
+
+// --recursion's value read: `local`, `lan` and addresses or blocks, comma-separated; false with what is wrong,
+// in the words of the error the runtime refuses it with. Blocks wider than /8 or /16, and every address, are refused:
+// a resolver open to the internet answers forged sources and is a weapon against third parties.
+bool parse_recursion(std::string_view text, recursion_access& out, std::string& why);
+
+// --forward's value read: `[zone=]target`, comma-separated, a target without a zone going with the zone before it;
+// a target is host[:port] (a forwarder, asked with RD) or ns://host[:port] (an authoritative server).
+bool parse_forward(std::string_view text, uint16_t default_port, std::vector<forward_rule>& out, std::string& why);
+
+// What a blocked name is answered with (--block-answer).
+struct block_answer
+{
+    enum class kind : uint8_t { null, nxdomain, nodata, refused, address };
+    kind what{kind::null};
+    uint8_t addr[16]{};
+    int family{0};
+};
+bool parse_block_answer(std::string_view text, block_answer& out);
+
+class resolve_role final : public resolver_transport
+{
+public:
+    resolve_role(dns_instance& owner, event_loop& loop, io_handler* handler);
+    ~resolve_role() override;
+
+    // The role made from the runtime's settings; false with why.
+    bool start(std::string& why);
+    void stop();
+    bool admits(const sockaddr_storage& peer) const { return m_access.admits(peer); }
+
+    enum class outcome : uint8_t
+    {
+        answered,  // `out` holds the answer, `n` its length
+        miss,      // nothing here knows: resolve() it
+        dropped,   // nothing goes back
+    };
+    using later_fn = std::function<void(const uint8_t* msg, size_t len)>;
+
+    // The query `q` from `peer` answered into `out` when it can be now -- from the cache, the special names, the
+    // lists, or a refusal -- with no allocation on the way.
+    outcome serve(const uint8_t* q, size_t len, const sockaddr_storage& peer, bool tcp, uint8_t* out, size_t cap,
+                  size_t& n);
+    // A query serve() called a miss resolved, and `later` called with its answer, perhaps before this returns.
+    void resolve(const uint8_t* q, size_t len, bool tcp, later_fn later);
+
+    // A completion of one of this role's requests; false when it was none of them.
+    bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
+    // Once a second, from the runtime's tick.
+    void tick();
+    std::string stats_lines() const;
+
+    // resolver_transport
+    bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) override;
+    void cancel(uint64_t ticket) override;
+
+    struct counters
+    {
+        uint64_t queries{0}, hits{0}, misses{0}, stale{0}, local{0}, blocked{0}, refused{0}, rate_limited{0},
+            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0};
+    };
+    const counters& counted() const { return m_c; }
+
+private:
+    struct exchange;
+
+    size_t compose(const query_view& q, const uint8_t* query, const resolution& r, uint8_t* out, size_t cap, bool tcp,
+                   uint16_t ede_code = ede::none, std::string_view ede_text = {}) const;
+    size_t local_answer(const query_view& q, const uint8_t* query, uint8_t rcode, uint16_t type, const uint8_t* rd,
+                        uint16_t rdlen, uint32_t ttl, uint16_t ede_code, std::string_view ede_text, uint8_t* out,
+                        size_t cap, bool tcp) const;
+    size_t blocked_answer(const query_view& q, const uint8_t* query, const filter_view::verdict& v, uint8_t* out,
+                          size_t cap, bool tcp) const;
+    size_t from_cache(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp, bool stale);
+    void finish_header(const query_view& q, uint8_t* out, uint8_t rcode, bool ad) const;
+    size_t finish_answer(const query_view& q, uint8_t* out, size_t n, size_t cap, bool tcp, uint16_t ede_code,
+                         std::string_view ede_text) const;
+    void prefetch(const query_view& q);
+    void arm_timer();
+    void finish_exchange(exchange& x, int res);
+    void load_lists();
+    int64_t now_ms() const;
+
+    dns_instance& m_owner;
+    event_loop& m_loop;
+    io_handler* m_handler;
+    recursion_access m_access;
+    block_answer m_block;
+    counters m_c;
+    bool m_stopped{false};
+
+    int m_cache_fd{-1};
+    void* m_cache_base{nullptr};
+    size_t m_cache_len{0};
+    cache m_cache;
+    std::unique_ptr<resolver> m_resolver;
+
+    // The lists, compiled off the loop and swapped in between two turns.
+    std::string m_image;
+    filter_view m_filter;
+    struct list_build
+    {
+        std::thread th;
+        std::atomic<bool> done{false};
+        std::string image;
+        std::string why;
+        uint64_t rules{0};
+    };
+    std::unique_ptr<list_build> m_build;
+    std::vector<std::string> m_list_names;
+
+    rate_table m_rates{1u << 16};
+    double m_rate{0};
+
+    std::unordered_map<uint64_t, std::unique_ptr<exchange>> m_exchanges;
+    // Each request in the ring, by the exchange it belongs to (0 for the timer).
+    std::unordered_map<const io_request*, uint64_t> m_requests;
+    io_request m_timer{};
+    __kernel_timespec m_timer_ts{0, 50 * 1000 * 1000};
+    bool m_timer_armed{false};
+
+    top_k m_top_names{256};
+    top_k m_top_blocked{256};
+    top_k m_top_clients{256};
+};
+
+}   // namespace socketley::dns
