@@ -1072,7 +1072,8 @@ static void publish_dns_names(runtime_manager& manager)
                 for (const auto& o : zone_origins(*r))
                 {
                     origins[std::string(r->get_name())].push_back(o);
-                    zones += std::string(r->get_name()) + " " + o + "\n";
+                    zones += std::string(r->get_name()) + " " + o + " " +
+                             dns_feed::zone_address(r->get_bind_address(), r->get_port()) + "\n";
                 }
         for (const runtime_instance* r : all)
         {

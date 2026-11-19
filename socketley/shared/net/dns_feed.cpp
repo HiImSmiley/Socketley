@@ -276,14 +276,33 @@ bool write_zones(std::string_view text)
     return write_atomic(path, text);
 }
 
-std::vector<std::pair<std::string, std::string>> read_zones()
+std::vector<zone_line> read_zones()
 {
-    std::vector<std::pair<std::string, std::string>> out;
+    std::vector<zone_line> out;
     std::istringstream in(read_file(zones_path()));
-    std::string rt, origin;
-    while (in >> rt >> origin)
-        out.emplace_back(rt, origin);
+    for (std::string line; std::getline(in, line);)
+    {
+        std::istringstream words(line);
+        zone_line z;
+        if (words >> z.runtime >> z.origin)
+        {
+            words >> z.address;
+            out.push_back(std::move(z));
+        }
+    }
     return out;
+}
+
+std::string zone_address(std::string_view bind, uint16_t port)
+{
+    std::string host(bind);
+    if (host.empty() || host == "0.0.0.0" || host == "*")
+        host = "127.0.0.1";
+    else if (host == "::" || host == "[::]")
+        host = "::1";
+    if (host.find(':') != std::string::npos && !host.starts_with('['))
+        host = "[" + host + "]";
+    return host + ":" + std::to_string(port);
 }
 
 int64_t stamp_ns()

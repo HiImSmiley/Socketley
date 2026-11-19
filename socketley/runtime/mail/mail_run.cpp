@@ -3168,10 +3168,10 @@ void mail_run::refresh_domains()
         return;
     m_zones_stamp = stamp;
     std::vector<std::string> now;
-    for (auto& [rt, origin] : dns_feed::read_zones())
-        if (rt == m_owner.get_dns())
+    for (auto& z : dns_feed::read_zones())
+        if (z.runtime == m_owner.get_dns())
         {
-            std::string d = origin;
+            std::string d = std::move(z.origin);
             if (!d.empty() && d.back() == '.')
                 d.pop_back();
             socketley::ascii::lower_in_place(d);

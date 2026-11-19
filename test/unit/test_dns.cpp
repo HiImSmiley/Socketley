@@ -819,6 +819,34 @@ TEST_CASE("dns feed: changes in one second each move the directory's time a seco
     CHECK(dns_feed::stamp_ns() / 1000000000 == third);
 }
 
+TEST_CASE("dns feed: the zone list says where each zone is answered, and a line without that still reads")
+{
+    const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-zones-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(home);
+    struct home_guard
+    {
+        const std::filesystem::path& path;
+        ~home_guard()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } guard{home};
+    ::setenv("HOME", home.c_str(), 1);
+    CHECK(dns_feed::zone_address("", 53) == "127.0.0.1:53");
+    CHECK(dns_feed::zone_address("0.0.0.0", 5353) == "127.0.0.1:5353");
+    CHECK(dns_feed::zone_address("10.1.2.3", 53) == "10.1.2.3:53");
+    CHECK(dns_feed::zone_address("::", 53) == "[::1]:53");
+    CHECK(dns_feed::zone_address("fd00::5", 53) == "[fd00::5]:53");
+    REQUIRE(dns_feed::write_zones("ns example.test. 127.0.0.1:5300\nold other.test.\n\nns b.test. [::1]:53\n"));
+    const auto z = dns_feed::read_zones();
+    REQUIRE(z.size() == 3);
+    CHECK((z[0].runtime == "ns" && z[0].origin == "example.test." && z[0].address == "127.0.0.1:5300"));
+    // A line an older build wrote has no address, and the one after it is not taken as its third word.
+    CHECK((z[1].runtime == "old" && z[1].origin == "other.test." && z[1].address.empty()));
+    CHECK((z[2].runtime == "ns" && z[2].origin == "b.test." && z[2].address == "[::1]:53"));
+}
+
 TEST_CASE("dns feed: each change notes the names it reached, so a zone's serial moves with its own records alone")
 {
     const std::filesystem::path home = std::filesystem::temp_directory_path() / ("skl-reach-" + std::to_string(::getpid()));

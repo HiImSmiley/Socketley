@@ -13,8 +13,9 @@
 //   records-<rt>     master-file lines with absolute owners, a runtime's records for the zones they fall in: a mail
 //                    runtime's MX, SPF, DKIM and DMARC; the zone file wins where it names the type at the name
 //
-// Beside the directory, as .dns-zones, the daemon writes "<dns runtime> <origin>" lines: the zones each dns runtime
-// serves, which a mail runtime reads for its domains and which would move every serial if they lay inside.
+// Beside the directory, as .dns-zones, the daemon writes "<dns runtime> <origin> <address:port>" lines: the zones each
+// dns runtime serves and where on this machine it answers them, which a mail runtime reads for its domains and a
+// resolver asks directly, and which would move every serial if they lay inside.
 //
 // Files rather than messages because each side already has what it takes: the daemon writes its state there, and a
 // dns runtime, in a worker process of its own, reads a file when it changes. The directory's own time is when the
@@ -51,11 +52,19 @@ std::string routes_path(std::string_view entrance);
 
 // A runtime's records, rewritten only when they change; removed when `text` is empty.
 bool write_records(std::string_view runtime, std::string_view text);
-// The zones of every dns runtime, "<runtime> <origin>" a line, rewritten only when they change.
+// The zones of every dns runtime, "<runtime> <origin> <address:port>" a line, rewritten only when they change.
 bool write_zones(std::string_view text);
+// One of those lines; `address` is empty in a line a build before it wrote.
+struct zone_line
+{
+    std::string runtime, origin, address;
+};
 // Those zones read back, each runtime's origins in the order written, and the file they are in.
-std::vector<std::pair<std::string, std::string>> read_zones();
+std::vector<zone_line> read_zones();
 std::string zones_path();
+// Where a dns runtime bound to `bind` on `port` is asked from this machine: its own address, or loopback for a
+// wildcard, as "a.b.c.d:port" or "[v6]:port".
+std::string zone_address(std::string_view bind, uint16_t port);
 
 struct snapshot
 {
