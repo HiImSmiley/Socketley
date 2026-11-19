@@ -1,0 +1,238 @@
+#pragma once
+// An appended log of RecordBatch v2 batches in numbered segment files, in Kafka's own layout so kafka-dump-log.sh reads
+// it: offsets assigned by the log, a sparse offset and time index, retention by time and size, a torn end cut off at
+// start, durability chosen per log, and reads handed out as spans of a file that go to a socket by sendfile.
+//
+// Writes and syncs go over the ring: one chain per log per loop turn, its writes linked ahead of one fdatasync, and at
+// most one chain in flight per log, so a sync covers every write before it. A failed write or sync takes the log
+// offline until a restart, since after a failed fsync what the page cache holds is unknown.
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../loop/event_loop.h"
+#include "../loop/event_loop_definitions.h"
+#include "segment_log_batch.h"
+
+namespace socketley::seglog
+{
+
+enum class sync_policy : uint8_t { always, interval, never };
+
+struct options
+{
+    uint64_t segment_bytes = 1ull << 30;
+    int64_t segment_ms = 7ll * 86400 * 1000;
+    uint32_t index_interval = 4096;
+    sync_policy sync = sync_policy::always;
+    // With `interval`, how often the written end is synced.
+    int64_t flush_ms = 1000;
+    // -1 keeps forever.
+    int64_t retention_ms = 7ll * 86400 * 1000;
+    int64_t retention_bytes = -1;
+    int64_t delete_delay_ms = 60000;
+};
+
+// Where bytes of the log lie: `len` bytes of `fd` at `pos`, the descriptor valid until the log's next retain() after
+// delete_delay_ms; `next` is the offset after them, -1 when the span ends inside a batch.
+struct span
+{
+    int fd{-1};
+    uint64_t pos{0};
+    uint32_t len{0};
+    int64_t first{0};
+    int64_t next{-1};
+};
+
+enum class read_status : uint8_t { ok, out_of_range, offline };
+
+class log;
+
+// The one io_handler of a shard's logs, so the loop's owner table holds one entry however many partitions there are;
+// it outlives every log that submitted through it.
+class ring_owner : public io_handler
+{
+public:
+    explicit ring_owner(event_loop& loop);
+    ~ring_owner() override;
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    event_loop& loop() { return m_loop; }
+    // A log let go while its chain is in flight, freed once the ring has answered it.
+    void retire(std::unique_ptr<log> l);
+    void reap();
+    bool drained() const;
+
+    uint64_t fsyncs{0};
+    uint64_t write_errors{0};
+
+private:
+    event_loop& m_loop;
+    std::vector<std::unique_ptr<log>> m_retired;
+};
+
+struct segment
+{
+    int64_t base{0};
+    int fd{-1};
+    uint64_t size{0};
+    int64_t max_ts{-1};
+    // The first batch's timestamp, from which segment_ms counts.
+    int64_t first_ts{-1};
+    // Every index_interval bytes: the offset of a batch, less the base, and its position.
+    std::vector<std::pair<uint32_t, uint32_t>> index;
+    // At each new highest timestamp, at most once an index interval: the timestamp and the batch's offset less base.
+    std::vector<std::pair<int64_t, uint32_t>> tindex;
+    uint64_t since_index{0};
+    bool sealed{false};
+};
+
+// What recovery saw of a batch header, for a caller that rebuilds state from them (producers, epochs).
+using header_fn = std::function<void(const batch_view&)>;
+
+class log
+{
+public:
+    struct recovered
+    {
+        uint64_t torn_bytes{0};
+        uint32_t segments{0};
+        std::string note;
+    };
+
+    // `dir` is made when missing; the segments in it are read, the active one batch by batch with its CRC, and cut at
+    // the first that is torn or does not follow on. False with `why` when the directory cannot be used.
+    static std::unique_ptr<log> open(ring_owner& ring, const std::string& dir, const options& o, recovered& out,
+                                     std::string& why, const header_fn& headers = {});
+    ~log();
+    log(const log&) = delete;
+    log& operator=(const log&) = delete;
+
+    struct appended
+    {
+        int64_t base{0};
+        int64_t last{0};
+    };
+    // The batch at `batch` takes the next offsets and `leader_epoch`, written into it in place; it must stay valid,
+    // and `keep` alive, until when_durable() has answered for `last`. LogAppendTime stamps `now_ms` and reseals it.
+    bool append(char* batch, uint32_t len, int32_t leader_epoch, int64_t now_ms, bool log_append_time,
+                std::shared_ptr<const void> keep, appended& out);
+    // The same for bytes the log keeps itself, copied.
+    bool append_copy(std::string batch, int64_t now_ms, appended& out);
+    // `fn(ok)` once every offset below `end` is durable as the log's policy has it, or the log went offline.
+    void when_durable(int64_t end, std::function<void(bool)> fn);
+    // Submits what this turn appended: called once a loop turn.
+    void end_of_turn(int64_t now_ms);
+
+    int64_t start() const { return m_start; }
+    int64_t end() const { return m_end; }
+    int64_t high_watermark() const { return m_durable; }
+    bool offline() const { return m_offline; }
+    const std::string& offline_why() const { return m_offline_why; }
+    uint64_t bytes() const;
+    size_t segment_count() const { return m_segs.size(); }
+    const std::string& dir() const { return m_dir; }
+    const options& opts() const { return m_opt; }
+    void set_options(const options& o) { m_opt = o; }
+
+    // Every batch from the start, read with blocking reads: for a log read whole at start, before anything is served.
+    void replay(const std::function<void(const char* batch, const batch_view&)>& fn);
+    // From `offset` at most `max_bytes`, the first batch whole however large, never past the high watermark.
+    read_status read(int64_t offset, uint32_t max_bytes, span& out);
+    // The first offset whose batch's highest timestamp is at or past `ts`, or end() when none is.
+    int64_t offset_for_time(int64_t ts);
+    // The newest timestamp and the offset of its batch, or -1 for both when the log is empty.
+    std::pair<int64_t, int64_t> max_timestamp() const;
+
+    // Segments wholly older than the retention, or beyond its size, and those below `start`, let go.
+    void retain(int64_t now_ms);
+    // DeleteRecords: the log starts at `offset` (bounded by the high watermark); false when it is out of range.
+    bool delete_before(int64_t offset);
+    // Every segment closed and its directory removed, for a deleted topic.
+    void destroy();
+    // A clean stop: the indexes of the active segment written.
+    void close_clean();
+
+    // Bytes read through blocking pread because the page cache did not have them.
+    uint64_t cold_reads() const { return m_cold_reads; }
+
+private:
+    struct pending
+    {
+        char* data{nullptr};
+        uint32_t len{0};
+        int fd{-1};
+        uint64_t pos{0};
+        int64_t end{0};
+        std::string owned;
+        std::shared_ptr<const void> keep;
+    };
+    struct flight
+    {
+        log* owner{nullptr};
+        std::vector<pending> writes;
+        std::vector<io_request> reqs;
+        int64_t end{0};
+        uint32_t remaining{0};
+        bool ok{true};
+        std::string why;
+    };
+    friend class ring_owner;
+
+    log(ring_owner& ring, std::string dir, const options& o);
+    bool load(recovered& out, std::string& why, const header_fn& headers);
+    bool scan_active(segment& s, recovered& out, const header_fn& headers, std::string& why);
+    bool walk_sealed(segment& s, const header_fn& headers);
+    bool open_segment(int64_t base, std::string& why);
+    void seal(segment& s);
+    void index_batch(segment& s, const batch_view& b, uint32_t pos);
+    void on_cqe(flight* f, io_request* req, int res);
+    void flight_done(flight* f);
+    void go_offline(const std::string& why);
+    void answer_waiters();
+    bool queue(char* data, uint32_t len, std::string owned, std::shared_ptr<const void> keep, int64_t now_ms,
+               int32_t epoch, bool append_time, appended& out);
+    // The segment holding `offset`, by its base.
+    size_t segment_of(int64_t offset) const;
+    // How far the segment at `i` may be read: its size, or the durable end's position in it.
+    uint64_t readable(size_t i) const;
+    // Header bytes at `pos` of `fd`, read without blocking on the disk where the page cache has them.
+    bool read_at(int fd, char* buf, size_t n, uint64_t pos);
+    std::string path_of(int64_t base, const char* ext) const;
+    bool in_flight() const { return m_flight != nullptr; }
+
+    ring_owner& m_ring;
+    std::string m_dir;
+    options m_opt;
+    std::vector<segment> m_segs;
+    int64_t m_start{0};
+    int64_t m_end{0};
+    int64_t m_written{0};
+    int64_t m_durable{0};
+    // The position of the durable end, and of the written end, in the segment whose base is named.
+    int64_t m_durable_seg{0};
+    uint64_t m_durable_pos{0};
+    std::vector<pending> m_queued;
+    std::unique_ptr<flight> m_flight;
+    std::deque<std::pair<int64_t, std::function<void(bool)>>> m_waiters;
+    // Batch boundaries of the active segment, offset after a batch and its end position, the newest last.
+    std::deque<std::pair<int64_t, uint64_t>> m_recent;
+    // Segments let go and their descriptors, closed and unlinked once delete_delay_ms has passed.
+    std::vector<std::pair<int64_t, segment>> m_doomed;
+    // The ends of recent reads, so a reader that goes on where it stopped needs no index.
+    std::pair<int64_t, std::pair<int64_t, uint64_t>> m_cursor[8]{};
+    unsigned m_cursor_next{0};
+    int64_t m_last_sync_ms{0};
+    int64_t m_synced{0};
+    // m_recent reaches back to the first batch of the active segment.
+    bool m_recent_from_base{true};
+    bool m_offline{false};
+    std::string m_offline_why;
+    uint64_t m_cold_reads{0};
+    bool m_destroyed{false};
+};
+
+}   // namespace socketley::seglog
