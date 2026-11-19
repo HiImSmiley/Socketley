@@ -13,6 +13,7 @@ examples/
 ├── cache/          # Caching, persistence, sharding
 ├── storage/        # A storage runtime reached from a script, and its hooks
 ├── mqtt/           # An MQTT broker, and servers that publish through one
+├── dns/            # A resolver that blocks ads for the LAN, beside a name server
 ├── mail/           # A mail server for a domain, its filters and its script
 ├── mcp/            # An MCP server an AI client asks, its tools in a script
 ├── web/            # A static site, and a deploy that swaps releases with no restart

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A dns runtime with `--recursion local|lan|<blocks>` or `--forward [zone=]host[:port]` is a resolver for those
+  clients: from the root down (or a forwarder), with a cache, DNSSEC validation from the root's KSK-2017 and
+  KSK-2024, and the names RFC 6761 keeps answered locally. `--blocklist` and `--allowlist` take hosts, domain and
+  `||name^` lists; `--block-answer` says what a blocked name gets; `--maxmemory` sizes the cache; `--rate-limit`
+  limits each client. See DNS FLAGS, Resolving.
+
+### Changed
+
+- `--zone` is no longer required on a dns runtime that resolves. A dns runtime with zones and `--recursion` or
+  `--forward` is refused on a public address: make two runtimes, the resolver on a private one.
+- A dns runtime's TCP connections now inherit keepalive (60/10/3) from their listener, so a client that vanished is
+  reaped instead of holding a connection until the idle sweep.
+
+### Fixed
+
+- `is_public_address` judged an IPv6 address that carries an IPv4 one (NAT64 64:ff9b::/96, 6to4, Teredo) as public,
+  so a webhook or notify target could reach 127.0.0.1, 10/8 or 169.254.169.254 through a NAT64 gateway. It now
+  judges the IPv4 address inside, and documentation, benchmarking and site-local blocks are not public.
+- The DNS client on the loop no longer sends a question under a clock-derived ID when the kernel's randomness fails.
+
 ## [0.2.1] - 2026-11-17
 
 A release of hardening, fixes and speed. It replaces 0.2.0 in place
