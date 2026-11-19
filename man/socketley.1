@@ -13965,8 +13965,16 @@ Inside a bucket, MKCOL creates an empty
 marker object, as S3 browsers do.
 .IP
 A folder's COPY, MOVE and DELETE apply to every key under the folder.
-A copy reads each object whole, so an object larger than 256 MiB, or one stored under
-a client's own key, is not copied, and the answer is
+A MOVE within a bucket that has never kept versions renames each key in the store:
+its file takes the new key in a slot of its header and is linked to its new path,
+so no byte is copied, whatever the size, and the object keeps its ETag, time,
+tags and encryption. The rename is judged as the copy and removal it stands for.
+A crash during it leaves the object under exactly one of the two keys, which the
+next start settles. While a folder is being moved, an S3 listing may show some
+keys under the old folder and some under the new.
+Every other COPY or MOVE copies: it reads each object whole, so an object larger
+than 256 MiB, or one stored under a client's own key, is not copied, and the
+answer is
 .BR 500 .
 A COPY or MOVE with
 .B Overwrite: F

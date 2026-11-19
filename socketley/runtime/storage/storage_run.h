@@ -1019,6 +1019,11 @@ public:
                   std::string dst_prefix, bool keep_source);
     // Calls `then` once a COPY's or MOVE's Destination may be written: with Overwrite: F only when nothing is there,
     // answering 412 otherwise.
+    // A file's COPY, or a MOVE as the copy and the removal, through S3's CopyObject.
+    void dav_copy_file(const std::shared_ptr<conn>& c, std::string b, std::string k, std::string dst_b,
+                       std::string dst_k, bool move);
+    // A MOVE of a file within its bucket by renaming it in the store, a copy where the store cannot.
+    void dav_rename(const std::shared_ptr<conn>& c, std::string b, std::string k, std::string dst_k);
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.

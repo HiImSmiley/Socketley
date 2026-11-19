@@ -791,46 +791,10 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 app_reply(cc, 403, "Access denied.\n");
                 return;
             }
-            std::string source = "/";
-            url_encode_to(source, b, true);
-            source += '/';
-            url_encode_to(source, k, true);
-            std::weak_ptr<conn> wc = cc;
-            dav_unless_taken(cc, dst_b, dst_k, false, [this, wc, move, b, k, dst_b, dst_k, source]() mutable
-            {
-                auto fc = wc.lock();
-                if (!fc || fc->dead)
-                    return;
-                // A move is the copy and then the source's removal, answered once both are done.
-                fc->on_answer = [this, move, b, k](const std::shared_ptr<conn>& c2, response& resp)
-                {
-                    if (resp.status != 200)
-                    {
-                        send_response(c2, std::move(resp));
-                        return;
-                    }
-                    if (!move)
-                    {
-                        response out;
-                        out.status = 201;
-                        send_response(c2, std::move(out));
-                        return;
-                    }
-                    std::weak_ptr<conn> weak = c2;
-                    m_store.remove_version(b, k, {}, [this, weak, b, k](remove_result rr)
-                    {
-                        if (rr.status == st::ok && rr.existed)
-                            notify_delete(b, k);
-                        if (auto c3 = weak.lock(); c3 && !c3->dead)
-                        {
-                            response out;
-                            out.status = rr.status == st::ok ? 201 : 500;
-                            send_response(c3, std::move(out));
-                        }
-                    });
-                };
-                app_forward(fc, "PUT", std::move(dst_b), std::move(dst_k), "x-amz-copy-source", std::move(source));
-            });
+            if (move && dst_b == b)
+                dav_rename(cc, std::move(b), std::move(k), std::move(dst_k));
+            else
+                dav_copy_file(cc, std::move(b), std::move(k), std::move(dst_b), std::move(dst_k), move);
             return;
         }
         app_reply(cc, 405, "Not a method of a file.\n");
@@ -1118,6 +1082,8 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
         std::weak_ptr<conn> who;
         std::string bucket, prefix, dst_bucket, dst_prefix;
         bool keep_source{false}, removing{false};
+        // A move within a bucket that never kept versions renames each key, which holds no bytes.
+        bool renames{false};
         // One page of the folder at a time, the next asked for once this one is handed out.
         std::vector<list_entry> keys;
         size_t at{0}, failed{0}, inflight{0};
@@ -1129,6 +1095,7 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
         std::weak_ptr<walk> self;
         std::function<void()> next, page;
         std::function<void(const list_entry&)> one;
+        std::function<void(const list_entry&, const std::string& dst_key, uint64_t held)> copy;
     };
     auto w = std::make_shared<walk>();
     w->self = w;
@@ -1139,6 +1106,8 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
     w->dst_prefix = std::move(dst_prefix);
     w->keep_source = keep_source;
     w->removing = removing;
+    w->renames  = !keep_source && !removing && w->dst_bucket == w->bucket &&
+                 m_store.bucket_versioning(w->bucket) == versioning::off;
     w->q.prefix = w->prefix;
     w->q.max_keys = 1000;
     walk* raw = w.get();
@@ -1169,7 +1138,7 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
             const auto cc = raw->who.lock();
             return cc && !cc->dead && app_allowed(cc, method, bucket, key, {}, &e.meta);
         };
-        const uint64_t held = raw->removing ? 0 : e.meta.size;
+        const uint64_t held = raw->removing || raw->renames ? 0 : e.meta.size;
         const std::string dst_key = raw->removing ? std::string{} : raw->dst_prefix + e.key.substr(raw->prefix.size());
         if ((!raw->keep_source && !allowed("DELETE", raw->bucket, e.key)) ||
             (!raw->removing && (!allowed("GET", raw->bucket, e.key) || !allowed("PUT", raw->dst_bucket, dst_key))))
@@ -1183,6 +1152,34 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
             remove_then_done(e.key, held);
             return;
         }
+        if (raw->renames)
+        {
+            const auto cc = raw->who.lock();
+            m_store.move(raw->bucket, e.key, dst_key, true, cc ? origin_of(*cc) : change_origin{},
+                         [this, raw, done, e, dst_key, hold = raw->self.lock()](st s)
+            {
+                if (s == st::ok)
+                {
+                    notify_delete(raw->bucket, e.key);
+                    notify_put(raw->bucket, dst_key, e.meta);
+                    done(0);
+                    return;
+                }
+                // What the store cannot rename where it lies is copied, one at a time, as every key was.
+                if (s == st::not_supported)
+                {
+                    raw->copy(e, dst_key, 0);
+                    return;
+                }
+                ++raw->failed;
+                done(0);
+            });
+            return;
+        }
+        raw->copy(e, dst_key, held);
+    };
+    w->copy = [this, raw, done, remove_then_done](const list_entry& e, const std::string& dst_key, uint64_t held)
+    {
         // A copy reads the object whole, so one past the bound, or one only its client's key opens, is not copied.
         if (e.meta.size > tree_object_max || sse_mode_of(e.meta) == sse_mode::c)
         {
@@ -1257,7 +1254,7 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
             raw->again = false;
             while (raw->inflight < 32 && raw->at < raw->keys.size())
             {
-                const uint64_t held = raw->removing ? 0 : raw->keys[raw->at].meta.size;
+                const uint64_t held = raw->removing || raw->renames ? 0 : raw->keys[raw->at].meta.size;
                 if (raw->inflight > 0 && raw->inflight_bytes + held > tree_object_max)
                     break;
                 ++raw->inflight;
@@ -1282,7 +1279,8 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
                 app_reply(cc, raw->failed ? 500 : raw->removing ? 204 : 201,
                           raw->failed ? std::to_string(raw->failed) + " of the folder's objects failed.\n" : std::string{});
             // The walk's functions hold nothing of it, so it goes with the last answer that held it.
-            raw->one = nullptr;
+            raw->one  = nullptr;
+            raw->copy = nullptr;
         }
     };
     w->page = [this, raw]()
@@ -1305,6 +1303,115 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
     };
     raw->listing = true;
     raw->page();
+}
+
+void storage_run::dav_copy_file(const std::shared_ptr<conn>& c, std::string b, std::string k, std::string dst_b,
+                                std::string dst_k, bool move)
+{
+    std::string source = "/";
+    url_encode_to(source, b, true);
+    source += '/';
+    url_encode_to(source, k, true);
+    std::weak_ptr<conn> wc = c;
+    dav_unless_taken(c, dst_b, dst_k, false, [this, wc, move, b, k, dst_b, dst_k, source]() mutable
+    {
+        auto fc = wc.lock();
+        if (!fc || fc->dead)
+            return;
+        // A move is the copy and then the source's removal, answered once both are done.
+        fc->on_answer = [this, move, b, k](const std::shared_ptr<conn>& c2, response& resp)
+        {
+            if (resp.status != 200)
+            {
+                send_response(c2, std::move(resp));
+                return;
+            }
+            if (!move)
+            {
+                response out;
+                out.status = 201;
+                send_response(c2, std::move(out));
+                return;
+            }
+            std::weak_ptr<conn> weak = c2;
+            m_store.remove_version(b, k, {}, [this, weak, b, k](remove_result rr)
+            {
+                if (rr.status == st::ok && rr.existed)
+                    notify_delete(b, k);
+                if (auto c3 = weak.lock(); c3 && !c3->dead)
+                {
+                    response out;
+                    out.status = rr.status == st::ok ? 201 : 500;
+                    send_response(c3, std::move(out));
+                }
+            });
+        };
+        app_forward(fc, "PUT", std::move(dst_b), std::move(dst_k), "x-amz-copy-source", std::move(source));
+    });
+}
+
+void storage_run::dav_rename(const std::shared_ptr<conn>& c, std::string b, std::string k, std::string dst_k)
+{
+    // Judged as the copy and removal it stands for: read the source with its own grants, write the Destination.
+    if (!app_allowed(c, "PUT", b, dst_k))
+    {
+        app_reply(c, 403, "Access denied.\n");
+        return;
+    }
+    std::weak_ptr<conn> weak = c;
+    m_store.stat_object(b, k, [this, weak, b, k, dst_k](st s, const object_meta& m)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (s != st::ok)
+        {
+            app_reply(cc, s == st::no_such_key ? 404 : 500, s == st::no_such_key ? "No such file.\n" : "Not moved.\n");
+            return;
+        }
+        if (!app_allowed(cc, "GET", b, k, {}, &m))
+        {
+            app_reply(cc, 403, "Access denied.\n");
+            return;
+        }
+        const std::string_view o = cc->req.header("overwrite");
+        const bool replace = o != "F" && o != "f";
+        m_store.move(b, k, dst_k, replace, origin_of(*cc), [this, weak, b, k, dst_k, m](st r)
+        {
+            auto c2 = weak.lock();
+            if (!c2 || c2->dead)
+                return;
+            switch (r)
+            {
+                case st::ok:
+                {
+                    notify_delete(b, k);
+                    notify_put(b, dst_k, m);
+                    response out;
+                    out.status = 201;
+                    send_response(c2, std::move(out));
+                    return;
+                }
+                // A bucket that keeps versions, or an object the store cannot rename where it lies, is copied.
+                case st::not_supported:
+                    dav_copy_file(c2, b, k, b, dst_k, true);
+                    return;
+                case st::precondition_failed:
+                    app_reply(c2, 412, "The Destination exists, and Overwrite is F.\n");
+                    return;
+                case st::no_such_key:
+                    app_reply(c2, 404, "No such file.\n");
+                    return;
+                case st::busy:
+                case st::unavailable:
+                    app_reply(c2, 503, "The file is being renamed already; try again.\n");
+                    return;
+                default:
+                    app_reply(c2, 500, std::string("Not moved: ") + status_name(r) + ".\n");
+                    return;
+            }
+        });
+    });
 }
 
 void storage_run::dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key,
