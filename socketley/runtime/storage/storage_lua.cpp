@@ -19,6 +19,7 @@
 #include "../../shared/lua/lua_context.h"
 #include "../../shared/lua/lua_suspend.h"
 #include "../../shared/lua/lua_storage_api.h"
+#include "../../shared/lua/lua_verdict.h"
 #endif
 
 namespace socketley::storage
@@ -162,21 +163,23 @@ namespace
 // the same defect as one that was never there.
 bool read_verdict(lua_State* th, int n, const char* error, std::string_view name, s3_error& deny)
 {
-    if (error)
+    switch (lua_verdict::read(th, n, error))
     {
         // Already said by the suspender, with the callback's name on it.
-        deny = make_error("InternalError");
-        return true;
-    }
-    if (n == 0 || lua_type(th, 1) == LUA_TNIL)
-        return false;
-    switch (lua_type(th, 1))
-    {
-        case LUA_TBOOLEAN:
-            if (lua_toboolean(th, 1))
-                return false;
+        case lua_verdict::word::failed:
+            deny = make_error("InternalError");
+            return true;
+        case lua_verdict::word::keep:
+        case lua_verdict::word::yes:
+            return false;
+        case lua_verdict::word::no:
             deny = make_error("AccessDenied");
             return true;
+        case lua_verdict::word::other:
+            break;
+    }
+    switch (lua_type(th, 1))
+    {
         case LUA_TSTRING:
         {
             size_t len = 0;

@@ -9,6 +9,7 @@
 #include "mqtt_lua_table.h"
 #include "../../shared/lua/lua_context.h"
 #include "../../shared/lua/lua_suspend.h"
+#include "../../shared/lua/lua_verdict.h"
 #endif
 
 namespace socketley::mqtt
@@ -36,21 +37,20 @@ sol::table client_table(sol::state& L, const client_info& c)
     return t;
 }
 
-// What a deciding hook returned: nil keeps the default, true allows and false refuses.
-enum class word : uint8_t { keep, yes, no };
+// What a deciding hook returned: nil, or anything but a boolean, keeps the default, true allows and false refuses.
+using word = lua_verdict::word;
 
 word verdict_of(lua_State* th, int n, const char* error, std::string_view hook, std::string_view owner)
 {
-    if (error)
+    switch (lua_verdict::read(th, n, error))
     {
-        std::cerr << lua_diag::tag(owner) << " " << hook << " " << error << " -- refused\n";
-        return word::no;
+        case word::failed:
+            std::cerr << lua_diag::tag(owner) << " " << hook << " " << error << " -- refused\n";
+            return word::no;
+        case word::yes:   return word::yes;
+        case word::no:    return word::no;
+        default:          return word::keep;
     }
-    if (n < 1 || lua_isnil(th, 1))
-        return word::keep;
-    if (lua_type(th, 1) == LUA_TBOOLEAN)
-        return lua_toboolean(th, 1) ? word::yes : word::no;
-    return word::keep;
 }
 
 }   // namespace

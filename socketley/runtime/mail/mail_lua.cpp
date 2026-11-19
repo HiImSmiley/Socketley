@@ -8,6 +8,7 @@
 #ifndef SOCKETLEY_NO_LUA
 #include "../../shared/lua/lua_context.h"
 #include "../../shared/lua/lua_suspend.h"
+#include "../../shared/lua/lua_verdict.h"
 #endif
 
 namespace socketley::mail
@@ -39,17 +40,17 @@ void mail_lua::rcpt(const std::string& to, const std::string& from, const std::s
     const std::string owner(m_owner.get_name());
     auto& sus = lua->suspender();
     sus.set_next_result([done, fallback, owner](lua_State* th, int n, const char* error) {
-        if (error)
+        switch (lua_verdict::read(th, n, error))
         {
             // A script that broke decides nothing: the sender is told to try again, not that the address is wrong.
-            std::cerr << lua_diag::tag(owner) << " on_rcpt " << error << " -- answered 451\n";
-            done(account::unreachable);
-            return;
+            case lua_verdict::word::failed:
+                std::cerr << lua_diag::tag(owner) << " on_rcpt " << error << " -- answered 451\n";
+                done(account::unreachable);
+                return;
+            case lua_verdict::word::yes: done(account::yes); return;
+            case lua_verdict::word::no:  done(account::no); return;
+            default:                     done(fallback ? account::yes : account::no); return;
         }
-        if (n >= 1 && lua_type(th, 1) == LUA_TBOOLEAN)
-            done(lua_toboolean(th, 1) != 0 ? account::yes : account::no);
-        else
-            done(fallback ? account::yes : account::no);
     });
     lua_suspender::id_t id = 0;
     sus.start(lua->raw_on_rcpt(), "on_rcpt", lua->callback_timeout_ms(), id, t, fallback);
