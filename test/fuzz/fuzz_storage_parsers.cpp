@@ -13,6 +13,7 @@
 //      a LifecycleConfiguration (even byte) or a ReplicationConfiguration (odd)
 // and 0xF4 to 0xF7 what the disk holds: an object file's first bytes (0xF4, 0xF5) or a journal record (0xF6, 0xF7)
 // and 0xF2, 0xF3 what a WebDAV client and a sibling shard say of locks: an If header, a lock entry
+// and 0xF0, 0xF1 what another runtime's script asks over storage_rpc, and a reply, of the op the next byte names
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -25,7 +26,8 @@
 //   * a header that decodes takes a tag slot and a rename slot written into it and decodes to what they say, its
 //     other fields carried, and a journal record that decodes encodes to one that decodes to itself;
 //   * an If header's tokens are each a condition of a list it parsed, and a lock entry that decodes encodes to
-//     the same bytes and is taken into a table that then holds it.
+//     the same bytes and is taken into a table that then holds it;
+//   * a storage_rpc request or reply that decodes encodes to bytes that decode and encode to themselves.
 
 #include <chrono>
 
@@ -36,6 +38,7 @@
 #include "runtime/storage/lz4_block.h"
 #include "runtime/storage/object_format.h"
 #include "shared/storage/fs_locks.h"
+#include "shared/storage/storage_rpc.h"
 #include "runtime/storage/s3_acl.h"
 #include "runtime/storage/s3_federation.h"
 #include "runtime/storage/s3_replication.h"
@@ -289,6 +292,31 @@ void journal_case(std::string_view in)
                e.rec.key == d.rec.key && encode(e.rec) == out, "a journal record did not encode back to itself");
 }
 
+void rpc_request_case(std::string_view in)
+{
+    namespace rpc = socketley::storage_rpc;
+    rpc::request r;
+    if (!rpc::decode(in, r))
+        return;
+    const std::string once = rpc::encode(r);
+    rpc::request again;
+    FUZZ_CHECK(rpc::decode(once, again) && rpc::encode(again) == once, "a storage_rpc request did not encode back");
+}
+
+void rpc_reply_case(std::string_view in)
+{
+    namespace rpc = socketley::storage_rpc;
+    if (in.empty())
+        return;
+    const auto kind = static_cast<rpc::op>(static_cast<uint8_t>(in[0]) % 11 + 1);
+    rpc::reply r;
+    if (!rpc::decode(in.substr(1), kind, r))
+        return;
+    const std::string once = rpc::encode(r, kind);
+    rpc::reply again;
+    FUZZ_CHECK(rpc::decode(once, kind, again) && rpc::encode(again, kind) == once, "a storage_rpc reply did not encode back");
+}
+
 void if_case(std::string_view in)
 {
     const socketley::fs::if_header h = socketley::fs::parse_if(in);
@@ -329,6 +357,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (data[0] >= 0xF8)
     {
         bucket_config(in, data[0] & 1);
+        return 0;
+    }
+    if (data[0] == 0xF0 || data[0] == 0xF1)
+    {
+        if (data[0] == 0xF0)
+            rpc_request_case(in);
+        else
+            rpc_reply_case(in);
         return 0;
     }
     if (data[0] >= 0xF2 && data[0] < 0xF4)
