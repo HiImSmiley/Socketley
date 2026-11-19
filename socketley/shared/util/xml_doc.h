@@ -36,27 +36,46 @@ struct node
     }
 };
 
-// `in` with &, <, >, " and ' written as references, and a control character XML may not carry dropped.
+// `in` after `out` with &, <, >, " and ' written as references, and a control character XML may not carry dropped,
+// or with `references` written as &#xN; as S3 writes it, a CR among them, which a reader would take for a LF.
+inline void escape_to(std::string& out, std::string_view in, bool references = false)
+{
+    size_t run = 0;
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        const bool control = c < 0x20 && c != '\t' && c != '\n' && (c != '\r' || references);
+        if (!control && c != '&' && c != '<' && c != '>' && c != '"' && c != '\'')
+            continue;
+        out.append(in, run, i - run);
+        run = i + 1;
+        switch (c)
+        {
+            case '&':  out += "&amp;"; break;
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default:
+                if (references)
+                {
+                    static constexpr char hex[] = "0123456789ABCDEF";
+                    out += "&#x";
+                    if (c >= 0x10)
+                        out += hex[c >> 4];
+                    out += hex[c & 15];
+                    out += ';';
+                }
+        }
+    }
+    out.append(in, run, in.size() - run);
+}
+
 inline std::string escape(std::string_view in)
 {
     std::string out;
     out.reserve(in.size());
-    for (const char ch : in)
-    {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        if (c == '&')
-            out += "&amp;";
-        else if (c == '<')
-            out += "&lt;";
-        else if (c == '>')
-            out += "&gt;";
-        else if (c == '"')
-            out += "&quot;";
-        else if (c == '\'')
-            out += "&apos;";
-        else if (c >= 0x20 || c == '\t' || c == '\n' || c == '\r')
-            out += ch;
-    }
+    escape_to(out, in);
     return out;
 }
 

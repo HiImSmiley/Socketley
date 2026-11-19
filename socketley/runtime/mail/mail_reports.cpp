@@ -6,6 +6,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/crc.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/xml_doc.h"
 
 namespace socketley::mail
 {
@@ -17,19 +18,7 @@ constexpr int64_t day_s = 86400;
 
 std::string xml(std::string_view s)
 {
-    std::string out;
-    for (const char c : s)
-        switch (c)
-        {
-            case '<': out += "&lt;"; break;
-            case '>': out += "&gt;"; break;
-            case '&': out += "&amp;"; break;
-            case '"': out += "&quot;"; break;
-            default:
-                if (static_cast<unsigned char>(c) >= 0x20 || c == '\t')
-                    out += c;
-        }
-    return out;
+    return socketley::xml::escape(s);
 }
 
 std::string iso(int64_t t)

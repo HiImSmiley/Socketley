@@ -856,6 +856,11 @@ TEST_CASE("xml: elements know their namespace through prefixes and defaults, att
     std::string back;
     CHECK(socketley::xml::unescape(socketley::xml::escape("a<b>&\"c'\x01"), back));
     CHECK(back == "a<b>&\"c'");
+    // One escape for every writer: a document's drops what XML cannot carry and keeps a line's end, S3's writes it.
+    CHECK(socketley::xml::escape("x\ty\nz\r\x01\x1f\x7f\xc3\xa9") == "x\ty\nz\r\x7f\xc3\xa9");
+    std::string s3 = "<";
+    socketley::xml::escape_to(s3, "k\r\x01\x1f'", true);
+    CHECK(s3 == "<k&#xD;&#x1;&#x1F;&apos;");
 }
 
 TEST_CASE("reports: a DMARC report goes to another domain's address only where that domain says it takes them")

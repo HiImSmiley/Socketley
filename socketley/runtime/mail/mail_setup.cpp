@@ -2,26 +2,18 @@
 
 #include <cstdio>
 
+#include "../../shared/util/xml_doc.h"
+
 namespace socketley::mail
 {
 
 namespace
 {
 
+// A control character an XML document cannot carry is dropped, which a name a user typed may hold.
 std::string xml(std::string_view s)
 {
-    std::string out;
-    for (const char c : s)
-        switch (c)
-        {
-            case '&': out += "&amp;"; break;
-            case '<': out += "&lt;"; break;
-            case '>': out += "&gt;"; break;
-            case '"': out += "&quot;"; break;
-            case '\'': out += "&apos;"; break;
-            default: out += c;
-        }
-    return out;
+    return socketley::xml::escape(s);
 }
 
 // A UUID made of a name, the same each time it is made (an FNV-1a of it, laid out as UUID version 8).

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "object_format.h"
+#include "../../shared/util/xml_doc.h"
 #include "object_store.h"
 #include "s3_auth.h"
 #include "s3_names.h"
@@ -22,51 +23,10 @@ namespace socketley::storage
 inline constexpr std::string_view s3_xmlns = "http://s3.amazonaws.com/doc/2006-03-01/";
 inline constexpr std::string_view xml_decl = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 
-// Whether xml_escape keeps a byte: the ones that would end an element and the
-// control characters an XML 1.0 document may not carry at all are changed.
-inline bool xml_plain(unsigned char c)
-{
-    static constexpr auto table = []
-    {
-        std::array<bool, 256> t{};
-        for (int i = 0; i < 256; ++i)
-            // A raw CR is read back as LF (XML 1.0 2.11), so a key holding one goes out as a reference.
-            t[static_cast<size_t>(i)] = !(i == '&' || i == '<' || i == '>' || i == '"' || i == '\'' ||
-                                          (i < 0x20 && i != '\t' && i != '\n'));
-        return t;
-    }();
-    return table[c];
-}
-
-// Appended to `out` without a temporary, the bytes it keeps copied in runs.
+// Appended to `out` without a temporary, as S3 writes it: what XML cannot carry as &#xN;.
 inline void xml_escape_to(std::string& out, std::string_view in)
 {
-    size_t run = 0;
-    for (size_t i = 0; i < in.size(); ++i)
-    {
-        const unsigned char c = static_cast<unsigned char>(in[i]);
-        if (xml_plain(c))
-            continue;
-        out.append(in, run, i - run);
-        run = i + 1;
-        switch (c)
-        {
-            case '&':  out += "&amp;"; break;
-            case '<':  out += "&lt;"; break;
-            case '>':  out += "&gt;"; break;
-            case '"':  out += "&quot;"; break;
-            case '\'': out += "&apos;"; break;
-            default:
-            {
-                // Not representable in the document; a numeric reference is
-                // what S3 sends for these, and clients that decode it get the byte.
-                char buf[12];
-                std::snprintf(buf, sizeof buf, "&#x%X;", c);
-                out += buf;
-            }
-        }
-    }
-    out.append(in, run, in.size() - run);
+    xml::escape_to(out, in, true);
 }
 
 inline std::string xml_escape(std::string_view in)
