@@ -157,6 +157,23 @@ else bad "a resolved NXDOMAIN is in it" "file '$logf'"; fi
 if [ -n "$logf" ] && [ "$(stat -c %a "$(dirname "$logf")")" = "700" ]; then ok "its directory is this user's alone"
 else bad "its directory is this user's alone" "$(stat -c %a "$(dirname "$logf")" 2>&1)"; fi
 
+# ── the mailbox ─────────────────────────────────────────────────────────────
+box=$(find "$HOME" -name 'resolve-0.sock' -path '*rs.resolver*' 2>/dev/null | head -1)
+mail_answer=$(python3 - "$box" <<'PY' 2>&1
+import socket, struct, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind("")   # the kernel's autobind, as dns_client does
+s.settimeout(5)
+name = b"".join(bytes([len(l)]) + l for l in b"www.example.lab".split(b".")) + b"\0"
+s.sendto(struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1), sys.argv[1])
+m = s.recv(65535)
+print("id=%04x rcode=%d an=%d last=%s" % (struct.unpack("!H", m[:2])[0], m[3] & 15, struct.unpack("!H", m[6:8])[0],
+                                          ".".join(str(b) for b in m[-4:])))
+PY
+)
+case "$mail_answer" in "id=4242 rcode=0 an=1 last=192.0.2.1") ok "the mailbox answers this user's question" ;;
+    *) bad "the mailbox answers this user's question" "socket '$box': $mail_answer" ;; esac
+
 # ── names answered here ─────────────────────────────────────────────────────
 expect "localhost is 127.0.0.1" "$(q +short localhost A)" "127.0.0.1"
 expect "localhost is ::1" "$(q +short foo.localhost AAAA)" "::1"
