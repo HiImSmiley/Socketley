@@ -1,6 +1,6 @@
 #pragma once
 // The reason phrase of an HTTP status, as every runtime, the dashboard and the proxy's scripts answer with it: RFC
-// 9110's words, "Unknown" for a code it names none for.
+// 9110's words and WebDAV's (RFC 4918), "Unknown" for a code they name none for.
 namespace socketley::http
 {
 
@@ -15,6 +15,7 @@ inline const char* status_text(int status)
         case 202: return "Accepted";
         case 204: return "No Content";
         case 206: return "Partial Content";
+        case 207: return "Multi-Status";
         case 301: return "Moved Permanently";
         case 302: return "Found";
         case 303: return "See Other";
@@ -40,6 +41,8 @@ inline const char* status_text(int status)
         case 418: return "I'm a teapot";
         case 421: return "Misdirected Request";
         case 422: return "Unprocessable Content";
+        case 423: return "Locked";
+        case 424: return "Failed Dependency";
         case 426: return "Upgrade Required";
         case 428: return "Precondition Required";
         case 429: return "Too Many Requests";

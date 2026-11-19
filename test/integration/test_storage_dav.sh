@@ -101,6 +101,7 @@ names() {
 # Signing in.
 check "OPTIONS names the DAV classes" "$(curl -s -o /dev/null -D - -X OPTIONS "$U/~dav/" | grep -i '^dav:' | tr -d '\r')" "DAV: 1, 2"
 check "no credentials are 401" "$(code -X PROPFIND "$U/~dav/")" 401
+check "a PROPFIND's status line says what 207 is" "$(curl -s -m 30 -u "$A" -X PROPFIND -H 'Depth: 0' -D - -o /dev/null "$U/~dav/" | head -1 | tr -d '\r')" "HTTP/1.1 207 Multi-Status"
 check "which asks a browser for them" "$(curl -s -o /dev/null -D - -X PROPFIND "$U/~dav/" | grep -ci '^www-authenticate: basic')" 1
 check "but not the web interface, which asks itself" "$(curl -s -o /dev/null -D - -H 'X-Socketley-UI: 1' -X PROPFIND "$U/~dav/" | grep -ci '^www-authenticate')" 0
 check "a wrong secret is 401" "$(code -u "AKIADAVANN0000000000:nope" -X PROPFIND "$U/~dav/")" 401
