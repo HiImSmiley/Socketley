@@ -47,6 +47,7 @@ The daemon then runs as the systemd service `socketley`. Root and members of the
 | [`proxy`](https://hiimsmiley.github.io/Socketley/#/rt/proxy) | HTTP and TCP reverse proxy, and the entrance that ends TLS and HTTP/2 for every `--domain` |
 | [`cache`](https://hiimsmiley.github.io/Socketley/#/rt/cache) | In-memory store with Redis's protocol, streams, pub/sub, persistence, replication and sharding |
 | [`web`](https://hiimsmiley.github.io/Socketley/#/rt/web) | A site of files, its `.lua` pages with `--lua-pages`, and its `.php` files through php-fpm |
+| `stream` | A durable event log that Kafka clients and tools (kcat, librdkafka, Java, franz-go, kafka-python) speak to unchanged |
 | [`storage`](https://hiimsmiley.github.io/Socketley/#/rt/storage) | S3 for unmodified clients, with a web interface for files, links, media and git |
 | [`sync`](https://hiimsmiley.github.io/Socketley/#/rt/sync) | A directory carried to a storage, out, in or both ways |
 | [`idp`](https://hiimsmiley.github.io/Socketley/#/rt/idp) | OpenID Connect sign-in for everything else here |
