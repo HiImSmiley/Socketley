@@ -95,6 +95,9 @@ bool is_nfc(std::string_view in);
 // Unicode's simple case folding (CaseFolding.txt, statuses C and S), one code point for one, and of a string.
 uint32_t fold(uint32_t cp);
 bool fold(std::string_view in, std::string& out);
+// Simple uppercase, one code point for one, as NTLM's user name and Windows' own comparisons take it.
+uint32_t upcase(uint32_t cp);
+bool upcase(std::string_view in, std::string& out);
 
 // The characters a Windows name cannot hold as Services for Macintosh writes them, in the private-use range
 // U+F001..U+F029 (Linux cifs "mapposix", macOS): a control character, " * : < > ? \ | and a name's last space or

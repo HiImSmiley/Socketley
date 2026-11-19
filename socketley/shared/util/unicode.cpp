@@ -277,6 +277,32 @@ bool fold(std::string_view in, std::string& out)
     return true;
 }
 
+uint32_t upcase(uint32_t cp)
+{
+    if (cp < 0x80)
+        return cp >= 'a' && cp <= 'z' ? cp - 32 : cp;
+    const auto it = std::lower_bound(std::begin(uppers), std::end(uppers), cp,
+                                     [](const fold_entry& f, uint32_t c) { return f.cp < c; });
+    return it != std::end(uppers) && it->cp == cp ? it->to : cp;
+}
+
+bool upcase(std::string_view in, std::string& out)
+{
+    out.clear();
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size();)
+    {
+        const uint32_t cp = decode(in, i);
+        if (cp == invalid)
+        {
+            out.clear();
+            return false;
+        }
+        append(out, upcase(cp));
+    }
+    return true;
+}
+
 uint32_t sfm_to_native(uint32_t cp)
 {
     if (cp >= 0xf001 && cp <= 0xf01f)

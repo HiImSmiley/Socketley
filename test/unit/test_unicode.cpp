@@ -138,6 +138,12 @@ TEST_CASE("simple case folding, as CaseFolding's C and S lines have it")
     REQUIRE(u::fold("Stra\xC3\x9F" "E \xCE\xA3\xCF\x82", f));
     CHECK(f == "stra\xC3\x9F" "e \xCF\x83\xCF\x83");
     CHECK_FALSE(u::fold("\xC0", f));
+    CHECK(u::upcase('a') == 'A');
+    CHECK(u::upcase(0xFC) == 0xDC);     // ü
+    CHECK(u::upcase(0xDF) == 0xDF);     // ß, whose uppercase is two letters
+    CHECK(u::upcase(0x3C3) == 0x3A3);
+    REQUIRE(u::upcase("J\xC3\xBCrgen", f));
+    CHECK(f == "J\xC3\x9CRGEN");
 }
 
 TEST_CASE("a cut ends between characters, and the SFM characters go both ways")
