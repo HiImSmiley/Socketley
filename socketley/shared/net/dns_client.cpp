@@ -9,12 +9,12 @@
 #include <sstream>
 
 #include <fcntl.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "../dns/wire.h"
+#include "../util/random_id.h"
 #include "../util/settings.h"
 
 namespace socketley
@@ -73,14 +73,6 @@ bool to_wire(std::string_view name, std::string& out)
     }
     out += '\0';
     return true;
-}
-
-uint16_t random_id()
-{
-    uint16_t id = 0;
-    if (::getrandom(&id, sizeof id, GRND_NONBLOCK) != sizeof id)
-        id = static_cast<uint16_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-    return id;
 }
 
 }  // namespace
@@ -306,7 +298,9 @@ bool dns_client::send(job& j)
         // Connected, so the kernel lets only that server's datagrams in.
         if (::connect(q.fd, reinterpret_cast<const sockaddr*>(&server.addr), server.len) != 0)
             return false;
-        q.id = random_id();
+        // An identifier anyone could guess is what an off-path forger needs, so without the kernel's there is no question.
+        if (!random_bytes(&q.id, sizeof q.id))
+            return false;
         uint8_t msg[dns::header_len + 260 + 4 + 11]{};
         dns::wr16(msg, q.id);
         msg[2] = 0x01;   // recursion desired
