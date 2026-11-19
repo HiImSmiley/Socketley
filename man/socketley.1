@@ -15701,6 +15701,30 @@ and lives 10 seconds.
 The resolver's cache (K, M, G). Default: 64M. With
 .BR \-\-shards ,
 each shard keeps its share. Read at start.
+.TP
+.B \-\-logs
+Keeps a line for every question a resolving client asks, the default for a
+resolver:
+.BI client= address
+.BI proto= udp|tcp
+.BI q= name
+.BI t= type
+.BI rc= rcode
+.BI st= how
+(hit, miss, stale, local, blocked, limited, refused, servfail, error)
+.BI ms= time .
+The lines are kept a file a day under
+.IR state\-dir /dns/ name .resolver/querylog\- shard /,
+in the record format of a metrics runtime's logs, readable by this user alone.
+They are written through the event loop's ring once a second, never with a
+write that waits. A file a crash cut short is cut back to its last whole line
+before more are added.
+.B \-\-no\-logs
+keeps none. What a household asks is personal data; keep it no longer than it
+is needed.
+.TP
+.BI \-\-logs\-keep " duration"
+How long a day's file is kept after the day, at least 1h. Default: 7d.
 .PP
 .B \-\-rate\-limit
 .I n

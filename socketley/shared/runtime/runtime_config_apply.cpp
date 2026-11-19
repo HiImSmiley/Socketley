@@ -149,6 +149,10 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_block_answer(cfg.dns_block_answer.empty() ? std::string_view("null") : std::string_view(cfg.dns_block_answer));
     if (asked("max_memory", cfg.max_memory > 0))
         dns.set_max_memory(cfg.max_memory > 0 ? cfg.max_memory : dns_default_max_memory);
+    if (asked("logs", !cfg.dns_logs))
+        dns.set_logs(cfg.dns_logs);
+    if (asked("logs_keep", cfg.dns_logs_keep != 7ull * 86400))
+        dns.set_logs_keep(cfg.dns_logs_keep);
 }
 
 void apply_sync_config(sync_instance& sy, const runtime_config& cfg, bool by_presence)

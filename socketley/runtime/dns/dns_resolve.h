@@ -19,6 +19,7 @@
 #include "../../shared/dns/cache.h"
 #include "../../shared/dns/filter.h"
 #include "../../shared/dns/message.h"
+#include "../../shared/dns/query_log.h"
 #include "../../shared/dns/resolver.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/net/ip_block.h"
@@ -84,7 +85,9 @@ public:
     outcome serve(const uint8_t* q, size_t len, const sockaddr_storage& peer, bool tcp, uint8_t* out, size_t cap,
                   size_t& n);
     // A query serve() called a miss resolved, and `later` called with its answer, perhaps before this returns.
-    void resolve(const uint8_t* q, size_t len, bool tcp, later_fn later);
+    void resolve(const uint8_t* q, size_t len, const sockaddr_storage& peer, bool tcp, later_fn later);
+    // The query log's gathered lines handed to the ring.
+    void flush_log();
 
     // A completion of one of this role's requests; false when it was none of them.
     bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
@@ -106,6 +109,10 @@ public:
 private:
     struct exchange;
 
+    outcome serve_now(const uint8_t* q, size_t len, const sockaddr_storage& peer, bool tcp, uint8_t* out, size_t cap,
+                      size_t& n, query_view& qv);
+    void log_line(const query_view& q, const sockaddr_storage& peer, bool tcp, uint8_t rcode, const char* how,
+                  int64_t ms);
     size_t compose(const query_view& q, const uint8_t* query, const resolution& r, uint8_t* out, size_t cap, bool tcp,
                    uint16_t ede_code = ede::none, std::string_view ede_text = {}) const;
     size_t local_answer(const query_view& q, const uint8_t* query, uint8_t rcode, uint16_t type, const uint8_t* rd,
@@ -160,6 +167,10 @@ private:
     io_request m_timer{};
     __kernel_timespec m_timer_ts{0, 50 * 1000 * 1000};
     bool m_timer_armed{false};
+
+    std::unique_ptr<query_log> m_log;
+    // How the query being served was answered, for its log line.
+    const char* m_how{"-"};
 
     top_k m_top_names{256};
     top_k m_top_blocked{256};

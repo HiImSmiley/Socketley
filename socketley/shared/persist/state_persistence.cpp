@@ -930,6 +930,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.dns_block_answer = std::string(d->get_block_answer());
             if (d->get_max_memory() != dns_default_max_memory)
                 cfg.max_memory = d->get_max_memory();
+            cfg.dns_logs = d->get_logs();
+            cfg.dns_logs_keep = d->get_logs_keep();
             break;
         }
         case runtime_sync:
@@ -1487,6 +1489,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("block_answer", cfg.dns_block_answer);
             if (cfg.max_memory > 0)
                 append_int_field("max_memory", cfg.max_memory);
+            if (!cfg.dns_logs)
+                append_bool_field("logs", false);
+            if (cfg.dns_logs_keep != 7ull * 86400)
+                append_int_field("logs_keep", cfg.dns_logs_keep);
             break;
         case runtime_sync:
             append_str_field("mode", sync_mode_name(static_cast<sync_mode>(cfg.mode)));
@@ -1950,6 +1956,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.dns_allowlist = json_get_string(d, "allowlist");
             cfg.dns_block_answer = json_get_string(d, "block_answer");
             cfg.max_memory = json_get_size(d, "max_memory");
+            cfg.dns_logs = d.has("logs") ? json_get_bool(d, "logs") : true;
+            cfg.dns_logs_keep = json_get_size(d, "logs_keep", 7ull * 86400);
             break;
         case runtime_sync:
         {

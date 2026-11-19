@@ -1733,6 +1733,8 @@ flags_options() {
     echo "│ --allowlist <files>    │ Names never blocked                 │"
     echo "│ --block-answer <a>     │ null|nxdomain|nodata|refused|addr   │"
     echo "│ --maxmemory <size>     │ The resolver's cache (64M)          │"
+    echo "│ --logs / --no-logs     │ A line a question (resolver: on)    │"
+    echo "│ --logs-keep <dur>      │ How long a day's file stays (7d)    │"
     echo "└────────────────────────┴─────────────────────────────────────┘"
     echo ""
 

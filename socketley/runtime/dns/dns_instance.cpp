@@ -913,7 +913,7 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
                 }
             }
         udp_ep* e = &ep;
-        m_role->resolve(q, len, false, [this, e, r](const uint8_t* m, size_t n) mutable {
+        m_role->resolve(q, len, src, false, [this, e, r](const uint8_t* m, size_t n) mutable {
             if (m_stopped || e->fd < 0 || n == 0)
                 return;
             iovec iov{const_cast<uint8_t*>(m), n};
@@ -1259,7 +1259,8 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
                 // Answered when found, after whatever is found sooner.
                 ++c->resolving;
                 std::weak_ptr<tcp_conn> wc = c;
-                m_role->resolve(q, len, true, [this, wc](const uint8_t* m, size_t mlen) { tcp_later(wc, m, mlen); });
+                m_role->resolve(q, len, c->peer, true,
+                                [this, wc](const uint8_t* m, size_t mlen) { tcp_later(wc, m, mlen); });
                 if (c->dead)
                     return 0;
                 continue;

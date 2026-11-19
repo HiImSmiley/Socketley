@@ -211,6 +211,8 @@ struct runtime_config
     std::string dns_blocklist;
     std::string dns_allowlist;
     std::string dns_block_answer;
+    bool dns_logs = true;
+    uint64_t dns_logs_keep = 7ull * 86400;
 
     // Sync
     std::string sync_dir;

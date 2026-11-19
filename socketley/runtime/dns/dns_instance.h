@@ -134,6 +134,11 @@ public:
     // The resolver's cache (--maxmemory), for all shards together.
     void set_max_memory(size_t bytes) { m_max_memory = bytes; }
     size_t get_max_memory() const { return m_max_memory; }
+    // The query log of a resolver (--logs, on unless --no-logs), and how long its days are kept (--logs-keep).
+    void set_logs(bool on) { m_logs = on; }
+    bool get_logs() const { return m_logs; }
+    void set_logs_keep(uint64_t secs) { m_logs_keep = secs; }
+    uint64_t get_logs_keep() const { return m_logs_keep; }
     // Whether it resolves at all: --recursion or --forward given.
     bool resolves() const { return !m_recursion.empty() || !m_forward.empty(); }
 
@@ -164,6 +169,8 @@ private:
     std::string m_allowlist;
     std::string m_block_answer{"null"};
     size_t      m_max_memory{dns_default_max_memory};
+    bool        m_logs{true};
+    uint64_t    m_logs_keep{7ull * 86400};
 
     std::unique_ptr<socketley::dns::dns_run> m_run;
     // Runs the ring still owes completions to, freed once it owes them none.

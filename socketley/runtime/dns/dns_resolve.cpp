@@ -11,11 +11,16 @@
 #include "../../shared/util/logging.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
+#include "../../shared/util/wall_clock.h"
+#include "../../shared/persist/paths.h"
+
+#include <filesystem>
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <poll.h>
 #include <sstream>
@@ -363,6 +368,19 @@ bool resolve_role::start(std::string& why)
     }
     m_resolver = std::make_unique<resolver>(*this, &m_cache, std::move(o));
     m_rate = m_owner.get_rate_limit() > 0 ? std::max(1.0, m_owner.get_rate_limit() / shards) : 0;
+    if (m_owner.get_logs())
+    {
+        // A directory a shard, so no two processes write one file; private, since what a household asks is theirs.
+        const std::string dir = (socketley_paths::resolve().state_dir / "dns" /
+                                 (std::string(m_owner.get_name()) + ".resolver") /
+                                 ("querylog-" + std::to_string(m_owner.get_shard_index())))
+                                    .string();
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(dir).parent_path(), ec);
+        m_log = std::make_unique<query_log>(m_loop, m_handler);
+        if (!m_log->open(dir, m_owner.get_name(), static_cast<int64_t>(m_owner.get_logs_keep()), why))
+            return false;
+    }
     load_lists();
     return true;
 }
@@ -419,6 +437,7 @@ void resolve_role::load_lists()
 
 void resolve_role::tick()
 {
+    flush_log();
     if (m_build && m_build->done.load(std::memory_order_acquire))
     {
         m_build->th.join();
@@ -586,12 +605,69 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
                                           uint8_t* out, size_t cap, size_t& n)
 {
     query_view q;
+    m_how = "-";
+    const outcome o = serve_now(query, len, peer, tcp, out, cap, n, q);
+    if (o == outcome::answered && n >= 4 && m_log)
+        log_line(q, peer, tcp, out[3] & 0x0F, m_how, 0);
+    else if (o == outcome::dropped && m_log && q.qname_len)
+        log_line(q, peer, tcp, 0, "dropped", 0);
+    return o;
+}
+
+void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, bool tcp, uint8_t rc, const char* how,
+                            int64_t ms)
+{
+    char client[INET6_ADDRSTRLEN] = "?";
+    if (peer.ss_family == AF_INET)
+        ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(peer).sin_addr, client, sizeof client);
+    else if (peer.ss_family == AF_INET6)
+        ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr, client, sizeof client);
+    static constexpr const char* rcodes[16] = {"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "6",
+                                               "7", "8", "9", "10", "11", "12", "13", "14", "15"};
+    // The name as text without allocating: labels joined by dots into a buffer of a name's longest text.
+    char name[4 * max_name + 2];
+    size_t at = 0;
+    for (size_t i = 0; i < q.qname_len && q.qname[i] && at + 4 * 63 + 2 < sizeof name; i += 1 + q.qname[i])
+    {
+        for (size_t k = 1; k <= q.qname[i] && i + k < q.qname_len; ++k)
+        {
+            const uint8_t c = q.qname[i + k];
+            if (c > 0x20 && c < 0x7F && c != '.' && c != '\\' && c != '"')
+                name[at++] = static_cast<char>(c);
+            else
+                at += static_cast<size_t>(std::snprintf(name + at, 5, "\\%03u", c));
+        }
+        name[at++] = '.';
+    }
+    if (at == 0)
+        name[at++] = '.';
+    name[at] = 0;
+    char line[1400];
+    const int len = std::snprintf(line, sizeof line, "client=%s proto=%s q=%s t=%u rc=%s st=%s ms=%lld", client,
+                                  tcp ? "tcp" : "udp", name, q.qtype, rcodes[rc & 15], how,
+                                  static_cast<long long>(ms));
+    if (len > 0)
+        m_log->add(wall::now_ms_coarse(), std::string_view(line, std::min<size_t>(static_cast<size_t>(len), sizeof line - 1)));
+    if (m_log && m_log->counted().lines % 512 == 0)
+        m_log->flush(wall::now_ms_coarse());
+}
+
+void resolve_role::flush_log()
+{
+    if (m_log)
+        m_log->flush(wall::now_ms_coarse());
+}
+
+resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, const sockaddr_storage& peer, bool tcp,
+                                              uint8_t* out, size_t cap, size_t& n, query_view& q)
+{
     const query_verdict v = read_query(query, len, q);
     if (v == query_verdict::drop)
         return outcome::dropped;
     ++m_c.queries;
     if (v != query_verdict::ok)
     {
+        m_how = "error";
         // A refusal with the header and, where it was read, the question.
         const size_t keep = q.question_end ? q.question_end : header_len;
         std::memcpy(out, query, keep);
@@ -618,6 +694,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     }
     if (q.qclass != rclass::IN)
     {
+        m_how = "refused";
         n = local_answer(q, query, rcode::REFUSED, 0, nullptr, 0, 0, ede::not_supported, {}, out, cap, tcp);
         ++m_c.refused;
         return outcome::answered;
@@ -625,6 +702,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     if (m_rate > 0 && !m_rates.take(client_key::of(peer), m_rate, m_rate, now_ms()))
     {
         ++m_c.rate_limited;
+        m_how = "limited";
         // Over UDP the surplus is dropped, since an answer to a forged source is what a limit stops; over TCP a
         // silent drop would leave the client hanging, so it is told.
         if (!tcp)
@@ -635,6 +713,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     m_top_names.add(q.name());
 
     // Names answered here and never asked about.
+    m_how = "local";
     std::string_view zone;
     switch (classify_special(q.name(), &zone))
     {
@@ -677,6 +756,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
         if (fv.what == filter_view::verdict_kind::blocked)
         {
             ++m_c.blocked;
+            m_how = "blocked";
             m_top_blocked.add(q.name());
             n = blocked_answer(q, query, fv, out, cap, tcp);
             return outcome::answered;
@@ -685,6 +765,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     if (const size_t got = from_cache(q, query, out, cap, tcp, false); got)
     {
         ++m_c.hits;
+        m_how = "hit";
         n = got;
         // A chain cached before a list named its target is blocked as the name asked, as on the way in.
         if (m_filter.attached() && rd16(out + 6) > 1)
@@ -697,6 +778,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
                     if (const auto fv = m_filter.check(target); fv.what == filter_view::verdict_kind::blocked)
                     {
                         ++m_c.blocked;
+                        m_how = "blocked";
                         n = blocked_answer(q, query, fv, out, cap, tcp);
                         break;
                     }
@@ -707,7 +789,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     return outcome::miss;
 }
 
-void resolve_role::resolve(const uint8_t* query, size_t len, bool tcp, later_fn later)
+void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_storage& peer, bool tcp, later_fn later)
 {
     query_view q;
     if (read_query(query, len, q) != query_verdict::ok)
@@ -716,18 +798,38 @@ void resolve_role::resolve(const uint8_t* query, size_t len, bool tcp, later_fn 
     std::string kept(reinterpret_cast<const char*>(query), q.question_end);
     m_resolver->resolve(
         q.name(), q.qtype,
-        [this, q, kept = std::move(kept), tcp, later = std::move(later)](const resolution& r) {
+        [this, q, kept = std::move(kept), peer, tcp, later = std::move(later), asked = now_ms()](const resolution& r) {
             if (m_stopped)
                 return;
+            // The line said once the answer goes, with how long it took.
+            const char* how = r.rcode == rcode::SERVFAIL ? "servfail" : "miss";
+            struct logged
+            {
+                resolve_role& role;
+                const query_view& q;
+                const sockaddr_storage& peer;
+                bool tcp;
+                const char*& how;
+                const std::vector<uint8_t>& buf;
+                size_t& n;
+                int64_t asked;
+                ~logged()
+                {
+                    if (role.m_log && n >= 4)
+                        role.log_line(q, peer, tcp, buf[3] & 0x0F, how, role.now_ms() - asked);
+                }
+            };
             std::vector<uint8_t> buf(tcp ? max_message : 4096);
             const auto* qb = reinterpret_cast<const uint8_t*>(kept.data());
             size_t out_len = 0;
+            const logged said{*this, q, peer, tcp, how, buf, out_len, asked};
             // A name the chain led through that a list blocks is blocked as the name asked (CNAME cloaking).
             if (m_filter.attached())
                 for (const std::string& name : r.chain)
                     if (const auto fv = m_filter.check(name); fv.what == filter_view::verdict_kind::blocked)
                     {
                         ++m_c.blocked;
+                        how = "blocked";
                         out_len = blocked_answer(q, qb, fv, buf.data(), buf.size(), tcp);
                         later(buf.data(), out_len);
                         return;
@@ -738,6 +840,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, bool tcp, later_fn 
                 // An expired answer is better than none when no server answers (RFC 8767).
                 if ((out_len = from_cache(q, qb, buf.data(), buf.size(), tcp, true)) != 0)
                 {
+                    how = "stale";
                     later(buf.data(), out_len);
                     return;
                 }
@@ -853,6 +956,8 @@ void resolve_role::finish_exchange(exchange& x, int res)
 
 bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 {
+    if (m_log && m_log->on_cqe(cqe, req->type))
+        return true;
     const auto r = m_requests.find(req);
     if (r == m_requests.end())
         return false;

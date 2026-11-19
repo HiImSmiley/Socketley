@@ -1813,6 +1813,21 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_max_memory(bytes);
             return 0;
         }
+        case fnv1a("--logs"):
+            dns->set_logs(true);
+            return 0;
+        case fnv1a("--no-logs"):
+            dns->set_logs(false);
+            return 0;
+        case fnv1a("--logs-keep"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 3600, 100ull * 365 * 86400,
+                               "--logs-keep requires how long log lines are kept, at least 1h, as 14d\n", secs))
+                return 1;
+            dns->set_logs_keep(secs);
+            return 0;
+        }
         default:
             return -1;
     }
