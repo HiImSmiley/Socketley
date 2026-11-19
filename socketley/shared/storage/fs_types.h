@@ -1,0 +1,99 @@
+#pragma once
+// The file layer of a storage's buckets: what it answers, in one vocabulary every file protocol maps to its own.
+#include <cstdint>
+
+namespace socketley::fs
+{
+
+enum class fs_err : uint8_t
+{
+    ok,
+    not_found,
+    exists,
+    not_dir,
+    is_dir,
+    not_empty,
+    access,
+    // An open of another client's refuses this one (a share mode, a WebDAV lock taken as one).
+    sharing,
+    // A lock another client holds covers what this one would change, and its token was not given.
+    lock_conflict,
+    name_invalid,
+    too_long,
+    no_space,
+    quota,
+    // A handle, a token or an id that names nothing any more.
+    stale,
+    busy,
+    io,
+    not_supported,
+    read_only,
+    virus,
+    conflict,
+    cross_share,
+    // A condition the client set (WebDAV's If, an ETag) does not hold.
+    precondition,
+};
+
+// The status a WebDAV or HTTP client is answered for each, share_P76 8.2.8.
+inline int http_status(fs_err e)
+{
+    switch (e)
+    {
+        case fs_err::ok:            return 200;
+        case fs_err::not_found:     return 404;
+        case fs_err::exists:        return 412;
+        case fs_err::not_dir:
+        case fs_err::is_dir:
+        case fs_err::not_empty:
+        case fs_err::conflict:      return 409;
+        case fs_err::access:
+        case fs_err::read_only:
+        case fs_err::virus:         return 403;
+        case fs_err::sharing:
+        case fs_err::lock_conflict: return 423;
+        case fs_err::name_invalid:
+        case fs_err::too_long:      return 400;
+        case fs_err::no_space:
+        case fs_err::quota:         return 507;
+        case fs_err::stale:         return 410;
+        case fs_err::busy:          return 503;
+        case fs_err::not_supported: return 501;
+        case fs_err::cross_share:   return 502;
+        case fs_err::precondition:  return 412;
+        case fs_err::io:            return 500;
+    }
+    return 500;
+}
+
+inline const char* name_of(fs_err e)
+{
+    switch (e)
+    {
+        case fs_err::ok:            return "ok";
+        case fs_err::not_found:     return "not_found";
+        case fs_err::exists:        return "exists";
+        case fs_err::not_dir:       return "not_dir";
+        case fs_err::is_dir:        return "is_dir";
+        case fs_err::not_empty:     return "not_empty";
+        case fs_err::access:        return "access";
+        case fs_err::sharing:       return "sharing";
+        case fs_err::lock_conflict: return "lock_conflict";
+        case fs_err::name_invalid:  return "name_invalid";
+        case fs_err::too_long:      return "too_long";
+        case fs_err::no_space:      return "no_space";
+        case fs_err::quota:         return "quota";
+        case fs_err::stale:         return "stale";
+        case fs_err::busy:          return "busy";
+        case fs_err::io:            return "io";
+        case fs_err::not_supported: return "not_supported";
+        case fs_err::read_only:     return "read_only";
+        case fs_err::virus:         return "virus";
+        case fs_err::conflict:      return "conflict";
+        case fs_err::cross_share:   return "cross_share";
+        case fs_err::precondition:  return "precondition";
+    }
+    return "io";
+}
+
+}   // namespace socketley::fs
