@@ -702,3 +702,37 @@ TEST_CASE("a file left open is settled as its CLOSE would be: by TREE_DISCONNECT
     c.conn->closing();
     CHECK(c.store.objects["left-by-close.txt"] == "the client went away");
 }
+
+TEST_CASE("CANCEL has no answer, MAXIMUM_ALLOWED reads a read-only share, and a renamed file's writes keep its name")
+{
+    client c;
+    c.store.share_list.push_back({"ro", "b", "", true, false, "read only"});
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    // A frame of a CANCEL alone is answered with nothing at all, not with a frame of no length.
+    std::string cancel = c.request(cmd::cancel, std::string("\x04\0\0\0", 4), c.session, 0);
+    ::socketley::storage::smb::sign(c.dialect, c.signing, c.keys.signing, cancel);
+    c.sent.clear();
+    c.conn->take(cancel);
+    CHECK(c.sent.empty());
+    CHECK_FALSE(c.conn->busy());
+    // MAXIMUM_ALLOWED is whatever the share gives: reading here, and writing nothing.
+    REQUIRE(c.connect("ro") == status::success);
+    file_id r;
+    REQUIRE(c.create("readme.txt", disp_open, 0, r, 0x02000000) == status::success);
+    std::string got;
+    CHECK(c.read(r, 0, 100, got) == status::success);
+    CHECK(got == "hello from the store");
+    CHECK(c.write(r, 0, "x") == status::access_denied);
+    CHECK(c.close(r) == status::success);
+    // On a share that writes, MAXIMUM_ALLOWED writes; and what is written after a rename lands on the new name.
+    REQUIRE(c.connect("files") == status::success);
+    file_id f;
+    REQUIRE(c.create("before.txt", disp_create, 0, f, 0x02000000) == status::success);
+    REQUIRE(c.write(f, 0, "first") == status::success);
+    REQUIRE(c.rename(f, "after.txt", false) == status::success);
+    REQUIRE(c.write(f, 0, "again") == status::success);
+    REQUIRE(c.close(f) == status::success);
+    CHECK(c.store.objects["after.txt"] == "again");
+    CHECK_FALSE(c.store.objects.contains("before.txt"));
+}

@@ -297,13 +297,27 @@ std::string pipe::answer(std::string_view f)
         }
         case op_srv_get_info:
         {
+            // ServerName, a unique pointer, then the Level, of which 101 is answered.
+            size_t at = 4;
+            std::string server;
+            if (stub.size() < 4 || (le32(stub, 0) && !read_str(stub, at, server)))
+                return fault(call_id, ctx, nca_op_rng_error);
+            at = (at + 3) & ~size_t{3};
+            const uint32_t level = stub.size() >= at + 4 ? le32(stub, at) : 0;
+            if (level != 101)
+            {
+                o.u32(level);
+                o.u32(0);
+                o.u32(werr_unknown_level);
+                return response(call_id, ctx, o.out, max_frag);
+            }
             o.u32(101);
             o.ref();
             o.u32(500);
             o.ref();
             o.u32(10);
             o.u32(0);
-            // SV_TYPE_WORKSTATION | SV_TYPE_SERVER | SV_TYPE_SERVER_UNIX | SV_TYPE_SERVER_NT.
+            // SV_TYPE_WORKSTATION | SV_TYPE_SERVER | SV_TYPE_SERVER_UNIX | SV_TYPE_NT | SV_TYPE_SERVER_NT.
             o.u32(0x00009803);
             o.ref();
             o.str(server_name);

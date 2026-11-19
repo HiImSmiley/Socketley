@@ -184,6 +184,10 @@ TEST_CASE("NetShareGetInfo answers a share it has at level 1 and NERR_NetNameNot
     r = p.answer(request(21, std::string(4, '\0') + std::string("\x65\0\0\0", 4)));
     CHECK(g32(r, 24) == 101);
     CHECK(r.find(u16("NAS")) != std::string::npos);
+    // A level it does not answer is WERROR_INVALID_LEVEL, and the level asked for given back.
+    r = p.answer(request(21, std::string(4, '\0') + std::string("\x66\0\0\0", 4)));
+    CHECK(g32(r, 24) == 102);
+    CHECK(g32(r, r.size() - 4) == 0x7C);
     r = p.answer(request(99, {}));
     CHECK(static_cast<uint8_t>(r[2]) == 3);
     CHECK(g32(r, 24) == 0x1C010002);

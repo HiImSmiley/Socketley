@@ -20,7 +20,9 @@ constexpr uint32_t access_all  = 0x001F01FF;
 constexpr uint32_t access_read = 0x001200A9;
 // DesiredAccess bits that write: data, append, EA, attributes, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE/ALL.
 constexpr uint32_t access_writes = 0x00000002 | 0x00000004 | 0x00000010 | 0x00000100 | 0x00010000 | 0x00040000 |
-                                   0x00080000 | 0x40000000 | 0x10000000 | 0x02000000;
+                                   0x00080000 | 0x40000000 | 0x10000000;
+// MAXIMUM_ALLOWED, which asks for whatever the share gives: writing where it may, reading where it is read only.
+constexpr uint32_t access_maximum = 0x02000000;
 // A listing is read from the store a page at a time.
 constexpr size_t list_page = 1000;
 constexpr uint16_t credits_max = 256;
@@ -314,6 +316,14 @@ void connection::finish(const std::shared_ptr<work>& w)
         frame += m;
     }
     w->answers.clear();
+    // A frame of nothing but CANCELs is answered with nothing at all; a frame of no length would break the stream.
+    if (frame.empty())
+    {
+        m_busy = false;
+        if (m_idle)
+            m_idle();
+        return;
+    }
     if (w->sealed)
     {
         const auto s = m_sessions.find(w->sealed_session);
@@ -369,6 +379,12 @@ void connection::closing()
 void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r)
 {
     const auto c = static_cast<cmd>(h.command);
+    // What one session sealed speaks for that session alone, or its keys would vouch for another's unsigned requests.
+    if (w->sealed && h.session_id != w->sealed_session)
+    {
+        r(status::access_denied, {});
+        return;
+    }
     if (c == cmd::negotiate)
     {
         do_negotiate(msg, std::move(r));
@@ -744,8 +760,8 @@ void connection::do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_
         r(status_of(e), {});
         return;
     }
-    const bool writes = q.desired_access & access_writes;
     const bool ro = t.share.read_only || s.guest;
+    const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
     if (ro && writes)
     {
         r(status::access_denied, {});
@@ -1358,6 +1374,12 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         if (!rel.empty() && rel.back() == '/')
             rel.pop_back();
         std::replace(rel.begin(), rel.end(), '/', '\\');
+        // A folder's streams are none, which is an answer and not an unknown class.
+        if (q.info_class == fi_stream && o->directory)
+        {
+            r(status::success, build_buffer_resp({}));
+            return;
+        }
         give(file_info(q.info_class, entry_of(*o), "\\" + rel));
         return;
     }
@@ -1467,7 +1489,7 @@ void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
                 return;
             }
             m_store.list(who_of(*o), *sh, o->key, {}, 1, [this, alive, vid, r](fs::fs_err e, std::vector<fs::entry> page,
-                                                                            std::string)
+                                                                            std::string next)
             {
                 if (!*alive)
                     return;
@@ -1477,7 +1499,8 @@ void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
                     r(p ? status_of(e) : status::file_closed, {});
                     return;
                 }
-                if (!page.empty())
+                // A page the store gave empty with more behind it (its folder's own marker left out) is not empty.
+                if (!page.empty() || !next.empty())
                 {
                     r(status::directory_not_empty, {});
                     return;
@@ -1538,8 +1561,12 @@ void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
                 {
                     if (!*alive)
                         return;
+                    // Committed before the move, so the next write stages from the new name.
                     if (open* x = open_of(vid); x && e == fs::fs_err::ok)
+                    {
                         x->key = to;
+                        x->staging.reset();
+                    }
                     r(status_of(e), e == fs::fs_err::ok ? build_set_info() : std::string{});
                 });
             });

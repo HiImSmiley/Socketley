@@ -44,7 +44,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         c.take(std::string(reinterpret_cast<const char*>(data) + at, take));
         at += take;
         ++frames;
-        FUZZ_CHECK(sent.size() == 1, "a frame was answered other than once");
+        FUZZ_CHECK(sent.size() <= 1, "a frame was answered more than once");
+        FUZZ_CHECK(!c.busy(), "a memory backing's answer left the connection waiting");
+        // A frame of CANCELs alone has no answer.
+        if (sent.empty())
+            continue;
         const std::string& f = sent.front();
         if (f.empty())
             break;
@@ -52,8 +56,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         const size_t len = static_cast<size_t>(static_cast<uint8_t>(f[1])) << 16 |
                            static_cast<size_t>(static_cast<uint8_t>(f[2])) << 8 | static_cast<uint8_t>(f[3]);
         FUZZ_CHECK(len == f.size() - 4, "an answer's length is not its own");
+        FUZZ_CHECK(len > 0, "an answer of no length, which breaks the stream");
         FUZZ_CHECK(f.compare(4, 4, "\xFESMB") == 0 || f.compare(4, 4, "\xFDSMB") == 0, "an answer that is no SMB2");
-        FUZZ_CHECK(!c.busy(), "a memory backing's answer left the connection waiting");
     }
     FUZZ_CHECK(c.sessions() <= frames && c.opens() <= frames, "more sessions or opens than frames");
     return 0;
