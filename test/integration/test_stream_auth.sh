@@ -88,7 +88,7 @@ def scram(c, user, password, algo="sha256"):
 # Nothing before signing in.
 c = k.Conn(port)
 err, keys = k.api_versions(c, 3)
-check("ApiVersions is answered before signing in", err == 0 and 36 in keys and keys[17] == (1, 1), keys.get(17))
+check("ApiVersions is answered before signing in", err == 0 and 36 in keys and keys[17] == (0, 1), keys.get(17))
 try:
     k.metadata(c, None, 1)
     check("a Metadata before signing in ends the connection", False, "it was answered")
@@ -108,6 +108,39 @@ c.close()
 c = k.Conn(port)
 res = scram(c, "shop", "pencil", "sha512")
 check("SCRAM-SHA-512 signs in too", res[0] == "ok", res)
+c.close()
+
+# After SaslHandshake v0 the tokens go bare, each in a frame of its own, as librdkafka's feature check needs offered.
+def bare_scram(c, user, password):
+    r = c.call(17, 0, k.W().string("SCRAM-SHA-256").b)
+    if r.i16():
+        return "handshake"
+    def token(b):
+        c.s.sendall(struct.pack(">i", len(b)) + b)
+        return c._exact(struct.unpack(">i", c._exact(4))[0])
+    nonce = base64.b64encode(os.urandom(18)).decode()
+    first_bare = "n=%s,r=%s" % (user, nonce)
+    server_first = token(("n,," + first_bare).encode()).decode()
+    attrs = dict(a.split("=", 1) for a in server_first.split(","))
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(attrs["s"]), int(attrs["i"]))
+    ck = hmac.new(salted, b"Client Key", "sha256").digest()
+    final_wo = "c=biws,r=" + attrs["r"]
+    auth = (first_bare + "," + server_first + "," + final_wo).encode()
+    proof = bytes(a ^ b for a, b in zip(ck, hmac.new(hashlib.sha256(ck).digest(), auth, "sha256").digest()))
+    try:
+        server_final = token((final_wo + ",p=" + base64.b64encode(proof).decode()).encode()).decode()
+    except Exception:
+        return "closed"
+    sk = hmac.new(salted, b"Server Key", "sha256").digest()
+    return "ok" if server_final == "v=" + base64.b64encode(hmac.new(sk, auth, "sha256").digest()).decode() else server_final
+c = k.Conn(port)
+res = bare_scram(c, "shop", "pencil")
+check("SCRAM after SaslHandshake v0 signs in with bare tokens, and the server proves itself", res == "ok", res)
+check("and the client is served after it", len(k.metadata(c, None, 1)[0]) == 1)
+c.close()
+c = k.Conn(port)
+res = bare_scram(c, "shop", "wrong")
+check("a wrong password after SaslHandshake v0 ends the connection", res == "closed", res)
 c.close()
 
 c = k.Conn(port)

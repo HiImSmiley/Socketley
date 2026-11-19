@@ -120,6 +120,8 @@ struct kconn : socketley::http::server_conn
     // The SASL mechanism SaslHandshake agreed (0 none, 1 PLAIN, 2 SCRAM-SHA-256, 3 SCRAM-SHA-512), and its exchange.
     uint8_t sasl{0};
     std::unique_ptr<socketley::sasl::scram_server> scram;
+    // SaslHandshake v0 agreed a mechanism, so the frames that follow are bare SASL tokens until it is done.
+    bool bare_sasl{false};
     // The peer is this machine, where PLAIN on a port without TLS gives the password to nobody else.
     bool loopback{false};
 };
@@ -220,6 +222,10 @@ private:
     bool describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool sasl_token(const std::shared_ptr<kconn>& c, std::string_view frame);
+    // One SASL token taken, its answer (an error, a message, the token back) given to `answer`, now or later.
+    using sasl_answer = std::function<void(const std::shared_ptr<kconn>&, int16_t, const std::string&, const std::string&)>;
+    bool sasl_step(const std::shared_ptr<kconn>& c, std::string_view token, const sasl_answer& answer);
 
     // Idempotence: NONE, with `is_dup` and the batch it repeats when it is a retry; else why it is refused.
     int16_t check_producer(partition& p, const seglog::batch_view& b, producer_entry::batch& dup, bool& is_dup);

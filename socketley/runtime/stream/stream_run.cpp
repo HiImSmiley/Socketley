@@ -982,6 +982,7 @@ void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)
     c->principal = "User:" + user;
     c->sasl = 0;
     c->scram.reset();
+    c->bare_sasl = false;
 }
 
 // ─── the channel ────────────────────────────────────────────────────────────

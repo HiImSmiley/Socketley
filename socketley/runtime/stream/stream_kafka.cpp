@@ -48,7 +48,7 @@ constexpr api_range served[] = {
     {14, 0, 5},   // SyncGroup
     {15, 0, 5},   // DescribeGroups
     {16, 0, 4},   // ListGroups
-    {17, 1, 1},   // SaslHandshake, v1: the tokens go in SaslAuthenticate
+    {17, 0, 1},   // SaslHandshake: after v0 the tokens follow bare, after v1 in SaslAuthenticate
     {18, 0, 4},   // ApiVersions
     {19, 2, 7},   // CreateTopics
     {20, 1, 6},   // DeleteTopics
@@ -121,6 +121,8 @@ int32_t last_seq(int32_t base, int32_t delta)
 
 bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
 {
+    if (c->bare_sasl)
+        return sasl_token(c, frame);
     k::reader r(frame);
     const int16_t api = r.i16();
     const int16_t v = r.i16();
@@ -2034,8 +2036,27 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         c->sasl = 1;
     else
         resp.error_code = err::unsupported_sasl_mechanism;
+    c->bare_sasl = v == 0 && c->sasl != 0;
     respond(c, 17, v, corr, resp);
     return true;
+}
+
+bool stream_run::sasl_token(const std::shared_ptr<kconn>& c, std::string_view frame)
+{
+    // After SaslHandshake v0 a token is answered by a token in a frame of its own, and a refusal ends the connection.
+    return sasl_step(c, frame, [this](const std::shared_ptr<kconn>& cc, int16_t e, const std::string&,
+                                      const std::string& bytes) {
+        if (e)
+        {
+            server_of(cc)->close_conn(cc);
+            return;
+        }
+        char head[4];
+        seglog::store_be32(head, static_cast<int32_t>(bytes.size()));
+        cc->out.append(head, 4);
+        cc->out.append(bytes);
+        m_c.bytes_out += 4 + bytes.size();
+    });
 }
 
 bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
@@ -2043,16 +2064,23 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
     k::SaslAuthenticateRequest q;
     if (!q.decode(r, v))
         return bad_request(c);
-    k::SaslAuthenticateResponse resp;
-    resp.error_message_null = true;
-    const auto refuse = [&](int16_t e, std::string why) {
+    return sasl_step(c, q.auth_bytes, [this, v, corr](const std::shared_ptr<kconn>& cc, int16_t e,
+                                                      const std::string& why, const std::string& bytes) {
+        k::SaslAuthenticateResponse resp;
         resp.error_code = e;
         resp.error_message = why;
-        resp.error_message_null = false;
-        resp.auth_bytes = {};
+        resp.error_message_null = e == 0;
+        resp.auth_bytes = bytes;
+        respond(cc, 36, v, corr, resp);
+    });
+}
+
+bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view token, const sasl_answer& answer)
+{
+    const auto refuse = [&](int16_t e, std::string why) {
         c->sasl = 0;
         c->scram.reset();
-        respond(c, 36, v, corr, resp);
+        answer(c, e, why, std::string());
         return true;
     };
     if (c->sasl == 0)
@@ -2072,7 +2100,7 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
     if (c->sasl == 1)
     {
         socketley::sasl::plain_message m;
-        if (!socketley::sasl::parse_plain(q.auth_bytes, m))
+        if (!socketley::sasl::parse_plain(token, m))
         {
             missed();
             return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
@@ -2084,23 +2112,22 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
         auto matched = std::make_shared<bool>(false);
         std::weak_ptr<kconn> weak = c;
         const bool known = hash != nullptr;
-        const auto answer = [this, weak, v, corr, matched, known, user = m.user, missed] {
+        const auto checked = [this, weak, answer, matched, known, user = std::string(m.user), missed] {
             auto cc = weak.lock();
             if (!cc || cc->dead)
                 return;
-            k::SaslAuthenticateResponse out;
-            out.error_message_null = true;
             if (*matched && known)
+            {
                 sign_in(cc, user);
+                answer(cc, err::none, std::string(), std::string());
+            }
             else
             {
                 missed();
                 cc->sasl = 0;
-                out.error_code = err::sasl_authentication_failed;
-                out.error_message = "Authentication failed: Invalid username or password";
-                out.error_message_null = false;
+                answer(cc, err::sasl_authentication_failed, "Authentication failed: Invalid username or password",
+                       std::string());
             }
-            respond(cc, 36, v, corr, out);
             finish(cc);
         };
         m_pool.submit(m_pool.next_lane(),
@@ -2108,9 +2135,9 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
                           *matched = socketley::crypto::password_matches(h, pw);
                       },
                       // After the turn, since a pool that runs work in line would answer before the request is held.
-                      [this, alive = m_alive, answer] {
+                      [this, alive = m_alive, checked] {
                           if (*alive)
-                              later(answer);
+                              later(checked);
                       });
         return false;
     }
@@ -2121,7 +2148,7 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
     {
         c->scram = std::make_unique<socketley::sasl::scram_server>(hash);
         std::string user;
-        if (!c->scram->client_first(q.auth_bytes, user, why))
+        if (!c->scram->client_first(token, user, why))
         {
             missed();
             return refuse(err::sasl_authentication_failed, why);
@@ -2131,23 +2158,19 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
         // A name nobody has, or one without the field, is given a stand-in, so the answer says nothing of who exists.
         if (!text || !socketley::sasl::scram_parse(*text, cred))
             cred = socketley::sasl::scram_server::stand_in(hash, m_stand_in_secret, user);
-        const std::string first = c->scram->server_first(cred);
-        resp.auth_bytes = first;
-        respond(c, 36, v, corr, resp);
+        answer(c, err::none, std::string(), c->scram->server_first(cred));
         return true;
     }
     std::string final_msg;
-    if (!c->scram->client_final(q.auth_bytes, final_msg, why))
+    if (!c->scram->client_final(token, final_msg, why))
     {
         missed();
         return refuse(err::sasl_authentication_failed,
                       std::string("Authentication failed during authentication due to invalid credentials with SASL "
                                   "mechanism ") + mech);
     }
-    const std::string user = c->scram->user();
-    resp.auth_bytes = final_msg;
-    sign_in(c, user);
-    respond(c, 36, v, corr, resp);
+    sign_in(c, c->scram->user());
+    answer(c, err::none, std::string(), final_msg);
     return true;
 }
 
