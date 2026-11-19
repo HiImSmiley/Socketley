@@ -237,4 +237,33 @@ bool mic_holds(const authenticate& a, std::string_view session_key, std::string_
     return want.size() == 16 && crypto::secure_equal(want, a.mic);
 }
 
+std::string sign(std::string_view session_key, uint32_t flags, bool to_client, uint32_t seq, std::string_view msg)
+{
+    if (session_key.size() != 16)
+        return {};
+    // The magic constants with their NUL, as MS-NLMP 3.4.5.2 and 3.4.5.3 have them.
+    const std::string_view way = to_client ? "server-to-client" : "client-to-server";
+    std::string sign_magic = "session key to " + std::string(way) + " signing key magic constant";
+    std::string seal_magic = "session key to " + std::string(way) + " sealing key magic constant";
+    sign_magic += '\0';
+    seal_magic += '\0';
+    const std::string sign_key = crypto::md5(std::string(session_key) + sign_magic);
+    const size_t seal_len = (flags & f_128) ? 16 : (flags & f_56) ? 7 : 5;
+    const std::string seal_key = crypto::md5(std::string(session_key.substr(0, seal_len)) + seal_magic);
+    std::string seq_msg;
+    put32(seq_msg, seq);
+    seq_msg += msg;
+    std::string checksum = crypto::hmac_md5(sign_key, seq_msg);
+    if (sign_key.size() != 16 || seal_key.size() != 16 || checksum.size() != 16)
+        return {};
+    checksum.resize(8);
+    if (flags & f_key_exch)
+        checksum = crypto::rc4(seal_key, checksum);
+    std::string out;
+    put32(out, 1);
+    out += checksum;
+    put32(out, seq);
+    return out;
+}
+
 }   // namespace socketley::ntlm

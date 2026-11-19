@@ -79,4 +79,10 @@ bool verify(const authenticate& a, std::string_view ntowf2, std::string_view ser
 bool mic_holds(const authenticate& a, std::string_view session_key, std::string_view negotiate_msg,
                std::string_view challenge_msg, std::string_view authenticate_msg);
 
+// NTLM's signature of `msg` under the session's key (MS-NLMP 3.4.4.2, extended session security), as the server signs
+// toward the client (`to_client`) or the client toward it, with sequence number `seq`: 16 bytes, the checksum sealed
+// with RC4 when the session exchanged keys, from a fresh cipher, as its first and only sealed message is. SPNEGO's
+// mechListMIC is this over the DER of the mechanisms the client offered. Empty for a key that is not 16 bytes.
+std::string sign(std::string_view session_key, uint32_t flags, bool to_client, uint32_t seq, std::string_view msg);
+
 }   // namespace socketley::ntlm

@@ -225,3 +225,16 @@ TEST_CASE("a CHALLENGE names the server and carries the time, and broken message
     msg[8] = 1;
     CHECK_FALSE(n::parse_authenticate(msg, a));
 }
+
+TEST_CASE("NTLM's signature, as SPNEGO's mechListMIC is made, under MS-NLMP 4.2.4's session key")
+{
+    // Values from ~/socketley-perf/share/gen/ntlm_sign_vectors.py, whose keys and sealed "Plaintext" give 4.2.4.4's.
+    const std::string key(16, '\x55');
+    const std::string types = unhex("302206092a864882f71201020206092a864886f712010202060a2b06010401823702020a");
+    const uint32_t kx = socketley::ntlm::f_128 | socketley::ntlm::f_key_exch | socketley::ntlm::f_extended, plain = socketley::ntlm::f_128 | socketley::ntlm::f_extended;
+    CHECK(socketley::ntlm::sign(key, kx, false, 0, types) == unhex("01000000a997641ecdebadf700000000"));
+    CHECK(socketley::ntlm::sign(key, kx, true, 0, types) == unhex("01000000e7c6ab1d8180851000000000"));
+    CHECK(socketley::ntlm::sign(key, plain, false, 0, types) == unhex("01000000ad72097b13f2f22b00000000"));
+    CHECK(socketley::ntlm::sign(key, plain, true, 0, types) == unhex("01000000a1ceb6aad03a98f900000000"));
+    CHECK(socketley::ntlm::sign(std::string(15, '\x55'), kx, false, 0, types).empty());
+}
