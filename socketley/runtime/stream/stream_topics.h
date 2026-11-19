@@ -1,0 +1,93 @@
+#pragma once
+// What a stream knows of its topics, shared by every shard: each topic's id, its partitions and the shard that leads
+// each, and the settings given it, kept in <state>/stream/<name>/meta/topics, which shard 0 writes and the others
+// read again when it tells them it changed.
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "kafka/kafka_wire.h"
+#include "../../shared/persist/segment_log.h"
+
+namespace socketley::stream
+{
+
+// One topic setting of Kafka's TopicConfig: its name, its default as text, and whether its value is a number.
+struct config_key
+{
+    const char* name;
+    const char* fallback;
+    enum kind : uint8_t { number, text, boolean, policy, list } type;
+};
+const std::vector<config_key>& topic_config_keys();
+const config_key* find_config_key(std::string_view name);
+// Why `value` is no value for the setting, empty when it is.
+std::string config_value_refusal(const config_key& k, std::string_view value);
+
+struct topic_meta
+{
+    std::string name;
+    socketley::kafka::uuid id{};
+    // The shard that leads each partition.
+    std::vector<int32_t> owners;
+    // The settings given explicitly; the rest are the broker's.
+    std::map<std::string, std::string> configs;
+    bool internal{false};
+};
+
+struct broker_defaults
+{
+    int64_t retention_ms{7ll * 86400 * 1000};
+    int64_t retention_bytes{-1};
+    int64_t segment_bytes{1ll << 30};
+    int32_t partitions{1};
+    seglog::sync_policy sync{seglog::sync_policy::always};
+    int64_t flush_ms{1000};
+};
+
+// A topic's setting as given, or as the broker has it.
+std::string config_value(const topic_meta& t, const broker_defaults& d, const config_key& k);
+// The segment log's options for a topic's partitions.
+seglog::options log_options(const topic_meta& t, const broker_defaults& d);
+int32_t max_message_bytes(const topic_meta& t);
+bool log_append_time(const topic_meta& t);
+
+class topic_store
+{
+public:
+    // The file the topics are kept in, read now; false with `why` when it exists and cannot be read.
+    bool load(const std::string& path, std::string& why);
+    // Written whole and renamed over the old one, synced with its directory.
+    bool save(std::string& why) const;
+    const std::string& path() const { return m_path; }
+
+    const topic_meta* find(std::string_view name) const;
+    const topic_meta* find(const socketley::kafka::uuid& id) const;
+    topic_meta* find_mut(std::string_view name);
+    const std::map<std::string, topic_meta>& all() const { return m_topics; }
+    void put(topic_meta t) { std::string n = t.name; m_topics[n] = std::move(t); }
+    bool erase(std::string_view name) { return m_topics.erase(std::string(name)) > 0; }
+
+    // Why `name` is no topic name Kafka takes, empty when it is.
+    static std::string name_refusal(std::string_view name);
+    static socketley::kafka::uuid new_id();
+    static std::string id_text(const socketley::kafka::uuid& id);
+    // Kafka's shortened base64 of a topic id, as its tools print it.
+    static std::string id_base64(const socketley::kafka::uuid& id);
+
+private:
+    std::string m_path;
+    std::map<std::string, topic_meta> m_topics;
+};
+
+// The record Kafka keeps a committed offset in (__consumer_offsets key v1, value v3), so the file reads as Kafka's.
+std::string offset_key(std::string_view group, std::string_view topic, int32_t partition);
+std::string offset_value(int64_t offset, int32_t leader_epoch, std::string_view metadata, int64_t commit_ms);
+bool parse_offset_key(std::string_view key, std::string& group, std::string& topic, int32_t& partition);
+bool parse_offset_value(std::string_view value, int64_t& offset, int32_t& leader_epoch, std::string& metadata,
+                        int64_t& commit_ms);
+
+}   // namespace socketley::stream

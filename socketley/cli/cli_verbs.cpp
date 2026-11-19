@@ -71,6 +71,16 @@ constexpr verb verbs[] = {
     {"metrics", "alerts", "metrics", shape::name_verb_rest, {}, "alerts [--recent]"},
     {"metrics", "logs", "metrics", shape::name_verb_rest, {}, "logs ['<logql>'] [--since <duration>] [--limit <n>]"},
     {"metrics", "stats", "metrics", shape::name_verb_rest, {}, "stats"},
+    {"stream", "topics", "stream", shape::name_verb_rest, {}, "topics"},
+    {"stream", "topic", "stream", shape::name_verb_rest, {},
+     "topic create <topic> [--partitions <n>] [--keep <duration>|forever] [--compact] [--config <key>=<value>]... | "
+     "show <topic> | delete <topic>"},
+    {"stream", "produce", "stream", shape::name_verb_rest, {},
+     "produce <topic> [--key <key>] [--partition <n>] [--header <key>=<value>]... <value>"},
+    {"stream", "consume", "stream", shape::name_verb_rest, {},
+     "consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json]"},
+    {"stream", "groups", "stream", shape::name_verb_rest, {}, "groups"},
+    {"stream", "group", "stream", shape::name_verb_rest, {}, "group show <group>"},
     {"server", "send", "send", shape::name_rest, {}, "send <message>"},
     {"client", "send", "send", shape::name_rest, {}, "send <message>"},
 };

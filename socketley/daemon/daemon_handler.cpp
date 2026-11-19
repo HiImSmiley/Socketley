@@ -29,6 +29,9 @@
 #include "../runtime/metrics/metrics_instance.h"
 #include "../runtime/mcp/mcp_instance.h"
 #include "../runtime/web/web_instance.h"
+#include "../runtime/stream/stream_instance.h"
+#include "../runtime/stream/stream_command.h"
+#include "../shared/util/duration_parse.h"
 #include "../shared/persist/replaced_file.h"
 #include "../runtime/metrics/metrics_query.h"
 #include "../shared/http/url.h"
@@ -97,6 +100,7 @@ static std::string names_refusal(runtime_manager& manager, const runtime_instanc
 #include <cstring>
 #include "../shared/loop/blocking_write.h"
 #include <charconv>
+#include <cstdio>
 #include <chrono>
 #include <optional>
 #include <algorithm>
@@ -1634,6 +1638,7 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("db-query"):      return cmd_db_query(conn, pa);
         case fnv1a("dnssec"):        return cmd_dnssec(conn, pa);
         case fnv1a("tunnel"):        return cmd_tunnel(conn, pa);
+        case fnv1a("stream"):        return cmd_stream(conn, pa);
         case fnv1a("metrics"):       return cmd_metrics(conn, pa);
         case fnv1a("startup"):       return cmd_startup(conn, pa);
         default:
@@ -3894,6 +3899,316 @@ int daemon_handler::cmd_metrics(ipc_connection* conn, const parsed_args& pa)
     return status == "200" ? 0 : 1;
 }
 
+// A stream's verbs, each asked of the shard that answers it: topics are made and listed on shard 0, a record goes to
+// the shard leading its partition, and the groups are those of every shard.
+int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
+{
+    namespace sm = socketley::stream;
+    if (pa.count < 3)
+    {
+        conn->write_buf = command_usage::line("stream");
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    auto* instance = m_manager.get(name);
+    if (!instance || instance->get_type() != runtime_stream)
+    {
+        conn->write_buf = "no stream runtime named " + std::string(name) + "\n";
+        return 1;
+    }
+    if (instance->get_state() != runtime_running)
+    {
+        conn->write_buf = std::string(name) + " is not running\n";
+        return 1;
+    }
+    const size_t shards = std::max<uint32_t>(1, instance->get_shards());
+    const std::string_view verb = pa.args[2];
+    const auto start = [](sm::verb v) {
+        socketley::bytes::writer w(sm::command_prefix);
+        w.u8(static_cast<uint8_t>(v));
+        return w;
+    };
+    const auto ask = [&](size_t shard, std::string payload, std::string& reply) {
+        return ask_worker(conn, name, payload, reply, std::chrono::seconds(30), shard);
+    };
+    const auto told = [&](std::string reply) {
+        if (!reply.empty() && reply.back() != '\n')
+            reply += '\n';
+        const bool bad = reply.starts_with("error: ");
+        conn->write_buf = bad ? reply.substr(7) : reply;
+        return bad ? 1 : 0;
+    };
+    // The flag after `i`, or empty when there is none.
+    const auto value_of = [&](size_t& i) { return i + 1 < pa.count ? std::string(pa.args[++i]) : std::string(); };
+    std::string reply;
+    if (verb == "topics" && pa.count == 3)
+    {
+        if (!ask(0, start(sm::verb::topics).take(), reply))
+            return 2;
+        return told(reply);
+    }
+    if (verb == "groups" && pa.count == 3)
+    {
+        std::string all;
+        for (size_t s = 0; s < shards; ++s)
+        {
+            if (!ask(s, start(sm::verb::groups).take(), reply))
+                return 2;
+            all += reply;
+        }
+        conn->write_buf = all;
+        return 0;
+    }
+    if (verb == "group" && pa.count == 5 && pa.args[3] == "show")
+    {
+        for (size_t s = 0; s < shards; ++s)
+        {
+            auto w = start(sm::verb::group_show);
+            w.bytes(pa.args[4]);
+            if (!ask(s, w.take(), reply))
+                return 2;
+            if (!reply.starts_with("error: "))
+                return told(reply);
+        }
+        return told(reply);
+    }
+    if (verb == "topic" && pa.count >= 5)
+    {
+        const std::string_view sub = pa.args[3];
+        const std::string topic(pa.args[4]);
+        if (sub == "show" || sub == "delete")
+        {
+            auto w = start(sub == "show" ? sm::verb::topic_show : sm::verb::topic_delete);
+            w.bytes(topic);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return told(reply);
+        }
+        if (sub == "create")
+        {
+            uint32_t parts = 0;
+            std::string conf;
+            for (size_t i = 5; i < pa.count; ++i)
+            {
+                const std::string_view f = pa.args[i];
+                if (f == "--partitions")
+                {
+                    const std::string v = value_of(i);
+                    const auto r = std::from_chars(v.data(), v.data() + v.size(), parts);
+                    if (v.empty() || r.ec != std::errc() || r.ptr != v.data() + v.size() || parts < 1 || parts > 10000)
+                    {
+                        conn->write_buf = "--partitions requires a count from 1 to 10000\n";
+                        return 1;
+                    }
+                }
+                else if (f == "--keep")
+                {
+                    const std::string v = value_of(i);
+                    uint64_t secs = 0;
+                    if (v == "forever")
+                        conf += "retention.ms=-1\n";
+                    else if (!v.empty() && parse_duration_seconds(v, 1000ull * 365 * 86400, secs) == duration_parse::ok)
+                        conf += "retention.ms=" + std::to_string(secs * 1000) + "\n";
+                    else
+                    {
+                        conn->write_buf = "--keep requires how long records are kept, as 30d or 1y, or forever\n";
+                        return 1;
+                    }
+                }
+                else if (f == "--compact")
+                    conf += "cleanup.policy=compact\n";
+                else if (f == "--config")
+                {
+                    const std::string v = value_of(i);
+                    if (v.find('=') == std::string::npos)
+                    {
+                        conn->write_buf = "--config requires a topic setting as key=value, such as retention.ms=86400000\n";
+                        return 1;
+                    }
+                    conf += v + "\n";
+                }
+                else
+                {
+                    conn->write_buf = command_usage::line("stream");
+                    return 1;
+                }
+            }
+            auto w = start(sm::verb::topic_create);
+            w.bytes(topic);
+            w.u32(parts);
+            w.bytes(conf);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return reply == "ok" ? 0 : told(reply);
+        }
+    }
+    if (verb == "produce" && pa.count >= 5)
+    {
+        const std::string topic(pa.args[3]);
+        std::string key, headers, value;
+        bool keyed = false, have_value = false;
+        uint32_t partition = UINT32_MAX;
+        for (size_t i = 4; i < pa.count; ++i)
+        {
+            const std::string_view f = pa.args[i];
+            if (f == "--key")
+            {
+                key = value_of(i);
+                keyed = true;
+            }
+            else if (f == "--partition")
+            {
+                const std::string v = value_of(i);
+                const auto r = std::from_chars(v.data(), v.data() + v.size(), partition);
+                if (v.empty() || r.ec != std::errc() || r.ptr != v.data() + v.size())
+                {
+                    conn->write_buf = "--partition requires a partition's number\n";
+                    return 1;
+                }
+            }
+            else if (f == "--header")
+            {
+                const std::string v = value_of(i);
+                if (v.find('=') == std::string::npos)
+                {
+                    conn->write_buf = "--header requires key=value\n";
+                    return 1;
+                }
+                headers += v + "\n";
+            }
+            else if (!have_value)
+            {
+                value = std::string(f);
+                have_value = true;
+            }
+            else
+            {
+                conn->write_buf = command_usage::line("stream");
+                return 1;
+            }
+        }
+        if (!have_value)
+        {
+            conn->write_buf = "produce requires the record's value\n";
+            return 1;
+        }
+        auto where = start(sm::verb::where);
+        where.bytes(topic);
+        where.u32(partition);
+        where.bytes(key);
+        where.flag(keyed);
+        if (!ask(0, where.take(), reply))
+            return 2;
+        uint32_t part = 0, shard = 0;
+        if (reply.starts_with("error: ") || std::sscanf(reply.c_str(), "%u %u", &part, &shard) != 2 || shard >= shards)
+            return told(reply);
+        auto w = start(sm::verb::produce);
+        w.bytes(topic);
+        w.u32(part);
+        w.bytes(key);
+        w.flag(!keyed);
+        w.bytes(value);
+        w.bytes(headers);
+        if (!ask(shard, w.take(), reply))
+            return 2;
+        if (reply.starts_with("error: "))
+            return told(reply);
+        conn->write_buf.clear();
+        return 0;
+    }
+    if (verb == "consume" && pa.count >= 4)
+    {
+        const std::string topic(pa.args[3]);
+        std::string from = "earliest";
+        bool json = false;
+        uint32_t partition = UINT32_MAX, count = 100;
+        for (size_t i = 4; i < pa.count; ++i)
+        {
+            const std::string_view f = pa.args[i];
+            const std::string v = f.starts_with("--") ? value_of(i) : std::string();
+            uint64_t secs = 0;
+            if (f == "--partition" && std::from_chars(v.data(), v.data() + v.size(), partition).ec == std::errc() && !v.empty())
+                continue;
+            if (f == "--count" && std::from_chars(v.data(), v.data() + v.size(), count).ec == std::errc() && !v.empty())
+                continue;
+            if (f == "--format" && (v == "raw" || v == "json"))
+            {
+                json = v == "json";
+                continue;
+            }
+            if (f == "--from" && !v.empty())
+            {
+                if (v == "earliest" || v == "latest" || std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+                    from = v;
+                else if (parse_duration_seconds(v, 100ull * 365 * 86400, secs) == duration_parse::ok)
+                    from = "@" + std::to_string(socketley::wall::now_ms() - static_cast<int64_t>(secs) * 1000);
+                else
+                {
+                    conn->write_buf = "--from requires earliest, latest, an offset or how long ago, as 1h\n";
+                    return 1;
+                }
+                continue;
+            }
+            conn->write_buf = command_usage::line("stream");
+            return 1;
+        }
+        std::string out;
+        uint32_t got = 0;
+        for (uint32_t p = partition == UINT32_MAX ? 0 : partition; got < count; ++p)
+        {
+            auto where = start(sm::verb::where);
+            where.bytes(topic);
+            where.u32(p);
+            where.bytes("");
+            where.flag(false);
+            if (!ask(0, where.take(), reply))
+                return 2;
+            uint32_t part = 0, shard = 0;
+            if (reply.starts_with("error: ") || std::sscanf(reply.c_str(), "%u %u", &part, &shard) != 2 || shard >= shards)
+            {
+                // Past the last partition is the end of an all-partition read, and an error for a named one.
+                if (p > 0 && partition == UINT32_MAX)
+                    break;
+                return told(reply);
+            }
+            auto w = start(sm::verb::consume);
+            w.bytes(topic);
+            w.u32(part);
+            w.bytes(from);
+            w.u32(count - got);
+            if (!ask(shard, w.take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+            socketley::bytes::reader r(reply);
+            uint32_t n = 0;
+            uint64_t next = 0;
+            if (!r.u32(n) || !r.u64(next))
+                return told("error: the records did not arrive whole");
+            for (uint32_t k = 0; k < n; ++k)
+            {
+                uint64_t off = 0, ts = 0;
+                std::string key, value;
+                if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 30) || !r.bytes(value, 1u << 30))
+                    return told("error: the records did not arrive whole");
+                if (json)
+                    out += "{\"partition\":" + std::to_string(part) + ",\"offset\":" + std::to_string(off) +
+                           ",\"timestamp\":" + std::to_string(static_cast<int64_t>(ts)) + ",\"key\":" +
+                           socketley::json::quote(key) + ",\"value\":" + socketley::json::quote(value) + "}\n";
+                else
+                    out += value + "\n";
+                ++got;
+            }
+            if (partition != UINT32_MAX)
+                break;
+        }
+        conn->write_buf = std::move(out);
+        return 0;
+    }
+    conn->write_buf = command_usage::line("stream");
+    return 1;
+}
+
 // A tunnel edge's agents: an invitation made, the agents listed, or one revoked, the edge's worker reading the file
 // again within a second and cutting off an agent no longer in it.
 int daemon_handler::cmd_tunnel(ipc_connection* conn, const parsed_args& pa)
@@ -5249,6 +5564,17 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                         return 1;
                     }
                     result = parse_web_flags(static_cast<web_instance*>(instance), pa, i, name);
+                    break;
+                case runtime_stream:
+                    // A stream reads its own settings when it starts, as a tunnel does.
+                    if (is_running && runtime_schema::offered(pa.args[i], type))
+                    {
+                        restore_edit();
+                        std::cout << pa.args[i] << " changes a stream when it starts: socketley edit " << name << " "
+                                  << pa.args[i] << " ... --restart\n";
+                        return 1;
+                    }
+                    result = parse_stream_flags(static_cast<stream_instance*>(instance), pa, i, name);
                     break;
                 default:
                     // A registered type's fields reach its worker at the next
@@ -7736,7 +8062,8 @@ bool daemon_handler::serve_map_request(const std::string& op,
         // only a worker turns.
         if (cfg.type == runtime_sync || cfg.type == runtime_idp || cfg.type == runtime_db ||
             cfg.type == runtime_mqtt || cfg.type == runtime_mail || cfg.type == runtime_tunnel ||
-            cfg.type == runtime_metrics || cfg.type == runtime_mcp || cfg.type == runtime_web)
+            cfg.type == runtime_metrics || cfg.type == runtime_mcp || cfg.type == runtime_web ||
+            cfg.type == runtime_stream)
             inst->mark_out_of_process();
         inst->set_lua_created(true);
         inst->set_child_policy(

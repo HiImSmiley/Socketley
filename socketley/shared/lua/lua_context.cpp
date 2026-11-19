@@ -3354,6 +3354,7 @@ void lua_context::register_bindings(runtime_instance* owner)
             // No verbs of their own yet.
             break;
         case runtime_web:
+        case runtime_stream:
             // Runs no script: config_refusal turns --lua away.
             break;
     }

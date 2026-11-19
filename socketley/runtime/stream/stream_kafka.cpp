@@ -1,0 +1,1913 @@
+// The Kafka APIs a stream shard answers, each decoded with the generated codecs and answered in its own version.
+#include "stream_run.h"
+
+#include <algorithm>
+#include <cstring>
+#include <deque>
+#include <tuple>
+
+#include <arpa/inet.h>
+#include <sys/statvfs.h>
+
+#include "stream_command.h"
+#include "stream_instance.h"
+#include "kafka/kafka_errors.h"
+#include "../../shared/ipc/shard_target.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::stream
+{
+
+namespace err = socketley::kafka::err;
+namespace k = socketley::kafka;
+
+namespace
+{
+struct api_range
+{
+    int16_t key, min, max;
+};
+
+// What this broker answers: each API from Kafka's lowest version to the highest whose fields it fills in.
+constexpr api_range served[] = {
+    {0, 3, 11},   // Produce
+    {1, 4, 12},   // Fetch
+    {2, 1, 7},    // ListOffsets
+    {3, 0, 12},   // Metadata
+    {8, 2, 8},    // OffsetCommit
+    {9, 1, 7},    // OffsetFetch
+    {10, 0, 4},   // FindCoordinator
+    {11, 0, 9},   // JoinGroup
+    {12, 0, 4},   // Heartbeat
+    {13, 0, 5},   // LeaveGroup
+    {14, 0, 5},   // SyncGroup
+    {15, 0, 5},   // DescribeGroups
+    {16, 0, 4},   // ListGroups
+    {17, 0, 1},   // SaslHandshake
+    {18, 0, 4},   // ApiVersions
+    {19, 2, 7},   // CreateTopics
+    {20, 1, 6},   // DeleteTopics
+    {21, 0, 2},   // DeleteRecords
+    {22, 0, 4},   // InitProducerId
+    {23, 2, 4},   // OffsetForLeaderEpoch
+    {29, 1, 3},   // DescribeAcls
+    {32, 1, 4},   // DescribeConfigs
+    {33, 0, 2},   // AlterConfigs
+    {35, 1, 4},   // DescribeLogDirs
+    {36, 0, 2},   // SaslAuthenticate
+    {37, 0, 3},   // CreatePartitions
+    {42, 0, 2},   // DeleteGroups
+    {44, 0, 1},   // IncrementalAlterConfigs
+    {47, 0, 0},   // OffsetDelete
+    {60, 0, 1},   // DescribeCluster
+    {61, 0, 0},   // DescribeProducers
+    {75, 0, 0},   // DescribeTopicPartitions
+};
+
+const api_range* served_range(int16_t key)
+{
+    for (const auto& a : served)
+        if (a.key == key)
+            return &a;
+    return nullptr;
+}
+
+int16_t first_flexible(int16_t key)
+{
+    for (const auto& s : k::api_specs)
+        if (s.key == key)
+            return s.first_flexible;
+    return -1;
+}
+
+int64_t now_ms() { return socketley::wall::now_ms(); }
+
+int8_t config_type_of(const config_key& key)
+{
+    switch (key.type)
+    {
+        case config_key::number: return 5;
+        case config_key::boolean: return 1;
+        case config_key::list: return 7;
+        default: return 2;
+    }
+}
+
+std::string peer_text(const sockaddr_storage& peer)
+{
+    char buf[INET6_ADDRSTRLEN] = {};
+    if (peer.ss_family == AF_INET)
+        ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(&peer)->sin_addr, buf, sizeof buf);
+    else if (peer.ss_family == AF_INET6)
+        ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_addr, buf, sizeof buf);
+    return std::string("/") + buf;
+}
+
+// The next sequence after `s`, which wraps to 0 past INT32_MAX as a producer's does.
+int32_t next_seq(int32_t s) { return s == INT32_MAX ? 0 : s + 1; }
+int32_t last_seq(int32_t base, int32_t delta)
+{
+    const int64_t v = static_cast<int64_t>(base) + delta;
+    return static_cast<int32_t>(v > INT32_MAX ? v - INT32_MAX - 1 : v);
+}
+}   // namespace
+
+// ─── dispatch ───────────────────────────────────────────────────────────────
+
+bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
+{
+    k::reader r(frame);
+    const int16_t api = r.i16();
+    const int16_t v = r.i16();
+    const int32_t corr = r.i32();
+    bool client_null = false;
+    const std::string_view client = r.string(client_null);
+    if (!r.ok())
+    {
+        if (!c->forwarded)
+            server_of(c)->close_conn(c);
+        return true;
+    }
+    const api_range* a = served_range(api);
+    if (!a || v < a->min || v > a->max)
+    {
+        if (api == k::ApiVersionsRequest::api_key)
+        {
+            // Answered as v0, which every client reads, with the versions it may ask in again.
+            k::ApiVersionsResponse resp;
+            resp.error_code = err::unsupported_version;
+            for (const auto& s : served)
+                resp.api_keys.push_back({s.key, s.min, s.max});
+            respond(c, api, 0, corr, resp);
+            return true;
+        }
+        LOG_DEBUG(("stream " + std::string(m_owner.get_name()) + ": API " + std::to_string(api) + " v" +
+                   std::to_string(v) + " is not served; the connection is ended").c_str());
+        if (!c->forwarded)
+            server_of(c)->close_conn(c);
+        return true;
+    }
+    if (const int16_t fl = first_flexible(api); fl >= 0 && v >= fl)
+    {
+        const uint32_t n = r.tag_count();
+        for (uint32_t i = 0; i < n && r.ok(); ++i)
+        {
+            r.uvarint32();
+            r.skip(r.uvarint32());
+        }
+    }
+    if (!c->authed && api != k::ApiVersionsRequest::api_key && api != k::SaslHandshakeRequest::api_key &&
+        api != k::SaslAuthenticateRequest::api_key)
+    {
+        server_of(c)->close_conn(c);
+        return true;
+    }
+    if (c->client_id.empty() && !client_null)
+        c->client_id = std::string(client.substr(0, 256));
+    m_frame = frame;
+    switch (api)
+    {
+        case 0: return produce(c, v, corr, r);
+        case 1: return fetch(c, v, corr, r);
+        case 2: return list_offsets(c, v, corr, r);
+        case 3: return metadata(c, v, corr, r);
+        case 8: return offset_commit(c, v, corr, r);
+        case 9: return offset_fetch(c, v, corr, r);
+        case 10: return find_coordinator(c, v, corr, r);
+        case 11: return join_group(c, v, corr, r);
+        case 12: return heartbeat(c, v, corr, r);
+        case 13: return leave_group(c, v, corr, r);
+        case 14: return sync_group(c, v, corr, r);
+        case 15: return describe_groups(c, v, corr, r);
+        case 16: return list_groups(c, v, corr, r);
+        case 17: return sasl_handshake(c, v, corr, r);
+        case 18: return api_versions(c, v, corr, r);
+        case 19: return create_topics(c, v, corr, r);
+        case 20: return delete_topics(c, v, corr, r);
+        case 21: return delete_records(c, v, corr, r);
+        case 22: return init_producer_id(c, v, corr, r);
+        case 23: return offset_for_leader_epoch(c, v, corr, r);
+        case 29: return describe_acls(c, v, corr, r);
+        case 32: return describe_configs(c, v, corr, r);
+        case 33: return alter_configs(c, v, corr, r, false);
+        case 35: return describe_log_dirs(c, v, corr, r);
+        case 36: return sasl_authenticate(c, v, corr, r);
+        case 37: return create_partitions(c, v, corr, r);
+        case 42: return delete_groups(c, v, corr, r);
+        case 44: return alter_configs(c, v, corr, r, true);
+        case 47: return offset_delete(c, v, corr, r);
+        case 60: return describe_cluster(c, v, corr, r);
+        case 61: return describe_producers(c, v, corr, r);
+        case 75: return describe_topic_partitions(c, v, corr, r);
+        default: break;
+    }
+    if (!c->forwarded)
+        server_of(c)->close_conn(c);
+    return true;
+}
+
+bool stream_run::bad_request(const std::shared_ptr<kconn>& c)
+{
+    ++m_c.request_errors;
+    if (!c->forwarded)
+        server_of(c)->close_conn(c);
+    return true;
+}
+
+bool stream_run::forward(const std::shared_ptr<kconn>& c, std::string_view frame)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return bad_request(c);
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::kafka));
+    w.bytes(frame);
+    const uint64_t cookie = m_next_cookie++;
+    m_forwards[cookie] = c;
+    if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), 0), w.take()))
+    {
+        m_forwards.erase(cookie);
+        return bad_request(c);
+    }
+    return false;
+}
+
+// ─── versions and metadata ──────────────────────────────────────────────────
+
+bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::ApiVersionsRequest q;
+    k::ApiVersionsResponse resp;
+    if (!q.decode(r, v))
+        resp.error_code = err::invalid_request;
+    for (const auto& s : served)
+        resp.api_keys.push_back({s.key, s.min, s.max});
+    resp.finalized_features_epoch = -1;
+    respond(c, k::ApiVersionsRequest::api_key, v, corr, resp);
+    return true;
+}
+
+bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::MetadataRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::MetadataResponse resp;
+    const std::string host = advertised_host(*c);
+    for (uint32_t s = 0; s < m_shards; ++s)
+    {
+        auto& b = resp.brokers.emplace_back();
+        b.node_id = broker_id(s);
+        b.host = host;
+        b.port = broker_port(s);
+        b.rack_null = true;
+    }
+    resp.cluster_id = m_cluster_id;
+    resp.cluster_id_null = false;
+    resp.controller_id = 0;
+    resp.cluster_authorized_operations = INT32_MIN;
+    const auto add = [&](const topic_meta& t) {
+        auto& e = resp.topics.emplace_back();
+        e.name = t.name;
+        e.topic_id = t.id;
+        e.is_internal = t.internal;
+        e.topic_authorized_operations = INT32_MIN;
+        for (size_t i = 0; i < t.owners.size(); ++i)
+        {
+            auto& p = e.partitions.emplace_back();
+            p.partition_index = static_cast<int32_t>(i);
+            p.leader_id = broker_id(static_cast<uint32_t>(t.owners[i]));
+            p.leader_epoch = 0;
+            p.replica_nodes = {p.leader_id};
+            p.isr_nodes = {p.leader_id};
+        }
+    };
+    const bool all = v >= 1 ? q.topics_null : q.topics.empty();
+    if (all)
+    {
+        for (const auto& [n, t] : m_topics.all())
+            add(t);
+    }
+    else
+        for (const auto& rt : q.topics)
+        {
+            const topic_meta* t = !rt.name_null && !rt.name.empty() ? m_topics.find(rt.name) : m_topics.find(rt.topic_id);
+            const bool may_create = m_owner.get_auto_create() && (v < 4 || q.allow_auto_topic_creation);
+            if (!t && may_create && !rt.name_null && topic_store::name_refusal(rt.name).empty())
+            {
+                if (m_shard == 0)
+                {
+                    std::string why;
+                    create_topic(rt.name, -1, {}, false, why);
+                    t = m_topics.find(rt.name);
+                }
+                else if (auto* mgr = m_owner.get_runtime_manager())
+                {
+                    socketley::bytes::writer w(command_prefix);
+                    w.u8(static_cast<uint8_t>(verb::topic_create));
+                    w.bytes(rt.name);
+                    w.u32(0);
+                    w.bytes("");
+                    mgr->requests().post(this, 0, shard_target(m_owner.get_name(), 0), w.take(), request_class::background);
+                    auto& e = resp.topics.emplace_back();
+                    e.error_code = err::leader_not_available;
+                    e.name = rt.name;
+                    continue;
+                }
+            }
+            if (!t)
+            {
+                auto& e = resp.topics.emplace_back();
+                e.error_code = rt.name_null || rt.name.empty() ? err::unknown_topic_id : err::unknown_topic_or_partition;
+                e.name = rt.name;
+                e.name_null = rt.name_null;
+                e.topic_id = rt.topic_id;
+                e.topic_authorized_operations = INT32_MIN;
+                continue;
+            }
+            add(*t);
+        }
+    respond(c, 3, v, corr, resp);
+    return true;
+}
+
+// ─── produce ────────────────────────────────────────────────────────────────
+
+namespace
+{
+struct produce_op
+{
+    std::weak_ptr<kconn> conn;
+    int16_t version{0};
+    int32_t correlation{0};
+    k::ProduceResponse resp;
+    int pending{0};
+};
+}   // namespace
+
+int16_t stream_run::check_producer(partition& p, const seglog::batch_view& b, producer_entry::batch& dup, bool& is_dup)
+{
+    is_dup = false;
+    if (b.producer_id < 0)
+        return err::none;
+    auto it = p.producers.find(b.producer_id);
+    // A producer this partition has no state for starts where it says, so a restart that lost it fences no one.
+    if (it == p.producers.end())
+        return err::none;
+    const producer_entry& e = it->second;
+    if (b.producer_epoch < e.epoch)
+        return err::invalid_producer_epoch;
+    if (b.producer_epoch > e.epoch)
+        return b.base_sequence == 0 ? err::none : err::out_of_order_sequence_number;
+    const int32_t last = last_seq(b.base_sequence, b.last_offset_delta);
+    for (const auto& x : e.recent)
+        if (x.first_seq == b.base_sequence && x.last_seq == last)
+        {
+            dup = x;
+            is_dup = true;
+            return err::none;
+        }
+    if (!e.recent.empty() && b.base_sequence != next_seq(e.recent.back().last_seq))
+        return err::out_of_order_sequence_number;
+    return err::none;
+}
+
+void stream_run::note_producer(partition& p, const seglog::batch_view& b, int64_t base, int64_t last)
+{
+    if (b.producer_id < 0)
+        return;
+    producer_entry& e = p.producers[b.producer_id];
+    if (b.producer_epoch != e.epoch)
+    {
+        e.epoch = b.producer_epoch;
+        e.recent.clear();
+    }
+    e.recent.push_back({b.base_sequence, last_seq(b.base_sequence, b.last_offset_delta), base, last});
+    if (e.recent.size() > 5)
+        e.recent.pop_front();
+    e.last_ts = b.max_ts;
+}
+
+bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::ProduceRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    auto op = std::make_shared<produce_op>();
+    op->conn = c;
+    op->version = v;
+    op->correlation = corr;
+    const bool acks0 = q.acks == 0;
+    const bool acks_ok = q.acks == 0 || q.acks == 1 || q.acks == -1;
+    const int64_t now = now_ms();
+    op->resp.responses.resize(q.topic_data.size());
+    for (size_t ti = 0; ti < q.topic_data.size(); ++ti)
+    {
+        const auto& tq = q.topic_data[ti];
+        auto& tr = op->resp.responses[ti];
+        tr.name = tq.name;
+        tr.topic_id = tq.topic_id;
+        const topic_meta* tm = m_topics.find(tq.name);
+        tr.partition_responses.resize(tq.partition_data.size());
+        for (size_t pi = 0; pi < tq.partition_data.size(); ++pi)
+        {
+            const auto& pq = tq.partition_data[pi];
+            auto& pr = tr.partition_responses[pi];
+            pr.index = pq.index;
+            pr.base_offset = -1;
+            pr.log_append_time_ms = -1;
+            pr.log_start_offset = -1;
+            pr.error_message_null = true;
+            partition* part = nullptr;
+            int16_t e = err::none;
+            if (!acks_ok)
+                e = err::invalid_required_acks;
+            else if (!q.transactional_id_null)
+                e = err::transactional_id_authorization_failed;
+            else if (!tm || pq.index < 0 || static_cast<size_t>(pq.index) >= tm->owners.size())
+                e = err::unknown_topic_or_partition;
+            else if (tm->internal)
+                e = err::topic_authorization_failed;
+            else if (!(part = local(tm->name, pq.index)))
+                e = err::not_leader_or_follower;
+            else if (part->log->offline())
+                e = err::kafka_storage_error;
+            else if (pq.records_null || pq.records.mem.size() < seglog::batch_header)
+                e = err::corrupt_message;
+            else if (m_owner.get_max_bytes() && m_total_bytes + pq.records.mem.size() > m_owner.get_max_bytes())
+            {
+                e = err::policy_violation;
+                pr.error_message = "the stream holds its --max-bytes";
+                pr.error_message_null = false;
+            }
+            if (e)
+            {
+                pr.error_code = e;
+                continue;
+            }
+            // Every batch checked before any is appended, so a partition takes all of a request's or none.
+            const char* data = pq.records.mem.data();
+            const size_t n = pq.records.mem.size();
+            std::vector<std::pair<size_t, uint32_t>> batches;
+            for (size_t at = 0; at < n;)
+            {
+                seglog::batch_view b;
+                const char* why = nullptr;
+                if (!seglog::batch_view::parse(data + at, n - at, b, why))
+                {
+                    e = err::corrupt_message;
+                    pr.error_message = why;
+                    break;
+                }
+                if (static_cast<int64_t>(b.size()) > max_message_bytes(*tm))
+                {
+                    e = err::message_too_large;
+                    break;
+                }
+                if (b.record_count <= 0 || !b.crc_ok(data + at))
+                {
+                    e = err::corrupt_message;
+                    break;
+                }
+                if (b.transactional() || b.control())
+                {
+                    e = err::transactional_id_authorization_failed;
+                    break;
+                }
+                batches.emplace_back(at, b.size());
+                at += b.size();
+            }
+            int64_t wait_end = -1;
+            bool first = true;
+            for (const auto& [at, len] : batches)
+            {
+                if (e)
+                    break;
+                char* bp = const_cast<char*>(data + at);
+                seglog::batch_view b;
+                const char* why = nullptr;
+                seglog::batch_view::parse(bp, len, b, why);
+                producer_entry::batch dup{};
+                bool is_dup = false;
+                e = check_producer(*part, b, dup, is_dup);
+                if (e)
+                    break;
+                int64_t base = 0, last = 0;
+                if (is_dup)
+                {
+                    base = dup.base;
+                    last = dup.last;
+                    ++m_c.duplicates;
+                }
+                else
+                {
+                    seglog::log::appended ap;
+                    const bool ok = acks0 ? part->log->append_copy(std::string(bp, len), now, ap)
+                                          : part->log->append(bp, len, 0, now, log_append_time(*tm), c, ap);
+                    if (!ok)
+                    {
+                        e = err::kafka_storage_error;
+                        break;
+                    }
+                    base = ap.base;
+                    last = ap.last;
+                    note_producer(*part, b, base, last);
+                    m_c.records_in += static_cast<uint64_t>(b.record_count);
+                    ++m_c.batches_in;
+                    m_c.bytes_in += len;
+                    m_total_bytes += len;
+                }
+                if (first)
+                {
+                    pr.base_offset = base;
+                    first = false;
+                }
+                wait_end = std::max(wait_end, last + 1);
+            }
+            pr.error_code = e;
+            pr.error_message_null = pr.error_message.empty();
+            pr.log_start_offset = part->log->start();
+            if (log_append_time(*tm) && wait_end >= 0)
+                pr.log_append_time_ms = now;
+            if (wait_end < 0)
+                continue;
+            ++op->pending;
+            const std::string topic = tm->name;
+            const int32_t index = pq.index;
+            part->log->when_durable(wait_end, [this, op, topic, index, ti, pi](bool ok) {
+                later([this, op, topic, index, ti, pi, ok] {
+                    if (!ok)
+                    {
+                        ++m_c.storage_errors;
+                        op->resp.responses[ti].partition_responses[pi].error_code = err::kafka_storage_error;
+                    }
+                    else if (partition* p = local(topic, index))
+                        wake_fetches(*p);
+                    if (--op->pending > 0)
+                        return;
+                    auto cc = op->conn.lock();
+                    if (!cc || cc->dead || op->version < 0)
+                        return;
+                    respond(cc, 0, op->version, op->correlation, op->resp);
+                    finish(cc);
+                });
+            });
+        }
+    }
+    // acks=0 is answered by nothing at all; its batches were copied, so the request's bytes may go now.
+    if (acks0)
+    {
+        op->version = -1;
+        return true;
+    }
+    if (op->pending == 0)
+    {
+        respond(c, 0, v, corr, op->resp);
+        return true;
+    }
+    return false;
+}
+
+// ─── fetch ──────────────────────────────────────────────────────────────────
+
+size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
+{
+    const k::FetchRequest& q = w.req;
+    const int16_t v = w.version;
+    int64_t remaining = v >= 3 && q.max_bytes > 0 ? q.max_bytes : INT32_MAX;
+    size_t total = 0;
+    w.has_error = false;
+    out.responses.clear();
+    for (const auto& t : q.topics)
+    {
+        auto& tr = out.responses.emplace_back();
+        tr.topic = t.topic;
+        tr.topic_id = t.topic_id;
+        const topic_meta* tm = v >= 13 ? m_topics.find(t.topic_id) : m_topics.find(t.topic);
+        for (const auto& fp : t.partitions)
+        {
+            auto& pd = tr.partitions.emplace_back();
+            pd.partition_index = fp.partition;
+            pd.high_watermark = -1;
+            pd.last_stable_offset = -1;
+            pd.log_start_offset = -1;
+            pd.preferred_read_replica = -1;
+            pd.aborted_transactions_null = q.isolation_level == 0;
+            partition* p = tm ? local(tm->name, fp.partition) : nullptr;
+            if (!tm || fp.partition < 0 || static_cast<size_t>(fp.partition) >= tm->owners.size())
+                pd.error_code = v >= 13 ? err::unknown_topic_id : err::unknown_topic_or_partition;
+            else if (!p)
+                pd.error_code = err::not_leader_or_follower;
+            else if (v >= 9 && fp.current_leader_epoch > 0)
+                pd.error_code = err::unknown_leader_epoch;
+            if (pd.error_code)
+            {
+                w.has_error = true;
+                continue;
+            }
+            seglog::log& log = *p->log;
+            pd.high_watermark = log.high_watermark();
+            pd.last_stable_offset = pd.high_watermark;
+            pd.log_start_offset = log.start();
+            if (remaining <= 0 && total > 0)
+                continue;
+            const int64_t cap = std::min<int64_t>(std::max(0, fp.partition_max_bytes), remaining > 0 ? remaining : 0);
+            seglog::span s;
+            switch (log.read(fp.fetch_offset, static_cast<uint32_t>(cap), s))
+            {
+                case seglog::read_status::out_of_range:
+                    pd.error_code = err::offset_out_of_range;
+                    w.has_error = true;
+                    continue;
+                case seglog::read_status::offline:
+                    pd.error_code = err::kafka_storage_error;
+                    w.has_error = true;
+                    continue;
+                case seglog::read_status::ok:
+                    break;
+            }
+            if (s.len)
+            {
+                pd.records.fd = s.fd;
+                pd.records.pos = s.pos;
+                pd.records.len = s.len;
+                total += s.len;
+                remaining -= s.len;
+            }
+        }
+    }
+    return total;
+}
+
+void stream_run::answer_fetch(const std::shared_ptr<fetch_wait>& w)
+{
+    if (w->done)
+        return;
+    w->done = true;
+    auto c = w->conn.lock();
+    if (!c || c->dead)
+        return;
+    k::FetchResponse resp;
+    fill_fetch(*w, resp);
+    respond(c, 1, w->version, w->correlation, resp);
+    finish(c);
+}
+
+void stream_run::wake_fetches(partition& p)
+{
+    for (auto& weak : p.waiting)
+        if (auto w = weak.lock(); w && !w->done && !w->queued)
+        {
+            w->queued = true;
+            m_fetch_wake.push_back(std::move(w));
+        }
+    p.waiting.clear();
+}
+
+bool stream_run::fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    auto w = std::make_shared<fetch_wait>();
+    w->conn = c;
+    w->version = v;
+    w->correlation = corr;
+    if (!w->req.decode(r, v))
+        return bad_request(c);
+    k::FetchResponse resp;
+    // No fetch session is made (KIP-227 lets a broker answer session id 0), so a client sends whole fetches.
+    if (v >= 7 && w->req.session_id != 0)
+    {
+        resp.error_code = err::fetch_session_id_not_found;
+        respond(c, 1, v, corr, resp);
+        return true;
+    }
+    const size_t got = fill_fetch(*w, resp);
+    if (got >= static_cast<size_t>(std::max(0, w->req.min_bytes)) || w->req.max_wait_ms <= 0 || w->has_error)
+    {
+        respond(c, 1, v, corr, resp);
+        return true;
+    }
+    for (const auto& t : w->req.topics)
+    {
+        const topic_meta* tm = v >= 13 ? m_topics.find(t.topic_id) : m_topics.find(t.topic);
+        for (const auto& fp : t.partitions)
+            if (partition* p = tm ? local(tm->name, fp.partition) : nullptr)
+                p->waiting.push_back(w);
+    }
+    ++m_c.fetch_waits;
+    std::weak_ptr<fetch_wait> weak = w;
+    if (!m_io.after(std::chrono::milliseconds(w->req.max_wait_ms), [this, weak](int64_t) {
+            if (auto ww = weak.lock())
+                answer_fetch(ww);
+        }))
+    {
+        respond(c, 1, v, corr, resp);
+        return true;
+    }
+    m_parked.push_back(w);
+    return false;
+}
+
+// ─── offsets of a log ───────────────────────────────────────────────────────
+
+bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::ListOffsetsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::ListOffsetsResponse resp;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.topics.emplace_back();
+        tr.name = t.name;
+        const topic_meta* tm = m_topics.find(t.name);
+        for (const auto& pq : t.partitions)
+        {
+            auto& pr = tr.partitions.emplace_back();
+            pr.partition_index = pq.partition_index;
+            pr.timestamp = -1;
+            pr.offset = -1;
+            pr.leader_epoch = -1;
+            partition* p = tm ? local(tm->name, pq.partition_index) : nullptr;
+            if (!tm || pq.partition_index < 0 || static_cast<size_t>(pq.partition_index) >= tm->owners.size())
+            {
+                pr.error_code = err::unknown_topic_or_partition;
+                continue;
+            }
+            if (!p)
+            {
+                pr.error_code = err::not_leader_or_follower;
+                continue;
+            }
+            if (v >= 4 && pq.current_leader_epoch > 0)
+            {
+                pr.error_code = err::unknown_leader_epoch;
+                continue;
+            }
+            seglog::log& log = *p->log;
+            pr.leader_epoch = 0;
+            if (pq.timestamp == -1)
+                pr.offset = log.high_watermark();
+            else if (pq.timestamp == -2)
+                pr.offset = log.start();
+            else if (pq.timestamp == -3)
+            {
+                const auto [ts, off] = log.max_timestamp();
+                pr.timestamp = ts;
+                pr.offset = off;
+            }
+            else if (pq.timestamp >= 0)
+            {
+                const int64_t off = log.offset_for_time(pq.timestamp);
+                if (off < log.high_watermark())
+                {
+                    pr.offset = off;
+                    pr.timestamp = pq.timestamp;
+                }
+                else
+                    pr.leader_epoch = -1;
+            }
+            else
+                pr.error_code = err::invalid_request;
+        }
+    }
+    respond(c, 2, v, corr, resp);
+    return true;
+}
+
+bool stream_run::offset_for_leader_epoch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::OffsetForLeaderEpochRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::OffsetForLeaderEpochResponse resp;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.topics.emplace_back();
+        tr.topic = t.topic;
+        const topic_meta* tm = m_topics.find(t.topic);
+        for (const auto& pq : t.partitions)
+        {
+            auto& pr = tr.partitions.emplace_back();
+            pr.partition = pq.partition;
+            pr.leader_epoch = -1;
+            pr.end_offset = -1;
+            partition* p = tm ? local(tm->name, pq.partition) : nullptr;
+            if (!tm)
+                pr.error_code = err::unknown_topic_or_partition;
+            else if (!p)
+                pr.error_code = err::not_leader_or_follower;
+            else if (pq.current_leader_epoch > 0)
+                pr.error_code = err::unknown_leader_epoch;
+            else if (pq.leader_epoch >= 0)
+            {
+                // One epoch, 0, which runs to the end of the log.
+                pr.leader_epoch = 0;
+                pr.end_offset = p->log->end();
+            }
+        }
+    }
+    respond(c, 23, v, corr, resp);
+    return true;
+}
+
+// ─── groups ─────────────────────────────────────────────────────────────────
+
+bool stream_run::find_coordinator(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::FindCoordinatorRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::FindCoordinatorResponse resp;
+    const std::string host = advertised_host(*c);
+    const auto one = [&](std::string_view key, int16_t& e, int32_t& node, std::string_view& h, int32_t& port,
+                         std::string_view& msg, bool& msg_null) {
+        msg_null = true;
+        if (q.key_type != 0)
+        {
+            e = err::coordinator_not_available;
+            msg = "transactions are not served";
+            msg_null = false;
+            node = -1;
+            port = -1;
+            return;
+        }
+        const uint32_t s = coordinator_shard(key);
+        node = broker_id(s);
+        h = host;
+        port = broker_port(s);
+    };
+    if (v >= 4)
+        for (const auto& key : q.coordinator_keys)
+        {
+            auto& co = resp.coordinators.emplace_back();
+            co.key = key;
+            one(key, co.error_code, co.node_id, co.host, co.port, co.error_message, co.error_message_null);
+        }
+    else
+        one(q.key, resp.error_code, resp.node_id, resp.host, resp.port, resp.error_message, resp.error_message_null);
+    respond(c, 10, v, corr, resp);
+    return true;
+}
+
+bool stream_run::join_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::JoinGroupRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    if (coordinator_shard(q.group_id) != m_shard)
+    {
+        k::JoinGroupResponse resp;
+        resp.error_code = err::not_coordinator;
+        resp.generation_id = -1;
+        resp.member_id = q.member_id;
+        resp.protocol_name_null = true;
+        respond(c, 11, v, corr, resp);
+        return true;
+    }
+    join_request jr;
+    jr.group = std::string(q.group_id);
+    jr.member_id = std::string(q.member_id);
+    if (!q.group_instance_id_null)
+        jr.instance_id = std::string(q.group_instance_id);
+    jr.client_id = c->client_id;
+    jr.client_host = peer_text(c->peer);
+    jr.protocol_type = std::string(q.protocol_type);
+    jr.session_timeout_ms = q.session_timeout_ms;
+    jr.rebalance_timeout_ms = v >= 1 ? q.rebalance_timeout_ms : q.session_timeout_ms;
+    for (const auto& p : q.protocols)
+        jr.protocols.push_back({std::string(p.name), std::string(p.metadata)});
+    jr.require_known_member = v >= 4;
+    std::weak_ptr<kconn> weak = c;
+    m_groups.join(now_ms(), jr, [this, weak, v, corr](const join_reply& rep) {
+        later([this, weak, v, corr, rep] {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            k::JoinGroupResponse resp;
+            resp.error_code = rep.error;
+            resp.generation_id = rep.error ? -1 : rep.generation;
+            resp.protocol_type = rep.protocol_type;
+            resp.protocol_type_null = rep.protocol_type.empty();
+            resp.protocol_name = rep.protocol_name;
+            resp.protocol_name_null = rep.protocol_name.empty() && v >= 7;
+            resp.leader = rep.leader;
+            resp.member_id = rep.member_id;
+            for (size_t i = 0; i < rep.members.size(); ++i)
+            {
+                auto& m = resp.members.emplace_back();
+                m.member_id = rep.members[i].first;
+                m.metadata = rep.members[i].second;
+                m.group_instance_id = rep.member_instances[i];
+                m.group_instance_id_null = rep.member_instances[i].empty();
+            }
+            respond(cc, 11, v, corr, resp);
+            finish(cc);
+        });
+    });
+    return false;
+}
+
+bool stream_run::sync_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::SyncGroupRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    if (coordinator_shard(q.group_id) != m_shard)
+    {
+        k::SyncGroupResponse resp;
+        resp.error_code = err::not_coordinator;
+        resp.protocol_type_null = resp.protocol_name_null = true;
+        respond(c, 14, v, corr, resp);
+        return true;
+    }
+    std::vector<std::pair<std::string, std::string>> assignments;
+    for (const auto& a : q.assignments)
+        assignments.emplace_back(std::string(a.member_id), std::string(a.assignment));
+    std::weak_ptr<kconn> weak = c;
+    m_groups.sync(now_ms(), q.group_id, q.generation_id, q.member_id, q.protocol_type_null ? "" : q.protocol_type,
+                  q.protocol_name_null ? "" : q.protocol_name, assignments, [this, weak, v, corr](const sync_reply& rep) {
+                      later([this, weak, v, corr, rep] {
+                          auto cc = weak.lock();
+                          if (!cc || cc->dead)
+                              return;
+                          k::SyncGroupResponse resp;
+                          resp.error_code = rep.error;
+                          resp.protocol_type = rep.protocol_type;
+                          resp.protocol_type_null = rep.protocol_type.empty();
+                          resp.protocol_name = rep.protocol_name;
+                          resp.protocol_name_null = rep.protocol_name.empty();
+                          resp.assignment = rep.assignment;
+                          respond(cc, 14, v, corr, resp);
+                          finish(cc);
+                      });
+                  });
+    return false;
+}
+
+bool stream_run::heartbeat(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::HeartbeatRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::HeartbeatResponse resp;
+    resp.error_code = coordinator_shard(q.group_id) != m_shard
+                          ? err::not_coordinator
+                          : m_groups.heartbeat(now_ms(), q.group_id, q.generation_id, q.member_id);
+    respond(c, 12, v, corr, resp);
+    return true;
+}
+
+bool stream_run::leave_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::LeaveGroupRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::LeaveGroupResponse resp;
+    if (coordinator_shard(q.group_id) != m_shard)
+    {
+        resp.error_code = err::not_coordinator;
+        respond(c, 13, v, corr, resp);
+        return true;
+    }
+    std::vector<std::string> ids, instances;
+    if (v <= 2)
+        ids.emplace_back(q.member_id);
+    else
+        for (const auto& m : q.members)
+        {
+            ids.emplace_back(m.member_id);
+            instances.emplace_back(m.group_instance_id_null ? std::string_view() : m.group_instance_id);
+        }
+    const std::vector<int16_t> errs = m_groups.leave(now_ms(), q.group_id, ids, instances);
+    if (v <= 2)
+        resp.error_code = errs.empty() ? err::unknown_member_id : errs[0];
+    else
+        for (size_t i = 0; i < q.members.size(); ++i)
+        {
+            auto& m = resp.members.emplace_back();
+            m.member_id = q.members[i].member_id;
+            m.group_instance_id = q.members[i].group_instance_id;
+            m.group_instance_id_null = q.members[i].group_instance_id_null;
+            m.error_code = errs[i];
+        }
+    respond(c, 13, v, corr, resp);
+    return true;
+}
+
+namespace
+{
+struct commit_op
+{
+    std::weak_ptr<kconn> conn;
+    int16_t version{0};
+    int32_t correlation{0};
+    k::OffsetCommitResponse resp;
+    std::string group;
+    std::vector<std::tuple<std::string, int32_t, committed>> entries;
+};
+}   // namespace
+
+bool stream_run::offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::OffsetCommitRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    auto op = std::make_shared<commit_op>();
+    op->conn = c;
+    op->version = v;
+    op->correlation = corr;
+    op->group = std::string(q.group_id);
+    const int32_t gen = v >= 1 ? q.generation_id_or_member_epoch : -1;
+    int16_t e = coordinator_shard(q.group_id) != m_shard ? err::not_coordinator
+                                                         : m_groups.may_commit(q.group_id, gen, v >= 1 ? q.member_id : "");
+    const int64_t now = now_ms();
+    std::vector<std::pair<std::string, std::string>> records;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = op->resp.topics.emplace_back();
+        tr.name = t.name;
+        const topic_meta* tm = m_topics.find(t.name);
+        for (const auto& p : t.partitions)
+        {
+            auto& pr = tr.partitions.emplace_back();
+            pr.partition_index = p.partition_index;
+            pr.error_code = e;
+            if (e)
+                continue;
+            if (!tm || p.partition_index < 0 || static_cast<size_t>(p.partition_index) >= tm->owners.size())
+            {
+                pr.error_code = err::unknown_topic_or_partition;
+                continue;
+            }
+            if (!p.committed_metadata_null && p.committed_metadata.size() > 4096)
+            {
+                pr.error_code = err::offset_metadata_too_large;
+                continue;
+            }
+            committed cm;
+            cm.offset = p.committed_offset;
+            cm.leader_epoch = v >= 6 ? p.committed_leader_epoch : -1;
+            cm.metadata = p.committed_metadata_null ? std::string() : std::string(p.committed_metadata);
+            cm.commit_ms = now;
+            records.emplace_back(offset_key(q.group_id, t.name, p.partition_index),
+                                 offset_value(cm.offset, cm.leader_epoch, cm.metadata, now));
+            op->entries.emplace_back(std::string(t.name), p.partition_index, std::move(cm));
+        }
+    }
+    if (records.empty())
+    {
+        respond(c, 8, v, corr, op->resp);
+        return true;
+    }
+    persist_offsets(std::move(records), [this, op](bool ok) {
+        later([this, op, ok] {
+            if (ok)
+                for (const auto& [t, p, cm] : op->entries)
+                {
+                    m_groups.apply_commit(op->group, t, p, cm);
+                    ++m_c.offset_commits;
+                }
+            else
+                for (auto& t : op->resp.topics)
+                    for (auto& p : t.partitions)
+                        if (!p.error_code)
+                            p.error_code = err::coordinator_not_available;
+            auto cc = op->conn.lock();
+            if (!cc || cc->dead)
+                return;
+            respond(cc, 8, op->version, op->correlation, op->resp);
+            finish(cc);
+        });
+    });
+    return false;
+}
+
+bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::OffsetFetchRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::OffsetFetchResponse resp;
+    if (coordinator_shard(q.group_id) != m_shard)
+    {
+        resp.error_code = err::not_coordinator;
+        if (v < 2)
+            for (const auto& t : q.topics)
+            {
+                auto& tr = resp.topics.emplace_back();
+                tr.name = t.name;
+                for (const int32_t p : t.partition_indexes)
+                    tr.partitions.push_back({p, -1, -1, {}, false, err::not_coordinator});
+            }
+        respond(c, 9, v, corr, resp);
+        return true;
+    }
+    const group* g = m_groups.find(q.group_id);
+    const auto entry = [&](std::string_view topic, int32_t p, k::OffsetFetchResponse::OffsetFetchResponsePartition& out) {
+        out.partition_index = p;
+        out.committed_offset = -1;
+        out.committed_leader_epoch = -1;
+        out.metadata_null = false;
+        if (!g)
+            return;
+        auto t = g->offsets.find(std::string(topic));
+        if (t == g->offsets.end())
+            return;
+        auto it = t->second.find(p);
+        if (it == t->second.end())
+            return;
+        out.committed_offset = it->second.offset;
+        out.committed_leader_epoch = it->second.leader_epoch;
+        out.metadata = it->second.metadata;
+    };
+    if (v >= 2 && q.topics_null)
+    {
+        if (g)
+            for (const auto& [t, parts] : g->offsets)
+            {
+                auto& tr = resp.topics.emplace_back();
+                tr.name = t;
+                for (const auto& [p, cm] : parts)
+                    entry(t, p, tr.partitions.emplace_back());
+            }
+    }
+    else
+        for (const auto& t : q.topics)
+        {
+            auto& tr = resp.topics.emplace_back();
+            tr.name = t.name;
+            for (const int32_t p : t.partition_indexes)
+                entry(t.name, p, tr.partitions.emplace_back());
+        }
+    respond(c, 9, v, corr, resp);
+    return true;
+}
+
+bool stream_run::offset_delete(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::OffsetDeleteRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::OffsetDeleteResponse resp;
+    const group* g = m_groups.find(q.group_id);
+    if (coordinator_shard(q.group_id) != m_shard)
+        resp.error_code = err::not_coordinator;
+    else if (!g)
+        resp.error_code = err::group_id_not_found;
+    std::vector<std::pair<std::string, std::string>> tombstones;
+    std::vector<std::pair<std::string, int32_t>> gone;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.topics.emplace_back();
+        tr.name = t.name;
+        for (const auto& p : t.partitions)
+        {
+            auto& pr = tr.partitions.emplace_back();
+            pr.partition_index = p.partition_index;
+            if (resp.error_code)
+                continue;
+            if (g->state != group_state::empty)
+                pr.error_code = err::group_subscribed_to_topic;
+            else
+            {
+                tombstones.emplace_back(offset_key(q.group_id, t.name, p.partition_index), std::string());
+                gone.emplace_back(std::string(t.name), p.partition_index);
+            }
+        }
+    }
+    if (tombstones.empty())
+    {
+        respond(c, 47, v, corr, resp);
+        return true;
+    }
+    const std::string gid(q.group_id);
+    std::weak_ptr<kconn> weak = c;
+    auto shared = std::make_shared<k::OffsetDeleteResponse>(std::move(resp));
+    persist_offsets(std::move(tombstones), [this, weak, v, corr, gid, gone, shared](bool ok) {
+        later([this, weak, v, corr, gid, gone, shared, ok] {
+            if (ok)
+                for (const auto& [t, p] : gone)
+                    m_groups.apply_delete(gid, t, p);
+            else
+                shared->error_code = err::coordinator_not_available;
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            respond(cc, 47, v, corr, *shared);
+            finish(cc);
+        });
+    });
+    return false;
+}
+
+bool stream_run::describe_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeGroupsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeGroupsResponse resp;
+    for (const auto& id : q.groups)
+    {
+        auto& d = resp.groups.emplace_back();
+        d.group_id = id;
+        d.error_message_null = true;
+        d.authorized_operations = INT32_MIN;
+        if (coordinator_shard(id) != m_shard)
+        {
+            d.error_code = err::not_coordinator;
+            continue;
+        }
+        const group* g = m_groups.find(id);
+        if (!g)
+        {
+            d.group_state = "Dead";
+            continue;
+        }
+        d.group_state = group_state_name(g->state);
+        d.protocol_type = g->protocol_type;
+        d.protocol_data = g->state == group_state::stable ? std::string_view(g->protocol_name) : std::string_view();
+        for (const auto& [mid, m] : g->members)
+        {
+            auto& dm = d.members.emplace_back();
+            dm.member_id = m.id;
+            dm.group_instance_id = m.instance_id;
+            dm.group_instance_id_null = m.instance_id.empty();
+            dm.client_id = m.client_id;
+            dm.client_host = m.client_host;
+            for (const auto& p : m.protocols)
+                if (p.name == g->protocol_name)
+                    dm.member_metadata = p.metadata;
+            dm.member_assignment = m.assignment;
+        }
+    }
+    respond(c, 15, v, corr, resp);
+    return true;
+}
+
+bool stream_run::list_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::ListGroupsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::ListGroupsResponse resp;
+    for (const auto& [id, g] : m_groups.all())
+    {
+        const std::string_view state = group_state_name(g->state);
+        if (!q.states_filter.empty() &&
+            std::none_of(q.states_filter.begin(), q.states_filter.end(), [&](std::string_view s) { return s == state; }))
+            continue;
+        auto& lg = resp.groups.emplace_back();
+        lg.group_id = g->id;
+        lg.protocol_type = g->protocol_type;
+        lg.group_state = state;
+        lg.group_type = "classic";
+    }
+    respond(c, 16, v, corr, resp);
+    return true;
+}
+
+bool stream_run::delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DeleteGroupsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    auto resp = std::make_shared<k::DeleteGroupsResponse>();
+    std::vector<std::pair<std::string, std::string>> tombstones;
+    for (const auto& id : q.groups_names)
+    {
+        auto& d = resp->results.emplace_back();
+        d.group_id = id;
+        d.error_message_null = true;
+        if (coordinator_shard(id) != m_shard)
+        {
+            d.error_code = err::not_coordinator;
+            continue;
+        }
+        std::vector<std::pair<std::string, int32_t>> had;
+        d.error_code = m_groups.remove(id, had);
+        for (const auto& [t, p] : had)
+            tombstones.emplace_back(offset_key(id, t, p), std::string());
+    }
+    if (tombstones.empty())
+    {
+        respond(c, 42, v, corr, *resp);
+        return true;
+    }
+    std::weak_ptr<kconn> weak = c;
+    persist_offsets(std::move(tombstones), [this, weak, v, corr, resp](bool) {
+        later([this, weak, v, corr, resp] {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            respond(cc, 42, v, corr, *resp);
+            finish(cc);
+        });
+    });
+    return false;
+}
+
+bool stream_run::init_producer_id(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::InitProducerIdRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::InitProducerIdResponse resp;
+    resp.producer_id = -1;
+    resp.producer_epoch = -1;
+    if (!q.transactional_id_null)
+        resp.error_code = err::transactional_id_authorization_failed;
+    else if (v >= 3 && q.producer_id >= 0 && q.producer_epoch >= 0 && q.producer_epoch < INT16_MAX - 1)
+    {
+        // KIP-360: the producer's own id with its epoch raised, so it starts its sequences again.
+        resp.producer_id = q.producer_id;
+        resp.producer_epoch = static_cast<int16_t>(q.producer_epoch + 1);
+    }
+    else if (const int64_t pid = next_producer_id(); pid >= 0)
+    {
+        resp.producer_id = pid;
+        resp.producer_epoch = 0;
+    }
+    else
+        resp.error_code = err::coordinator_not_available;
+    respond(c, 22, v, corr, resp);
+    return true;
+}
+
+// ─── administration ─────────────────────────────────────────────────────────
+
+bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::CreateTopicsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::CreateTopicsResponse resp;
+    std::deque<std::string> keep;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.topics.emplace_back();
+        tr.name = t.name;
+        tr.error_message_null = true;
+        tr.num_partitions = -1;
+        tr.replication_factor = -1;
+        tr.configs_null = false;
+        std::string why;
+        int16_t e = err::none;
+        int32_t parts = t.num_partitions;
+        if (!t.assignments.empty())
+        {
+            if (parts != -1)
+            {
+                e = err::invalid_request;
+                why = "both a partition count and a replica assignment";
+            }
+            parts = static_cast<int32_t>(t.assignments.size());
+            for (const auto& a : t.assignments)
+                for (const int32_t b : a.broker_ids)
+                    if (b < 0 || static_cast<uint32_t>(b) >= m_shards)
+                    {
+                        e = err::invalid_replica_assignment;
+                        why = "broker " + std::to_string(b) + " is none of this stream's";
+                    }
+        }
+        if (!e && t.replication_factor != -1 && t.replication_factor != 1)
+        {
+            e = err::invalid_replication_factor;
+            why = "a stream of one node keeps one replica of each partition";
+        }
+        std::map<std::string, std::string> configs;
+        for (const auto& cf : t.configs)
+            if (!cf.value_null)
+                configs[std::string(cf.name)] = std::string(cf.value);
+        if (!e)
+            e = create_topic(t.name, parts, configs, q.validate_only, why);
+        tr.error_code = e;
+        if (e)
+        {
+            tr.error_message = keep.emplace_back(why);
+            tr.error_message_null = false;
+            continue;
+        }
+        tr.num_partitions = parts < 0 ? m_defaults.partitions : parts;
+        tr.replication_factor = 1;
+        const topic_meta* tm = m_topics.find(t.name);
+        topic_meta probe;
+        probe.configs = configs;
+        if (tm)
+            tr.topic_id = tm->id;
+        for (const auto& key : topic_config_keys())
+        {
+            auto& cr = tr.configs.emplace_back();
+            cr.name = key.name;
+            cr.value = keep.emplace_back(config_value(tm ? *tm : probe, m_defaults, key));
+            cr.config_source = (tm ? tm->configs : probe.configs).contains(key.name) ? 1 : 5;
+        }
+    }
+    respond(c, 19, v, corr, resp);
+    return true;
+}
+
+bool stream_run::delete_topics(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::DeleteTopicsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DeleteTopicsResponse resp;
+    std::deque<std::string> keep;
+    const auto one = [&](std::string_view name, const k::uuid& id) {
+        auto& d = resp.responses.emplace_back();
+        d.error_message_null = true;
+        const topic_meta* tm = !name.empty() ? m_topics.find(name) : m_topics.find(id);
+        d.name = tm ? std::string_view(keep.emplace_back(tm->name)) : name;
+        d.name_null = d.name.empty();
+        d.topic_id = tm ? tm->id : id;
+        std::string why;
+        if (!tm)
+        {
+            d.error_code = name.empty() ? err::unknown_topic_id : err::unknown_topic_or_partition;
+            return;
+        }
+        d.error_code = delete_topic(keep.back(), why);
+        if (d.error_code)
+        {
+            d.error_message = keep.emplace_back(why);
+            d.error_message_null = false;
+        }
+    };
+    if (v >= 6)
+        for (const auto& t : q.topics)
+            one(t.name_null ? std::string_view() : t.name, t.topic_id);
+    else
+        for (const auto& n : q.topic_names)
+            one(n, k::uuid{});
+    respond(c, 20, v, corr, resp);
+    return true;
+}
+
+bool stream_run::create_partitions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::CreatePartitionsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::CreatePartitionsResponse resp;
+    std::deque<std::string> keep;
+    bool changed = false;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.results.emplace_back();
+        tr.name = t.name;
+        tr.error_message_null = true;
+        topic_meta* tm = m_topics.find_mut(t.name);
+        std::string why;
+        if (!tm)
+            tr.error_code = err::unknown_topic_or_partition;
+        else if (t.count <= static_cast<int32_t>(tm->owners.size()) || t.count > 10000)
+        {
+            tr.error_code = err::invalid_partitions;
+            why = "topic " + std::string(t.name) + " has " + std::to_string(tm->owners.size()) +
+                  " partitions; the count can only grow, up to 10000";
+        }
+        else if (!q.validate_only)
+        {
+            std::vector<size_t> load(m_shards, 0);
+            for (const auto& [n, other] : m_topics.all())
+                for (const int32_t o : other.owners)
+                    ++load[static_cast<uint32_t>(o) % m_shards];
+            while (static_cast<int32_t>(tm->owners.size()) < t.count)
+            {
+                const size_t s = static_cast<size_t>(std::min_element(load.begin(), load.end()) - load.begin());
+                tm->owners.push_back(static_cast<int32_t>(s));
+                ++load[s];
+            }
+            changed = true;
+        }
+        if (!why.empty())
+        {
+            tr.error_message = keep.emplace_back(why);
+            tr.error_message_null = false;
+        }
+    }
+    if (changed)
+    {
+        std::string why;
+        if (!m_topics.save(why))
+            LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+        if (!open_partitions(why))
+            LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+        tell_siblings();
+    }
+    respond(c, 37, v, corr, resp);
+    return true;
+}
+
+bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DeleteRecordsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DeleteRecordsResponse resp;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.topics.emplace_back();
+        tr.name = t.name;
+        const topic_meta* tm = m_topics.find(t.name);
+        for (const auto& p : t.partitions)
+        {
+            auto& pr = tr.partitions.emplace_back();
+            pr.partition_index = p.partition_index;
+            pr.low_watermark = -1;
+            partition* part = tm ? local(tm->name, p.partition_index) : nullptr;
+            if (!tm)
+                pr.error_code = err::unknown_topic_or_partition;
+            else if (!part)
+                pr.error_code = err::not_leader_or_follower;
+            else if (!part->log->delete_before(p.offset == -1 ? part->log->high_watermark() : p.offset))
+                pr.error_code = err::offset_out_of_range;
+            else
+            {
+                part->log->retain(now_ms());
+                pr.low_watermark = part->log->start();
+            }
+        }
+    }
+    respond(c, 21, v, corr, resp);
+    return true;
+}
+
+bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeConfigsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeConfigsResponse resp;
+    std::deque<std::string> keep;
+    for (const auto& res : q.resources)
+    {
+        auto& rr = resp.results.emplace_back();
+        rr.resource_type = res.resource_type;
+        rr.resource_name = res.resource_name;
+        rr.error_message_null = true;
+        const auto wanted = [&](std::string_view name) {
+            return res.configuration_keys_null || res.configuration_keys.empty() ||
+                   std::find(res.configuration_keys.begin(), res.configuration_keys.end(), name) !=
+                       res.configuration_keys.end();
+        };
+        if (res.resource_type == 2)
+        {
+            const topic_meta* tm = m_topics.find(res.resource_name);
+            if (!tm)
+            {
+                rr.error_code = err::unknown_topic_or_partition;
+                continue;
+            }
+            for (const auto& key : topic_config_keys())
+            {
+                if (!wanted(key.name))
+                    continue;
+                auto& cr = rr.configs.emplace_back();
+                cr.name = key.name;
+                cr.value = keep.emplace_back(config_value(*tm, m_defaults, key));
+                cr.config_source = tm->configs.contains(key.name) ? 1 : 5;
+                cr.config_type = config_type_of(key);
+                cr.documentation_null = true;
+            }
+        }
+        else if (res.resource_type == 4)
+        {
+            // The broker's settings are the runtime's flags, read only here and changed with socketley edit.
+            const std::pair<const char*, std::string> broker[] = {
+                {"log.retention.ms", std::to_string(m_defaults.retention_ms)},
+                {"num.partitions", std::to_string(m_defaults.partitions)},
+                {"auto.create.topics.enable", m_owner.get_auto_create() ? "true" : "false"},
+                {"default.replication.factor", "1"},
+                {"min.insync.replicas", "1"},
+                {"log.segment.bytes", std::to_string(m_defaults.segment_bytes)},
+                {"message.max.bytes", "1048588"},
+                {"socket.request.max.bytes", std::to_string(m_owner.get_max_packet())},
+                {"log.dirs", m_data_dir},
+            };
+            for (const auto& [name, value] : broker)
+            {
+                if (!wanted(name))
+                    continue;
+                auto& cr = rr.configs.emplace_back();
+                cr.name = name;
+                cr.value = keep.emplace_back(value);
+                cr.read_only = true;
+                cr.config_source = 4;
+                cr.config_type = 2;
+                cr.documentation_null = true;
+            }
+        }
+        else
+            rr.error_code = err::invalid_request;
+    }
+    respond(c, 32, v, corr, resp);
+    return true;
+}
+
+bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r, bool incremental)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    std::deque<std::string> keep;
+    bool changed = false;
+    struct one
+    {
+        int8_t type;
+        std::string_view name;
+        int16_t error;
+        std::string_view message;
+    };
+    std::vector<one> results;
+    const auto apply = [&](int8_t type, std::string_view name, bool validate_only, auto&& each) {
+        one res{type, name, err::none, {}};
+        topic_meta* tm = type == 2 ? m_topics.find_mut(name) : nullptr;
+        if (type != 2)
+        {
+            res.error = err::invalid_request;
+            res.message = "the broker's settings are the runtime's flags: change them with socketley edit";
+        }
+        else if (!tm)
+            res.error = err::unknown_topic_or_partition;
+        else
+        {
+            std::map<std::string, std::string> next = incremental ? tm->configs : std::map<std::string, std::string>{};
+            std::string why;
+            if (!each(next, why))
+            {
+                res.error = err::invalid_config;
+                res.message = keep.emplace_back(why);
+            }
+            else if (!validate_only)
+            {
+                tm->configs = std::move(next);
+                changed = true;
+            }
+        }
+        results.push_back(res);
+    };
+    const auto check = [](const std::string& key, const std::string& value, std::string& why) {
+        const config_key* ck = find_config_key(key);
+        if (!ck)
+        {
+            why = "no topic setting named " + key;
+            return false;
+        }
+        why = config_value_refusal(*ck, value);
+        return why.empty();
+    };
+    if (incremental)
+    {
+        k::IncrementalAlterConfigsRequest q;
+        if (!q.decode(r, v))
+            return bad_request(c);
+        for (const auto& res : q.resources)
+            apply(res.resource_type, res.resource_name, q.validate_only,
+                  [&](std::map<std::string, std::string>& next, std::string& why) {
+                      for (const auto& cf : res.configs)
+                      {
+                          const std::string key(cf.name), value(cf.value_null ? std::string_view() : cf.value);
+                          switch (cf.config_operation)
+                          {
+                              case 0:
+                                  if (!check(key, value, why))
+                                      return false;
+                                  next[key] = value;
+                                  break;
+                              case 1:
+                                  next.erase(key);
+                                  break;
+                              default:
+                                  why = "APPEND and SUBTRACT take a list setting, and " + key + " is none";
+                                  return false;
+                          }
+                      }
+                      return true;
+                  });
+        k::IncrementalAlterConfigsResponse resp;
+        for (const auto& o : results)
+            resp.responses.push_back({o.error, o.message, o.message.empty(), o.type, o.name});
+        if (changed)
+            topics_saved();
+        respond(c, 44, v, corr, resp);
+        return true;
+    }
+    k::AlterConfigsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    for (const auto& res : q.resources)
+        apply(res.resource_type, res.resource_name, q.validate_only,
+              [&](std::map<std::string, std::string>& next, std::string& why) {
+                  for (const auto& cf : res.configs)
+                  {
+                      if (cf.value_null)
+                          continue;
+                      const std::string key(cf.name), value(cf.value);
+                      if (!check(key, value, why))
+                          return false;
+                      next[key] = value;
+                  }
+                  return true;
+              });
+    k::AlterConfigsResponse resp;
+    for (const auto& o : results)
+        resp.responses.push_back({o.error, o.message, o.message.empty(), o.type, o.name});
+    if (changed)
+        topics_saved();
+    respond(c, 33, v, corr, resp);
+    return true;
+}
+
+void stream_run::topics_saved()
+{
+    std::string why;
+    if (!m_topics.save(why))
+        LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+    for (const auto& [name, parts] : m_parts)
+        if (const topic_meta* t = m_topics.find(name))
+            for (const auto& p : parts)
+                if (p && p->log)
+                    p->log->set_options(log_options(*t, m_defaults));
+    tell_siblings();
+}
+
+bool stream_run::describe_cluster(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeClusterRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeClusterResponse resp;
+    const std::string host = advertised_host(*c);
+    resp.error_message_null = true;
+    resp.endpoint_type = 1;
+    resp.cluster_id = m_cluster_id;
+    resp.controller_id = 0;
+    resp.cluster_authorized_operations = INT32_MIN;
+    for (uint32_t s = 0; s < m_shards; ++s)
+    {
+        auto& b = resp.brokers.emplace_back();
+        b.broker_id = broker_id(s);
+        b.host = host;
+        b.port = broker_port(s);
+        b.rack_null = true;
+    }
+    respond(c, 60, v, corr, resp);
+    return true;
+}
+
+bool stream_run::describe_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeLogDirsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeLogDirsResponse resp;
+    auto& d = resp.results.emplace_back();
+    d.log_dir = m_data_dir;
+    struct statvfs fs{};
+    if (::statvfs(m_data_dir.c_str(), &fs) == 0)
+    {
+        d.total_bytes = static_cast<int64_t>(fs.f_blocks * fs.f_frsize);
+        d.usable_bytes = static_cast<int64_t>(fs.f_bavail * fs.f_frsize);
+    }
+    else
+        d.total_bytes = d.usable_bytes = -1;
+    for (const auto& [name, parts] : m_parts)
+    {
+        bool wanted = q.topics_null;
+        std::vector<int32_t> which;
+        for (const auto& t : q.topics)
+            if (t.topic == name)
+            {
+                wanted = true;
+                which = t.partitions;
+            }
+        if (!wanted)
+            continue;
+        auto& dt = d.topics.emplace_back();
+        dt.name = name;
+        for (const auto& p : parts)
+            if (p && p->log && (which.empty() || std::find(which.begin(), which.end(), p->index) != which.end()))
+                dt.partitions.push_back({p->index, static_cast<int64_t>(p->log->bytes()), 0, false});
+    }
+    respond(c, 35, v, corr, resp);
+    return true;
+}
+
+bool stream_run::describe_producers(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeProducersRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeProducersResponse resp;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.topics.emplace_back();
+        tr.name = t.name;
+        const topic_meta* tm = m_topics.find(t.name);
+        for (const int32_t pi : t.partition_indexes)
+        {
+            auto& pr = tr.partitions.emplace_back();
+            pr.partition_index = pi;
+            pr.error_message_null = true;
+            partition* p = tm ? local(tm->name, pi) : nullptr;
+            if (!tm)
+                pr.error_code = err::unknown_topic_or_partition;
+            else if (!p)
+                pr.error_code = err::not_leader_or_follower;
+            else
+                for (const auto& [pid, e] : p->producers)
+                    pr.active_producers.push_back(
+                        {pid, e.epoch, e.recent.empty() ? -1 : e.recent.back().last_seq, e.last_ts, -1, -1});
+        }
+    }
+    respond(c, 61, v, corr, resp);
+    return true;
+}
+
+bool stream_run::describe_topic_partitions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeTopicPartitionsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeTopicPartitionsResponse resp;
+    resp.next_cursor_null = true;
+    const auto add = [&](const topic_meta* tm, std::string_view asked) {
+        auto& e = resp.topics.emplace_back();
+        e.topic_authorized_operations = INT32_MIN;
+        if (!tm)
+        {
+            e.error_code = err::unknown_topic_or_partition;
+            e.name = asked;
+            return;
+        }
+        e.name = tm->name;
+        e.topic_id = tm->id;
+        e.is_internal = tm->internal;
+        for (size_t i = 0; i < tm->owners.size(); ++i)
+        {
+            auto& p = e.partitions.emplace_back();
+            p.partition_index = static_cast<int32_t>(i);
+            p.leader_id = broker_id(static_cast<uint32_t>(tm->owners[i]));
+            p.leader_epoch = 0;
+            p.replica_nodes = {p.leader_id};
+            p.isr_nodes = {p.leader_id};
+            p.eligible_leader_replicas_null = true;
+            p.last_known_elr_null = true;
+        }
+    };
+    if (q.topics.empty())
+        for (const auto& [n, t] : m_topics.all())
+            add(&t, n);
+    else
+        for (const auto& t : q.topics)
+            add(m_topics.find(t.name), t.name);
+    respond(c, 75, v, corr, resp);
+    return true;
+}
+
+bool stream_run::describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeAclsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeAclsResponse resp;
+    resp.error_code = err::security_disabled;
+    resp.error_message = "this stream takes every client that reaches it (--anonymous) and keeps no ACLs";
+    resp.error_message_null = false;
+    respond(c, 29, v, corr, resp);
+    return true;
+}
+
+bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::SaslHandshakeRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::SaslHandshakeResponse resp;
+    resp.error_code = err::unsupported_sasl_mechanism;
+    respond(c, 17, v, corr, resp);
+    return true;
+}
+
+bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::SaslAuthenticateRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::SaslAuthenticateResponse resp;
+    resp.error_code = err::illegal_sasl_state;
+    resp.error_message = "no SASL mechanism was agreed";
+    resp.error_message_null = false;
+    respond(c, 36, v, corr, resp);
+    return true;
+}
+
+}   // namespace socketley::stream

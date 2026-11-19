@@ -31,6 +31,7 @@
 #include "../runtime/metrics/metrics_instance.h"
 #include "../runtime/mcp/mcp_instance.h"
 #include "../runtime/web/web_instance.h"
+#include "../runtime/stream/stream_instance.h"
 #include "../shared/http/http_url.h"
 #include "../runtime/metrics/metrics_query.h"
 #include "../runtime/idp/idp_logic.h"
@@ -554,7 +555,7 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
             // The runtimes whose listeners or own connections it is set on, which are the ones that send.
             if (t != runtime_server && t != runtime_proxy && t != runtime_cache && t != runtime_storage &&
                 t != runtime_tunnel && t != runtime_mqtt && t != runtime_mail && t != runtime_db && t != runtime_idp &&
-                t != runtime_web && t != runtime_metrics && t != runtime_mcp)
+                t != runtime_web && t != runtime_metrics && t != runtime_mcp && t != runtime_stream)
             {
                 flag_out() << "--congestion applies to a runtime that accepts TCP connections and sends on them: a "
                              "client, dns or sync runtime takes none\n";
@@ -2269,6 +2270,102 @@ int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::str
     }
 }
 
+int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, std::string_view /*name*/)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    switch (pa.hashes[i])
+    {
+        // Any client that reaches the port produces and consumes, as mqtt's and storage's --anonymous let it.
+        case fnv1a("--anonymous"):
+            sm->set_anonymous(true);
+            return 0;
+        // Where the logs are kept, as storage keeps its buckets under --dir.
+        case fnv1a("--dir"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--dir requires the absolute path of the directory the logs are kept in\n";
+                return 1;
+            }
+            sm->set_dir(pa.args[++i]);
+            return 0;
+        // retention.ms of every topic that sets none; forever keeps everything.
+        case fnv1a("--keep"):
+        {
+            if (next == "forever")
+            {
+                ++i;
+                sm->set_keep_ms(-1);
+                return 0;
+            }
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 60, 1000ull * 365 * 86400,
+                               "--keep requires how long records are kept, at least 1m, as 30d or 1y, or forever\n", secs))
+                return 1;
+            sm->set_keep_ms(static_cast<int64_t>(secs) * 1000);
+            return 0;
+        }
+        case fnv1a("--fsync"):
+            if (next != "always" && next != "interval" && next != "never")
+            {
+                flag_out() << "--fsync requires always, interval or never\n";
+                return 1;
+            }
+            sm->set_fsync(pa.args[++i]);
+            return 0;
+        case fnv1a("--fsync-interval"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 1, 3600, "--fsync-interval requires a duration from 1s to 1h\n", secs))
+                return 1;
+            sm->set_fsync_interval_secs(static_cast<uint32_t>(secs));
+            return 0;
+        }
+        // Partitions of a topic made without saying how many, Kafka's num.partitions.
+        case fnv1a("--partitions"):
+        {
+            uint64_t n = 0;
+            const auto r = std::from_chars(next.data(), next.data() + next.size(), n);
+            if (next.empty() || r.ec != std::errc() || r.ptr != next.data() + next.size() || n < 1 || n > 10000)
+            {
+                flag_out() << "--partitions requires a count from 1 to 10000\n";
+                return 1;
+            }
+            ++i;
+            sm->set_partitions(static_cast<uint32_t>(n));
+            return 0;
+        }
+        // A topic is made the first time a client names it, Kafka's auto.create.topics.enable.
+        case fnv1a("--auto-create"):
+            sm->set_auto_create(true);
+            return 0;
+        case fnv1a("--max-packet"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(next, bytes) || bytes < 1024 || bytes > (1ull << 30))
+            {
+                flag_out() << "--max-packet requires a size from 1K to 1G, such as 100M\n";
+                return 1;
+            }
+            ++i;
+            sm->set_max_packet(static_cast<uint32_t>(bytes));
+            return 0;
+        }
+        case fnv1a("--max-bytes"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(pa.args[++i], bytes))
+            {
+                flag_out() << "--max-bytes requires a size such as 2G\n";
+                return 1;
+            }
+            sm->set_max_bytes(bytes);
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
 int parse_web_flags(web_instance* wb, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
@@ -3251,6 +3348,7 @@ int parse_create_flag(runtime_instance* instance, runtime_type type, const parse
         case runtime_metrics: return parse_metrics_flags(static_cast<metrics_instance*>(instance), pa, i, name);
         case runtime_mcp:     return parse_mcp_flags(static_cast<mcp_instance*>(instance), pa, i, name);
         case runtime_web:     return parse_web_flags(static_cast<web_instance*>(instance), pa, i, name);
+        case runtime_stream:  return parse_stream_flags(static_cast<stream_instance*>(instance), pa, i, name);
         // A registered type's flags come from its manifest schema.
         default:              return type_manifest::parse_registered_flag(instance, pa, i);
     }

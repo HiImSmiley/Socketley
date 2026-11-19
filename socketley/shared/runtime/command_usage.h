@@ -73,6 +73,12 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "metrics")
         return "metrics <metrics> query '<promql>' [--at <time>] | query_range '<promql>' [--start <time>] "
                "[--end <time>] [--step <duration>] | series '<selector>' | targets | rules | alerts [--recent] | logs ['<logql>'] [--since <duration>] [--limit <n>] | stats  [--json]";
+    if (verb == "stream")
+        return "stream <stream> topics | topic create <topic> [--partitions <n>] [--keep <duration>|forever] [--compact] "
+               "[--config <key>=<value>]... | topic show|delete <topic> | produce <topic> [--key <key>] [--partition <n>] "
+               "[--header <key>=<value>]... <value> | consume <topic> [--partition <n>] "
+               "[--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json] | groups | "
+               "group show <group>";
     if (verb == "cluster")
         return "cluster [ls|ps|group <name>|stats|watch|show <daemon>|raft-status|placement|"
                "create <type> <name> [flags] [--replicas <n>]|scale <name> <n>|remove <name>]";

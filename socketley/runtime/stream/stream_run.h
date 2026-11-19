@@ -1,0 +1,267 @@
+#pragma once
+// A stream shard's running half: its Kafka listeners and connections, the partitions it leads and their segment logs,
+// the producers they have seen, fetches waiting for records, the consumer groups it coordinates and their offsets.
+//
+// Every shard is a broker of its own, at -p plus one plus its index when there are several, and every shard answers
+// the bootstrap port with the whole metadata, so a client sends each partition to the shard that leads it and no byte
+// of a record crosses between shards. Shard 0 writes the topics file; the others are told to read it again.
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "stream_groups.h"
+#include "stream_topics.h"
+#include "kafka/kafka_messages.h"
+#include "../../shared/http/conn_server.h"
+#include "../../shared/ipc/request_channel.h"
+#include "../../shared/loop/event_loop.h"
+#include "../../shared/loop/file_io.h"
+#include "../../shared/persist/segment_log.h"
+
+class stream_instance;
+
+namespace socketley::stream
+{
+
+// What a producer last wrote to a partition: its epoch and its last five batches, so a retry is answered with the
+// offsets the first try took and a gap is refused.
+struct producer_entry
+{
+    int16_t epoch{-1};
+    struct batch
+    {
+        int32_t first_seq, last_seq;
+        int64_t base, last;
+    };
+    std::deque<batch> recent;
+    int64_t last_ts{-1};
+};
+
+struct fetch_wait;
+
+struct partition
+{
+    std::string topic;
+    int32_t index{0};
+    std::unique_ptr<seglog::log> log;
+    std::unordered_map<int64_t, producer_entry> producers;
+    std::vector<std::weak_ptr<fetch_wait>> waiting;
+};
+
+struct piece
+{
+    std::string mem;
+    int fd{-1};
+    uint64_t pos{0};
+    uint64_t len{0};
+};
+
+struct kconn : socketley::http::server_conn
+{
+    bool authed{false};
+    std::string principal;
+    int64_t opened_ms{0};
+    // The request being answered later, its bytes held at the front of `in`.
+    uint32_t held_frame{0};
+    // What goes after `out`: memory and spans of segment files, in order.
+    std::deque<piece> pieces;
+    int sock_flags{-1};
+    std::string client_id;
+    // The address it reached this shard at, which the metadata names when --domain does not.
+    std::string local_host;
+    // Accepted on this shard's own broker port rather than the bootstrap port.
+    bool on_own{false};
+    // `pieces` are being sent, and no request is read until they have gone.
+    bool pumping{false};
+    // A request a sibling shard passed on, answered into `out` and not to a socket.
+    bool forwarded{false};
+};
+
+struct fetch_wait
+{
+    std::weak_ptr<kconn> conn;
+    int16_t version{0};
+    int32_t correlation{0};
+    socketley::kafka::FetchRequest req;
+    int64_t deadline_ms{0};
+    bool done{false};
+    // In the list of fetches to look at again this turn.
+    bool queued{false};
+    // A partition answered with an error, which a fetch answers at once rather than waiting.
+    bool has_error{false};
+};
+
+class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
+{
+public:
+    stream_run(stream_instance& owner, event_loop& loop);
+    ~stream_run() override;
+
+    bool start(std::string& why);
+    void stop();
+    void on_loop_turn();
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    bool drained() const;
+    size_t conn_count() const;
+    std::string stats() const;
+    // A request on the channel: the CLI's verbs, a sibling shard's, another runtime's records.
+    void command(uint64_t ticket, std::string_view payload);
+    void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
+
+private:
+    // conn_hooks
+    std::shared_ptr<socketley::http::server_conn> make_conn() override;
+    void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
+
+    socketley::http::conn_server* server_of(const std::shared_ptr<kconn>& c);
+    // One request, answered now (true) or later through finish() (false).
+    bool handle(const std::shared_ptr<kconn>& c, std::string_view frame);
+    // The answer in the request's version, with a flexible header where the version has one; ApiVersions always
+    // answers with header v0, so a client that asked too new can still read it.
+    template <class M>
+    void respond(const std::shared_ptr<kconn>& c, int16_t api, int16_t version, int32_t correlation, const M& body)
+    {
+        socketley::kafka::writer w;
+        body.encode(w, version);
+        const bool flexible = api != 18 && M::first_flexible >= 0 && version >= M::first_flexible;
+        send_frame(c, api, version, correlation, w, flexible);
+    }
+    // A request that does not decode ends its connection, as Kafka ends one.
+    bool bad_request(const std::shared_ptr<kconn>& c);
+    void send_frame(const std::shared_ptr<kconn>& c, int16_t api, int16_t version, int32_t correlation,
+                    const socketley::kafka::writer& body, bool flexible);
+    // A request answered later: its bytes let go, and the connection takes the next.
+    void finish(const std::shared_ptr<kconn>& c);
+    // The next piece after `out`: false when none is left.
+    bool pump(const std::shared_ptr<kconn>& c);
+    void pump_later(const std::shared_ptr<kconn>& c);
+    // Run once the loop turn ends, so no answer re-enters what produced it.
+    void later(std::function<void()> fn) { m_later.push_back(std::move(fn)); }
+
+    // The APIs.
+    bool api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool offset_for_leader_epoch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool find_coordinator(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool join_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool sync_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool heartbeat(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool leave_group(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool offset_delete(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool list_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool init_producer_id(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool delete_topics(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool create_partitions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool delete_records(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_configs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r, bool incremental);
+    bool describe_cluster(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_producers(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_topic_partitions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+
+    // Idempotence: NONE, with `is_dup` and the batch it repeats when it is a retry; else why it is refused.
+    int16_t check_producer(partition& p, const seglog::batch_view& b, producer_entry::batch& dup, bool& is_dup);
+    void note_producer(partition& p, const seglog::batch_view& b, int64_t base, int64_t last);
+    // The topics file written after a change of settings, the logs given them, and the siblings told.
+    void topics_saved();
+
+    // Fetch: the answer as far as the logs have records now, and its bytes.
+    size_t fill_fetch(fetch_wait& w, socketley::kafka::FetchResponse& out);
+    void answer_fetch(const std::shared_ptr<fetch_wait>& w);
+    void wake_fetches(partition& p);
+
+    // Topics and partitions.
+    bool open_partitions(std::string& why);
+    partition* local(std::string_view topic, int32_t index);
+    // The topic created with its partitions spread over the shards; an error code, with `why` for the client.
+    int16_t create_topic(std::string_view name, int32_t partitions, const std::map<std::string, std::string>& configs,
+                         bool validate_only, std::string& why);
+    int16_t delete_topic(std::string_view name, std::string& why);
+    // The topics file changed: partitions this shard now leads opened, those it no longer has closed.
+    void topics_changed();
+    void tell_siblings();
+    void add_partition_dir(partition& p);
+    std::string partition_dir(std::string_view topic, int32_t index) const;
+    void recover_producer(partition& p, const seglog::batch_view& b);
+
+    // Brokers as the metadata names them.
+    int32_t broker_id(uint32_t shard) const { return static_cast<int32_t>(shard); }
+    uint16_t broker_port(uint32_t shard) const;
+    std::string advertised_host(const kconn& c) const;
+    uint32_t coordinator_shard(std::string_view group) const;
+
+    // A request only shard 0 answers, passed on to it; false when it could not be.
+    bool forward(const std::shared_ptr<kconn>& c, std::string_view frame);
+
+    // Offsets: the shard's own log of commits, read back at start.
+    bool open_offsets(std::string& why);
+    void persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done);
+
+    int64_t next_producer_id();
+    void tick();
+    void arm_tick();
+
+    stream_instance& m_owner;
+    event_loop& m_loop;
+    socketley::file_io m_io;
+    seglog::ring_owner m_ring;
+    socketley::http::conn_server m_boot;
+    std::unique_ptr<socketley::http::conn_server> m_own;
+    topic_store m_topics;
+    broker_defaults m_defaults;
+    std::map<std::string, std::vector<std::unique_ptr<partition>>> m_parts;
+    group_coordinator m_groups;
+    std::unique_ptr<seglog::log> m_offsets;
+    std::vector<std::shared_ptr<fetch_wait>> m_fetch_wake;
+    // Fetches waiting for records or their deadline.
+    std::vector<std::shared_ptr<fetch_wait>> m_parked;
+    // The request being handled, which an API only shard 0 answers passes on whole.
+    std::string_view m_frame;
+    // What the logs of this shard hold, for --max-bytes.
+    uint64_t m_total_bytes{0};
+    // Requests passed on to shard 0, by the cookie its answer comes back with.
+    std::unordered_map<uint64_t, std::weak_ptr<kconn>> m_forwards;
+    uint64_t m_next_cookie{1};
+    std::vector<std::function<void()>> m_later;
+    std::string m_state_dir;
+    std::string m_data_dir;
+    std::string m_cluster_id;
+    uint32_t m_shard{0};
+    uint32_t m_shards{1};
+    uint16_t m_port{9092};
+    int64_t m_pid_next{0};
+    int64_t m_pid_limit{0};
+    bool m_stopped{false};
+    bool m_tick_armed{false};
+    int64_t m_last_retain_ms{0};
+
+    struct counters
+    {
+        uint64_t requests{0}, request_errors{0}, bytes_in{0}, bytes_out{0}, records_in{0}, batches_in{0};
+        uint64_t zero_copy_bytes{0}, copied_bytes{0}, duplicates{0}, offset_commits{0}, fetch_waits{0};
+        uint64_t storage_errors{0}, torn_bytes{0}, auth_failed{0};
+    } m_c;
+};
+
+}   // namespace socketley::stream

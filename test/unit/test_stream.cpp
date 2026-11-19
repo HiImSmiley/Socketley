@@ -1,0 +1,372 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <unistd.h>
+
+#include "runtime/stream/kafka/kafka_errors.h"
+#include "runtime/stream/kafka/kafka_messages.h"
+#include "runtime/stream/stream_groups.h"
+#include "runtime/stream/stream_partitioner.h"
+#include "runtime/stream/stream_topics.h"
+#include "shared/persist/segment_log_batch.h"
+
+namespace k = socketley::kafka;
+namespace st = socketley::stream;
+namespace sl = socketley::seglog;
+
+// ─── partitioner ────────────────────────────────────────────────────────────
+
+TEST_CASE("murmur2 is the Java client's, so a keyed record lands in the partition a Java producer picks")
+{
+    // org.apache.kafka.common.utils.UtilsTest#testMurmur2
+    CHECK(st::murmur2("21") == -973932308);
+    CHECK(st::murmur2("foobar") == -790332482);
+    CHECK(st::murmur2("a-little-bit-long-string") == -985981536);
+    CHECK(st::murmur2("a-little-bit-longer-string") == -1486304829);
+    CHECK(st::murmur2("lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8") == -58897971);
+    CHECK(st::murmur2("abc") == 479470107);
+    // The sign bit cleared before the modulo, as Utils.toPositive does.
+    CHECK(st::partition_for_key("21", 6) == static_cast<uint32_t>((-973932308 & 0x7fffffff) % 6));
+}
+
+// ─── codecs ─────────────────────────────────────────────────────────────────
+
+namespace
+{
+std::string encode_produce(int16_t v, const std::string& batch)
+{
+    k::ProduceRequest q;
+    q.acks = -1;
+    q.timeout_ms = 30000;
+    auto& t = q.topic_data.emplace_back();
+    t.name = "orders";
+    auto& p = t.partition_data.emplace_back();
+    p.index = 3;
+    p.records.mem = batch;
+    k::writer w;
+    q.encode(w, v);
+    return w.out();
+}
+}   // namespace
+
+TEST_CASE("a produce request comes back field for field in every version, flexible or not")
+{
+    const std::string batch(100, 'x');
+    for (int16_t v = k::ProduceRequest::min_version; v <= 12; ++v)
+    {
+        const std::string bytes = encode_produce(v, batch);
+        k::reader r(bytes);
+        k::ProduceRequest q;
+        REQUIRE(q.decode(r, v));
+        CHECK(r.left() == 0);
+        CHECK(q.transactional_id_null);
+        CHECK(q.acks == -1);
+        CHECK(q.timeout_ms == 30000);
+        REQUIRE(q.topic_data.size() == 1);
+        CHECK(q.topic_data[0].name == "orders");
+        REQUIRE(q.topic_data[0].partition_data.size() == 1);
+        CHECK(q.topic_data[0].partition_data[0].index == 3);
+        CHECK(q.topic_data[0].partition_data[0].records.mem == batch);
+        // Cut anywhere, it does not decode, and nothing past the bytes is read.
+        for (size_t cut = 0; cut < bytes.size(); ++cut)
+        {
+            k::reader rc(std::string_view(bytes.data(), cut));
+            k::ProduceRequest qc;
+            CHECK_FALSE(qc.decode(rc, v));
+        }
+    }
+    // Flexible from v9: compact strings, so the request is shorter than v8's.
+    CHECK(encode_produce(9, batch).size() < encode_produce(8, batch).size());
+}
+
+TEST_CASE("an unknown tagged field is passed over and a known one is read")
+{
+    k::ApiVersionsResponse plain;
+    plain.api_keys.push_back({18, 0, 4});
+    k::writer w2;
+    plain.encode(w2, 3);
+    std::string b2 = w2.out();
+    REQUIRE(static_cast<uint8_t>(b2.back()) == 0);
+    b2.back() = 1;
+    b2 += static_cast<char>(99);
+    b2 += static_cast<char>(2);
+    b2 += "zz";
+    k::reader r2(b2);
+    k::ApiVersionsResponse back2;
+    REQUIRE(back2.decode(r2, 3));
+    CHECK(r2.left() == 0);
+    REQUIRE(back2.api_keys.size() == 1);
+    CHECK(back2.api_keys[0].api_key == 18);
+    CHECK(back2.api_keys[0].max_version == 4);
+}
+
+TEST_CASE("a records field that names a file span counts its bytes and leaves them out of the buffer")
+{
+    k::FetchResponse resp;
+    auto& t = resp.responses.emplace_back();
+    t.topic = "orders";
+    auto& p = t.partitions.emplace_back();
+    p.high_watermark = 10;
+    p.records.fd = 7;
+    p.records.pos = 4096;
+    p.records.len = 5000;
+    k::writer w;
+    resp.encode(w, 12);
+    REQUIRE(w.splices().size() == 1);
+    CHECK(w.splices()[0].fd == 7);
+    CHECK(w.splices()[0].len == 5000);
+    CHECK(w.size() == w.out().size() + 5000);
+}
+
+TEST_CASE("an array that claims more elements than bytes are left is refused before anything is made")
+{
+    // Metadata v1 topics: an int32 count of 0x7fffffff with nothing after it.
+    const std::string bytes("\x7f\xff\xff\xff", 4);
+    k::reader r(bytes);
+    k::MetadataRequest q;
+    CHECK_FALSE(q.decode(r, 1));
+    CHECK(q.topics.capacity() < 1024 * 1024);
+}
+
+// ─── batches ────────────────────────────────────────────────────────────────
+
+TEST_CASE("a batch built from records parses, carries its CRC, and gives its records back")
+{
+    sl::batch_builder b(1700000000000);
+    b.add(1700000000000, "k1", false, "v1", false, {{"h", "x"}});
+    b.add(1700000000005, {}, true, "v2", false);
+    std::string batch = b.finish();
+    sl::batch_view v;
+    const char* why = nullptr;
+    REQUIRE(sl::batch_view::parse(batch.data(), batch.size(), v, why));
+    CHECK(v.size() == batch.size());
+    CHECK(v.record_count == 2);
+    CHECK(v.last_offset_delta == 1);
+    CHECK(v.max_ts == 1700000000005);
+    CHECK(v.crc_ok(batch.data()));
+    std::vector<sl::record_view> got;
+    REQUIRE(sl::for_each_record(batch.data(), v, [&](const sl::record_view& r) { got.push_back(r); }));
+    REQUIRE(got.size() == 2);
+    CHECK(got[0].key == "k1");
+    CHECK(got[0].value == "v1");
+    REQUIRE(got[0].headers.size() == 1);
+    CHECK(got[0].headers[0].key == "h");
+    CHECK(got[1].key_null);
+    CHECK(got[1].offset == 1);
+    CHECK(got[1].timestamp == 1700000000005);
+
+    // The offset and the epoch lie before the CRC; anything after it is covered.
+    sl::store_be64(batch.data(), 42);
+    CHECK(v.crc_ok(batch.data()));
+    for (size_t i = 21; i < batch.size(); ++i)
+    {
+        batch[i] ^= 1;
+        CHECK_FALSE(v.crc_ok(batch.data()));
+        batch[i] ^= 1;
+    }
+    // A batch whose length runs past what was sent is no batch.
+    CHECK_FALSE(sl::batch_view::parse(batch.data(), batch.size() - 1, v, why));
+}
+
+// ─── groups ─────────────────────────────────────────────────────────────────
+
+namespace
+{
+st::join_request member(const std::string& group, const std::string& id)
+{
+    st::join_request r;
+    r.group = group;
+    r.member_id = id;
+    r.client_id = "c";
+    r.protocol_type = "consumer";
+    r.protocols = {{"range", "md-" + id}};
+    return r;
+}
+}   // namespace
+
+TEST_CASE("two members join, the leader is given both and its assignment reaches the other")
+{
+    st::group_coordinator g;
+    g.initial_delay_ms = 0;
+    // A first join without an id is told the one to come back with (KIP-394).
+    st::join_request first = member("g", "");
+    first.require_known_member = true;
+    st::join_reply told;
+    g.join(0, first, [&](const st::join_reply& r) { told = r; });
+    CHECK(told.error == socketley::kafka::err::member_id_required);
+    REQUIRE(!told.member_id.empty());
+
+    st::join_reply a, b;
+    bool a_done = false, b_done = false;
+    g.join(0, member("g", told.member_id), [&](const st::join_reply& r) { a = r; a_done = true; });
+    // Alone in a new group with no delay, it is a generation at once.
+    REQUIRE(a_done);
+    CHECK(a.error == 0);
+    CHECK(a.generation == 1);
+    CHECK(a.leader == told.member_id);
+
+    // A second member makes a rebalance, which waits for the first to join again.
+    st::join_request second = member("g", "");
+    g.join(10, second, [&](const st::join_reply& r) { b = r; b_done = true; });
+    CHECK_FALSE(b_done);
+    CHECK(g.heartbeat(20, "g", 1, told.member_id) == socketley::kafka::err::rebalance_in_progress);
+    a_done = false;
+    g.join(30, member("g", told.member_id), [&](const st::join_reply& r) { a = r; a_done = true; });
+    REQUIRE(a_done);
+    REQUIRE(b_done);
+    CHECK(a.generation == 2);
+    CHECK(b.generation == 2);
+    CHECK(a.leader == b.leader);
+    const bool a_leads = a.leader == a.member_id;
+    CHECK((a_leads ? a.members.size() : b.members.size()) == 2);
+    CHECK((a_leads ? b.members.size() : a.members.size()) == 0);
+
+    // The follower's sync waits for the leader's, which brings its assignment.
+    const st::join_reply& lead = a_leads ? a : b;
+    const st::join_reply& follow = a_leads ? b : a;
+    st::sync_reply fr, lr;
+    bool f_done = false;
+    g.sync(40, "g", 2, follow.member_id, "consumer", "range", {}, [&](const st::sync_reply& r) { fr = r; f_done = true; });
+    CHECK_FALSE(f_done);
+    g.sync(41, "g", 2, lead.member_id, "consumer", "range",
+           {{lead.member_id, "for-leader"}, {follow.member_id, "for-follower"}}, [&](const st::sync_reply& r) { lr = r; });
+    REQUIRE(f_done);
+    CHECK(fr.error == 0);
+    CHECK(fr.assignment == "for-follower");
+    CHECK(lr.assignment == "for-leader");
+    CHECK(g.find("g")->state == st::group_state::stable);
+    CHECK(g.heartbeat(50, "g", 2, follow.member_id) == 0);
+    CHECK(g.heartbeat(50, "g", 1, follow.member_id) == socketley::kafka::err::illegal_generation);
+
+    // A commit from the current generation is taken, one from an old one is not.
+    CHECK(g.may_commit("g", 2, follow.member_id) == 0);
+    CHECK(g.may_commit("g", 1, follow.member_id) == socketley::kafka::err::illegal_generation);
+    CHECK(g.may_commit("g", -1, "") == socketley::kafka::err::unknown_member_id);
+
+    // The follower leaves; the leader is told to rebalance at its next heartbeat.
+    const auto errs = g.leave(60, "g", {follow.member_id}, {});
+    REQUIRE(errs.size() == 1);
+    CHECK(errs[0] == 0);
+    CHECK(g.heartbeat(61, "g", 2, lead.member_id) == socketley::kafka::err::rebalance_in_progress);
+}
+
+TEST_CASE("a member that stops heartbeating is out of the group after its session")
+{
+    st::group_coordinator g;
+    g.initial_delay_ms = 0;
+    st::join_request r = member("g", "");
+    r.session_timeout_ms = 10000;
+    st::join_reply a;
+    g.join(0, r, [&](const st::join_reply& x) { a = x; });
+    REQUIRE(a.error == 0);
+    st::sync_reply s;
+    g.sync(1, "g", a.generation, a.member_id, "", "", {{a.member_id, "x"}}, [&](const st::sync_reply& x) { s = x; });
+    CHECK(s.assignment == "x");
+    g.tick(9000);
+    CHECK(g.find("g")->members.size() == 1);
+    g.tick(10002);
+    CHECK(g.find("g")->members.empty());
+    CHECK(g.find("g")->state == st::group_state::empty);
+    // An empty group takes a simple consumer's commit again.
+    CHECK(g.may_commit("g", -1, "") == 0);
+}
+
+TEST_CASE("a join whose protocols no member shares is refused, and so is a session out of bounds")
+{
+    st::group_coordinator g;
+    g.initial_delay_ms = 0;
+    st::join_reply a, b, c;
+    g.join(0, member("g", ""), [&](const st::join_reply& x) { a = x; });
+    REQUIRE(a.error == 0);
+    st::join_request other = member("g", "");
+    other.protocols = {{"sticky", ""}};
+    g.join(0, other, [&](const st::join_reply& x) { b = x; });
+    CHECK(b.error == socketley::kafka::err::inconsistent_group_protocol);
+    st::join_request quick = member("h", "");
+    quick.session_timeout_ms = 100;
+    g.join(0, quick, [&](const st::join_reply& x) { c = x; });
+    CHECK(c.error == socketley::kafka::err::invalid_session_timeout);
+}
+
+// ─── topics and offsets ─────────────────────────────────────────────────────
+
+TEST_CASE("a committed offset is written as Kafka's __consumer_offsets records and read back")
+{
+    const std::string key = st::offset_key("billing", "orders", 5);
+    // Version 1, group, topic, partition, all big-endian with int16 string lengths.
+    CHECK(key == std::string("\x00\x01\x00\x07" "billing" "\x00\x06" "orders" "\x00\x00\x00\x05", 4 + 7 + 2 + 6 + 4));
+    std::string g, t;
+    int32_t p = 0;
+    REQUIRE(st::parse_offset_key(key, g, t, p));
+    CHECK(g == "billing");
+    CHECK(t == "orders");
+    CHECK(p == 5);
+    const std::string value = st::offset_value(1234, 3, "meta", 99);
+    int64_t off = 0, at = 0;
+    int32_t epoch = 0;
+    std::string md;
+    REQUIRE(st::parse_offset_value(value, off, epoch, md, at));
+    CHECK(off == 1234);
+    CHECK(epoch == 3);
+    CHECK(md == "meta");
+    CHECK(at == 99);
+    CHECK_FALSE(st::parse_offset_value(value.substr(0, value.size() - 1), off, epoch, md, at));
+}
+
+TEST_CASE("the topics file keeps names, ids, owners and settings, escaped, across a save and a load")
+{
+    const std::string dir = std::filesystem::temp_directory_path() / ("test_stream_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    st::topic_store s;
+    std::string why;
+    REQUIRE(s.load(dir + "/topics", why));
+    CHECK(s.all().empty());
+    st::topic_meta t;
+    t.name = "orders.eu";
+    t.id = st::topic_store::new_id();
+    t.owners = {0, 1, 0};
+    t.configs["retention.ms"] = "86400000";
+    t.configs["message.timestamp.type"] = "Log Append=%Time";
+    s.put(t);
+    REQUIRE(s.save(why));
+    st::topic_store back;
+    REQUIRE(back.load(dir + "/topics", why));
+    const st::topic_meta* r = back.find("orders.eu");
+    REQUIRE(r);
+    CHECK(r->id == t.id);
+    CHECK(r->owners == t.owners);
+    CHECK(r->configs == t.configs);
+    CHECK(back.find(t.id) == r);
+    std::filesystem::remove_all(dir);
+
+    CHECK(st::topic_store::name_refusal("a/b") != "");
+    CHECK(st::topic_store::name_refusal("..") != "");
+    CHECK(st::topic_store::name_refusal(std::string(250, 'a')) != "");
+    CHECK(st::topic_store::name_refusal("orders_2026-11.eu") == "");
+    CHECK(st::topic_store::id_base64(k::uuid{}) == "AAAAAAAAAAAAAAAAAAAAAA");
+}
+
+TEST_CASE("a topic setting is checked against its kind, and retention follows the broker's default unless set")
+{
+    const st::config_key* ms = st::find_config_key("retention.ms");
+    REQUIRE(ms);
+    CHECK(st::config_value_refusal(*ms, "1d") != "");
+    CHECK(st::config_value_refusal(*ms, "-1") == "");
+    CHECK(st::config_value_refusal(*st::find_config_key("cleanup.policy"), "compact,delete") == "");
+    CHECK(st::config_value_refusal(*st::find_config_key("cleanup.policy"), "purge") != "");
+    CHECK_FALSE(st::find_config_key("no.such.setting"));
+    st::topic_meta t;
+    st::broker_defaults d;
+    d.retention_ms = 3600000;
+    CHECK(st::config_value(t, d, *ms) == "3600000");
+    CHECK(st::log_options(t, d).retention_ms == 3600000);
+    t.configs["retention.ms"] = "-1";
+    CHECK(st::log_options(t, d).retention_ms == -1);
+    t.configs["cleanup.policy"] = "compact";
+    t.configs["retention.ms"] = "1000";
+    // A topic that only compacts deletes nothing by age.
+    CHECK(st::log_options(t, d).retention_ms == -1);
+}

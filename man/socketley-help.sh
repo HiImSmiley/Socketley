@@ -239,7 +239,7 @@ cli_commands() {
 
     echo -e "${BOLD}create <type> <name> [flags]${NC}"
     echo "  Create a new runtime: server, client, proxy, cache, storage, dns, sync, idp, db,"
-    echo "  mqtt, mail, tunnel, metrics, mcp, web, or a type"
+    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, or a type"
     echo "  registered by a manifest in the daemon's types directory"
     echo "  (/etc/socketley/types/ or ~/.config/socketley/types/), whose"
     echo "  schema keys become --<key> flags. See REGISTERED TYPES in man."
@@ -1057,6 +1057,23 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Binds 127.0.0.1 unless --bind: the entrance terminates TLS.    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create web docs -p 9500 --root /srv/docs \\  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   --domain docs -s                                             ${CYAN}│${NC}"
+    echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
+    echo ""
+
+    echo -e "${CYAN}┌─────────────────────────────────────────────────────────────────┐${NC}"
+    echo -e "${CYAN}│${NC} ${BOLD}STREAM${NC}                                                         ${CYAN}│${NC}"
+    echo -e "${CYAN}├─────────────────────────────────────────────────────────────────┤${NC}"
+    echo -e "${CYAN}│${NC} A durable event log spoken to with the Kafka protocol: kcat,   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   librdkafka, Java, franz-go, kafka-python work unchanged.     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   Kafka's segment files, sendfile to consumers, one sync per   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   turn for all producers, groups, idempotent producers.        ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Flags: --anonymous (required), -p 9092, --dir dir, --keep 30d, ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --fsync always|interval|never, --fsync-interval 1s,     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --partitions n, --auto-create, --max-packet 100M,       ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --max-bytes 500G, --shards n (a broker each, port+1+n)  ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Verbs: topics, topic create|show|delete, produce, consume,     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        groups, group show                                      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Example: socketley create stream events -p 9092 --anonymous -s ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""
 
@@ -3931,7 +3948,7 @@ sdk_node() {
 plain_help() {
     cat <<'EOF'
 socketley — a daemon for long-living network runtimes (server, client, proxy, cache, storage, dns, sync, idp,
-db, mqtt, mail, tunnel, metrics, mcp, web)
+db, mqtt, mail, tunnel, metrics, mcp, web, stream)
 
 USAGE
   socketley <command> [options]
@@ -3942,7 +3959,7 @@ USAGE
 
 RUNTIMES
   create <type> <name> [flags]   create a server, client, proxy, cache, storage, dns, sync, idp,
-                                 db, mqtt, mail, tunnel, metrics, mcp, web, or a manifest-registered
+                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, or a manifest-registered
                                  type (man: REGISTERED TYPES)
   start|stop|restart <name>      lifecycle
   remove <name>                  remove a runtime

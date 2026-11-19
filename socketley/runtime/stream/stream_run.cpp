@@ -1,0 +1,1100 @@
+#include "stream_run.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cstring>
+#include <filesystem>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "stream_command.h"
+#include "stream_instance.h"
+#include "stream_partitioner.h"
+#include "kafka/kafka_errors.h"
+#include "../../shared/ipc/shard_target.h"
+#include "../../shared/net/file_send.h"
+#include "../../shared/persist/private_dir.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/runtime/stats_text.h"
+#include "../../shared/util/base64.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::stream
+{
+
+namespace err = socketley::kafka::err;
+namespace k = socketley::kafka;
+
+namespace
+{
+// A client that has not signed in may send no more than this before it has.
+constexpr uint32_t unauthed_max = 1u << 20;
+// Bytes of a cold span read through the ring at a time.
+constexpr uint32_t cold_chunk = 1u << 20;
+constexpr int64_t retain_every_ms = 30000;
+
+uint64_t fnv(std::string_view s, uint64_t h = 0xcbf29ce484222325ull)
+{
+    for (const char c : s)
+    {
+        h ^= static_cast<uint8_t>(c);
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+void mkdirs(const std::string& path)
+{
+    for (size_t i = 1; i <= path.size(); ++i)
+        if (i == path.size() || path[i] == '/')
+            ::mkdir(path.substr(0, i).c_str(), 0700);
+}
+}   // namespace
+
+stream_run::stream_run(stream_instance& owner, event_loop& loop)
+    : m_owner(owner), m_loop(loop), m_io(loop, this), m_ring(loop), m_boot(loop, this, owner, *this, 100000)
+{
+}
+
+stream_run::~stream_run()
+{
+    m_fetch_wake.clear();
+    m_parts.clear();
+    m_offsets.reset();
+    if (auto* mgr = m_owner.get_runtime_manager())
+        mgr->requests().drop_origin(this);
+    m_loop.deregister_owner(this);
+}
+
+// ─── start and stop ─────────────────────────────────────────────────────────
+
+bool stream_run::start(std::string& why)
+{
+    m_shard = m_owner.get_shard_index();
+    m_shards = std::max<uint32_t>(1, m_owner.get_shards());
+    m_port = m_owner.effective_port();
+    m_state_dir = stream_state_dir(m_owner.get_name());
+    mkdirs(m_state_dir + "/meta");
+    if (!socketley::private_dir(m_state_dir, true))
+    {
+        why = m_state_dir + " is not a directory of this user's alone";
+        return false;
+    }
+    m_data_dir = m_owner.data_dir();
+    mkdirs(m_data_dir);
+    struct stat st{};
+    if (::stat(m_data_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || ::access(m_data_dir.c_str(), W_OK) != 0)
+    {
+        why = "--dir " + m_data_dir + " is no directory this runtime can write; under the systemd unit, a directory "
+              "outside /var/lib/socketley needs ReadWritePaths= in a drop-in";
+        return false;
+    }
+
+    // One id for every shard, derived from where the stream lives rather than drawn, so no two shards disagree.
+    k::uuid cid{};
+    const uint64_t a = fnv(m_state_dir), b = fnv(m_state_dir, a ^ 0x9e3779b97f4a7c15ull);
+    for (int i = 0; i < 8; ++i)
+    {
+        cid[i] = static_cast<uint8_t>(a >> (8 * i));
+        cid[8 + i] = static_cast<uint8_t>(b >> (8 * i));
+    }
+    m_cluster_id = topic_store::id_base64(cid);
+
+    m_defaults.retention_ms = m_owner.get_keep_ms();
+    m_defaults.partitions = static_cast<int32_t>(m_owner.get_partitions());
+    const std::string_view fs = m_owner.get_fsync();
+    m_defaults.sync = fs == "never" ? seglog::sync_policy::never
+                    : fs == "interval" ? seglog::sync_policy::interval
+                                       : seglog::sync_policy::always;
+    m_defaults.flush_ms = static_cast<int64_t>(m_owner.get_fsync_interval_secs()) * 1000;
+
+    if (!m_topics.load(m_state_dir + "/meta/topics", why))
+        return false;
+    if (!open_partitions(why) || !open_offsets(why))
+        return false;
+
+    std::string pid_text;
+    const std::string pid_path = m_state_dir + "/meta/producer-ids." + std::to_string(m_shard);
+    if (socketley::read_file(pid_path, pid_text))
+        std::from_chars(pid_text.data(), pid_text.data() + pid_text.size(), m_pid_next);
+    m_pid_limit = m_pid_next;
+
+    m_loop.register_owner(this);
+    const uint32_t addr = m_owner.get_bind_address().empty() ? htonl(INADDR_ANY) : m_owner.bind_in_addr();
+    if (!m_boot.listen_tcp(addr, m_port, m_shards > 1, why))
+        return false;
+    if (m_shards > 1)
+    {
+        m_own = std::make_unique<socketley::http::conn_server>(m_loop, this, m_owner, *this, 100000);
+        if (!m_own->listen_tcp(addr, broker_port(m_shard), false, why))
+            return false;
+        m_own->start_accepting();
+    }
+    m_boot.start_accepting();
+    arm_tick();
+    return true;
+}
+
+void stream_run::stop()
+{
+    if (m_stopped)
+        return;
+    m_stopped = true;
+    m_boot.stop();
+    if (m_own)
+        m_own->stop();
+    for (auto& [name, parts] : m_parts)
+        for (auto& p : parts)
+            if (p && p->log)
+                p->log->close_clean();
+}
+
+bool stream_run::drained() const
+{
+    return m_loop.owner_drained(this) && m_ring.drained();
+}
+
+size_t stream_run::conn_count() const
+{
+    return m_boot.size() + (m_own ? m_own->size() : 0);
+}
+
+void stream_run::on_cqe(struct io_uring_cqe* cqe)
+{
+    auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+    if (!req)
+        return;
+    if (file_io::owns_type(req->type))
+    {
+        m_io.on_cqe(cqe);
+        return;
+    }
+    if (!m_boot.on_cqe(req, cqe) && m_own)
+        m_own->on_cqe(req, cqe);
+}
+
+void stream_run::on_loop_turn()
+{
+    m_boot.on_loop_turn();
+    if (m_own)
+        m_own->on_loop_turn();
+    // Answers made ready during the turn, sent now that nothing they answer is still on the stack.
+    for (int round = 0; round < 4 && (!m_later.empty() || !m_fetch_wake.empty()); ++round)
+    {
+        auto later = std::move(m_later);
+        m_later.clear();
+        for (auto& fn : later)
+            fn();
+        auto wake = std::move(m_fetch_wake);
+        m_fetch_wake.clear();
+        for (auto& w : wake)
+        {
+            if (w->done)
+                continue;
+            k::FetchResponse probe;
+            if (fill_fetch(*w, probe) >= static_cast<size_t>(std::max(1, w->req.min_bytes)))
+                answer_fetch(w);
+            else
+                for (const auto& t : w->req.topics)
+                {
+                    const topic_meta* tm = t.topic.empty() ? m_topics.find(t.topic_id) : m_topics.find(t.topic);
+                    for (const auto& fp : t.partitions)
+                        if (partition* p = tm ? local(tm->name, fp.partition) : nullptr)
+                            p->waiting.push_back(w);
+                }
+        }
+    }
+    const int64_t now = wall::now_ms_coarse();
+    for (auto& [name, parts] : m_parts)
+        for (auto& p : parts)
+            if (p && p->log)
+                p->log->end_of_turn(now);
+    if (m_offsets)
+        m_offsets->end_of_turn(now);
+    m_ring.reap();
+}
+
+void stream_run::arm_tick()
+{
+    if (m_tick_armed || m_stopped)
+        return;
+    m_tick_armed = m_io.after(std::chrono::milliseconds(100), [this](int64_t) {
+        m_tick_armed = false;
+        if (!m_stopped)
+            tick();
+    });
+}
+
+void stream_run::tick()
+{
+    const int64_t now = wall::now_ms_coarse();
+    m_groups.tick(now);
+    std::erase_if(m_parked, [](const std::shared_ptr<fetch_wait>& w) { return w->done; });
+    uint64_t total = 0;
+    for (const auto& [name, parts] : m_parts)
+        for (const auto& p : parts)
+            if (p && p->log)
+                total += p->log->bytes();
+    m_total_bytes = total;
+    if (now - m_last_retain_ms >= retain_every_ms)
+    {
+        m_last_retain_ms = now;
+        for (auto& [name, parts] : m_parts)
+            for (auto& p : parts)
+                if (p && p->log)
+                    p->log->retain(now);
+        const int64_t idle = m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : 600;
+        m_boot.sweep(wall::now_sec_coarse(), idle);
+        if (m_own)
+            m_own->sweep(wall::now_sec_coarse(), idle);
+    }
+    arm_tick();
+}
+
+// ─── connections ────────────────────────────────────────────────────────────
+
+std::shared_ptr<socketley::http::server_conn> stream_run::make_conn()
+{
+    return std::make_shared<kconn>();
+}
+
+void stream_run::accepted(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    auto c = std::static_pointer_cast<kconn>(sc);
+    c->opened_ms = wall::now_ms_coarse();
+    c->authed = m_owner.get_anonymous();
+    if (c->authed)
+        c->principal = "User:ANONYMOUS";
+    sockaddr_storage local{};
+    socklen_t len = sizeof local;
+    if (::getsockname(c->fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.ss_family == AF_INET)
+    {
+        const auto* in = reinterpret_cast<const sockaddr_in*>(&local);
+        char buf[INET_ADDRSTRLEN] = {};
+        ::inet_ntop(AF_INET, &in->sin_addr, buf, sizeof buf);
+        c->local_host = buf;
+        c->on_own = m_own && ntohs(in->sin_port) != m_port;
+    }
+}
+
+socketley::http::conn_server* stream_run::server_of(const std::shared_ptr<kconn>& c)
+{
+    return c->on_own && m_own ? m_own.get() : &m_boot;
+}
+
+void stream_run::closing(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    auto c = std::static_pointer_cast<kconn>(sc);
+    c->pieces.clear();
+}
+
+void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    auto c = std::static_pointer_cast<kconn>(sc);
+    size_t pos = 0;
+    while (!c->dead && !c->waiting && c->unsent() <= socketley::http::conn_server::out_max)
+    {
+        if (c->in.size() - pos < 4)
+            break;
+        const int32_t n = seglog::load_be32(c->in.data() + pos);
+        const uint32_t limit = c->authed ? m_owner.get_max_packet() : unauthed_max;
+        if (n < 8 || static_cast<uint32_t>(n) > limit)
+        {
+            LOG_DEBUG(("stream " + std::string(m_owner.get_name()) + ": a request of " + std::to_string(n) +
+                       " bytes, past --max-packet, ends its connection").c_str());
+            server_of(c)->close_conn(c);
+            return;
+        }
+        if (c->in.size() - pos < 4 + static_cast<size_t>(n))
+        {
+            if (c->in.capacity() < pos + 4 + static_cast<size_t>(n))
+                c->in.reserve(pos + 4 + static_cast<size_t>(n));
+            break;
+        }
+        const std::string_view frame(c->in.data() + pos + 4, static_cast<size_t>(n));
+        c->held_frame = static_cast<uint32_t>(pos + 4 + static_cast<size_t>(n));
+        ++m_c.requests;
+        const bool now = handle(c, frame);
+        if (c->dead)
+            return;
+        if (!now)
+        {
+            // Answered on a later turn from the bytes where they lie, which nothing may move meanwhile.
+            c->waiting = true;
+            socketley::http::conn_server::hold_in(*c);
+            return;
+        }
+        c->held_frame = 0;
+        pos += 4 + static_cast<size_t>(n);
+        if (!c->pieces.empty())
+        {
+            c->pumping = true;
+            c->waiting = true;
+            break;
+        }
+    }
+    if (pos)
+        c->in.erase(0, pos);
+}
+
+void stream_run::finish(const std::shared_ptr<kconn>& c)
+{
+    if (c->dead)
+        return;
+    c->in.erase(0, c->held_frame);
+    c->held_frame = 0;
+    socketley::http::conn_server::release_in(*c);
+    if (!c->pieces.empty())
+    {
+        c->pumping = true;
+        server_of(c)->flush(c);
+        return;
+    }
+    c->waiting = false;
+    server_of(c)->resume(c);
+}
+
+bool stream_run::written(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    auto c = std::static_pointer_cast<kconn>(sc);
+    if (!c->pumping)
+        return false;
+    if (pump(c))
+        return true;
+    c->pumping = false;
+    c->waiting = false;
+    server_of(c)->resume(c);
+    return true;
+}
+
+bool stream_run::pump(const std::shared_ptr<kconn>& c)
+{
+    while (!c->pieces.empty())
+    {
+        piece& p = c->pieces.front();
+        if (p.fd < 0)
+        {
+            c->out.append(p.mem);
+            c->pieces.pop_front();
+            server_of(c)->flush(c);
+            return true;
+        }
+        if (p.len == 0)
+        {
+            c->pieces.pop_front();
+            continue;
+        }
+        if (!socketley::file_send::cold(p.fd, p.pos, p.len))
+        {
+            uint64_t sent = 0;
+            const auto r = socketley::file_send::send(c->fd, c->sock_flags, p.fd, p.pos, p.len, sent);
+            m_c.zero_copy_bytes += sent;
+            m_c.bytes_out += sent;
+            runtime_instance::stat_add(m_owner.m_stat_bytes_out, sent);
+            if (r == socketley::file_send::burst::failed)
+            {
+                server_of(c)->close_conn(c);
+                return true;
+            }
+            if (r == socketley::file_send::burst::more)
+            {
+                pump_later(c);
+                return true;
+            }
+            c->pieces.pop_front();
+            continue;
+        }
+        // Out of the page cache: read through the ring, so the loop does not wait on the disk.
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(p.len, cold_chunk));
+        auto buf = std::make_shared<std::string>(n, '\0');
+        std::weak_ptr<kconn> weak = c;
+        if (!m_io.pread(p.fd, buf->data(), n, p.pos, [this, weak, buf](int64_t res) {
+                auto cc = weak.lock();
+                if (!cc || cc->dead || cc->pieces.empty())
+                    return;
+                piece& f = cc->pieces.front();
+                if (res <= 0)
+                {
+                    server_of(cc)->close_conn(cc);
+                    return;
+                }
+                const auto got = static_cast<uint64_t>(res);
+                f.pos += got;
+                f.len -= std::min(f.len, got);
+                if (f.len == 0)
+                    cc->pieces.pop_front();
+                buf->resize(static_cast<size_t>(got));
+                m_c.copied_bytes += got;
+                cc->out.append(*buf);
+                server_of(cc)->flush(cc);
+            }))
+            server_of(c)->close_conn(c);
+        return true;
+    }
+    return false;
+}
+
+void stream_run::pump_later(const std::shared_ptr<kconn>& c)
+{
+    std::weak_ptr<kconn> weak = c;
+    if (!m_io.poll(c->fd, POLLOUT, [this, weak](int64_t res) {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            if (res < 0 || (res & (POLLERR | POLLHUP)) != 0)
+            {
+                server_of(cc)->close_conn(cc);
+                return;
+            }
+            written(cc);
+        }))
+        server_of(c)->close_conn(c);
+}
+
+void stream_run::send_frame(const std::shared_ptr<kconn>& c, int16_t, int16_t, int32_t correlation,
+                            const k::writer& body, bool flexible)
+{
+    if (c->dead)
+        return;
+    char head[9];
+    const size_t head_len = flexible ? 9 : 8;
+    seglog::store_be32(head, static_cast<int32_t>(head_len - 4 + body.size()));
+    seglog::store_be32(head + 4, correlation);
+    head[8] = 0;
+    c->out.append(head, head_len);
+    const std::string& mem = body.out();
+    size_t at = 0;
+    for (const auto& s : body.splices())
+    {
+        if (c->pieces.empty())
+            c->out.append(mem, at, s.at - at);
+        else
+            c->pieces.push_back(piece{mem.substr(at, s.at - at)});
+        piece f;
+        f.fd = s.fd;
+        f.pos = s.pos;
+        f.len = s.len;
+        c->pieces.push_back(std::move(f));
+        at = s.at;
+    }
+    if (c->pieces.empty())
+        c->out.append(mem, at, std::string::npos);
+    else if (at < mem.size())
+        c->pieces.push_back(piece{mem.substr(at)});
+    m_c.bytes_out += head_len + mem.size();
+}
+
+// ─── topics ─────────────────────────────────────────────────────────────────
+
+std::string stream_run::partition_dir(std::string_view topic, int32_t index) const
+{
+    return m_data_dir + "/" + std::string(topic) + "-" + std::to_string(index);
+}
+
+uint16_t stream_run::broker_port(uint32_t shard) const
+{
+    return m_shards > 1 ? static_cast<uint16_t>(m_port + 1 + shard) : m_port;
+}
+
+std::string stream_run::advertised_host(const kconn& c) const
+{
+    const std::string_view d = m_owner.get_domains();
+    if (!d.empty())
+        return std::string(d.substr(0, d.find(',')));
+    if (!c.local_host.empty() && c.local_host != "0.0.0.0")
+        return c.local_host;
+    return "127.0.0.1";
+}
+
+uint32_t stream_run::coordinator_shard(std::string_view group) const
+{
+    return static_cast<uint32_t>(fnv(group) % m_shards);
+}
+
+partition* stream_run::local(std::string_view topic, int32_t index)
+{
+    auto it = m_parts.find(std::string(topic));
+    if (it == m_parts.end() || index < 0 || static_cast<size_t>(index) >= it->second.size())
+        return nullptr;
+    return it->second[static_cast<size_t>(index)].get();
+}
+
+void stream_run::recover_producer(partition& p, const seglog::batch_view& b)
+{
+    if (b.producer_id < 0 || b.control())
+        return;
+    producer_entry& e = p.producers[b.producer_id];
+    if (b.producer_epoch != e.epoch)
+    {
+        e.epoch = b.producer_epoch;
+        e.recent.clear();
+    }
+    e.recent.push_back({b.base_sequence, static_cast<int32_t>(static_cast<int64_t>(b.base_sequence) + b.last_offset_delta),
+                        b.base_offset, b.last_offset()});
+    if (e.recent.size() > 5)
+        e.recent.pop_front();
+    e.last_ts = b.max_ts;
+}
+
+bool stream_run::open_partitions(std::string& why)
+{
+    for (const auto& [name, t] : m_topics.all())
+    {
+        auto& parts = m_parts[name];
+        parts.resize(t.owners.size());
+        for (size_t i = 0; i < t.owners.size(); ++i)
+        {
+            if (static_cast<uint32_t>(t.owners[i]) % m_shards != m_shard || parts[i])
+                continue;
+            auto p = std::make_unique<partition>();
+            p->topic = name;
+            p->index = static_cast<int32_t>(i);
+            seglog::log::recovered rec;
+            partition* raw = p.get();
+            p->log = seglog::log::open(m_ring, partition_dir(name, p->index), log_options(t, m_defaults), rec, why,
+                                       [this, raw](const seglog::batch_view& b) { recover_producer(*raw, b); });
+            if (!p->log)
+                return false;
+            if (rec.torn_bytes)
+            {
+                m_c.torn_bytes += rec.torn_bytes;
+                LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + name + "/" + std::to_string(i) + ": " +
+                          rec.note + "; " + std::to_string(rec.torn_bytes) + " bytes no answer had been given for "
+                          "were cut off").c_str());
+            }
+            parts[i] = std::move(p);
+        }
+    }
+    return true;
+}
+
+void stream_run::topics_changed()
+{
+    std::string why;
+    topic_store fresh;
+    if (!fresh.load(m_topics.path(), why))
+    {
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+        return;
+    }
+    // Partitions of topics gone are let go here; their files were removed by the shard that deleted them.
+    for (auto it = m_parts.begin(); it != m_parts.end();)
+    {
+        if (!fresh.find(it->first))
+        {
+            for (auto& p : it->second)
+                if (p && p->log)
+                    m_ring.retire(std::move(p->log));
+            it = m_parts.erase(it);
+        }
+        else
+            ++it;
+    }
+    m_topics = std::move(fresh);
+    if (!open_partitions(why))
+        LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+    for (const auto& [name, parts] : m_parts)
+        if (const topic_meta* t = m_topics.find(name))
+            for (const auto& p : parts)
+                if (p && p->log)
+                    p->log->set_options(log_options(*t, m_defaults));
+}
+
+void stream_run::tell_siblings()
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr || m_shards < 2)
+        return;
+    const std::string payload = command(verb::topics_changed);
+    for (uint32_t s = 0; s < m_shards; ++s)
+        if (s != m_shard)
+            mgr->requests().post(this, 0, shard_target(m_owner.get_name(), s), payload, request_class::background);
+}
+
+int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
+                                 const std::map<std::string, std::string>& configs, bool validate_only, std::string& why)
+{
+    if (std::string r = topic_store::name_refusal(name); !r.empty())
+    {
+        why = r;
+        return err::invalid_topic_exception;
+    }
+    if (name.starts_with("__"))
+    {
+        why = "a topic name starting with __ is the broker's own";
+        return err::invalid_topic_exception;
+    }
+    if (m_topics.find(name))
+    {
+        why = "topic " + std::string(name) + " already exists";
+        return err::topic_already_exists;
+    }
+    if (partitions < 0)
+        partitions = m_defaults.partitions;
+    if (partitions < 1 || partitions > 10000)
+    {
+        why = "a topic has 1 to 10000 partitions";
+        return err::invalid_partitions;
+    }
+    for (const auto& [kk, v] : configs)
+    {
+        const config_key* key = find_config_key(kk);
+        if (!key)
+        {
+            why = "no topic setting named " + kk;
+            return err::invalid_config;
+        }
+        if (std::string r = config_value_refusal(*key, v); !r.empty())
+        {
+            why = r;
+            return err::invalid_config;
+        }
+    }
+    if (validate_only)
+        return err::none;
+    topic_meta t;
+    t.name = std::string(name);
+    t.id = topic_store::new_id();
+    t.configs = configs;
+    // Each partition to the shard leading the fewest so far.
+    std::vector<size_t> load(m_shards, 0);
+    for (const auto& [n, other] : m_topics.all())
+        for (const int32_t o : other.owners)
+            ++load[static_cast<uint32_t>(o) % m_shards];
+    for (int32_t i = 0; i < partitions; ++i)
+    {
+        const size_t s = static_cast<size_t>(std::min_element(load.begin(), load.end()) - load.begin());
+        t.owners.push_back(static_cast<int32_t>(s));
+        ++load[s];
+    }
+    m_topics.put(std::move(t));
+    if (!m_topics.save(why))
+    {
+        m_topics.erase(name);
+        return err::unknown_server_error;
+    }
+    if (!open_partitions(why))
+        LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+    tell_siblings();
+    return err::none;
+}
+
+int16_t stream_run::delete_topic(std::string_view name, std::string& why)
+{
+    const topic_meta* t = m_topics.find(name);
+    if (!t)
+    {
+        why = "no topic named " + std::string(name);
+        return err::unknown_topic_or_partition;
+    }
+    const size_t n = t->owners.size();
+    if (auto it = m_parts.find(std::string(name)); it != m_parts.end())
+    {
+        for (auto& p : it->second)
+            if (p && p->log)
+            {
+                p->log->destroy();
+                m_ring.retire(std::move(p->log));
+            }
+        m_parts.erase(it);
+    }
+    // The other shards' partitions too: every shard shares the data directory.
+    for (size_t i = 0; i < n; ++i)
+    {
+        const std::string dir = partition_dir(name, static_cast<int32_t>(i));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    m_topics.erase(name);
+    if (!m_topics.save(why))
+        return err::unknown_server_error;
+    tell_siblings();
+    return err::none;
+}
+
+// ─── offsets ────────────────────────────────────────────────────────────────
+
+bool stream_run::open_offsets(std::string& why)
+{
+    seglog::options o;
+    o.sync = m_defaults.sync == seglog::sync_policy::never ? seglog::sync_policy::never : seglog::sync_policy::always;
+    o.retention_ms = -1;
+    o.segment_bytes = 64u << 20;
+    seglog::log::recovered rec;
+    m_offsets = seglog::log::open(m_ring, m_data_dir + "/__consumer_offsets-" + std::to_string(m_shard), o, rec, why);
+    if (!m_offsets)
+        return false;
+    m_offsets->replay([this](const char* p, const seglog::batch_view& b) {
+        seglog::for_each_record(p, b, [this](const seglog::record_view& r) {
+            std::string group, topic;
+            int32_t part = 0;
+            if (r.key_null || !parse_offset_key(r.key, group, topic, part))
+                return;
+            if (r.value_null)
+            {
+                m_groups.apply_delete(group, topic, part);
+                return;
+            }
+            committed c;
+            if (parse_offset_value(r.value, c.offset, c.leader_epoch, c.metadata, c.commit_ms))
+                m_groups.apply_commit(group, topic, part, c);
+        });
+    });
+    return true;
+}
+
+void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done)
+{
+    if (!m_offsets || m_offsets->offline())
+        return done(false);
+    const int64_t now = wall::now_ms();
+    seglog::batch_builder bb(now);
+    for (const auto& [key, value] : records)
+        bb.add(now, key, false, value, value.empty());
+    seglog::log::appended a;
+    if (!m_offsets->append_copy(bb.finish(), now, a))
+        return done(false);
+    m_offsets->when_durable(a.last + 1, std::move(done));
+}
+
+int64_t stream_run::next_producer_id()
+{
+    // Blocks of a thousand ids written ahead, so an id is never handed out twice across a restart.
+    if (m_pid_next >= m_pid_limit)
+    {
+        m_pid_limit = m_pid_next + 1000;
+        const std::string path = m_state_dir + "/meta/producer-ids." + std::to_string(m_shard);
+        std::string why;
+        if (!socketley::replace_file(path, std::to_string(m_pid_limit), socketley::durability::data, &why))
+            return -1;
+    }
+    return (static_cast<int64_t>(m_shard) << 40) + m_pid_next++;
+}
+
+// ─── the channel ────────────────────────────────────────────────────────────
+
+void stream_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
+{
+    auto it = m_forwards.find(cookie);
+    if (it == m_forwards.end())
+        return;
+    auto c = it->second.lock();
+    m_forwards.erase(it);
+    if (!c || c->dead)
+        return;
+    if (st != request_status::ok || reply.size() < 8)
+    {
+        server_of(c)->close_conn(c);
+        return;
+    }
+    c->out.append(reply);
+    finish(c);
+}
+
+void stream_run::command(uint64_t ticket, std::string_view payload)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return;
+    const auto answer = [&](std::string_view text) { mgr->requests().complete_deferred(ticket, request_status::ok, text); };
+    socketley::bytes::reader r(payload);
+    uint8_t v = 0;
+    if (!r.marker(command_prefix) || !r.u8(v))
+        return answer("error: no stream command");
+    std::string name;
+    switch (static_cast<verb>(v))
+    {
+        case verb::topics_changed:
+            topics_changed();
+            return answer("ok");
+        case verb::kafka:
+        {
+            // A sibling's client asked what only shard 0 writes; answered here as if it had asked here.
+            std::string frame;
+            if (!r.bytes(frame, 256u << 20))
+                return answer("");
+            auto c = std::make_shared<kconn>();
+            c->authed = true;
+            c->forwarded = true;
+            handle(c, frame);
+            return answer(c->out);
+        }
+        case verb::topics:
+        {
+            std::string out;
+            for (const auto& [n, t] : m_topics.all())
+            {
+                uint64_t bytes = 0;
+                out += n + " partitions=" + std::to_string(t.owners.size());
+                if (auto it = m_parts.find(n); it != m_parts.end())
+                    for (const auto& p : it->second)
+                        if (p && p->log)
+                            bytes += p->log->bytes();
+                out += " bytes=" + std::to_string(bytes);
+                out += " retention.ms=" + config_value(t, m_defaults, *find_config_key("retention.ms"));
+                out += " id=" + topic_store::id_base64(t.id) + "\n";
+            }
+            return answer(out);
+        }
+        case verb::topic_create:
+        {
+            uint32_t parts = 0;
+            std::string conf;
+            if (!r.bytes(name, 255) || !r.u32(parts) || !r.bytes(conf, 1u << 16))
+                return answer("error: the command is cut off");
+            if (m_shard != 0)
+                return answer("error: topics are made on shard 0");
+            std::map<std::string, std::string> configs;
+            for (size_t at = 0; at < conf.size();)
+            {
+                size_t nl = conf.find('\n', at);
+                if (nl == std::string::npos)
+                    nl = conf.size();
+                const std::string line = conf.substr(at, nl - at);
+                at = nl + 1;
+                const size_t eq = line.find('=');
+                if (eq != std::string::npos)
+                    configs[line.substr(0, eq)] = line.substr(eq + 1);
+            }
+            std::string why;
+            const int16_t e = create_topic(name, parts ? static_cast<int32_t>(parts) : -1, configs, false, why);
+            return answer(e == err::none ? std::string("ok") : "error: " + why);
+        }
+        case verb::topic_delete:
+        {
+            if (!r.bytes(name, 255))
+                return answer("error: the command is cut off");
+            if (m_shard != 0)
+                return answer("error: topics are deleted on shard 0");
+            std::string why;
+            return answer(delete_topic(name, why) == err::none ? std::string("ok") : "error: " + why);
+        }
+        case verb::topic_show:
+        {
+            if (!r.bytes(name, 255))
+                return answer("error: the command is cut off");
+            const topic_meta* t = m_topics.find(name);
+            if (!t)
+                return answer("error: no topic named " + name);
+            std::string out = "topic " + name + " id " + topic_store::id_base64(t->id) + " partitions " +
+                              std::to_string(t->owners.size()) + "\n";
+            for (const auto& key : topic_config_keys())
+                if (t->configs.contains(key.name))
+                    out += "  " + std::string(key.name) + "=" + t->configs.at(key.name) + "\n";
+            for (size_t i = 0; i < t->owners.size(); ++i)
+                out += "  partition " + std::to_string(i) + " leader " + std::to_string(t->owners[i]) + "\n";
+            return answer(out);
+        }
+        case verb::where:
+        {
+            uint32_t part = 0;
+            std::string key;
+            bool keyed = false;
+            if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(key, 1u << 20) || !r.flag(keyed))
+                return answer("error: the command is cut off");
+            const topic_meta* t = m_topics.find(name);
+            if (!t)
+                return answer("error: no topic named " + name);
+            const auto n = static_cast<uint32_t>(t->owners.size());
+            if (part == UINT32_MAX)
+                part = keyed ? partition_for_key(key, n) : static_cast<uint32_t>(m_c.requests++ % n);
+            if (part >= n)
+                return answer("error: " + name + " has " + std::to_string(n) + " partitions");
+            return answer(std::to_string(part) + " " + std::to_string(t->owners[part]));
+        }
+        case verb::produce:
+        {
+            uint32_t part = 0;
+            std::string key, value, headers;
+            bool key_null = false;
+            if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(key, 1u << 20) || !r.flag(key_null) ||
+                !r.bytes(value, m_owner.get_max_packet()) || !r.bytes(headers, 1u << 20))
+                return answer("error: the command is cut off");
+            const topic_meta* t = m_topics.find(name);
+            partition* p = local(name, static_cast<int32_t>(part));
+            if (!t || !p)
+                return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
+            std::vector<std::pair<std::string, std::string>> owned;
+            for (size_t at = 0; at < headers.size();)
+            {
+                size_t nl = headers.find('\n', at);
+                if (nl == std::string::npos)
+                    nl = headers.size();
+                const std::string line = headers.substr(at, nl - at);
+                at = nl + 1;
+                const size_t eq = line.find('=');
+                if (!line.empty())
+                    owned.emplace_back(line.substr(0, eq), eq == std::string::npos ? "" : line.substr(eq + 1));
+            }
+            std::vector<std::pair<std::string_view, std::string_view>> hv(owned.begin(), owned.end());
+            const int64_t now = wall::now_ms();
+            seglog::batch_builder bb(now);
+            bb.add(now, key, key_null, value, false, hv);
+            seglog::log::appended a;
+            if (!p->log->append_copy(bb.finish(), now, a))
+                return answer("error: " + name + "/" + std::to_string(part) + " is offline: " + p->log->offline_why());
+            const std::string done = std::to_string(part) + " " + std::to_string(a.base);
+            partition* raw = p;
+            p->log->when_durable(a.last + 1, [this, mgr, ticket, done, raw](bool ok) {
+                later([this, mgr, ticket, done, raw, ok] {
+                    if (ok)
+                        wake_fetches(*raw);
+                    mgr->requests().complete_deferred(ticket, request_status::ok, ok ? done : "error: not durable");
+                });
+            });
+            return;
+        }
+        case verb::consume:
+        {
+            uint32_t part = 0, count = 0;
+            std::string from;
+            if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(from, 64) || !r.u32(count))
+                return answer("error: the command is cut off");
+            partition* p = local(name, static_cast<int32_t>(part));
+            if (!p)
+                return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
+            int64_t off = p->log->start();
+            if (from == "latest")
+                off = p->log->high_watermark();
+            else if (from != "earliest" && !from.empty())
+            {
+                if (from.front() == '@')
+                {
+                    int64_t ts = 0;
+                    std::from_chars(from.data() + 1, from.data() + from.size(), ts);
+                    off = p->log->offset_for_time(ts);
+                }
+                else
+                {
+                    std::from_chars(from.data(), from.data() + from.size(), off);
+                    off = std::clamp(off, p->log->start(), p->log->high_watermark());
+                }
+            }
+            // Records as the CLI prints them: offset, timestamp, key and value, each as bytes.
+            socketley::bytes::writer w;
+            std::string body;
+            uint32_t n = 0;
+            int64_t next = off;
+            while (n < count)
+            {
+                seglog::span s;
+                if (p->log->read(next, 1u << 20, s) != seglog::read_status::ok || s.len == 0)
+                    break;
+                std::string buf(s.len, '\0');
+                if (::pread(s.fd, buf.data(), s.len, static_cast<off_t>(s.pos)) != static_cast<ssize_t>(s.len))
+                    break;
+                size_t at = 0;
+                bool progressed = false;
+                while (at + seglog::batch_prefix <= buf.size() && n < count)
+                {
+                    seglog::batch_view b;
+                    const char* bad = nullptr;
+                    if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad))
+                        break;
+                    seglog::for_each_record(buf.data() + at, b, [&](const seglog::record_view& rec) {
+                        if (rec.offset < next || n >= count)
+                            return;
+                        socketley::bytes::writer one;
+                        one.u64(static_cast<uint64_t>(rec.offset));
+                        one.u64(static_cast<uint64_t>(rec.timestamp));
+                        one.bytes(rec.key);
+                        one.bytes(rec.value);
+                        body += one.take();
+                        ++n;
+                    });
+                    next = std::max(next, b.last_offset() + 1);
+                    at += b.size();
+                    progressed = true;
+                }
+                if (!progressed)
+                    break;
+            }
+            w.u32(n);
+            w.u64(static_cast<uint64_t>(next));
+            std::string out = w.take() + body;
+            return answer(out);
+        }
+        case verb::groups:
+        {
+            std::string out;
+            for (const auto& [id, g] : m_groups.all())
+                out += id + " " + group_state_name(g->state) + " members=" + std::to_string(g->members.size()) +
+                       " generation=" + std::to_string(g->generation) + "\n";
+            return answer(out);
+        }
+        case verb::group_show:
+        {
+            if (!r.bytes(name, 255))
+                return answer("error: the command is cut off");
+            const group* g = m_groups.find(name);
+            if (!g)
+                return answer("error: no group named " + name + " on this shard");
+            std::string out = "group " + name + " " + group_state_name(g->state) + " protocol " + g->protocol_name +
+                              " generation " + std::to_string(g->generation) + "\n";
+            for (const auto& [id, m] : g->members)
+                out += "  member " + id + " client " + m.client_id + " host " + m.client_host + "\n";
+            for (const auto& [t, parts] : g->offsets)
+                for (const auto& [pi, c] : parts)
+                {
+                    out += "  " + t + "/" + std::to_string(pi) + " committed " + std::to_string(c.offset);
+                    if (partition* p = local(t, pi))
+                        out += " end " + std::to_string(p->log->high_watermark()) + " lag " +
+                               std::to_string(std::max<int64_t>(0, p->log->high_watermark() - c.offset));
+                    out += "\n";
+                }
+            return answer(out);
+        }
+    }
+    answer("error: no such stream command");
+}
+
+// ─── stats ──────────────────────────────────────────────────────────────────
+
+std::string stream_run::stats() const
+{
+    namespace st = socketley::stats_text;
+    std::string out;
+    size_t parts = 0, segments = 0, offline = 0;
+    uint64_t log_bytes = 0, cold = 0;
+    for (const auto& [name, ps] : m_parts)
+        for (const auto& p : ps)
+            if (p && p->log)
+            {
+                ++parts;
+                segments += p->log->segment_count();
+                log_bytes += p->log->bytes();
+                cold += p->log->cold_reads();
+                offline += p->log->offline() ? 1 : 0;
+            }
+    st::put(out, "topics", m_topics.all().size());
+    st::put(out, "partitions_leader", parts);
+    st::put(out, "partitions_offline", offline);
+    st::put(out, "log_segments", segments);
+    st::put(out, "log_bytes", log_bytes);
+    st::put(out, "groups", m_groups.all().size());
+    st::put(out, "requests", m_c.requests);
+    st::put(out, "records_in", m_c.records_in);
+    st::put(out, "batches_in", m_c.batches_in);
+    st::put(out, "zero_copy_bytes", m_c.zero_copy_bytes);
+    st::put(out, "copied_bytes", m_c.copied_bytes);
+    st::put(out, "cold_reads", cold);
+    st::put(out, "fsyncs", m_ring.fsyncs);
+    st::put(out, "storage_errors", m_ring.write_errors);
+    st::put(out, "duplicate_batches", m_c.duplicates);
+    st::put(out, "offset_commits", m_c.offset_commits);
+    st::put(out, "fetch_waits", m_c.fetch_waits);
+    st::put(out, "rebalances", m_groups.rebalances);
+    st::put(out, "recovered_torn_bytes", m_c.torn_bytes);
+    return out;
+}
+
+}   // namespace socketley::stream

@@ -20,6 +20,7 @@
 #include "../../runtime/metrics/metrics_instance.h"
 #include "../../runtime/mcp/mcp_instance.h"
 #include "../../runtime/web/web_instance.h"
+#include "../../runtime/stream/stream_instance.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 #include "../../cli/command_hashing.h"
@@ -998,6 +999,21 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mcp_idp_audience = std::string(mc->get_idp_audience());
             break;
         }
+        case runtime_stream:
+        {
+            auto* sm = static_cast<const stream_instance*>(instance);
+            cfg.stream_anonymous = sm->get_anonymous();
+            cfg.stream_dir = std::string(sm->get_dir());
+            cfg.stream_keep_forever = sm->get_keep_ms() < 0;
+            cfg.stream_keep_secs = sm->get_keep_ms() < 0 ? 0 : static_cast<uint64_t>(sm->get_keep_ms() / 1000);
+            cfg.stream_fsync = std::string(sm->get_fsync());
+            cfg.stream_fsync_interval = sm->get_fsync_interval_secs();
+            cfg.stream_partitions = sm->get_partitions();
+            cfg.stream_auto_create = sm->get_auto_create();
+            cfg.stream_max_packet = sm->get_max_packet();
+            cfg.stream_max_bytes = sm->get_max_bytes();
+            break;
+        }
         case runtime_web:
         {
             auto* wb = static_cast<const web_instance*>(instance);
@@ -1572,6 +1588,24 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             if (!cfg.mcp_idp_audience.empty())
                 append_str_field("idp_audience", cfg.mcp_idp_audience);
             break;
+        case runtime_stream:
+            if (cfg.stream_anonymous)
+                append_bool_field("anonymous", true);
+            if (!cfg.stream_dir.empty())
+                append_str_field("dir", cfg.stream_dir);
+            if (cfg.stream_keep_forever)
+                append_bool_field("keep_forever", true);
+            else
+                append_int_field("keep", cfg.stream_keep_secs);
+            append_str_field("fsync", cfg.stream_fsync);
+            append_int_field("fsync_interval", cfg.stream_fsync_interval);
+            append_int_field("partitions", cfg.stream_partitions);
+            if (cfg.stream_auto_create)
+                append_bool_field("auto_create", true);
+            append_int_field("max_packet", cfg.stream_max_packet);
+            if (cfg.stream_max_bytes)
+                append_int_field("max_bytes", cfg.stream_max_bytes);
+            break;
         case runtime_web:
             if (!cfg.web_root.empty())
                 append_str_field("root", cfg.web_root);
@@ -2014,6 +2048,20 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mcp_instructions = json_get_string(d, "instructions");
             cfg.mcp_idp = json_get_string(d, "idp");
             cfg.mcp_idp_audience = json_get_string(d, "idp_audience");
+            break;
+        case runtime_stream:
+            cfg.stream_anonymous = json_get_bool(d, "anonymous");
+            cfg.stream_dir = json_get_string(d, "dir");
+            cfg.stream_keep_forever = json_get_bool(d, "keep_forever");
+            cfg.stream_keep_secs = json_get_size(d, "keep", 7ull * 86400);
+            cfg.stream_fsync = json_get_string(d, "fsync");
+            if (cfg.stream_fsync.empty())
+                cfg.stream_fsync = "always";
+            cfg.stream_fsync_interval = json_get_uint32(d, "fsync_interval", 1);
+            cfg.stream_partitions = json_get_uint32(d, "partitions", 1);
+            cfg.stream_auto_create = json_get_bool(d, "auto_create");
+            cfg.stream_max_packet = json_get_uint32(d, "max_packet", 100u << 20);
+            cfg.stream_max_bytes = json_get_size(d, "max_bytes");
             break;
         case runtime_web:
             cfg.web_root = json_get_string(d, "root");

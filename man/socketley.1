@@ -20163,6 +20163,207 @@ and
 (answers a Lua page gave) and
 .B scripts
 (requests handed to the FastCGI server).
+.SH STREAM FLAGS
+A
+.B stream
+runtime is a durable event log: records in topics and partitions, kept on disk
+for days or years, read by any number of consumers each at its own pace, and
+spoken to with the Kafka protocol, so librdkafka and kcat, the Java client,
+franz\-go, kafka\-python and the tools built on them work unchanged.
+.PP
+.nf
+socketley create stream events \-p 9092 \-\-anonymous \-\-keep 30d \-s
+socketley events topic create orders \-\-partitions 6 \-\-keep 1y
+echo '{"order":4711}' | kcat \-b localhost:9092 \-t orders \-k 4711 \-P
+kcat \-b localhost:9092 \-t orders \-C \-o beginning \-e
+.fi
+.PP
+A partition is a directory of segment files in Kafka's own format
+.RB ( <base>.log ,
+.BR .index ,
+.BR .timeindex ),
+which
+.B kafka\-dump\-log.sh
+reads. A produced batch is written to its log straight from the request, with
+the offsets the log assigns written into it in place, and a consumer is sent
+the bytes of the file with
+.BR sendfile (2),
+so a record is copied once on its way in and not at all on its way out. Every
+write and sync goes over the ring; at most one chain of writes and its
+.BR fdatasync (2)
+is in flight per partition, and each loop turn submits one for every partition
+written to, so many producers share one sync.
+.PP
+Each shard is a broker of its own. With
+.BI "\-\-shards " n
+the stream listens on its port, which every shard answers, and each shard on
+.B port+1+shard
+as well; the metadata names the shards as brokers 0 to n\-1 and a client sends
+each partition to the shard that leads it, so no record crosses between shards.
+A container, NAT or firewall must pass every one of those ports, as for a
+cache in cluster mode. A topic's partitions are spread over the shards when it
+is made. Shard 0 keeps the topics in
+.BR <state>/stream/<name>/meta/topics ;
+a request that changes them (CreateTopics, DeleteTopics, CreatePartitions,
+AlterConfigs, IncrementalAlterConfigs) is passed on to it whichever shard a
+client asked, and the others read the file again when it is written. A
+consumer group is coordinated by one shard, chosen by the group's name, which
+keeps its committed offsets in a log of its own,
+.BR <dir>/__consumer_offsets\-<shard> ,
+in the records Kafka keeps them in.
+.PP
+The broker's address in the metadata is the first name of
+.B \-\-domain
+when it is given, and otherwise the address the client reached it at, so
+loopback, a LAN and a container with the same ports published work without
+saying anything; behind NAT with other ports,
+.B \-\-domain
+names the address clients reach.
+.PP
+What it answers: ApiVersions, Metadata, Produce (acks 0, 1 and all, idempotent
+producers with their five batches in flight, LogAppendTime), Fetch (waiting for
+.B min_bytes
+up to
+.BR max_wait_ms ,
+the first batch whole however large), ListOffsets (earliest, latest, by
+time), OffsetForLeaderEpoch, FindCoordinator, JoinGroup, SyncGroup, Heartbeat,
+LeaveGroup, OffsetCommit, OffsetFetch, OffsetDelete, DescribeGroups,
+ListGroups, DeleteGroups, InitProducerId, CreateTopics, DeleteTopics,
+CreatePartitions, DeleteRecords, DescribeConfigs, AlterConfigs,
+IncrementalAlterConfigs, DescribeCluster, DescribeLogDirs, DescribeProducers
+and DescribeTopicPartitions, each from Kafka's lowest version to the highest
+whose fields it fills in, which ApiVersions tells a client. Every topic setting
+of Kafka is taken and described;
+.BR retention.ms ,
+.BR retention.bytes ,
+.BR segment.bytes ,
+.BR segment.ms ,
+.BR cleanup.policy ,
+.BR max.message.bytes ,
+.B message.timestamp.type
+and
+.B flush.messages
+are what it acts on. The topics
+.B __consumer_offsets
+and every name starting with
+.B __
+are its own.
+.TP
+.B \-\-anonymous
+Any client that reaches the port produces, consumes and administers. Required:
+a stream is never open by accident, and accounts for SASL are not taken yet.
+.TP
+.BI "\-p " port
+The bootstrap port,
+.B 9092
+unless given; with
+.B \-\-shards
+the shards' own ports follow it.
+.TP
+.BI "\-\-dir " directory
+Where the partitions' directories are kept, absolute;
+.B <state>/stream/<name>/data
+unless given. Under the systemd unit, a directory outside
+.B /var/lib/socketley
+needs
+.B ReadWritePaths=
+in a drop\-in, which the start says when it cannot write it.
+.TP
+.BI "\-\-keep " duration
+How long a topic that sets no
+.B retention.ms
+keeps its records, as
+.B 30d
+or
+.BR 1y ,
+or
+.B forever
+for always;
+.B 7d
+unless given. A segment goes once its newest record is older, never the one
+being written, so a topic keeps at least what one segment holds.
+.TP
+.BI "\-\-fsync " always|interval|never
+When an answered produce is on the disk.
+.B always
+(the default) answers once the batch is synced, as Redpanda does;
+.B interval
+answers once it is written and syncs every
+.BR \-\-fsync\-interval ;
+.B never
+leaves it to the kernel, as Kafka does by default. A process that dies loses
+nothing it answered under any of them; a machine that loses power can, under
+.B interval
+and
+.BR never .
+A write or sync that fails takes that partition's log offline until a restart
+(clients are answered KAFKA_STORAGE_ERROR), since after a failed sync what the
+page cache holds is unknown.
+.TP
+.BI "\-\-fsync\-interval " duration
+How often
+.B \-\-fsync interval
+syncs,
+.B 1s
+unless given.
+.TP
+.BI "\-\-partitions " n
+Partitions of a topic made without saying how many, 1 unless given.
+.TP
+.B \-\-auto\-create
+Make a topic the first time a client names it in a Metadata request, as
+Kafka's
+.BR auto.create.topics.enable .
+.TP
+.BI "\-\-max\-packet " size
+The largest request a client may send,
+.B 100M
+unless given; a client that has not signed in may send 1 MiB.
+.TP
+.BI "\-\-max\-bytes " size
+The most bytes the logs of a shard hold before a produce is refused with
+POLICY_VIOLATION.
+.TP
+.B "\-\-listen, \-\-tls, \-\-lua"
+Refused:
+a Kafka client finds a broker by host and port, so a Unix path is none, and the
+stream terminates no TLS and runs no script of its own yet.
+.PP
+A record is restored after a crash up to the last batch that is whole: a start
+reads the segment written last batch by batch with its CRC\-32C and cuts the
+file at the first that is torn, so nothing is ever appended behind a hole.
+.PP
+Its verbs, each also
+.BI "socketley stream " name " " verb ...
+.TP
+.BI "socketley " stream " topics"
+The topics, their partitions, bytes and retention.
+.TP
+.BI "socketley " stream " topic create " topic " [\-\-partitions " n "] [\-\-keep " duration "|forever] [\-\-compact] [\-\-config " key=value "]..."
+A topic, with any of Kafka's topic settings;
+.B \-\-keep
+is
+.B retention.ms
+and
+.B \-\-compact
+is
+.BR cleanup.policy=compact .
+.TP
+.BI "socketley " stream " topic show|delete " topic
+.TP
+.BI "socketley " stream " produce " topic " [\-\-key " key "] [\-\-partition " n "] [\-\-header " key=value "]... " value
+One record; a key picks its partition with murmur2, as the Java client's
+default partitioner does (librdkafka's default is consistent_random, which a
+client that mixes the two sets to murmur2_random).
+.TP
+.BI "socketley " stream " consume " topic " [\-\-partition " n "] [\-\-from earliest|latest|" offset "|" "duration ago" "] [\-\-count " n "] [\-\-format raw|json]"
+Records from every partition in turn, or one, the values a line each, or each as
+a JSON object with its partition, offset, timestamp and key.
+.TP
+.BI "socketley " stream " groups"
+.TP
+.BI "socketley " stream " group show " group
+A group's members and its committed offsets with their lag.
 .SH REGISTERED TYPES
 A runtime type beyond the built-in fifteen is delivered as a manifest plus a
 worker binary.

@@ -5,7 +5,7 @@ newoption { trigger = "sdk-runtimes", value = "mcp,web,...", description = "The 
 
 -- What the SDK leaves out: a type the factory cannot make is dead code the linker drops.
 local function sdk_without()
-    local all = { "cache", "server", "client", "proxy", "storage", "dns", "sync", "idp", "db", "mqtt", "mail", "tunnel", "metrics", "mcp", "web" }
+    local all = { "cache", "server", "client", "proxy", "storage", "dns", "sync", "idp", "db", "mqtt", "mail", "tunnel", "metrics", "mcp", "web", "stream" }
     local out = {}
     if not _OPTIONS["sdk-runtimes"] then return out end
     local keep = {}
@@ -3418,6 +3418,39 @@ project "test_util"
     links { "dl" }
 
     files { "test/unit/test_util.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_stream"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_stream.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp",
+            "socketley/runtime/stream/stream_groups.cpp", "socketley/runtime/stream/stream_topics.cpp",
+            "socketley/shared/util/crc.cpp", "socketley/shared/util/base64.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

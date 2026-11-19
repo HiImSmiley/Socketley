@@ -1,0 +1,86 @@
+#pragma once
+// The stream runtime: a durable event log in topics and partitions on disk, spoken to with the Kafka protocol, so
+// librdkafka, the Java client, franz-go, kafka-python and the tools built on them work unchanged. Each shard is a
+// broker of its own; records are written straight from the request into Kafka's own segment files and sent to a
+// consumer with sendfile.
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/ipc/request_channel.h"
+#include "../../shared/runtime/retired_runs.h"
+#include "../../shared/runtime/runtime_instance.h"
+
+namespace socketley::stream
+{
+class stream_run;
+}
+
+// <state>/stream/<name>, where the topics, the cluster id and, without --dir, the data are kept.
+std::string stream_state_dir(std::string_view runtime_name);
+
+class stream_instance : public runtime_instance, public deferred_request_sink
+{
+public:
+    explicit stream_instance(std::string_view name);
+    ~stream_instance() override;
+
+    void set_anonymous(bool on) { m_anonymous = on; }
+    bool get_anonymous() const { return m_anonymous; }
+    // The data directory, absolute; empty for <state>/stream/<name>/data.
+    void set_dir(std::string_view d) { m_dir = std::string(d); }
+    std::string_view get_dir() const { return m_dir; }
+    // retention.ms of a topic that sets none, -1 for forever (--keep).
+    void set_keep_ms(int64_t ms) { m_keep_ms = ms; }
+    int64_t get_keep_ms() const { return m_keep_ms; }
+    // always, interval or never (--fsync), and how often `interval` syncs.
+    void set_fsync(std::string_view m) { m_fsync = std::string(m); }
+    std::string_view get_fsync() const { return m_fsync; }
+    void set_fsync_interval_secs(uint32_t s) { m_fsync_interval = s; }
+    uint32_t get_fsync_interval_secs() const { return m_fsync_interval; }
+    // Partitions of a topic created without saying how many (--partitions).
+    void set_partitions(uint32_t n) { m_partitions = n; }
+    uint32_t get_partitions() const { return m_partitions; }
+    // Topics made on first use, as Kafka's auto.create.topics.enable (--auto-create).
+    void set_auto_create(bool on) { m_auto_create = on; }
+    bool get_auto_create() const { return m_auto_create; }
+    // The largest request a client may send (--max-packet).
+    void set_max_packet(uint32_t n) { m_max_packet = n; }
+    uint32_t get_max_packet() const { return m_max_packet; }
+    // Bytes the logs may hold before a produce is refused, 0 for no bound (--max-bytes).
+    void set_max_bytes(uint64_t n) { m_max_bytes = n; }
+    uint64_t get_max_bytes() const { return m_max_bytes; }
+
+    std::string data_dir() const;
+
+    std::string config_refusal() const override;
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    bool setup(event_loop& loop) override;
+    void teardown(event_loop& loop) override;
+    void on_loop_turn() override;
+    bool runs_drained() override;
+    size_t get_connection_count() const override;
+    std::string stats_lines() const override;
+    void listen_addresses(std::vector<std::string>& out) const override;
+    uint16_t effective_port() const override;
+
+    // `socketley <stream> ...`, a sibling shard's word and other runtimes' records arrive as requests on the channel.
+    request_sink* as_request_sink() override { return sink_or(this); }
+    bool serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload) override;
+
+private:
+    bool m_anonymous{false};
+    std::string m_dir;
+    int64_t m_keep_ms{7ll * 86400 * 1000};
+    std::string m_fsync{"always"};
+    uint32_t m_fsync_interval{1};
+    uint32_t m_partitions{1};
+    bool m_auto_create{false};
+    uint32_t m_max_packet{100u << 20};
+    uint64_t m_max_bytes{0};
+
+    std::unique_ptr<socketley::stream::stream_run> m_run;
+    socketley::retired_runs<socketley::stream::stream_run> m_graveyard;
+};

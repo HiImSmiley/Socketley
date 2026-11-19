@@ -1,0 +1,430 @@
+#include "stream_topics.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
+#include "../../shared/util/base64.h"
+#include "../../shared/util/hex.h"
+#include "../../shared/util/random_id.h"
+
+namespace socketley::stream
+{
+
+const std::vector<config_key>& topic_config_keys()
+{
+    // Kafka 4.4's TopicConfig with its defaults; the ones the broker decides are filled in by config_value().
+    static const std::vector<config_key> keys = {
+        {"cleanup.policy", "delete", config_key::policy},
+        {"compression.type", "producer", config_key::text},
+        {"delete.retention.ms", "86400000", config_key::number},
+        {"file.delete.delay.ms", "60000", config_key::number},
+        {"flush.messages", "9223372036854775807", config_key::number},
+        {"flush.ms", "9223372036854775807", config_key::number},
+        {"follower.replication.throttled.replicas", "", config_key::list},
+        {"index.interval.bytes", "4096", config_key::number},
+        {"leader.replication.throttled.replicas", "", config_key::list},
+        {"local.retention.bytes", "-2", config_key::number},
+        {"local.retention.ms", "-2", config_key::number},
+        {"max.compaction.lag.ms", "9223372036854775807", config_key::number},
+        {"max.message.bytes", "1048588", config_key::number},
+        {"message.timestamp.after.max.ms", "3600000", config_key::number},
+        {"message.timestamp.before.max.ms", "9223372036854775807", config_key::number},
+        {"message.timestamp.type", "CreateTime", config_key::text},
+        {"min.cleanable.dirty.ratio", "0.5", config_key::text},
+        {"min.compaction.lag.ms", "0", config_key::number},
+        {"min.insync.replicas", "1", config_key::number},
+        {"preallocate", "false", config_key::boolean},
+        {"remote.storage.enable", "false", config_key::boolean},
+        {"retention.bytes", "-1", config_key::number},
+        {"retention.ms", "604800000", config_key::number},
+        {"segment.bytes", "1073741824", config_key::number},
+        {"segment.index.bytes", "10485760", config_key::number},
+        {"segment.jitter.ms", "0", config_key::number},
+        {"segment.ms", "604800000", config_key::number},
+        {"unclean.leader.election.enable", "false", config_key::boolean},
+    };
+    return keys;
+}
+
+const config_key* find_config_key(std::string_view name)
+{
+    for (const auto& k : topic_config_keys())
+        if (name == k.name)
+            return &k;
+    return nullptr;
+}
+
+namespace
+{
+bool to_i64(std::string_view s, int64_t& v)
+{
+    if (s.empty())
+        return false;
+    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    return ec == std::errc() && p == s.data() + s.size();
+}
+
+int64_t number_of(const topic_meta& t, const char* key, int64_t fallback)
+{
+    auto it = t.configs.find(key);
+    int64_t v = 0;
+    if (it != t.configs.end() && to_i64(it->second, v))
+        return v;
+    return fallback;
+}
+
+std::string escape(std::string_view s)
+{
+    std::string out;
+    for (const char c : s)
+    {
+        if (c == '%' || c == ' ' || c == '\n' || c == '\t' || c == '=' || static_cast<unsigned char>(c) < 0x20)
+        {
+            char b[4];
+            std::snprintf(b, sizeof b, "%%%02X", static_cast<unsigned char>(c));
+            out += b;
+        }
+        else
+            out += c;
+    }
+    return out;
+}
+
+std::string unescape(std::string_view s)
+{
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if (s[i] == '%' && i + 2 < s.size())
+        {
+            unsigned v = 0;
+            auto [p, ec] = std::from_chars(s.data() + i + 1, s.data() + i + 3, v, 16);
+            if (ec == std::errc() && p == s.data() + i + 3)
+            {
+                out += static_cast<char>(v);
+                i += 2;
+                continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+}   // namespace
+
+std::string config_value_refusal(const config_key& k, std::string_view value)
+{
+    int64_t v = 0;
+    switch (k.type)
+    {
+        case config_key::number:
+            if (!to_i64(value, v))
+                return std::string(k.name) + " takes a whole number, not " + std::string(value);
+            if (std::string_view(k.name) == "max.message.bytes" && (v < 0 || v > (1 << 30)))
+                return "max.message.bytes is between 0 and 1073741824";
+            if (std::string_view(k.name) == "segment.bytes" && v < 14)
+                return "segment.bytes is at least 14";
+            if (std::string_view(k.name) == "min.insync.replicas" && v != 1)
+                return "min.insync.replicas is 1 on a stream of one node";
+            return {};
+        case config_key::boolean:
+            return value == "true" || value == "false" ? std::string() : std::string(k.name) + " is true or false";
+        case config_key::policy:
+            if (value == "delete" || value == "compact" || value == "compact,delete" || value == "delete,compact")
+                return {};
+            return "cleanup.policy is delete, compact or compact,delete";
+        case config_key::text:
+            if (std::string_view(k.name) == "message.timestamp.type" && value != "CreateTime" && value != "LogAppendTime")
+                return "message.timestamp.type is CreateTime or LogAppendTime";
+            if (std::string_view(k.name) == "compression.type" && value != "producer" && value != "uncompressed" &&
+                value != "gzip" && value != "snappy" && value != "lz4" && value != "zstd")
+                return "compression.type is producer, uncompressed, gzip, snappy, lz4 or zstd";
+            return {};
+        case config_key::list:
+            return {};
+    }
+    return {};
+}
+
+std::string config_value(const topic_meta& t, const broker_defaults& d, const config_key& k)
+{
+    if (auto it = t.configs.find(k.name); it != t.configs.end())
+        return it->second;
+    const std::string_view n = k.name;
+    if (n == "retention.ms")
+        return std::to_string(d.retention_ms);
+    if (n == "retention.bytes")
+        return std::to_string(d.retention_bytes);
+    if (n == "segment.bytes")
+        return std::to_string(d.segment_bytes);
+    if (t.internal && n == "cleanup.policy")
+        return "compact";
+    return k.fallback;
+}
+
+seglog::options log_options(const topic_meta& t, const broker_defaults& d)
+{
+    seglog::options o;
+    o.segment_bytes = static_cast<uint64_t>(std::max<int64_t>(1 << 14, number_of(t, "segment.bytes", d.segment_bytes)));
+    o.segment_ms = number_of(t, "segment.ms", 7ll * 86400 * 1000);
+    o.index_interval = static_cast<uint32_t>(std::clamp<int64_t>(number_of(t, "index.interval.bytes", 4096), 1, 1 << 30));
+    o.retention_ms = number_of(t, "retention.ms", d.retention_ms);
+    o.retention_bytes = number_of(t, "retention.bytes", d.retention_bytes);
+    o.delete_delay_ms = number_of(t, "file.delete.delay.ms", 60000);
+    o.sync = d.sync;
+    o.flush_ms = d.flush_ms;
+    // flush.messages=1 is Kafka's way of asking every batch synced, which is what `always` does.
+    if (number_of(t, "flush.messages", INT64_MAX) == 1)
+        o.sync = seglog::sync_policy::always;
+    if (const int64_t ms = number_of(t, "flush.ms", INT64_MAX); ms < INT64_MAX && o.sync == seglog::sync_policy::never)
+    {
+        o.sync = seglog::sync_policy::interval;
+        o.flush_ms = ms;
+    }
+    if (t.internal)
+    {
+        o.retention_ms = -1;
+        o.retention_bytes = -1;
+    }
+    if (auto it = t.configs.find("cleanup.policy"); it != t.configs.end() && it->second.find("delete") == std::string::npos)
+    {
+        o.retention_ms = -1;
+        o.retention_bytes = -1;
+    }
+    return o;
+}
+
+int32_t max_message_bytes(const topic_meta& t)
+{
+    return static_cast<int32_t>(std::clamp<int64_t>(number_of(t, "max.message.bytes", 1048588), 0, 1 << 30));
+}
+
+bool log_append_time(const topic_meta& t)
+{
+    auto it = t.configs.find("message.timestamp.type");
+    return it != t.configs.end() && it->second == "LogAppendTime";
+}
+
+// ─── the file ───────────────────────────────────────────────────────────────
+
+std::string topic_store::name_refusal(std::string_view name)
+{
+    if (name.empty())
+        return "a topic name cannot be empty";
+    if (name == "." || name == "..")
+        return "a topic name cannot be \".\" or \"..\"";
+    if (name.size() > 249)
+        return "a topic name is at most 249 characters";
+    for (const char c : name)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return "a topic name is made of ASCII letters, digits, '.', '_' and '-'";
+    return {};
+}
+
+socketley::kafka::uuid topic_store::new_id()
+{
+    socketley::kafka::uuid u{};
+    do
+    {
+        if (!socketley::random_bytes(u.data(), u.size()))
+            u[15] = 2;
+    } while (u == socketley::kafka::uuid{});
+    return u;
+}
+
+std::string topic_store::id_text(const socketley::kafka::uuid& id)
+{
+    return socketley::hex_encode(id.data(), id.size());
+}
+
+std::string topic_store::id_base64(const socketley::kafka::uuid& id)
+{
+    std::string s = socketley::base64url::encode(std::string_view(reinterpret_cast<const char*>(id.data()), id.size()));
+    while (!s.empty() && s.back() == '=')
+        s.pop_back();
+    return s;
+}
+
+bool topic_store::load(const std::string& path, std::string& why)
+{
+    m_path = path;
+    m_topics.clear();
+    std::string text;
+    if (!socketley::read_file(path, text))
+    {
+        if (errno == ENOENT)
+            return true;
+        why = path + ": " + std::strerror(errno);
+        return false;
+    }
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos)
+            nl = text.size();
+        std::string_view line(text.data() + at, nl - at);
+        at = nl + 1;
+        std::vector<std::string_view> f;
+        for (size_t i = 0; i < line.size();)
+        {
+            const size_t sp = line.find(' ', i);
+            const size_t e = sp == std::string_view::npos ? line.size() : sp;
+            if (e > i)
+                f.push_back(line.substr(i, e - i));
+            i = e + 1;
+        }
+        if (f.size() < 4 || f[0] != "topic")
+            continue;
+        topic_meta t;
+        t.name = unescape(f[1]);
+        if (f[2].size() == 32)
+            for (size_t i = 0; i < 16; ++i)
+            {
+                unsigned v = 0;
+                std::from_chars(f[2].data() + i * 2, f[2].data() + i * 2 + 2, v, 16);
+                t.id[i] = static_cast<uint8_t>(v);
+            }
+        for (size_t i = 0; i < f[3].size();)
+        {
+            const size_t c = f[3].find(',', i);
+            const size_t e = c == std::string_view::npos ? f[3].size() : c;
+            int32_t o = 0;
+            std::from_chars(f[3].data() + i, f[3].data() + e, o);
+            t.owners.push_back(o);
+            i = e + 1;
+        }
+        for (size_t i = 4; i < f.size(); ++i)
+        {
+            if (f[i] == "internal")
+            {
+                t.internal = true;
+                continue;
+            }
+            const size_t eq = f[i].find('=');
+            if (eq == std::string_view::npos)
+                continue;
+            t.configs[unescape(f[i].substr(0, eq))] = unescape(f[i].substr(eq + 1));
+        }
+        m_topics[t.name] = std::move(t);
+    }
+    return true;
+}
+
+bool topic_store::save(std::string& why) const
+{
+    std::string out;
+    for (const auto& [name, t] : m_topics)
+    {
+        out += "topic " + escape(name) + " " + id_text(t.id) + " ";
+        for (size_t i = 0; i < t.owners.size(); ++i)
+            out += (i ? "," : "") + std::to_string(t.owners[i]);
+        if (t.internal)
+            out += " internal";
+        for (const auto& [k, v] : t.configs)
+            out += " " + escape(k) + "=" + escape(v);
+        out += "\n";
+    }
+    return socketley::replace_file(m_path, out, socketley::durability::data_and_dir, &why);
+}
+
+const topic_meta* topic_store::find(std::string_view name) const
+{
+    auto it = m_topics.find(std::string(name));
+    return it == m_topics.end() ? nullptr : &it->second;
+}
+
+const topic_meta* topic_store::find(const socketley::kafka::uuid& id) const
+{
+    for (const auto& [n, t] : m_topics)
+        if (t.id == id)
+            return &t;
+    return nullptr;
+}
+
+topic_meta* topic_store::find_mut(std::string_view name)
+{
+    auto it = m_topics.find(std::string(name));
+    return it == m_topics.end() ? nullptr : &it->second;
+}
+
+// ─── __consumer_offsets records ─────────────────────────────────────────────
+
+namespace
+{
+void put16(std::string& o, int16_t v)
+{
+    o += static_cast<char>(static_cast<uint16_t>(v) >> 8);
+    o += static_cast<char>(v & 0xff);
+}
+void put32(std::string& o, int32_t v)
+{
+    for (int i = 3; i >= 0; --i)
+        o += static_cast<char>((static_cast<uint32_t>(v) >> (8 * i)) & 0xff);
+}
+void put64(std::string& o, int64_t v)
+{
+    for (int i = 7; i >= 0; --i)
+        o += static_cast<char>((static_cast<uint64_t>(v) >> (8 * i)) & 0xff);
+}
+void put_str(std::string& o, std::string_view s)
+{
+    put16(o, static_cast<int16_t>(s.size()));
+    o.append(s);
+}
+}   // namespace
+
+std::string offset_key(std::string_view group, std::string_view topic, int32_t partition)
+{
+    std::string o;
+    put16(o, 1);
+    put_str(o, group);
+    put_str(o, topic);
+    put32(o, partition);
+    return o;
+}
+
+std::string offset_value(int64_t offset, int32_t leader_epoch, std::string_view metadata, int64_t commit_ms)
+{
+    std::string o;
+    put16(o, 3);
+    put64(o, offset);
+    put32(o, leader_epoch);
+    put_str(o, metadata);
+    put64(o, commit_ms);
+    return o;
+}
+
+bool parse_offset_key(std::string_view key, std::string& group, std::string& topic, int32_t& partition)
+{
+    socketley::kafka::reader r(key);
+    const int16_t v = r.i16();
+    if (v != 0 && v != 1)
+        return false;
+    group = std::string(r.string_nn());
+    topic = std::string(r.string_nn());
+    partition = r.i32();
+    return r.ok();
+}
+
+bool parse_offset_value(std::string_view value, int64_t& offset, int32_t& leader_epoch, std::string& metadata,
+                        int64_t& commit_ms)
+{
+    socketley::kafka::reader r(value);
+    const int16_t v = r.i16();
+    if (v < 0 || v > 4)
+        return false;
+    offset = r.i64();
+    leader_epoch = v >= 3 ? r.i32() : -1;
+    metadata = std::string(r.string_nn());
+    commit_ms = r.i64();
+    return r.ok();
+}
+
+}   // namespace socketley::stream

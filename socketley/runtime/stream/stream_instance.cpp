@@ -1,0 +1,114 @@
+#include "stream_instance.h"
+
+#include "stream_command.h"
+#include "stream_run.h"
+#include "../../shared/persist/paths.h"
+#include "../../shared/util/logging.h"
+
+std::string stream_state_dir(std::string_view runtime_name)
+{
+    return (socketley_paths::resolve().state_dir / "stream" / std::string(runtime_name)).string();
+}
+
+stream_instance::stream_instance(std::string_view name) : runtime_instance(runtime_stream, name) {}
+
+stream_instance::~stream_instance() = default;
+
+std::string stream_instance::data_dir() const
+{
+    return m_dir.empty() ? stream_state_dir(get_name()) + "/data" : m_dir;
+}
+
+std::string stream_instance::config_refusal() const
+{
+    if (!get_listen_path().empty())
+        return "stream: --listen is refused: a Kafka client finds a broker by host and port in the metadata, and a Unix "
+               "path is none\n";
+    if (get_tls())
+        return "stream: --tls is refused: the stream terminates no TLS of its own yet\n";
+    if (!get_lua_script_path().empty())
+        return "stream: --lua is refused: the stream runs no script of its own\n";
+    if (!m_anonymous)
+        return "stream: who may connect is not said: give --anonymous, which lets any client that reaches the port "
+               "produce and consume\n";
+    const uint32_t port = effective_port();
+    if (get_shards() > 1 && port + get_shards() > 65535)
+        return "stream: -p " + std::to_string(port) + " with --shards " + std::to_string(get_shards()) +
+               " needs the ports up to " + std::to_string(port + get_shards()) + ", past 65535\n";
+    if (!m_dir.empty() && m_dir.front() != '/')
+        return "stream: --dir requires the absolute path of the directory the logs are kept in\n";
+    if (m_fsync != "always" && m_fsync != "interval" && m_fsync != "never")
+        return "stream: --fsync requires always, interval or never\n";
+    if (m_partitions < 1 || m_partitions > 10000)
+        return "stream: --partitions requires a count from 1 to 10000\n";
+    return {};
+}
+
+void stream_instance::on_cqe(struct io_uring_cqe*)
+{
+    // Every completion belongs to the run, which is its own owner; nothing lands here.
+}
+
+bool stream_instance::setup(event_loop& loop)
+{
+    auto run = std::make_unique<socketley::stream::stream_run>(*this, loop);
+    std::string why;
+    if (!run->start(why))
+    {
+        LOG_ERROR(("stream " + std::string(get_name()) + ": " + why).c_str());
+        m_graveyard.retire(std::move(run));
+        return false;
+    }
+    m_run = std::move(run);
+    return true;
+}
+
+void stream_instance::teardown(event_loop&)
+{
+    m_graveyard.retire(std::move(m_run));
+}
+
+bool stream_instance::runs_drained()
+{
+    return m_graveyard.drain();
+}
+
+void stream_instance::on_loop_turn()
+{
+    m_graveyard.reap();
+    if (m_run)
+        m_run->on_loop_turn();
+}
+
+size_t stream_instance::get_connection_count() const
+{
+    return m_run ? m_run->conn_count() : 0;
+}
+
+std::string stream_instance::stats_lines() const
+{
+    return m_run ? m_run->stats() : std::string();
+}
+
+void stream_instance::listen_addresses(std::vector<std::string>& out) const
+{
+    const uint16_t p = effective_port();
+    out.push_back("tcp:" + std::to_string(p));
+    // Each shard is a broker of its own on the ports after the bootstrap one.
+    if (get_shards() > 1)
+        for (uint32_t s = 0; s < get_shards(); ++s)
+            out.push_back("tcp:" + std::to_string(p + 1 + s));
+}
+
+uint16_t stream_instance::effective_port() const
+{
+    return get_port() ? get_port() : 9092;
+}
+
+bool stream_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
+{
+    if (!m_run || !payload.starts_with(socketley::stream::command_prefix))
+        return false;
+    m_run->command(ticket, payload);
+    return true;
+}

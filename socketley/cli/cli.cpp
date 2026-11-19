@@ -765,6 +765,11 @@ int cli_dispatch(int argc, char** argv)
             if (argc >= 3 && cli_names_runtime("metrics", argv[2]))
                 return cli_runtime_verb(argc, argv);
             return cli_forward(argc, argv);
+        case fnv1a("stream"):
+            // `socketley stream topics` is the runtime named stream; `stream <stream> topics` is what its verbs run.
+            if (argc >= 3 && cli_names_runtime("stream", argv[2]))
+                return cli_runtime_verb(argc, argv);
+            return cli_forward(argc, argv);
         case fnv1a("db-restore"):
         {
             // The backup is read by the daemon, against whose directory a relative path means something else.

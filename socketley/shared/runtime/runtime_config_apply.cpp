@@ -18,6 +18,7 @@
 #include "../../runtime/metrics/metrics_instance.h"
 #include "../../runtime/mcp/mcp_instance.h"
 #include "../../runtime/web/web_instance.h"
+#include "../../runtime/stream/stream_instance.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 
@@ -297,6 +298,31 @@ void apply_web_config(web_instance& wb, const runtime_config& cfg, bool by_prese
         wb.set_backend(cfg.backends.empty() ? std::string() : cfg.backends.front());
     if (asked("fastcgi_root", !cfg.fcgi_remote_root.empty()))
         wb.set_fastcgi_root(cfg.fcgi_remote_root);
+}
+
+void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)
+{
+    auto asked = [&](std::string_view key, bool nondefault) {
+        return by_presence ? cfg.has(key) : nondefault;
+    };
+    if (asked("anonymous", cfg.stream_anonymous))
+        sm.set_anonymous(cfg.stream_anonymous);
+    if (asked("dir", !cfg.stream_dir.empty()))
+        sm.set_dir(cfg.stream_dir);
+    if (asked("keep_forever", cfg.stream_keep_forever) || asked("keep", cfg.stream_keep_secs != 7ull * 86400))
+        sm.set_keep_ms(cfg.stream_keep_forever ? -1 : static_cast<int64_t>(cfg.stream_keep_secs) * 1000);
+    if (asked("fsync", cfg.stream_fsync != "always"))
+        sm.set_fsync(cfg.stream_fsync.empty() ? std::string("always") : cfg.stream_fsync);
+    if (asked("fsync_interval", cfg.stream_fsync_interval != 1))
+        sm.set_fsync_interval_secs(cfg.stream_fsync_interval);
+    if (asked("partitions", cfg.stream_partitions != 1))
+        sm.set_partitions(cfg.stream_partitions);
+    if (asked("auto_create", cfg.stream_auto_create))
+        sm.set_auto_create(cfg.stream_auto_create);
+    if (asked("max_packet", cfg.stream_max_packet != (100u << 20)))
+        sm.set_max_packet(cfg.stream_max_packet);
+    if (asked("max_bytes", cfg.stream_max_bytes != 0))
+        sm.set_max_bytes(cfg.stream_max_bytes);
 }
 
 void apply_db_config(db_instance& db, const runtime_config& cfg, bool by_presence)
@@ -743,6 +769,9 @@ bool apply_typed_config(runtime_instance& rt, const runtime_config& cfg, bool by
             break;
         case runtime_web:
             apply_web_config(static_cast<web_instance&>(rt), cfg, by_presence);
+            break;
+        case runtime_stream:
+            apply_stream_config(static_cast<stream_instance&>(rt), cfg, by_presence);
             break;
     }
 

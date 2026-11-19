@@ -499,6 +499,28 @@ constexpr field web_fields[] = {
           merge::first),
 };
 
+constexpr field stream_fields[] = {
+    gauge("topics", "socketley_stream_topics", "Topics a stream holds.", merge::first),
+    gauge("partitions_leader", "socketley_stream_partitions_leader", "Partitions a stream's shards lead."),
+    gauge("partitions_offline", "socketley_stream_partitions_offline", "Partitions whose log a write or sync error took offline."),
+    gauge("log_segments", "socketley_stream_log_segments", "Segment files the partitions' logs are kept in."),
+    gauge("log_bytes", "socketley_stream_log_bytes", "Bytes the partitions' logs hold on disk."),
+    gauge("groups", "socketley_stream_groups", "Consumer groups a stream's shards coordinate."),
+    counter("requests", "socketley_stream_requests_total", "Kafka requests a stream answered."),
+    counter("records_in", "socketley_stream_records_in_total", "Records produced to a stream."),
+    counter("batches_in", "socketley_stream_batches_in_total", "Record batches produced to a stream."),
+    counter("zero_copy_bytes", "socketley_stream_zero_copy_bytes_total", "Bytes of records sent to consumers by sendfile."),
+    counter("copied_bytes", "socketley_stream_copied_bytes_total", "Bytes of records read through the ring and sent from memory."),
+    counter("cold_reads", "socketley_stream_cold_reads_total", "Batch headers a lookup read off the disk rather than the page cache."),
+    counter("fsyncs", "socketley_stream_fsyncs_total", "fdatasyncs the logs' group commits ran."),
+    counter("storage_errors", "socketley_stream_storage_errors_total", "Writes or syncs that failed and took a log offline."),
+    counter("duplicate_batches", "socketley_stream_duplicate_batches_total", "Batches an idempotent producer sent again, answered with their first offsets."),
+    counter("offset_commits", "socketley_stream_offset_commits_total", "Offsets consumer groups committed."),
+    counter("fetch_waits", "socketley_stream_fetch_waits_total", "Fetches that waited for records at the end of a log."),
+    counter("rebalances", "socketley_stream_group_rebalances_total", "Rebalances of the groups a stream coordinates."),
+    counter("recovered_torn_bytes", "socketley_stream_recovered_torn_bytes_total", "Bytes a start cut off a log's torn end, none of them answered."),
+};
+
 constexpr type_entry entries[] = {
     {runtime_storage, storage_fields,
      {"socketley_storage_stat", kind::untyped, "A storage runtime's other stats figures, by name."}, true},
@@ -520,6 +542,8 @@ constexpr type_entry entries[] = {
      {"socketley_metrics_stat", kind::untyped, "A metrics runtime's other stats figures, by name."}},
     {runtime_mcp, mcp_fields, {"socketley_mcp_stat", kind::untyped, "An mcp runtime's other stats figures, by name."}},
     {runtime_web, web_fields, {"socketley_web_stat", kind::untyped, "A web runtime's other stats figures, by name."}},
+    {runtime_stream, stream_fields,
+     {"socketley_stream_stat", kind::untyped, "A stream runtime's other stats figures, by name."}},
 };
 
 // Each type's keys sorted, for the one lookup a figure costs; built once, on first use, by whichever thread comes.
