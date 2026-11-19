@@ -93,8 +93,9 @@ public:
     std::vector<lock_entry> locks_on(std::string_view bucket, std::string_view path, int64_t now_ms) const;
     // Whether `token` is a live lock that covers `path`, which an If header's token condition asks.
     bool covers(std::string_view token, std::string_view bucket, std::string_view path, int64_t now_ms) const;
-    // The locks rooted at `path`, or with `tree` at or under it, which go when what they lock is removed or moved.
-    void drop(std::string_view bucket, std::string_view path, bool tree);
+    // The locks rooted at `path`, or with `tree` at or under it, which go when what they lock is removed or moved;
+    // the tokens it dropped.
+    std::vector<std::string> drop(std::string_view bucket, std::string_view path, bool tree);
     void drop_bucket(std::string_view bucket);
     void sweep(int64_t now_ms);
 

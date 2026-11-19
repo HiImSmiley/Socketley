@@ -154,8 +154,11 @@ PYEOF
 check "a HEAD of a folder's page answers no body, so the next answer is read as itself" \
       "$(after_head "$P1" "$A" /~dav/docs/a/ /~dav/docs/a/one.txt)" "HTTP/1.1 200"
 check "PROPPATCH is answered" "$(code -u "$A" -X PROPPATCH "$U/~dav/docs/a/one.txt" -d '<x/>')" 207
-check "LOCK gives a token" "$(curl -s -u "$A" -X LOCK -D - -o /dev/null "$U/~dav/docs/a/one.txt" | grep -ci '^lock-token: <opaquelocktoken:')" 1
-check "UNLOCK is 204" "$(code -u "$A" -X UNLOCK -H 'Lock-Token: <x>' "$U/~dav/docs/a/one.txt")" 204
+LOCKINFO='<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>ann</D:owner></D:lockinfo>'
+tok=$(curl -s -u "$A" -X LOCK -H 'Timeout: Second-60' -d "$LOCKINFO" -D - -o /dev/null "$U/~dav/docs/a/one.txt" | tr -d '\r' | sed -n 's/^[Ll]ock-[Tt]oken: <\(.*\)>$/\1/p')
+check "LOCK gives a token" "${tok%%:*}" opaquelocktoken
+check "UNLOCK of a token that is no lock of it is 409" "$(code -u "$A" -X UNLOCK -H 'Lock-Token: <x>' "$U/~dav/docs/a/one.txt")" 409
+check "UNLOCK of its own is 204" "$(code -u "$A" -X UNLOCK -H "Lock-Token: <$tok>" "$U/~dav/docs/a/one.txt")" 204
 
 # A folder past one page of a listing.
 curl -s -u "$A" -T "$T/one" -o /dev/null "$U/~dav/docs/many/f[1-1100]"

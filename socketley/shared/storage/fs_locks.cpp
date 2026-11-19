@@ -208,7 +208,7 @@ bool lock_table::covers(std::string_view token, std::string_view bucket, std::st
            lock_covers(it->second.root, it->second.infinite, path);
 }
 
-void lock_table::drop(std::string_view bucket, std::string_view path, bool tree)
+std::vector<std::string> lock_table::drop(std::string_view bucket, std::string_view path, bool tree)
 {
     std::vector<std::string> gone;
     const std::string from = root_key(bucket, path);
@@ -217,6 +217,7 @@ void lock_table::drop(std::string_view bucket, std::string_view path, bool tree)
         gone.push_back(it->second);
     for (const std::string& t : gone)
         erase(t);
+    return gone;
 }
 
 void lock_table::drop_bucket(std::string_view bucket)

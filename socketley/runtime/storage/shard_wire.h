@@ -61,6 +61,8 @@ enum class op : uint8_t
     hot_hold      = 26,
     // A rename, to the owner of the old key.
     move          = 27,
+    // The file layer's own message, which the store carries and does not read.
+    fs            = 28,
 };
 
 // The op of a request, false when the payload is not one of ours.
@@ -102,6 +104,9 @@ std::string encode_move(std::string_view bucket, std::string_view from, std::str
                         const change_origin& who);
 bool        decode_move(std::string_view payload, std::string& bucket, std::string& from, std::string& to,
                         bool& replace, change_origin& who);
+
+std::string encode_fs(std::string_view body);
+bool        decode_fs(std::string_view payload, std::string_view& body);
 
 std::string encode_hot_drop(std::string_view bucket, std::string_view key);
 bool        decode_hot_drop(std::string_view payload, std::string& bucket, std::string& key);

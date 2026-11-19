@@ -3,6 +3,7 @@
 // A file's GET, PUT, DELETE, COPY and MOVE go down the S3 path, judged and stored as S3's are; what S3 has no
 // operation for, a folder's listing, making, removal, copy and move, is done here over the keys under it.
 #include "storage_run.h"
+#include "storage_dav.h"
 
 #include <algorithm>
 
@@ -37,18 +38,6 @@ constexpr uint64_t app_body_limit = 256 * 1024;
 constexpr uint64_t tree_object_max = 256ull << 20;
 constexpr size_t   listing_max     = 100000;
 
-std::string dav_href(std::string_view bucket, std::string_view key)
-{
-    std::string h = "/~dav/";
-    if (!bucket.empty())
-    {
-        url_encode_to(h, bucket, true);
-        h += '/';
-    }
-    url_encode_to(h, key, true);
-    return h;
-}
-
 std::string_view last_name(std::string_view key)
 {
     if (!key.empty() && key.back() == '/')
@@ -69,7 +58,7 @@ void xml_text(std::string& x, std::string_view name, std::string_view v)
 }
 
 void dir_response(std::string& x, std::string_view href, std::string_view name, int64_t mtime_ms,
-                  std::string_view owner = {})
+                  std::string_view owner = {}, std::string_view locks = {})
 {
     x += "<D:response><D:href>";
     xml_escape_to(x, href);
@@ -85,10 +74,12 @@ void dir_response(std::string& x, std::string_view href, std::string_view name, 
         xml_escape_to(x, owner);
         x += "</S:owner>";
     }
+    x += locks;
     x += "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
 }
 
-void file_response(std::string& x, std::string_view href, std::string_view name, const object_meta& m)
+void file_response(std::string& x, std::string_view href, std::string_view name, const object_meta& m,
+                   std::string_view locks = {})
 {
     x += "<D:response><D:href>";
     xml_escape_to(x, href);
@@ -101,20 +92,30 @@ void file_response(std::string& x, std::string_view href, std::string_view name,
     xml_text(x, "getetag", "\"" + m.etag() + "\"");
     xml_text(x, "getlastmodified", http_date(m.mtime_ms));
     xml_text(x, "creationdate", iso8601(m.mtime_ms));
+    x += locks;
     x += "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
 }
 
-constexpr std::string_view multistatus_head = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">";
+}   // namespace
 
-// The bucket and key a /~dav/ path names, from what follows /~dav/.
+std::string dav_href(std::string_view bucket, std::string_view key)
+{
+    std::string h = "/~dav/";
+    if (!bucket.empty())
+    {
+        url_encode_to(h, bucket, true);
+        h += '/';
+    }
+    url_encode_to(h, key, true);
+    return h;
+}
+
 void split_dav(std::string_view rest, std::string& bucket, std::string& key)
 {
     const size_t slash = rest.find('/');
     bucket.assign(rest.substr(0, slash));
     key.assign(slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1));
 }
-
-}   // namespace
 
 // ─── The applications ───────────────────────────────────────────────────────
 
@@ -515,18 +516,7 @@ void storage_run::op_dav(const std::shared_ptr<conn>& c)
     // the methods that carry no body.
     if (r.method == "PUT" && file)
     {
-        // WebDAV clients count an upload as 201 Created and read an S3 200 as neither that nor 204.
-        c->on_answer = [this](const std::shared_ptr<conn>& cc, response& resp)
-        {
-            if (resp.status == 200)
-            {
-                resp.status = 201;
-                resp.body.clear();
-                std::erase_if(resp.headers, [](const auto& h) { return h.first == "Content-Type"; });
-            }
-            send_response(cc, std::move(resp));
-        };
-        app_forward(c, "PUT", std::move(bucket), std::move(key));
+        dav_put(c, std::move(bucket), std::move(key));
         return;
     }
     if (r.chunked || (r.has_content_length && r.content_length > app_body_limit))
@@ -536,6 +526,53 @@ void storage_run::op_dav(const std::shared_ptr<conn>& c)
         return;
     }
     collect_body(c, app_body_limit);
+}
+
+void storage_run::dav_put(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
+{
+    // A file written over is changed; one made also changes its folder, which is asked only when a lock there is
+    // in the way, and the body waits unread until it is known. A refused body is not read, so its connection closes.
+    const bool keep = c->req.keep_alive;
+    c->req.keep_alive = false;
+    if (!dav_may_change(c, bucket, key, false, false))
+        return;
+    c->req.keep_alive = keep;
+    if (m_locks.size() && m_locks.may_change(bucket, key, false, true, {}, lock_principal(*c),
+                                             static_cast<int64_t>(m_store.now_ms())) != fs::fs_err::ok)
+    {
+        c->ph = phase::hook_wait;
+        std::weak_ptr<conn> weak = c;
+        m_store.stat_object(bucket, key, [this, weak, bucket, key](st s, const object_meta&)
+        {
+            auto cc = weak.lock();
+            if (!cc || cc->dead || cc->ph != phase::hook_wait)
+                return;
+            const bool keep2 = cc->req.keep_alive;
+            cc->req.keep_alive = false;
+            if (s != st::ok && !dav_may_change(cc, bucket, key, false, true))
+                return;
+            cc->req.keep_alive = keep2;
+            dav_put_now(cc, bucket, key);
+        });
+        return;
+    }
+    dav_put_now(c, std::move(bucket), std::move(key));
+}
+
+void storage_run::dav_put_now(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
+{
+    // WebDAV clients count an upload as 201 Created and read an S3 200 as neither that nor 204.
+    c->on_answer = [this](const std::shared_ptr<conn>& cc, response& resp)
+    {
+        if (resp.status == 200)
+        {
+            resp.status = 201;
+            resp.body.clear();
+            std::erase_if(resp.headers, [](const auto& h) { return h.first == "Content-Type"; });
+        }
+        send_response(cc, std::move(resp));
+    };
+    app_forward(c, "PUT", std::move(bucket), std::move(key));
 }
 
 void storage_run::dav_body(const std::shared_ptr<conn>& c)
@@ -575,6 +612,8 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
     }
     if (m == "PROPPATCH")
     {
+        if (!dav_may_change(c, bucket, key, false, false))
+            return;
         // Properties are not kept; each one asked for is answered as set, as clients that stamp times expect.
         std::string x(multistatus_head);
         x += "<D:response><D:href>";
@@ -585,28 +624,12 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
     }
     if (m == "LOCK")
     {
-        // Locks are granted and not enforced, which is what the drives of Windows and macOS need to write at all.
-        const std::string id = random_hex(16);
-        if (id.empty())
-        {
-            app_reply(c, 503, "No random bytes could be had for a lock token.\n");
-            return;
-        }
-        const std::string token = "opaquelocktoken:" + id;
-        std::string x = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
-                        "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>"
-                        "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>" + token +
-                        "</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>";
-        response resp;
-        resp.headers.emplace_back("Lock-Token", "<" + token + ">");
-        resp.headers.emplace_back("Content-Type", "application/xml; charset=utf-8");
-        resp.body = std::move(x);
-        send_response(c, std::move(resp));
+        dav_lock(c, std::move(bucket), std::move(key));
         return;
     }
     if (m == "UNLOCK")
     {
-        app_reply(c, 204);
+        dav_unlock(c, std::move(bucket), std::move(key));
         return;
     }
     if (m == "MKCOL")
@@ -635,6 +658,8 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         }
         // A folder is the empty object its name ends in a slash, which S3 browsers show as one too.
         std::string marker = key.back() == '/' ? key : key + "/";
+        if (!dav_may_change(c, bucket, marker, false, true))
+            return;
         std::weak_ptr<conn> weak = c;
         list_query q;
         q.prefix   = marker;
@@ -717,6 +742,10 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                     app_reply(cc, 403, "A folder is not copied or moved onto itself or into itself.\n");
                     return;
                 }
+                // What goes from the source and what comes to the Destination are each changed, all under them.
+                if ((method != "COPY" && !dav_may_change(cc, b, prefix, true, true)) ||
+                    (method != "DELETE" && !dav_may_change(cc, dst_b, dst_k, true, true)))
+                    return;
                 if (prefix.empty() && method == "DELETE")
                 {
                     if (cc->req.has_query("contents"))
@@ -761,6 +790,22 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         }
         if (method == "DELETE")
         {
+            if (!dav_may_change(cc, b, k, false, true))
+                return;
+            cc->on_answer = [this, b, k](const std::shared_ptr<conn>& c2, response& resp)
+            {
+                if (resp.status != 204)
+                {
+                    send_response(c2, std::move(resp));
+                    return;
+                }
+                std::weak_ptr<conn> weak = c2;
+                dav_locks_gone(b, k, false, [this, weak, out = std::move(resp)]() mutable
+                {
+                    if (auto c3 = weak.lock(); c3 && !c3->dead)
+                        send_response(c3, std::move(out));
+                });
+            };
             app_forward(cc, "DELETE", std::move(b), std::move(k));
             return;
         }
@@ -791,6 +836,8 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 app_reply(cc, 403, "Access denied.\n");
                 return;
             }
+            if ((move && !dav_may_change(cc, b, k, false, true)) || !dav_may_change(cc, dst_b, dst_k, false, true))
+                return;
             if (move && dst_b == b)
                 dav_rename(cc, std::move(b), std::move(k), std::move(dst_k));
             else
@@ -965,14 +1012,21 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                 return;
             }
             std::string x(multistatus_head);
-            dir_response(x, dav_href(bucket, prefix), prefix.empty() ? std::string_view(bucket) : last_name(prefix), 0);
+            dir_response(x, dav_href(bucket, prefix), prefix.empty() ? std::string_view(bucket) : last_name(prefix), 0,
+                         {}, dav_lockdiscovery(bucket, prefix));
             if (children)
             {
+                // A child's locks are told only where it has one, which keeps a large folder's listing as it was.
+                const auto locks = [this, &bucket](const std::string& path)
+                {
+                    return m_locks.size() && !m_locks.locks_on(bucket, path, static_cast<int64_t>(m_store.now_ms())).empty()
+                               ? dav_lockdiscovery(bucket, path) : std::string{};
+                };
                 for (const std::string& sub : p.prefixes)
-                    dir_response(x, dav_href(bucket, sub), last_name(sub), 0);
+                    dir_response(x, dav_href(bucket, sub), last_name(sub), 0, {}, locks(sub));
                 for (const list_entry& e : p.objects)
                     if (e.key != prefix)
-                        file_response(x, dav_href(bucket, e.key), last_name(e.key), e.meta);
+                        file_response(x, dav_href(bucket, e.key), last_name(e.key), e.meta, locks(e.key));
             }
             x += "</D:multistatus>";
             app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
@@ -999,7 +1053,7 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
             return;
         }
         std::string x(multistatus_head);
-        file_response(x, dav_href(bucket, key), last_name(key), m);
+        file_response(x, dav_href(bucket, key), last_name(key), m, dav_lockdiscovery(bucket, key));
         x += "</D:multistatus>";
         app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
     });
@@ -1275,9 +1329,16 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
         if (raw->at == raw->keys.size() && raw->inflight == 0 && !raw->listing && !raw->answered)
         {
             raw->answered = true;
-            if (auto cc = raw->who.lock(); cc && !cc->dead)
-                app_reply(cc, raw->failed ? 500 : raw->removing ? 204 : 201,
-                          raw->failed ? std::to_string(raw->failed) + " of the folder's objects failed.\n" : std::string{});
+            const auto reply = [this, who = raw->who, failed = raw->failed, removing = raw->removing]()
+            {
+                if (auto cc = who.lock(); cc && !cc->dead)
+                    app_reply(cc, failed ? 500 : removing ? 204 : 201,
+                              failed ? std::to_string(failed) + " of the folder's objects failed.\n" : std::string{});
+            };
+            if (!raw->failed && !raw->keep_source)
+                dav_locks_gone(raw->bucket, raw->prefix, true, reply);
+            else
+                reply();
             // The walk's functions hold nothing of it, so it goes with the last answer that held it.
             raw->one  = nullptr;
             raw->copy = nullptr;
@@ -1338,12 +1399,16 @@ void storage_run::dav_copy_file(const std::shared_ptr<conn>& c, std::string b, s
             {
                 if (rr.status == st::ok && rr.existed)
                     notify_delete(b, k);
-                if (auto c3 = weak.lock(); c3 && !c3->dead)
+                const int status = rr.status == st::ok ? 201 : 500;
+                dav_locks_gone(b, k, false, [this, weak, status]()
                 {
-                    response out;
-                    out.status = rr.status == st::ok ? 201 : 500;
-                    send_response(c3, std::move(out));
-                }
+                    if (auto c3 = weak.lock(); c3 && !c3->dead)
+                    {
+                        response out;
+                        out.status = status;
+                        send_response(c3, std::move(out));
+                    }
+                });
             });
         };
         app_forward(fc, "PUT", std::move(dst_b), std::move(dst_k), "x-amz-copy-source", std::move(source));
@@ -1387,9 +1452,15 @@ void storage_run::dav_rename(const std::shared_ptr<conn>& c, std::string b, std:
                 {
                     notify_delete(b, k);
                     notify_put(b, dst_k, m);
-                    response out;
-                    out.status = 201;
-                    send_response(c2, std::move(out));
+                    dav_locks_gone(b, k, false, [this, weak]()
+                    {
+                        if (auto c3 = weak.lock(); c3 && !c3->dead)
+                        {
+                            response out;
+                            out.status = 201;
+                            send_response(c3, std::move(out));
+                        }
+                    });
                     return;
                 }
                 // A bucket that keeps versions, or an object the store cannot rename where it lies, is copied.

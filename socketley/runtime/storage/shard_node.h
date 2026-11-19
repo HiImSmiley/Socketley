@@ -81,6 +81,18 @@ public:
     void invalidate(std::string bucket, std::string key, std::function<void()> done) override;
     void move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace, change_origin who,
               std::function<void(st)> cb) override;
+
+    // ── The file layer's messages, carried and not read ─────────────────────
+    // `handler` answers the body of every message a sibling's fs_call or fs_each sends this shard.
+    using fs_reply = std::function<void(bool ok, std::string reply)>;
+    void set_fs_handler(std::function<void(std::string_view body, fs_reply reply)> handler)
+    {
+        m_fs_handler = std::move(handler);
+    }
+    void fs_call(uint32_t peer, std::string body, std::function<void(bool ok, std::string_view reply)> cb);
+    // To every sibling, `done` once each has answered or is gone.
+    void fs_each(std::string body, std::function<void(uint32_t peer, bool ok, std::string_view reply)> one,
+                 std::function<void()> done);
     void hold(uint32_t owner, std::string bucket, std::string key, const object_meta& read,
               std::function<void(bool)> cb) override;
     // Tells the siblings this shard has started, so they drop the copies they hold of its keys, which a
@@ -176,6 +188,7 @@ private:
     multipart_store* m_mpu{nullptr};
     shard_transport& m_transport;
     shard_counters   m_c;
+    std::function<void(std::string_view, fs_reply)> m_fs_handler;
     // The document changes of a bucket waiting behind the one being made.
     std::map<std::string, std::deque<std::function<void()>>> m_doc_lanes;
     // The number of the last change shard 0 asked the others to prepare for.

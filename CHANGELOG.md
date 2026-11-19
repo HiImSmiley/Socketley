@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Two refusals are new, and a setup that relied on what they refuse needs a change:
+
+- the storage drive's WebDAV locks are enforced: a client that writes what another
+  client locked is answered `423 Locked`, where the lock was granted and ignored;
+- the web interface, `?zip`, a drive's folder COPY and the media pages refuse an
+  object that only its own ACL would let a user read, unless they can read that ACL.
+
 ### Added
 
 - A dns runtime with `--recursion local|lan|<blocks>` or `--forward [zone=]host[:port]` is a resolver for those
@@ -33,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
   that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine. The
   daemon says at start when it names no dns runtime that resolves.
+- **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
+  a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
+  `400 InvalidRequest`.
+- **A rename that copies nothing.** A WebDAV MOVE within a bucket that has never
+  kept versions renames each object in the store, a folder of any size and a file
+  of any size alike, where it copied every byte and refused folders over 256 MiB.
+- **WebDAV locks** at depth 0 and infinity, exclusive and shared, with the `If`
+  header, refresh, timeouts and `lockdiscovery`.
 
 ### Changed
 
@@ -49,7 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The DNS client on the loop no longer sends a question under a clock-derived ID when the kernel's randomness fails.
 - A stale answer (RFC 8767) is given TTL 30 as the RFC and the man page say; one whose records had a TTL below 30
   was given that.
-
+- A user allowed to list a library saw in `/~ui/` search, `?zip` and a drive
+  folder copy the objects whose ACL keeps them from that user.
+- WebDAV answers say `207 Multi-Status`, `423 Locked` and `424 Failed
+  Dependency` instead of `Unknown`.
 - **stream**, a durable event log that speaks the Kafka protocol, so kcat, librdkafka, the Java client, franz-go
   and kafka-python work unchanged: topics and partitions in Kafka's own segment files, consumer groups, idempotent
   producers, the admin APIs, SASL SCRAM-SHA-256/512 (and PLAIN from this machine) with the users file mqtt and mail

@@ -135,6 +135,7 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
     // Uploads are each on the shard that owns their key; a bucket is dropped only
     // when no shard is at work on one, and the idle ones are aborted with it, as in S3.
     m_node.set_multipart(&m_mpu);
+    fs_setup();
     // --fsync interval and never answer a write without the syncs only a crash of the machine needs.
     m_io.set_relaxed(m_store.options().sync != sync_mode::always);
     m_store.set_drop_guard([this](std::string_view bucket) { return m_mpu.bucket_uploads_busy(bucket); });
@@ -659,10 +660,12 @@ void storage_run::sweep()
     m_git.tick();
     tend_sync_runners();
     tell_started();
+    fs_tick();
     flush_access_logs(false);
     if (!m_conns.empty() || m_mpu_expire_secs != 0 || m_start_note != start_note::told || m_lc ||
         m_store.lifecycle_buckets() != 0 || m_store.any_doubt() || !m_access_logs.empty() || m_scrub.enabled() ||
-        m_compact.enabled() || m_tier.enabled() || m_git.enabled() || m_burns != 0 || !m_burning.empty() || m_share_hooks.enabled())
+        m_compact.enabled() || m_tier.enabled() || m_git.enabled() || m_burns != 0 || !m_burning.empty() || m_share_hooks.enabled() ||
+        !m_locks_synced || m_locks.size() != 0)
         arm_sweep();
 }
 

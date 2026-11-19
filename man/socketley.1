@@ -13982,7 +13982,35 @@ is answered
 .B 412
 when its Destination holds a file, or, for a folder, any object under it.
 Otherwise the COPY or MOVE replaces the destination.
-Locks are granted but not enforced, and properties are not kept.
+.IP
+Locks are enforced (RFC 4918 classes 1 and 2): LOCK takes an exclusive or a shared
+write lock on a file, on a folder at depth 0, or on a folder and everything under
+it at depth infinity, and answers its token. A PUT, DELETE, MOVE, COPY onto it,
+MKCOL or PROPPATCH of what a lock covers is answered
+.B 423 Locked
+unless the request comes from the lock's holder and names the token in its
+.B If
+header, and an
+.B If
+header that does not hold is
+.BR 412 .
+Making or removing a name in a folder changes the folder too, so its depth\-0
+lock counts, and a folder is removed or moved only with the tokens of every lock
+under it. A new lock that overlaps an exclusive one, or an exclusive one that
+overlaps any, is
+.BR 423 .
+A LOCK of a name that is not there makes it an empty file. A lock lasts the
+Timeout it asks for, 10 minutes when it asks none and at most an hour, and is
+refreshed by a LOCK with no body that names it in
+.BR If ;
+UNLOCK and a refresh are its holder's alone. A lock goes with the file or folder
+it is on when that is deleted or moved away. PROPFIND reports
+.B lockdiscovery
+and
+.BR supportedlock .
+Locks are held in memory on every shard alike, so they are gone after a restart of
+the runtime, and they bind WebDAV clients only: S3 requests do not take or honour
+them. Properties are not kept.
 .IP
 Failed sign\-ins are rate\-limited per address.
 The count covers Basic sign\-ins here, at

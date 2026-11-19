@@ -75,7 +75,7 @@ bool request_op(std::string_view payload, op& out)
     uint32_t m = 0;
     uint8_t  o = 0;
     if (!r.u32(m) || m != magic || !r.u8(o) || o < static_cast<uint8_t>(op::commit) ||
-        o > static_cast<uint8_t>(op::move))
+        o > static_cast<uint8_t>(op::fs))
         return false;
     out = static_cast<op>(o);
     return true;
@@ -137,6 +137,19 @@ bool decode_move(std::string_view payload, std::string& bucket, std::string& fro
     bytes::reader r(payload);
     return open_request(r, op::move) && r.bytes(bucket, name_cap) && r.bytes(from, name_cap) &&
            r.bytes(to, name_cap) && r.flag(replace) && get_origin(r, who) && r.left() == 0;
+}
+
+std::string encode_fs(std::string_view body)
+{
+    bytes::writer w = begin(op::fs);
+    w.bytes(body);
+    return w.take();
+}
+
+bool decode_fs(std::string_view payload, std::string_view& body)
+{
+    bytes::reader r(payload);
+    return open_request(r, op::fs) && r.view(body, record_cap) && r.left() == 0;
 }
 
 std::string encode_remove(std::string_view bucket, std::string_view key, std::string_view version_id, bool bypass,

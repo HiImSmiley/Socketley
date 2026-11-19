@@ -57,6 +57,7 @@
 #include "../../shared/http/http_framing.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/util/transparent_string.h"
+#include "../../shared/storage/fs_locks.h"
 
 // ngtcp2's packet header, named by an HTTP/3 member without its header.
 struct ngtcp2_pkt_hd;
@@ -1024,6 +1025,29 @@ public:
                        std::string dst_k, bool move);
     // A MOVE of a file within its bucket by renaming it in the store, a copy where the store cannot.
     void dav_rename(const std::shared_ptr<conn>& c, std::string b, std::string k, std::string dst_k);
+
+    // A file's PUT through the drive, once its locks let it, and then down the S3 path as it arrives.
+    void dav_put(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
+    void dav_put_now(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
+    // The drive's locks, in storage_dav_locks.cpp. Whether the request may change `path` (with `tree`, all under a
+    // folder; with `binding`, its name in its folder) by its If header and the locks; false after answering it.
+    bool dav_may_change(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path, bool tree,
+                        bool binding);
+    void dav_lock(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
+    void dav_unlock(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
+    // The locks rooted at `path`, or under it with `tree`, go with what was removed or moved there; `then` once every
+    // shard has let them go, so the answer after it finds none.
+    void dav_locks_gone(const std::string& bucket, const std::string& path, bool tree, std::function<void()> then);
+    // A PROPFIND's lockdiscovery and supportedlock of `path`.
+    std::string dav_lockdiscovery(const std::string& bucket, const std::string& path);
+    std::string lock_principal(const conn& c) const;
+    void fs_setup();
+    void fs_tick();
+    void fs_serve(std::string_view body, shard_node::fs_reply reply);
+    // Shard 0 decides a lock request: a lock, a refresh, an unlock or a drop, told to every shard before `answer`.
+    void lock_decide(std::string body, std::function<void(std::string)> answer);
+    // A lock request run by shard 0, from wherever it is asked.
+    void lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.
@@ -1651,6 +1675,11 @@ private:
     enum class start_note : uint8_t { untold, telling, told };
     start_note  m_start_note{start_note::untold};
     uint32_t    m_start_tries{0};
+    // The drive's locks, the same on every shard, and whether this one has taken in its siblings' since it started.
+    fs::lock_table m_locks;
+    bool        m_locks_synced{false};
+    bool        m_locks_syncing{false};
+    uint32_t    m_locks_sync_tries{0};
 
     storage_counters m_c;
     uint64_t    m_rid_seq{0};

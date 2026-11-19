@@ -12,6 +12,7 @@
 // and a first byte of 0xF8 or more (which the six above never took from the corpus) picks a bucket configuration:
 //      a LifecycleConfiguration (even byte) or a ReplicationConfiguration (odd)
 // and 0xF4 to 0xF7 what the disk holds: an object file's first bytes (0xF4, 0xF5) or a journal record (0xF6, 0xF7)
+// and 0xF2, 0xF3 what a WebDAV client and a sibling shard say of locks: an If header, a lock entry
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -22,7 +23,9 @@
 //   * a bucket configuration that parses is written as one that parses to the same text, a lifecycle rule names at
 //     most 10 tags, and neither is read in more than a second (PUT ?lifecycle runs on the storage's loop);
 //   * a header that decodes takes a tag slot and a rename slot written into it and decodes to what they say, its
-//     other fields carried, and a journal record that decodes encodes to one that decodes to itself.
+//     other fields carried, and a journal record that decodes encodes to one that decodes to itself;
+//   * an If header's tokens are each a condition of a list it parsed, and a lock entry that decodes encodes to
+//     the same bytes and is taken into a table that then holds it.
 
 #include <chrono>
 
@@ -32,6 +35,7 @@
 #include "runtime/storage/lifecycle.h"
 #include "runtime/storage/lz4_block.h"
 #include "runtime/storage/object_format.h"
+#include "shared/storage/fs_locks.h"
 #include "runtime/storage/s3_acl.h"
 #include "runtime/storage/s3_federation.h"
 #include "runtime/storage/s3_replication.h"
@@ -285,6 +289,35 @@ void journal_record(std::string_view in)
                e.rec.key == d.rec.key && encode(e.rec) == out, "a journal record did not encode back to itself");
 }
 
+void if_header(std::string_view in)
+{
+    const socketley::fs::if_header h = socketley::fs::parse_if(in);
+    if (!h.ok)
+        return;
+    FUZZ_CHECK(!h.lists.empty(), "an If header parsed with no list");
+    size_t conditions = 0;
+    for (const auto& l : h.lists)
+    {
+        FUZZ_CHECK(!l.conditions.empty(), "an If header parsed with an empty list");
+        conditions += l.conditions.size();
+    }
+    FUZZ_CHECK(socketley::fs::submitted_tokens(h).size() <= conditions, "an If header gave more tokens than conditions");
+}
+
+void lock_entry(std::string_view in)
+{
+    socketley::fs::lock_entry e;
+    if (!socketley::fs::decode_lock(in, e))
+        return;
+    FUZZ_CHECK(socketley::fs::encode_lock(e) == in, "a lock entry did not encode back to its bytes");
+    socketley::fs::lock_table t;
+    t.apply(e);
+    FUZZ_CHECK(t.size() == 1 && (e.expires_ms == INT64_MIN || t.covers(e.token, e.bucket, e.root, e.expires_ms - 1)),
+               "a table did not hold the entry it was given");
+    t.forget(e.token);
+    FUZZ_CHECK(t.size() == 0, "a table kept an entry it forgot");
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -296,6 +329,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (data[0] >= 0xF8)
     {
         bucket_config(in, data[0] & 1);
+        return 0;
+    }
+    if (data[0] >= 0xF2 && data[0] < 0xF4)
+    {
+        if (data[0] == 0xF2)
+            if_header(in);
+        else
+            lock_entry(in);
         return 0;
     }
     if (data[0] >= 0xF4)

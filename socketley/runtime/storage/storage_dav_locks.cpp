@@ -1,0 +1,583 @@
+// The WebDAV drive's locks, enforced: LOCK and UNLOCK over fs::lock_table, and the check every changing method makes.
+//
+// Every shard holds the same table and checks it where the request is. Shard 0 decides each lock, refresh, unlock and
+// drop, tells every other shard the entry it made or the token it gave up, and answers only then, so a change any
+// shard takes after the answer sees the lock. A shard that starts takes in the locks its siblings hold.
+#include "storage_run.h"
+#include "storage_dav.h"
+
+#include "s3_xml.h"
+#include "../../shared/http/url.h"
+#include "../../shared/util/byte_codec.h"
+#include "../../shared/util/xml_doc.h"
+
+namespace socketley::storage
+{
+
+namespace
+{
+
+constexpr std::string_view ns_dav = "DAV:";
+// A dump of the table sent to a starting shard stops short of this, which is far past what a drive holds.
+constexpr size_t dump_max = 4u << 20;
+
+uint32_t timeout_of(std::string_view h)
+{
+    // "Infinite, Second-4100000000": the first one the server can give.
+    const std::string_view first = h.substr(0, h.find(','));
+    const size_t b = first.find_first_not_of(" \t");
+    const std::string_view t = b == std::string_view::npos ? std::string_view{} : first.substr(b);
+    if (t.starts_with("Infinite"))
+        return fs::lock_table::max_timeout_s;
+    if (!t.starts_with("Second-"))
+        return 0;
+    uint64_t n = 0;
+    for (const char d : t.substr(7))
+    {
+        if (d < '0' || d > '9')
+            break;
+        n = std::min<uint64_t>(n * 10 + static_cast<uint64_t>(d - '0'), UINT32_MAX);
+    }
+    return static_cast<uint32_t>(n);
+}
+
+std::string activelock(const fs::lock_entry& e)
+{
+    std::string x = "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope>";
+    x += e.scope == fs::lock_scope::exclusive ? "<D:exclusive/>" : "<D:shared/>";
+    x += "</D:lockscope><D:depth>";
+    x += e.infinite ? "infinity" : "0";
+    x += "</D:depth>";
+    x += e.owner;
+    x += "<D:timeout>Second-" + std::to_string(e.timeout_s) + "</D:timeout><D:locktoken><D:href>";
+    x += e.token;
+    x += "</D:href></D:locktoken><D:lockroot><D:href>";
+    xml_escape_to(x, dav_href(e.bucket, e.root));
+    x += "</D:href></D:lockroot></D:activelock>";
+    return x;
+}
+
+// The client's <D:owner>, written back as an href or as its text, the only two forms clients send.
+std::string lock_owner_xml(const xml::node* owner)
+{
+    if (!owner)
+        return {};
+    std::string x = "<D:owner>";
+    if (const xml::node* href = owner->child("href", ns_dav))
+    {
+        x += "<D:href>";
+        xml_escape_to(x, href->text);
+        x += "</D:href>";
+    }
+    else
+        xml_escape_to(x, owner->text);
+    x += "</D:owner>";
+    return x;
+}
+
+std::string err_reply(fs::fs_err e, const fs::lock_entry* lock = nullptr)
+{
+    std::string out(1, static_cast<char>(e));
+    if (lock)
+        out += fs::encode_lock(*lock);
+    return out;
+}
+
+}   // namespace
+
+std::string storage_run::lock_principal(const conn& c) const
+{
+    if (c.user && !c.anonymous)
+        return c.user->id;
+    return c.principal.empty() ? std::string("anonymous") : c.principal;
+}
+
+void storage_run::fs_setup()
+{
+    m_node.set_fs_handler([this](std::string_view body, shard_node::fs_reply reply) { fs_serve(body, std::move(reply)); });
+}
+
+void storage_run::fs_tick()
+{
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    m_locks.sweep(now);
+    if (m_locks_synced || m_store.shards() <= 1)
+    {
+        m_locks_synced = true;
+        return;
+    }
+    if (m_locks_syncing)
+        return;
+    // Every sibling's locks, which are the same table, so a shard that was gone serves none it never heard of.
+    m_locks_syncing = true;
+    auto all = std::make_shared<bool>(true);
+    m_node.fs_each(std::string(1, 'D'), [this, all](uint32_t, bool ok, std::string_view reply)
+    {
+        *all = *all && ok;
+        bytes::reader r(reply);
+        uint32_t n = 0;
+        if (!ok || !r.u32(n))
+            return;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            std::string_view one;
+            fs::lock_entry e;
+            if (!r.view(one, 64 * 1024) || !fs::decode_lock(one, e))
+                return;
+            m_locks.apply(e);
+        }
+    }, [this, all]()
+    {
+        m_locks_syncing = false;
+        m_locks_synced  = *all || ++m_locks_sync_tries > 30;
+    });
+}
+
+void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
+{
+    if (body.empty())
+    {
+        reply(false, {});
+        return;
+    }
+    const char kind = body[0];
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    switch (kind)
+    {
+        // From shard 0: a lock it made or refreshed, and a token it gave up.
+        case 'A':
+        {
+            fs::lock_entry e;
+            if (!fs::decode_lock(body.substr(1), e))
+            {
+                reply(false, {});
+                return;
+            }
+            m_locks.apply(e);
+            reply(true, {});
+            return;
+        }
+        case 'F':
+            m_locks.forget(body.substr(1));
+            reply(true, {});
+            return;
+        case 'D':
+        {
+            bytes::writer w;
+            std::vector<std::string> enc;
+            size_t total = 0;
+            for (const fs::lock_entry& e : m_locks.all(now))
+            {
+                enc.push_back(fs::encode_lock(e));
+                total += enc.back().size() + 4;
+                if (total > dump_max)
+                    break;
+            }
+            w.u32(static_cast<uint32_t>(enc.size()));
+            for (const std::string& e : enc)
+                w.bytes(e);
+            reply(true, w.take());
+            return;
+        }
+        default:
+            break;
+    }
+    // The rest change the table and are shard 0's to decide.
+    if (m_store.shard() != 0)
+    {
+        reply(false, {});
+        return;
+    }
+    lock_decide(std::string(body), [reply](std::string answer) { reply(true, std::move(answer)); });
+}
+
+void storage_run::lock_decide(std::string body, std::function<void(std::string)> answer)
+{
+    const char kind = body.empty() ? '\0' : body[0];
+    bytes::reader r(std::string_view(body).substr(body.empty() ? 0 : 1));
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    std::string bucket, root, token, principal, owner;
+    uint8_t scope = 0;
+    bool infinite = false, tree = false;
+    uint32_t timeout = 0;
+    // Each entry made goes to every sibling before the answer, and each token given up likewise.
+    const auto tell = [this, answer](std::vector<std::string> msgs, std::string out)
+    {
+        if (msgs.empty() || m_store.shards() <= 1)
+        {
+            answer(std::move(out));
+            return;
+        }
+        auto left = std::make_shared<size_t>(msgs.size());
+        auto done = [left, answer, out = std::move(out)]() mutable
+        {
+            if (--*left == 0)
+                answer(std::move(out));
+        };
+        for (std::string& m : msgs)
+            m_node.fs_each(std::move(m), [](uint32_t, bool, std::string_view) {}, done);
+    };
+    switch (kind)
+    {
+        case 'L':
+        {
+            if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.flag(infinite) || !r.u8(scope) || scope > 1 ||
+                !r.u32(timeout) || !r.bytes(owner, 8192) || !r.bytes(principal, 1024))
+                break;
+            fs::lock_entry e;
+            const fs::fs_err s = m_locks.lock(bucket, root, infinite, static_cast<fs::lock_scope>(scope), timeout,
+                                              std::move(owner), std::move(principal), now, e);
+            if (s != fs::fs_err::ok)
+            {
+                answer(err_reply(s));
+                return;
+            }
+            tell({"A" + fs::encode_lock(e)}, err_reply(s, &e));
+            return;
+        }
+        case 'R':
+        {
+            if (!r.bytes(token, 64) || !r.bytes(principal, 1024) || !r.u32(timeout))
+                break;
+            fs::lock_entry e;
+            const fs::fs_err s = m_locks.refresh(token, principal, timeout, now, e);
+            if (s != fs::fs_err::ok)
+            {
+                answer(err_reply(s));
+                return;
+            }
+            tell({"A" + fs::encode_lock(e)}, err_reply(s, &e));
+            return;
+        }
+        case 'U':
+        {
+            if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.bytes(token, 64) || !r.bytes(principal, 1024))
+                break;
+            const fs::fs_err s = m_locks.unlock(bucket, root, token, principal, now);
+            if (s != fs::fs_err::ok)
+            {
+                answer(err_reply(s));
+                return;
+            }
+            tell({"F" + token}, err_reply(s));
+            return;
+        }
+        case 'X':
+        {
+            if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.flag(tree))
+                break;
+            std::vector<std::string> msgs;
+            for (std::string& t : m_locks.drop(bucket, root, tree))
+                msgs.push_back("F" + t);
+            tell(std::move(msgs), err_reply(fs::fs_err::ok));
+            return;
+        }
+        default:
+            break;
+    }
+    answer(err_reply(fs::fs_err::io));
+}
+
+void storage_run::lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb)
+{
+    auto read = [cb](std::string_view answer)
+    {
+        fs::lock_entry e;
+        if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err::precondition))
+        {
+            cb(fs::fs_err::busy, {});
+            return;
+        }
+        const auto s = static_cast<fs::fs_err>(answer[0]);
+        if (answer.size() > 1 && !fs::decode_lock(answer.substr(1), e))
+        {
+            cb(fs::fs_err::io, {});
+            return;
+        }
+        cb(s, std::move(e));
+    };
+    if (m_store.shard() == 0)
+    {
+        lock_decide(std::move(body), [read](std::string answer) { read(answer); });
+        return;
+    }
+    m_node.fs_call(0, std::move(body), [read, cb](bool ok, std::string_view answer)
+    {
+        if (!ok)
+        {
+            cb(fs::fs_err::busy, {});
+            return;
+        }
+        read(answer);
+    });
+}
+
+bool storage_run::dav_may_change(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path,
+                                 bool tree, bool binding)
+{
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    std::vector<std::string> tokens;
+    if (const std::string_view ih = c->req.header("if"); !ih.empty())
+    {
+        const fs::if_header h = fs::parse_if(ih);
+        if (!h.ok)
+        {
+            app_reply(c, 400, "The If header does not parse.\n");
+            return false;
+        }
+        // The header holds when one of its lists does: each token a live lock of its resource, each ETag its ETag.
+        bool holds = false;
+        for (const fs::if_list& l : h.lists)
+        {
+            std::string b = bucket, k = path;
+            if (!l.resource.empty())
+            {
+                const size_t at = l.resource.find("/~dav/");
+                std::string decoded;
+                if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
+                    continue;
+                split_dav(decoded, b, k);
+            }
+            bool all = true;
+            for (const fs::if_condition& cond : l.conditions)
+            {
+                bool yes;
+                if (cond.etag)
+                {
+                    const object_meta* m = m_store.owns(b, k) ? m_store.find(b, k) : nullptr;
+                    // Another shard's key is taken at its word, since its ETag is not here to compare.
+                    yes = m ? cond.value == "\"" + m->etag() + "\"" : !m_store.owns(b, k);
+                }
+                else
+                    yes = m_locks.covers(cond.value, b, k, now);
+                all = all && yes != cond.negated;
+            }
+            holds = holds || all;
+        }
+        if (!holds)
+        {
+            app_reply(c, 412, "The If header does not hold.\n");
+            return false;
+        }
+        tokens = fs::submitted_tokens(h);
+    }
+    std::string in_the_way;
+    if (m_locks.may_change(bucket, path, tree, binding, tokens, lock_principal(*c), now, &in_the_way) == fs::fs_err::ok)
+        return true;
+    std::string x = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted><D:href>";
+    xml_escape_to(x, dav_href(bucket, in_the_way));
+    x += "</D:href></D:lock-token-submitted></D:error>";
+    app_reply(c, 423, std::move(x), "application/xml; charset=utf-8");
+    return false;
+}
+
+void storage_run::dav_locks_gone(const std::string& bucket, const std::string& path, bool tree,
+                                 std::function<void()> then)
+{
+    // Only a lock this shard knows can be there to drop, since every shard holds the same table.
+    if (m_locks.size() == 0)
+    {
+        then();
+        return;
+    }
+    bytes::writer w;
+    w.bytes(bucket);
+    w.bytes(path);
+    w.flag(tree);
+    lock_op("X" + w.take(), [then = std::move(then)](fs::fs_err, fs::lock_entry) { then(); });
+}
+
+std::string storage_run::dav_lockdiscovery(const std::string& bucket, const std::string& path)
+{
+    std::string x = "<D:lockdiscovery>";
+    for (const fs::lock_entry& e : m_locks.locks_on(bucket, path, static_cast<int64_t>(m_store.now_ms())))
+        x += activelock(e);
+    x += "</D:lockdiscovery><D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype>"
+         "<D:write/></D:locktype></D:lockentry><D:lockentry><D:lockscope><D:shared/></D:lockscope><D:locktype>"
+         "<D:write/></D:locktype></D:lockentry></D:supportedlock>";
+    return x;
+}
+
+void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
+{
+    s3_request& r = c->req;
+    if (bucket.empty())
+    {
+        app_reply(c, 403, "The drive's root is not locked; a bucket or a file in it is.\n");
+        return;
+    }
+    if (!app_allowed(c, "PUT", bucket, key))
+    {
+        app_reply(c, 403, "Access denied.\n");
+        return;
+    }
+    const uint32_t timeout = timeout_of(r.header("timeout"));
+    std::weak_ptr<conn> weak = c;
+    const auto answer = [this, weak](int status, const fs::lock_entry& e)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        response resp;
+        resp.status = status;
+        resp.headers.emplace_back("Lock-Token", "<" + e.token + ">");
+        resp.headers.emplace_back("Content-Type", "application/xml; charset=utf-8");
+        resp.body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>" +
+                    activelock(e) + "</D:lockdiscovery></D:prop>";
+        send_response(cc, std::move(resp));
+    };
+    const auto failed = [this, weak](fs::fs_err s)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (s == fs::fs_err::lock_conflict)
+            app_reply(cc, 423, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock/>"
+                      "</D:error>", "application/xml; charset=utf-8");
+        else
+            app_reply(cc, fs::http_status(s), std::string("Not locked: ") + fs::name_of(s) + ".\n");
+    };
+    // No body is a refresh of the lock the If header names.
+    if (r.body.empty())
+    {
+        const fs::if_header h = fs::parse_if(r.header("if"));
+        const std::vector<std::string> tokens = h.ok ? fs::submitted_tokens(h) : std::vector<std::string>{};
+        if (tokens.size() != 1)
+        {
+            app_reply(c, 400, "A LOCK without a body refreshes the one lock its If header names.\n");
+            return;
+        }
+        bytes::writer w;
+        w.bytes(tokens[0]);
+        w.bytes(lock_principal(*c));
+        w.u32(timeout);
+        lock_op("R" + w.take(), [answer, failed](fs::fs_err s, fs::lock_entry e)
+        {
+            if (s == fs::fs_err::ok)
+                answer(200, e);
+            else
+                failed(s);
+        });
+        return;
+    }
+    xml::node doc;
+    const xml::node* info = xml::reader(r.body).document(doc) && doc.name == "lockinfo" && doc.ns == ns_dav ? &doc : nullptr;
+    const xml::node* scope = info ? info->child("lockscope", ns_dav) : nullptr;
+    const xml::node* type = info ? info->child("locktype", ns_dav) : nullptr;
+    if (!scope || !type || !type->child("write", ns_dav) ||
+        (!scope->child("exclusive", ns_dav) && !scope->child("shared", ns_dav)))
+    {
+        app_reply(c, 400, "A LOCK's body is a lockinfo of a write lock, exclusive or shared.\n");
+        return;
+    }
+    const std::string_view depth = r.header("depth");
+    if (!depth.empty() && depth != "0" && depth != "infinity" && depth != "Infinity")
+    {
+        app_reply(c, 400, "A lock's Depth is 0 or infinity.\n");
+        return;
+    }
+    const bool shared = scope->child("shared", ns_dav) != nullptr;
+    std::string owner = lock_owner_xml(info->child("owner", ns_dav));
+    // What the path is decides what the lock covers: a folder's to the bottom unless Depth says 0, and an unmapped name
+    // is made an empty file, as RFC 4918 9.10.4 has it.
+    const auto take = [this, weak, bucket, timeout, shared, depth = std::string(depth), owner, answer, failed](
+                          std::string root, bool folder, bool make)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        bytes::writer w;
+        w.bytes(bucket);
+        w.bytes(root);
+        w.flag(folder && depth != "0");
+        w.u8(shared ? 1 : 0);
+        w.u32(timeout);
+        w.bytes(owner);
+        w.bytes(lock_principal(*cc));
+        lock_op("L" + w.take(), [this, bucket, root, make, answer, failed](fs::fs_err s, fs::lock_entry e)
+        {
+            if (s != fs::fs_err::ok)
+            {
+                failed(s);
+                return;
+            }
+            if (!make)
+            {
+                answer(200, e);
+                return;
+            }
+            s3_error err;
+            auto put = put_whole(bucket, root, object_meta{}, std::string{}, [answer, e](st ps, const put_result*)
+            {
+                answer(ps == st::ok ? 201 : 500, e);
+            }, err);
+            if (!put)
+                answer(500, e);
+        });
+    };
+    if (key.empty() || key.back() == '/')
+    {
+        take(key, true, false);
+        return;
+    }
+    m_store.stat_object(bucket, key, [this, weak, bucket, key, take](st s, const object_meta&)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (s == st::ok)
+        {
+            take(key, false, false);
+            return;
+        }
+        list_query q;
+        q.prefix   = key + "/";
+        q.max_keys = 1;
+        m_node.list(bucket, q, [weak, key, take](st s2, list_page p)
+        {
+            auto c2 = weak.lock();
+            if (!c2 || c2->dead)
+                return;
+            const bool folder = s2 == st::ok && (!p.objects.empty() || !p.prefixes.empty());
+            take(folder ? key + "/" : key, folder, !folder);
+        });
+    });
+}
+
+void storage_run::dav_unlock(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
+{
+    std::string_view t = c->req.header("lock-token");
+    if (t.size() >= 2 && t.front() == '<' && t.back() == '>')
+        t = t.substr(1, t.size() - 2);
+    if (t.empty())
+    {
+        app_reply(c, 400, "UNLOCK names its lock in a Lock-Token header.\n");
+        return;
+    }
+    // A folder named without its slash is unlocked by the lock it is under all the same.
+    std::string path = std::move(key);
+    if (!path.empty() && path.back() != '/' && !m_locks.covers(t, bucket, path, static_cast<int64_t>(m_store.now_ms())) &&
+        m_locks.covers(t, bucket, path + "/", static_cast<int64_t>(m_store.now_ms())))
+        path += '/';
+    bytes::writer w;
+    w.bytes(bucket);
+    w.bytes(path);
+    w.bytes(t);
+    w.bytes(lock_principal(*c));
+    std::weak_ptr<conn> weak = c;
+    lock_op("U" + w.take(), [this, weak](fs::fs_err s, fs::lock_entry)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (s == fs::fs_err::ok)
+            app_reply(cc, 204);
+        else if (s == fs::fs_err::conflict)
+            app_reply(cc, 409, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:lock-token-matches-request-uri/>"
+                      "</D:error>", "application/xml; charset=utf-8");
+        else
+            app_reply(cc, fs::http_status(s), std::string("Not unlocked: ") + fs::name_of(s) + ".\n");
+    });
+}
+
+}   // namespace socketley::storage
