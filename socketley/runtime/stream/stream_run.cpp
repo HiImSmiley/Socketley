@@ -28,6 +28,7 @@
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/util/wall_clock.h"
 
 namespace socketley::stream
@@ -82,6 +83,8 @@ stream_run::~stream_run()
 bool stream_run::start(std::string& why)
 {
     m_shard = m_owner.get_shard_index();
+    if (const char* lose = socketley::settings::text("SOCKETLEY_STREAM_LOSE_ANSWERS"))
+        m_lose_prefix = lose;
     m_shards = std::max<uint32_t>(1, m_owner.get_shards());
     m_port = m_owner.effective_port();
     m_state_dir = stream_state_dir(m_owner.get_name());

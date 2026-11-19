@@ -178,6 +178,8 @@ inline constexpr setting table[] = {
      "an event of a key with this prefix kills the worker"},
     {"SOCKETLEY_STORAGE_HOLD_CONFIRM", kind::text, audience::test, 0, 0, "none",
      "a change of a key with this prefix is never confirmed"},
+    {"SOCKETLEY_STREAM_LOSE_ANSWERS", kind::text, audience::test, 0, 0, "none",
+     "every second answer to a produce to a topic with this prefix is not sent and the connection closed"},
     {"SOCKETLEY_STORAGE_DOC_FAULT", kind::text, audience::test, 0, 0, "none",
      "a directory of files that stop a shard at a phase of a document change"},
     {"SOCKETLEY_STORAGE_PART_LIST_MAX", kind::number, audience::test, 0, no_max, "4096",

@@ -25882,6 +25882,16 @@ the events. Unset by default.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_STREAM_LOSE_ANSWERS
+A test hook that makes a stream drop every second answer to a produce to a topic
+whose name begins with this string.
+The batches are written and durable, but the answer is not sent and the
+connection is closed, so the client sends the same batches again. A test can
+then show that an idempotent producer's retry is not written twice. Unset by
+default.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_STORAGE_PART_LIST_MAX
 A test hook that limits how many bytes a multipart object's part lists may take
 in its header.

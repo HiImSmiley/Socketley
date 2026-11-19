@@ -336,6 +336,9 @@ private:
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     socketley::failure_bar m_misses{10, std::chrono::minutes(5)};
     int64_t m_last_second_ms{0};
+    // SOCKETLEY_STREAM_LOSE_ANSWERS, and the answers to its topics counted against it.
+    std::string m_lose_prefix;
+    uint64_t m_produce_answers{0};
     bool m_tick_armed{false};
     int64_t m_last_retain_ms{0};
 

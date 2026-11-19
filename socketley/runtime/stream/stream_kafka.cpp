@@ -589,6 +589,12 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     auto cc = op->conn.lock();
                     if (!cc || cc->dead || op->version < 0)
                         return;
+                    // A test's lost answer: the batches are durable, the client never hears so and sends them again.
+                    if (!m_lose_prefix.empty() && topic.starts_with(m_lose_prefix) && ++m_produce_answers % 2 == 0)
+                    {
+                        server_of(cc)->close_conn(cc);
+                        return;
+                    }
                     respond(cc, 0, op->version, op->correlation, op->resp);
                     finish(cc);
                 });
