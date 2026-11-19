@@ -15740,7 +15740,19 @@ or
 a query from a client they name for a name outside the runtime's zones is
 resolved: from the cache, else from a forwarder, else from the root down. The
 runtime's own zones are answered first, to anyone, and never from or into the
-cache. A runtime that serves zones and resolves too is refused on a public
+cache.
+.B edit
+changes
+.BR \-\-recursion ,
+.BR \-\-forward ,
+the lists,
+.BR \-\-block\-answer ,
+.B \-\-maxmemory
+and the log flags of a stopped runtime, or of a running one with
+.BR \-\-restart ;
+a list's file may be edited at any time (see
+.BR \-\-blocklist ).
+A runtime that serves zones and resolves too is refused on a public
 address, since one rule wrong opens the resolver to the world; there, make one
 runtime for the zones and another, with
 .B \-\-bind

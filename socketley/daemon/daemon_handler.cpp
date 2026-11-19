@@ -5182,17 +5182,39 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     // `import` rather than reading as a typo.
                     result = -1;
                     break;
-                case runtime_storage:
                 case runtime_dns:
+                {
+                    // A resolver's own flags, read when it starts as a tunnel's are; the zones' flags by `import`.
+                    static constexpr uint32_t resolver_flags[] = {
+                        fnv1a("--recursion"), fnv1a("--forward"), fnv1a("--blocklist"), fnv1a("--allowlist"),
+                        fnv1a("--block-answer"), fnv1a("--maxmemory"), fnv1a("--logs"), fnv1a("--no-logs"),
+                        fnv1a("--logs-keep")};
+                    if (std::find(std::begin(resolver_flags), std::end(resolver_flags), pa.hashes[i]) ==
+                        std::end(resolver_flags))
+                    {
+                        result = -1;
+                        break;
+                    }
+                    if (is_running)
+                    {
+                        restore_edit();
+                        std::cout << pa.args[i] << " changes a resolver when it starts: socketley edit " << name
+                                  << " " << pa.args[i] << " ... --restart\n";
+                        return 1;
+                    }
+                    result = parse_dns_flags(static_cast<dns_instance*>(instance), pa, i, name);
+                    break;
+                }
+                case runtime_storage:
                 case runtime_sync:
                 case runtime_idp:
                 case runtime_db:
                 case runtime_mqtt:
                 case runtime_mail:
                 case runtime_mcp:
-                    // A storage, DNS, sync, idp, db, mqtt, mail or mcp
-                    // runtime's own settings are applied by `import`, as a
-                    // cache's are.
+                    // A storage, sync, idp, db, mqtt, mail or mcp runtime's own
+                    // settings, and a DNS runtime's zones, are applied by
+                    // `import`, as a cache's are.
                     result = -1;
                     break;
                 case runtime_tunnel:
