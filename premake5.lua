@@ -1541,6 +1541,41 @@ project "fuzz_smb_server"
 
     fuzz_target_settings()
 
+project "fuzz_ntlmssp"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_ntlmssp.cpp",
+        "socketley/shared/crypto/ntlm.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
+project "fuzz_spnego"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_spnego.cpp",
+        "socketley/shared/crypto/spnego.cpp",
+        "socketley/shared/util/der.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_decoders"
     kind "ConsoleApp"
     language "C++"
