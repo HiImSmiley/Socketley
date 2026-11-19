@@ -549,7 +549,7 @@ void storage_run::dav_put(const std::shared_ptr<conn>& c, std::string bucket, st
                 return;
             const bool keep2 = cc->req.keep_alive;
             cc->req.keep_alive = false;
-            if (s != st::ok && !dav_may_change(cc, bucket, key, false, true))
+            if (s != st::ok && !dav_may_change(cc, bucket, key, false, true, false))
                 return;
             cc->req.keep_alive = keep2;
             dav_put_now(cc, bucket, key);
@@ -743,8 +743,8 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                     return;
                 }
                 // What goes from the source and what comes to the Destination are each changed, all under them.
-                if ((method != "COPY" && !dav_may_change(cc, b, prefix, true, true)) ||
-                    (method != "DELETE" && !dav_may_change(cc, dst_b, dst_k, true, true)))
+                if ((method == "COPY" ? !dav_if_holds(cc, b, prefix) : !dav_may_change(cc, b, prefix, true, true)) ||
+                    (method != "DELETE" && !dav_may_change(cc, dst_b, dst_k, true, true, false)))
                     return;
                 if (prefix.empty() && method == "DELETE")
                 {
@@ -836,7 +836,8 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 app_reply(cc, 403, "Access denied.\n");
                 return;
             }
-            if ((move && !dav_may_change(cc, b, k, false, true)) || !dav_may_change(cc, dst_b, dst_k, false, true))
+            if ((move ? !dav_may_change(cc, b, k, false, true) : !dav_if_holds(cc, b, k)) ||
+                !dav_may_change(cc, dst_b, dst_k, false, true, false))
                 return;
             if (move && dst_b == b)
                 dav_rename(cc, std::move(b), std::move(k), std::move(dst_k));

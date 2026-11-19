@@ -230,7 +230,7 @@ void bucket_config(std::string_view in, bool replication)
                "a bucket configuration took more than a second to read");
 }
 
-void object_header(std::string_view in)
+void header_case(std::string_view in)
 {
     const decoded_header d = decode_object_header(in);
     if (d.status != header_status::ok)
@@ -264,7 +264,7 @@ void object_header(std::string_view in)
     }
 }
 
-void journal_record(std::string_view in)
+void journal_case(std::string_view in)
 {
     const decoded_record d = decode_journal_record(in);
     FUZZ_CHECK(d.consumed <= in.size(), "a record took more bytes than it was given");
@@ -289,7 +289,7 @@ void journal_record(std::string_view in)
                e.rec.key == d.rec.key && encode(e.rec) == out, "a journal record did not encode back to itself");
 }
 
-void if_header(std::string_view in)
+void if_case(std::string_view in)
 {
     const socketley::fs::if_header h = socketley::fs::parse_if(in);
     if (!h.ok)
@@ -304,7 +304,7 @@ void if_header(std::string_view in)
     FUZZ_CHECK(socketley::fs::submitted_tokens(h).size() <= conditions, "an If header gave more tokens than conditions");
 }
 
-void lock_entry(std::string_view in)
+void lock_case(std::string_view in)
 {
     socketley::fs::lock_entry e;
     if (!socketley::fs::decode_lock(in, e))
@@ -334,17 +334,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (data[0] >= 0xF2 && data[0] < 0xF4)
     {
         if (data[0] == 0xF2)
-            if_header(in);
+            if_case(in);
         else
-            lock_entry(in);
+            lock_case(in);
         return 0;
     }
     if (data[0] >= 0xF4)
     {
         if (data[0] < 0xF6)
-            object_header(in);
+            header_case(in);
         else
-            journal_record(in);
+            journal_case(in);
         return 0;
     }
     switch (data[0] % 6)

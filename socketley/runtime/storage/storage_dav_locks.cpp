@@ -7,7 +7,7 @@
 #include "storage_dav.h"
 
 #include "s3_xml.h"
-#include "../../shared/http/url.h"
+#include "s3_names.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/xml_doc.h"
 
@@ -312,57 +312,63 @@ void storage_run::lock_op(std::string body, std::function<void(fs::fs_err, fs::l
     });
 }
 
-bool storage_run::dav_may_change(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path,
-                                 bool tree, bool binding)
+bool storage_run::dav_if_holds(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path)
 {
-    const int64_t now = static_cast<int64_t>(m_store.now_ms());
-    std::vector<std::string> tokens;
-    if (const std::string_view ih = c->req.header("if"); !ih.empty())
+    const std::string_view ih = c->req.header("if");
+    if (ih.empty())
+        return true;
+    const fs::if_header h = fs::parse_if(ih);
+    if (!h.ok)
     {
-        const fs::if_header h = fs::parse_if(ih);
-        if (!h.ok)
-        {
-            app_reply(c, 400, "The If header does not parse.\n");
-            return false;
-        }
-        // The header holds when one of its lists does: each token a live lock of its resource, each ETag its ETag.
-        bool holds = false;
-        for (const fs::if_list& l : h.lists)
-        {
-            std::string b = bucket, k = path;
-            if (!l.resource.empty())
-            {
-                const size_t at = l.resource.find("/~dav/");
-                std::string decoded;
-                if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
-                    continue;
-                split_dav(decoded, b, k);
-            }
-            bool all = true;
-            for (const fs::if_condition& cond : l.conditions)
-            {
-                bool yes;
-                if (cond.etag)
-                {
-                    const object_meta* m = m_store.owns(b, k) ? m_store.find(b, k) : nullptr;
-                    // Another shard's key is taken at its word, since its ETag is not here to compare.
-                    yes = m ? cond.value == "\"" + m->etag() + "\"" : !m_store.owns(b, k);
-                }
-                else
-                    yes = m_locks.covers(cond.value, b, k, now);
-                all = all && yes != cond.negated;
-            }
-            holds = holds || all;
-        }
-        if (!holds)
-        {
-            app_reply(c, 412, "The If header does not hold.\n");
-            return false;
-        }
-        tokens = fs::submitted_tokens(h);
+        app_reply(c, 400, "The If header does not parse.\n");
+        return false;
     }
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    // The header holds when one of its lists does: each token a live lock of its resource, each ETag its ETag.
+    for (const fs::if_list& l : h.lists)
+    {
+        std::string b = bucket, k = path;
+        if (!l.resource.empty())
+        {
+            const size_t at = l.resource.find("/~dav/");
+            std::string decoded;
+            if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
+                continue;
+            split_dav(decoded, b, k);
+        }
+        bool all = true;
+        for (const fs::if_condition& cond : l.conditions)
+        {
+            bool yes;
+            if (cond.etag)
+            {
+                const object_meta* m = m_store.owns(b, k) ? m_store.find(b, k) : nullptr;
+                // Another shard's key is taken at its word, since its ETag is not here to compare.
+                yes = m ? cond.value == "\"" + m->etag() + "\"" : !m_store.owns(b, k);
+            }
+            else
+                yes = m_locks.covers(cond.value, b, k, now);
+            all = all && yes != cond.negated;
+        }
+        if (all)
+            return true;
+    }
+    app_reply(c, 412, "The If header does not hold.\n");
+    return false;
+}
+
+bool storage_run::dav_may_change(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path,
+                                 bool tree, bool binding, bool request_uri)
+{
+    if (request_uri && !dav_if_holds(c, bucket, path))
+        return false;
+    if (m_locks.size() == 0)
+        return true;
+    const fs::if_header h = fs::parse_if(c->req.header("if"));
+    const std::vector<std::string> tokens = h.ok ? fs::submitted_tokens(h) : std::vector<std::string>{};
     std::string in_the_way;
-    if (m_locks.may_change(bucket, path, tree, binding, tokens, lock_principal(*c), now, &in_the_way) == fs::fs_err::ok)
+    if (m_locks.may_change(bucket, path, tree, binding, tokens, lock_principal(*c),
+                           static_cast<int64_t>(m_store.now_ms()), &in_the_way) == fs::fs_err::ok)
         return true;
     std::string x = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted><D:href>";
     xml_escape_to(x, dav_href(bucket, in_the_way));
@@ -438,7 +444,7 @@ void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, s
             app_reply(cc, fs::http_status(s), std::string("Not locked: ") + fs::name_of(s) + ".\n");
     };
     // No body is a refresh of the lock the If header names.
-    if (r.body.empty())
+    if (c->body.empty())
     {
         const fs::if_header h = fs::parse_if(r.header("if"));
         const std::vector<std::string> tokens = h.ok ? fs::submitted_tokens(h) : std::vector<std::string>{};
@@ -461,7 +467,7 @@ void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, s
         return;
     }
     xml::node doc;
-    const xml::node* info = xml::reader(r.body).document(doc) && doc.name == "lockinfo" && doc.ns == ns_dav ? &doc : nullptr;
+    const xml::node* info = xml::reader(c->body).document(doc) && doc.name == "lockinfo" && doc.ns == ns_dav ? &doc : nullptr;
     const xml::node* scope = info ? info->child("lockscope", ns_dav) : nullptr;
     const xml::node* type = info ? info->child("locktype", ns_dav) : nullptr;
     if (!scope || !type || !type->child("write", ns_dav) ||

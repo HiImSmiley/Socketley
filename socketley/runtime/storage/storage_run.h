@@ -1030,9 +1030,12 @@ public:
     void dav_put(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     void dav_put_now(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     // The drive's locks, in storage_dav_locks.cpp. Whether the request may change `path` (with `tree`, all under a
-    // folder; with `binding`, its name in its folder) by its If header and the locks; false after answering it.
+    // folder; with `binding`, its name in its folder) by its If header and the locks; false after answering it. The If
+    // header is judged where `path` is the request's own (RFC 4918 10.4.1); a Destination only gives its tokens.
     bool dav_may_change(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path, bool tree,
-                        bool binding);
+                        bool binding, bool request_uri = true);
+    // Whether the request's If header holds, `path` being its own resource; false after answering 400 or 412.
+    bool dav_if_holds(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& path);
     void dav_lock(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     void dav_unlock(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     // The locks rooted at `path`, or under it with `tree`, go with what was removed or moved there; `then` once every
