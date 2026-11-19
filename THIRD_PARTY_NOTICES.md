@@ -73,6 +73,15 @@ lets this project be Apache-2.0.  The GPL-2.0 text is kept at
 `thirdparty/liburing/COPYING`, so the other arm of the choice is documented —
 not because Socketley exercises it.
 
+## Copied into the source tree
+
+| Component | Version | Licence | Where | Upstream |
+|---|---|---|---|---|
+| **Apache Kafka message specifications** | 4.4.0 | Apache-2.0 | `socketley/runtime/stream/kafka/spec/*.json`, and `kafka_messages.{h,cpp}` generated from them by `scripts/kafka_codegen.py` | https://github.com/apache/kafka (`clients/src/main/resources/common/message/`) |
+
+The stream runtime's Kafka codecs are generated from Kafka's own description of every request and response, which is
+the same licence as Socketley's; the files keep their header naming the Apache Software Foundation.
+
 ## Linked dynamically, not redistributed
 
 Resolved from the host at build and run time, and declared as package
