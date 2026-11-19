@@ -24,7 +24,9 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/runtime/stats_text.h"
+#include "../../shared/crypto/password_hash.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/random_id.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -122,6 +124,20 @@ bool stream_run::start(std::string& why)
     if (!open_partitions(why) || !open_offsets(why))
         return false;
 
+    if (!m_owner.get_users().empty())
+    {
+        load_users(true);
+        if (m_users_stamp.empty())
+        {
+            why = "--users " + std::string(m_owner.get_users()) + " could not be read";
+            return false;
+        }
+        m_stand_in_hash = socketley::crypto::password_hash(socketley::random_b64url(18));
+        m_stand_in_secret = socketley::random_b64url(32);
+        if (!m_pool.attach(m_io))
+            m_pool.stop();
+    }
+
     std::string pid_text;
     const std::string pid_path = m_state_dir + "/meta/producer-ids." + std::to_string(m_shard);
     if (socketley::read_file(pid_path, pid_text))
@@ -149,6 +165,8 @@ void stream_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    *m_alive = false;
+    m_pool.retire(m_loop);
     m_boot.stop();
     if (m_own)
         m_own->stop();
@@ -239,6 +257,24 @@ void stream_run::tick()
     const int64_t now = wall::now_ms_coarse();
     m_groups.tick(now);
     std::erase_if(m_parked, [](const std::shared_ptr<fetch_wait>& w) { return w->done; });
+    if (now - m_last_second_ms >= 1000)
+    {
+        m_last_second_ms = now;
+        if (!m_owner.get_users().empty())
+            load_users(false);
+        // A client that has not signed in within ten seconds of connecting is let go.
+        std::vector<std::shared_ptr<socketley::http::server_conn>> late;
+        const auto pick = [&](const std::shared_ptr<socketley::http::server_conn>& sc) {
+            const auto& kc = static_cast<const kconn&>(*sc);
+            if (!kc.authed && now - kc.opened_ms > 10000)
+                late.push_back(sc);
+        };
+        m_boot.for_each(pick);
+        if (m_own)
+            m_own->for_each(pick);
+        for (const auto& sc : late)
+            server_of(std::static_pointer_cast<kconn>(sc))->close_conn(sc);
+    }
     uint64_t total = 0;
     for (const auto& [name, parts] : m_parts)
         for (const auto& p : parts)
@@ -274,6 +310,8 @@ void stream_run::accepted(const std::shared_ptr<socketley::http::server_conn>& s
     c->authed = m_owner.get_anonymous();
     if (c->authed)
         c->principal = "User:ANONYMOUS";
+    c->loopback = c->peer.ss_family == AF_INET &&
+                  (ntohl(reinterpret_cast<const sockaddr_in*>(&c->peer)->sin_addr.s_addr) >> 24) == 127;
     sockaddr_storage local{};
     socklen_t len = sizeof local;
     if (::getsockname(c->fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.ss_family == AF_INET)
@@ -778,6 +816,44 @@ int64_t stream_run::next_producer_id()
             return -1;
     }
     return (static_cast<int64_t>(m_shard) << 40) + m_pid_next++;
+}
+
+// ─── accounts ───────────────────────────────────────────────────────────────
+
+void stream_run::load_users(bool first)
+{
+    const std::string path(m_owner.get_users());
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+    {
+        if (first)
+            LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": --users " + path + ": " + std::strerror(errno)).c_str());
+        return;
+    }
+    const std::string stamp = std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+                              std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+    if (stamp == m_users_stamp)
+        return;
+    std::string text, why;
+    socketley::user_table fresh;
+    if (!socketley::read_file(path, text) || !fresh.parse(text, why))
+    {
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": --users " + path + ": " +
+                  (why.empty() ? std::string("unreadable") : why) + "; the accounts it had are kept").c_str());
+        if (!first)
+            m_users_stamp = stamp;
+        return;
+    }
+    m_users = std::move(fresh);
+    m_users_stamp = stamp;
+}
+
+void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)
+{
+    c->authed = true;
+    c->principal = "User:" + user;
+    c->sasl = 0;
+    c->scram.reset();
 }
 
 // ─── the channel ────────────────────────────────────────────────────────────

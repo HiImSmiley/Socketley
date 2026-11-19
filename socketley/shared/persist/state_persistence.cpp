@@ -1003,6 +1003,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
         {
             auto* sm = static_cast<const stream_instance*>(instance);
             cfg.stream_anonymous = sm->get_anonymous();
+            cfg.stream_users = std::string(sm->get_users());
             cfg.stream_dir = std::string(sm->get_dir());
             cfg.stream_keep_forever = sm->get_keep_ms() < 0;
             cfg.stream_keep_secs = sm->get_keep_ms() < 0 ? 0 : static_cast<uint64_t>(sm->get_keep_ms() / 1000);
@@ -1591,6 +1592,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         case runtime_stream:
             if (cfg.stream_anonymous)
                 append_bool_field("anonymous", true);
+            if (!cfg.stream_users.empty())
+                append_str_field("users", cfg.stream_users);
             if (!cfg.stream_dir.empty())
                 append_str_field("dir", cfg.stream_dir);
             if (cfg.stream_keep_forever)
@@ -2051,6 +2054,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");
+            cfg.stream_users = json_get_string(d, "users");
             cfg.stream_dir = json_get_string(d, "dir");
             cfg.stream_keep_forever = json_get_bool(d, "keep_forever");
             cfg.stream_keep_secs = json_get_size(d, "keep", 7ull * 86400);

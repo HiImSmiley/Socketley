@@ -201,7 +201,8 @@ constexpr row rows[] = {
     {"--idp-audience", "X", "list", "Token clients", "The idp's clients whose own access tokens it takes as well.", "MCP", {}, "socketley"},
 
     // ── stream ──────────────────────────────────────────────────────────────
-    {"--anonymous", "L", "switch", "Anonymous", "Any client that reaches the port produces and consumes; required until accounts are given.", "Stream"},
+    {"--users", "L", "path", "Users", "The accounts SASL signs in: socketley mqtt-passwd lines, whose SCRAM fields SCRAM-SHA-256 and -512 check.", "Stream", {}, "/etc/socketley/stream.users"},
+    {"--anonymous", "L", "switch", "Anonymous", "Any client that reaches the port produces and consumes, without signing in.", "Stream"},
     {"--dir", "L", "path", "Directory", "Where the logs are kept; <state>/stream/<name>/data unless given.", "Stream", {}, "/var/lib/socketley/stream/events"},
     {"--keep", "L", "duration", "Keep", "How long a topic that says nothing keeps its records, or forever; 7d unless given.", "Stream", {}, "30d"},
     {"--partitions", "L", "int", "Partitions", "Partitions of a topic made without saying how many.", "Stream", {}, "6"},

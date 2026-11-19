@@ -2279,6 +2279,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
         case fnv1a("--anonymous"):
             sm->set_anonymous(true);
             return 0;
+        // Accounts with a password, the lines mqtt and mail read, whose SCRAM fields SASL signs in with.
+        case fnv1a("--users"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--users requires the absolute path of a file socketley mqtt-passwd writes\n";
+                return 1;
+            }
+            sm->set_users(pa.args[++i]);
+            return 0;
         // Where the logs are kept, as storage keeps its buckets under --dir.
         case fnv1a("--dir"):
             if (next.empty() || next.front() != '/')

@@ -18,7 +18,11 @@
 #include "stream_groups.h"
 #include "stream_topics.h"
 #include "kafka/kafka_messages.h"
+#include "../../shared/crypto/password_file.h"
+#include "../../shared/crypto/sasl.h"
 #include "../../shared/http/conn_server.h"
+#include "../../shared/loop/hash_pool.h"
+#include "../../shared/net/failure_bar.h"
 #include "../../shared/ipc/request_channel.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
@@ -81,6 +85,11 @@ struct kconn : socketley::http::server_conn
     bool pumping{false};
     // A request a sibling shard passed on, answered into `out` and not to a socket.
     bool forwarded{false};
+    // The SASL mechanism SaslHandshake agreed (0 none, 1 PLAIN, 2 SCRAM-SHA-256, 3 SCRAM-SHA-512), and its exchange.
+    uint8_t sasl{0};
+    std::unique_ptr<socketley::sasl::scram_server> scram;
+    // The peer is this machine, where PLAIN on a port without TLS gives the password to nobody else.
+    bool loopback{false};
 };
 
 struct fetch_wait
@@ -219,6 +228,9 @@ private:
     void persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done);
 
     int64_t next_producer_id();
+    // The --users file read again when it changed; a file that does not read keeps the accounts it had.
+    void load_users(bool first);
+    void sign_in(const std::shared_ptr<kconn>& c, std::string user);
     void tick();
     void arm_tick();
 
@@ -253,6 +265,15 @@ private:
     int64_t m_pid_next{0};
     int64_t m_pid_limit{0};
     bool m_stopped{false};
+    socketley::user_table m_users;
+    std::string m_users_stamp;
+    // A hash no password matches, checked for a name nobody has so it costs what a real one does.
+    std::string m_stand_in_hash;
+    std::string m_stand_in_secret;
+    socketley::hash_pool m_pool{1};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    socketley::failure_bar m_misses{10, std::chrono::minutes(5)};
+    int64_t m_last_second_ms{0};
     bool m_tick_armed{false};
     int64_t m_last_retain_ms{0};
 

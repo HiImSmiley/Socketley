@@ -7,12 +7,15 @@
 #include <tuple>
 
 #include <arpa/inet.h>
+#include <chrono>
 #include <sys/statvfs.h>
 
 #include "stream_command.h"
 #include "stream_instance.h"
 #include "kafka/kafka_errors.h"
+#include "../../shared/crypto/password_hash.h"
 #include "../../shared/ipc/shard_target.h"
+#include "../../shared/net/address_key.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -45,7 +48,7 @@ constexpr api_range served[] = {
     {14, 0, 5},   // SyncGroup
     {15, 0, 5},   // DescribeGroups
     {16, 0, 4},   // ListGroups
-    {17, 0, 1},   // SaslHandshake
+    {17, 1, 1},   // SaslHandshake, v1: the tokens go in SaslAuthenticate
     {18, 0, 4},   // ApiVersions
     {19, 2, 7},   // CreateTopics
     {20, 1, 6},   // DeleteTopics
@@ -1880,7 +1883,7 @@ bool stream_run::describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32
         return bad_request(c);
     k::DescribeAclsResponse resp;
     resp.error_code = err::security_disabled;
-    resp.error_message = "this stream takes every client that reaches it (--anonymous) and keeps no ACLs";
+    resp.error_message = "this stream keeps no ACLs: who signs in may do everything";
     resp.error_message_null = false;
     respond(c, 29, v, corr, resp);
     return true;
@@ -1892,7 +1895,25 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
     if (!q.decode(r, v))
         return bad_request(c);
     k::SaslHandshakeResponse resp;
-    resp.error_code = err::unsupported_sasl_mechanism;
+    // SCRAM gives no password away and is offered on any port; PLAIN sends it, so only from this machine.
+    const bool accounts = !m_owner.get_users().empty();
+    if (accounts)
+    {
+        resp.mechanisms.push_back("SCRAM-SHA-256");
+        resp.mechanisms.push_back("SCRAM-SHA-512");
+        if (c->loopback)
+            resp.mechanisms.push_back("PLAIN");
+    }
+    c->scram.reset();
+    c->sasl = 0;
+    if (accounts && q.mechanism == "SCRAM-SHA-256")
+        c->sasl = 2;
+    else if (accounts && q.mechanism == "SCRAM-SHA-512")
+        c->sasl = 3;
+    else if (accounts && q.mechanism == "PLAIN" && c->loopback)
+        c->sasl = 1;
+    else
+        resp.error_code = err::unsupported_sasl_mechanism;
     respond(c, 17, v, corr, resp);
     return true;
 }
@@ -1903,9 +1924,107 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
     if (!q.decode(r, v))
         return bad_request(c);
     k::SaslAuthenticateResponse resp;
-    resp.error_code = err::illegal_sasl_state;
-    resp.error_message = "no SASL mechanism was agreed";
-    resp.error_message_null = false;
+    resp.error_message_null = true;
+    const auto refuse = [&](int16_t e, std::string why) {
+        resp.error_code = e;
+        resp.error_message = why;
+        resp.error_message_null = false;
+        resp.auth_bytes = {};
+        c->sasl = 0;
+        c->scram.reset();
+        respond(c, 36, v, corr, resp);
+        return true;
+    };
+    if (c->sasl == 0)
+        return refuse(err::illegal_sasl_state, "SaslHandshake agreed no mechanism");
+    const std::string from = c->peer.ss_family == AF_INET || c->peer.ss_family == AF_INET6
+                                 ? socketley::address_key(peer_text(c->peer).substr(1))
+                                 : std::string();
+    const auto now = std::chrono::steady_clock::now();
+    if (const int64_t wait = from.empty() ? 0 : m_misses.barred_for(from, now); wait > 0)
+        return refuse(err::sasl_authentication_failed,
+                      "too many failed sign-ins from this address; again in " + std::to_string(wait) + "s");
+    const auto missed = [this, from] {
+        ++m_c.auth_failed;
+        if (!from.empty())
+            m_misses.missed(from, std::chrono::steady_clock::now());
+    };
+    if (c->sasl == 1)
+    {
+        socketley::sasl::plain_message m;
+        if (!socketley::sasl::parse_plain(q.auth_bytes, m))
+        {
+            missed();
+            return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
+        }
+        // scrypt costs tens of milliseconds, which the loop does not spend; a name nobody has costs the same.
+        const std::string* hash = m_users.hash_of(m.user);
+        auto matched = std::make_shared<bool>(false);
+        std::weak_ptr<kconn> weak = c;
+        const bool known = hash != nullptr;
+        const auto answer = [this, weak, v, corr, matched, known, user = m.user, missed] {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            k::SaslAuthenticateResponse out;
+            out.error_message_null = true;
+            if (*matched && known)
+                sign_in(cc, user);
+            else
+            {
+                missed();
+                cc->sasl = 0;
+                out.error_code = err::sasl_authentication_failed;
+                out.error_message = "Authentication failed: Invalid username or password";
+                out.error_message_null = false;
+            }
+            respond(cc, 36, v, corr, out);
+            finish(cc);
+        };
+        m_pool.submit(m_pool.next_lane(),
+                      [h = known ? *hash : m_stand_in_hash, pw = m.secret, matched] {
+                          *matched = socketley::crypto::password_matches(h, pw);
+                      },
+                      // After the turn, since a pool that runs work in line would answer before the request is held.
+                      [this, alive = m_alive, answer] {
+                          if (*alive)
+                              later(answer);
+                      });
+        return false;
+    }
+    const auto hash = c->sasl == 2 ? socketley::sasl::scram_hash::sha256 : socketley::sasl::scram_hash::sha512;
+    const char* mech = c->sasl == 2 ? "SCRAM-SHA-256" : "SCRAM-SHA-512";
+    std::string why;
+    if (!c->scram)
+    {
+        c->scram = std::make_unique<socketley::sasl::scram_server>(hash);
+        std::string user;
+        if (!c->scram->client_first(q.auth_bytes, user, why))
+        {
+            missed();
+            return refuse(err::sasl_authentication_failed, why);
+        }
+        socketley::sasl::scram_credential cred;
+        const std::string* text = m_users.scram_of(user, c->sasl == 3);
+        // A name nobody has, or one without the field, is given a stand-in, so the answer says nothing of who exists.
+        if (!text || !socketley::sasl::scram_parse(*text, cred))
+            cred = socketley::sasl::scram_server::stand_in(hash, m_stand_in_secret, user);
+        const std::string first = c->scram->server_first(cred);
+        resp.auth_bytes = first;
+        respond(c, 36, v, corr, resp);
+        return true;
+    }
+    std::string final_msg;
+    if (!c->scram->client_final(q.auth_bytes, final_msg, why))
+    {
+        missed();
+        return refuse(err::sasl_authentication_failed,
+                      std::string("Authentication failed during authentication due to invalid credentials with SASL "
+                                  "mechanism ") + mech);
+    }
+    const std::string user = c->scram->user();
+    resp.auth_bytes = final_msg;
+    sign_in(c, user);
     respond(c, 36, v, corr, resp);
     return true;
 }

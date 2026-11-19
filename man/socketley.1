@@ -20172,10 +20172,11 @@ spoken to with the Kafka protocol, so librdkafka and kcat, the Java client,
 franz\-go, kafka\-python and the tools built on them work unchanged.
 .PP
 .nf
-socketley create stream events \-p 9092 \-\-anonymous \-\-keep 30d \-s
+socketley mqtt\-passwd /etc/socketley/stream.users shop
+socketley create stream events \-p 9092 \-\-users /etc/socketley/stream.users \-\-keep 30d \-s
 socketley events topic create orders \-\-partitions 6 \-\-keep 1y
-echo '{"order":4711}' | kcat \-b localhost:9092 \-t orders \-k 4711 \-P
-kcat \-b localhost:9092 \-t orders \-C \-o beginning \-e
+echo '{"order":4711}' | kcat \-b localhost:9092 \-X security.protocol=SASL_PLAINTEXT \e
+    \-X sasl.mechanism=SCRAM\-SHA\-256 \-X sasl.username=shop \-X sasl.password=... \-t orders \-k 4711 \-P
 .fi
 .PP
 A partition is a directory of segment files in Kafka's own format
@@ -20249,9 +20250,26 @@ and every name starting with
 .B __
 are its own.
 .TP
+.BI "\-\-users " file
+The accounts a client signs in as with SASL, absolute: the file
+.B socketley mqtt\-passwd
+writes, whose lines carry the SCRAM credentials of each password beside its
+scrypt hash, so the same file serves an mqtt, a mail and a stream runtime.
+SCRAM\-SHA\-256 and SCRAM\-SHA\-512 are offered on every port, since they give
+no password away; PLAIN, which sends it, only to a client on this machine. A
+client has ten seconds from connecting to sign in, sends nothing but
+ApiVersions, SaslHandshake and SaslAuthenticate before it has, and an address
+that fails ten times within five minutes is refused until they have passed.
+The file is read again within a second of a change; one that does not read
+keeps the accounts it had.
+.TP
 .B \-\-anonymous
-Any client that reaches the port produces, consumes and administers. Required:
-a stream is never open by accident, and accounts for SASL are not taken yet.
+Any client that reaches the port produces, consumes and administers, without
+signing in. One of
+.B \-\-users
+and
+.B \-\-anonymous
+is required: a stream is never open by accident.
 .TP
 .BI "\-p " port
 The bootstrap port,

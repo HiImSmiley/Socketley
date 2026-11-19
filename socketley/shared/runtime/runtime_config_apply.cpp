@@ -307,6 +307,8 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
     };
     if (asked("anonymous", cfg.stream_anonymous))
         sm.set_anonymous(cfg.stream_anonymous);
+    if (asked("users", !cfg.stream_users.empty()))
+        sm.set_users(cfg.stream_users);
     if (asked("dir", !cfg.stream_dir.empty()))
         sm.set_dir(cfg.stream_dir);
     if (asked("keep_forever", cfg.stream_keep_forever) || asked("keep", cfg.stream_keep_secs != 7ull * 86400))

@@ -28,9 +28,11 @@ std::string stream_instance::config_refusal() const
         return "stream: --tls is refused: the stream terminates no TLS of its own yet\n";
     if (!get_lua_script_path().empty())
         return "stream: --lua is refused: the stream runs no script of its own\n";
-    if (!m_anonymous)
-        return "stream: who may connect is not said: give --anonymous, which lets any client that reaches the port "
-               "produce and consume\n";
+    if (!m_anonymous && m_users.empty())
+        return "stream: who may connect is not said: give --users with the accounts SASL signs in, or --anonymous, "
+               "which lets any client that reaches the port produce and consume\n";
+    if (!m_users.empty() && m_users.front() != '/')
+        return "stream: --users requires the absolute path of a file socketley mqtt-passwd writes\n";
     const uint32_t port = effective_port();
     if (get_shards() > 1 && port + get_shards() > 65535)
         return "stream: -p " + std::to_string(port) + " with --shards " + std::to_string(get_shards()) +
