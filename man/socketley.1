@@ -20485,6 +20485,10 @@ CRC does not hold.
 .TP
 .BI "socketley " stream " group show " group
 A group's members and its committed offsets with their lag.
+.TP
+.BI "socketley " stream " lag " \fR[\fIgroup\fR]
+Every group's committed offset of each partition, the partition's end and how
+far behind it is, the end asked of the shard that leads it.
 .PP
 A script of any runtime reaches a stream through
 .BR socketley.stream ,

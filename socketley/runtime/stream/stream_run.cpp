@@ -1120,6 +1120,34 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         }
         case verb::publish:
             return publish(ticket, payload);
+        case verb::lag:
+        {
+            std::string only;
+            if (!r.bytes(only, 255))
+                return answer("error: the command is cut off");
+            std::string out;
+            for (const auto& [id, g] : m_groups.all())
+            {
+                if (!only.empty() && id != only)
+                    continue;
+                for (const auto& [t, parts] : g->offsets)
+                    for (const auto& [pi, c] : parts)
+                    {
+                        const partition* p = local(t, pi);
+                        out += id + "\t" + t + "\t" + std::to_string(pi) + "\t" + std::to_string(c.offset) + "\t" +
+                               std::to_string(p ? p->log->high_watermark() : -1) + "\n";
+                    }
+            }
+            return answer(out);
+        }
+        case verb::end:
+        {
+            uint32_t part = 0;
+            if (!r.bytes(name, 255) || !r.u32(part))
+                return answer("error: the command is cut off");
+            const partition* p = local(name, static_cast<int32_t>(part));
+            return answer(p ? std::to_string(p->log->high_watermark()) : "error: not led here");
+        }
         case verb::consume:
         {
             uint32_t part = 0, count = 0;

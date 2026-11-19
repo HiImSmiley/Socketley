@@ -3959,6 +3959,60 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         conn->write_buf = all;
         return 0;
     }
+    if (verb == "lag" && pa.count <= 4)
+    {
+        // The committed offsets from every shard, each partition's end from the shard that leads it.
+        std::string out;
+        for (size_t s = 0; s < shards; ++s)
+        {
+            auto w = start(sm::verb::lag);
+            w.bytes(pa.count == 4 ? pa.args[3] : std::string_view());
+            if (!ask(s, w.take(), reply))
+                return 2;
+            for (size_t at = 0; at < reply.size();)
+            {
+                size_t nl = reply.find('\n', at);
+                if (nl == std::string::npos)
+                    nl = reply.size();
+                const std::string line = reply.substr(at, nl - at);
+                at = nl + 1;
+                std::vector<std::string> f;
+                for (size_t i = 0; i <= line.size();)
+                {
+                    const size_t tab = std::min(line.find('\t', i), line.size());
+                    f.push_back(line.substr(i, tab - i));
+                    i = tab + 1;
+                }
+                if (f.size() != 5)
+                    continue;
+                long long committed = std::atoll(f[3].c_str()), end = std::atoll(f[4].c_str());
+                if (end < 0)
+                {
+                    std::string where_reply, end_reply;
+                    auto where = start(sm::verb::where);
+                    where.bytes(f[1]);
+                    where.u32(static_cast<uint32_t>(std::atoi(f[2].c_str())));
+                    where.bytes("");
+                    where.flag(false);
+                    uint32_t part = 0, owner = 0;
+                    if (ask(0, where.take(), where_reply) &&
+                        std::sscanf(where_reply.c_str(), "%u %u", &part, &owner) == 2 && owner < shards)
+                    {
+                        auto e = start(sm::verb::end);
+                        e.bytes(f[1]);
+                        e.u32(part);
+                        if (ask(owner, e.take(), end_reply) && !end_reply.starts_with("error"))
+                            end = std::atoll(end_reply.c_str());
+                    }
+                }
+                out += f[0] + " " + f[1] + "/" + f[2] + " committed " + f[3] + " end " +
+                       (end < 0 ? std::string("?") : std::to_string(end)) + " lag " +
+                       (end < 0 ? std::string("?") : std::to_string(std::max(0LL, end - committed))) + "\n";
+            }
+        }
+        conn->write_buf = out;
+        return 0;
+    }
     if (verb == "group" && pa.count == 5 && pa.args[3] == "show")
     {
         for (size_t s = 0; s < shards; ++s)

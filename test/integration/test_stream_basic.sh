@@ -254,6 +254,8 @@ out=$("$BIN" events consume orders --partition 1 --from earliest --count 10 2>&1
 out=$("$BIN" events consume orders --partition 1 --format json --count 1 2>&1)
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["partition"]==1 and d["offset"]==0 and d["value"]=="woke"' "$out" \
     && ok || bad "consume --format json gives partition, offset and value" "$out"
+out=$("$BIN" events lag billing 2>&1)
+grep -q '^billing orders/0 committed 5 end 6 lag 1$' <<<"$out" && ok || bad "lag gives committed, end and lag" "$out"
 out=$("$BIN" events group show billing 2>&1)
 grep -q 'orders/0 committed 5' <<<"$out" && ok || bad "group show names the committed offset" "$out"
 "$BIN" events topic create cli-made --partitions 4 --keep 1y >/dev/null 2>&1 && ok || bad "topic create from the CLI" ""

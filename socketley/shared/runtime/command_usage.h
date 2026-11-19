@@ -78,7 +78,7 @@ inline constexpr std::string_view for_verb(std::string_view verb)
                "[--config <key>=<value>]... | topic show|delete <topic> | produce <topic> [--key <key>] [--partition <n>] "
                "[--header <key>=<value>]... <value> | consume <topic> [--partition <n>] "
                "[--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json] | groups | "
-               "group show <group>";
+               "group show <group> | lag [group]";
     if (verb == "stream-check") return "stream-check <stream>";
     if (verb == "cluster")
         return "cluster [ls|ps|group <name>|stats|watch|show <daemon>|raft-status|placement|"

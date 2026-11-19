@@ -26,6 +26,8 @@ enum class verb : uint8_t
     topics_changed = 10, // shard 0 to a sibling: read the topics file again
     kafka = 11,          // a sibling to shard 0: a Kafka request only it answers, as bytes -> the answer's bytes
     publish = 12,        // another runtime's record: topic, key, key null, value, "k=v" header lines -> "<p> <offset>"
+    lag = 13,            // group or "" -> "group\ttopic\tpartition\tcommitted\tend" lines, end -1 when led elsewhere
+    end = 14,            // topic, partition -> "<high watermark>"
 };
 
 inline std::string command(verb v)
