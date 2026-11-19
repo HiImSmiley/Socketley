@@ -10,6 +10,8 @@
 #include <unordered_map>
 
 #include "dns_zone.h"
+#include "../../shared/dns/canonical.h"
+#include "../../shared/dns/wire.h"
 #include "../../shared/util/transparent_string.h"
 
 typedef struct evp_pkey_st EVP_PKEY;
@@ -19,7 +21,7 @@ namespace socketley::dns
 
 namespace type_sec
 {
-inline constexpr uint16_t RRSIG = 46, NSEC = 47, DNSKEY = 48;
+inline constexpr uint16_t RRSIG = type::RRSIG, NSEC = type::NSEC, DNSKEY = type::DNSKEY;
 }
 
 // A zone is signed afresh each week, the same week on every shard, and a signature holds three weeks from its
@@ -53,14 +55,8 @@ struct signature_cache
 // one over the same bytes, and the cache left holding this signing's; false where a signature failed.
 bool sign_zone(zone& z, const zone_key& key, int64_t now_s, signature_cache* cache = nullptr);
 
-// RFC 4034 Appendix B.
-uint16_t key_tag(std::string_view dnskey_rdata);
-
 // The DS record of a zone's key as its parent publishes it, digest SHA-256, in presentation form.
 std::string ds_text(std::string_view origin, const zone_key& key);
-
-// Whether `a` sorts before `b` in DNSSEC's canonical order (RFC 4034 6.1); both lower-case wire form.
-bool canonical_less(std::string_view a, std::string_view b);
 
 // The owner of the NSEC whose span covers `name`, the last owner before it in the chain and the last of all for one
 // before the first; empty for an unsigned zone.

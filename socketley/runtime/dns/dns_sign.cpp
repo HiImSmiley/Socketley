@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "../../shared/dns/canonical.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/crypto/jws.h"
 #include "../../shared/util/transparent_string.h"
@@ -15,53 +16,6 @@ namespace socketley::dns
 
 namespace
 {
-
-// The labels of a wire name, the root left out, from the left.
-std::vector<std::string_view> labels_of(std::string_view name)
-{
-    std::vector<std::string_view> out;
-    for (size_t i = 0; i < name.size() && name[i];)
-    {
-        const size_t len = static_cast<uint8_t>(name[i]);
-        out.push_back(name.substr(i + 1, len));
-        i += 1 + len;
-    }
-    return out;
-}
-
-// RRSIG's Labels field: the owner's labels, a leading wildcard's not counted (RFC 4034 3.1.3).
-uint8_t label_count(std::string_view owner)
-{
-    auto l = labels_of(owner);
-    size_t n = l.size();
-    if (n && l[0] == "*")
-        --n;
-    return static_cast<uint8_t>(n);
-}
-
-// NSEC's type bitmap (RFC 4034 4.1.2): the types present, a window of 256 at a time.
-std::string type_bitmap(std::vector<uint16_t> types)
-{
-    std::sort(types.begin(), types.end());
-    types.erase(std::unique(types.begin(), types.end()), types.end());
-    std::string out;
-    for (size_t i = 0; i < types.size();)
-    {
-        const uint8_t window = static_cast<uint8_t>(types[i] >> 8);
-        uint8_t bits[32] = {};
-        size_t len = 0;
-        for (; i < types.size() && (types[i] >> 8) == window; ++i)
-        {
-            const uint8_t low = static_cast<uint8_t>(types[i] & 0xff);
-            bits[low / 8] = static_cast<uint8_t>(bits[low / 8] | (0x80 >> (low % 8)));
-            len = std::max<size_t>(len, low / 8 + 1);
-        }
-        out += static_cast<char>(window);
-        out += static_cast<char>(len);
-        out.append(reinterpret_cast<const char*>(bits), len);
-    }
-    return out;
-}
 
 // Whether `name` lies beneath a cut of `z`, where its records are glue and not the zone's own.
 bool occluded(const zone& z, std::string_view name)
@@ -82,25 +36,14 @@ bool sign_set(std::string_view owner, const rrset& s, std::string_view origin, c
     std::string rd;
     bytes::append_be16(rd, s.type);
     rd += static_cast<char>(13);
-    rd += static_cast<char>(label_count(owner));
+    rd += static_cast<char>(rrsig_labels(owner));
     bytes::append_be32(rd, s.ttl);
     bytes::append_be32(rd, expiration);
     bytes::append_be32(rd, inception);
     bytes::append_be16(rd, key.tag);
     rd.append(origin);
-    std::vector<std::string> sorted = s.rdata;
-    std::sort(sorted.begin(), sorted.end());
-    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-    std::string data = rd;
-    for (const auto& r : sorted)
-    {
-        data.append(owner);
-        bytes::append_be16(data, s.type);
-        bytes::append_be16(data, rclass::IN);
-        bytes::append_be32(data, s.ttl);
-        bytes::append_be16(data, static_cast<uint16_t>(r.size()));
-        data += r;
-    }
+    std::string data;
+    signed_data(rd, owner, s.type, rclass::IN, s.ttl, s.rdata, data);
     if (!cache)
     {
         const std::string sig = jws::es256(key.pkey.get(), data, jws::nonce_kind::derived);
@@ -128,28 +71,6 @@ bool sign_set(std::string_view owner, const rrset& s, std::string_view origin, c
 }
 
 }   // namespace
-
-uint16_t key_tag(std::string_view rd)
-{
-    uint32_t ac = 0;
-    for (size_t i = 0; i < rd.size(); ++i)
-        ac += (i & 1) ? static_cast<uint8_t>(rd[i]) : static_cast<uint32_t>(static_cast<uint8_t>(rd[i])) << 8;
-    ac += (ac >> 16) & 0xFFFF;
-    return static_cast<uint16_t>(ac & 0xFFFF);
-}
-
-bool canonical_less(std::string_view a, std::string_view b)
-{
-    const auto la = labels_of(a), lb = labels_of(b);
-    for (size_t i = 0; i < la.size() && i < lb.size(); ++i)
-    {
-        const std::string_view x = la[la.size() - 1 - i], y = lb[lb.size() - 1 - i];
-        if (x != y)
-            return std::lexicographical_compare(x.begin(), x.end(), y.begin(), y.end(),
-                                                [](char p, char q) { return static_cast<uint8_t>(p) < static_cast<uint8_t>(q); });
-    }
-    return la.size() < lb.size();
-}
 
 std::string_view covering(const zone& z, std::string_view name)
 {

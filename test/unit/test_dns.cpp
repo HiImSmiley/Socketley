@@ -694,6 +694,40 @@ TEST_CASE("DNSSEC: the key tag and DS of RFC 6605's example, and RFC 4034's cano
     }
 }
 
+TEST_CASE("DNSSEC: the type bitmap reads back what it was made of, and the signed data is canonical")
+{
+    // RFC 4034 4.3's example: A MX RRSIG NSEC TYPE1234.
+    const std::string bm = type_bitmap({type::MX, type::A, 1234, type::RRSIG, type::NSEC, type::A});
+    std::string expect("\x00\x06\x40\x01\x00\x00\x00\x03\x04\x1b", 10);
+    expect += std::string(26, '\0');
+    expect += '\x20';
+    CHECK(bm == expect);
+    for (uint16_t t : {type::A, type::MX, type::RRSIG, type::NSEC, uint16_t(1234)})
+    {
+        CAPTURE(t);
+        CHECK(bitmap_has(bm, t));
+    }
+    for (uint16_t t : {type::NS, type::AAAA, type::DS, uint16_t(1233), uint16_t(1235), uint16_t(65535)})
+    {
+        CAPTURE(t);
+        CHECK_FALSE(bitmap_has(bm, t));
+    }
+    // A window claiming more bytes than are there reads as nothing, not past the end.
+    CHECK_FALSE(bitmap_has(std::string("\x00\x20\x40", 3), type::A));
+    CHECK_FALSE(bitmap_has(std::string("\x00\x00", 2), type::A));
+
+    CHECK(rrsig_labels(wire("a.example.")) == 2);
+    CHECK(rrsig_labels(wire("*.a.example.")) == 2);
+    CHECK(rrsig_labels(std::string(1, '\0')) == 0);
+
+    // Duplicates dropped, records ordered by their data, each with the owner, type, class and TTL given.
+    std::string out;
+    signed_data("F", wire("x."), type::A, rclass::IN, 60, {std::string("\x02", 1), std::string("\x01", 1),
+                                                         std::string("\x02", 1)}, out);
+    CHECK(out == std::string("F\x01x\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x01\x01"
+                             "\x01x\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x01\x02", 1 + 2 * 14));
+}
+
 TEST_CASE("DNSSEC: a signed zone holds its key, a chain through its own names and a signature over each set")
 {
     zone_key key;

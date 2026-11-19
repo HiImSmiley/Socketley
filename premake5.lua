@@ -1821,7 +1821,7 @@ project "fuzz_dns"
         "socketley/shared/dns/wire.cpp",
         "socketley/runtime/dns/dns_zone.cpp",
         "socketley/runtime/dns/dns_answer.cpp",
-        "socketley/runtime/dns/dns_sign.cpp",
+        "socketley/runtime/dns/dns_sign.cpp", "socketley/shared/dns/canonical.cpp",
         "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp",
         "socketley/shared/net/dns_feed.cpp", "socketley/shared/persist/paths.cpp"
     }
@@ -3041,7 +3041,7 @@ project "test_dns"
         "socketley/shared/dns/wire.cpp",
         "socketley/runtime/dns/dns_zone.cpp",
         "socketley/runtime/dns/dns_answer.cpp",
-        "socketley/runtime/dns/dns_sign.cpp",
+        "socketley/runtime/dns/dns_sign.cpp", "socketley/shared/dns/canonical.cpp",
         "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp",
         "socketley/shared/net/dns_feed.cpp", "socketley/shared/persist/paths.cpp"
     }
