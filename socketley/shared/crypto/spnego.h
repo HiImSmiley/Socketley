@@ -24,12 +24,16 @@ struct client_token
     // A NegTokenResp's negState, -1 when the token says none.
     int                      state{-1};
     bool                     init{false};
+    // The mechTypes of an init as they were on the wire, which a mechListMIC is made over, and a token's mechListMIC.
+    std::string              mech_types;
+    std::string              mic;
 };
 // False for bytes that are neither a NegTokenInit nor a NegTokenResp.
 bool parse_client(std::string_view token, client_token& out);
 
 enum class neg_state : int { accept_completed = 0, accept_incomplete = 1, reject = 2 };
-// The server's NegTokenResp: its state, the mechanism it chose (only in its first answer) and its token.
-std::string server_resp(neg_state state, std::string_view mech, std::string_view token);
+// The server's NegTokenResp: its state, the mechanism it chose (only in its first answer), its token and, in its last
+// answer when the mechanism was not the client's first choice or the client sent one, its mechListMIC.
+std::string server_resp(neg_state state, std::string_view mech, std::string_view token, std::string_view mic = {});
 
 }   // namespace socketley::spnego

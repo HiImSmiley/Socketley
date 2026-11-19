@@ -114,6 +114,9 @@ TEST_CASE("SPNEGO: the server's offer, a client's NegTokenInit around NTLMSSP an
     REQUIRE(t.mechs.size() == 2);
     CHECK(t.mechs[1] == s::oid_ntlmssp);
     CHECK(t.mech_token == negotiate);
+    // The mechTypes as they were sent, which a mechListMIC is made over.
+    CHECK(t.mech_types == mechs);
+    CHECK(t.mic.empty());
 
     const std::string resp = s::server_resp(s::neg_state::accept_incomplete, s::oid_ntlmssp, "CHALLENGE");
     REQUIRE(s::parse_client(resp, t));
@@ -123,6 +126,15 @@ TEST_CASE("SPNEGO: the server's offer, a client's NegTokenInit around NTLMSSP an
     REQUIRE(s::parse_client(s::server_resp(s::neg_state::accept_completed, {}, {}), t));
     CHECK(t.state == 0);
     CHECK(t.mech_token.empty());
+    CHECK(t.mic.empty());
+    REQUIRE(s::parse_client(s::server_resp(s::neg_state::accept_completed, {}, {}, "sixteen byte mic"), t));
+    CHECK(t.mic == "sixteen byte mic");
+    // A client's last token with its mechListMIC beside the AUTHENTICATE.
+    const std::string last = d::tlv(d::context(1), d::tlv(d::sequence, d::tlv(d::context(2), d::tlv(d::octets, "AUTH")) +
+                                                                      d::tlv(d::context(3), d::tlv(d::octets, "MIC!"))));
+    REQUIRE(s::parse_client(last, t));
+    CHECK(t.mech_token == "AUTH");
+    CHECK(t.mic == "MIC!");
 
     for (size_t n = 0; n < token.size(); ++n)
         CHECK_FALSE_MESSAGE(s::parse_client(std::string_view(token).substr(0, n), t), n);

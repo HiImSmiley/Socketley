@@ -80,6 +80,13 @@ bool parse_client(std::string_view token, client_token& out)
         {
             if (!mech_list(f, out.mechs))
                 return false;
+            out.mech_types.assign(f);
+        }
+        else if (n == 3)
+        {
+            if (!der::take(f, itag, inner) || itag != der::octets)
+                return false;
+            out.mic.assign(inner);
         }
         else if (n == 2)
         {
@@ -99,13 +106,15 @@ bool parse_client(std::string_view token, client_token& out)
     return true;
 }
 
-std::string server_resp(neg_state state, std::string_view mech, std::string_view token)
+std::string server_resp(neg_state state, std::string_view mech, std::string_view token, std::string_view mic)
 {
     std::string f = der::tlv(der::context(0), der::tlv(enumerated, der::uint_contents(static_cast<uint32_t>(state))));
     if (!mech.empty())
         f += der::tlv(der::context(1), der::tlv(der::oid_tag, der::oid(mech)));
     if (!token.empty())
         f += der::tlv(der::context(2), der::tlv(der::octets, token));
+    if (!mic.empty())
+        f += der::tlv(der::context(3), der::tlv(der::octets, mic));
     return der::tlv(der::context(1), der::tlv(der::sequence, f));
 }
 
