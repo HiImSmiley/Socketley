@@ -1,0 +1,45 @@
+#pragma once
+// Names as a file protocol writes them and keys as the store keeps them: a path under a share made a key (NFC, '/'
+// between names, the share's prefix in front), a name refused that no file system would hold, and the wildcards of
+// Windows (MS-FSA 2.1.4.4) a directory listing is asked with.
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "fs_types.h"
+
+namespace socketley::fs
+{
+
+// A key's names and a share's are at most this long, as NTFS and ext4 hold a name, in bytes of UTF-8.
+inline constexpr size_t name_max = 255;
+
+// Whether one name may be a file's or a folder's: not empty, not "." or "..", well-formed UTF-8, no '/', no NUL
+// and no other control character, and at most name_max bytes.
+fs_err check_name(std::string_view name);
+
+// The key `path` names under a share whose keys begin with `prefix` ("" or ending in '/'): its names split at `sep`
+// ('\' for SMB, '/' for the rest), each checked, made NFC, joined by '/', a folder's with a '/' after it. An empty
+// path is the share's root, the prefix itself. `too_long` when the key would pass the store's 1024 bytes.
+fs_err path_to_key(std::string_view path, char sep, std::string_view prefix, bool folder, std::string& key);
+
+// The last name of a key, a folder's without its slash.
+std::string_view leaf(std::string_view key);
+
+// Whether `name` matches `pattern` as Windows matches a directory's names: '*' any run, '?' any one character,
+// '<' DOS_STAR, '>' DOS_QM and '"' DOS_DOT (a client's own translation of "*.*" and friends), with letters
+// compared by simple case folding unless `exact`.
+bool dos_match(std::string_view pattern, std::string_view name, bool exact = false);
+
+// Windows FILETIME (100 ns since 1601) from milliseconds since 1970, and back.
+inline constexpr uint64_t filetime_epoch = 116444736000000000ull;
+inline uint64_t filetime_of_ms(int64_t ms)
+{
+    return ms <= 0 ? filetime_epoch : filetime_epoch + static_cast<uint64_t>(ms) * 10000;
+}
+inline int64_t ms_of_filetime(uint64_t ft)
+{
+    return ft <= filetime_epoch ? 0 : static_cast<int64_t>((ft - filetime_epoch) / 10000);
+}
+
+}   // namespace socketley::fs
