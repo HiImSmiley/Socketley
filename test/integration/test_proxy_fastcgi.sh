@@ -322,9 +322,15 @@ rm "$W/large.bin"
 hasnt "and one deleted is not sent from the descriptor still open" "$(curl -s -o /dev/null -w '%{size_download}' "$U/large.bin")" '^400000$'
 : > "$T/stub.log"; curl -s -o /dev/null "$U/style.css"
 expect "no file reached the server" "$(wc -l < "$T/stub.log")" 0
-st=$("$BIN" stats site 2>&1)
+# The worker reports these at most every 250 ms, so a second is given; a report that stopped is printed whole.
+for _ in $(seq 1 10); do
+    st=$("$BIN" stats site 2>&1)
+    grep -qE 'files_not_modified: ?[1-9]' <<<"$st" && break
+    sleep 0.1
+done
 has "stats count the files served" "$st" 'files_served: ?[1-9]'
 has "and the 304s among them" "$st" 'files_not_modified: ?[1-9]'
+grep -qE 'files_not_modified: ?[1-9]' <<<"$st" || printf '  the whole stats text, %s:\n%s\n' "$(date +%T.%N)" "$st" | sed 's/^/    /'
 
 # ── a new --root, on a proxy that is running ────────────────────────────────
 W2="$T/www2"; mkdir -p "$W2"; printf '<?php\n' > "$W2/only2.php"; printf 'two\n' > "$W2/two.txt"
