@@ -26,7 +26,13 @@ daemon_isolate streambridges
 T=$SOCKETLEY_TMPD
 PS=$((SL_PORT_BASE + 1740))
 PM=$((SL_PORT_BASE + 1741))
+PV=$((SL_PORT_BASE + 1742))
 trap 'daemon_stop' EXIT
+# The daemon's own events kept by the stream, named before it exists: they wait in the outbox until it runs.
+cat > "$T/daemon.lua" <<CFG
+daemon = { events = "stream://events" }
+CFG
+export SOCKETLEY_CONFIG="$T/daemon.lua"
 daemon_start "$BIN"
 
 "$BIN" create stream events -p "$PS" --anonymous --dir "$T/data" -s >/dev/null 2>&1 \
@@ -77,6 +83,34 @@ PY
 )
 
 "$BIN" events topics 2>&1 | grep -q '^missing ' && bad "a rule to a topic the stream lacks does not make it" "it was made" || ok
+
+# A runtime made and started is a record of socketley.events keyed by its topic under socketley/.
+"$BIN" create server watched -p "$PV" -s >/dev/null 2>&1
+tally < <(timeout 60 python3 - "$PS" "$HERE" 2>&1 <<'PY'
+import sys, time, json
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
+c = k.Conn(port)
+seen = {}
+deadline = time.time() + 20
+while time.time() < deadline and b"runtimes/watched/state" not in seen:
+    brokers, topics = k.metadata(c, ["socketley.events"], 1)
+    e, parts = topics.get("socketley.events", (3, []))
+    for p, _, _ in parts:
+        err, part = k.fetch(c, "socketley.events", p, 0)
+        if part[1] == 0:
+            for b in k.read_batches(part[4]):
+                for r in b[2]:
+                    seen[r[1]] = r[2]
+    time.sleep(0.3)
+check("the daemon's events are records of socketley.events, made on first use", b"runtimes/watched/state" in seen,
+      sorted(seen)[:8])
+state = json.loads(seen.get(b"runtimes/watched/state") or b"{}")
+check("keyed by what they are about, the value the event's JSON", state.get("name") == "watched", state)
+PY
+)
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
