@@ -48,8 +48,7 @@ bool self_exe_identity(std::string& raw_path, uint64_t& dev, uint64_t& ino)
     return true;
 }
 
-// This user, root, or the account the packaged daemon runs as.
-static bool peer_trusted(uid_t uid)
+bool peer_trusted(uid_t uid)
 {
     if (uid == ::geteuid() || uid == 0)
         return true;

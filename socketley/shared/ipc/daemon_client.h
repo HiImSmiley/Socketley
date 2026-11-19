@@ -3,6 +3,8 @@
 #include <string>
 #include <string_view>
 
+#include <sys/types.h>
+
 namespace socketley {
 
 // connect() answers "is anything listening here", not "is that the daemon", so
@@ -62,7 +64,10 @@ daemon_identity daemon_probe(const char*   socket_path,
                              daemon_ident* out        = nullptr,
                              int           timeout_ms = 5000);
 
-// Whether the process at the other end of a connected unix socket is this user, root, or the packaged daemon's account.
+// Whether `uid` is this user, root, or the account the packaged daemon runs as: the one rule for every local socket.
+bool peer_trusted(uid_t uid);
+
+// Whether the process at the other end of a connected unix socket is such a user.
 bool socket_peer_trusted(int fd);
 
 // This process's executable, stat'd through the magic link so it still
