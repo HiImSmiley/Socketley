@@ -80,6 +80,10 @@ private:
         std::string preauth;
         std::string server_challenge;
         std::string ntlm_negotiate, ntlm_challenge;
+        // The mechanisms the client's SPNEGO init offered, as sent, and whether a mechListMIC must close the sign-in:
+        // NTLM was not its first choice (RFC 4178 5), as Windows, offering Kerberos first, checks.
+        std::string mech_types;
+        bool       mic_due{false};
         std::string key;
         session_keys keys;
         uint64_t   nonce{0};

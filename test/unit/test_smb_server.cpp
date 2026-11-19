@@ -152,13 +152,22 @@ struct client
         conn_preauth = preauth;
     }
 
-    uint32_t sign_in(const std::string& user, const std::string& password)
+    // The mechListMIC of the server's last SESSION_SETUP answer, empty when it sent none.
+    std::string server_mic;
+
+    // A sign-in as smbclient makes it, or as Windows does (`windows`): Kerberos offered first, a mechListMIC sent,
+    // and `bad_mic` a wrong one.
+    uint32_t sign_in(const std::string& user, const std::string& password, bool windows = false, bool bad_mic = false)
     {
         namespace d = socketley::der;
         // NEGOTIATE inside a NegTokenInit.
         std::string neg("NTLMSSP\0\x01\0\0\0", 12);
         p32(neg, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
-        const std::string mechs = d::tlv(d::sequence, d::tlv(d::oid_tag, d::oid(socketley::spnego::oid_ntlmssp)));
+        const std::string ntlm_oid = d::tlv(d::oid_tag, d::oid(socketley::spnego::oid_ntlmssp));
+        const std::string mechs = d::tlv(d::sequence, windows ? d::tlv(d::oid_tag, d::oid(socketley::spnego::oid_ms_krb5)) +
+                                                                d::tlv(d::oid_tag, d::oid(socketley::spnego::oid_krb5)) +
+                                                                ntlm_oid
+                                                              : ntlm_oid);
         const std::string init = d::tlv(d::sequence, d::tlv(d::context(0), mechs) + d::tlv(d::context(2), d::tlv(d::octets, neg)));
         const std::string token = d::tlv(0x60, d::tlv(d::oid_tag, d::oid(socketley::spnego::oid_spnego)) + d::tlv(d::context(0), init));
         const auto setup = [](const std::string& blob)
@@ -221,7 +230,16 @@ struct client
         p32(auth, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128);
         auth += std::string(24, '\0');
         auth += payload;
-        const std::string resp_token = d::tlv(d::context(1), d::tlv(d::sequence, d::tlv(d::context(2), d::tlv(d::octets, auth))));
+        std::string fields = d::tlv(d::context(2), d::tlv(d::octets, auth));
+        if (windows)
+        {
+            std::string mic = ntlm::sign(session_key, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128,
+                                         false, 0, mechs);
+            if (bad_mic)
+                mic[5] ^= 1;
+            fields += d::tlv(d::context(3), d::tlv(d::octets, mic));
+        }
+        const std::string resp_token = d::tlv(d::context(1), d::tlv(d::sequence, fields));
         const std::string req = request(cmd::session_setup, setup(resp_token), session, 0);
         if (dialect == dialect_311)
             preauth = preauth_next(preauth, req);
@@ -229,10 +247,17 @@ struct client
         conn->take(req);
         REQUIRE(sent.size() == 1);
         REQUIRE(parse_header(sent[0].substr(4), h));
+        server_mic.clear();
         if (h.status == status::success)
         {
             keys = derive_keys(dialect, session_key, preauth, 0);
             CHECK(signature_holds(dialect, signing, keys.signing, sent[0].substr(4)));
+            socketley::spnego::client_token last;
+            REQUIRE(socketley::spnego::parse_client(sent[0].substr(4 + 64 + 8), last));
+            server_mic = last.mic;
+            if (windows)
+                CHECK(server_mic == ntlm::sign(session_key, ntlm::f_unicode | ntlm::f_ntlm | ntlm::f_extended | ntlm::f_128,
+                                               true, 0, mechs));
         }
         return h.status;
     }
@@ -735,4 +760,19 @@ TEST_CASE("CANCEL has no answer, MAXIMUM_ALLOWED reads a read-only share, and a 
     REQUIRE(c.close(f) == status::success);
     CHECK(c.store.objects["after.txt"] == "again");
     CHECK_FALSE(c.store.objects.contains("before.txt"));
+}
+
+TEST_CASE("a sign-in that offered Kerberos first is closed with a mechListMIC, and a wrong one of the client's refused")
+{
+    client c;
+    c.negotiate({dialect_311});
+    CHECK(c.sign_in("ann", "a-secret-of-twenty-chars-or-more", true, true) == status::logon_failure);
+    c.keys = {};
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more", true) == status::success);
+    CHECK(c.server_mic.size() == 16);
+    // smbclient offers NTLMSSP alone and sends none, and is answered with none.
+    client plain;
+    plain.negotiate({dialect_311});
+    REQUIRE(plain.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    CHECK(plain.server_mic.empty());
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "../../../shared/crypto/mac.h"
 #include "../../../shared/crypto/ntlm.h"
 #include "../../../shared/crypto/spnego.h"
 #include "../../../shared/storage/fs_names.h"
@@ -616,9 +617,10 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         r(status::logon_failure, {});
         return;
     }
-    const auto wrap = [wrapped](spnego::neg_state st, std::string_view mech, std::string_view token)
+    const auto wrap = [wrapped](spnego::neg_state st, std::string_view mech, std::string_view token,
+                                std::string_view mic = {})
     {
-        return wrapped ? spnego::server_resp(st, mech, token) : std::string(token);
+        return wrapped ? spnego::server_resp(st, mech, token, mic) : std::string(token);
     };
     uint32_t flags = 0;
     if (ntlm::parse_negotiate(ntlm_msg, flags))
@@ -631,6 +633,8 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
             s.preauth = preauth_next(s.preauth, msg);
         s.server_challenge = random_bytes(8);
         s.ntlm_negotiate = ntlm_msg;
+        s.mech_types = tok.mech_types;
+        s.mic_due = wrapped && !tok.mechs.empty() && tok.mechs.front() != spnego::oid_ntlmssp;
         ntlm::target t{m_cfg.netbios_domain, m_cfg.netbios_name, m_cfg.dns_name, m_cfg.dns_name};
         s.ntlm_challenge = ntlm::make_challenge(flags, s.server_challenge, t, m_now());
         s.who.address  = m_peer;
@@ -667,6 +671,9 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         std::string key;
         ok = !nt.empty() && ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), s.server_challenge, key) &&
              ntlm::mic_holds(a, key, s.ntlm_negotiate, s.ntlm_challenge, ntlm_msg);
+        // A client's mechListMIC holds over the mechanisms it offered, or someone between took one away.
+        if (ok && wrapped && !tok.mic.empty())
+            ok = crypto::secure_equal(tok.mic, ntlm::sign(key, a.flags, false, 0, s.mech_types));
         s.key = key;
         s.who.user = a.user;
     }
@@ -694,7 +701,10 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         r(status::access_denied, {});
         return;
     }
-    r(status::success, build_session_setup(session_flags, wrap(spnego::neg_state::accept_completed, {}, {})));
+    std::string mic;
+    if (wrapped && !s.guest && !s.mech_types.empty() && (s.mic_due || !tok.mic.empty()))
+        mic = ntlm::sign(s.key, a.flags, true, 0, s.mech_types);
+    r(status::success, build_session_setup(session_flags, wrap(spnego::neg_state::accept_completed, {}, {}, mic)));
 }
 
 // ─── Trees and opens ────────────────────────────────────────────────────────
