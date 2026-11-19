@@ -47,6 +47,7 @@
 #include "../shared/net/dns_feed.h"
 #include "../shared/runtime/runtime_names.h"
 #include "../shared/crypto/cert_keeper.h"
+#include "../shared/runtime/entrance_cert.h"
 #include "../runtime/dns/dns_zone.h"
 #include "../shared/dns/wire.h"
 #include "../shared/util/proc_stat.h"
@@ -189,37 +190,6 @@ static std::string daemon_hint()
 // runtime goes live because a state file written before the parse gate existed
 // would otherwise bring up a cleartext listener `inspect` calls encrypted.
 static std::string instance_tls_refusal(const runtime_instance* inst);
-
-// An entrance asked for --tls with no certificate of its own is issued one for the names it routes: its files are
-// the ones the entrance keeps, and the proxy, seeing them, asks the CA (see proxy_instance::entrance_certify).
-static void entrance_cert_default(runtime_instance* inst)
-{
-    if (inst && runtime_names::is_entrance(*inst) && inst->get_tls() && inst->get_cert_path().empty() &&
-        inst->get_key_path().empty() && inst->get_acme_domains().empty())
-    {
-        inst->set_cert_path(cert_keeper::entrance_cert_path(inst->get_name()));
-        inst->set_key_path(cert_keeper::entrance_key_path(inst->get_name()));
-    }
-}
-
-// A mail runtime asked for --tls with no certificate of its own takes its dns runtime's entrance's, the one the names
-// it serves under are certified in; the entrance a dns runtime not yet made would make is its <dns>-proxy.
-static void mail_cert_default(runtime_manager& manager, runtime_instance* inst)
-{
-    if (!inst || inst->get_type() != runtime_mail || !inst->get_tls() || !inst->get_cert_path().empty() ||
-        !inst->get_key_path().empty())
-        return;
-    const std::string dns(static_cast<mail_instance*>(inst)->get_dns());
-    if (dns.empty())
-        return;
-    std::string entrance = dns + "-proxy";
-    if (auto* d = manager.get(dns); d && d->get_type() == runtime_dns)
-        entrance = std::string(static_cast<dns_instance*>(d)->get_proxy());
-    if (entrance.empty() || entrance == "none")
-        return;
-    inst->set_cert_path(cert_keeper::entrance_cert_path(entrance));
-    inst->set_key_path(cert_keeper::entrance_key_path(entrance));
-}
 
 static std::string instance_tls_refusal(const runtime_instance* inst)
 {
@@ -1764,8 +1734,8 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
     // The TLS options are checked as a set once every flag has been seen,
     // which is the first point the question can be answered, and refusing here
     // keeps the runtime from being created at all.
-    entrance_cert_default(instance);
-    mail_cert_default(m_manager, instance);
+    entrance_cert::entrance_default(instance);
+    entrance_cert::mail_default(m_manager, instance);
     if (const std::string msg = instance_tls_refusal(instance); !msg.empty())
     {
         std::cout << msg;
@@ -5303,8 +5273,8 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
         }
     }
 
-    entrance_cert_default(instance);
-    mail_cert_default(m_manager, instance);
+    entrance_cert::entrance_default(instance);
+    entrance_cert::mail_default(m_manager, instance);
     if (const std::string msg = instance_tls_refusal(instance); !msg.empty())
     {
         restore_edit();
