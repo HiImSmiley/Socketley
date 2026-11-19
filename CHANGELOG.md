@@ -48,6 +48,11 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   of any size alike, where it copied every byte and refused folders over 256 MiB.
 - **WebDAV locks** at depth 0 and infinity, exclusive and shared, with the `If`
   header, refresh, timeouts and `lockdiscovery`.
+- **SMB network drives** (`--smb`): the buckets as shares for Windows, macOS and
+  Linux over SMB 2.0.2 to 3.1.1, signed in with NTLMv2 (the access key and a
+  secret of at least 20 characters), every request signed and, where the client
+  can, sealed. Byte-range locks, change notifications, leases and folder renames
+  come next; the man page's "Network drives" says what is not yet done.
 
 ### Changed
 
