@@ -1,0 +1,139 @@
+#include "smb_listener.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <time.h>
+
+namespace socketley::storage::smb
+{
+
+namespace
+{
+
+std::string peer_text(const sockaddr_storage& ss)
+{
+    char buf[INET6_ADDRSTRLEN] = {};
+    if (ss.ss_family == AF_INET)
+    {
+        const auto* a = reinterpret_cast<const sockaddr_in*>(&ss);
+        ::inet_ntop(AF_INET, &a->sin_addr, buf, sizeof buf);
+        return std::string(buf) + ":" + std::to_string(ntohs(a->sin_port));
+    }
+    if (ss.ss_family == AF_INET6)
+    {
+        const auto* a = reinterpret_cast<const sockaddr_in6*>(&ss);
+        ::inet_ntop(AF_INET6, &a->sin6_addr, buf, sizeof buf);
+        return "[" + std::string(buf) + "]:" + std::to_string(ntohs(a->sin6_port));
+    }
+    return "local";
+}
+
+uint64_t filetime_now()
+{
+    timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    return 116444736000000000ull + static_cast<uint64_t>(ts.tv_sec) * 10000000ull + static_cast<uint64_t>(ts.tv_nsec) / 100;
+}
+
+}   // namespace
+
+listener::listener(event_loop& loop, io_handler* owner, runtime_instance& rt, fs::backing& store, server_config cfg,
+                   size_t max_conns)
+    : m_store(store), m_cfg(std::move(cfg)), m_server(loop, owner, rt, *this, max_conns)
+{
+}
+
+listener::~listener()
+{
+    stop();
+}
+
+bool listener::listen(uint32_t addr, uint16_t port, std::string& why)
+{
+    if (!m_server.listen_tcp(addr, port, true, why))
+        return false;
+    m_server.start_accepting();
+    return true;
+}
+
+void listener::stop()
+{
+    m_server.stop();
+}
+
+size_t listener::sessions() const
+{
+    size_t n = 0;
+    m_server.for_each([&n](const std::shared_ptr<http::server_conn>& c)
+    {
+        const auto* s = static_cast<const conn*>(c.get());
+        if (s->smb)
+            n += s->smb->sessions();
+    });
+    return n;
+}
+
+std::shared_ptr<http::server_conn> listener::make_conn()
+{
+    return std::make_shared<conn>();
+}
+
+void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
+{
+    auto* c = static_cast<conn*>(sc.get());
+    std::weak_ptr<http::server_conn> weak = sc;
+    c->smb = std::make_unique<smb::connection>(m_cfg, m_store, peer_text(c->peer),
+        [weak](std::string frame)
+        {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            // An empty frame is a conversation that cannot go on: what was answered goes, then the connection.
+            if (frame.empty())
+                cc->keep_alive = false;
+            else
+                cc->out += frame;
+        },
+        filetime_now);
+    c->smb->set_idle_listener([this, weak]()
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead || !cc->waiting)
+            return;
+        m_server.resume(cc);
+    });
+}
+
+void listener::serve(const std::shared_ptr<http::server_conn>& sc)
+{
+    auto* c = static_cast<conn*>(sc.get());
+    if (!c->smb)
+        accepted(sc);
+    while (http::conn_server::takes_more(*c) && !c->smb->busy())
+    {
+        size_t len = 0;
+        const frame_status f = frame_length(c->in, max_frame, len);
+        if (f == frame_status::need_more || (f == frame_status::ok && c->in.size() < 4 + len))
+            break;
+        if (f == frame_status::bad)
+        {
+            c->keep_alive = false;
+            c->in.clear();
+            break;
+        }
+        std::string frame = c->in.substr(4, len);
+        c->in.erase(0, 4 + len);
+        c->smb->take(std::move(frame));
+    }
+    // An answer the store has yet to give holds the connection's reading until it is sent.
+    c->waiting = c->smb->busy();
+}
+
+void listener::closing(const std::shared_ptr<http::server_conn>& sc)
+{
+    auto* c = static_cast<conn*>(sc.get());
+    if (c->smb)
+        c->smb->closing();
+}
+
+}   // namespace socketley::storage::smb
