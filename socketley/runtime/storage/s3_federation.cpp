@@ -30,6 +30,7 @@
 #include "s3_names.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/text_list.h"
+#include "../../shared/util/der.h"
 
 using socketley::json::jvalue;
 using socketley::json::json_reader;
@@ -320,89 +321,6 @@ bool claim_names(const jvalue& v, std::vector<std::string>& out)
     else
         return false;
     return out.size() <= 64;
-}
-
-// ---- BER ----
-
-void ber_length(std::string& out, size_t n)
-{
-    if (n < 0x80)
-    {
-        out.push_back(static_cast<char>(n));
-        return;
-    }
-    char buf[sizeof(size_t)];
-    size_t k = 0;
-    while (n)
-    {
-        buf[k++] = static_cast<char>(n & 0xFF);
-        n >>= 8;
-    }
-    out.push_back(static_cast<char>(0x80 | k));
-    while (k)
-        out.push_back(buf[--k]);
-}
-
-void ber_tlv(std::string& out, uint8_t tag, std::string_view value)
-{
-    out.push_back(static_cast<char>(tag));
-    ber_length(out, value.size());
-    out.append(value);
-}
-
-// A non-negative INTEGER's contents, the fewest bytes with the sign bit clear.
-std::string ber_uint(uint32_t v)
-{
-    std::string out;
-    do
-    {
-        out.insert(out.begin(), static_cast<char>(v & 0xFF));
-        v >>= 8;
-    } while (v);
-    if (static_cast<uint8_t>(out.front()) & 0x80)
-        out.insert(out.begin(), '\0');
-    return out;
-}
-
-// One element at the front of `in`, taken off it; false for one not whole, not definite or of a high tag number.
-bool ber_take(std::string_view& in, uint8_t& tag, std::string_view& content)
-{
-    if (in.size() < 2)
-        return false;
-    tag = static_cast<uint8_t>(in[0]);
-    if ((tag & 0x1F) == 0x1F)
-        return false;
-    size_t len = static_cast<uint8_t>(in[1]);
-    size_t at  = 2;
-    if (len & 0x80)
-    {
-        const size_t n = len & 0x7F;
-        if (n == 0 || n > 4 || in.size() < 2 + n)
-            return false;
-        len = 0;
-        for (size_t i = 0; i < n; ++i)
-            len = (len << 8) | static_cast<uint8_t>(in[2 + i]);
-        at += n;
-    }
-    if (in.size() - at < len)
-        return false;
-    content = in.substr(at, len);
-    in.remove_prefix(at + len);
-    return true;
-}
-
-// An INTEGER or ENUMERATED's contents as a value from 0 to INT32_MAX.
-bool ber_read_uint(std::string_view c, int32_t& out)
-{
-    if (c.empty() || c.size() > 5 || (static_cast<uint8_t>(c[0]) & 0x80))
-        return false;
-    int64_t v = 0;
-    for (char ch : c)
-        v = (v << 8) | static_cast<uint8_t>(ch);
-    if (v > INT32_MAX)
-        return false;
-    out = static_cast<int32_t>(v);
-    return true;
 }
 
 // ---- the LDAP connection ----
@@ -1260,27 +1178,27 @@ std::string ldap_bind_dn(std::string_view dn_template, std::string_view username
 std::string ldap_bind_request(int32_t msg_id, std::string_view dn, std::string_view password)
 {
     std::string op;
-    ber_tlv(op, 0x02, ber_uint(3));
-    ber_tlv(op, 0x04, dn);
+    der::tlv(op, 0x02, der::uint_contents(3));
+    der::tlv(op, 0x04, dn);
     // AuthenticationChoice simple, [0] primitive.
-    ber_tlv(op, 0x80, password);
+    der::tlv(op, 0x80, password);
     std::string msg;
-    ber_tlv(msg, 0x02, ber_uint(static_cast<uint32_t>(msg_id)));
+    der::tlv(msg, 0x02, der::uint_contents(static_cast<uint32_t>(msg_id)));
     // BindRequest, [APPLICATION 0] constructed.
-    ber_tlv(msg, 0x60, op);
+    der::tlv(msg, 0x60, op);
     std::string out;
-    ber_tlv(out, 0x30, msg);
+    der::tlv(out, 0x30, msg);
     return out;
 }
 
 std::string ldap_unbind_request(int32_t msg_id)
 {
     std::string msg;
-    ber_tlv(msg, 0x02, ber_uint(static_cast<uint32_t>(msg_id)));
+    der::tlv(msg, 0x02, der::uint_contents(static_cast<uint32_t>(msg_id)));
     // UnbindRequest, [APPLICATION 2] primitive and empty.
-    ber_tlv(msg, 0x42, {});
+    der::tlv(msg, 0x42, {});
     std::string out;
-    ber_tlv(out, 0x30, msg);
+    der::tlv(out, 0x30, msg);
     return out;
 }
 
@@ -1319,12 +1237,12 @@ bool ldap_parse_bind_response(std::string_view msg, int32_t msg_id, ldap_bind_re
     std::string_view in = msg, body, id_c, op, code_c, matched, diag;
     uint8_t tag = 0;
     int32_t id = 0;
-    if (!ber_take(in, tag, body) || tag != 0x30 || !in.empty())
+    if (!der::take(in, tag, body) || tag != 0x30 || !in.empty())
     {
         why = "the LDAP answer is not one whole message";
         return false;
     }
-    if (!ber_take(body, tag, id_c) || tag != 0x02 || !ber_read_uint(id_c, id) || !ber_take(body, tag, op))
+    if (!der::take(body, tag, id_c) || tag != 0x02 || !der::read_uint(id_c, id) || !der::take(body, tag, op))
     {
         why = "the LDAP answer has no message id or operation";
         return false;
@@ -1342,8 +1260,8 @@ bool ldap_parse_bind_response(std::string_view msg, int32_t msg_id, ldap_bind_re
         return false;
     }
     int32_t code = 0;
-    if (!ber_take(op, tag, code_c) || tag != 0x0a || !ber_read_uint(code_c, code) || !ber_take(op, tag, matched) ||
-        tag != 0x04 || !ber_take(op, tag, diag) || tag != 0x04)
+    if (!der::take(op, tag, code_c) || tag != 0x0a || !der::read_uint(code_c, code) || !der::take(op, tag, matched) ||
+        tag != 0x04 || !der::take(op, tag, diag) || tag != 0x04)
     {
         why = "the LDAP answer's result is malformed";
         return false;

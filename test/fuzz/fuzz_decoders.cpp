@@ -12,6 +12,8 @@
 //   4  %XX as a path, a query and SigV4 read it (shared/http/url.h)
 //   5  a ZIP's files, where its central directory says they lie (runtime/storage/zip_layout.h), before any is opened
 //   6  a gzip'd or plain tar as `socketley restore` reads it (shared/persist/tar_archive.cpp)
+// and a first byte of 0xFC or more ASN.1 DER (shared/util/der.cpp), which an LDAP server's answer and every SPNEGO
+// token a stranger sends are read as
 //
 // Properties checked, beyond "did it crash":
 //   * modified UTF-7 decodes to UTF-8 that encodes to what decodes to it again, and encodes UTF-8 to what decodes
@@ -21,7 +23,9 @@
 //   * base64 decodes only the one spelling an encoder writes, so what it took encodes back to the same input;
 //   * %XX decoding is never longer than its input;
 //   * no two ZIP files the layout admits share a byte, nor any reach into the directory, and each ends by its limit;
-//   * a tar entry's content read is never more than its header said.
+//   * a tar entry's content read is never more than its header said;
+//   * each DER element taken lies inside its input and is written again with its tag and contents, an INTEGER read
+//     is never negative, and an OID's text encodes back to its contents.
 //
 // WHAT THIS TARGET DOES NOT COVER: DEFLATE itself (fuzz_http_codecs), Snappy (fuzz_metrics_remote), LZ4 and EXIF
 // (fuzz_storage_parsers), DNS names (fuzz_dns), HPACK's Huffman (fuzz_http_codecs), and iconv's own charsets, which
@@ -36,6 +40,7 @@
 #include "shared/net/public_suffix.h"
 #include "shared/persist/tar_archive.h"
 #include "shared/util/base64.h"
+#include "shared/util/der.h"
 
 #include <cstring>
 #include <string>
@@ -235,6 +240,32 @@ void tar(std::string_view in)
     ::close(fd);
 }
 
+void asn1(std::string_view in, int depth = 0)
+{
+    std::string_view rest = in;
+    uint8_t tag = 0;
+    std::string_view content;
+    while (!rest.empty() && socketley::der::take(rest, tag, content))
+    {
+        FUZZ_CHECK(content.data() >= in.data() && content.data() + content.size() <= in.data() + in.size(),
+                   "a DER element's content lies outside its input");
+        const std::string again = socketley::der::tlv(tag, content);
+        if (tag == socketley::der::oid_tag)
+        {
+            std::string dotted;
+            if (socketley::der::oid_text(content, dotted))
+                FUZZ_CHECK(socketley::der::oid(dotted) == content, "an OID's text did not encode back to its contents");
+        }
+        int32_t v = 0;
+        if (tag == socketley::der::integer && socketley::der::read_uint(content, v))
+            FUZZ_CHECK(v >= 0, "a DER INTEGER read as negative");
+        // A constructed element holds more of them, a few levels down as SPNEGO nests them.
+        if ((tag & 0x20) && depth < 8)
+            asn1(content, depth + 1);
+        FUZZ_CHECK(again.size() >= content.size() + 2, "a DER element wrote back shorter than its contents");
+    }
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -244,6 +275,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (size < 1 || size > 256 * 1024)
         return 0;
     const std::string_view in(reinterpret_cast<const char*>(data) + 1, size - 1);
+    if (data[0] >= 0xFC)
+    {
+        asn1(in);
+        return 0;
+    }
     switch (data[0] % 7)
     {
         case 0: utf7(in); break;

@@ -1489,6 +1489,7 @@ project "fuzz_decoders"
 
     files {
         "test/fuzz/fuzz_decoders.cpp",
+        "socketley/shared/util/der.cpp",
         "socketley/runtime/mail/imap_utf7.cpp",
         "socketley/runtime/mail/mail_mime.cpp",
         "socketley/runtime/mail/mail_compose.cpp",
@@ -2775,6 +2776,37 @@ project "test_unicode"
     }
 
     files { "test/unit/test_unicode.cpp", "socketley/shared/util/unicode.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_der"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_der.cpp", "socketley/shared/util/der.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
