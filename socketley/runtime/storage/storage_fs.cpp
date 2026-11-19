@@ -7,7 +7,9 @@
 // WebDAV drive signs in.
 #include "storage_fs.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -48,6 +50,29 @@ fs::fs_err err_of(st s)
         case st::not_supported:       return fs::fs_err::not_supported;
         default:                      return fs::fs_err::io;
     }
+}
+
+// The client's address as a policy compares it, from the "a.b.c.d:port" or "[v6]:port" a connection names it by.
+bool ip_of(const std::string& text, client_ip& out)
+{
+    sockaddr_storage ss{};
+    if (!text.empty() && text.front() == '[')
+    {
+        const size_t end = text.find(']');
+        auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
+        a->sin6_family = AF_INET6;
+        if (end == std::string::npos || ::inet_pton(AF_INET6, text.substr(1, end - 1).c_str(), &a->sin6_addr) != 1)
+            return false;
+    }
+    else
+    {
+        auto* a = reinterpret_cast<sockaddr_in*>(&ss);
+        a->sin_family = AF_INET;
+        if (::inet_pton(AF_INET, text.substr(0, text.find(':')).c_str(), &a->sin_addr) != 1)
+            return false;
+    }
+    out = client_ip_from(reinterpret_cast<const sockaddr*>(&ss));
+    return true;
 }
 
 uint64_t id_of(std::string_view bucket, std::string_view key)
@@ -177,11 +202,12 @@ public:
         step(pm);
     }
 
-    // A staging made of the object's bytes as they are now, before the first write lands on them.
-    void fill(std::function<void(fs::fs_err)> cb)
+    // A staging made of the object's bytes as they are now, before the first write lands on them, when `may_read` lets
+    // them be read, since the handle reads them back.
+    void fill(std::function<bool(const object_meta&)> may_read, std::function<void(fs::fs_err)> cb)
     {
         auto alive = m_alive;
-        m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, cb](open_result o)
+        m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, may_read, cb](open_result o)
         {
             if (!*alive)
             {
@@ -192,6 +218,13 @@ public:
             if (o.status == st::no_such_key)
             {
                 cb(fs::fs_err::ok);
+                return;
+            }
+            if (o.status == st::ok && !may_read(o.meta))
+            {
+                if (o.fd >= 0)
+                    m_run.m_loop.close_fd(o.fd);
+                cb(fs::fs_err::access);
                 return;
             }
             if (o.status != st::ok || is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
@@ -360,6 +393,9 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
 {
     auto c = std::make_shared<conn>();
     c->run = &m_run;
+    // A policy's aws:SourceIp sees the drive's client, as it sees an HTTP one.
+    c->peer = w.address;
+    c->ip_known = ip_of(w.address, c->ip);
     if (w.guest || !m_run.m_auth)
     {
         c->anonymous = true;
@@ -576,7 +612,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         cb(fs::fs_err::access, nullptr);
         return;
     }
-    m_run.m_store.open_tmp(s.bucket, [this, s, key, keep, cb](int fd, std::string name)
+    m_run.m_store.open_tmp(s.bucket, [this, c, s, key, keep, cb](int fd, std::string name)
     {
         if (fd < 0)
         {
@@ -589,7 +625,11 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
             cb(fs::fs_err::ok, stg);
             return;
         }
-        stg->fill([stg, cb](fs::fs_err e)
+        const auto may_read = [this, c, s, key](const object_meta& m)
+        {
+            return m_run.app_allowed(c, "GET", s.bucket, key, {}, &m);
+        };
+        stg->fill(may_read, [stg, cb](fs::fs_err e)
         {
             if (e != fs::fs_err::ok)
                 cb(e, nullptr);
