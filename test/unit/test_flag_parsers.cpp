@@ -166,7 +166,7 @@ TEST_CASE("parse_duration_seconds: a bare number stays seconds")
     CHECK(s == 4294967295u);
 }
 
-TEST_CASE("parse_duration_seconds: the five suffixes it documents")
+TEST_CASE("parse_duration_seconds: the six suffixes it documents")
 {
     uint64_t s = 0;
 
@@ -180,6 +180,9 @@ TEST_CASE("parse_duration_seconds: the five suffixes it documents")
     CHECK(s == 432000u);
     CHECK(parse_duration_seconds("5w", dur_max, s) == duration_parse::ok);
     CHECK(s == 3024000u);
+    CHECK(parse_duration_seconds("2y", dur_max, s) == duration_parse::ok);
+    CHECK(s == 63072000u);
+    CHECK(duration_unit_seconds('y') == 0u);
     CHECK(parse_duration_seconds("0s", dur_max, s) == duration_parse::ok);
     CHECK(s == 0u);
 }

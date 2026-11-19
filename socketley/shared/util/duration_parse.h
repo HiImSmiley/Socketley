@@ -4,7 +4,7 @@
 #include <charconv>
 
 // One grammar for every flag that takes a duration: digits with at most one
-// of the suffixes s, m, h, d, w, and bare digits stay seconds because that is
+// of the suffixes s, m, h, d, w, y, and bare digits stay seconds because that is
 // what every duration flag has always meant.
 enum class duration_parse : uint8_t
 {
@@ -36,7 +36,8 @@ inline duration_parse parse_duration_seconds(std::string_view sv,
     uint64_t per_unit = 1;
     // Lowercase only: `5M` reads as months everywhere else, and a guess that is wrong by a factor of 43200 is worse
     // than a refusal.
-    if (const uint64_t u = sv.empty() ? 0 : duration_unit_seconds(sv.back()))
+    // A year (365 days) for a flag, which a zone file's TTL, the other reader of the unit letters, does not take.
+    if (const uint64_t u = sv.empty() ? 0 : sv.back() == 'y' ? 31536000 : duration_unit_seconds(sv.back()))
     {
         per_unit = u;
         sv.remove_suffix(1);
