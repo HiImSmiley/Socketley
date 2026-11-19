@@ -418,3 +418,59 @@ TEST_CASE("rate_table: a client is its IPv4 address or its IPv6 /64, and a full 
     CHECK(t.size() == 1);
     CHECK_FALSE(t.take(b, 1, 1, 2500));
 }
+
+TEST_CASE("a varint is the shortest LEB128, and one that runs out or overflows its width is refused")
+{
+    using namespace socketley::bytes;
+    const uint64_t values[] = {0, 1, 127, 128, 300, 16383, 16384, 0xFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull, UINT64_MAX};
+    for (const uint64_t v : values)
+    {
+        std::string s;
+        append_uvarint(s, v);
+        CHECK(s.size() == uvarint_size(v));
+        size_t pos = 0;
+        uint64_t back = 1;
+        CHECK(load_uvarint(s.data(), s.size(), pos, back));
+        CHECK(back == v);
+        CHECK(pos == s.size());
+        // Cut short by a byte, it is no varint at all.
+        pos = 0;
+        CHECK_FALSE(load_uvarint(s.data(), s.size() - 1, pos, back));
+    }
+    std::string s;
+    append_uvarint(s, 300);
+    CHECK(s == std::string("\xac\x02", 2));
+
+    // A tenth byte carrying more than the 64th bit, or an eleventh byte, overflows.
+    const std::string over = std::string(9, '\xff') + '\x02';
+    size_t pos = 0;
+    uint64_t v = 0;
+    CHECK_FALSE(load_uvarint(over.data(), over.size(), pos, v));
+    const std::string longer = std::string(10, '\x80') + '\x00';
+    pos = 0;
+    CHECK_FALSE(load_uvarint(longer.data(), longer.size(), pos, v));
+
+    // Five bytes hold a 32-bit value, and a fifth that carries a 33rd bit overflows it.
+    std::string w32;
+    append_uvarint(w32, 0xFFFFFFFFull);
+    pos = 0;
+    CHECK(load_uvarint(w32.data(), w32.size(), pos, v, 5));
+    CHECK(v == 0xFFFFFFFFull);
+    std::string w33;
+    append_uvarint(w33, 0x1FFFFFFFFull);
+    pos = 0;
+    CHECK_FALSE(load_uvarint(w33.data(), w33.size(), pos, v, 5));
+
+    for (const int64_t z : {int64_t{0}, int64_t{-1}, int64_t{1}, int64_t{-64}, INT64_MIN, INT64_MAX})
+        CHECK(unzigzag(zigzag(z)) == z);
+    CHECK(zigzag(-1) == 1u);
+    CHECK(zigzag(1) == 2u);
+
+    writer wr;
+    wr.uvarint(150);
+    const std::string frame = wr.take();
+    reader r(frame);
+    CHECK(r.uvarint(v));
+    CHECK(v == 150u);
+    CHECK(r.left() == 0);
+}

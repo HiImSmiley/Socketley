@@ -1,6 +1,6 @@
 #pragma once
 // Little-endian byte writer and bounds-checked reader shared by every binary format a daemon persists or sends to a peer,
-// and the big-endian loads and stores of the network protocols it speaks.
+// the big-endian loads and stores of the network protocols it speaks, and the varints those formats share.
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -109,6 +109,61 @@ inline bool load_be24(std::string_view in, size_t at, uint32_t& v) { return load
 inline bool load_be32(std::string_view in, size_t at, uint32_t& v) { return load_be(in, at, 4, v); }
 inline bool load_be64(std::string_view in, size_t at, uint64_t& v) { return load_be(in, at, 8, v); }
 
+// Unsigned LEB128, the varint of protobuf, Kafka and the metrics blocks: seven bits a byte, low first.
+inline size_t uvarint_size(uint64_t v)
+{
+    size_t n = 1;
+    while (v >= 0x80)
+    {
+        v >>= 7;
+        ++n;
+    }
+    return n;
+}
+
+inline char* store_uvarint(char* at, uint64_t v)
+{
+    while (v >= 0x80)
+    {
+        *at++ = static_cast<char>(static_cast<uint8_t>(v) | 0x80);
+        v >>= 7;
+    }
+    *at++ = static_cast<char>(v);
+    return at;
+}
+
+inline void append_uvarint(std::string& out, uint64_t v)
+{
+    char b[10];
+    out.append(b, static_cast<size_t>(store_uvarint(b, v) - b));
+}
+
+// A signed value as zigzag maps it, so small negatives stay short.
+inline uint64_t zigzag(int64_t v) { return (static_cast<uint64_t>(v) << 1) ^ static_cast<uint64_t>(v >> 63); }
+inline int64_t unzigzag(uint64_t v) { return static_cast<int64_t>(v >> 1) ^ -static_cast<int64_t>(v & 1); }
+
+// A varint at `pos`, at most `width` bytes (10 for 64 bits, 5 for 32), whose last byte carries no bit past the value's
+// own: false when the bytes run out first or the value overflows.
+inline bool load_uvarint(const void* in, size_t size, size_t& pos, uint64_t& v, unsigned width = 10)
+{
+    const auto* p = static_cast<const unsigned char*>(in);
+    const unsigned bits = width >= 10 ? 64 : width * 7 > 32 ? 32 : width * 7;
+    v = 0;
+    for (unsigned i = 0; i < width; ++i)
+    {
+        if (pos >= size)
+            return false;
+        const uint8_t b = p[pos++];
+        const unsigned shift = 7 * i;
+        if (shift + 7 > bits && (b & 0x7f) >> (bits - shift) != 0)
+            return false;
+        v |= static_cast<uint64_t>(b & 0x7f) << shift;
+        if (!(b & 0x80))
+            return true;
+    }
+    return false;
+}
+
 class writer
 {
 public:
@@ -123,6 +178,8 @@ public:
     void u64(uint64_t v) { append64(m_out, v); }
 
     void flag(bool v) { u8(v ? 1 : 0); }
+
+    void uvarint(uint64_t v) { append_uvarint(m_out, v); }
 
     void bytes(std::string_view s)
     {
@@ -184,6 +241,8 @@ public:
         m_off += 8;
         return true;
     }
+
+    bool uvarint(uint64_t& v, unsigned width = 10) { return load_uvarint(m_in.data(), m_in.size(), m_off, v, width); }
 
     bool flag(bool& v)
     {

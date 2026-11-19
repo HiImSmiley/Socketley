@@ -44,27 +44,12 @@ using bytes::load64;
 
 void put_uvarint(std::string& out, uint64_t v)
 {
-    while (v >= 0x80)
-    {
-        out += static_cast<char>(static_cast<uint8_t>(v) | 0x80);
-        v >>= 7;
-    }
-    out += static_cast<char>(v);
+    bytes::append_uvarint(out, v);
 }
 
 bool get_uvarint(std::span<const uint8_t> in, size_t& pos, uint64_t& v)
 {
-    v = 0;
-    for (unsigned shift = 0; shift < 64; shift += 7)
-    {
-        if (pos >= in.size())
-            return false;
-        const uint8_t b = in[pos++];
-        v |= uint64_t(b & 0x7f) << shift;
-        if (!(b & 0x80))
-            return true;
-    }
-    return false;
+    return bytes::load_uvarint(in.data(), in.size(), pos, v);
 }
 
 // A record's length and crc32c written over the 8 bytes begin_record() kept for them.
@@ -670,7 +655,7 @@ void log_samples::add(uint32_t id, int64_t t, double v)
     ++m_n;
     put_uvarint(m_body, id);
     const int64_t d = wrap_sub(t, m_base);
-    put_uvarint(m_body, (static_cast<uint64_t>(d) << 1) ^ static_cast<uint64_t>(d >> 63));
+    put_uvarint(m_body, bytes::zigzag(d));
     append64(m_body, std::bit_cast<uint64_t>(v));
 }
 
@@ -760,7 +745,7 @@ bool visit_record(std::span<const uint8_t> p, log_visitor& v)
                 uint64_t id = 0, zz = 0;
                 if (!get_uvarint(p, pos, id) || id > 0xFFFFFFFFull || !get_uvarint(p, pos, zz) || !need(8))
                     return false;
-                const auto d = static_cast<int64_t>((zz >> 1) ^ (~(zz & 1) + 1));
+                const auto d = bytes::unzigzag(zz);
                 got.push_back(one{static_cast<uint32_t>(id), wrap_add(base, d), load64(p.data() + pos)});
                 pos += 8;
             }
