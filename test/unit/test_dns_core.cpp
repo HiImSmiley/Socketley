@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "shared/dns/cache.h"
+#include "shared/dns/filter.h"
 #include "shared/dns/message.h"
 #include "shared/dns/special_use.h"
 #include "shared/dns/wire.h"
@@ -501,4 +502,115 @@ TEST_CASE("cache: a region full of garbage is read as misses, never as a fault")
     const std::string fresh = wire_of("after.example.");
     REQUIRE(c.insert(cache::key{fresh, type::A}, a.in, 2) || c.counted()->insert_skipped.load() > 0);
     CHECK(c.attach(r.base, r.len, 1));
+}
+
+namespace
+{
+
+filter_view::verdict ask(const filter_view& f, const char* name)
+{
+    return f.check(wire_of(name));
+}
+
+}   // namespace
+
+TEST_CASE("filter: each list syntax, and which names a rule reaches")
+{
+    filter_builder b;
+    filter_builder::counts c;
+    const char* blocklist =
+        "# a hosts file\n"
+        "0.0.0.0 ads.example tracker.example # two on one line\n"
+        "127.0.0.1 localhost\n"
+        "::1 v6.example\n"
+        "plain.example\n"
+        "*.wild.example\n"
+        "||adblock.example^\n"
+        "||CaSe.Example^\n"
+        "! an adblock comment\n"
+        "||mod.example^$important\n"
+        "/regex.*/\n"
+        "example.com##.banner\n"
+        "bad name.example\n"
+        "\n"
+        "@@||except.adblock.example^\n";
+    REQUIRE(b.add_list(0, blocklist, false, c));
+    CHECK(c.rules == 8);
+    CHECK(c.unsupported == 3);
+    CHECK(c.invalid == 1);
+    filter_builder::counts c2;
+    REQUIRE(b.add_list(1, "fine.plain.example\n||trusted.example^\n", true, c2));
+    CHECK(c2.rules == 2);
+    const std::string image = b.build();
+    REQUIRE_FALSE(image.empty());
+    filter_view f;
+    REQUIRE(f.attach(image));
+
+    using vk = filter_view::verdict_kind;
+    // hosts and plain lines: the name itself.
+    CHECK(ask(f, "ads.example.").what == vk::blocked);
+    CHECK(ask(f, "tracker.example.").what == vk::blocked);
+    CHECK(ask(f, "v6.example.").what == vk::blocked);
+    CHECK(ask(f, "plain.example.").what == vk::blocked);
+    CHECK(ask(f, "sub.ads.example.").what == vk::none);
+    CHECK(ask(f, "localhost.").what == vk::none);
+    // *.name: below it, not it.
+    CHECK(ask(f, "x.wild.example.").what == vk::blocked);
+    CHECK(ask(f, "a.b.wild.example.").what == vk::blocked);
+    CHECK(ask(f, "wild.example.").what == vk::none);
+    // ||name^: it and below, folded to lower case.
+    CHECK(ask(f, "adblock.example.").what == vk::blocked);
+    CHECK(ask(f, "deep.sub.adblock.example.").what == vk::blocked);
+    CHECK(ask(f, "case.example.").what == vk::blocked);
+    CHECK(ask(f, "notadblock.example.").what == vk::none);
+    // An exception wins over a block above it, and an allowlist's plain line over a block below its parent.
+    CHECK(ask(f, "except.adblock.example.").what == vk::allowed);
+    CHECK(ask(f, "x.except.adblock.example.").what == vk::allowed);
+    CHECK(ask(f, "fine.plain.example.").what == vk::allowed);
+    // Rules with modifiers are not taken in part.
+    CHECK(ask(f, "mod.example.").what == vk::none);
+    // The verdict names the list and the line.
+    const auto v = ask(f, "tracker.example.");
+    CHECK(v.list == 0);
+    CHECK(v.line == 2);
+    CHECK(ask(f, "trusted.example.").list == 1);
+    CHECK(ask(f, "trusted.example.").line == 2);
+}
+
+TEST_CASE("filter: a million rules find each of their names and nothing else, and a damaged image is refused")
+{
+    filter_builder b;
+    std::string list;
+    list.reserve(30u << 20);
+    for (int i = 0; i < 1000000; ++i)
+        list += "n" + std::to_string(i) + ".blocked.example\n";
+    filter_builder::counts c;
+    REQUIRE(b.add_list(0, list, false, c));
+    CHECK(c.rules == 1000000);
+    const std::string image = b.build();
+    filter_view f;
+    REQUIRE(f.attach(image));
+    CHECK(f.rules() == 1000000);
+    int found = 0, wrong = 0;
+    std::string w;
+    for (int i = 0; i < 1000000; i += 97)
+    {
+        REQUIRE(host_to_wire("n" + std::to_string(i) + ".blocked.example", w));
+        found += f.check(w).what == filter_view::verdict_kind::blocked;
+    }
+    for (int i = 1000000; i < 1200000; ++i)
+    {
+        REQUIRE(host_to_wire("n" + std::to_string(i) + ".blocked.example", w));
+        wrong += f.check(w).what != filter_view::verdict_kind::none;
+    }
+    CHECK(found == (1000000 + 96) / 97);
+    CHECK(wrong == 0);
+    // Cut short, another version, a table size it does not have: not an image.
+    CHECK_FALSE(filter_view().attach(std::string_view(image).substr(0, image.size() - 16)));
+    std::string other = image;
+    other[4] = 9;
+    CHECK_FALSE(filter_view().attach(other));
+    CHECK_FALSE(filter_view().attach(std::string_view(image).substr(0, 63)));
+    // Two builds of the same rules have different keys, so a name's hash in one says nothing of the other.
+    CHECK(b.build().substr(8, 16) != image.substr(8, 16));
 }

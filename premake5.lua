@@ -3083,7 +3083,8 @@ project "test_dns_core"
         "socketley/shared/dns/wire.cpp",
         "socketley/shared/dns/message.cpp",
         "socketley/shared/dns/special_use.cpp",
-        "socketley/shared/dns/cache.cpp"
+        "socketley/shared/dns/cache.cpp",
+        "socketley/shared/dns/filter.cpp"
     }
 
     filter "configurations:Debug"
