@@ -35,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a webhook or notify target could reach 127.0.0.1, 10/8 or 169.254.169.254 through a NAT64 gateway. It now
   judges the IPv4 address inside, and documentation, benchmarking and site-local blocks are not public.
 - The DNS client on the loop no longer sends a question under a clock-derived ID when the kernel's randomness fails.
+- **stream**, a durable event log that speaks the Kafka protocol, so kcat, librdkafka, the Java client, franz-go
+  and kafka-python work unchanged: topics and partitions in Kafka's own segment files, consumer groups, idempotent
+  producers, the admin APIs, SASL SCRAM-SHA-256/512 (and PLAIN from this machine) with the users file mqtt and mail
+  read, an ACL file in Kafka's words, a broker per shard, and records from mqtt's `--routes`, `--notify-targets`
+  and `daemon.events` (`stream://`). `socketley <stream> topics|topic|produce|consume|groups|group`, and
+  `socketley.stream` in scripts.
+- `socketley mqtt-passwd` writes the SCRAM credentials of the password beside its hash; mqtt and mail read such a
+  line as before.
+- Duration flags take `y` (365 days).
+
+A stream is refused without `--users` or `--anonymous`, and refuses `--listen`, `--tls` and `--lua`.
 
 ## [0.2.1] - 2026-11-17
 

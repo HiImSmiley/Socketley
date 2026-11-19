@@ -17,6 +17,7 @@ examples/
 ├── mail/           # A mail server for a domain, its filters and its script
 ├── mcp/            # An MCP server an AI client asks, its tools in a script
 ├── web/            # A static site, and a deploy that swaps releases with no restart
+├── stream/         # A Kafka-compatible event log: shop events, MQTT history, kcat, Python and Lua
 ├── lua-config/     # Lua configuration and scripting
 ├── cluster/        # Several daemons discovering each other
 ├── managed/        # Binaries the daemon supervises, via `socketley add`

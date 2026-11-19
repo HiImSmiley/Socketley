@@ -1,0 +1,11 @@
+# A broker's rules: every reading kept in the stream's topic "sensors" for as long as the topic keeps records,
+# keyed by the device (the '+' level), so each device's readings stay in order in one partition.
+#
+#   socketley events topic create sensors --partitions 12 --keep 2y
+#   socketley create mqtt broker --anonymous --routes /etc/socketley/mqtt-history.routes -s
+#
+# A reading published on sensor/kitchen/temp is a record with key "kitchen" and the headers mqtt.topic,
+# mqtt.qos, mqtt.client and the CloudEvents attributes; read a day of them back with
+#   socketley events consume sensors --from 1d --format json
+sensor/+/temp     stream://events/sensors?key=%1
+sensor/+/humidity stream://events/sensors?key=%1
