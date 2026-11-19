@@ -99,6 +99,8 @@ FAKE_PID=$!
 
 export SOCKETLEY_DNS_ROOT_HINTS="127.0.0.20:$P"
 export SOCKETLEY_DNS_UPSTREAM_PORT="$P"
+# The lab's zones are unsigned; validation of a signed lab is test_resolver_dnssec's.
+export SOCKETLEY_DNS_TRUST_ANCHOR=none
 daemon_start "$BIN"
 
 wait_port() { local a=$1 p=$2 i; for i in $(seq 1 100); do ss -lun 2>/dev/null | grep -q "$a:$p " && return 0; sleep 0.1; done; return 1; }
