@@ -79,6 +79,9 @@ inline std::string pbkdf2(const EVP_MD* md, std::string_view password, std::stri
     return out;
 }
 
+// HMAC-MD5, which NTLM proves a password and derives its session key with; empty on failure.
+inline std::string hmac_md5(std::string_view key, std::string_view msg) { return hmac(EVP_md5(), key, msg); }
+
 // Whether two secrets or MACs are the same bytes, in a time that tells nothing of where they differ; lengths are not
 // secret, and absence is the caller's to refuse.
 inline bool secure_equal(std::string_view a, std::string_view b)
