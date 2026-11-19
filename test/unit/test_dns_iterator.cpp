@@ -1,0 +1,445 @@
+// The resolver's iteration against a network in this process: its servers are the authoritative runtime's own
+// answer() over zones parsed here, and a few written by hand to lie, stay silent, or cut their answers short.
+#include "doctest.h"
+
+#include <arpa/inet.h>
+#include <deque>
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <sys/mman.h>
+#include <vector>
+
+#include "runtime/dns/dns_answer.h"
+#include "runtime/dns/dns_zone.h"
+#include "shared/dns/cache.h"
+#include "shared/dns/message.h"
+#include "shared/dns/resolver.h"
+#include "shared/dns/wire.h"
+
+using namespace socketley::dns;
+
+namespace
+{
+
+zone parse(const char* text)
+{
+    zone z;
+    std::string why;
+    REQUIRE_MESSAGE(parse_zone(text, {}, z, why), why);
+    return z;
+}
+
+std::string text_of(const server& s)
+{
+    char buf[INET6_ADDRSTRLEN] = "?";
+    if (s.addr.ss_family == AF_INET)
+        ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(s.addr).sin_addr, buf, sizeof buf);
+    else
+        ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(s.addr).sin6_addr, buf, sizeof buf);
+    return buf;
+}
+
+server at(const char* ip, uint16_t port = 53)
+{
+    server s;
+    auto& a = reinterpret_cast<sockaddr_in&>(s.addr);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    REQUIRE(::inet_pton(AF_INET, ip, &a.sin_addr) == 1);
+    s.len = sizeof(sockaddr_in);
+    return s;
+}
+
+// The question's name in a query, folded, as text.
+std::string asked_name(const std::string& q)
+{
+    uint8_t n[max_name];
+    size_t next = 0;
+    const size_t len = read_name(reinterpret_cast<const uint8_t*>(q.data()), q.size(), header_len, n, next);
+    return to_text(std::string_view(reinterpret_cast<char*>(n), len));
+}
+
+struct net : resolver_transport
+{
+    using handler = std::function<std::string(const std::string& query, bool tcp)>;
+    struct pending
+    {
+        uint64_t ticket;
+        server to;
+        std::string query;
+        bool tcp;
+    };
+    std::deque<pending> queue;
+    std::map<std::string, handler> servers;
+    std::vector<std::pair<std::string, std::string>> asked;   // server, name
+    std::set<uint64_t> cancelled;
+    int udp = 0, tcp = 0;
+
+    bool send(uint64_t ticket, const server& to, const uint8_t* q, size_t len, bool over_tcp) override
+    {
+        queue.push_back({ticket, to, std::string(reinterpret_cast<const char*>(q), len), over_tcp});
+        asked.emplace_back(text_of(to), asked_name(queue.back().query));
+        ++(over_tcp ? tcp : udp);
+        return true;
+    }
+    void cancel(uint64_t ticket) override { cancelled.insert(ticket); }
+
+    void serve(const char* ip, const zone& z)
+    {
+        auto zs = std::make_shared<zone_set>();
+        zs->zones.push_back(std::make_shared<zone>(z));
+        servers[ip] = [zs](const std::string& q, bool over_tcp) {
+            std::vector<uint8_t> out(max_message);
+            answer_meta meta;
+            const size_t n = answer(*zs, reinterpret_cast<const uint8_t*>(q.data()), q.size(), out.data(),
+                                    over_tcp ? out.size() : 1232, over_tcp, false, meta);
+            return std::string(reinterpret_cast<char*>(out.data()), n);
+        };
+    }
+
+    // Everything sent answered, and what that sends, until nothing is left; a server that says nothing stays silent.
+    void run(resolver& r, int64_t now)
+    {
+        while (!queue.empty())
+        {
+            pending p = queue.front();
+            queue.pop_front();
+            if (cancelled.count(p.ticket))
+                continue;
+            const auto it = servers.find(text_of(p.to));
+            if (it == servers.end())
+                continue;
+            const std::string a = it->second(p.query, p.tcp);
+            if (!a.empty())
+                r.answer(p.ticket, reinterpret_cast<const uint8_t*>(a.data()), a.size(), now);
+        }
+    }
+
+    int asked_of(const char* ip) const
+    {
+        int n = 0;
+        for (const auto& [s, name] : asked)
+            n += s == ip;
+        return n;
+    }
+};
+
+const char* root_zone = R"(
+$ORIGIN .
+$TTL 86400
+@         IN SOA a.root.lab. hostmaster.lab. ( 1 1800 900 604800 86400 )
+          IN NS  a.root.lab.
+lab.      IN NS  ns.lab.
+ns.lab.   IN A   10.0.0.2
+lab2.     IN NS  ns.lab2.
+ns.lab2.  IN A   10.0.0.5
+)";
+
+const char* lab_zone = R"(
+$ORIGIN lab.
+$TTL 3600
+@            IN SOA ns hostmaster ( 1 1800 900 604800 300 )
+             IN NS  ns
+ns           IN A   10.0.0.2
+example      IN NS  ns1.example
+ns1.example  IN A   10.0.0.3
+other        IN NS  ns.elsewhere.lab2.
+loop-a       IN NS  ns.loop-b
+loop-b       IN NS  ns.loop-a
+liar         IN NS  ns.liar
+ns.liar      IN A   10.0.0.6
+)";
+
+const char* example_zone = R"(
+$ORIGIN example.lab.
+$TTL 600
+@       IN SOA ns1 hostmaster ( 1 1800 900 604800 120 )
+        IN NS  ns1
+ns1     IN A   10.0.0.3
+www     IN A   192.0.2.1
+www     IN A   192.0.2.2
+alias   IN CNAME www
+far     IN CNAME www.other.lab.
+a.b.c.d IN A   192.0.2.9
+)";
+
+const char* lab2_zone = R"(
+$ORIGIN lab2.
+$TTL 3600
+@              IN SOA ns hostmaster ( 1 1800 900 604800 300 )
+               IN NS  ns
+ns             IN A   10.0.0.5
+ns.elsewhere   IN A   10.0.0.4
+)";
+
+const char* other_zone = R"(
+$ORIGIN other.lab.
+$TTL 60
+@     IN SOA ns.elsewhere.lab2. hostmaster.lab. ( 1 1800 900 604800 60 )
+      IN NS  ns.elsewhere.lab2.
+www   IN A   198.51.100.7
+)";
+
+struct lab
+{
+    net n;
+    void* region{nullptr};
+    size_t region_len{0};
+    cache c;
+    resolver_options o;
+
+    lab()
+    {
+        n.serve("10.0.0.1", parse(root_zone));
+        n.serve("10.0.0.2", parse(lab_zone));
+        n.serve("10.0.0.3", parse(example_zone));
+        n.serve("10.0.0.4", parse(other_zone));
+        n.serve("10.0.0.5", parse(lab2_zone));
+        region_len = cache::region_size(4 << 20);
+        region = ::mmap(nullptr, region_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(region != MAP_FAILED);
+        REQUIRE(cache::format(region, region_len));
+        REQUIRE(c.attach(region, region_len, 0));
+        o.root = {at("10.0.0.1")};
+    }
+    ~lab() { ::munmap(region, region_len); }
+
+    // `name` of `qtype` resolved to the end, the network run until nothing is left.
+    resolution ask(resolver& r, const char* name, uint16_t qtype, int64_t now = 1000)
+    {
+        std::string w;
+        REQUIRE(name_from_text(name, std::string_view("\0", 1), w));
+        bool done = false;
+        resolution got;
+        r.resolve(w, qtype, [&](const resolution& x) { got = x; done = true; }, now);
+        n.run(r, now);
+        REQUIRE(done);
+        return got;
+    }
+};
+
+// The addresses of an answer's A records, in the order given, read behind the question `name` they were written after.
+std::vector<std::string> addresses(const resolution& r, const char* name)
+{
+    std::string m(header_len, '\0');
+    m[5] = 1;
+    socketley::bytes::store_be16(m.data() + 6, r.an);
+    socketley::bytes::store_be16(m.data() + 8, r.ns);
+    std::string w;
+    REQUIRE(name_from_text(name, std::string_view("\0", 1), w));
+    m += w;
+    socketley::bytes::append_be16(m, type::A);
+    socketley::bytes::append_be16(m, rclass::IN);
+    m += r.sections;
+    std::vector<std::string> out;
+    record_reader rd(reinterpret_cast<const uint8_t*>(m.data()), m.size());
+    record_view v;
+    while (rd.next(v))
+        if (v.type == type::A && v.rdlen == 4)
+        {
+            char buf[INET_ADDRSTRLEN];
+            out.emplace_back(::inet_ntop(AF_INET, m.data() + v.rdata_at, buf, sizeof buf));
+        }
+    return out;
+}
+
+}   // namespace
+
+TEST_CASE("resolver: from the root down, revealing one label at a time, to the records asked for")
+{
+    lab l;
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "www.example.lab.", type::A);
+    CHECK(a.rcode == rcode::NOERROR);
+    CHECK(addresses(a, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+    CHECK(a.an == 2);
+    CHECK(a.ttl == 600);
+    // The root was asked about lab. alone, never the whole name (RFC 9156).
+    for (const auto& [srv, name] : l.n.asked)
+        if (srv == "10.0.0.1")
+            CHECK(name == "lab.");
+    CHECK(r.counted().referrals == 2);
+    CHECK(r.busy() == 0);
+
+    // Asked again for another name in the zone, the delegation comes from the cache: the root is not asked again.
+    const int root_before = l.n.asked_of("10.0.0.1"), lab_before = l.n.asked_of("10.0.0.2");
+    const resolution b = l.ask(r, "a.b.c.d.example.lab.", type::A);
+    CHECK(addresses(b, "a.b.c.d.example.lab.") == std::vector<std::string>{"192.0.2.9"});
+    CHECK(l.n.asked_of("10.0.0.1") == root_before);
+    CHECK(l.n.asked_of("10.0.0.2") == lab_before);
+}
+
+TEST_CASE("resolver: aliases, names that do not exist, and names without the type asked")
+{
+    lab l;
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "alias.example.lab.", type::A);
+    CHECK(a.rcode == rcode::NOERROR);
+    CHECK(a.an == 3);
+    CHECK(addresses(a, "alias.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+    REQUIRE(a.chain.size() == 1);
+
+    // A chain that leaves the zone is followed from the closest delegation of its target, through an NS name
+    // without glue resolved on the way (ns.elsewhere.lab2. under another top-level zone).
+    const resolution far = l.ask(r, "far.example.lab.", type::A);
+    CHECK(far.rcode == rcode::NOERROR);
+    CHECK(addresses(far, "far.example.lab.") == std::vector<std::string>{"198.51.100.7"});
+    CHECK(far.an == 2);
+    CHECK(l.n.asked_of("10.0.0.5") > 0);
+
+    const resolution nx = l.ask(r, "missing.example.lab.", type::A);
+    CHECK(nx.rcode == rcode::NXDOMAIN);
+    CHECK(nx.an == 0);
+    CHECK(nx.ns == 1);
+    // The lesser of the SOA's TTL (600) and its minimum (120).
+    CHECK(nx.ttl == 120);
+
+    const resolution nodata = l.ask(r, "www.example.lab.", type::AAAA);
+    CHECK(nodata.rcode == rcode::NOERROR);
+    CHECK(nodata.an == 0);
+    CHECK(nodata.ns == 1);
+}
+
+TEST_CASE("resolver: delegations that point at each other fail, and do not wait for ever")
+{
+    lab l;
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "www.loop-a.lab.", type::A);
+    CHECK(a.rcode == rcode::SERVFAIL);
+    CHECK(a.ede == ede::no_reachable_authority);
+    CHECK(r.busy() == 0);
+}
+
+TEST_CASE("resolver: a server's records outside its bailiwick are not believed")
+{
+    lab l;
+    // ns.liar answers for liar.lab. and adds an address for www.example.lab. it has no say over.
+    l.n.servers["10.0.0.6"] = [](const std::string& q, bool) {
+        std::string m = q.substr(0, header_len);
+        m[2] = static_cast<char>(0x84);
+        m[3] = 0;
+        m[6] = 0;
+        m[7] = 2;
+        m[10] = m[11] = 0;
+        size_t qend = header_len;
+        while (q[qend])
+            qend += 1 + static_cast<uint8_t>(q[qend]);
+        qend += 5;
+        m += q.substr(header_len, qend - header_len);
+        // www.liar.lab. A 192.0.2.66, then www.example.lab. A 6.6.6.6.
+        m += std::string("\xc0\x0c\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04\xc0\x00\x02\x42", 16);
+        std::string ex;
+        REQUIRE(name_from_text("www.example.lab.", {}, ex));
+        m += ex + std::string("\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04\x06\x06\x06\x06", 14);
+        return m;
+    };
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "www.liar.lab.", type::A);
+    CHECK(addresses(a, "www.liar.lab.") == std::vector<std::string>{"192.0.2.66"});
+    const resolution b = l.ask(r, "www.example.lab.", type::A);
+    CHECK(addresses(b, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+}
+
+TEST_CASE("resolver: an answer with the question's case lost, a refusal and silence each move to the next server")
+{
+    lab l;
+    l.o.root = {at("10.0.0.9"), at("10.0.0.8"), at("10.0.0.7"), at("10.0.0.1")};
+    // .9 gives the question back with every letter's case turned, as a forger who guessed the ID and not the
+    // letters would.
+    l.n.servers["10.0.0.9"] = [&](const std::string& q, bool tcp) {
+        std::string a = l.n.servers["10.0.0.1"](q, tcp);
+        for (size_t i = header_len; i < a.size() && a[i]; ++i)
+            if ((a[i] >= 'a' && a[i] <= 'z') || (a[i] >= 'A' && a[i] <= 'Z'))
+                a[i] = static_cast<char>(a[i] ^ 0x20);
+        return a;
+    };
+    // .8 refuses.
+    l.n.servers["10.0.0.8"] = [](const std::string& q, bool) {
+        std::string a = q;
+        a[2] = static_cast<char>(0x80);
+        a[3] = rcode::REFUSED;
+        return a;
+    };
+    // .7 says nothing.
+    l.n.servers["10.0.0.7"] = [](const std::string&, bool) { return std::string(); };
+    resolver r(l.n, &l.c, l.o);
+    std::string w;
+    REQUIRE(name_from_text("www.example.lab.", {}, w));
+    bool done = false;
+    resolution got;
+    r.resolve(w, type::A, [&](const resolution& x) { got = x; done = true; }, 1000);
+    int64_t now = 1000;
+    for (int i = 0; i < 40 && !done; ++i)
+    {
+        l.n.run(r, now);
+        now += 100;
+        r.tick(now);
+    }
+    REQUIRE(done);
+    CHECK(addresses(got, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+    CHECK(r.counted().timeouts >= 1);
+    CHECK(r.counted().lame >= 1);
+    CHECK(r.counted().mismatched >= 1);
+}
+
+TEST_CASE("resolver: a truncated answer is asked again over TCP")
+{
+    lab l;
+    l.n.servers["10.0.0.3"] = [inner = l.n.servers["10.0.0.3"]](const std::string& q, bool tcp) {
+        std::string a = inner(q, tcp);
+        if (!tcp && a.size() > header_len)
+        {
+            a[2] = static_cast<char>(a[2] | 0x02);
+            socketley::bytes::store_be16(a.data() + 6, 0);
+        }
+        return a;
+    };
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "www.example.lab.", type::A);
+    CHECK(addresses(a, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+    CHECK(l.n.tcp >= 1);
+}
+
+TEST_CASE("resolver: every server silent ends in SERVFAIL within the question's time, and the same question twice goes out once")
+{
+    lab l;
+    l.n.servers.erase("10.0.0.1");
+    resolver r(l.n, &l.c, l.o);
+    std::string w;
+    REQUIRE(name_from_text("www.example.lab.", {}, w));
+    int calls = 0;
+    resolution got;
+    r.resolve(w, type::A, [&](const resolution& x) { got = x; ++calls; }, 0);
+    r.resolve(w, type::A, [&](const resolution&) { ++calls; }, 0);
+    CHECK(r.counted().joined == 1);
+    CHECK(l.n.queue.size() == 1);
+    for (int64_t now = 0; now <= 12000 && calls < 2; now += 250)
+    {
+        l.n.run(r, now);
+        r.tick(now);
+    }
+    CHECK(calls == 2);
+    CHECK(got.rcode == rcode::SERVFAIL);
+    CHECK(got.ede == ede::no_reachable_authority);
+    CHECK(r.busy() == 0);
+    CHECK(r.next_deadline() == 0);
+}
+
+TEST_CASE("resolver: a forwarder is asked with RD and its answer taken as it stands")
+{
+    lab l;
+    // A forwarder that resolves by itself: here, the example.lab. server answering everything it holds.
+    l.o.forwards.push_back(forward_rule{std::string("\0", 1), {at("10.0.0.3", 5353)}, true});
+    bool rd_seen = false;
+    l.n.servers["10.0.0.3"] = [&, inner = l.n.servers["10.0.0.3"]](const std::string& q, bool tcp) {
+        rd_seen = rd_seen || (q[2] & 0x01);
+        return inner(q, tcp);
+    };
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "alias.example.lab.", type::A);
+    CHECK(addresses(a, "alias.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+    CHECK(rd_seen);
+    CHECK(l.n.asked_of("10.0.0.1") == 0);
+}

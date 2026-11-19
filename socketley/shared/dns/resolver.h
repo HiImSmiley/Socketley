@@ -1,0 +1,160 @@
+#pragma once
+// Recursive resolution as a state machine with no I/O of its own: it says what to send where, and is told what came
+// back and when time passed. The dns runtime drives it from its ring; a unit test drives it from a network of its
+// own in the same process.
+//
+// From the root (or a forwarder, or the closest delegation the cache knows) down: each referral followed with its
+// glue taken only from within the bailiwick of the server that gave it, NS names without glue resolved as questions
+// of their own, CNAME chains followed (at most 8 links), the question's name revealed one label at a time (RFC 9156,
+// relaxed: a server that wrongly says NXDOMAIN for an empty name between is asked the whole name instead). Every
+// question goes out under a fresh random ID with its letters in random case (0x20), and an answer counts only when
+// it gives both back; a truncated answer is asked again over TCP. One client question may cost at most 32 upstream
+// questions, 30 delegations and 10 seconds; past any of them it is SERVFAIL with EDE 22.
+//
+// Questions for the same name and type are joined: one goes out, every asker gets its answer.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include <sys/socket.h>
+
+#include "cache.h"
+#include "../util/transparent_string.h"
+
+namespace socketley::dns
+{
+
+struct server
+{
+    sockaddr_storage addr{};
+    socklen_t len{0};
+};
+
+// Where the questions for a zone go instead of down from the root.
+struct forward_rule
+{
+    std::string zone;          // lower case wire form; the root for every name
+    std::vector<server> to;
+    bool recursive{true};      // a forwarder, asked with RD; false asks an authoritative server as one (ns://)
+};
+
+struct resolver_options
+{
+    std::vector<forward_rule> forwards;   // the longest zone that holds a name wins
+    std::vector<server> root;             // where iteration starts
+    uint16_t port{53};                    // the port of every server a referral names
+    bool minimise{true};
+    bool randomise_case{true};
+    uint32_t max_ttl{86400};
+    uint32_t max_negative_ttl{3600};
+    uint32_t stale{86400};
+    int max_queries{32};
+    int max_depth{30};
+    int max_cname{8};
+    int max_ns_lookups{3};
+    int64_t max_ms{10000};
+    int64_t attempt_ms{800};
+};
+
+// A finished resolution, its sections as an answer holds them after a question at offset 12 for the name asked.
+struct resolution
+{
+    uint8_t  rcode{0};
+    bool     ad{false};
+    uint16_t ede{0xFFFF};
+    std::string ede_text;
+    std::string sections;
+    std::vector<uint16_t> ttl_at;
+    uint16_t an{0}, ns{0}, ar{0};
+    uint32_t ttl{0};
+    // The names a CNAME chain led through after the first, which a filter asks about too (CNAME cloaking).
+    std::vector<std::string> chain;
+};
+
+class resolver_transport
+{
+public:
+    virtual ~resolver_transport() = default;
+    // `query` to `to`, over TCP when `tcp`; what comes back is given to resolver::answer() with `ticket`, a failure
+    // to resolver::failed(). False when it could not be sent at all.
+    virtual bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) = 0;
+    // `ticket` no longer wanted: whatever it holds is let go and nothing more is reported for it.
+    virtual void cancel(uint64_t ticket) = 0;
+};
+
+class resolver
+{
+public:
+    using done_fn = std::function<void(const resolution&)>;
+
+    resolver(resolver_transport& io, cache* c, resolver_options o);
+    ~resolver();
+    resolver(const resolver&) = delete;
+    resolver& operator=(const resolver&) = delete;
+
+    // `qname` (lower case wire form) of `qtype` resolved, `done` called with the outcome, perhaps before this
+    // returns. The cache is not asked first: the caller has, with the client's own question.
+    void resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms);
+
+    // What came back for `ticket`, and that nothing will.
+    void answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t now_ms);
+    void failed(uint64_t ticket, int64_t now_ms);
+    // Deadlines that have passed acted on.
+    void tick(int64_t now_ms);
+    // When tick() next has something to do; 0 when nothing waits.
+    int64_t next_deadline() const;
+
+    size_t busy() const { return m_jobs.size(); }
+    void set_options(resolver_options o) { m_o = std::move(o); }
+    const resolver_options& options() const { return m_o; }
+
+    struct counters
+    {
+        uint64_t jobs{0}, joined{0}, queries{0}, answers{0}, timeouts{0}, tcp{0}, referrals{0}, lame{0},
+            mismatched{0}, budget{0}, servfail{0}, cname{0}, minimised{0};
+    };
+    const counters& counted() const { return m_c; }
+
+    // The built-in root servers' addresses (IANA root hints), on `port`.
+    static std::vector<server> root_hints(uint16_t port = 53);
+
+private:
+    struct job;
+    struct budget;
+    struct rr;
+    struct waiter;
+
+    job* find(uint64_t id);
+    void start(job& j, int64_t now_ms);
+    void next(job& j, int64_t now_ms);
+    bool send(job& j, size_t server_index, size_t addr_index, bool tcp, int64_t now_ms);
+    void take(job& j, const uint8_t* msg, size_t len, int64_t now_ms);
+    void finish(job& j, uint8_t rcode, const std::vector<rr>& answer, const std::vector<rr>& authority,
+                uint16_t ede, std::string_view ede_text, bool cache_it, int64_t now_ms);
+    void fail(job& j, uint16_t ede, std::string_view why, int64_t now_ms);
+    void attempt_failed(job& j, int64_t now_ms);
+    bool closest_delegation(job& j, uint32_t now_s);
+    void remember_delegation(std::string_view zone, const std::vector<rr>& ns, const std::vector<rr>& glue,
+                             uint32_t now_s);
+    void lookup_ns(job& j, size_t server_index, int64_t now_ms);
+    void ns_found(uint64_t parent, const std::string& ns_name, const resolution& r, int64_t now_ms);
+    uint64_t spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms);
+    bool from_cache(job& j, int64_t now_ms);
+    bool is_ancestor(uint64_t maybe, uint64_t of) const;
+
+    resolver_transport& m_io;
+    cache* m_cache;
+    resolver_options m_o;
+    counters m_c;
+    uint64_t m_next_id{1};
+    uint64_t m_next_ticket{1};
+    std::unordered_map<uint64_t, std::unique_ptr<job>> m_jobs;
+    std::unordered_map<std::string, uint64_t, string_hash, string_equal> m_by_question;
+    std::unordered_map<uint64_t, uint64_t> m_by_ticket;
+};
+
+}   // namespace socketley::dns

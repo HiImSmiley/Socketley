@@ -1,0 +1,948 @@
+#include "resolver.h"
+#include "message.h"
+#include "wire.h"
+#include "../net/endpoint.h"
+#include "../util/random_id.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace socketley::dns
+{
+
+namespace
+{
+
+constexpr std::string_view root_name{"\0", 1};
+// Questions out at once for the names a referral gave no address for, and how far a minimised name is revealed.
+constexpr int max_minimise = 10;
+constexpr size_t answer_cap = max_message;
+
+std::string question_key(std::string_view qname, uint16_t qtype)
+{
+    std::string k(qname);
+    k += static_cast<char>(qtype >> 8);
+    k += static_cast<char>(qtype);
+    return k;
+}
+
+// The last `labels` labels of `name`, as a suffix of it.
+std::string_view last_labels(std::string_view name, int labels)
+{
+    const int all = label_count(name);
+    std::string_view s = name;
+    for (int i = 0; i < all - labels; ++i)
+        s = parent(s);
+    return s;
+}
+
+server on_port(const endpoint& e, uint16_t port)
+{
+    server s;
+    s.addr = e.addr;
+    s.len = e.len;
+    if (s.addr.ss_family == AF_INET)
+        reinterpret_cast<sockaddr_in&>(s.addr).sin_port = htons(port);
+    else
+        reinterpret_cast<sockaddr_in6&>(s.addr).sin6_port = htons(port);
+    return s;
+}
+
+server from_rdata(uint16_t t, std::string_view rd, uint16_t port)
+{
+    server s;
+    if (t == type::A && rd.size() == 4)
+    {
+        auto& a = reinterpret_cast<sockaddr_in&>(s.addr);
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        std::memcpy(&a.sin_addr, rd.data(), 4);
+        s.len = sizeof(sockaddr_in);
+    }
+    else if (t == type::AAAA && rd.size() == 16)
+    {
+        auto& a = reinterpret_cast<sockaddr_in6&>(s.addr);
+        a.sin6_family = AF_INET6;
+        a.sin6_port = htons(port);
+        std::memcpy(&a.sin6_addr, rd.data(), 16);
+        s.len = sizeof(sockaddr_in6);
+    }
+    return s;
+}
+
+}   // namespace
+
+struct resolver::rr
+{
+    std::string owner;
+    uint16_t type{0};
+    uint32_t ttl{0};
+    std::string rdata;
+};
+
+struct resolver::budget
+{
+    int queries{0};
+    int ns_lookups{0};
+    int64_t deadline{0};
+};
+
+struct resolver::waiter
+{
+    done_fn done;
+    uint64_t parent{0};
+    std::string ns_name;
+};
+
+struct resolver::job
+{
+    uint64_t id{0};
+    uint64_t parent{0};
+    std::string key;
+    std::string qname;
+    uint16_t qtype{0};
+    std::string target;
+    std::vector<waiter> waiters;
+    std::shared_ptr<budget> b;
+
+    struct ns
+    {
+        std::string name;
+        std::vector<server> addrs;
+        std::vector<int> tries;
+        bool looking{false};
+        bool looked{false};
+    };
+    std::string zone;
+    bool recursive{false};
+    std::vector<ns> servers;
+    int depth{0};
+    int cnames{0};
+    int minimise_labels{1};
+    bool no_minimise{false};
+    std::vector<rr> chain;
+    int pending_ns{0};
+
+    uint64_t ticket{0};
+    int64_t ticket_deadline{0};
+    size_t srv{0}, addr{0};
+    bool tcp{false};
+    uint16_t qid{0};
+    std::string sent_name;   // in the case it went out with
+    uint16_t sent_type{0};
+    bool sent_full{true};
+};
+
+std::vector<server> resolver::root_hints(uint16_t port)
+{
+    static constexpr const char* addrs[] = {
+        "198.41.0.4",     "2001:503:ba3e::2:30", "170.247.170.2", "2801:1b8:10::b",  "192.33.4.12",
+        "2001:500:2::c",  "199.7.91.13",         "2001:500:2d::d", "192.203.230.10", "2001:500:a8::e",
+        "192.5.5.241",    "2001:500:2f::f",      "192.112.36.4",  "2001:500:12::d0d", "198.97.190.53",
+        "2001:500:1::53", "192.36.148.17",       "2001:7fe::53",  "192.58.128.30",   "2001:503:c27::2:30",
+        "193.0.14.129",   "2001:7fd::1",         "199.7.83.42",   "2001:500:9f::42", "202.12.27.33",
+        "2001:dc3::35"};
+    std::vector<server> out;
+    for (const char* a : addrs)
+        if (endpoint e; literal_endpoint(a, port, e))
+            out.push_back(on_port(e, port));
+    return out;
+}
+
+resolver::resolver(resolver_transport& io, cache* c, resolver_options o) : m_io(io), m_cache(c), m_o(std::move(o)) {}
+
+resolver::~resolver()
+{
+    for (auto& [ticket, id] : m_by_ticket)
+        m_io.cancel(ticket);
+}
+
+resolver::job* resolver::find(uint64_t id)
+{
+    const auto it = m_jobs.find(id);
+    return it == m_jobs.end() ? nullptr : it->second.get();
+}
+
+bool resolver::is_ancestor(uint64_t maybe, uint64_t of) const
+{
+    for (int hops = 0; of != 0 && hops < 64; ++hops)
+    {
+        if (of == maybe)
+            return true;
+        const auto it = m_jobs.find(of);
+        if (it == m_jobs.end())
+            return false;
+        of = it->second->parent;
+    }
+    return false;
+}
+
+void resolver::resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms)
+{
+    spawn(qname, qtype, nullptr, waiter{std::move(done), 0, {}}, now_ms);
+}
+
+uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms)
+{
+    std::string key = question_key(qname, qtype);
+    if (const auto it = m_by_question.find(key); it != m_by_question.end())
+    {
+        // Joining a question that is waiting on this one would wait for ever: that NS name needs itself.
+        if (w.parent && is_ancestor(it->second, w.parent))
+            return 0;
+        m_jobs[it->second]->waiters.push_back(std::move(w));
+        ++m_c.joined;
+        return it->second;
+    }
+    auto j = std::make_unique<job>();
+    j->id = m_next_id++;
+    j->parent = w.parent;
+    j->key = key;
+    j->qname = std::string(qname);
+    j->qtype = qtype;
+    j->target = j->qname;
+    j->b = b ? std::move(b) : std::make_shared<budget>();
+    if (j->b->deadline == 0)
+        j->b->deadline = now_ms + m_o.max_ms;
+    const bool internal = w.parent != 0;
+    j->waiters.push_back(std::move(w));
+    job& ref = *j;
+    const uint64_t id = ref.id;
+    m_by_question.emplace(std::move(key), id);
+    m_jobs.emplace(id, std::move(j));
+    ++m_c.jobs;
+    // A name a referral needed may be in the cache already; a client's question the caller asked it for itself.
+    if (internal && from_cache(ref, now_ms))
+        return id;
+    start(ref, now_ms);
+    return id;
+}
+
+bool resolver::from_cache(job& j, int64_t now_ms)
+{
+    if (!m_cache)
+        return false;
+    uint8_t buf[answer_cap];
+    writer w(buf, sizeof buf);
+    w.put16(0);
+    w.put16(0x8180);
+    w.put16(1);
+    w.put16(0);
+    w.put16(0);
+    w.put16(0);
+    w.put(j.qname.data(), j.qname.size());
+    w.put16(j.qtype);
+    w.put16(rclass::IN);
+    cache::hit_info info;
+    const size_t n = m_cache->lookup(cache::key{j.qname, j.qtype}, buf, w.size(), sizeof buf,
+                                     static_cast<uint32_t>(now_ms / 1000), info, false);
+    if (n == 0)
+        return false;
+    resolution r;
+    r.rcode = info.rcode;
+    r.ad = info.ad;
+    r.an = info.an;
+    r.ns = info.ns;
+    r.ar = info.ar;
+    r.ttl = info.ttl_left;
+    r.sections.assign(reinterpret_cast<const char*>(buf) + w.size(), n - w.size());
+    std::vector<waiter> ws = std::move(j.waiters);
+    const uint64_t id = j.id;
+    m_by_question.erase(j.key);
+    m_jobs.erase(id);
+    for (waiter& x : ws)
+        if (x.parent)
+            ns_found(x.parent, x.ns_name, r, now_ms);
+        else if (x.done)
+            x.done(r);
+    return true;
+}
+
+void resolver::start(job& j, int64_t now_ms)
+{
+    j.servers.clear();
+    j.recursive = false;
+    j.minimise_labels = 1;
+    const forward_rule* fr = nullptr;
+    for (const forward_rule& f : m_o.forwards)
+        if (is_subdomain(j.target, f.zone) && (!fr || f.zone.size() > fr->zone.size()))
+            fr = &f;
+    if (fr)
+    {
+        j.zone = fr->zone;
+        j.recursive = fr->recursive;
+        job::ns n;
+        n.addrs = fr->to;
+        n.tries.assign(n.addrs.size(), 0);
+        n.looked = true;
+        j.servers.push_back(std::move(n));
+    }
+    else if (!closest_delegation(j, static_cast<uint32_t>(now_ms / 1000)))
+    {
+        j.zone = std::string(root_name);
+        job::ns n;
+        n.addrs = m_o.root;
+        n.tries.assign(n.addrs.size(), 0);
+        n.looked = true;
+        j.servers.push_back(std::move(n));
+    }
+    next(j, now_ms);
+}
+
+bool resolver::closest_delegation(job& j, uint32_t now_s)
+{
+    if (!m_cache)
+        return false;
+    uint8_t buf[answer_cap];
+    for (std::string_view z = j.target; !z.empty() && z[0] != 0; z = parent(z))
+    {
+        writer w(buf, sizeof buf);
+        w.put16(0);
+        w.put16(0x8000);
+        w.put16(1);
+        w.put16(0);
+        w.put16(0);
+        w.put16(0);
+        w.put(z.data(), z.size());
+        w.put16(type::NS);
+        w.put16(rclass::IN);
+        cache::hit_info info;
+        const size_t n = m_cache->lookup(cache::key{z, type::NS, rclass::IN, 0, 0, cache::kind::delegation}, buf,
+                                         w.size(), sizeof buf, now_s, info, false);
+        if (n == 0)
+            continue;
+        record_reader rd(buf, n);
+        record_view r;
+        std::vector<job::ns> servers;
+        std::vector<std::pair<std::string, server>> glue;
+        std::string data;
+        while (rd.next(r))
+        {
+            if (!expand_rdata(buf, n, r.type, r.rdata_at, r.rdlen, data))
+                continue;
+            if (r.type == type::NS && r.section == 1)
+            {
+                job::ns s;
+                s.name = data;
+                servers.push_back(std::move(s));
+            }
+            else if ((r.type == type::A || r.type == type::AAAA) && r.section == 2)
+                glue.emplace_back(std::string(r.owner_name()), from_rdata(r.type, data, m_o.port));
+        }
+        if (servers.empty())
+            continue;
+        for (auto& s : servers)
+        {
+            for (const auto& [owner, addr] : glue)
+                if (owner == s.name && addr.len)
+                    s.addrs.push_back(addr);
+            s.tries.assign(s.addrs.size(), 0);
+        }
+        j.zone = std::string(z);
+        j.servers = std::move(servers);
+        return true;
+    }
+    return false;
+}
+
+void resolver::remember_delegation(std::string_view zone, const std::vector<rr>& ns, const std::vector<rr>& glue,
+                                   uint32_t now_s)
+{
+    if (!m_cache || ns.empty())
+        return;
+    uint8_t buf[answer_cap];
+    writer w(buf, sizeof buf);
+    w.put16(0);
+    w.put16(0x8000);
+    w.put16(1);
+    w.put16(0);
+    w.put16(0);
+    w.put16(0);
+    w.put(zone.data(), zone.size());
+    w.offer(zone, header_len);
+    w.put16(type::NS);
+    w.put16(rclass::IN);
+    const size_t qend = w.size();
+    std::vector<uint16_t> ttl_at;
+    uint32_t ttl = m_o.max_ttl;
+    uint8_t tmp[max_name];
+    const auto put = [&](const rr& r) {
+        const size_t at = w.size();
+        write_rr(w, r.owner, r.type, std::min(r.ttl, m_o.max_ttl), r.rdata);
+        size_t next = 0;
+        if (!w.overflowed() && read_name(buf, w.size(), at, tmp, next))
+            ttl_at.push_back(static_cast<uint16_t>(next + 4 - qend));
+        ttl = std::min(ttl, r.ttl);
+    };
+    for (const rr& r : ns)
+        put(r);
+    for (const rr& r : glue)
+        put(r);
+    if (w.overflowed() || ttl == 0)
+        return;
+    cache::entry_in e;
+    e.ns = static_cast<uint16_t>(ns.size());
+    e.ar = static_cast<uint16_t>(glue.size());
+    e.sections = std::string_view(reinterpret_cast<const char*>(buf) + qend, w.size() - qend);
+    e.ttl_at = ttl_at.data();
+    e.ttl_count = static_cast<uint16_t>(ttl_at.size());
+    e.ttl = ttl;
+    m_cache->insert(cache::key{zone, type::NS, rclass::IN, 0, 0, cache::kind::delegation}, e, now_s);
+}
+
+void resolver::next(job& j, int64_t now_ms)
+{
+    if (j.b->queries >= m_o.max_queries)
+    {
+        ++m_c.budget;
+        fail(j, ede::no_reachable_authority, "the question took more than its share of upstream questions", now_ms);
+        return;
+    }
+    // The address tried least, among every server's.
+    size_t best_s = 0, best_a = 0;
+    int best_tries = 2;
+    for (size_t s = 0; s < j.servers.size(); ++s)
+        for (size_t a = 0; a < j.servers[s].addrs.size(); ++a)
+            if (j.servers[s].tries[a] < best_tries)
+            {
+                best_tries = j.servers[s].tries[a];
+                best_s = s;
+                best_a = a;
+            }
+    if (best_tries < 2)
+    {
+        send(j, best_s, best_a, false, now_ms);
+        return;
+    }
+    // No address left to try: the names a referral gave without glue, a few at a time.
+    const uint64_t id = j.id;
+    for (size_t s = 0; s < j.servers.size() && j.pending_ns < m_o.max_ns_lookups; ++s)
+        if (!j.servers[s].looked && !j.servers[s].looking)
+        {
+            lookup_ns(j, s, now_ms);
+            // A lookup answered from the cache may have sent a question already, or finished the job.
+            job* still = find(id);
+            if (!still || still->ticket)
+                return;
+        }
+    if (j.pending_ns > 0 || j.ticket)
+        return;
+    fail(j, ede::no_reachable_authority, "no server of the zone answered", now_ms);
+}
+
+void resolver::lookup_ns(job& j, size_t s, int64_t now_ms)
+{
+    job::ns& n = j.servers[s];
+    n.looking = true;
+    if (j.b->ns_lookups >= m_o.max_queries || n.name.empty())
+    {
+        n.looking = false;
+        n.looked = true;
+        return;
+    }
+    ++j.b->ns_lookups;
+    ++j.pending_ns;
+    const std::string name = n.name;
+    const uint64_t id = j.id;
+    if (spawn(name, type::A, j.b, waiter{nullptr, id, name}, now_ms) == 0)
+    {
+        // The name is being resolved by a question this one is part of: it cannot help.
+        if (job* again = find(id))
+        {
+            --again->pending_ns;
+            for (auto& x : again->servers)
+                if (x.name == name)
+                {
+                    x.looking = false;
+                    x.looked = true;
+                }
+        }
+    }
+}
+
+void resolver::ns_found(uint64_t parent_id, const std::string& ns_name, const resolution& r, int64_t now_ms)
+{
+    job* j = find(parent_id);
+    if (!j)
+        return;
+    --j->pending_ns;
+    std::vector<server> addrs;
+    if (r.rcode == rcode::NOERROR && !r.sections.empty())
+    {
+        // The sections put back behind the question they were written after, to be read with the one reader.
+        std::string q(header_len, '\0');
+        q[5] = 1;
+        bytes::store_be16(q.data() + 6, r.an);
+        q += ns_name;
+        bytes::append_be16(q, type::A);
+        bytes::append_be16(q, rclass::IN);
+        q += r.sections;
+        record_reader rd(reinterpret_cast<const uint8_t*>(q.data()), q.size());
+        record_view v;
+        std::string data;
+        while (rd.next(v) && v.section == 0)
+            if ((v.type == type::A || v.type == type::AAAA) &&
+                expand_rdata(reinterpret_cast<const uint8_t*>(q.data()), q.size(), v.type, v.rdata_at, v.rdlen, data))
+                if (server s = from_rdata(v.type, data, m_o.port); s.len)
+                    addrs.push_back(s);
+    }
+    for (auto& n : j->servers)
+        if (n.name == ns_name)
+        {
+            n.looking = false;
+            n.looked = true;
+            for (const server& s : addrs)
+            {
+                n.addrs.push_back(s);
+                n.tries.push_back(0);
+            }
+        }
+    if (!j->ticket)
+        next(*j, now_ms);
+}
+
+bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
+{
+    if (j.b->queries >= m_o.max_queries)
+    {
+        ++m_c.budget;
+        fail(j, ede::no_reachable_authority, "the question took more than its share of upstream questions", now_ms);
+        return false;
+    }
+    ++j.b->queries;
+    // The name revealed one label past the zone at a time, until it is the whole name (RFC 9156).
+    std::string_view ask = j.target;
+    uint16_t ask_type = j.qtype;
+    if (!j.recursive && m_o.minimise && !j.no_minimise)
+    {
+        const int tl = label_count(j.target), zl = label_count(j.zone);
+        if (tl > zl + j.minimise_labels)
+        {
+            ask = last_labels(j.target, zl + j.minimise_labels);
+            ask_type = type::A;
+            ++m_c.minimised;
+        }
+    }
+    j.sent_full = ask.size() == j.target.size();
+    j.sent_name.assign(ask);
+    j.sent_type = ask_type;
+    uint8_t rnd[2 + 32];
+    if (!random_bytes(rnd, sizeof rnd))
+    {
+        fail(j, ede::other, "no randomness for a question", now_ms);
+        return false;
+    }
+    j.qid = static_cast<uint16_t>(rnd[0] << 8 | rnd[1]);
+    // 0x20: each letter's case from a random bit, so a forger must guess them as well as the ID and port.
+    if (m_o.randomise_case)
+        for (size_t i = 0, bit = 0; i < j.sent_name.size(); ++i)
+        {
+            char& c = j.sent_name[i];
+            if (c >= 'a' && c <= 'z' && bit < 256)
+            {
+                if (rnd[2 + bit / 8] & (1 << (bit % 8)))
+                    c = static_cast<char>(c - 'a' + 'A');
+                ++bit;
+            }
+        }
+    uint8_t msg[header_len + max_name + 4 + 11];
+    writer w(msg, sizeof msg);
+    w.put16(j.qid);
+    w.put16(j.recursive ? 0x0100 : 0x0000);
+    w.put16(1);
+    w.put16(0);
+    w.put16(0);
+    w.put16(0);
+    w.put(j.sent_name.data(), j.sent_name.size());
+    w.put16(ask_type);
+    w.put16(rclass::IN);
+    // An OPT record, so an answer up to 1232 bytes comes whole over UDP.
+    w.put8(0);
+    w.put16(type::OPT);
+    w.put16(udp_payload);
+    w.put32(0);
+    w.put16(0);
+    w.patch16(10, 1);
+    const uint64_t ticket = m_next_ticket++;
+    j.ticket = ticket;
+    j.srv = si;
+    j.addr = ai;
+    j.tcp = tcp;
+    j.ticket_deadline = now_ms + (tcp ? 2 * m_o.attempt_ms : m_o.attempt_ms);
+    ++j.servers[si].tries[ai];
+    m_by_ticket.emplace(ticket, j.id);
+    ++m_c.queries;
+    if (tcp)
+        ++m_c.tcp;
+    if (!m_io.send(ticket, j.servers[si].addrs[ai], msg, w.size(), tcp))
+    {
+        m_by_ticket.erase(ticket);
+        j.ticket = 0;
+        next(j, now_ms);
+        return false;
+    }
+    return true;
+}
+
+void resolver::answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t now_ms)
+{
+    const auto it = m_by_ticket.find(ticket);
+    if (it == m_by_ticket.end())
+        return;
+    const uint64_t id = it->second;
+    m_by_ticket.erase(it);
+    job* j = find(id);
+    if (!j || j->ticket != ticket)
+        return;
+    j->ticket = 0;
+    ++m_c.answers;
+    take(*j, msg, len, now_ms);
+}
+
+void resolver::failed(uint64_t ticket, int64_t now_ms)
+{
+    const auto it = m_by_ticket.find(ticket);
+    if (it == m_by_ticket.end())
+        return;
+    const uint64_t id = it->second;
+    m_by_ticket.erase(it);
+    job* j = find(id);
+    if (!j || j->ticket != ticket)
+        return;
+    j->ticket = 0;
+    next(*j, now_ms);
+}
+
+void resolver::attempt_failed(job& j, int64_t now_ms)
+{
+    if (j.ticket)
+    {
+        m_io.cancel(j.ticket);
+        m_by_ticket.erase(j.ticket);
+        j.ticket = 0;
+    }
+    next(j, now_ms);
+}
+
+void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
+{
+    // The answer to this question: its ID, QR, the question as it went out, letter for letter (RFC 5452, 0x20).
+    if (len < header_len || rd16(msg) != j.qid || !(msg[2] & 0x80) || ((msg[2] >> 3) & 0x0F) != 0 ||
+        rd16(msg + 4) != 1 || len < header_len + j.sent_name.size() + 4 ||
+        std::memcmp(msg + header_len, j.sent_name.data(), j.sent_name.size()) != 0 ||
+        rd16(msg + header_len + j.sent_name.size()) != j.sent_type ||
+        rd16(msg + header_len + j.sent_name.size() + 2) != rclass::IN)
+    {
+        ++m_c.mismatched;
+        attempt_failed(j, now_ms);
+        return;
+    }
+    if (msg[2] & 0x02)
+    {
+        // Cut short: the same server over TCP, once.
+        if (!j.tcp)
+        {
+            --j.servers[j.srv].tries[j.addr];
+            send(j, j.srv, j.addr, true, now_ms);
+            return;
+        }
+        attempt_failed(j, now_ms);
+        return;
+    }
+    const uint8_t rc = msg[3] & 0x0F;
+    if (rc != rcode::NOERROR && rc != rcode::NXDOMAIN)
+    {
+        ++m_c.lame;
+        attempt_failed(j, now_ms);
+        return;
+    }
+
+    std::vector<rr> an, au, ad;
+    {
+        record_reader rd(msg, len);
+        record_view v;
+        std::string data;
+        while (rd.next(v))
+        {
+            if (v.rclass != rclass::IN || v.type == type::OPT)
+                continue;
+            if (!expand_rdata(msg, len, v.type, v.rdata_at, v.rdlen, data))
+                continue;
+            rr r{std::string(v.owner_name()), v.type, v.ttl, data};
+            (v.section == 0 ? an : v.section == 1 ? au : ad).push_back(std::move(r));
+        }
+        if (!rd.ok() || (rd.cut() && rd.section() == 0))
+        {
+            attempt_failed(j, now_ms);
+            return;
+        }
+    }
+    // What a server says outside the zone it was asked as is not its to say; a forwarder answers for everything.
+    const std::string_view bailiwick = j.recursive ? root_name : std::string_view(j.zone);
+    const auto in_zone = [&](const rr& r) { return is_subdomain(r.owner, bailiwick); };
+    const auto soa_of = [&](const std::vector<rr>& from) {
+        std::vector<rr> out;
+        for (const rr& r : from)
+            if (r.type == type::SOA && in_zone(r) && is_subdomain(j.target, r.owner))
+            {
+                out.push_back(r);
+                break;
+            }
+        return out;
+    };
+    // A referral: NS records for a zone below the one asked, above the name.
+    std::string_view cut;
+    for (const rr& r : au)
+        if (r.type == type::NS && in_zone(r) && r.owner.size() > bailiwick.size() && is_subdomain(j.target, r.owner))
+        {
+            cut = r.owner;
+            break;
+        }
+    const auto follow_referral = [&] {
+        std::vector<rr> ns, glue;
+        for (const rr& r : au)
+            if (r.type == type::NS && r.owner == cut)
+                ns.push_back(r);
+        std::vector<job::ns> servers;
+        for (const rr& n : ns)
+        {
+            job::ns s;
+            s.name = n.rdata;
+            // Glue only from within the bailiwick of the server that gave it.
+            for (const rr& g : ad)
+                if ((g.type == type::A || g.type == type::AAAA) && g.owner == n.rdata && in_zone(g))
+                {
+                    glue.push_back(g);
+                    if (server a = from_rdata(g.type, g.rdata, m_o.port); a.len)
+                        s.addrs.push_back(a);
+                }
+            s.tries.assign(s.addrs.size(), 0);
+            servers.push_back(std::move(s));
+        }
+        remember_delegation(cut, ns, glue, static_cast<uint32_t>(now_ms / 1000));
+        if (++j.depth > m_o.max_depth)
+        {
+            fail(j, ede::no_reachable_authority, "too many delegations", now_ms);
+            return;
+        }
+        ++m_c.referrals;
+        j.zone = std::string(cut);
+        j.servers = std::move(servers);
+        j.minimise_labels = 1;
+        next(j, now_ms);
+    };
+
+    if (!j.recursive && !j.sent_full)
+    {
+        if (!cut.empty())
+        {
+            follow_referral();
+            return;
+        }
+        // An empty name between that a server calls missing is asked about whole (RFC 9156 relaxed).
+        if (rc == rcode::NXDOMAIN || ++j.minimise_labels > max_minimise)
+            j.no_minimise = true;
+        send(j, j.srv, j.addr, false, now_ms);
+        return;
+    }
+
+    // The chain from the name asked to the records of its type, as far as this answer goes.
+    std::vector<rr> links, final_set;
+    std::string cur = j.target;
+    for (int hop = 0; hop <= m_o.max_cname; ++hop)
+    {
+        for (const rr& r : an)
+            if (r.owner == cur && r.type == j.qtype && in_zone(r))
+                final_set.push_back(r);
+        if (!final_set.empty() || j.qtype == type::CNAME)
+            break;
+        const rr* c = nullptr;
+        for (const rr& r : an)
+            if (r.owner == cur && r.type == type::CNAME && in_zone(r))
+            {
+                c = &r;
+                break;
+            }
+        if (!c)
+            break;
+        links.push_back(*c);
+        cur = c->rdata;
+    }
+    if (!final_set.empty())
+    {
+        std::vector<rr> all = j.chain;
+        all.insert(all.end(), links.begin(), links.end());
+        all.insert(all.end(), final_set.begin(), final_set.end());
+        finish(j, rcode::NOERROR, all, {}, ede::none, {}, true, now_ms);
+        return;
+    }
+    if (!links.empty())
+    {
+        j.cnames += static_cast<int>(links.size());
+        m_c.cname += links.size();
+        if (j.cnames > m_o.max_cname)
+        {
+            fail(j, ede::other, "a CNAME chain longer than 8", now_ms);
+            return;
+        }
+        j.chain.insert(j.chain.end(), links.begin(), links.end());
+        // The chain ends in a name this answer says nothing more of: NXDOMAIN or NODATA there, else resolved anew.
+        if (rc == rcode::NXDOMAIN || (an.size() == links.size() && j.recursive))
+        {
+            j.target = cur;
+            finish(j, rc, j.chain, soa_of(au), ede::none, {}, true, now_ms);
+            return;
+        }
+        j.target = cur;
+        start(j, now_ms);
+        return;
+    }
+    if (rc == rcode::NXDOMAIN)
+    {
+        finish(j, rcode::NXDOMAIN, j.chain, soa_of(au), ede::none, {}, true, now_ms);
+        return;
+    }
+    if (!j.recursive && !cut.empty())
+    {
+        follow_referral();
+        return;
+    }
+    // No answer and no referral: NODATA from a server that says so with its SOA, or from a forwarder.
+    const std::vector<rr> soa = soa_of(au);
+    if (!soa.empty() || j.recursive || (msg[2] & 0x04))
+    {
+        finish(j, rcode::NOERROR, j.chain, soa, ede::none, {}, true, now_ms);
+        return;
+    }
+    ++m_c.lame;
+    attempt_failed(j, now_ms);
+}
+
+void resolver::fail(job& j, uint16_t code, std::string_view why, int64_t now_ms)
+{
+    ++m_c.servfail;
+    finish(j, rcode::SERVFAIL, {}, {}, code, why, false, now_ms);
+}
+
+void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const std::vector<rr>& authority,
+                      uint16_t code, std::string_view text, bool cache_it, int64_t now_ms)
+{
+    resolution r;
+    r.rcode = rc;
+    r.ede = code;
+    r.ede_text = std::string(text);
+    uint8_t buf[answer_cap];
+    writer w(buf, sizeof buf);
+    w.put16(0);
+    w.put16(0x8180);
+    w.put16(1);
+    w.put16(0);
+    w.put16(0);
+    w.put16(0);
+    w.put(j.qname.data(), j.qname.size());
+    w.offer(j.qname, header_len);
+    w.put16(j.qtype);
+    w.put16(rclass::IN);
+    const size_t qend = w.size();
+    uint32_t ttl = m_o.max_ttl;
+    uint8_t tmp[max_name];
+    const auto put = [&](const rr& x, uint32_t t) {
+        const size_t at = w.size();
+        write_rr(w, x.owner, x.type, t, x.rdata);
+        size_t next = 0;
+        if (!w.overflowed() && read_name(buf, w.size(), at, tmp, next))
+            r.ttl_at.push_back(static_cast<uint16_t>(next + 4 - qend));
+        ttl = std::min(ttl, t);
+    };
+    for (const rr& x : answer)
+        put(x, std::min(x.ttl, m_o.max_ttl));
+    for (const rr& x : authority)
+    {
+        // A negative answer lives as long as the lesser of the SOA's TTL and its minimum (RFC 2308 5).
+        uint32_t t = x.ttl;
+        if (x.type == type::SOA && x.rdata.size() >= 4)
+            t = std::min(t, rd32(reinterpret_cast<const uint8_t*>(x.rdata.data()) + x.rdata.size() - 4));
+        put(x, std::min(t, m_o.max_negative_ttl));
+    }
+    if (w.overflowed())
+    {
+        r = resolution{};
+        r.rcode = rcode::SERVFAIL;
+        r.ede = ede::other;
+        r.ede_text = "the answer is too large";
+        cache_it = false;
+    }
+    else
+    {
+        r.an = static_cast<uint16_t>(answer.size());
+        r.ns = static_cast<uint16_t>(authority.size());
+        r.sections.assign(reinterpret_cast<const char*>(buf) + qend, w.size() - qend);
+        // A negative answer without an SOA says nothing about how long it holds, so it is not kept.
+        r.ttl = (answer.empty() && authority.empty()) ? 0 : ttl;
+        for (size_t i = 0; i < answer.size(); ++i)
+            if (answer[i].type == type::CNAME)
+                r.chain.push_back(answer[i].rdata);
+    }
+    if (cache_it && m_cache && r.ttl > 0)
+    {
+        cache::entry_in e;
+        e.rcode = r.rcode;
+        e.an = r.an;
+        e.ns = r.ns;
+        e.sections = r.sections;
+        e.ttl_at = r.ttl_at.data();
+        e.ttl_count = static_cast<uint16_t>(r.ttl_at.size());
+        e.ttl = r.ttl;
+        e.stale = m_o.stale;
+        m_cache->insert(cache::key{j.qname, j.qtype}, e, static_cast<uint32_t>(now_ms / 1000));
+    }
+    std::vector<waiter> ws = std::move(j.waiters);
+    if (j.ticket)
+    {
+        m_io.cancel(j.ticket);
+        m_by_ticket.erase(j.ticket);
+    }
+    m_by_question.erase(j.key);
+    m_jobs.erase(j.id);
+    for (waiter& x : ws)
+        if (x.parent)
+            ns_found(x.parent, x.ns_name, r, now_ms);
+        else if (x.done)
+            x.done(r);
+}
+
+void resolver::tick(int64_t now_ms)
+{
+    std::vector<uint64_t> due;
+    for (const auto& [id, j] : m_jobs)
+        if ((j->ticket && now_ms >= j->ticket_deadline) || now_ms >= j->b->deadline)
+            due.push_back(id);
+    for (const uint64_t id : due)
+    {
+        job* j = find(id);
+        if (!j)
+            continue;
+        if (now_ms >= j->b->deadline)
+        {
+            ++m_c.budget;
+            fail(*j, ede::no_reachable_authority, "no answer within the question's time", now_ms);
+            continue;
+        }
+        ++m_c.timeouts;
+        attempt_failed(*j, now_ms);
+    }
+}
+
+int64_t resolver::next_deadline() const
+{
+    int64_t at = 0;
+    for (const auto& [id, j] : m_jobs)
+    {
+        const int64_t d = j->ticket ? std::min(j->ticket_deadline, j->b->deadline) : j->b->deadline;
+        if (at == 0 || d < at)
+            at = d;
+    }
+    return at;
+}
+
+}   // namespace socketley::dns

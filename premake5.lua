@@ -3037,8 +3037,9 @@ project "test_dns"
     }
 
     files {
-        "test/unit/test_dns.cpp",
-        "socketley/shared/dns/wire.cpp",
+        "test/unit/test_dns.cpp", "test/unit/test_dns_iterator.cpp",
+        "socketley/shared/dns/wire.cpp", "socketley/shared/dns/message.cpp", "socketley/shared/dns/cache.cpp",
+        "socketley/shared/dns/resolver.cpp",
         "socketley/runtime/dns/dns_zone.cpp",
         "socketley/runtime/dns/dns_answer.cpp",
         "socketley/runtime/dns/dns_sign.cpp", "socketley/shared/dns/canonical.cpp",
