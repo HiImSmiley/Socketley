@@ -298,12 +298,12 @@ bool storage_run::lists_bucket(const std::shared_ptr<conn>& c, const bucket_info
 }
 
 bool storage_run::app_allowed(const std::shared_ptr<conn>& c, std::string_view method, std::string_view bucket,
-                              std::string_view key, std::string_view query)
+                              std::string_view key, std::string_view query, const object_meta* m)
 {
     std::vector<std::pair<std::string, std::string>> q;
     if (!query.empty())
         q.emplace_back(std::string(query), std::string{});
-    return app_judged(c, method, bucket, key, std::move(q));
+    return app_judged(c, method, bucket, key, std::move(q), m);
 }
 
 bool storage_run::app_lists(const std::shared_ptr<conn>& c, std::string_view bucket, std::string_view prefix,
@@ -318,7 +318,8 @@ bool storage_run::app_lists(const std::shared_ptr<conn>& c, std::string_view buc
 }
 
 bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view method, std::string_view bucket,
-                             std::string_view key, std::vector<std::pair<std::string, std::string>> query)
+                             std::string_view key, std::vector<std::pair<std::string, std::string>> query,
+                             const object_meta* m)
 {
     // Nothing to judge leaves the verdict at its allowed default, decided before any copy.
     if (!needs_judging(c->anonymous ? nullptr : c->user.get()))
@@ -328,6 +329,10 @@ bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view me
     const std::string_view old_method = r.method;
     std::string old_bucket = std::move(r.bucket), old_key = std::move(r.key);
     auto old_query = std::move(r.query);
+    // What judging leaves on the request is the request's own again afterwards, as its method and names are.
+    const uint8_t old_need = std::exchange(c->acl_need, uint8_t{0});
+    const bool old_hide = c->hide_missing, old_admitted = c->policy_admitted, old_replica = c->replica,
+               old_by_acl = c->by_acl;
     r.method = method;
     r.bucket.assign(bucket);
     r.key.assign(key);
@@ -344,6 +349,14 @@ bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view me
     rv.key     = r.key;
     if ((v.allowed || v.anonymous) && needs_judging(v.anonymous ? nullptr : v.user.get()))
         apply_policy(c, rv, v);
+    // A request the bucket left to the object's own grants is admitted only by them, read while r.bucket is the one judged.
+    if (v.allowed && c->acl_need)
+        v.allowed = m && acl_admits(c, *m);
+    c->acl_need        = old_need;
+    c->hide_missing    = old_hide;
+    c->policy_admitted = old_admitted;
+    c->replica         = old_replica;
+    c->by_acl          = old_by_acl;
     r.method = old_method;
     r.bucket = std::move(old_bucket);
     r.key    = std::move(old_key);
@@ -1151,10 +1164,10 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
     w->one = [this, raw, done, remove_then_done](const list_entry& e)
     {
         // Each key is judged as the single file's operation is, since a policy may deny on a key under the folder.
-        const auto allowed = [this, raw](std::string_view method, const std::string& bucket, const std::string& key)
+        const auto allowed = [this, raw, &e](std::string_view method, const std::string& bucket, const std::string& key)
         {
             const auto cc = raw->who.lock();
-            return cc && !cc->dead && app_allowed(cc, method, bucket, key);
+            return cc && !cc->dead && app_allowed(cc, method, bucket, key, {}, &e.meta);
         };
         const uint64_t held = raw->removing ? 0 : e.meta.size;
         const std::string dst_key = raw->removing ? std::string{} : raw->dst_prefix + e.key.substr(raw->prefix.size());

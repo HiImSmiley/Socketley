@@ -1033,13 +1033,14 @@ public:
     void app_forward(const std::shared_ptr<conn>& c, std::string_view method, std::string bucket, std::string key,
                      std::string_view extra_name = {}, std::string extra_value = {},
                      std::vector<std::pair<std::string, std::string>> query = {});
-    // Whether the request's user may do `method` to `bucket`/`key` as S3 would judge it.
+    // Whether the request's user may do `method` to `bucket`/`key` as S3 would judge it; an object's own grants
+    // admit only with its `m`, and without it what they alone would let in is refused.
     bool app_allowed(const std::shared_ptr<conn>& c, std::string_view method, std::string_view bucket,
-                     std::string_view key, std::string_view query = {});
+                     std::string_view key, std::string_view query = {}, const object_meta* m = nullptr);
     // Whether the user may list `bucket` under `prefix`, judged with the prefix and delimiter as S3 would see them.
     bool app_lists(const std::shared_ptr<conn>& c, std::string_view bucket, std::string_view prefix, bool delimited);
     bool app_judged(const std::shared_ptr<conn>& c, std::string_view method, std::string_view bucket, std::string_view key,
-                    std::vector<std::pair<std::string, std::string>> query);
+                    std::vector<std::pair<std::string, std::string>> query, const object_meta* m = nullptr);
     // Whether the user lists bucket `b` among its own: one it owns, one a policy lets it list, every one for an admin.
     bool lists_bucket(const std::shared_ptr<conn>& c, const bucket_info& b);
     // Every page of a listing as one, up to the bound an application lists to.

@@ -484,21 +484,15 @@ bool storage_run::share_target(const std::shared_ptr<conn>& c, std::string_view 
 bool storage_run::link_allows(const std::shared_ptr<conn>& c, const link_maker& maker, std::string_view method,
                               std::string_view bucket, std::string_view key)
 {
-    // The visitor's own identity, and what judging leaves on the request, are put back however the maker's is judged.
+    // The visitor's own identity is put back however the maker's is judged; a maker let in only by an object's own
+    // grants is not, since app_allowed is given no object to read them from.
     auto user      = std::exchange(c->user, maker.user);
     auto principal = std::exchange(c->principal, maker.principal);
     const bool anonymous = std::exchange(c->anonymous, maker.anonymous);
-    const uint8_t acl_need = std::exchange(c->acl_need, uint8_t{0});
-    const bool hide = c->hide_missing, admitted = c->policy_admitted, replica = c->replica;
-    // A maker let in only by an object's own grants is not, since the visitor is served without them.
-    const bool allowed = app_allowed(c, method, bucket, key) && c->acl_need == 0;
-    c->user            = std::move(user);
-    c->principal       = std::move(principal);
-    c->anonymous       = anonymous;
-    c->acl_need        = acl_need;
-    c->hide_missing    = hide;
-    c->policy_admitted = admitted;
-    c->replica         = replica;
+    const bool allowed   = app_allowed(c, method, bucket, key);
+    c->user      = std::move(user);
+    c->principal = std::move(principal);
+    c->anonymous = anonymous;
     return allowed;
 }
 

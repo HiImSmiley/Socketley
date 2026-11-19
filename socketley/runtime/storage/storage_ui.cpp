@@ -1374,7 +1374,8 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
                         from = slash + 1;
                     }
                     const std::string_view name = std::string_view(e.key).substr(from);
-                    if (name.empty() || fold(name).find(h->q) == std::string::npos || !app_allowed(cc, "GET", bucket, e.key))
+                    if (name.empty() || fold(name).find(h->q) == std::string::npos ||
+                        !app_allowed(cc, "GET", bucket, e.key, {}, &e.meta))
                         continue;
                     h->files += h->files.empty() ? "{\"bucket\":" : ",{\"bucket\":";
                     socketley::json::quote_into(h->files, bucket);
@@ -1606,7 +1607,7 @@ void storage_run::ui_taken(const std::shared_ptr<conn>& c)
                 ch = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
             static const std::set<std::string> photos = {"jpg", "jpeg", "jpe", "tif", "tiff", "dng", "heic", "heif", "hif"};
             if (!photos.contains(ext) || is_encrypted(e.meta) || is_compressed(e.meta) || is_tiered(e.meta) ||
-                !app_allowed(cc, "GET", bucket, e.key))
+                !app_allowed(cc, "GET", bucket, e.key, {}, &e.meta))
                 continue;
             const auto it = m_taken.find(bucket + '\n' + e.key + '\n' + e.meta.etag());
             if (it != m_taken.end())

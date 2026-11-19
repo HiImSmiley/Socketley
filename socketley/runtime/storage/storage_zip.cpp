@@ -315,7 +315,7 @@ void storage_run::zip_start(const std::shared_ptr<conn>& c, std::string bucket, 
             }
             // What only its client's key opens cannot be read here, and what the user may not read is not given.
             if (sse_mode_of(e.meta) == sse_mode::c ||
-                !(as ? link_allows(c, *as, "GET", bucket, e.key) : app_allowed(c, "GET", bucket, e.key)))
+                !(as ? link_allows(c, *as, "GET", bucket, e.key) : app_allowed(c, "GET", bucket, e.key, {}, &e.meta)))
             {
                 ++skipped;
                 continue;
