@@ -512,6 +512,8 @@ function actions(r) {
     // An edge's agents and shares, known to be an edge once its configuration has been read.
     r.type === 'tunnel' && shown && shown.name === n && shown.conf && shown.conf.mode !== 'agent'
       ? { icon: 'users', label: 'Agents', full: true, fn: () => tunnelDlg(r) } : null,
+    r.type === 'stream' && on ? { icon: 'stream', label: 'Topics', full: true, fn: () => streamDlg(r, 'topics') } : null,
+    r.type === 'stream' && on ? { icon: 'users', label: 'Groups', full: true, fn: () => streamDlg(r, 'groups') } : null,
     { icon: 'edit', label: 'Edit', full: true, fn: () => editDlg(r) },
     { icon: 'trash', label: 'Remove', full: true, bad: true, fn: async () => {
       if (!await ask({ title: 'Remove ' + n + '?', text: 'It stops and is gone, with its configuration. Its data (a storage directory, a cache file) stays where it is.', ok: 'Remove', danger: true })) return;
@@ -926,6 +928,41 @@ async function editDlg(r) {
   };
   const L = modal('Edit ' + r.name, [el('p', { class: 'mut', style: 'font-size:12.5px;margin-top:0', text: running ? 'Only what you change is sent. Limits take effect at once; a field marked restart waits for the next start, which Save & restart does now.' : 'Only what you change is sent; it takes effect at the next start.' }), nameBox, fields.box, rawBox],
     [toggle, el('span', { style: 'flex:1' }), btn(null, 'Cancel', () => L.close()), running ? btn('restart', 'Save & restart', () => save(true), '') : null, btn(null, 'Save', () => save(false), 'pri')], true);
+}
+
+// ─── a stream's topics and groups ───────────────────────────────────────────
+// What the CLI's `topics` and `groups` say, a row each, and a topic's or a group's own page of it on a click.
+async function streamDlg(r, what) {
+  const body = el('div');
+  const L = modal((what === 'topics' ? 'Topics of ' : 'Consumer groups of ') + r.name, [body],
+    [el('span', { style: 'flex:1' }), btn(null, 'Close', () => L.close())], true);
+  const fields = line => { const [name, ...kv] = line.split(' '); const o = { name }; for (const p of kv) { const i = p.indexOf('='); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); else o.state = p; } return o; };
+  const ms = v => { const n = +v; if (!(n >= 0)) return 'forever'; const d = n / 86400000; return d >= 1 ? (Math.round(d * 10) / 10) + ' d' : Math.round(n / 3600000) + ' h'; };
+  const bytes = v => { let n = +v || 0, u = 0; while (n >= 1024 && u < 4) { n /= 1024; u++; } return (Math.round(n * 10) / 10) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][u]; };
+  const detail = async (verb, name) => {
+    const x = await run('stream', r.name, ...verb, name);
+    const pre = el('pre', { style: 'font-family:var(--mono);font-size:12px;white-space:pre-wrap;margin:0', text: (x.out || '').trim() || 'Nothing to say.' });
+    const D = modal(name, [pre], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => D.close())], true);
+  };
+  const x = await run('stream', r.name, what);
+  const rows = x.code ? [] : (x.out || '').split('\n').filter(Boolean).map(fields);
+  const T = el('table', { class: 'mtbl' });
+  if (what === 'topics') {
+    T.append(el('tr', {}, ...['Topic', 'Partitions', 'Size', 'Keeps'].map(t => el('th', { text: t }))));
+    for (const t of rows)
+      T.append(el('tr', { style: 'cursor:pointer', onclick: () => detail(['topic', 'show'], t.name) },
+        el('td', { class: 'w' }, el('b', { text: t.name })), el('td', { text: t.partitions || '' }),
+        el('td', { text: bytes(t.bytes) }), el('td', { text: ms(t['retention.ms']) })));
+    if (!rows.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: '4', text: x.code ? (x.out || 'The topics could not be read').trim() : 'No topic yet: a client makes one with CreateTopics, or socketley ' + r.name + ' topic create <name>.' })));
+  } else {
+    T.append(el('tr', {}, ...['Group', 'State', 'Members', 'Generation'].map(t => el('th', { text: t }))));
+    for (const g of rows)
+      T.append(el('tr', { style: 'cursor:pointer', onclick: () => detail(['group', 'show'], g.name) },
+        el('td', { class: 'w' }, el('b', { text: g.name })), el('td', { text: g.state || '' }),
+        el('td', { text: g.members || '0' }), el('td', { text: g.generation || '' })));
+    if (!rows.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: '4', text: x.code ? (x.out || 'The groups could not be read').trim() : 'No consumer group has joined or committed yet.' })));
+  }
+  body.append(T);
 }
 
 // ─── a tunnel edge's agents and shares ──────────────────────────────────────
