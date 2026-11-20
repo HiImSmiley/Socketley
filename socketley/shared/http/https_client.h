@@ -29,7 +29,8 @@ public:
     client& operator=(const client&) = delete;
     ~client();
 
-    // Where every request connects, a host:port in place of the URL's, which is still the name sent and verified.
+    // Where every request connects, a host:port (or a host, at the URL's port) in place of the URL's, which is still
+    // the name sent and verified.
     void connect_to(std::string hostport) { m_connect = std::move(hostport); }
     // Whether a name may lead only to a public address, as a stranger's must, while connect_to's is dialled.
     void public_only(bool on) { m_public_only = on; }

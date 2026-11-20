@@ -5,6 +5,7 @@
 #include "../../shared/http/http_framing.h"
 #include "../../shared/http/https_client.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/util/settings.h"
 
 namespace socketley::stream
 {
@@ -70,6 +71,11 @@ void db_follower::main()
         say(secret.empty() ? "the key file " + m_key_file + " holds no key" : err);
         return;
     }
+    // A db elsewhere is dialled where it is public; one of this daemon is named db://, and a test's stands in by
+    // SOCKETLEY_STREAM_CDC_CONNECT.
+    if (const char* to = socketley::settings::text("SOCKETLEY_STREAM_CDC_CONNECT"))
+        cl.connect_to(to);
+    cl.public_only(true);
     constexpr size_t bound = 100000;
     while (!m_stop)
     {

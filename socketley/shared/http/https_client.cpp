@@ -167,6 +167,9 @@ int client::dial(const std::string& url, std::string& path, std::string& hostpor
         dial_host = m_connect.substr(0, colon);
         dial_port = m_connect.substr(colon + 1);
     }
+    // A host alone is dialled at the URL's port.
+    else if (!m_connect.empty())
+        dial_host = m_connect;
     const std::vector<socketley::endpoint> res =
         socketley::resolve_now(dial_host, dial_port.c_str(), AF_UNSPEC, std::chrono::seconds(timeout_s));
     if (res.empty())

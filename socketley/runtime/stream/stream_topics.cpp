@@ -144,6 +144,8 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
                 return "max.message.bytes is between 0 and 1073741824";
             if (std::string_view(k.name) == "segment.bytes" && v < 14)
                 return "segment.bytes is at least 14";
+            if (std::string_view(k.name) == "inbox.tolerance" && (v < 1 || v > 86400))
+                return "inbox.tolerance is between 1 and 86400 seconds";
             if (std::string_view(k.name) == "min.insync.replicas" && v != 1)
                 return "min.insync.replicas is 1 on a stream of one node";
             return {};

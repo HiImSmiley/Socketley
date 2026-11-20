@@ -2612,8 +2612,15 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
         std::map<std::string, std::string> configs;
         for (const auto& cf : t.configs)
+        {
+            if (!e && config_is_operators(cf.name))
+            {
+                e = err::policy_violation;
+                why = std::string(cf.name) + " is the operator's: socketley <stream> topic create --config";
+            }
             if (!cf.value_null)
                 configs[std::string(cf.name)] = std::string(cf.value);
+        }
         if (!e && !may(*c, acl_op::create, acl_resource::topic, t.name) &&
             !may(*c, acl_op::create, acl_resource::cluster, "kafka-cluster"))
         {
@@ -2891,7 +2898,10 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         std::string_view message;
     };
     std::vector<one> results;
+    // The operator's setting a request names, which refuses it whole as a policy, before any value is judged.
+    std::string operator_named;
     const auto apply = [&](int8_t type, std::string_view name, bool validate_only, auto&& each) {
+        operator_named.clear();
         one res{type, name, err::none, {}};
         topic_meta* tm = type == 2 ? m_topics.find_mut(name) : nullptr;
         if (type != 2)
@@ -2906,11 +2916,32 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         else
         {
             std::map<std::string, std::string> next = incremental ? tm->configs : std::map<std::string, std::string>{};
+            // A whole new set keeps the operator's settings, which no client sets, changes or removes.
+            if (!incremental)
+                for (const auto& [k, val] : tm->configs)
+                    if (config_is_operators(k))
+                        next[k] = val;
             std::string why;
+            const auto operators_changed = [&] {
+                for (const auto* m : {&next, &tm->configs})
+                    for (const auto& [k, val] : *m)
+                        if (config_is_operators(k))
+                        {
+                            const auto a = next.find(k), b = tm->configs.find(k);
+                            if (a == next.end() || b == tm->configs.end() || a->second != b->second)
+                                return k;
+                        }
+                return std::string();
+            };
             if (!each(next, why))
             {
-                res.error = err::invalid_config;
+                res.error = operator_named.empty() ? err::invalid_config : err::policy_violation;
                 res.message = keep.emplace_back(why);
+            }
+            else if (const std::string k = operators_changed(); !k.empty())
+            {
+                res.error = err::policy_violation;
+                res.message = keep.emplace_back(k + " is the operator's: socketley <stream> topic create --config");
             }
             else if (!validate_only)
             {
@@ -2938,6 +2969,13 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         for (const auto& res : q.resources)
             apply(res.resource_type, res.resource_name, q.validate_only,
                   [&](std::map<std::string, std::string>& next, std::string& why) {
+                      for (const auto& cf : res.configs)
+                          if (config_is_operators(cf.name))
+                          {
+                              operator_named = std::string(cf.name);
+                              why = operator_named + " is the operator's: socketley <stream> topic create --config";
+                              return false;
+                          }
                       for (const auto& cf : res.configs)
                       {
                           const std::string key(cf.name), value(cf.value_null ? std::string_view() : cf.value);
@@ -2972,6 +3010,13 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
     for (const auto& res : q.resources)
         apply(res.resource_type, res.resource_name, q.validate_only,
               [&](std::map<std::string, std::string>& next, std::string& why) {
+                  for (const auto& cf : res.configs)
+                      if (config_is_operators(cf.name))
+                      {
+                          operator_named = std::string(cf.name);
+                          why = operator_named + " is the operator's: socketley <stream> topic create --config";
+                          return false;
+                      }
                   for (const auto& cf : res.configs)
                   {
                       if (cf.value_null)

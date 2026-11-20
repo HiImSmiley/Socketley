@@ -426,7 +426,13 @@ void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::
         std::string lines;
         if (const json::jvalue* cfg = json::member(doc, "configs"); cfg && cfg->k == json::jvalue::kind::array)
             for (const auto& e : cfg->items)
+            {
+                // A source or an inbox names an address, a file or a secret: the operator's, set with the CLI.
+                if (config_is_operators(json::string_of(e, "name")))
+                    return respond(c, 403, "{\"error_code\":40301,\"message\":" +
+                                               q(std::string(json::string_of(e, "name")) + " is the operator's: socketley <stream> topic create --config") + "}");
                 lines += std::string(json::string_of(e, "name")) + "=" + std::string(json::string_of(e, "value")) + "\n";
+            }
         socketley::bytes::writer w(command_prefix);
         w.u8(static_cast<uint8_t>(verb::topic_create));
         w.bytes(name);
@@ -978,11 +984,29 @@ void web_front::inbox(const std::shared_ptr<wconn>& c, const web_request& rq, co
         return it == t->configs.end() ? std::string() : it->second;
     };
     std::string why;
-    if (!inbox_signature_ok(settings, rq, socketley::wall::now_sec(), why))
+    const int64_t now_s = socketley::wall::now_sec();
+    if (!inbox_signature_ok(settings, rq, now_s, why))
     {
         ++m_run.m_c.auth_failed;
         return respond(c, settings("inbox").empty() ? 404 : 401, "{\"error_code\":401,\"message\":" + q(why) + "}");
     }
+    // The signature names one delivery: it is kept while its time may still be taken (a day where none is signed).
+    while (!m_delivered_order.empty() &&
+           (m_delivered_order.front().first < now_s || m_delivered_order.size() > max_delivered))
+    {
+        if (auto it = m_delivered.find(m_delivered_order.front().second);
+            it != m_delivered.end() && it->second == m_delivered_order.front().first)
+            m_delivered.erase(it);
+        m_delivered_order.pop_front();
+    }
+    const bool standard = settings("inbox") == "standard";
+    const std::string seen = topic + '\0' + rq.header(standard ? std::string("webhook-signature") : settings("inbox.header"));
+    if (m_delivered.contains(seen))
+        return respond(c, 200, R"({"duplicate":true})");
+    const bool timed = standard || !settings("inbox.fields").empty();
+    const int64_t until = now_s + (timed ? inbox_tolerance(settings) : 86400);
+    m_delivered[seen] = until;
+    m_delivered_order.emplace_back(until, seen);
     to_produce r;
     r.value = rq.body;
     r.value_null = false;
@@ -998,8 +1022,11 @@ void web_front::inbox(const std::shared_ptr<wconn>& c, const web_request& rq, co
     c->principal = "Runtime:socketley";
     std::vector<to_produce> one;
     one.push_back(std::move(r));
-    produce(c, topic, std::move(one), [this](const std::shared_ptr<wconn>& cc, const std::vector<produced>& out) {
+    produce(c, topic, std::move(one), [this, seen](const std::shared_ptr<wconn>& cc, const std::vector<produced>& out) {
         const auto& p = out[0];
+        // Not written: the sender's next try is taken.
+        if (p.error)
+            m_delivered.erase(seen);
         if (p.error && p.error != 403)
             respond(cc, p.error, "{\"error_code\":" + std::to_string(p.error) + ",\"message\":" + q(p.message) + "}");
         else if (p.error)

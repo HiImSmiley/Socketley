@@ -21251,7 +21251,11 @@ and
 .BR inbox.secret ;
 a signed time is taken within
 .B inbox.tolerance
-seconds (300). The body is the record's value, its key
+seconds (300, at most 86400), and a delivery whose signature came before is
+answered 200 and not written again. The inbox settings are the operator's, set
+with
+.BR "topic create \-\-config" ;
+a client's CreateTopics or AlterConfigs naming one is refused. The body is the record's value, its key
 .B ?key=
 or the header
 .B inbox.key\-header
@@ -21602,7 +21606,7 @@ and
 .BR \-\-keys ,
 or its whole line), and followed by its
 .B /_replicate
-as a replica follows it. Each change of the collection is written as Debezium
+as a replica follows it, at a public address only. Each change of the collection is written as Debezium
 writes one: the key
 .BR {"id":...} ,
 the value
@@ -21621,6 +21625,13 @@ Where it stands is the db's change number, kept in
 .B <state>/stream/<name>/meta/cdc\-<topic>
 over a restart; a db that no longer holds the changes after it sends its whole
 copy again, as a snapshot.
+The
+.B source
+settings, like the
+.B inbox
+ones, are the operator's: given here, never by a client, whose CreateTopics or
+AlterConfigs naming one is refused with POLICY_VIOLATION, and kept when its
+AlterConfigs replaces the others.
 .B topic show
 gives where it stands
 .RB ( "source state: following shop/orders" ,
@@ -27535,6 +27546,19 @@ A test aid that sets the
 to which every JMAP push is posted.
 The certificate is still checked for the name in the push URL. A test can thus
 receive the pushes of a URL it does not own. Default: the URL's own host.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_STREAM_CDC_CONNECT
+A test aid that sets the host, or
+.IR host : port ,
+at which a stream topic's
+.B http://
+or
+.B https://
+source is dialled, which is otherwise refused unless the address is public. A
+test can thus follow a db of its own machine by address. Default: the source's
+own host.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

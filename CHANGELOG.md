@@ -387,6 +387,11 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   begins with, `c`, `u`, `d` and a tombstone after it), going on from the db's change number over a restart.
   `source=db://<runtime>/<collection>` follows a db of this daemon by name over the request channel, with no key,
   wherever it runs; `topic show` gives where a fed topic stands.
+- A topic's `source*` and `inbox*` settings are the operator's, given with `topic create --config`: a Kafka client's
+  CreateTopics or AlterConfigs naming one, and `--web`'s topic create, are refused with POLICY_VIOLATION, and a
+  client's AlterConfigs that replaces a topic's settings keeps them. An http(s) source is dialled only at a public
+  address. `inbox.tolerance` is at most a day, and a webhook delivered again within it is answered and not written
+  twice.
 
 A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.

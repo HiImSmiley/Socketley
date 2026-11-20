@@ -246,6 +246,8 @@ inline constexpr setting table[] = {
      "a CA file the certificates of JMAP push URLs are checked against"},
     {"SOCKETLEY_MAIL_PUSH_CONNECT", kind::text, audience::test, 0, 0, "the URL's host",
      "the host:port every JMAP push is sent to, the URL's name still the one checked"},
+    {"SOCKETLEY_STREAM_CDC_CONNECT", kind::text, audience::test, 0, 0, "the source's host",
+     "the host (or host:port) a CDC topic's http(s) source is dialled at, past the rule that it be a public address"},
     {"SOCKETLEY_MAIL_IDLE_MS", kind::number, audience::test, 100, no_max, "0",
      "milliseconds a mail runtime's connection may be quiet, or its TLS handshake take, before it is closed"},
     {"SOCKETLEY_MAIL_BAYES_FOLD_MS", kind::number, audience::test, 100, no_max, "600000",

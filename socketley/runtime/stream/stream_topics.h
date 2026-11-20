@@ -26,6 +26,12 @@ const std::vector<config_key>& topic_config_keys();
 const config_key* find_config_key(std::string_view name);
 // A setting no answer shows the value of, as Kafka hides a password: the inbox's secret.
 inline bool config_is_secret(std::string_view name) { return name == "inbox.secret"; }
+// Settings that name an address, a file or a secret of the operator's: set from the CLI only, never by a client's
+// CreateTopics or AlterConfigs.
+inline bool config_is_operators(std::string_view name)
+{
+    return name == "source" || name.starts_with("source.") || name == "inbox" || name.starts_with("inbox.");
+}
 // Why `value` is no value for the setting, empty when it is.
 std::string config_value_refusal(const config_key& k, std::string_view value);
 

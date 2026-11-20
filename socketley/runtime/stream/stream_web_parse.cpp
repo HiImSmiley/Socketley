@@ -103,6 +103,14 @@ std::vector<std::string_view> json_records(std::string_view body)
     return out;
 }
 
+int64_t inbox_tolerance(const std::function<std::string(std::string_view)>& settings)
+{
+    int64_t tolerance = 300;
+    if (const std::string t = settings("inbox.tolerance"); !t.empty())
+        std::from_chars(t.data(), t.data() + t.size(), tolerance);
+    return std::clamp<int64_t>(tolerance, 1, 86400);
+}
+
 bool inbox_signature_ok(const std::function<std::string(std::string_view)>& settings, const web_request& rq,
                         int64_t now_s, std::string& why)
 {
@@ -113,9 +121,7 @@ bool inbox_signature_ok(const std::function<std::string(std::string_view)>& sett
         why = "the topic's inbox has no inbox.secret";
         return false;
     }
-    int64_t tolerance = 300;
-    if (const std::string t = settings("inbox.tolerance"); !t.empty())
-        std::from_chars(t.data(), t.data() + t.size(), tolerance);
+    const int64_t tolerance = inbox_tolerance(settings);
     const auto in_time = [&](std::string_view ts) {
         int64_t v = 0;
         const auto [end, ec] = std::from_chars(ts.data(), ts.data() + ts.size(), v);

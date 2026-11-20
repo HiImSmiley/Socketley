@@ -38,6 +38,8 @@ command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit
 export PATH="$COMPAT:$PATH"
 export PYTHONUSERBASE="$PYUSER"
 daemon_isolate streamcdc
+# The dbs here are this machine's: an http(s) source is dialled only at a public address, unless a test says where.
+export SOCKETLEY_STREAM_CDC_CONNECT=127.0.0.1
 T=$SOCKETLEY_TMPD
 P=$((SL_PORT_BASE + 1830))
 PD=$((SL_PORT_BASE + 1838))

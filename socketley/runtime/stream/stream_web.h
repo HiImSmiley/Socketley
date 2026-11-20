@@ -4,11 +4,13 @@
 // service that sends it. Every shard answers it; a record goes to the shard that leads its partition, and a stream
 // reads each partition from the shard that leads it, through the words the CLI and scripts use.
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "../../shared/http/conn_server.h"
@@ -60,6 +62,11 @@ public:
     bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
 private:
+    // The webhooks taken, by their signature, until their time is past: a delivery sent again is answered and not
+    // written twice, as Standard Webhooks asks of a receiver.
+    std::unordered_map<std::string, int64_t> m_delivered;
+    std::deque<std::pair<int64_t, std::string>> m_delivered_order;
+    static constexpr size_t max_delivered = 100000;
     void handle(const std::shared_ptr<wconn>& c, web_request rq);
     void route(const std::shared_ptr<wconn>& c, const web_request& rq);
     void respond(const std::shared_ptr<wconn>& c, int status, std::string_view body,
