@@ -20782,7 +20782,9 @@ Each shard is a broker of its own. With
 .BI "\-\-shards " n
 the stream listens on its port, which every shard answers, and each shard on
 .B port+1+shard
-as well; the metadata names the shards as brokers 0 to n\-1 and a client sends
+as well (not under
+.BR \-\-no\-cluster ,
+below); the metadata names the shards as brokers 0 to n\-1 and a client sends
 each partition to the shard that leads it, so no record crosses between shards.
 A container, NAT or firewall must pass every one of those ports, as for a
 cache in cluster mode. A topic's partitions are spread over the shards when it
@@ -20953,6 +20955,35 @@ unless given.
 .TP
 .BI "\-\-partitions " n
 Partitions of a topic made without saying how many, 1 unless given.
+.TP
+.B \-\-no\-cluster
+One broker on one port: every shard answers
+.B \-p
+as broker 0, the leader of every partition and the coordinator of every group,
+and no shard binds a port of its own; for a network that opens one port.
+A shard passes on what another leads or coordinates: a produce's batches go to
+the leading shard as a produce of their own, copied across; a group's request
+goes whole to its coordinator; ListOffsets, DeleteRecords, OffsetForLeaderEpoch,
+DescribeProducers, DescribeGroups, DeleteGroups and ListGroups are asked of the
+shards concerned and their answers made one. A fetch asks the leading shard
+where the records lie and sends them from its file by sendfile, so a consumer
+still gets them without a copy; a fetch that waits waits at every leader at
+once. Each crossing costs a request over the shards' channel, about a
+round trip on the machine, which the per\-shard ports never pay. A group's join
+that waits longer than 30 seconds at another shard ends the connection, and the
+client joins again.
+.B stats
+counts, per shard,
+.B relayed_requests
+(client requests another shard helped answer) and
+.B relayed_bytes
+(record bytes produced across or fetched from another shard's files), and the
+start says once what the mode costs.
+.B \-\-cluster
+is the default said aloud. Set at
+.BR create ;
+a running stream takes it at its next start, and clients that held the other
+metadata ask again.
 .TP
 .B \-\-auto\-create
 Make a topic the first time a client names it in a Metadata request, as

@@ -58,6 +58,9 @@ public:
     // Bytes the logs may hold before a produce is refused, 0 for no bound (--max-bytes).
     void set_max_bytes(uint64_t n) { m_max_bytes = n; }
     uint64_t get_max_bytes() const { return m_max_bytes; }
+    // Every shard answers as one broker on -p, passing on what another shard leads, for a network with one port open.
+    void set_no_cluster(bool on) { m_no_cluster = on; }
+    bool get_no_cluster() const { return m_no_cluster; }
 
     std::string data_dir() const;
 
@@ -88,6 +91,7 @@ private:
     bool m_auto_create{false};
     uint32_t m_max_packet{100u << 20};
     uint64_t m_max_bytes{0};
+    bool m_no_cluster{false};
 
     std::unique_ptr<socketley::stream::stream_run> m_run;
     socketley::retired_runs<socketley::stream::stream_run> m_graveyard;

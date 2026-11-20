@@ -128,6 +128,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `socketley.stream.subscribe`, `unsubscribe`, `commit` and `lag` in scripts: a subscription reads every partition of
   a topic, waits at each end for what comes next, gives its function the records a batch at a time, and with
   `group=` commits what the function took, so a restarted runtime or a reloaded script goes on from there.
+- `--no-cluster` on a stream of several shards: one broker on one port, for a network that opens one. Every shard
+  answers as broker 0 and passes on what another shard leads or coordinates; a fetch sends the leading shard's file
+  by sendfile all the same. `stats` counts `relayed_requests` and `relayed_bytes`.
 - A stream takes batches compressed with gzip, snappy, lz4 and zstd, opens them to check their records, and opens
   them for `consume`, `socketley.stream.read`, `stream dump --records` and the cleaner of a compacted topic.
 

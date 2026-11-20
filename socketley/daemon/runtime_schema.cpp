@@ -211,6 +211,8 @@ constexpr row rows[] = {
     {"--dir", "L", "path", "Directory", "Where the logs are kept; <state>/stream/<name>/data unless given.", "Stream", {}, "/var/lib/socketley/stream/events"},
     {"--keep", "L", "duration", "Keep", "How long a topic that says nothing keeps its records, or forever; 7d unless given.", "Stream", {}, "30d"},
     {"--partitions", "L", "int", "Partitions", "Partitions of a topic made without saying how many.", "Stream", {}, "6"},
+    {"--cluster", "L", "switch", "A broker per shard", "Each shard a broker on a port of its own after -p (the default above one shard).", "Stream"},
+    {"--no-cluster", "L", "switch", "One broker", "Every shard answers as one broker on -p, passing on what another shard leads.", "Stream"},
     {"--auto-create", "L", "switch", "Auto-create topics", "Make a topic the first time a client names it.", "Stream"},
     {"--max-bytes", "L", "size", "Quota", "The most bytes the logs hold before a produce is refused.", "Stream", {}, "500G"},
     {"--max-packet", "L", "size", "Max request", "The largest request a client may send; 100M unless given.", "Stream", {}, "100M"},

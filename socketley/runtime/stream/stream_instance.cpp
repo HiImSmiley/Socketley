@@ -39,7 +39,7 @@ std::string stream_instance::config_refusal() const
     if (!m_users.empty() && m_users.front() != '/')
         return "stream: --users requires the absolute path of a file socketley mqtt-passwd writes\n";
     const uint32_t port = effective_port();
-    if (get_shards() > 1 && port + get_shards() > 65535)
+    if (get_shards() > 1 && !m_no_cluster && port + get_shards() > 65535)
         return "stream: -p " + std::to_string(port) + " with --shards " + std::to_string(get_shards()) +
                " needs the ports up to " + std::to_string(port + get_shards()) + ", past 65535\n";
     if (!m_dir.empty() && m_dir.front() != '/')
@@ -101,8 +101,8 @@ void stream_instance::listen_addresses(std::vector<std::string>& out) const
 {
     const uint16_t p = effective_port();
     out.push_back("tcp:" + std::to_string(p));
-    // Each shard is a broker of its own on the ports after the bootstrap one.
-    if (get_shards() > 1)
+    // Each shard is a broker of its own on the ports after the bootstrap one, unless all answer as one.
+    if (get_shards() > 1 && !m_no_cluster)
         for (uint32_t s = 0; s < get_shards(); ++s)
             out.push_back("tcp:" + std::to_string(p + 1 + s));
 }

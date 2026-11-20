@@ -72,6 +72,11 @@ stream_run::stream_run(stream_instance& owner, event_loop& loop)
 stream_run::~stream_run()
 {
     m_fetch_wake.clear();
+    m_fetch_gathers.clear();
+    m_inbound.clear();
+    m_subs.clear();
+    for (auto& [path, e] : m_foreign_fds)
+        ::close(e.first);
     m_parts.clear();
     m_offsets.reset();
     if (auto* mgr = m_owner.get_runtime_manager())
@@ -87,6 +92,7 @@ bool stream_run::start(std::string& why)
     if (const char* lose = socketley::settings::text("SOCKETLEY_STREAM_LOSE_ANSWERS"))
         m_lose_prefix = lose;
     m_shards = std::max<uint32_t>(1, m_owner.get_shards());
+    m_one_broker = m_shards > 1 && m_owner.get_no_cluster();
     m_port = m_owner.effective_port();
     m_state_dir = stream_state_dir(m_owner.get_name());
     mkdirs(m_state_dir + "/meta");
@@ -177,7 +183,13 @@ bool stream_run::start(std::string& why)
     const uint32_t addr = m_owner.get_bind_address().empty() ? htonl(INADDR_ANY) : m_owner.bind_in_addr();
     if (!m_boot.listen_tcp(addr, m_port, m_shards > 1, why))
         return false;
-    if (m_shards > 1)
+    if (m_one_broker && m_shard == 0)
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": --no-cluster: its " + std::to_string(m_shards) +
+                  " shards answer as one broker on port " + std::to_string(m_port) + ", so a partition another shard "
+                  "leads is passed on to it, a produce's records copied across; without it each shard is a broker "
+                  "of its own on ports " + std::to_string(m_port + 1) + "-" + std::to_string(m_port + m_shards) +
+                  " and nothing crosses. stats counts relayed_requests and relayed_bytes per shard").c_str());
+    if (m_shards > 1 && !m_one_broker)
     {
         m_own = std::make_unique<socketley::http::conn_server>(m_loop, this, m_owner, *this, 100000);
         if (m_owner.get_tls())
@@ -252,6 +264,17 @@ void stream_run::on_loop_turn()
         for (auto& w : wake)
         {
             w->queued = false;
+            if (w->on_wake)
+            {
+                if (!w->done)
+                {
+                    w->done = true;
+                    auto fn = std::move(w->on_wake);
+                    w->on_wake = nullptr;
+                    fn();
+                }
+                continue;
+            }
             // A connection gone takes the request's bytes with it, which the parked fetch's views point into.
             const auto alive = w->conn.lock();
             if (!alive || alive->dead)
@@ -439,6 +462,8 @@ void stream_run::finish(const std::shared_ptr<kconn>& c)
 {
     if (c->dead)
         return;
+    if (c->forwarded)
+        return deliver(c);
     c->in.erase(0, c->held_frame);
     c->held_frame = 0;
     socketley::http::conn_server::release_in(*c);
@@ -609,7 +634,7 @@ std::string stream_run::partition_dir(std::string_view topic, int32_t index) con
 
 uint16_t stream_run::broker_port(uint32_t shard) const
 {
-    return m_shards > 1 ? static_cast<uint16_t>(m_port + 1 + shard) : m_port;
+    return m_shards > 1 && !m_one_broker ? static_cast<uint16_t>(m_port + 1 + shard) : m_port;
 }
 
 std::string stream_run::advertised_host(const kconn& c) const
@@ -1222,20 +1247,20 @@ void stream_run::on_request_reply(uint64_t cookie, request_status st, std::strin
                                               st == request_status::ok ? reply : std::string_view("error: the shard leading the partition did not answer"));
         return;
     }
-    auto it = m_forwards.find(cookie);
-    if (it == m_forwards.end())
-        return;
-    auto c = it->second.lock();
-    m_forwards.erase(it);
-    if (!c || c->dead)
-        return;
-    if (st != request_status::ok || reply.size() < 8)
+    if (auto a = m_span_asks.find(cookie); a != m_span_asks.end())
     {
-        server_of(c)->close_conn(c);
+        auto [weak, s] = a->second;
+        m_span_asks.erase(a);
+        if (auto g = weak.lock())
+            took_spans(g, s, st == request_status::ok ? reply : std::string_view());
         return;
     }
-    c->out.append(reply);
-    finish(c);
+    auto it = m_subs.find(cookie);
+    if (it == m_subs.end())
+        return;
+    auto done = std::move(it->second);
+    m_subs.erase(it);
+    done(st == request_status::ok, reply);
 }
 
 void stream_run::command(uint64_t ticket, std::string_view payload)
@@ -1263,12 +1288,16 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             auto c = std::make_shared<kconn>();
             c->authed = true;
             c->forwarded = true;
+            c->ticket = ticket;
             // Judged as the client the sibling serves, by its principal and from its address.
             c->principal = principal;
             std::memcpy(&c->peer, peer.data(), std::min(peer.size(), sizeof c->peer));
-            handle(c, frame);
-            return answer(c->out);
+            c->in = std::move(frame);
+            run_forwarded(c);
+            return;
         }
+        case verb::spans:
+            return spans(ticket, payload);
         case verb::topics:
         {
             std::string out;
@@ -1680,6 +1709,11 @@ std::string stream_run::stats() const
     st::put(out, "records_in", m_c.records_in);
     st::put(out, "batches_in", m_c.batches_in);
     st::put(out, "zero_copy_bytes", m_c.zero_copy_bytes);
+    if (m_one_broker)
+    {
+        st::put(out, "relayed_requests", m_c.relayed_requests);
+        st::put(out, "relayed_bytes", m_c.relayed_bytes);
+    }
     st::put(out, "copied_bytes", m_c.copied_bytes);
     st::put(out, "cold_reads", cold);
     st::put(out, "fsyncs", m_ring.fsyncs);

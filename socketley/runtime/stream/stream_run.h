@@ -5,6 +5,9 @@
 // Every shard is a broker of its own, at -p plus one plus its index when there are several, and every shard answers
 // the bootstrap port with the whole metadata, so a client sends each partition to the shard that leads it and no byte
 // of a record crosses between shards. Shard 0 writes the topics file; the others are told to read it again.
+//
+// Under --no-cluster every shard answers as broker 0 on -p: what another shard leads is asked of it as a Kafka request
+// of its own, and a fetch has the leading shard name the span of its file, which this shard then sends by sendfile.
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -13,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -124,6 +128,46 @@ struct kconn : socketley::http::server_conn
     bool bare_sasl{false};
     // The peer is this machine, where PLAIN on a port without TLS gives the password to nobody else.
     bool loopback{false};
+    // A forwarded request's ticket on the channel, or with `on_done` the shard's own sub-request it answers.
+    uint64_t ticket{0};
+    std::function<void(bool, std::string_view)> on_done;
+};
+
+// What the shard leading a partition named of it for a fetch: its marks, and the span of the file the records are in,
+// this shard's own descriptor of it.
+struct part_got
+{
+    int16_t error{0};
+    int64_t hw{-1}, start{-1};
+    int fd{-1};
+    uint64_t pos{0};
+    uint32_t len{0};
+
+    part_got() = default;
+    part_got(part_got&& o) noexcept
+        : error(o.error), hw(o.hw), start(o.start), fd(std::exchange(o.fd, -1)), pos(o.pos), len(o.len) {}
+    part_got& operator=(part_got&& o) noexcept
+    {
+        if (this != &o)
+        {
+            if (fd >= 0)
+                ::close(fd);
+            error = o.error;
+            hw = o.hw;
+            start = o.start;
+            fd = std::exchange(o.fd, -1);
+            pos = o.pos;
+            len = o.len;
+        }
+        return *this;
+    }
+    part_got(const part_got&) = delete;
+    part_got& operator=(const part_got&) = delete;
+    ~part_got()
+    {
+        if (fd >= 0)
+            ::close(fd);
+    }
 };
 
 struct fetch_wait
@@ -138,6 +182,23 @@ struct fetch_wait
     bool queued{false};
     // A partition answered with an error, which a fetch answers at once rather than waiting.
     bool has_error{false};
+    // Under --no-cluster, what other shards answered for the partitions they lead, by topic and partition index.
+    std::shared_ptr<std::map<std::pair<uint32_t, uint32_t>, part_got>> remote;
+    // Woken by records or its deadline without a fetch of its own to answer: a sibling's ask, or a gathered fetch.
+    std::function<void()> on_wake;
+};
+
+// A fetch under --no-cluster naming partitions other shards lead: their spans asked of them once at once, and when
+// that is not enough, once more with the fetch's wait while this shard's own partitions wait here.
+struct fetch_gather
+{
+    std::shared_ptr<fetch_wait> w;
+    std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> by_shard;
+    size_t pending{0};
+    bool second{false};
+    bool done{false};
+    int64_t deadline_ms{0};
+    std::shared_ptr<fetch_wait> local;
 };
 
 // The file bytes of one answer past which a TLS client's send key goes to the kernel: a start, to be measured as
@@ -257,7 +318,7 @@ private:
     void recover_producer(partition& p, const seglog::batch_view& b);
 
     // Brokers as the metadata names them.
-    int32_t broker_id(uint32_t shard) const { return static_cast<int32_t>(shard); }
+    int32_t broker_id(uint32_t shard) const { return m_one_broker ? 0 : static_cast<int32_t>(shard); }
     uint16_t broker_port(uint32_t shard) const;
     std::string advertised_host(const kconn& c) const;
     // A script's read at the end of a partition, answered when records come or its wait runs out.
@@ -291,6 +352,34 @@ private:
 
     // A request only shard 0 answers, passed on to it; false when it could not be.
     bool forward(const std::shared_ptr<kconn>& c, std::string_view frame);
+    bool forward_to(const std::shared_ptr<kconn>& c, uint32_t s, std::string_view frame);
+    // A Kafka request asked of shard `s` as the client `from` would ask it, `done` called on a later turn with the
+    // answer's frame, or with false when the shard did not answer.
+    using sub_done = std::function<void(bool, std::string_view)>;
+    void sub_request(const kconn& from, uint32_t s, std::string frame, sub_done done);
+    // A request a sibling passed on, or this shard's own sub-request, handled as if its client had asked here.
+    void run_forwarded(const std::shared_ptr<kconn>& c);
+    void deliver(const std::shared_ptr<kconn>& c);
+    // Under --no-cluster: a request about what another shard leads or coordinates, passed on or gathered; -1 when
+    // this shard answers it alone.
+    int route(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, int32_t corr, socketley::kafka::reader r);
+    // The request asked whole of each of `shards`, this one among them, and the answers made one by `merge`.
+    using merge_fn = std::function<void(const std::shared_ptr<kconn>&, std::map<uint32_t, std::string>&)>;
+    void gather_whole(const std::shared_ptr<kconn>& c, std::vector<uint32_t> shards, merge_fn merge);
+    // The shard leading a topic's partition, or this one for a partition that does not exist.
+    uint32_t owner_shard(std::string_view topic, int32_t index) const;
+    // The header of a request in the client's version and correlation, before a body of the shard's own.
+    std::string request_head(const kconn& c, int16_t api, int16_t v, int32_t corr) const;
+    bool fetch_across(const std::shared_ptr<fetch_wait>& w,
+                      std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> by_shard);
+    void ask_spans(const std::shared_ptr<fetch_gather>& g, uint32_t s, int64_t wait_ms);
+    void took_spans(const std::shared_ptr<fetch_gather>& g, uint32_t s, std::string_view reply);
+    void gathered_once(const std::shared_ptr<fetch_gather>& g);
+    void finish_gather(const std::shared_ptr<fetch_gather>& g);
+    // A sibling's ask for spans: answered now, or when records come or its wait runs out.
+    void spans(uint64_t ticket, std::string_view payload);
+    // The segment a sibling named, opened here and checked to be the file it read, or -1.
+    int foreign_fd(const std::string& path, uint64_t dev, uint64_t ino);
 
     // Offsets: the shard's own log of commits, read back at start.
     bool open_offsets(std::string& why);
@@ -332,8 +421,17 @@ private:
     std::string_view m_frame;
     // What the logs of this shard hold, for --max-bytes.
     uint64_t m_total_bytes{0};
-    // Requests passed on to shard 0, by the cookie its answer comes back with.
-    std::unordered_map<uint64_t, std::weak_ptr<kconn>> m_forwards;
+    // Sub-requests asked of siblings, by the cookie their answer comes back with.
+    std::unordered_map<uint64_t, sub_done> m_subs;
+    // Forwarded requests answered on a later turn, kept until they are.
+    std::unordered_set<std::shared_ptr<kconn>> m_inbound;
+    // Spans asked of a sibling for a gathered fetch, by cookie: the fetch and the shard.
+    std::unordered_map<uint64_t, std::pair<std::weak_ptr<fetch_gather>, uint32_t>> m_span_asks;
+    std::unordered_set<std::shared_ptr<fetch_gather>> m_fetch_gathers;
+    // Siblings' segment files this shard has opened, by path, with the device and inode they were.
+    std::unordered_map<std::string, std::pair<int, std::pair<uint64_t, uint64_t>>> m_foreign_fds;
+    // --no-cluster with more than one shard: one broker, 0, on -p.
+    bool m_one_broker{false};
     // Another runtime's records passed on to the shard leading their partition, by cookie, and the ticket they answer.
     std::unordered_map<uint64_t, uint64_t> m_relays;
     std::vector<consume_wait> m_consume_waits;
@@ -381,6 +479,9 @@ private:
         uint64_t requests{0}, request_errors{0}, bytes_in{0}, bytes_out{0}, records_in{0}, batches_in{0};
         uint64_t zero_copy_bytes{0}, copied_bytes{0}, duplicates{0}, offset_commits{0}, fetch_waits{0};
         uint64_t storage_errors{0}, torn_bytes{0}, auth_failed{0};
+        // Under --no-cluster: client requests that needed another shard, and the record bytes that went across or
+        // were sent here from another shard's files.
+        uint64_t relayed_requests{0}, relayed_bytes{0};
     } m_c;
 };
 

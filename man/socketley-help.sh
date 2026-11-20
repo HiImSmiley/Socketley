@@ -1088,6 +1088,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --fsync always|interval|never, --fsync-interval 1s,     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --partitions n, --auto-create, --max-packet 100M,       ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --max-bytes 500G, --shards n (a broker each, port+1+n)  ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --no-cluster (the shards one broker on -p alone)        ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Verbs: topics, topic create|show|delete, produce, consume,     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        groups, group show                                      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create stream events -p 9092 --anonymous -s ${CYAN}│${NC}"

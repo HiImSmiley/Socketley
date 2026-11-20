@@ -31,6 +31,7 @@ enum class verb : uint8_t
     commit = 15,         // group, topic, partition, offset, metadata -> "ok" or "error: ...", at the group's shard
     lag_all = 16,        // group or "" -> lag's lines from every shard, each end from the shard that leads it
     ends = 17,           // -> "topic\tpartition\tend" a line, for the partitions this shard leads
+    spans = 18,          // wait ms, then topic, partition, offset, max bytes each -> where each one's records lie
 };
 
 inline std::string command(verb v)

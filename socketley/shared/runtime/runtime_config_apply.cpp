@@ -335,6 +335,8 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_max_packet(cfg.stream_max_packet);
     if (asked("max_bytes", cfg.stream_max_bytes != 0))
         sm.set_max_bytes(cfg.stream_max_bytes);
+    if (asked("no_cluster", cfg.no_cluster))
+        sm.set_no_cluster(cfg.no_cluster);
 }
 
 void apply_db_config(db_instance& db, const runtime_config& cfg, bool by_presence)

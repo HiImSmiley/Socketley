@@ -2400,6 +2400,13 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             sm->set_partitions(static_cast<uint32_t>(n));
             return 0;
         }
+        // One broker per shard on ports after -p, the default said aloud; --no-cluster makes them one, as the cache's.
+        case fnv1a("--cluster"):
+            sm->set_no_cluster(false);
+            return 0;
+        case fnv1a("--no-cluster"):
+            sm->set_no_cluster(true);
+            return 0;
         // A topic is made the first time a client names it, Kafka's auto.create.topics.enable.
         case fnv1a("--auto-create"):
             sm->set_auto_create(true);
