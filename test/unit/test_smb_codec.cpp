@@ -100,7 +100,9 @@ TEST_CASE("the Direct TCP frame, and a compound's messages by NextCommand")
     std::string b = head(cmd::read, 2, 72, flag_related) + std::string(8, 'b');
     std::string c = head(cmd::close, 3) + std::string(5, 'c');
     std::vector<std::string_view> parts;
-    REQUIRE(split_compound(a + b + c, parts));
+    // The frame outlives the views split_compound() gives into it.
+    const std::string frame = a + b + c;
+    REQUIRE(split_compound(frame, parts));
     REQUIRE(parts.size() == 3);
     CHECK(parts[0].size() == 72);
     CHECK(parts[2].size() == 69);
@@ -114,7 +116,8 @@ TEST_CASE("the Direct TCP frame, and a compound's messages by NextCommand")
     CHECK_FALSE(split_compound(bad, parts));
     bad = head(cmd::create, 1, 4096) + std::string(8, 'x');
     CHECK_FALSE(split_compound(bad, parts));
-    CHECK_FALSE(split_compound(std::string(64, 'x'), parts));
+    const std::string junk(64, 'x');
+    CHECK_FALSE(split_compound(junk, parts));
 }
 
 TEST_CASE("an SMB1 NEGOTIATE that offers SMB2 is told apart from one that does not")
@@ -394,11 +397,14 @@ TEST_CASE("CLOSE, READ, WRITE, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, IOCTL, LOC
     p16(b, 0);
     p32(b, 1);
     write_req w;
-    REQUIRE(parse_write(head(cmd::write) + b + "hello", w));
+    // Each message a named string, since write_req.data is a view into it.
+    const std::string whole = head(cmd::write) + b + "hello";
+    REQUIRE(parse_write(whole, w));
     CHECK(w.data == "hello");
     CHECK(w.offset == 100);
     CHECK(w.flags == 1);
-    CHECK_FALSE(parse_write(head(cmd::write) + b + "hell", w));
+    const std::string short_by_one = head(cmd::write) + b + "hell";
+    CHECK_FALSE(parse_write(short_by_one, w));
     CHECK(g32(build_write(5), 4) == 5);
 
     b.clear();
@@ -431,7 +437,8 @@ TEST_CASE("CLOSE, READ, WRITE, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, IOCTL, LOC
     p64(b, 5);
     p64(b, 6);
     query_info_req qi;
-    REQUIRE(parse_query_info(head(cmd::query_info) + b, qi));
+    const std::string qmsg = head(cmd::query_info) + b;
+    REQUIRE(parse_query_info(qmsg, qi));
     CHECK(qi.info_class == 0x12);
     CHECK(qi.id == file_id{5, 6});
 
@@ -446,7 +453,8 @@ TEST_CASE("CLOSE, READ, WRITE, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, IOCTL, LOC
     p64(b, 5);
     p64(b, 6);
     set_info_req si;
-    REQUIRE(parse_set_info(head(cmd::set_info) + b + "abc", si));
+    const std::string smsg = head(cmd::set_info) + b + "abc";
+    REQUIRE(parse_set_info(smsg, si));
     CHECK(si.buffer == "abc");
     CHECK(si.info_class == 0x0a);
     CHECK(build_set_info().size() == 2);
@@ -466,7 +474,8 @@ TEST_CASE("CLOSE, READ, WRITE, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, IOCTL, LOC
     p32(b, ioctl_is_fsctl);
     p32(b, 0);
     ioctl_req io;
-    REQUIRE(parse_ioctl(head(cmd::ioctl) + b + "data", io));
+    const std::string imsg = head(cmd::ioctl) + b + "data";
+    REQUIRE(parse_ioctl(imsg, io));
     CHECK(io.ctl_code == fsctl_validate_negotiate_info);
     CHECK(io.input == "data");
     CHECK(io.max_output == 24);
