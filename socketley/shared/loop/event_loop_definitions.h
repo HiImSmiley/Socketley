@@ -126,7 +126,8 @@ inline bool parse_cpu_set(std::string_view spec, uint32_t ncpus,
         {
             if (!parse_num(item, lo))
             {
-                err = std::string("not a CPU number: ") + std::string(item);
+                err = "not a CPU number: ";
+                err += item;
                 return false;
             }
             hi = lo;
@@ -136,12 +137,14 @@ inline bool parse_cpu_set(std::string_view spec, uint32_t ncpus,
             if (!parse_num(item.substr(0, dash), lo) ||
                 !parse_num(item.substr(dash + 1), hi))
             {
-                err = std::string("not a CPU range: ") + std::string(item);
+                err = "not a CPU range: ";
+                err += item;
                 return false;
             }
             if (hi < lo)
             {
-                err = std::string("descending CPU range: ") + std::string(item);
+                err = "descending CPU range: ";
+                err += item;
                 return false;
             }
         }

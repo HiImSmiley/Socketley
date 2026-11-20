@@ -129,7 +129,8 @@ bool tool_answer(const sol::object& v, tool_result& out, std::string& why)
     }
     else
         out.content = text_block(out.structured);
-    out.is_error = t.get_or("error", false);
+    // A std::string key: for a literal one GCC 16 sees sol2 read another literal's length (-Warray-bounds).
+    out.is_error = t.get_or(std::string("error"), false);
     return true;
 }
 

@@ -75,7 +75,7 @@ int cli_stream_dump(int argc, char** argv)
     }
     std::cout << "Dumping " << argv[3] << "\n";
     size_t at = 0;
-    uint64_t batches = 0, bad_crc = 0;
+    uint64_t bad_crc = 0;
     std::string opened;
     const char* bad_open = nullptr;
     while (at < data.size())
@@ -95,7 +95,6 @@ int cli_stream_dump(int argc, char** argv)
         }
         const bool crc = b.crc_ok(data.data() + at);
         bad_crc += crc ? 0 : 1;
-        ++batches;
         std::cout << "baseOffset: " << b.base_offset << " lastOffset: " << b.last_offset() << " count: " << b.record_count
                   << " baseSequence: " << b.base_sequence << " lastSequence: "
                   << (b.base_sequence < 0 ? -1 : b.base_sequence + b.last_offset_delta) << " producerId: " << b.producer_id
