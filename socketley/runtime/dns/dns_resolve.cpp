@@ -1088,7 +1088,7 @@ size_t resolve_role::server_cookie(const query_view& q, const sockaddr_storage& 
 }
 
 size_t resolve_role::finish_answer(const query_view& q, uint8_t* out, size_t n, size_t cap, bool tcp,
-                                   uint16_t ede_code, std::string_view ede_text) const
+                                   uint16_t ede_code, std::string_view ede_text, bool too_large) const
 {
     const size_t limit = std::min(cap, tcp ? size_t(max_message) : q.edns ? std::min<size_t>(q.udp_size, udp_payload) : 512);
     if (ede_code != ede::none)
@@ -1116,7 +1116,7 @@ size_t resolve_role::finish_answer(const query_view& q, uint8_t* out, size_t n, 
     // Over an encrypted transport an answer's size says what was asked, unless it is padded to a block (RFC 8467).
     if (q.padding && is_encrypted(m_via))
         o.pad_block = pad_answers;
-    if (n <= limit && (!q.edns || write_opt(w, o)))
+    if (!too_large && n <= limit && (!q.edns || write_opt(w, o)))
         return q.edns ? w.size() : n;
     // Too large for its transport: the header and question alone, truncated, so the client asks over TCP.
     out[2] = static_cast<uint8_t>(out[2] | 0x02);
@@ -1140,7 +1140,8 @@ size_t resolve_role::compose(const query_view& q, const uint8_t* query, const re
     size_t n = q.question_end;
     const bool dnssec = q.do_bit && !r.sections_do.empty();
     const std::string& sections = dnssec ? r.sections_do : r.sections;
-    if (n + sections.size() <= cap)
+    const bool fits = n + sections.size() <= cap;
+    if (fits)
     {
         std::memcpy(out + n, sections.data(), sections.size());
         n += sections.size();
@@ -1152,8 +1153,9 @@ size_t resolve_role::compose(const query_view& q, const uint8_t* query, const re
         wr16(out + 6, 0);
         wr16(out + 8, 0);
     }
+    // One too large for the buffer is truncated, so the client asks over TCP, never told the name has no records.
     return finish_answer(q, out, n, cap, tcp, ede_code != ede::none ? ede_code : r.ede,
-                         ede_code != ede::none ? ede_text : std::string_view(r.ede_text));
+                         ede_code != ede::none ? ede_text : std::string_view(r.ede_text), !fits);
 }
 
 size_t resolve_role::local_answer(const query_view& q, const uint8_t* query, uint8_t rcode, uint16_t type,
@@ -1247,12 +1249,24 @@ size_t resolve_role::from_cache(const query_view& q, const uint8_t* query, uint8
                               q.question_end, cap, cache::now(), info, stale);
     // The resolver keeps no DO copy of an answer that has none to add, so a DO client is given the plain one, unless
     // it was validated and its own copy, the signatures with it, is what went.
-    if (n == 0 && q.do_bit)
+    if (n == 0 && q.do_bit && !info.too_large)
     {
         n = m_cache.lookup(cache::key{q.name(), q.qtype, rclass::IN, 0}, out, q.question_end, cap, cache::now(), info,
                            stale);
-        if (n && info.status == static_cast<uint8_t>(security::secure))
+        if ((n || info.too_large) && info.status == static_cast<uint8_t>(security::secure))
+        {
             n = 0;
+            info.too_large = false;
+        }
+    }
+    // Kept, and too large for this buffer: truncated from the cache, so the client asks over TCP and the name is not
+    // resolved again for every such question.
+    if (n == 0 && info.too_large)
+    {
+        finish_header(q, out, info.rcode, info.ad);
+        wr16(out + 6, 0);
+        wr16(out + 8, 0);
+        return finish_answer(q, out, q.question_end, cap, tcp, ede::none, {}, true);
     }
     if (n == 0)
         return 0;
@@ -1313,7 +1327,7 @@ size_t resolve_role::compose_rewrite(const query_view& q, const uint8_t* query, 
     wr16(out + 6, 0);
     wr16(out + 8, 0);
     if (n + 12 + target.size() + r.sections.size() > cap)
-        return finish_answer(q, out, n, cap, tcp, ede::none, {});
+        return finish_answer(q, out, n, cap, tcp, ede::none, {}, true);
     wr16(out + n, 0xC00C);
     wr16(out + n + 2, type::CNAME);
     wr16(out + n + 4, rclass::IN);

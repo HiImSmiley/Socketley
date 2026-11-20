@@ -319,7 +319,14 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
         if (!fresh && (!allow_stale || now_s >= e->stale_until))
             continue;
         if (question_end + e->data_len > cap)
+        {
+            info.too_large = true;
+            info.how = fresh ? found::fresh : found::stale;
+            info.rcode = e->rcode;
+            info.ad = e->ad != 0;
+            info.status = e->status;
             return 0;
+        }
         const uint8_t* offs = scratch + fixed + e->keylen;
         const uint8_t* data = offs + 2u * e->ttl_count;
         std::memcpy(out + question_end, data, e->data_len);

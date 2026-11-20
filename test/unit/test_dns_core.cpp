@@ -356,6 +356,30 @@ TEST_CASE("cache: an answer comes back with the client's question, its counts, a
     CHECK(out.b[out.qend + b.sections.size() - 1] == 9);
 }
 
+TEST_CASE("cache: an answer too large for the buffer asked into is found as too large, not as absent")
+{
+    region r(4 << 20);
+    cache c;
+    REQUIRE(c.attach(r.base, r.len, 0));
+    const std::string name = wire_of("big.example.net.");
+    const cache::key k{name, type::A};
+    one_answer a(300);
+    REQUIRE(c.insert(k, a.in, 1000));
+    answer_buf out(query("big.example.net", type::A));
+    cache::hit_info info;
+    // One byte short of the answer: nothing written, and said to be there.
+    CHECK(c.lookup(k, out.b, out.qend, out.qend + a.sections.size() - 1, 1100, info) == 0);
+    CHECK(info.too_large);
+    CHECK(info.how == cache::found::fresh);
+    CHECK(rd16(out.b + 6) == 0);
+    // A name never kept is not too large.
+    CHECK(c.lookup(cache::key{wire_of("none.example.net."), type::A}, out.b, out.qend, 13, 1100, info) == 0);
+    CHECK_FALSE(info.too_large);
+    // And with room, the answer.
+    CHECK(c.lookup(k, out.b, out.qend, sizeof out.b, 1100, info) == out.qend + a.sections.size());
+    CHECK_FALSE(info.too_large);
+}
+
 TEST_CASE("cache: a refresh is claimed once, near the end of a hit entry's life")
 {
     region r(4 << 20);

@@ -357,6 +357,9 @@ what they refuse needs a change:
   signs (an ancestor, a proper one for a DS): an on-path forger naming an
   unsigned zone as signer had a forged record, a forged NXDOMAIN or a forged
   DS in a signed zone taken as insecure, and served, where it is bogus.
+  An answer too large for a UDP reply is truncated (TC) however large it is,
+  where one past 4096 bytes was an empty NOERROR, and it is kept: each such
+  question was resolved upstream again.
 
 ### Fixed
 

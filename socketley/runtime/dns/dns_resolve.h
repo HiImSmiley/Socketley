@@ -172,8 +172,10 @@ private:
                        size_t cap, bool tcp, size_t& n, outcome& o, const char* how, int64_t ms);
     size_t from_cache(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp, bool stale);
     void finish_header(const query_view& q, uint8_t* out, uint8_t rcode, bool ad) const;
+    // The answer of `n` bytes at `out` given its OPT, or truncated (TC, the question alone) when it does not fit its
+    // transport or, `too_large`, did not fit `cap` to be written at all.
     size_t finish_answer(const query_view& q, uint8_t* out, size_t n, size_t cap, bool tcp, uint16_t ede_code,
-                         std::string_view ede_text) const;
+                         std::string_view ede_text, bool too_large = false) const;
     void prefetch(const query_view& q);
     void arm_timer();
     // The mailbox the machine's own processes ask through (daemon.resolver): a unix datagram socket per shard, whose

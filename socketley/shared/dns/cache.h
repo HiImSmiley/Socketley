@@ -81,6 +81,9 @@ public:
         // The first time this entry is found in the last tenth of its life, after two hits, so one shard refreshes it.
         bool     prefetch{false};
         uint16_t an{0}, ns{0}, ar{0};
+        // Found, and larger than the buffer it was asked into: nothing written, and lookup() returns 0 as for a miss,
+        // so a caller that has a smaller answer to give (a truncated one) gives that rather than resolving again.
+        bool     too_large{false};
     };
 
     struct counters
