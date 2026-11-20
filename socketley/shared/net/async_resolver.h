@@ -5,6 +5,10 @@
 //
 // The caller asks again until the answer is there -- a timer or a retry it already has -- which is also what reads
 // the loop resolver's answer off its socket.
+//
+// An answer is kept as long as its records say (at least a second, at most `most`, an hour unless the caller says), and
+// one with no time to live of its own -- /etc/hosts, a literal, the system's resolver -- for `fresh`. At most eight threads of a process wait on
+// the system's resolver at once; a name past them stays pending and is handed to one when one comes back.
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +17,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -46,21 +51,23 @@ public:
     }
 
     // What is known of `host` for `family` (AF_INET, AF_INET6 or AF_UNSPEC): a lookup is started when there is
-    // none or the last answer is older than `fresh`, and `out` holds the addresses when the state is ready.
+    // none or the last answer has outlived its time to live (`fresh` for one that has none), and `out` holds the
+    // addresses when the state is ready.
     state lookup(const std::string& host, int family, std::vector<address>& out,
-                 std::chrono::seconds fresh = std::chrono::seconds(30))
+                 std::chrono::seconds fresh = std::chrono::seconds(30),
+                 std::chrono::seconds most = std::chrono::seconds(3600))
     {
         const std::string key = host + '\n' + std::to_string(family);
         const auto now = std::chrono::steady_clock::now();
         // Bounded, since names come from configuration and a map of them is that small; pruned before the reference
         // below is taken, which a prune after it could erase.
         if (m_entries.size() >= max_entries && m_entries.find(key) == m_entries.end())
-            prune(now, fresh);
+            prune(now);
         auto& e = m_entries[key];
         if (e && e->done.load(std::memory_order_acquire))
         {
             // A failure is held a second only, so a name that comes up is found by the next tick that asks.
-            if (now - e->at < (e->addrs.empty() ? std::min(fresh, std::chrono::seconds(1)) : fresh))
+            if (now - e->at < (e->addrs.empty() ? std::min(e->keep, std::chrono::seconds(1)) : e->keep))
             {
                 if (e->addrs.empty())
                     return state::failed;
@@ -73,12 +80,14 @@ public:
         {
             e = std::make_shared<entry>();
             e->at = now;
+            e->keep = std::min(fresh, most);
             e->on_loop = true;
         }
         if (e->on_loop)
         {
             std::vector<address> got;
-            switch (dns_client::here().ask(host, family, got))
+            uint32_t ttl = UINT32_MAX;
+            switch (dns_client::here().ask(host, family, got, &ttl))
             {
                 case dns_client::state::pending:
                     return state::pending;
@@ -86,24 +95,30 @@ public:
                     e->on_loop = false;
                     e->addrs   = got;
                     e->at      = now;
+                    if (ttl != UINT32_MAX)
+                        e->keep = std::chrono::seconds(
+                            std::clamp<int64_t>(ttl, 1, std::max<int64_t>(1, most.count())));
                     e->done.store(true, std::memory_order_release);
                     out = std::move(got);
                     return state::ready;
                 case dns_client::state::unsure:
                     e->on_loop = false;
-                    auto job = e;
-                    std::thread([job, host, family]() { answer(*job, host, family); }).detach();
                     break;
             }
         }
+        if (!e->asked)
+            start_thread(e, host, family);
         return state::pending;
     }
+
+    // How many threads of this process wait on the system's resolver now, for a test to read.
+    static int threads_waiting() { return waiting().load(std::memory_order_relaxed); }
 
     // The same question answered on the calling thread, for a start path that waits for its dial anyway.
     state lookup_now(const std::string& host, int family, std::vector<address>& out)
     {
         if (m_entries.size() > max_entries)
-            prune(std::chrono::steady_clock::now(), std::chrono::seconds(30));
+            prune(std::chrono::steady_clock::now());
         auto e = std::make_shared<entry>();
         answer(*e, host, family);
         m_entries[host + '\n' + std::to_string(family)] = e;
@@ -127,12 +142,43 @@ private:
     {
         std::atomic<bool>                     done{false};
         std::chrono::steady_clock::time_point at{};
+        std::chrono::seconds                  keep{30};
         std::vector<address>                  addrs;
         // Still with the loop's resolver, which no thread touches.
         bool                                  on_loop{false};
+        // Handed to a thread of its own; until then it waits for one of the eight to come back.
+        bool                                  asked{false};
     };
 
     static constexpr size_t max_entries = 1024;
+    static constexpr int    max_threads = 8;
+
+    static std::atomic<int>& waiting()
+    {
+        static std::atomic<int> n{0};
+        return n;
+    }
+
+    static void start_thread(const std::shared_ptr<entry>& e, const std::string& host, int family)
+    {
+        if (waiting().fetch_add(1, std::memory_order_relaxed) >= max_threads)
+        {
+            waiting().fetch_sub(1, std::memory_order_relaxed);
+            return;
+        }
+        try
+        {
+            std::thread([job = e, host, family]() {
+                answer(*job, host, family);
+                waiting().fetch_sub(1, std::memory_order_relaxed);
+            }).detach();
+            e->asked = true;
+        }
+        catch (const std::system_error&)
+        {
+            waiting().fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
 
     static void answer(entry& e, const std::string& host, int family)
     {
@@ -141,10 +187,11 @@ private:
         e.done.store(true, std::memory_order_release);
     }
 
-    void prune(std::chrono::steady_clock::time_point now, std::chrono::seconds fresh)
+    void prune(std::chrono::steady_clock::time_point now)
     {
         for (auto it = m_entries.begin(); it != m_entries.end();)
-            it = !it->second || (it->second->done.load(std::memory_order_acquire) && now - it->second->at >= fresh)
+            it = !it->second || (it->second->done.load(std::memory_order_acquire) &&
+                                 now - it->second->at >= it->second->keep)
                      ? m_entries.erase(it) : std::next(it);
     }
 

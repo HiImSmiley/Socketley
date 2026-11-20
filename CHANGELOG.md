@@ -73,6 +73,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
   that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine. The
   daemon says at start when it names no dns runtime that resolves.
+- A client's reconnect, a server's upstream, a proxy's and a cache's names keep an address as long as its records
+  live (a second to an hour) instead of thirty seconds, and at most eight threads of a worker wait on the system's
+  resolver at once, where each name it could not answer had a thread of its own.
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.

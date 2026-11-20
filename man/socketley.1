@@ -29031,7 +29031,11 @@ next time they look. No call there takes longer than a tenth of a millisecond,
 even when a nameserver does not answer; that nameserver is passed over for the
 next one at its timeout. A name these lookups cannot answer, such as one only
 an NSS module knows or an answer that was cut short, goes to the system's
-resolver on a thread.
+resolver on a thread, at most eight of them in a process at once; a name past
+them waits for one to come back. An answer is kept as long as its records live,
+at least a second and at most an hour, and one from
+.I /etc/hosts
+or the system's resolver for thirty seconds.
 .IP \(bu 2
 The mutation journal's flush, once per
 .B \-\-persistent\-interval

@@ -1,19 +1,25 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "shared/dns/wire.h"
+#include "shared/net/async_resolver.h"
 #include "shared/net/dns_client.h"
 
 // The kernel's generator, made to fail on demand: this binary's definition is the one dns_client links against.
@@ -201,4 +207,115 @@ TEST_CASE("a record set's records carry their own time to live")
     CHECK(out[0].pref == 10);
     CHECK(out[0].text == "mx.example.test.");
     CHECK(out[0].ttl == 3600);
+}
+
+// ─── async_resolver ─────────────────────────────────────────────────────────
+
+// The system's resolver, made to wait until a test lets it go: this binary's definition is the one resolve_all calls.
+static std::mutex              g_gai_mu;
+static std::condition_variable g_gai_cv;
+static bool                    g_gai_hold = false;
+static int                     g_gai_now = 0, g_gai_most = 0, g_gai_calls = 0;
+extern "C" int getaddrinfo(const char*, const char*, const addrinfo*, addrinfo** res)
+{
+    std::unique_lock<std::mutex> lk(g_gai_mu);
+    ++g_gai_calls;
+    g_gai_most = std::max(g_gai_most, ++g_gai_now);
+    g_gai_cv.wait(lk, [] { return !g_gai_hold; });
+    --g_gai_now;
+    auto* a  = new addrinfo{};
+    auto* sa = new sockaddr_in{};
+    sa->sin_family      = AF_INET;
+    sa->sin_addr.s_addr = htonl(0x7f000009);
+    a->ai_family  = AF_INET;
+    a->ai_addr    = reinterpret_cast<sockaddr*>(sa);
+    a->ai_addrlen = sizeof *sa;
+    *res = a;
+    return 0;
+}
+extern "C" void freeaddrinfo(addrinfo* a)
+{
+    delete reinterpret_cast<sockaddr_in*>(a->ai_addr);
+    delete a;
+}
+
+// `fn` on a thread of its own, whose dns_client::here() is new and reads the resolv.conf this test case wrote.
+template <class F> static void on_fresh_thread(F fn)
+{
+    std::thread t(fn);
+    t.join();
+}
+
+TEST_CASE("async_resolver keeps an answer as long as its records say, not thirty seconds")
+{
+    fake_server srv;
+    fake_conf conf(srv.port);
+    on_fresh_thread([&] {
+        socketley::async_resolver r;
+        std::vector<socketley::endpoint> out;
+        REQUIRE(r.lookup("short.example.test.", AF_INET, out) == socketley::async_resolver::state::pending);
+        std::string q = srv.question();
+        REQUIRE(q.size() > 12);
+        std::string owner;
+        REQUIRE(socketley::dns::host_to_wire("short.example.test", owner));
+        srv.answer(answer_to(q, 1, rr(owner, socketley::dns::type::A, 2, std::string("\x0a\x00\x00\x07", 4))));
+        auto st = socketley::async_resolver::state::pending;
+        for (int i = 0; i < 100 && st == socketley::async_resolver::state::pending; ++i)
+        {
+            ::usleep(10000);
+            st = r.lookup("short.example.test.", AF_INET, out);
+        }
+        REQUIRE(st == socketley::async_resolver::state::ready);
+        // Within its two seconds it is answered from what is kept, and no question goes out.
+        CHECK(r.lookup("short.example.test.", AF_INET, out) == socketley::async_resolver::state::ready);
+        pollfd p{srv.fd, POLLIN, 0};
+        CHECK(::poll(&p, 1, 200) == 0);
+        // After them it is asked again.
+        ::usleep(2100000);
+        CHECK(r.lookup("short.example.test.", AF_INET, out) == socketley::async_resolver::state::pending);
+        CHECK(srv.question().size() > 12);
+    });
+}
+
+TEST_CASE("async_resolver: at most eight threads of a process wait on the system's resolver, and the rest are asked after")
+{
+    fake_conf conf;
+    on_fresh_thread([&] {
+        socketley::async_resolver r;
+        std::vector<socketley::endpoint> out;
+        // A label longer than 63 bytes is no name the loop's resolver can ask, so each goes to the system's.
+        auto name = [](int i) { return std::string(64, 'a') + std::to_string(i) + ".test"; };
+        {
+            std::lock_guard<std::mutex> lk(g_gai_mu);
+            g_gai_hold = true;
+            g_gai_most = g_gai_calls = 0;
+        }
+        for (int i = 0; i < 20; ++i)
+            CHECK(r.lookup(name(i), AF_INET, out) == socketley::async_resolver::state::pending);
+        ::usleep(200000);
+        {
+            std::lock_guard<std::mutex> lk(g_gai_mu);
+            CHECK(g_gai_now == 8);
+            CHECK(g_gai_calls == 8);
+        }
+        CHECK(socketley::async_resolver::threads_waiting() == 8);
+        {
+            std::lock_guard<std::mutex> lk(g_gai_mu);
+            g_gai_hold = false;
+        }
+        g_gai_cv.notify_all();
+        // Asked again as a caller asks, every name is answered in the end, never more than eight at once.
+        int ready = 0;
+        for (int round = 0; round < 100 && ready < 20; ++round)
+        {
+            ::usleep(10000);
+            ready = 0;
+            for (int i = 0; i < 20; ++i)
+                ready += r.lookup(name(i), AF_INET, out) == socketley::async_resolver::state::ready;
+        }
+        CHECK(ready == 20);
+        std::lock_guard<std::mutex> lk(g_gai_mu);
+        CHECK(g_gai_most == 8);
+        CHECK(g_gai_calls == 20);
+    });
 }
