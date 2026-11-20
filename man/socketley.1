@@ -20962,10 +20962,15 @@ and
 (bytes a second a produce brings and a fetch answers) and
 .B request_percentage
 (the share of one thread's second its requests take, 100 for all of it), set
-with AlterClientQuotas
-.RB ( kafka\-configs.sh " \-\-alter \-\-entity\-type users|clients" )
-for a user, a client id, both, or their defaults, and taken in Kafka's order,
-the most specific first; a default applies to each user or client id on its own.
+with AlterClientQuotas for a user, a client id, both, or their defaults, and
+taken in Kafka's order, the most specific first; a default applies to each user
+or client id on its own. Kafka's own tool sets one:
+.PP
+.EX
+kafka-configs.sh --bootstrap-server localhost:9092 --alter \e
+    --entity-type users --entity-name shop --add-config producer_byte_rate=1048576
+.EE
+.PP
 Shard 0 keeps them in
 .BR <state>/stream/<name>/meta/quotas .
 Each shard is a broker and meters the connections it holds against the bound, a
@@ -21249,9 +21254,7 @@ Without
 whoever signs in may do everything, a group of another client's included, and
 CreateAcls is SECURITY_DISABLED.
 .PP
-AlterUserScramCredentials
-.RB ( kafka\-configs.sh " \-\-alter \-\-entity\-type users \-\-add\-config SCRAM\-SHA\-512=..." )
-gives users of SCRAM-SHA-256 and -512 beside the
+AlterUserScramCredentials gives users of SCRAM-SHA-256 and -512 beside the
 .B \-\-users
 file's, 4096 to 16384 iterations, kept by shard 0 in
 .B <state>/stream/<name>/meta/scram
@@ -21261,7 +21264,13 @@ a user's alterations are made all or none. DescribeUserScramCredentials names
 the API's users, and a file's user when asked for. These and the quota APIs need
 alter (describe) on the cluster with
 .BR \-\-acl ,
-and without it a client on this machine or an idp admin.
+and without it a client on this machine or an idp admin. Kafka's own tool gives
+a user:
+.PP
+.EX
+kafka-configs.sh --bootstrap-server localhost:9092 --alter \e
+    --entity-type users --entity-name billing --add-config 'SCRAM-SHA-512=[password=...]'
+.EE
 .RE
 .TP
 .B \-\-anonymous
