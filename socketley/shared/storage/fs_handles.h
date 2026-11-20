@@ -161,6 +161,9 @@ public:
     // Every range of `want` locked for open `id`, or none of them (lock_conflict); stale for an id not open. An
     // exclusive lock is refused over any other, a shared one over another open's exclusive one.
     fs_err lock(uint64_t id, const std::vector<range_req>& want, std::string& key);
+    // The byte-range locks one key holds at most, which every read and write through it is checked against
+    // (share_P76 9.3): one more is busy.
+    static constexpr size_t max_locks_per_key = 4096;
     // Each of `ranges` given up in order, as it was locked by `id`; not_locked at the first that is not, the ones
     // before it given up.
     fs_err unlock(uint64_t id, const std::vector<range_req>& ranges, std::string& key);

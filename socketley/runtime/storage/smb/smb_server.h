@@ -74,8 +74,14 @@ public:
     static constexpr size_t   max_signing_in   = 4;
     static constexpr size_t   max_signin_bytes = 1024;
     static constexpr uint64_t signin_ms        = 10000;
-    // The most message ids a client may hold unused at once (share_P76 9.3).
-    static constexpr uint64_t credits_window   = 8192;
+    // The most message ids a client may hold unused at once, and what a session or a connection may hold besides
+    // (share_P76 9.3, audit R12-H10): each past it is INSUFFICIENT_RESOURCES.
+    static constexpr uint64_t credits_window    = 8192;
+    static constexpr size_t   max_opens         = 16384;
+    static constexpr size_t   max_trees         = 1024;
+    static constexpr size_t   max_sessions      = 64;
+    static constexpr size_t   max_pending       = 1024;
+    static constexpr size_t   max_lock_elements = 64;
 
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
@@ -113,6 +119,8 @@ private:
         session_keys keys;
         uint64_t   nonce{0};
         std::map<uint32_t, tree> trees;
+        // Its files open, which max_opens bounds.
+        size_t     opens{0};
     };
     struct open
     {
@@ -314,6 +322,9 @@ private:
     void deliver(std::string frame);
     // The connection is over at once: nothing more is taken or answered (MS-SMB2's "terminate the connection").
     void end();
+    // An open made and one let go, counted against its session's max_opens.
+    void keep_open(open o);
+    void drop_open(uint64_t vid);
     bool                 m_ended{false};
     // MS-SMB2 3.3.1.1's command sequence window: the message ids the client may still use, [m_seq_low, m_seq_high),
     // and which of them it already has; each id is taken once, a request outside it or reused ends the connection.

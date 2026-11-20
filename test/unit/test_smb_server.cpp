@@ -940,6 +940,126 @@ TEST_CASE("each message id is taken once and only from the credits granted, and 
     CHECK(d.sent[0].empty());
 }
 
+TEST_CASE("what a session holds is bounded, a CANCEL acts only when signed, a VALIDATE_NEGOTIATE that differs ends it")
+{
+    client a;
+    client b(&a.store);
+    for (client* c : {&a, &b})
+    {
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    constexpr uint32_t sh = lock_shared | lock_fail_immediately, ex = lock_exclusive | lock_fail_immediately;
+    a.store.objects["db.bin"] = std::string(200, 'd');
+    a.store.objects["w.bin"] = "w";
+    file_id fa, wa, wb;
+    REQUIRE(a.create("db.bin", disp_open, 0, fa) == status::success);
+    REQUIRE(a.create("w.bin", disp_open, 0, wa) == status::success);
+    REQUIRE(b.create("w.bin", disp_open, 0, wb) == status::success);
+
+    // A LOCK of more elements than a client sends is refused; a key holds 4,096 locks and no more.
+    std::vector<lock_element> els;
+    for (uint64_t i = 0; i < 65; ++i)
+        els.push_back({i * 2, 1, sh});
+    CHECK(a.lock(fa, els) == status::insufficient_resources);
+    for (uint64_t r = 0; r < 64; ++r)
+    {
+        els.clear();
+        for (uint64_t i = 0; i < 64; ++i)
+            els.push_back({(r * 64 + i) * 2, 1, sh});
+        REQUIRE(a.lock(fa, els) == status::success);
+    }
+    CHECK(a.lock(fa, {{1000000, 1, sh}}) == status::insufficient_resources);
+
+    // An unsigned CANCEL of b's waiting lock is not taken; the signed one is.
+    REQUIRE(a.lock(wa, {{0, 1, ex}}) == status::success);
+    header ih;
+    REQUIRE(b.lock(wb, {{0, 1, lock_exclusive}}, &ih) == status::pending);
+    {
+        header h;
+        h.command    = static_cast<uint16_t>(cmd::cancel);
+        h.flags      = flag_async;
+        h.async_id   = ih.async_id;
+        h.session_id = b.session;
+        std::string m;
+        write_header(m, h);
+        p16(m, 4);
+        p16(m, 0);
+        b.sent.clear();
+        b.conn->take(m);
+    }
+    CHECK(b.conn->pending() == 1);
+    CHECK(b.sent.empty());
+    b.cancel(ih.async_id);
+    CHECK(b.conn->pending() == 0);
+    // At most 1,024 requests wait on a connection; one more is refused rather than kept.
+    for (int i = 0; i < 1024; ++i)
+        REQUIRE(b.lock(wb, {{0, 1, lock_exclusive}}) == status::pending);
+    CHECK(b.lock(wb, {{0, 1, lock_exclusive}}) == status::insufficient_resources);
+
+    // A session opens 16,384 files at most, and trees 1,024.
+    file_id x;
+    for (size_t i = 2; i < 16384; ++i)
+        REQUIRE(a.create("w.bin", disp_open, 0, x) == status::success);
+    CHECK(a.create("w.bin", disp_open, 0, x) == status::insufficient_resources);
+    REQUIRE(a.close(x) == status::success);
+    CHECK(a.create("w.bin", disp_open, 0, x) == status::success);
+    for (int i = 1; i < 1024; ++i)
+        REQUIRE(a.connect("files") == status::success);
+    CHECK(a.connect("files") == status::insufficient_resources);
+
+    // VALIDATE_NEGOTIATE_INFO as the client negotiated is answered; one that differs ends the connection unanswered.
+    const auto validate = [](client& c, uint32_t caps)
+    {
+        std::string in;
+        p32(in, caps);
+        in += std::string(16, '\x42');
+        p16(in, security_signing_enabled);
+        p16(in, 1);
+        p16(in, dialect_300);
+        std::string b;
+        p16(b, 57);
+        p16(b, 0);
+        p32(b, fsctl_validate_negotiate_info);
+        b += client::id_bytes(file_id{~uint64_t{0}, ~uint64_t{0}});
+        p32(b, 64 + 56);
+        p32(b, static_cast<uint32_t>(in.size()));
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 24);
+        p32(b, 1);
+        p32(b, 0);
+        std::string m = c.request(cmd::ioctl, b + in, c.session, c.tree);
+        ::socketley::storage::smb::sign(c.dialect, c.signing, c.keys.signing, m);
+        c.sent.clear();
+        c.conn->take(m);
+    };
+    for (const bool same : {true, false})
+    {
+        client d;
+        d.negotiate({dialect_300});
+        REQUIRE(d.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(d.connect("files") == status::success);
+        validate(d, same ? cap_large_mtu : 0);
+        REQUIRE(d.sent.size() == 1);
+        header h;
+        if (same)
+        {
+            REQUIRE(parse_header(d.sent[0].substr(4), h));
+            CHECK(h.status == status::success);
+        }
+        else
+        {
+            CHECK(d.sent[0].empty());
+            d.sent.clear();
+            d.conn->take(d.request(cmd::echo, std::string("\x04\0\0\0", 4), d.session, 0));
+            CHECK(d.sent.empty());
+        }
+    }
+}
+
 TEST_CASE("a sign-in that offered Kerberos first is closed with a mechListMIC, and a wrong one of the client's refused")
 {
     client c;

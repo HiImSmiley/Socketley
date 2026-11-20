@@ -200,6 +200,23 @@ void connection::deliver(std::string frame)
     (m_in_take || !m_push ? m_send : m_push)(std::move(frame));
 }
 
+void connection::keep_open(open o)
+{
+    if (const auto s = m_sessions.find(o.session); s != m_sessions.end())
+        ++s->second.opens;
+    m_opens.emplace(o.id.volatile_id, std::move(o));
+}
+
+void connection::drop_open(uint64_t vid)
+{
+    const auto it = m_opens.find(vid);
+    if (it == m_opens.end())
+        return;
+    if (const auto s = m_sessions.find(it->second.session); s != m_sessions.end() && s->second.opens)
+        --s->second.opens;
+    m_opens.erase(it);
+}
+
 void connection::end()
 {
     if (m_ended)
@@ -756,6 +773,25 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         r(status::success, build_empty());
         return;
     }
+    const auto s = m_sessions.find(h.session_id);
+    if (s == m_sessions.end() || !s->second.valid)
+    {
+        r(status::user_session_deleted, {});
+        return;
+    }
+    session& se = s->second;
+    // A session that signs takes nothing unsigned, and one that seals nothing unsealed.
+    if (se.encrypt && !w->sealed)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    if (!w->sealed && !se.guest && !signature_holds(m_dialect, m_signing, se.keys.signing, msg))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    // A CANCEL is judged by the signature first, so no one on the path ends a signed session's waits (audit R12-H9).
     if (c == cmd::cancel)
     {
         // The request it names by its async id, or by its message id while it had none (MS-SMB2 3.3.5.16).
@@ -773,22 +809,10 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         r(status::success, {});
         return;
     }
-    const auto s = m_sessions.find(h.session_id);
-    if (s == m_sessions.end() || !s->second.valid)
+    // What may wait is bounded, since each interim answer grants credits again (share_P76 9.3).
+    if ((c == cmd::create || c == cmd::lock || c == cmd::change_notify) && m_pending.size() >= max_pending)
     {
-        r(status::user_session_deleted, {});
-        return;
-    }
-    session& se = s->second;
-    // A session that signs takes nothing unsigned, and one that seals nothing unsealed.
-    if (se.encrypt && !w->sealed)
-    {
-        r(status::access_denied, {});
-        return;
-    }
-    if (!w->sealed && !se.guest && !signature_holds(m_dialect, m_signing, se.keys.signing, msg))
-    {
-        r(status::access_denied, {});
+        r(status::insufficient_resources, {});
         return;
     }
     if (c == cmd::logoff)
@@ -835,11 +859,12 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
                     }, status::notify_cleanup);
         end_waiting([sid, tid](const waiting& p) { return p.req.session_id == sid && p.req.tree_id == tid; },
                     status::range_not_locked);
-        std::erase_if(m_opens, [this, sid, tid](auto& p)
+        std::erase_if(m_opens, [this, sid, tid, &se](auto& p)
         {
             if (p.second.session != sid || p.second.tree != tid)
                 return false;
             let_go(p.second);
+            --se.opens;
             return true;
         });
         se.trees.erase(t);
@@ -1012,6 +1037,11 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
                 if (!oldest || id < oldest)
                     oldest = id;
             }
+        if (m_sessions.size() - begun >= max_sessions)
+        {
+            r(status::insufficient_resources, {});
+            return;
+        }
         if (begun >= max_signing_in)
             m_sessions.erase(oldest);
         // A new session, which the CHALLENGE answers.
@@ -1140,6 +1170,11 @@ void connection::do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, s
         r(status::invalid_parameter, {});
         return;
     }
+    if (s->trees.size() >= max_trees)
+    {
+        r(status::insufficient_resources, {});
+        return;
+    }
     const std::string name = share_name(q.path);
     tree t;
     t.id = m_next_tree++;
@@ -1181,6 +1216,11 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
     }
     session& s = m_sessions.at(sid);
     tree& t = s.trees.at(tid);
+    if (s.opens >= max_opens)
+    {
+        r(status::insufficient_resources, {});
+        return;
+    }
     if (t.ipc)
     {
         open_pipe(w, sid, tid, q, std::move(r));
@@ -1467,7 +1507,7 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
                     commit(vid, [done](uint32_t) { done(); });
                 });
             }
-            m_opens.emplace(vid, std::move(o));
+            keep_open(std::move(o));
             if (!made_now)
             {
                 answer(status::success, build_create(a));
@@ -1480,7 +1520,7 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
                     return;
                 if (st != status::success)
                 {
-                    m_opens.erase(vid);
+                    drop_open(vid);
                     answer(st, {});
                     return;
                 }
@@ -1556,7 +1596,7 @@ void connection::open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_
     a.basics = basics_of(o.n);
     a.id = o.id;
     w->last_id = o.id;
-    m_opens.emplace(o.id.volatile_id, std::move(o));
+    keep_open(std::move(o));
     r(status::success, build_create(a));
 }
 
@@ -1863,6 +1903,11 @@ void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64
     if (o->pipe || o->directory || !o->handle)
     {
         r(status::invalid_device_request, {});
+        return;
+    }
+    if (q.locks.size() > max_lock_elements)
+    {
+        r(status::insufficient_resources, {});
         return;
     }
     // Every element unlocks when the first does, or locks in one of the four ways there are, failing at once when
@@ -2185,7 +2230,7 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
             // A CHANGE_NOTIFY on it ends with NOTIFY_CLEANUP (MS-SMB2 3.3.5.10), a lock that waited unlocked.
             end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
             end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::range_not_locked);
-            m_opens.erase(vid);
+            drop_open(vid);
             r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});
         };
         if (st != status::success || !o->delete_on_close)
@@ -2863,10 +2908,11 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
         std::vector<uint16_t> dialects;
         for (size_t i = 0; i < n && 24 + 2 * i + 1 < q.input.size(); ++i)
             dialects.push_back(le16(q.input, 24 + 2 * i));
-        // A difference is a man in the middle, and the connection goes.
+        // A difference is a man in the middle, and the connection ends unanswered (MS-SMB2 3.3.5.15.12, R12-H8).
         if (caps != m_offer.capabilities || mode != m_offer.security_mode || dialects != m_offer.dialects ||
             std::memcmp(q.input.data() + 4, m_offer.client_guid.data(), 16) != 0)
         {
+            end();
             r(status::access_denied, {});
             return;
         }

@@ -14791,7 +14791,16 @@ in holds next to nothing. With
 a client that signs in with no name is a guest, which reads what an anonymous S3
 request may read and writes nothing.
 Every request of a session must be signed (HMAC-SHA256 for 2.x, AES-CMAC for 3.0,
-AES-GMAC or AES-CMAC for 3.1.1), so nothing it says is changed on the wire. A 3.x
+AES-GMAC or AES-CMAC for 3.1.1), so nothing it says is changed on the wire, a
+CANCEL included, and each is taken once: a message id outside the credits granted,
+or one used before, ends the connection, so a recorded request cannot be played
+again. A client holds at most 8,192 credits; a READ or WRITE of more than 64 KiB
+pays one per 64 KiB. A session holds at most 16,384 open files and 1,024 trees, a
+connection 64 sessions and 1,024 requests that wait (locks, CHANGE_NOTIFY, a CREATE
+waiting for a lease's break), a LOCK names at most 64 ranges and a file holds at
+most 4,096 byte-range locks; past each, STATUS_INSUFFICIENT_RESOURCES. A 3.0
+client's VALIDATE_NEGOTIATE_INFO that differs from what it negotiated ends the
+connection. A 3.x
 session is sealed with AES-128-GCM, AES-256-GCM or AES-CCM, so nothing it says or
 reads goes over the wire in the clear, when its client asks for it, and every
 session is with

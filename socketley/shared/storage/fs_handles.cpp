@@ -282,7 +282,7 @@ fs_err handle_table::lock(uint64_t id, const std::vector<range_req>& want, std::
                     m_ranges.erase(key);
                 return fs_err::lock_conflict;
             }
-        if (held.size() >= max_ranges)
+        if (held.size() >= handle_table::max_locks_per_key)
         {
             held.resize(before);
             if (held.empty())

@@ -19,6 +19,14 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Security
 
+- **A signed-in SMB client's state is bounded**: opens, trees, sessions, waiting
+  requests and byte-range locks had no limit. Now a session holds 16,384 opens and
+  1,024 trees, a connection 64 sessions and 1,024 waiting requests, a LOCK 64 ranges
+  and a file 4,096 locks (STATUS_INSUFFICIENT_RESOURCES past each); an unsigned
+  CANCEL is ignored, and a VALIDATE_NEGOTIATE_INFO that differs ends the connection.
+- **Signed SMB requests cannot be replayed**: the same signed request was taken any
+  number of times. Each message id is now taken once, within the credits granted
+  (at most 8,192), and a request past it ends the connection.
 - **One key no longer hides an SMB folder**: a key with an empty name (`a//b`) or a
   backslash, which S3 and WebDAV took, made the whole folder's SMB listing fail for
   every client. Such keys are now listed as Services for Macintosh writes them
