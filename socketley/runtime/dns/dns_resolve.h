@@ -120,7 +120,8 @@ public:
     struct counters
     {
         uint64_t queries{0}, hits{0}, misses{0}, stale{0}, local{0}, blocked{0}, refused{0}, rate_limited{0},
-            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0};
+            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0},
+            lua_calls{0};
     };
     const counters& counted() const { return m_c; }
 
@@ -136,6 +137,15 @@ private:
     size_t local_answer(const query_view& q, const uint8_t* query, uint8_t rcode, uint16_t type, const uint8_t* rd,
                         uint16_t rdlen, uint32_t ttl, uint16_t ede_code, std::string_view ede_text, uint8_t* out,
                         size_t cap, bool tcp) const;
+    friend struct lua_hooks;
+    // A blocked answer of --block-answer's kind, EDE 15 saying `why`.
+    size_t block_with(const query_view& q, const uint8_t* query, std::string_view why, uint8_t* out, size_t cap,
+                      bool tcp) const;
+    // The script's on_query and on_answer (dns_lua.cpp): true, with `n` and `o` set, when on_query decided.
+    bool lua_on_query(const query_view& q, const sockaddr_storage& peer, const uint8_t* query, uint8_t* out,
+                      size_t cap, bool tcp, size_t& n, outcome& o);
+    void lua_on_answer(const query_view& q, const sockaddr_storage& peer, const uint8_t* query, uint8_t* out,
+                       size_t cap, bool tcp, size_t& n, outcome& o, const char* how, int64_t ms);
     size_t blocked_answer(const query_view& q, const uint8_t* query, const filter_view::verdict& v, uint8_t* out,
                           size_t cap, bool tcp) const;
     size_t from_cache(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp, bool stale);

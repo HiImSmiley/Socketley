@@ -16021,6 +16021,79 @@ unsigned. An answer that validates carries AD to a client that sets AD or DO;
 one that does not is answered SERVFAIL with the Extended DNS Error that says
 why (6 to 12). A client with DO is given the RRSIG, NSEC and NSEC3 records too.
 At most 16 signatures are checked for one question.
+.SS A resolver's script
+A dns runtime with
+.B \-\-lua
+calls the script's
+.B on_query(q)
+before it answers a client's question and
+.B on_answer(q, a)
+after, each only when the script defines it.
+.B q
+holds
+.BR name ,
+.B type
+(A, AAAA, MX, ...),
+.BR class ,
+.B client
+(the address),
+.B proto
+(udp, tcp, dot, doh or unix),
+.B do
+and
+.BR cd ;
+.B a
+holds
+.BR rcode ,
+.B records
+(each with
+.BR name ,
+.BR type ,
+.B ttl
+and
+.BR data ),
+.BR secure ,
+.B source
+(cache, upstream, stale, local, blocked) and
+.BR ms .
+Either may return a table that answers in the runtime's place:
+.B "{ answer = { { type = \(dqA\(dq, data = \(dq192.0.2.1\(dq, ttl = 5 } } }"
+(A, AAAA, TXT, CNAME, PTR and NS records),
+.B "{ block = true }"
+(the block answer, with Extended DNS Error 15 naming the callback),
+.B "{ refuse = true }"
+(REFUSED) or
+.B "{ drop = true }"
+(no answer); nil lets the question go on. A callback that raises is said in
+the log and the question answered as without it.
+.PP
+Every runtime's script asks names with
+.BR "socketley.dns.resolve(name, type [, fn])" ,
+of the resolver this daemon asks
+.RB ( daemon.resolver ,
+else
+.BR /etc/resolv.conf ):
+it returns the records (each
+.BR name ,
+.BR type ,
+.BR ttl ,
+.BR data ),
+the rcode (NOERROR, NXDOMAIN or SERVFAIL) and whether DNSSEC validated the
+answer (for MX, TXT and TLSA through a validating resolver of this machine).
+Types are A, AAAA, MX, TXT, PTR and TLSA. In a callback that may wait, the
+callback waits and the runtime goes on serving; with
+.I fn
+the call returns at once and
+.I fn
+is given the three when the answer comes; at a script's top level it is
+answered there and then.
+.PP
+.nf
+function on_query(q)
+    if q.name == "printer.lan" then return { answer = { { type = "A", data = "192.168.1.40" } } } end
+end
+local recs, rcode = socketley.dns.resolve("example.com", "MX")
+.fi
 .SS Names runtimes are reached by
 Whenever the names of its runtimes change, the daemon writes them into
 .IR state\-dir /.dns/names .

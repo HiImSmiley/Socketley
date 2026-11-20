@@ -951,6 +951,12 @@ size_t resolve_role::blocked_answer(const query_view& q, const uint8_t* query, c
     const std::string list = v.list < m_list_names.size() ? m_list_names[v.list] : std::string("a list");
     const int len = std::snprintf(why, sizeof why, "blocked by %s line %u", list.c_str(), v.line);
     const std::string_view text(why, len > 0 ? std::min<size_t>(static_cast<size_t>(len), sizeof why - 1) : 0);
+    return block_with(q, query, text, out, cap, tcp);
+}
+
+size_t resolve_role::block_with(const query_view& q, const uint8_t* query, std::string_view text, uint8_t* out,
+                                size_t cap, bool tcp) const
+{
     static constexpr uint8_t zeros[16]{};
     switch (m_block.what)
     {
@@ -1011,7 +1017,11 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     m_how = "-";
     m_via = via;
     m_to = &peer;
-    const outcome o = serve_now(query, len, peer, is_stream(via), out, cap, n, q);
+    outcome o = serve_now(query, len, peer, is_stream(via), out, cap, n, q);
+#ifndef SOCKETLEY_NO_LUA
+    if (o == outcome::answered && m_owner.lua() && std::string_view(m_how) != "script")
+        lua_on_answer(q, peer, query, out, cap, is_stream(via), n, o, m_how, 0);
+#endif
     m_to = nullptr;
     if (o == outcome::answered && n >= 4 && m_log)
         log_line(q, peer, via, out[3] & 0x0F, m_how, 0);
@@ -1116,6 +1126,15 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         n = local_answer(q, query, rcode::REFUSED, 0, nullptr, 0, 0, ede::prohibited, "rate limited", out, cap, tcp);
         return outcome::answered;
     }
+#ifndef SOCKETLEY_NO_LUA
+    // The script first, which may answer, block, refuse or drop the question in the runtime's place.
+    if (outcome lo = outcome::miss; m_owner.lua() && lua_on_query(q, peer, query, out, cap, tcp, n, lo))
+    {
+        if (lo == outcome::answered)
+            ++m_c.local;
+        return lo;
+    }
+#endif
     m_top_names.add(q.name());
 
     // Names answered here and never asked about.
@@ -1243,6 +1262,17 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
             const auto* qb = reinterpret_cast<const uint8_t*>(kept.data());
             size_t out_len = 0;
             const logged said{*this, q, peer, via, how, buf, out_len, asked};
+            // The answer handed on, through the script's on_answer first.
+            const auto hand_on = [&] {
+#ifndef SOCKETLEY_NO_LUA
+                outcome lo = outcome::answered;
+                if (m_owner.lua())
+                    lua_on_answer(q, peer, qb, buf.data(), buf.size(), tcp, out_len, lo, how, now_ms() - asked);
+                if (lo == outcome::dropped)
+                    out_len = 0;
+#endif
+                later(buf.data(), out_len);
+            };
             // A name the chain led through that a list blocks is blocked as the name asked (CNAME cloaking).
             if (m_filter.attached())
                 for (const std::string& name : r.chain)
@@ -1251,7 +1281,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                         ++m_c.blocked;
                         how = "blocked";
                         out_len = blocked_answer(q, qb, fv, buf.data(), buf.size(), tcp);
-                        later(buf.data(), out_len);
+                        hand_on();
                         return;
                     }
             if (r.rcode == rcode::SERVFAIL)
@@ -1261,12 +1291,12 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 if ((out_len = from_cache(q, qb, buf.data(), buf.size(), tcp, true)) != 0)
                 {
                     how = "stale";
-                    later(buf.data(), out_len);
+                    hand_on();
                     return;
                 }
             }
             out_len = compose(q, qb, r, buf.data(), buf.size(), tcp);
-            later(buf.data(), out_len);
+            hand_on();
         },
         now_ms());
     arm_timer();
@@ -1519,7 +1549,8 @@ std::string resolve_role::stats_lines() const
         << "jobs_busy:" << (m_resolver ? m_resolver->busy() : 0) << "\n"
         << "list_rules:" << m_filter.rules() << "\n"
         << "snapshot_loaded:" << m_c.snapshot_loaded << "\n"
-        << "list_compiles:" << m_c.list_compiles << "\n";
+        << "list_compiles:" << m_c.list_compiles << "\n"
+        << "lua_calls:" << m_c.lua_calls << "\n";
     const auto tops = [&](const char* label, const top_k& t) {
         for (const auto& e : t.top(10))
             out << label << ":" << to_text(e.item) << " " << e.count << "\n";
