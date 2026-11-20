@@ -104,6 +104,29 @@ check "no credentials are 401" "$(code -X PROPFIND "$U/~dav/")" 401
 check "a PROPFIND's status line says what 207 is" "$(curl -s -m 30 -u "$A" -X PROPFIND -H 'Depth: 0' -D - -o /dev/null "$U/~dav/" | head -1 | tr -d '\r')" "HTTP/1.1 207 Multi-Status"
 check "which asks a browser for them" "$(curl -s -o /dev/null -D - -X PROPFIND "$U/~dav/" | grep -ci '^www-authenticate: basic')" 1
 check "but not the web interface, which asks itself" "$(curl -s -o /dev/null -D - -H 'X-Socketley-UI: 1' -X PROPFIND "$U/~dav/" | grep -ci '^www-authenticate')" 0
+# neon (cadaver, davfs2) sends a PROPFIND with its body, takes the 401 and sends it again with credentials on the
+# same connection: the first body must not be read as the second request.
+check "a PROPFIND sent again with credentials after a 401 on one connection is answered" "$(python3 - "$P1" "$A" <<'PY'
+import base64, http.client, sys
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=10)
+body = '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>'
+c.request("PROPFIND", "/~dav/", body, {"Depth": "0", "Content-Type": "application/xml"})
+first = c.getresponse(); first.read()
+auth = "Basic " + base64.b64encode(sys.argv[2].encode()).decode()
+try:
+    c.request("PROPFIND", "/~dav/", body, {"Depth": "0", "Content-Type": "application/xml", "Authorization": auth})
+except Exception:
+    # A server that closes after the 401 is answered on a new connection, as a client does then.
+    c.close()
+    c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=10)
+    c.request("PROPFIND", "/~dav/", body, {"Depth": "0", "Content-Type": "application/xml", "Authorization": auth})
+try:
+    second = c.getresponse()
+    print(first.status, second.status)
+except Exception:
+    print(first.status, "closed")
+PY
+)" "401 207"
 check "a wrong secret is 401" "$(code -u "AKIADAVANN0000000000:nope" -X PROPFIND "$U/~dav/")" 401
 
 # Folders and files.

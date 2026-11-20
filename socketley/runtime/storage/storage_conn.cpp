@@ -1705,6 +1705,11 @@ void storage_run::send_response(const std::shared_ptr<conn>& c, response r)
     else if (r.status >= 400)
         ++m_c.client_errors;
     r.close = r.close || !c->req.keep_alive;
+    // An answer before the request's body was read (a challenge for credentials, a refusal) leaves that body where
+    // the next request's head would be read from, so the connection ends with it, as neon's retry after a 401 found.
+    if ((c->ph == phase::head || c->ph == phase::hook_wait) && !c->stream() &&
+        (c->req.chunked || (c->req.has_content_length && c->req.content_length > 0)))
+        r.close = true;
     // A HEAD's answer keeps the length its body would have had and leaves the body out, whoever built it.
     if (c->req.head_request && !r.head_only)
     {
