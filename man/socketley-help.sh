@@ -1753,6 +1753,7 @@ flags_options() {
     echo "│ --maxmemory <size>     │ The resolver's cache (64M)          │"
     echo "│ --logs / --no-logs     │ A line a question (resolver: on)    │"
     echo "│ --logs-keep <dur>      │ How long a day's file stays (7d)    │"
+    echo "│ --policy <file>        │ Groups, clients, names of its own   │"
     echo "│ --dot <port>           │ DNS over TLS (853), needs --tls     │"
     echo "│ --doh <port>           │ /dns-query on 127.0.0.1, --domain   │"
     echo "└────────────────────────┴─────────────────────────────────────┘"

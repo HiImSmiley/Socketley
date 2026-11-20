@@ -139,6 +139,17 @@ public:
     bool get_logs() const { return m_logs; }
     void set_logs_keep(uint64_t secs) { m_logs_keep = secs; }
     // DNS over TLS (RFC 7858) on this port, under --tls's certificate; 0 for none.
+    // The policy file (groups, clients, local records); empty for <state>/dns/<name>.resolver/policy.
+    void set_policy(std::string_view path)
+    {
+        const auto held = config_lock();
+        m_policy = std::string(path);
+    }
+    std::string get_policy() const
+    {
+        const auto held = config_lock();
+        return m_policy;
+    }
     void set_dot_port(uint16_t port) { m_dot_port = port; }
     uint16_t get_dot_port() const { return m_dot_port; }
     // DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port, which the entrance reaches by
@@ -179,6 +190,7 @@ private:
     bool        m_logs{true};
     uint64_t    m_logs_keep{7ull * 86400};
     uint16_t    m_dot_port{0};
+    std::string m_policy;
     uint16_t    m_doh_port{0};
 
     std::unique_ptr<socketley::dns::dns_run> m_run;

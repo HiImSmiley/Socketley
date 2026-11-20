@@ -1,0 +1,381 @@
+#include "policy.h"
+#include "wire.h"
+
+#include "../net/peer_address.h"
+#include "../persist/read_file.h"
+
+#include <arpa/inet.h>
+#include <charconv>
+
+namespace socketley::dns
+{
+
+namespace
+{
+
+std::string_view next_word(std::string_view& s)
+{
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t'))
+        ++i;
+    size_t j = i;
+    while (j < s.size() && s[j] != ' ' && s[j] != '\t')
+        ++j;
+    const std::string_view w = s.substr(i, j - i);
+    s.remove_prefix(j);
+    return w;
+}
+
+std::string lower(std::string_view s)
+{
+    std::string o(s);
+    for (char& c : o)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c | 0x20);
+    return o;
+}
+
+bool to_wire(std::string_view text, std::string& out)
+{
+    std::string t = lower(text);
+    if (t.empty() || t.back() != '.')
+        t += '.';
+    return name_from_text(t, {}, out);
+}
+
+// The reverse name of an address in wire form: 1.0.18.198.in-addr.arpa for 198.18.0.1.
+std::string reverse_of(const uint8_t* a, bool v6)
+{
+    std::string text;
+    if (!v6)
+        for (int i = 3; i >= 0; --i)
+            text += std::to_string(a[i]) + ".";
+    else
+        for (int i = 15; i >= 0; --i)
+        {
+            static constexpr char hex[] = "0123456789abcdef";
+            text += hex[a[i] & 15];
+            text += '.';
+            text += hex[a[i] >> 4];
+            text += '.';
+        }
+    text += v6 ? "ip6.arpa." : "in-addr.arpa.";
+    std::string w;
+    name_from_text(text, {}, w);
+    return w;
+}
+
+}   // namespace
+
+bool policy::view_admits(const policy_view& v, size_t group, const sockaddr_storage& client) const
+{
+    const auto* sa = reinterpret_cast<const sockaddr*>(&client);
+    if (client.ss_family == AF_UNIX)
+        return v.local || v.lan;
+    if (v.local && is_loopback(client))
+        return true;
+    if (v.lan)
+        if (const address_scope s = scope_of(sa); s == address_scope::host || s == address_scope::local ||
+                                                  s == address_scope::shared)
+            return true;
+    for (size_t g : v.groups)
+        if (g == group)
+            return true;
+    return ip_block::any_contains(v.blocks, sa);
+}
+
+bool policy::add_record(std::string_view name, std::string_view type, std::string_view value, uint32_t ttl,
+                        const policy_view* view, int line, std::string& why, bool with_ptr)
+{
+    policy_record r;
+    r.line = line;
+    r.ttl = ttl;
+    if (view)
+    {
+        r.has_view = true;
+        r.view = *view;
+    }
+    if (name.starts_with("*."))
+    {
+        r.wildcard = true;
+        name.remove_prefix(2);
+    }
+    if (!to_wire(name, r.owner))
+    {
+        why = "'" + std::string(name) + "' is not a name";
+        return false;
+    }
+    const std::string t = lower(type);
+    const std::string v(value);
+    if (t == "a" || t == "aaaa")
+    {
+        uint8_t a[16];
+        const bool v6 = t == "aaaa";
+        if (::inet_pton(v6 ? AF_INET6 : AF_INET, v.c_str(), a) != 1)
+        {
+            why = "'" + v + "' is not an " + (v6 ? "IPv6" : "IPv4") + " address";
+            return false;
+        }
+        r.type = v6 ? type::AAAA : type::A;
+        r.rdata.assign(reinterpret_cast<const char*>(a), v6 ? 16 : 4);
+        if (!r.wildcard && with_ptr)
+        {
+            // Its address's name says this one, as a hosts file's line does.
+            policy_record ptr = r;
+            ptr.owner = reverse_of(a, v6);
+            ptr.type = type::PTR;
+            ptr.rdata = r.owner;
+            m_records.push_back(std::move(ptr));
+        }
+    }
+    else if (t == "cname" || t == "ptr")
+    {
+        r.type = t == "cname" ? type::CNAME : type::PTR;
+        if (!to_wire(v, r.rdata))
+        {
+            why = "'" + v + "' is not a name";
+            return false;
+        }
+    }
+    else if (t == "txt")
+    {
+        r.type = type::TXT;
+        std::string_view s = value;
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+            s = s.substr(1, s.size() - 2);
+        do
+        {
+            const std::string_view part = s.substr(0, 255);
+            r.rdata += static_cast<char>(part.size());
+            r.rdata.append(part);
+            s.remove_prefix(part.size());
+        } while (!s.empty());
+    }
+    else
+    {
+        why = "a record's type is A, AAAA, CNAME, PTR or TXT, not '" + std::string(type) + "'";
+        return false;
+    }
+    m_records.push_back(std::move(r));
+    return true;
+}
+
+bool policy::parse(std::string_view text, const std::string& dir, std::string& why)
+{
+    policy next;
+    int line_no = 0;
+    // Groups are named before the lines that use them, in any order: read in two passes.
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        line_no = 0;
+        for (std::string_view rest = text; !rest.empty();)
+        {
+            const size_t nl = rest.find('\n');
+            std::string_view line = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+            ++line_no;
+            if (const size_t hash = line.find('#'); hash != std::string_view::npos)
+                line = line.substr(0, hash);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                line.remove_suffix(1);
+            std::string_view words = line;
+            const std::string_view kw = next_word(words);
+            if (kw.empty())
+                continue;
+            const auto fail = [&](const std::string& what) {
+                why = "line " + std::to_string(line_no) + ": " + what;
+                return false;
+            };
+            if (kw == "group")
+            {
+                if (pass == 1)
+                    continue;
+                policy_group g;
+                g.name = std::string(next_word(words));
+                if (g.name.empty())
+                    return fail("group needs a name");
+                for (std::string_view w = next_word(words); !w.empty(); w = next_word(words))
+                {
+                    if (w.starts_with("log="))
+                    {
+                        const std::string_view v = w.substr(4);
+                        if (v == "full")
+                            g.log = log_level::full;
+                        else if (v == "hash")
+                            g.log = log_level::hash;
+                        else if (v == "none")
+                            g.log = log_level::none;
+                        else
+                            return fail("log= is full, hash or none, not '" + std::string(v) + "'");
+                    }
+                    else if (w.starts_with("block-answer="))
+                        g.block_answer = std::string(w.substr(13));
+                    else
+                        return fail("a group takes log= and block-answer=, not '" + std::string(w) + "'");
+                }
+                if (g.name == "default")
+                    next.m_groups[0] = std::move(g);
+                else
+                {
+                    for (const auto& o : next.m_groups)
+                        if (o.name == g.name)
+                            return fail("group " + g.name + " is named twice");
+                    next.m_groups.push_back(std::move(g));
+                }
+                continue;
+            }
+            if (pass == 0)
+            {
+                if (kw != "client" && kw != "record" && kw != "hosts")
+                    return fail("'" + std::string(kw) + "' is not one of group, client, record, hosts");
+                continue;
+            }
+            const auto group_index = [&](std::string_view n) -> long {
+                for (size_t i = 0; i < next.m_groups.size(); ++i)
+                    if (next.m_groups[i].name == n)
+                        return static_cast<long>(i);
+                return -1;
+            };
+            if (kw == "client")
+            {
+                const std::string_view who = next_word(words), g = next_word(words);
+                ip_block b;
+                if (!ip_block::parse(who, b))
+                    return fail("'" + std::string(who) + "' is not an address or block");
+                const long gi = group_index(g);
+                if (gi < 0)
+                    return fail("no group is called '" + std::string(g) + "'");
+                next.m_clients.emplace_back(b, static_cast<size_t>(gi));
+                continue;
+            }
+            if (kw == "record")
+            {
+                const std::string_view name = next_word(words), type = next_word(words);
+                // A TXT value may be quoted and hold spaces: the rest of the line up to its options.
+                std::string_view value = words;
+                while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                    value.remove_prefix(1);
+                uint32_t ttl = 300;
+                policy_view view;
+                bool has_view = false;
+                if (!(value.size() >= 2 && value.front() == '"'))
+                    value = next_word(words);
+                else
+                {
+                    const size_t close = value.find('"', 1);
+                    if (close == std::string_view::npos)
+                        return fail("a quoted value is not closed");
+                    words = value.substr(close + 1);
+                    value = value.substr(0, close + 1);
+                }
+                for (std::string_view w = next_word(words); !w.empty(); w = next_word(words))
+                {
+                    if (w.starts_with("ttl="))
+                    {
+                        const std::string_view v = w.substr(4);
+                        if (std::from_chars(v.data(), v.data() + v.size(), ttl).ec != std::errc{} || ttl > 604800)
+                            return fail("ttl= is seconds, up to a week, not '" + std::string(v) + "'");
+                    }
+                    else if (w.starts_with("clients="))
+                    {
+                        has_view = true;
+                        std::string_view list = w.substr(8);
+                        while (!list.empty())
+                        {
+                            const size_t comma = list.find(',');
+                            const std::string_view item = list.substr(0, comma);
+                            list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
+                            // A group of the name first: "lan" is then that group, not every private network.
+                            ip_block b;
+                            if (const long gi = group_index(item); gi >= 0)
+                                view.groups.push_back(static_cast<size_t>(gi));
+                            else if (item == "local")
+                                view.local = true;
+                            else if (item == "lan")
+                                view.lan = true;
+                            else if (ip_block::parse(item, b))
+                                view.blocks.push_back(b);
+                            else
+                                return fail("clients= takes groups, local, lan or blocks, not '" + std::string(item) +
+                                            "'");
+                        }
+                    }
+                    else
+                        return fail("a record takes ttl= and clients=, not '" + std::string(w) + "'");
+                }
+                if (name.empty() || type.empty() || value.empty())
+                    return fail("record needs a name, a type and a value");
+                if (std::string e; !next.add_record(name, type, value, ttl, has_view ? &view : nullptr, line_no, e))
+                    return fail(e);
+                continue;
+            }
+            if (kw == "hosts")
+            {
+                std::string path(next_word(words));
+                if (path.empty())
+                    return fail("hosts needs a file");
+                if (path.front() != '/')
+                    path = dir + "/" + path;
+                std::string body;
+                if (!socketley::read_file(path, body, socketley::read_options{false, size_t(64) << 20, false}))
+                    return fail(path + " could not be read");
+                for (std::string_view hr = body; !hr.empty();)
+                {
+                    const size_t e = hr.find('\n');
+                    std::string_view hl = hr.substr(0, e);
+                    hr = e == std::string_view::npos ? std::string_view{} : hr.substr(e + 1);
+                    if (const size_t c = hl.find('#'); c != std::string_view::npos)
+                        hl = hl.substr(0, c);
+                    const std::string addr(next_word(hl));
+                    if (addr.empty())
+                        continue;
+                    const bool v6 = addr.find(':') != std::string::npos;
+                    // The first name is the address's own, whose PTR it gives; the rest are aliases.
+                    bool first = true;
+                    for (std::string_view n = next_word(hl); !n.empty(); n = next_word(hl), first = false)
+                    {
+                        std::string ignored;
+                        next.add_record(n, v6 ? "AAAA" : "A", addr, 300, nullptr, line_no, ignored, first);
+                    }
+                }
+                continue;
+            }
+        }
+    }
+    *this = std::move(next);
+    return true;
+}
+
+size_t policy::group_of(const sockaddr_storage& client) const
+{
+    size_t best = 0;
+    int bits = -1;
+    for (const auto& [b, g] : m_clients)
+        if (b.bits > bits && b.contains(reinterpret_cast<const sockaddr*>(&client)))
+        {
+            best = g;
+            bits = b.bits;
+        }
+    return best;
+}
+
+void policy::find(std::string_view qname, uint16_t qtype, size_t group, const sockaddr_storage& client,
+                  std::vector<const policy_record*>& out, bool& held) const
+{
+    out.clear();
+    held = false;
+    // The name's own records first; a wildcard's only for a name none of its own holds.
+    for (int pass = 0; pass < 2 && !held; ++pass)
+        for (const auto& r : m_records)
+        {
+            const bool matches = pass == 0 ? !r.wildcard && r.owner == qname
+                                           : r.wildcard && qname.size() > r.owner.size() && is_subdomain(qname, r.owner);
+            if (!matches || (r.has_view && !view_admits(r.view, group, client)))
+                continue;
+            held = true;
+            if (r.type == qtype || r.type == type::CNAME)
+                out.push_back(&r);
+        }
+}
+
+}   // namespace socketley::dns

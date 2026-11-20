@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <arpa/inet.h>
 #include <csignal>
 #include <cstring>
 #include <random>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 
 #include "shared/dns/cache.h"
+#include "shared/dns/policy.h"
 #include "shared/http/doh.h"
 #include "shared/util/base64.h"
 #include "shared/dns/filter.h"
@@ -747,4 +749,71 @@ TEST_CASE("cache: a snapshot read back counts the time it lay, and leaves out wh
     cache c3;
     REQUIRE(c3.attach(d.base, d.len, 0));
     CHECK(c3.restore(snap, 7, 4000) == 2);
+}
+
+TEST_CASE("policy: groups, clients, records, views and the lines it refuses")
+{
+    const auto addr = [](const char* ip) {
+        sockaddr_storage s{};
+        auto* a = reinterpret_cast<sockaddr_in*>(&s);
+        a->sin_family = AF_INET;
+        inet_pton(AF_INET, ip, &a->sin_addr);
+        return s;
+    };
+    policy p;
+    std::string why;
+    REQUIRE(p.parse("client 10.0.0.0/8 lan  # the group is named below\n"
+                    "client 10.1.0.0/16 kids\n"
+                    "group lan log=hash\n"
+                    "group kids log=none block-answer=nxdomain\n"
+                    "record nas.home.arpa A 192.168.1.10\n"
+                    "record *.dev.home.arpa A 192.168.1.60 ttl=30\n"
+                    "record note.home.arpa TXT \"two words\"\n"
+                    "record inside.example A 10.0.0.80 clients=lan\n",
+                    "/", why));
+    CHECK(p.groups() == 3);
+    CHECK(p.group(p.group_of(addr("10.2.3.4"))).name == "lan");
+    CHECK(p.group(p.group_of(addr("10.1.3.4"))).name == "kids");   // the longest block
+    CHECK(p.group(p.group_of(addr("192.0.2.1"))).name == "default");
+    CHECK(p.group(p.group_of(addr("10.1.3.4"))).log == log_level::none);
+    CHECK(p.group(p.group_of(addr("10.1.3.4"))).block_answer == "nxdomain");
+    std::vector<const policy_record*> recs;
+    bool held = false;
+    p.find(wire_of("nas.home.arpa."), type::A, 0, addr("192.0.2.1"), recs, held);
+    REQUIRE(recs.size() == 1);
+    CHECK(recs[0]->rdata == std::string("\xc0\xa8\x01\x0a", 4));
+    p.find(wire_of("nas.home.arpa."), type::MX, 0, addr("192.0.2.1"), recs, held);
+    CHECK(held);
+    CHECK(recs.empty());
+    p.find(wire_of("10.1.168.192.in-addr.arpa."), type::PTR, 0, addr("192.0.2.1"), recs, held);
+    REQUIRE(recs.size() == 1);
+    CHECK(recs[0]->rdata == wire_of("nas.home.arpa."));
+    p.find(wire_of("a.b.dev.home.arpa."), type::A, 0, addr("192.0.2.1"), recs, held);
+    REQUIRE(recs.size() == 1);
+    CHECK(recs[0]->ttl == 30);
+    p.find(wire_of("dev.home.arpa."), type::A, 0, addr("192.0.2.1"), recs, held);
+    CHECK_FALSE(held);   // a wildcard is for the names below it
+    p.find(wire_of("note.home.arpa."), type::TXT, 0, addr("192.0.2.1"), recs, held);
+    REQUIRE(recs.size() == 1);
+    CHECK(recs[0]->rdata == std::string("\x09two words", 10));
+    const size_t lan = p.group_of(addr("10.2.3.4"));
+    p.find(wire_of("inside.example."), type::A, lan, addr("10.2.3.4"), recs, held);
+    CHECK(recs.size() == 1);
+    p.find(wire_of("inside.example."), type::A, 0, addr("192.0.2.1"), recs, held);
+    CHECK_FALSE(held);   // a view: not answered to a client it does not name
+
+    // Each line it refuses, named by its number, the policy as it was.
+    const size_t before = p.records();
+    for (const char* bad : {"record a.example A 300.1.1.1\n", "client 10.0.0.0/8 nobody\n", "group g log=sometimes\n",
+                            "frobnicate x\n", "record a.example MX 10 mail\n", "record a.example A 192.0.2.1 ttl=x\n",
+                            "record a.example TXT \"unclosed\n"})
+    {
+        CAPTURE(bad);
+        why.clear();
+        CHECK_FALSE(p.parse(std::string("# first\n") + bad, "/", why));
+        CHECK(why.starts_with("line 2: "));
+        CHECK(p.records() == before);
+    }
+    CHECK_FALSE(p.parse("group g\ngroup g\n", "/", why));
+    CHECK(why == "line 2: group g is named twice");
 }

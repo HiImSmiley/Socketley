@@ -27,6 +27,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <sstream>
@@ -460,6 +461,10 @@ bool resolve_role::start(std::string& why)
     std::error_code lists_ec;
     std::filesystem::create_directories(std::filesystem::path(m_lists_image).parent_path(), lists_ec);
     m_lists_leader = std::max<uint32_t>(m_owner.get_shards(), 1) == 1 || m_owner.get_shard_index() == 0;
+    m_policy_path = m_owner.get_policy();
+    if (m_policy_path.empty())
+        m_policy_path = (std::filesystem::path(m_lists_image).parent_path() / "policy").string();
+    load_policy();
     if (m_lists_leader)
         load_lists();
     else
@@ -780,8 +785,71 @@ void resolve_role::load_lists()
     });
 }
 
+void resolve_role::load_policy()
+{
+    m_policy_stamp = stamp_of(m_policy_path);
+    std::string text;
+    if (!socketley::read_file(m_policy_path, text, socketley::read_options{true, size_t(64) << 20, false}))
+    {
+        LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + m_policy_path + " could not be read").c_str());
+        return;
+    }
+    policy next;
+    std::string why;
+    const std::string dir = std::filesystem::path(m_policy_path).parent_path().string();
+    if (!next.parse(text, dir, why))
+    {
+        LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + m_policy_path + ", " + why +
+                  "; the policy before it stays").c_str());
+        return;
+    }
+    m_policy = std::move(next);
+    if (!text.empty())
+        LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": policy of " + std::to_string(m_policy.groups()) +
+                  " groups and " + std::to_string(m_policy.records()) + " records").c_str());
+}
+
+bool resolve_role::log_key(int64_t day)
+{
+    if (day == m_log_key_day)
+        return true;
+    // In the resolver's own state, beside its query log, wherever the policy file is.
+    const std::filesystem::path dir = std::filesystem::path(m_lists_image).parent_path();
+    const std::string path = (dir / ("logkey-" + std::to_string(day))).string();
+    // The first shard to need the day's key makes it; the others read it, so a client hashes alike on every shard.
+    uint64_t k[2] = {0, 0};
+    if (const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600); fd >= 0)
+    {
+        const bool made = socketley::random_bytes(k, sizeof k) && ::write(fd, k, sizeof k) == sizeof k;
+        ::close(fd);
+        if (!made)
+        {
+            ::unlink(path.c_str());
+            return false;
+        }
+        // Yesterday's keys go, so a hash in an old day's file cannot be matched to an address again.
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+            if (const std::string n = e.path().filename().string(); n.starts_with("logkey-") && n != "logkey-" + std::to_string(day))
+                std::filesystem::remove(e.path(), ec);
+    }
+    else
+    {
+        std::string got;
+        if (!socketley::read_file(path, got, socketley::read_options{false, 64, true}) || got.size() != sizeof k)
+            return false;
+        std::memcpy(k, got.data(), sizeof k);
+    }
+    m_log_k0 = k[0];
+    m_log_k1 = k[1];
+    m_log_key_day = day;
+    return true;
+}
+
 void resolve_role::tick()
 {
+    if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
+        load_policy();
     flush_log();
     if (m_up)
         m_up->tick(now_ms());
@@ -954,11 +1022,41 @@ size_t resolve_role::blocked_answer(const query_view& q, const uint8_t* query, c
     return block_with(q, query, text, out, cap, tcp);
 }
 
+size_t resolve_role::policy_answer(const query_view& q, const uint8_t* query,
+                                   const std::vector<const policy_record*>& recs, uint8_t* out, size_t cap,
+                                   bool tcp) const
+{
+    std::memcpy(out, query, q.question_end);
+    finish_header(q, out, rcode::NOERROR, false);
+    size_t at = q.question_end;
+    uint16_t count = 0;
+    for (const policy_record* r : recs)
+    {
+        if (at + 12 + r->rdata.size() > cap)
+            break;
+        wr16(out + at, 0xC00C);
+        wr16(out + at + 2, r->type);
+        wr16(out + at + 4, rclass::IN);
+        wr32(out + at + 6, r->ttl);
+        wr16(out + at + 10, static_cast<uint16_t>(r->rdata.size()));
+        std::memcpy(out + at + 12, r->rdata.data(), r->rdata.size());
+        at += 12 + r->rdata.size();
+        ++count;
+    }
+    wr16(out + 6, count);
+    wr16(out + 8, 0);
+    return finish_answer(q, out, at, cap, tcp, ede::none, {});
+}
+
 size_t resolve_role::block_with(const query_view& q, const uint8_t* query, std::string_view text, uint8_t* out,
                                 size_t cap, bool tcp) const
 {
+    // The client's group may say how its blocked names are answered.
+    block_answer ba = m_block;
+    if (const std::string& g = m_policy.group(m_group < m_policy.groups() ? m_group : 0).block_answer; !g.empty())
+        parse_block_answer(g, ba);
     static constexpr uint8_t zeros[16]{};
-    switch (m_block.what)
+    switch (ba.what)
     {
         case block_answer::kind::nxdomain:
             return local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
@@ -967,8 +1065,8 @@ size_t resolve_role::block_with(const query_view& q, const uint8_t* query, std::
         case block_answer::kind::refused:
             return local_answer(q, query, rcode::REFUSED, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
         case block_answer::kind::address:
-            if ((q.qtype == type::A && m_block.family == AF_INET) || (q.qtype == type::AAAA && m_block.family == AF_INET6))
-                return local_answer(q, query, rcode::NOERROR, q.qtype, m_block.addr, q.qtype == type::A ? 4 : 16,
+            if ((q.qtype == type::A && ba.family == AF_INET) || (q.qtype == type::AAAA && ba.family == AF_INET6))
+                return local_answer(q, query, rcode::NOERROR, q.qtype, ba.addr, q.qtype == type::A ? 4 : 16,
                                     blocked_ttl, ede::blocked, text, out, cap, tcp);
             return local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::blocked, text, out, cap, tcp);
         case block_answer::kind::null:
@@ -1017,6 +1115,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     m_how = "-";
     m_via = via;
     m_to = &peer;
+    m_group = m_policy.group_of(peer);
     outcome o = serve_now(query, len, peer, is_stream(via), out, cap, n, q);
 #ifndef SOCKETLEY_NO_LUA
     if (o == outcome::answered && m_owner.lua() && std::string_view(m_how) != "script")
@@ -1033,11 +1132,26 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
 void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, transport via, uint8_t rc, const char* how,
                             int64_t ms)
 {
+    const log_level level = m_policy.group(m_policy.group_of(peer)).log;
+    if (level == log_level::none)
+        return;
     char client[INET6_ADDRSTRLEN] = "unix";
     if (peer.ss_family == AF_INET)
         ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(peer).sin_addr, client, sizeof client);
     else if (peer.ss_family == AF_INET6)
         ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr, client, sizeof client);
+    // A group logged by hash: the address under the day's key, the same client the same all day and not after.
+    if (level == log_level::hash && peer.ss_family != AF_UNIX)
+    {
+        const int64_t day = wall::now_sec() / 86400;
+        if (!log_key(day))
+            return;
+        const auto* a = peer.ss_family == AF_INET
+                            ? reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr)
+                            : reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr);
+        const uint64_t h = siphash24(sip_key{m_log_k0, m_log_k1}, std::string_view(a, peer.ss_family == AF_INET ? 4 : 16));
+        std::snprintf(client, sizeof client, "h:%016llx", static_cast<unsigned long long>(h));
+    }
     static constexpr const char* rcodes[16] = {"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "6",
                                                "7", "8", "9", "10", "11", "12", "13", "14", "15"};
     // The name as text without allocating: labels joined by dots into a buffer of a name's longest text.
@@ -1135,6 +1249,20 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         return lo;
     }
 #endif
+    // The names the policy holds, answered from it alone and before the special names, so home.arpa's are its own.
+    if (m_policy.records())
+    {
+        thread_local std::vector<const policy_record*> recs;
+        bool held = false;
+        m_policy.find(q.name(), q.qtype, m_group, peer, recs, held);
+        if (held)
+        {
+            ++m_c.local;
+            m_how = "local";
+            n = policy_answer(q, query, recs, out, cap, tcp);
+            return outcome::answered;
+        }
+    }
     m_top_names.add(q.name());
 
     // Names answered here and never asked about.
@@ -1237,6 +1365,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 {
                     role.m_via = v;
                     role.m_to = p;
+                    role.m_group = role.m_policy.group_of(*p);
                 }
                 ~answering() { role.m_to = nullptr; }
             } answering_for{*this, via, &peer};

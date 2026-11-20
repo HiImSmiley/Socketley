@@ -1829,6 +1829,19 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_logs_keep(secs);
             return 0;
         }
+        // The resolver's policy file: groups, clients and the names it answers itself.
+        case fnv1a("--policy"):
+        {
+            const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            if (v.empty() || v.front() == '-' || v.find('\0') != std::string_view::npos)
+            {
+                flag_out() << "--policy requires the path of a policy file, such as /etc/socketley/home.policy\n";
+                return 1;
+            }
+            ++i;
+            dns->set_policy(v);
+            return 0;
+        }
         // DNS over TLS on a port of its own (853), under --tls's certificate.
         case fnv1a("--dot"):
         {

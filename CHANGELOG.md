@@ -37,6 +37,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - A resolver keeps its cache across a restart: written to `cache-<shard>.snap` when it stops, read back when it
   starts with the time it was down taken off every TTL.
 - With `--shards`, a resolver's lists are compiled once, by shard 0, and read by the others.
+- `--policy <file>` gives a resolver groups of clients (`client <block> <group>`), names of its own (`record`, with
+  wildcards, PTRs and views for split horizon), `hosts` files, and per group a block answer and a log level: the
+  address, a hash under a key of the day, or no line.
 - A dns runtime's script answers, blocks, refuses or drops questions in `on_query(q)` and `on_answer(q, a)`, and
   any runtime's script asks names with `socketley.dns.resolve(name, type [, fn])`.
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of

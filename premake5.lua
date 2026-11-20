@@ -3844,6 +3844,7 @@ project "test_dns_core"
         "socketley/shared/dns/special_use.cpp",
         "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
         "socketley/shared/dns/filter.cpp",
+        "socketley/shared/dns/policy.cpp",
         "socketley/shared/http/doh.cpp",
         "socketley/shared/util/base64.cpp"
     }

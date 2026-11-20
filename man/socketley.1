@@ -15884,6 +15884,10 @@ is needed.
 .BI \-\-logs\-keep " duration"
 How long a day's file is kept after the day, at least 1h. Default: 7d.
 .TP
+.BI \-\-policy " file"
+The resolver's policy: groups of clients, the names it answers itself, and how
+each group is logged (see A resolver's policy).
+.TP
 .BI \-\-dot " port"
 DNS over TLS (RFC 7858) on this port, usually 853: the same questions as port
 53 over TCP, under TLS 1.2 or 1.3, with ALPN
@@ -16094,6 +16098,55 @@ function on_query(q)
 end
 local recs, rcode = socketley.dns.resolve("example.com", "MX")
 .fi
+.SS A resolver's policy
+.B \-\-policy
+.I file
+(default:
+.IR state\-dir /dns/ name .resolver/policy)
+says who the resolver's clients are and which names it answers itself. It is
+read again within a second of being edited; a file that does not read is said
+in the log with its line, and the policy before it stays. A line is one of:
+.TP
+.BI "group " name " \fR[\fPlog=full|hash|none\fR] [\fPblock\-answer=" answer \fR]
+A group of clients:
+.B log=hash
+logs a keyed hash of a client's address in its place, under a new key every
+day (the day's key is a file of this user's alone, and yesterday's is removed,
+so a day's hashes cannot be matched to addresses later);
+.B log=none
+logs no line;
+.B block\-answer
+is what its blocked names are answered with, as
+.BR \-\-block\-answer .
+A client no line names is in the group
+.BR default .
+.TP
+.BI "client " "address\fR|\fPblock group"
+Clients in a group: the longest block that holds a client wins.
+.TP
+.BI "record " "name type value" " \fR[\fPttl=" seconds "\fR] [\fPclients=" list \fR]
+A name answered here: A, AAAA, CNAME, PTR or TXT (a quoted value may hold
+spaces), 300 seconds unless
+.B ttl
+says. A name beginning with
+.B *.
+holds every name below it; an A or AAAA record gives its PTR too. A name the
+policy holds is answered from it alone, a type it does not hold NODATA, and
+before the special names, so names under
+.B home.arpa
+are its own.
+.B clients=
+(groups,
+.BR local ,
+.B lan
+or blocks, comma\-separated; a group's name before the word) answers the
+record to those clients alone, which
+is split horizon: inside, a name of a zone another server holds is given the
+inside address, and everyone else the zone's own.
+.TP
+.BI "hosts " file
+Every line of a hosts file as A and AAAA records, relative to the policy's
+directory unless absolute.
 .SS Names runtimes are reached by
 Whenever the names of its runtimes change, the daemon writes them into
 .IR state\-dir /.dns/names .

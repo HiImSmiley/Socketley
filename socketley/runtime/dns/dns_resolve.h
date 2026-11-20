@@ -21,6 +21,7 @@
 #include "../../shared/dns/cache.h"
 #include "../../shared/dns/filter.h"
 #include "../../shared/dns/message.h"
+#include "../../shared/dns/policy.h"
 #include "../../shared/dns/query_log.h"
 #include "../../shared/dns/resolver.h"
 #include "../../shared/loop/event_loop.h"
@@ -217,6 +218,19 @@ private:
     // With --shards, shard 0 compiles the lists and writes their image here (lists.image, headed by the flags it came
     // from and the lists' names); the others read it when it changes, and never compile.
     std::string m_lists_image;
+    // The policy file, read again when its stat changes; one that does not read leaves the last that did.
+    policy m_policy;
+    std::string m_policy_path;
+    list_stamp m_policy_stamp;
+    void load_policy();
+    // The group of the client whose answer is being made, for its block answer and its log line.
+    size_t m_group{0};
+    // log=hash's key, one a day, shared by the shards through a file of the day's own.
+    int64_t m_log_key_day{-1};
+    uint64_t m_log_k0{0}, m_log_k1{0};
+    bool log_key(int64_t day);
+    size_t policy_answer(const query_view& q, const uint8_t* query, const std::vector<const policy_record*>& recs,
+                         uint8_t* out, size_t cap, bool tcp) const;
     bool m_lists_leader{true};
     list_stamp m_image_stamp;
     void follow_lists();
