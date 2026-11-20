@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   running one with `--restart`.
 - A resolver keeps a query log by default (`--logs`, `--no-logs`, `--logs-keep 7d`): a line a question, a file a day
   under the state directory, readable by this user alone.
+- `--dot <port>` serves DNS over TLS (RFC 7858, ALPN `dot`) under `--tls` with `--cert`/`--key`, or the certificate of
+  the runtime's entrance, waited for until it is written. Padded queries are answered padded to 468-byte blocks over
+  DoT (RFC 8467), keepalive is offered over TCP and DoT (RFC 7828), and client cookies get a server cookie (RFC 9018).
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
   that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine.
 

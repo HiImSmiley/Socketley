@@ -1829,6 +1829,19 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_logs_keep(secs);
             return 0;
         }
+        // DNS over TLS on a port of its own (853), under --tls's certificate.
+        case fnv1a("--dot"):
+        {
+            uint32_t port = 0;
+            if (i + 1 >= pa.count || !socketley::parse_whole(pa.args[i + 1], port) || port == 0 || port > 65535)
+            {
+                flag_out() << "--dot requires a port from 1 to 65535, such as 853\n";
+                return 1;
+            }
+            ++i;
+            dns->set_dot_port(static_cast<uint16_t>(port));
+            return 0;
+        }
         default:
             return -1;
     }

@@ -4,6 +4,7 @@
 #include "dns_sign.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
+#include "../../shared/crypto/tls_context.h"
 #include "../../shared/dns/wire.h"
 #include "dns_zone.h"
 
@@ -68,6 +69,8 @@ constexpr int      udp_sock_buf = 8 << 20;
 constexpr int      udp_rounds = 32;
 // RFC 7766 6.2.3: a connection left quiet is closed after a few seconds; a transfer under way is not quiet.
 constexpr int      tcp_idle_secs = 10;
+// DoT's, unless --idle-timeout says otherwise: a phone's stub keeps one connection for many questions (RFC 7858 3.4).
+constexpr int      dot_idle_secs = 30;
 // A connection whose answers have not moved for this long has a peer that does not read them, and is closed.
 constexpr int      tcp_stall_secs = 30;
 constexpr uint32_t tcp_max_conns = 256;
@@ -264,6 +267,7 @@ public:
         uint64_t truncated{0}, referrals{0}, dropped{0};
         uint64_t rrl_dropped{0}, rrl_slipped{0}, send_failed{0};
         uint64_t tcp_conns{0}, tcp_refused{0}, tcp_evicted{0};
+        uint64_t dot_conns{0}, dot_queries{0}, dot_handshake_failed{0};
         uint64_t transfers{0}, transfers_refused{0};
         uint64_t notify_sent{0}, notify_acked{0}, notify_given_up{0};
         uint64_t reloads{0}, reload_failures{0};
@@ -311,6 +315,8 @@ private:
         int fd{-1};
         io_request req{};
         bool pending{false};
+        // --dot's: each connection speaks TLS before DNS.
+        bool tls{false};
     };
     struct tcp_conn
     {
@@ -335,9 +341,13 @@ private:
         uint32_t resolving{0};
         // Inside tcp_answer, where an answer that came at once is appended and flushed with the rest.
         bool in_answer{false};
+        // DoT: the session, and whether its handshake is done. `out` then holds what TLS made of the answers, and
+        // answers wait in `later` until tcp_flush encrypts them, so a record half sent is never written into.
+        SSL* ssl{nullptr};
+        bool handshaken{false};
 
-        // Where the next answer goes: `out` unless the ring is reading it.
-        std::string& tail() { return wr_pending ? later : out; }
+        // Where the next answer goes: `out` unless the ring is reading it, or TLS is to encrypt it first.
+        std::string& tail() { return wr_pending || ssl ? later : out; }
         size_t waiting() const { return out.size() - out_off + later.size(); }
         bool held() const { return waiting() > tcp_out_high; }
         // What a read lands in: a standing multishot recv from the ring cost 5% more CPU a query under 128 pipelined
@@ -366,7 +376,13 @@ private:
     };
 
     bool open_udp(int family, uint16_t port, uint32_t bind4);
-    bool open_tcp(int family, uint16_t port, uint32_t bind4);
+    bool open_tcp(int family, uint16_t port, uint32_t bind4, bool tls = false);
+    // DoT's listeners, once its certificate is there; false with why when they could not be opened.
+    bool open_dot(std::string& why);
+    // Whether the certificate is one the entrance has still to write, which is waited for.
+    bool certificate_to_come() const;
+    // The bytes a DoT connection brought, decrypted into `plain`; false when the connection is to close.
+    bool tls_in(const std::shared_ptr<tcp_conn>& c, std::string_view raw, std::string& plain);
     void arm_udp(udp_ep& ep);
     void udp_done(udp_ep& ep, int res);
     // One datagram: answered into the next slot of the send batch, or dropped.
@@ -437,6 +453,9 @@ private:
 
     std::vector<std::unique_ptr<udp_ep>> m_udp;
     std::vector<std::unique_ptr<tcp_listener>> m_tcp;
+    std::unique_ptr<tls_context> m_tls;
+    // --dot with a certificate the entrance has not written yet: its listeners open when it is there.
+    bool m_cert_wait{false};
     std::unordered_map<uint64_t, std::shared_ptr<tcp_conn>> m_conns;
     std::vector<std::shared_ptr<tcp_conn>> m_closing;
     uint64_t m_next_id{1};
@@ -590,6 +609,19 @@ bool dns_run::start(std::string& why)
                 LOG_WARN("dns: IPv6 TCP could not be bound; IPv6 is served over UDP only");
         }
     }
+    if (m_owner.get_dot_port())
+    {
+        if (certificate_to_come())
+        {
+            m_cert_wait = true;
+            LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": waiting for its certificate, " +
+                      std::string(m_owner.get_cert_path()) + "; --dot opens when it is there").c_str());
+        }
+        else if (!open_dot(why))
+            return false;
+    }
+    if (m_role)
+        m_role->set_idle(tcp_idle_secs, m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : dot_idle_secs);
     for (auto& ep : m_udp)
         arm_udp(*ep);
     for (auto& l : m_tcp)
@@ -672,7 +704,39 @@ bool dns_run::open_udp(int family, uint16_t port, uint32_t bind4)
     return true;
 }
 
-bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4)
+bool dns_run::certificate_to_come() const
+{
+    // Only what socketley writes, beside the entrance's ACME, is waited for; a path the operator gave is there or wrong.
+    const std::string acme = (socketley_paths::resolve().state_dir / ".acme").string() + "/";
+    struct stat st{};
+    for (const std::string_view p : {m_owner.get_cert_path(), m_owner.get_key_path()})
+        if (std::string(p).starts_with(acme) && ::stat(std::string(p).c_str(), &st) != 0 && errno == ENOENT)
+            return true;
+    return false;
+}
+
+bool dns_run::open_dot(std::string& why)
+{
+    auto tls = std::make_unique<tls_context>();
+    if (!tls->init_server(m_owner.get_cert_path(), m_owner.get_key_path()))
+    {
+        why = "--dot: the certificate " + std::string(m_owner.get_cert_path()) + " or its key could not be loaded";
+        return false;
+    }
+    tls->enable_dot(true);
+    m_tls = std::move(tls);
+    const uint16_t port = m_owner.get_dot_port();
+    if (!open_tcp(AF_INET, port, m_owner.bind_in_addr(), true))
+    {
+        why = "--dot: port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
+        return false;
+    }
+    if (m_owner.get_bind_address().empty() && !open_tcp(AF_INET6, port, 0, true))
+        LOG_WARN("dns: IPv6 DoT could not be bound; DoT is served over IPv4 only");
+    return true;
+}
+
+bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4, bool tls)
 {
     const int fd = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
@@ -709,6 +773,7 @@ bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4)
     }
     auto l = std::make_unique<tcp_listener>();
     l->fd = fd;
+    l->tls = tls;
     m_tcp.push_back(std::move(l));
     return true;
 }
@@ -876,7 +941,7 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
     {
         ++m_c.udp_queries;
         size_t n = 0;
-        switch (m_role->serve(q, len, src, /*tcp=*/false, out, reply_buf, n))
+        switch (m_role->serve(q, len, src, transport::udp, out, reply_buf, n))
         {
             case resolve_role::outcome::answered:
                 udp_push(ep, n, src, srclen, in_msg);
@@ -913,7 +978,7 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
                 }
             }
         udp_ep* e = &ep;
-        m_role->resolve(q, len, src, false, [this, e, r](const uint8_t* m, size_t n) mutable {
+        m_role->resolve(q, len, src, transport::udp, [this, e, r](const uint8_t* m, size_t n) mutable {
             if (m_stopped || e->fd < 0 || n == 0)
                 return;
             iovec iov{const_cast<uint8_t*>(m), n};
@@ -1112,6 +1177,19 @@ void dns_run::accept_done(tcp_listener& l, struct io_uring_cqe* cqe)
             socklen_t len = sizeof c->peer;
             if (::getpeername(fd, reinterpret_cast<sockaddr*>(&c->peer), &len) < 0) {}
             c->last = steady_sec();
+            if (l.tls)
+            {
+                c->ssl = m_tls ? m_tls->create_ssl_server() : nullptr;
+                if (!c->ssl)
+                {
+                    ++m_c.dot_handshake_failed;
+                    m_loop.close_fd(fd);
+                    if (!l.pending && !m_stopped)
+                        arm_accept(l);
+                    return;
+                }
+                ++m_c.dot_conns;
+            }
             m_conns.emplace(c->id, c);
             ++m_c.tcp_conns;
             runtime_instance::stat_add(m_owner.m_stat_total_connections, 1);
@@ -1193,8 +1271,23 @@ void dns_run::read_done(const std::shared_ptr<tcp_conn>& c, struct io_uring_cqe*
             break;
     }
     runtime_instance::stat_add(m_owner.m_stat_bytes_in, got.size());
-    socketley::take_into(c->in, got.view(), [&](std::string_view v) { return tcp_answer(c, v); });
-    got.give_back();
+    if (c->ssl)
+    {
+        std::string plain;
+        const bool ok = tls_in(c, got.view(), plain);
+        got.give_back();
+        if (!ok)
+        {
+            close_conn(c);
+            return;
+        }
+        socketley::take_into(c->in, plain, [&](std::string_view v) { return tcp_answer(c, v); });
+    }
+    else
+    {
+        socketley::take_into(c->in, got.view(), [&](std::string_view v) { return tcp_answer(c, v); });
+        got.give_back();
+    }
     // What the answers made room for is answered after them, as tcp_serve() does after each flush.
     tcp_flush(c);
     if (!c->dead && !c->held())
@@ -1202,6 +1295,35 @@ void dns_run::read_done(const std::shared_ptr<tcp_conn>& c, struct io_uring_cqe*
     // A peer that does not read its answers is not read from until it has.
     if (!c->dead && !c->held())
         arm_read(c);
+}
+
+bool dns_run::tls_in(const std::shared_ptr<tcp_conn>& c, std::string_view raw, std::string& plain)
+{
+    if (tls_context::bio_write_in(c->ssl, raw.data(), static_cast<int>(raw.size())) < 0)
+        return false;
+    if (!c->handshaken)
+    {
+        const int r = tls_context::do_handshake(c->ssl);
+        if (r < 0)
+        {
+            ++m_c.dot_handshake_failed;
+            return false;
+        }
+        if (r == 0)
+            return true;   // its next flight goes out with the flush after this read
+        c->handshaken = true;
+    }
+    char buf[16384];
+    for (;;)
+    {
+        const int r = tls_context::ssl_read(c->ssl, buf, sizeof buf);
+        if (r > 0)
+        {
+            plain.append(buf, static_cast<size_t>(r));
+            continue;
+        }
+        return r == 0;
+    }
 }
 
 void dns_run::tcp_serve(const std::shared_ptr<tcp_conn>& c)
@@ -1252,14 +1374,17 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
         if (m_role && len >= header_len && !(q[2] & 0x80) && !own_name(q, len) && m_role->admits(c->peer))
         {
             ++m_c.tcp_queries;
+            if (c->ssl)
+                ++m_c.dot_queries;
             size_t n = 0;
-            const auto o = m_role->serve(q, len, c->peer, /*tcp=*/true, out + 2, max_message, n);
+            const transport via = c->ssl ? transport::dot : transport::tcp;
+            const auto o = m_role->serve(q, len, c->peer, via, out + 2, max_message, n);
             if (o == resolve_role::outcome::miss)
             {
                 // Answered when found, after whatever is found sooner.
                 ++c->resolving;
                 std::weak_ptr<tcp_conn> wc = c;
-                m_role->resolve(q, len, c->peer, true,
+                m_role->resolve(q, len, c->peer, via,
                                 [this, wc](const uint8_t* m, size_t mlen) { tcp_later(wc, m, mlen); });
                 if (c->dead)
                     return 0;
@@ -1357,7 +1482,32 @@ void dns_run::tcp_later(const std::weak_ptr<tcp_conn>& wc, const uint8_t* msg, s
 
 void dns_run::tcp_flush(const std::shared_ptr<tcp_conn>& c)
 {
-    if (c->dead || c->wr_pending || c->out_off >= c->out.size())
+    if (c->dead || c->wr_pending)
+        return;
+    if (c->ssl)
+    {
+        // What was sent of the last records is gone; the answers since are encrypted behind what is left of them.
+        if (c->out_off >= c->out.size())
+        {
+            c->out.clear();
+            c->out_off = 0;
+        }
+        if (c->handshaken && !c->later.empty())
+        {
+            size_t done = 0;
+            while (done < c->later.size())
+            {
+                const int w = tls_context::ssl_write(c->ssl, c->later.data() + done,
+                                                     static_cast<int>(std::min<size_t>(c->later.size() - done, 16384)));
+                if (w <= 0)
+                    break;
+                done += static_cast<size_t>(w);
+            }
+            c->later.erase(0, done);
+        }
+        tls_context::take_out(c->ssl, c->out);
+    }
+    if (c->out_off >= c->out.size())
         return;
     // Straight to the socket first: an answer is small and the buffer is almost always empty.
     while (c->out_off < c->out.size())
@@ -1411,8 +1561,8 @@ void dns_run::write_done(const std::shared_ptr<tcp_conn>& c, int res)
     c->out_off += static_cast<size_t>(res);
     c->last = steady_sec();
     runtime_instance::stat_add(m_owner.m_stat_bytes_out, static_cast<uint64_t>(res));
-    // Nothing reads `out` now, so what waited beside it joins it.
-    if (!c->later.empty())
+    // Nothing reads `out` now, so what waited beside it joins it; under TLS it is encrypted behind it by the flush.
+    if (!c->ssl && !c->later.empty())
     {
         c->out.append(c->later);
         c->later.clear();
@@ -1434,6 +1584,11 @@ void dns_run::close_conn(const std::shared_ptr<tcp_conn>& c)
     {
         m_loop.close_fd_orderly(c->fd);
         c->fd = -1;
+    }
+    if (c->ssl)
+    {
+        tls_context::free_ssl(c->ssl);
+        c->ssl = nullptr;
     }
     m_conns.erase(c->id);
     m_owner.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
@@ -1466,6 +1621,21 @@ void dns_run::tick()
         arm_accept(*l);
     if (m_role)
         m_role->tick();
+    // The certificate the entrance was to write is there: DoT opens.
+    if (m_cert_wait && !certificate_to_come())
+    {
+        std::string why;
+        if (open_dot(why))
+        {
+            m_cert_wait = false;
+            for (auto& l : m_tcp)
+                if (l->tls)
+                    arm_accept(*l);
+            LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": its certificate is there; DoT is served").c_str());
+        }
+        else
+            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + why).c_str());
+    }
     // Connections quiet for too long with nothing left to write, and those whose peer has stopped reading.
     std::vector<std::shared_ptr<tcp_conn>> idle;
     for (auto& [id, c] : m_conns)
@@ -1478,7 +1648,10 @@ void dns_run::tick()
             c->queued = q;
         }
         // One the resolver still owes an answer is waiting on us, not idle.
-        if ((now - c->last > tcp_idle_secs && c->waiting() == 0 && c->resolving == 0) || now - c->last > tcp_stall_secs)
+        const int64_t quiet = c->ssl ? (m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : dot_idle_secs)
+                                     : tcp_idle_secs;
+        if ((now - c->last > quiet && c->waiting() == 0 && c->resolving == 0) ||
+            now - c->last > std::max<int64_t>(tcp_stall_secs, quiet))
             idle.push_back(c);
     }
     for (auto& c : idle)
@@ -2027,8 +2200,13 @@ std::string dns_instance::config_refusal() const
                "--forward for a resolver\n";
     if (!get_listen_path().empty())
         return "dns: --listen unix: is not served; DNS is asked over UDP and TCP\n";
-    if (get_tls())
-        return "dns: --tls is not served; port 53 never speaks TLS\n";
+    // TLS is DoT's, on a port of its own; port 53 never speaks it.
+    if (get_tls() && !m_dot_port)
+        return "dns: --tls secures --dot, DNS over TLS on a port of its own such as 853; port 53 never speaks TLS\n";
+    if (m_dot_port && !get_tls())
+        return "dns: --dot requires --tls, with --cert and --key or the certificate of its entrance (--proxy)\n";
+    if (m_dot_port && m_dot_port == effective_port())
+        return "dns: --dot needs a port of its own; " + std::to_string(m_dot_port) + " is the runtime's port\n";
     socketley::dns::recursion_access access;
     if (std::string why; !m_recursion.empty() && !socketley::dns::parse_recursion(m_recursion, access, why))
         return "dns: " + why + "\n";
@@ -2147,6 +2325,9 @@ std::string dns_instance::stats_lines() const
         << "tcp_conns:" << c.tcp_conns << "\n"
         << "tcp_refused:" << c.tcp_refused << "\n"
         << "tcp_evicted:" << c.tcp_evicted << "\n"
+        << "dot_conns:" << c.dot_conns << "\n"
+        << "dot_queries:" << c.dot_queries << "\n"
+        << "dot_handshake_failed:" << c.dot_handshake_failed << "\n"
         << "transfers:" << c.transfers << "\n"
         << "transfers_refused:" << c.transfers_refused << "\n"
         << "notify_sent:" << c.notify_sent << "\n"

@@ -54,6 +54,8 @@ struct query_view
     uint16_t udp_size{512};
     bool     do_bit{false};
     bool     keepalive{false};
+    // The client padded its query (RFC 7830), so an answer over an encrypted transport is padded too (RFC 8467).
+    bool     padding{false};
     bool     ecs{false};
     // A client cookie of 8 bytes, and the server cookie it brought back (8 to 32 bytes), if any.
     bool     cookie{false};

@@ -59,7 +59,8 @@ inline bool tls_role_has_handshake(runtime_type type)
 {
     return type == runtime_server || type == runtime_proxy ||
            type == runtime_client || type == runtime_cache ||
-           type == runtime_storage || type == runtime_mqtt || type == runtime_mail || type == runtime_stream;
+           type == runtime_storage || type == runtime_mqtt || type == runtime_mail || type == runtime_stream ||
+           type == runtime_dns;
 }
 
 // TLS context wrapper for server/client runtimes
@@ -167,6 +168,9 @@ public:
     // Offers HTTP/2 by ALPN to a client that asks for "h2", HTTP/1.1 being what one that does not speaks; off unless a
     // runtime that serves HTTP/2 turns it on. Whether a finished handshake chose it.
     void enable_h2(bool on);
+    // Accepts "dot" from a DoT client that lists it, as RFC 7858's ALPN registration has it; a client that lists
+    // none is served the same.
+    void enable_dot(bool on);
     static bool negotiated_h2(SSL* ssl);
     // The system's trusted roots: OpenSSL's own default, which is where the
     // build's OPENSSLDIR says, and the bundle each common distribution keeps,

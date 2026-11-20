@@ -33,6 +33,19 @@ class dns_instance;
 namespace socketley::dns
 {
 
+// How a client's question came, which an answer is sized, padded, kept alive and logged by.
+enum class transport : uint8_t
+{
+    udp,
+    tcp,
+    dot,       // TCP under TLS (RFC 7858)
+    doh,       // HTTP (RFC 8484)
+    mailbox,   // the unix datagram socket of daemon.resolver
+};
+inline bool is_stream(transport t) { return t != transport::udp; }
+inline bool is_encrypted(transport t) { return t == transport::dot || t == transport::doh; }
+const char* transport_name(transport t);
+
 // Who may ask a dns runtime to resolve (--recursion): this machine, its local networks, blocks of addresses.
 struct recursion_access
 {
@@ -84,10 +97,12 @@ public:
 
     // The query `q` from `peer` answered into `out` when it can be now -- from the cache, the special names, the
     // lists, or a refusal -- with no allocation on the way.
-    outcome serve(const uint8_t* q, size_t len, const sockaddr_storage& peer, bool tcp, uint8_t* out, size_t cap,
+    outcome serve(const uint8_t* q, size_t len, const sockaddr_storage& peer, transport via, uint8_t* out, size_t cap,
                   size_t& n);
     // A query serve() called a miss resolved, and `later` called with its answer, perhaps before this returns.
-    void resolve(const uint8_t* q, size_t len, const sockaddr_storage& peer, bool tcp, later_fn later);
+    void resolve(const uint8_t* q, size_t len, const sockaddr_storage& peer, transport via, later_fn later);
+    // How long a stream connection may stay quiet, which keepalive tells the client (RFC 7828), in seconds.
+    void set_idle(uint32_t tcp_secs, uint32_t dot_secs) { m_idle_tcp = tcp_secs; m_idle_dot = dot_secs; }
     // The query log's gathered lines handed to the ring.
     void flush_log();
 
@@ -113,7 +128,7 @@ private:
 
     outcome serve_now(const uint8_t* q, size_t len, const sockaddr_storage& peer, bool tcp, uint8_t* out, size_t cap,
                       size_t& n, query_view& qv);
-    void log_line(const query_view& q, const sockaddr_storage& peer, bool tcp, uint8_t rcode, const char* how,
+    void log_line(const query_view& q, const sockaddr_storage& peer, transport via, uint8_t rcode, const char* how,
                   int64_t ms);
     size_t compose(const query_view& q, const uint8_t* query, const resolution& r, uint8_t* out, size_t cap, bool tcp,
                    uint16_t ede_code = ede::none, std::string_view ede_text = {}) const;
@@ -206,6 +221,14 @@ private:
     uint8_t m_box_buf[1024]{};
     // How the query being served was answered, for its log line.
     const char* m_how{"-"};
+    // Whom the answer being made goes to and how, for its cookie, padding and keepalive; set by serve() and by a
+    // resolution's callback around the answer they make, since the functions between take only `tcp`.
+    transport m_via{transport::udp};
+    const sockaddr_storage* m_to{nullptr};
+    uint32_t m_idle_tcp{10}, m_idle_dot{30};
+    // RFC 9018's server cookies, under a key of this process's.
+    uint64_t m_cookie_k0{0}, m_cookie_k1{0};
+    size_t server_cookie(const query_view& q, const sockaddr_storage& peer, uint8_t* out) const;
 
     top_k m_top_names{256};
     top_k m_top_blocked{256};

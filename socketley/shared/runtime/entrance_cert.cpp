@@ -41,4 +41,19 @@ void mail_default(runtime_manager& manager, runtime_instance* inst)
         take(*inst, entrance);
 }
 
+void dns_default(runtime_instance* inst)
+{
+    if (!inst || inst->get_type() != runtime_dns || !inst->get_tls() || !inst->get_cert_path().empty() ||
+        !inst->get_key_path().empty())
+        return;
+    const auto* dns = static_cast<const dns_instance*>(inst);
+    std::string entrance(dns->get_proxy());
+    if (entrance == "none")
+        return;
+    if (entrance.empty() && !dns->get_zones().empty())
+        entrance = std::string(dns->get_name()) + "-proxy";
+    if (!entrance.empty())
+        take(*inst, entrance);
+}
+
 }   // namespace entrance_cert

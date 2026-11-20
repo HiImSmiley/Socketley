@@ -10,7 +10,9 @@
 #include "../../shared/net/peer_address.h"
 #include "../../shared/ipc/daemon_client.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/util/keyed_hash.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/random_id.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/util/wall_clock.h"
@@ -87,6 +89,19 @@ bool parse_address(std::string_view s, uint16_t port, server& out)
 }
 
 }   // namespace
+
+const char* transport_name(transport t)
+{
+    switch (t)
+    {
+        case transport::udp: return "udp";
+        case transport::tcp: return "tcp";
+        case transport::dot: return "dot";
+        case transport::doh: return "doh";
+        case transport::mailbox: return "unix";
+    }
+    return "-";
+}
 
 bool recursion_access::admits(const sockaddr_storage& peer) const
 {
@@ -370,6 +385,12 @@ bool resolve_role::start(std::string& why)
         return false;
     }
     m_resolver = std::make_unique<resolver>(*this, &m_cache, std::move(o));
+    // The key of this process's server cookies; without randomness, no cookies at all rather than guessable ones.
+    if (uint64_t k[2]; socketley::random_bytes(k, sizeof k))
+    {
+        m_cookie_k0 = k[0];
+        m_cookie_k1 = k[1] | 1;
+    }
     m_rate = m_owner.get_rate_limit() > 0 ? std::max(1.0, m_owner.get_rate_limit() / shards) : 0;
     if (m_owner.get_logs())
     {
@@ -485,13 +506,13 @@ void resolve_role::mailbox_done(int res)
     std::vector<uint8_t> out(max_message);
     size_t n = 0;
     const size_t len = static_cast<size_t>(res);
-    switch (serve(m_box_buf, len, peer, /*tcp=*/true, out.data(), out.size(), n))
+    switch (serve(m_box_buf, len, peer, transport::mailbox, out.data(), out.size(), n))
     {
         case outcome::answered:
             reply(out.data(), n);
             break;
         case outcome::miss:
-            resolve(m_box_buf, len, peer, true, reply);
+            resolve(m_box_buf, len, peer, transport::mailbox, reply);
             break;
         case outcome::dropped:
             break;
@@ -627,6 +648,38 @@ void resolve_role::finish_header(const query_view& q, uint8_t* out, uint8_t rcod
     wr16(out + 4, 1);
 }
 
+size_t resolve_role::server_cookie(const query_view& q, const sockaddr_storage& peer, uint8_t* out) const
+{
+    const uint8_t* ip = nullptr;
+    size_t ip_len = 0;
+    if (peer.ss_family == AF_INET)
+    {
+        ip = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr);
+        ip_len = 4;
+    }
+    else if (peer.ss_family == AF_INET6)
+    {
+        ip = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr);
+        ip_len = 16;
+    }
+    else
+        return 0;
+    // Version 1, three reserved bytes, the time, and SipHash-2-4 of the client cookie, those eight and the address.
+    out[0] = 1;
+    out[1] = out[2] = out[3] = 0;
+    wr32(out + 4, static_cast<uint32_t>(wall::now_sec()));
+    uint8_t in[8 + 8 + 16];
+    std::memcpy(in, q.client_cookie, 8);
+    std::memcpy(in + 8, out, 8);
+    std::memcpy(in + 16, ip, ip_len);
+    const uint64_t h = siphash24(sip_key{m_cookie_k0, m_cookie_k1},
+                                 std::string_view(reinterpret_cast<const char*>(in), 16 + ip_len));
+    // In the order a reference reads the hash's bytes out: little-endian, as SipHash's own output is.
+    for (int i = 0; i < 8; ++i)
+        out[8 + i] = static_cast<uint8_t>(h >> (8 * i));
+    return 16;
+}
+
 size_t resolve_role::finish_answer(const query_view& q, uint8_t* out, size_t n, size_t cap, bool tcp,
                                    uint16_t ede_code, std::string_view ede_text) const
 {
@@ -638,6 +691,22 @@ size_t resolve_role::finish_answer(const query_view& q, uint8_t* out, size_t n, 
     o.do_bit = q.do_bit;
     o.ede_code = ede_code;
     o.ede_text = ede_text;
+    // A client cookie is answered with it and a server cookie of this resolver's (RFC 7873, 9018).
+    uint8_t cookie[8 + 16];
+    if (q.cookie && m_to && m_cookie_k1)
+        if (const size_t sc = server_cookie(q, *m_to, cookie + 8); sc > 0)
+        {
+            std::memcpy(cookie, q.client_cookie, 8);
+            o.cookie = cookie;
+            o.cookie_len = 8 + sc;
+        }
+    // How long a stream may stay quiet, to a client that asked (RFC 7828 3.3.2: never over UDP).
+    if (q.keepalive && is_stream(m_via) && m_via != transport::mailbox)
+        o.keepalive = static_cast<uint16_t>(std::min<uint32_t>((m_via == transport::dot ? m_idle_dot : m_idle_tcp) * 10,
+                                                               0xFFFE));
+    // Over an encrypted transport an answer's size says what was asked, unless it is padded to a block (RFC 8467).
+    if (q.padding && is_encrypted(m_via))
+        o.pad_block = pad_answers;
     if (n <= limit && (!q.edns || write_opt(w, o)))
         return q.edns ? w.size() : n;
     // Too large for its transport: the header and question alone, truncated, so the client asks over TCP.
@@ -762,20 +831,23 @@ void resolve_role::prefetch(const query_view& q)
     arm_timer();
 }
 
-resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, const sockaddr_storage& peer, bool tcp,
-                                          uint8_t* out, size_t cap, size_t& n)
+resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, const sockaddr_storage& peer,
+                                          transport via, uint8_t* out, size_t cap, size_t& n)
 {
     query_view q;
     m_how = "-";
-    const outcome o = serve_now(query, len, peer, tcp, out, cap, n, q);
+    m_via = via;
+    m_to = &peer;
+    const outcome o = serve_now(query, len, peer, is_stream(via), out, cap, n, q);
+    m_to = nullptr;
     if (o == outcome::answered && n >= 4 && m_log)
-        log_line(q, peer, tcp, out[3] & 0x0F, m_how, 0);
+        log_line(q, peer, via, out[3] & 0x0F, m_how, 0);
     else if (o == outcome::dropped && m_log && q.qname_len)
-        log_line(q, peer, tcp, 0, "dropped", 0);
+        log_line(q, peer, via, 0, "dropped", 0);
     return o;
 }
 
-void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, bool tcp, uint8_t rc, const char* how,
+void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, transport via, uint8_t rc, const char* how,
                             int64_t ms)
 {
     char client[INET6_ADDRSTRLEN] = "unix";
@@ -805,7 +877,7 @@ void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, b
     name[at] = 0;
     char line[1400];
     const int len = std::snprintf(line, sizeof line, "client=%s proto=%s q=%s t=%u rc=%s st=%s ms=%lld", client,
-                                  peer.ss_family == AF_UNIX ? "unix" : tcp ? "tcp" : "udp", name, q.qtype, rcodes[rc & 15], how,
+                                  transport_name(via), name, q.qtype, rcodes[rc & 15], how,
                                   static_cast<long long>(ms));
     if (len > 0)
         m_log->add(wall::now_ms_coarse(), std::string_view(line, std::min<size_t>(static_cast<size_t>(len), sizeof line - 1)));
@@ -950,7 +1022,8 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
     return outcome::miss;
 }
 
-void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_storage& peer, bool tcp, later_fn later)
+void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_storage& peer, transport via,
+                           later_fn later)
 {
     query_view q;
     if (read_query(query, len, q) != query_verdict::ok)
@@ -959,9 +1032,21 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
     std::string kept(reinterpret_cast<const char*>(query), q.question_end);
     m_resolver->resolve(
         q.name(), q.qtype,
-        [this, q, kept = std::move(kept), peer, tcp, later = std::move(later), asked = now_ms()](const resolution& r) {
+        [this, q, kept = std::move(kept), peer, via, later = std::move(later), asked = now_ms()](const resolution& r) {
             if (m_stopped)
                 return;
+            const bool tcp = is_stream(via);
+            // The answer made here is for this client, by this transport, whatever was served in between.
+            struct answering
+            {
+                resolve_role& role;
+                answering(resolve_role& r, transport v, const sockaddr_storage* p) : role(r)
+                {
+                    role.m_via = v;
+                    role.m_to = p;
+                }
+                ~answering() { role.m_to = nullptr; }
+            } answering_for{*this, via, &peer};
             // The line said once the answer goes, with how long it took.
             const char* how = r.rcode == rcode::SERVFAIL ? "servfail" : "miss";
             struct logged
@@ -969,7 +1054,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 resolve_role& role;
                 const query_view& q;
                 const sockaddr_storage& peer;
-                bool tcp;
+                transport via;
                 const char*& how;
                 const std::vector<uint8_t>& buf;
                 size_t& n;
@@ -977,13 +1062,13 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 ~logged()
                 {
                     if (role.m_log && n >= 4)
-                        role.log_line(q, peer, tcp, buf[3] & 0x0F, how, role.now_ms() - asked);
+                        role.log_line(q, peer, via, buf[3] & 0x0F, how, role.now_ms() - asked);
                 }
             };
             std::vector<uint8_t> buf(tcp ? max_message : 4096);
             const auto* qb = reinterpret_cast<const uint8_t*>(kept.data());
             size_t out_len = 0;
-            const logged said{*this, q, peer, tcp, how, buf, out_len, asked};
+            const logged said{*this, q, peer, via, how, buf, out_len, asked};
             // A name the chain led through that a list blocks is blocked as the name asked (CNAME cloaking).
             if (m_filter.attached())
                 for (const std::string& name : r.chain)

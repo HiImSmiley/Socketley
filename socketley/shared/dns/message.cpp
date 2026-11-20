@@ -33,6 +33,9 @@ bool read_options(const uint8_t* rd, size_t rdlen, query_view& out)
             case opt_code::keepalive:
                 out.keepalive = true;
                 break;
+            case opt_code::padding:
+                out.padding = true;
+                break;
             case opt_code::ecs:
                 out.ecs = true;
                 break;

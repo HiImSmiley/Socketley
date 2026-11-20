@@ -37,9 +37,9 @@ constexpr row rows[] = {
     {"--cpus", "SCPKTDIBMERXWL", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
 
     // ── TLS ─────────────────────────────────────────────────────────────────
-    {"--tls", "SCPKTME", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
-    {"--cert", "SCPKTME", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
-    {"--key", "SCPKTME", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
+    {"--tls", "SCPKTMED", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
+    {"--cert", "SCPKTMED", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
+    {"--key", "SCPKTMED", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
     {"--ca", "SCPKTM", "path", "CA", "On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against.", "TLS", {}, "/etc/ssl/ca.pem"},
     {"--acme", "SPKT", "list", "ACME names", "Names to get a Let's Encrypt certificate for, renewed by itself.", "TLS", {}, "example.com, www.example.com"},
     {"--acme-email", "SPKT", "text", "ACME e-mail", "The address the CA writes to about the certificate.", "TLS", {}, "ops@example.com"},
@@ -49,7 +49,7 @@ constexpr row rows[] = {
     {"--rate-limit", "SPKD", "int", "Rate limit", "Messages a second per connection; a resolver's questions a second per client.", "Limits", {}, "100"},
     {"--global-rate-limit", "SPK", "int", "Global rate limit", "Messages a second over all connections.", "Limits", {}, "10000"},
     {"--congestion", "SPKTIBMEURXWL", "text", "Congestion control", "The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss.", "Limits", {}, "bbr"},
-    {"--idle-timeout", "SPKTL", "duration", "Idle timeout", "Close a connection that has received nothing for this long; off unless given.", "Limits", {}, "5m"},
+    {"--idle-timeout", "SPKTLD", "duration", "Idle timeout", "Close a connection that has received nothing for this long; off unless given.", "Limits", {}, "5m"},
     {"--read-buffer", "SCPKT", "size", "Read buffer", "How much data may pile up from one connection before it is refused; 1M unless given.", "Limits", {}, "1M"},
     {"--write-buffer", "SCPKTM", "size", "Write buffer", "How much unsent data may queue up for one connection before it is dropped; 8M unless given.", "Limits", {}, "8M"},
     {"--drain", "SPKT", "switch", "Drain on stop", "Finish what is in flight before stopping.", "Limits"},
@@ -154,6 +154,7 @@ constexpr row rows[] = {
     {"--recursion", "D", "list", "Resolve for", "Who may have names outside its zones resolved: local, lan, addresses and blocks. Without it, it resolves nothing.", "Resolver", {}, "lan"},
     {"--blocklist", "D", "list", "Block lists", "Files of names it answers 0.0.0.0 for: hosts, one domain a line, ||name^.", "Resolver", {}, "/etc/socketley/lists/ads.txt"},
     {"--allowlist", "D", "list", "Allow lists", "Files of names never blocked, whatever a block list says.", "Resolver", {}, "/etc/socketley/lists/ok.txt"},
+    {"--dot", "D", "int", "DNS over TLS", "A port where it answers over TLS (RFC 7858), under --tls's certificate.", "Resolver", {}, "853"},
     {"--block-answer", "D", "choice", "Block answer", "What a blocked name is answered with: null (0.0.0.0 and ::), nxdomain, nodata, refused, or an address.", "Resolver", "null,nxdomain,nodata,refused"},
 
     // ── sync ────────────────────────────────────────────────────────────────
@@ -431,6 +432,7 @@ constexpr state_key_row state_keys[] = {
     {"--blocklist", "blocklist"},
     {"--allowlist", "allowlist"},
     {"--block-answer", "block_answer"},
+    {"--dot", "dot"},
     {"--clients", "clients"},
     {"--issuer", "issuer"},
     {"--cookie-domain", "cookie_domain"},

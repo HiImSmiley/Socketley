@@ -767,15 +767,23 @@ int acme_alpn_select(SSL* ssl, const unsigned char** out, unsigned char* outlen,
     }
     if (!arg)
         return SSL_TLSEXT_ERR_NOACK;
+    // 1: HTTP/2; 2: DNS over TLS ("dot", RFC 7858 and the ALPN registry).
+    const bool dot = reinterpret_cast<uintptr_t>(arg) == 2;
     for (unsigned int p = 0; p < inlen;)
     {
         const unsigned int n = in[p];
         if (n == 0 || p + 1 + n > inlen)
             break;
-        if (n == 2 && in[p + 1] == 'h' && in[p + 2] == '2')
+        if (!dot && n == 2 && in[p + 1] == 'h' && in[p + 2] == '2')
         {
             *out = in + p + 1;
             *outlen = 2;
+            return SSL_TLSEXT_ERR_OK;
+        }
+        if (dot && n == 3 && in[p + 1] == 'd' && in[p + 2] == 'o' && in[p + 3] == 't')
+        {
+            *out = in + p + 1;
+            *outlen = 3;
             return SSL_TLSEXT_ERR_OK;
         }
         p += 1 + n;
@@ -1569,6 +1577,16 @@ void tls_context::enable_h2(bool on)
 #if SOCKETLEY_HAS_TLS
     if (m_ctx)
         SSL_CTX_set_alpn_select_cb(m_ctx, acme_alpn_select, on ? reinterpret_cast<void*>(1) : nullptr);
+#else
+    (void)on;
+#endif
+}
+
+void tls_context::enable_dot(bool on)
+{
+#if SOCKETLEY_HAS_TLS
+    if (m_ctx)
+        SSL_CTX_set_alpn_select_cb(m_ctx, acme_alpn_select, on ? reinterpret_cast<void*>(2) : nullptr);
 #else
     (void)on;
 #endif

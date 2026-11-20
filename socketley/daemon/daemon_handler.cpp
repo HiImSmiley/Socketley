@@ -1742,6 +1742,7 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
     // keeps the runtime from being created at all.
     entrance_cert::entrance_default(instance);
     entrance_cert::mail_default(m_manager, instance);
+    entrance_cert::dns_default(instance);
     if (const std::string msg = instance_tls_refusal(instance); !msg.empty())
     {
         std::cout << msg;
@@ -5564,7 +5565,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     static constexpr uint32_t resolver_flags[] = {
                         fnv1a("--recursion"), fnv1a("--forward"), fnv1a("--blocklist"), fnv1a("--allowlist"),
                         fnv1a("--block-answer"), fnv1a("--maxmemory"), fnv1a("--logs"), fnv1a("--no-logs"),
-                        fnv1a("--logs-keep")};
+                        fnv1a("--logs-keep"), fnv1a("--dot")};
                     if (std::find(std::begin(resolver_flags), std::end(resolver_flags), pa.hashes[i]) ==
                         std::end(resolver_flags))
                     {
@@ -5690,6 +5691,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
 
     entrance_cert::entrance_default(instance);
     entrance_cert::mail_default(m_manager, instance);
+    entrance_cert::dns_default(instance);
     if (const std::string msg = instance_tls_refusal(instance); !msg.empty())
     {
         restore_edit();

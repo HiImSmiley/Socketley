@@ -15434,9 +15434,11 @@ which the packaged service grants.
 (TCP connections; default 256) and the common flags apply as documented under
 .BR "COMMON FLAGS" .
 .B \-\-listen
-and
+is refused, and
 .B \-\-tls
-are refused.
+secures
+.B \-\-dot
+alone: port 53 never speaks TLS.
 .TP
 .BI \-\-zone " name\fR|\fIfile"
 A zone to serve, given by its name or as a zone file. Required unless
@@ -15715,7 +15717,7 @@ each shard keeps its share. Read at start.
 Keeps a line for every question a resolving client asks, the default for a
 resolver:
 .BI client= address
-.BI proto= udp|tcp|unix
+.BI proto= udp|tcp|dot|unix
 (unix: through the mailbox of
 .BR daemon.resolver )
 .BI q= name
@@ -15736,6 +15738,28 @@ is needed.
 .TP
 .BI \-\-logs\-keep " duration"
 How long a day's file is kept after the day, at least 1h. Default: 7d.
+.TP
+.BI \-\-dot " port"
+DNS over TLS (RFC 7858) on this port, usually 853: the same questions as port
+53 over TCP, under TLS 1.2 or 1.3, with ALPN
+.BR dot .
+Requires
+.BR \-\-tls ,
+and
+.B \-\-cert
+and
+.BR \-\-key ,
+or, without them, the certificate of the runtime's entrance: the one
+.B \-\-proxy
+names, or the one made with its zones. A certificate the entrance has still
+to write is waited for, and DoT opens within a second of it being there.
+Answers come in the order they are found, each under its question's ID. A
+connection that has asked nothing for
+.B \-\-idle\-timeout
+(default 30s) is closed. A query that is padded (RFC 7830) is answered padded
+to a multiple of 468 bytes (RFC 8467); one that offers keepalive (RFC 7828) is
+told the idle time, over DoT and TCP and never over UDP. On every transport a
+client cookie (RFC 7873) is answered with a server cookie of RFC 9018's form.
 .PP
 .B \-\-rate\-limit
 .I n

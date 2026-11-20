@@ -933,6 +933,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
                 cfg.max_memory = d->get_max_memory();
             cfg.dns_logs = d->get_logs();
             cfg.dns_logs_keep = d->get_logs_keep();
+            cfg.dns_dot = d->get_dot_port();
             break;
         }
         case runtime_sync:
@@ -1511,6 +1512,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("logs", false);
             if (cfg.dns_logs_keep != 7ull * 86400)
                 append_int_field("logs_keep", cfg.dns_logs_keep);
+            if (cfg.dns_dot)
+                append_int_field("dot", cfg.dns_dot);
             break;
         case runtime_sync:
             append_str_field("mode", sync_mode_name(static_cast<sync_mode>(cfg.mode)));
@@ -1998,6 +2001,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.max_memory = json_get_size(d, "max_memory");
             cfg.dns_logs = d.has("logs") ? json_get_bool(d, "logs") : true;
             cfg.dns_logs_keep = json_get_size(d, "logs_keep", 7ull * 86400);
+            cfg.dns_dot = static_cast<uint16_t>(std::min<uint64_t>(json_get_size(d, "dot", 0), 65535));
             break;
         case runtime_sync:
         {
