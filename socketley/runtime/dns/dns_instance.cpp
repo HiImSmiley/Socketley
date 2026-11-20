@@ -2015,10 +2015,6 @@ void dns_run::on_cqe(struct io_uring_cqe* cqe)
     auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
     if (!req)
         return;
-    if (m_role && m_role->on_cqe(req, cqe))
-        return;
-    if (m_doh && m_doh->on_cqe(req, cqe))
-        return;
     if (req == &m_wake_req)
     {
         m_wake_armed = false;
@@ -2056,6 +2052,12 @@ void dns_run::on_cqe(struct io_uring_cqe* cqe)
             accept_done(*l, cqe);
             return;
         }
+    // The runtime's own requests first, as conn_server asks: it takes a poll for one of its connections and reads
+    // the request's buffer as one, and the wake's poll above has none.
+    if (m_role && m_role->on_cqe(req, cqe))
+        return;
+    if (m_doh && m_doh->on_cqe(req, cqe))
+        return;
     const auto c = conn_of(req);
     if (!c)
     {
