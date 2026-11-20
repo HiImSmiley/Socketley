@@ -208,6 +208,61 @@ expect "httpx over HTTP/2, POST" "$(httpx_py h2 2>&1 | tail -1)" "200 HTTP/2 198
 expect "httpx over HTTP/2, GET" "$(httpx_py h2get 2>&1 | tail -1)" "200 HTTP/2 198.18.0.1"
 expect "httpx over HTTP/1.1" "$(httpx_py h1 2>&1 | tail -1)" "200 HTTP/1.1 198.18.0.1"
 
+# ── over HTTP/3 ─────────────────────────────────────────────────────────────
+# The entrance's HTTP/3 on the same port over UDP, through aioquic: a POST and a GET of /dns-query, as a browser's DoH.
+if python3 -c 'import aioquic.h3.connection' 2>/dev/null; then
+h3_py() { python3 - "$T/ca.pem" "$GATE" "$1" <<'PY'
+import asyncio, base64, socket, struct, sys
+from aioquic.asyncio import connect
+from aioquic.asyncio.protocol import QuicConnectionProtocol
+from aioquic.h3.connection import H3_ALPN, H3Connection
+from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.quic.configuration import QuicConfiguration
+ca, gate, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def q(name):
+    m = struct.pack("!HHHHHH", 0, 0x0100, 1, 0, 0, 0)
+    return m + b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+class P(QuicConnectionProtocol):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k); self.h3 = H3Connection(self._quic); self.status = None; self.body = b""
+        self.done = asyncio.Event()
+    def quic_event_received(self, e):
+        for ev in self.h3.handle_event(e):
+            if isinstance(ev, HeadersReceived):
+                self.status = dict(ev.headers).get(b":status", b"").decode()
+            elif isinstance(ev, DataReceived):
+                self.body += ev.data
+            if getattr(ev, "stream_ended", False):
+                self.done.set()
+async def main():
+    cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="doh.home.lab")
+    cfg.load_verify_locations(ca)
+    async with connect("127.0.0.1", gate, configuration=cfg, create_protocol=P) as c:
+        sid = c._quic.get_next_available_stream_id()
+        body = q("www.example.lab")
+        if mode == "post":
+            c.h3.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"doh.home.lab"),
+                                    (b":path", b"/dns-query"), (b"content-type", b"application/dns-message"),
+                                    (b"content-length", str(len(body)).encode())])
+            c.h3.send_data(sid, body, end_stream=True)
+        else:
+            path = b"/dns-query?dns=" + base64.urlsafe_b64encode(body).rstrip(b"=")
+            c.h3.send_headers(sid, [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"doh.home.lab"),
+                                    (b":path", path)], end_stream=True)
+        c.transmit()
+        await asyncio.wait_for(c.done.wait(), 10)
+        m = c.body
+        addr = socket.inet_ntoa(m[-4:]) if len(m) > 16 and struct.unpack("!H", m[6:8])[0] else "-"
+        print(c.status, addr)
+asyncio.run(main())
+PY
+}
+expect "DoH over HTTP/3 through the entrance, POST (aioquic)" "$(h3_py post 2>&1 | tail -1)" "200 198.18.0.1"
+expect "DoH over HTTP/3 through the entrance, GET" "$(h3_py get 2>&1 | tail -1)" "200 198.18.0.1"
+else
+    echo "  SKIP: DoH over HTTP/3 needs python3 aioquic"
+fi
+
 # ── streams on one HTTP/2 connection ────────────────────────────────────────
 # As many as the entrance's SETTINGS allow, read before any is opened: one a slow forwarder holds and the rest
 # from the cache. Behind the entrance DoH is HTTP/1.1, whose answers go in the order asked, so what is held down is
