@@ -1,5 +1,5 @@
 #include "smtp_session.h"
-#include "mail_sasl.h"
+#include "../../shared/crypto/sasl_bearer.h"
 
 #include <charconv>
 #include <algorithm>
@@ -796,7 +796,7 @@ void smtp_session::auth_bearer(std::string_view b64)
     std::string raw, user, token;
     if (!socketley::base64::decode(b64, raw))
         return error(501, "5.5.2", "Cannot decode the response");
-    if (!sasl_bearer(m_bearer_mech, raw, user, token) || user.empty())
+    if (!socketley::sasl::parse_bearer(m_bearer_mech, raw, user, token) || user.empty())
         return error(535, "5.7.8", "Authentication credentials invalid");
     sign_in(m_bearer_mech, std::move(user), std::move(token));
 }

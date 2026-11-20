@@ -15,7 +15,7 @@
 #include "runtime/mail/imap_utf7.h"
 #include "runtime/mail/mail_bayes.h"
 #include "runtime/mail/mail_content.h"
-#include "runtime/mail/mail_sasl.h"
+#include "shared/crypto/sasl_bearer.h"
 #include "runtime/mail/mail_setup.h"
 #include "runtime/mail/mail_greylist.h"
 #include "runtime/mail/mail_mbox.h"
@@ -628,17 +628,17 @@ TEST_CASE("bayes: a restart reads the file, the folding file and the journal, a 
 TEST_CASE("sasl: XOAUTH2 and OAUTHBEARER give their user and token, and anything else none")
 {
     std::string user, token;
-    CHECK(sasl_bearer("XOAUTH2", std::string("user=alice@x.test\x01" "auth=Bearer tok.en-1\x01\x01"), user, token));
+    CHECK(socketley::sasl::parse_bearer("XOAUTH2", std::string("user=alice@x.test\x01" "auth=Bearer tok.en-1\x01\x01"), user, token));
     CHECK(user == "alice@x.test");
     CHECK(token == "tok.en-1");
-    CHECK(sasl_bearer("OAUTHBEARER", std::string("n,a=bob,\x01host=mail\x01port=993\x01" "auth=Bearer abc\x01\x01"), user, token));
+    CHECK(socketley::sasl::parse_bearer("OAUTHBEARER", std::string("n,a=bob,\x01host=mail\x01port=993\x01" "auth=Bearer abc\x01\x01"), user, token));
     CHECK(user == "bob");
     CHECK(token == "abc");
-    CHECK(sasl_bearer("OAUTHBEARER", std::string("n,,\x01" "auth=Bearer abc\x01\x01"), user, token));
+    CHECK(socketley::sasl::parse_bearer("OAUTHBEARER", std::string("n,,\x01" "auth=Bearer abc\x01\x01"), user, token));
     CHECK(user.empty());
-    CHECK_FALSE(sasl_bearer("XOAUTH2", std::string("user=a\x01" "auth=Basic abc\x01\x01"), user, token));
-    CHECK_FALSE(sasl_bearer("XOAUTH2", std::string("user=a\x01" "auth=Bearer \x01\x01"), user, token));
-    CHECK_FALSE(sasl_bearer("PLAIN", std::string("\0a\0b", 4), user, token));
+    CHECK_FALSE(socketley::sasl::parse_bearer("XOAUTH2", std::string("user=a\x01" "auth=Basic abc\x01\x01"), user, token));
+    CHECK_FALSE(socketley::sasl::parse_bearer("XOAUTH2", std::string("user=a\x01" "auth=Bearer \x01\x01"), user, token));
+    CHECK_FALSE(socketley::sasl::parse_bearer("PLAIN", std::string("\0a\0b", 4), user, token));
 }
 
 TEST_CASE("content: an attachment of a kind that runs is named, an ordinary one and a list of none are not")

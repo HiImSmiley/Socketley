@@ -1,14 +1,15 @@
 #pragma once
 // The SASL mechanisms that carry an OAuth 2.0 bearer token rather than a password: Google's and Microsoft's XOAUTH2
-// and RFC 7628's OAUTHBEARER, which mail clients sign in with where an identity provider gives them a token.
+// and RFC 7628's OAUTHBEARER, which mail clients and Kafka clients sign in with where an identity provider gives them a
+// token.
 #include <string>
 #include <string_view>
 
-namespace socketley::mail
+namespace socketley::sasl
 {
 
 // The user and the token of a decoded XOAUTH2 or OAUTHBEARER response; false where it is neither.
-inline bool sasl_bearer(std::string_view mech, std::string_view raw, std::string& user, std::string& token)
+inline bool parse_bearer(std::string_view mech, std::string_view raw, std::string& user, std::string& token)
 {
     user.clear();
     token.clear();
@@ -47,4 +48,4 @@ inline bool sasl_bearer(std::string_view mech, std::string_view raw, std::string
     return !token.empty() && token.find_first_of(" \r\n") == std::string::npos;
 }
 
-}   // namespace socketley::mail
+}   // namespace socketley::sasl

@@ -1,5 +1,5 @@
 #include "imap_session.h"
-#include "mail_sasl.h"
+#include "../../shared/crypto/sasl_bearer.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -709,7 +709,7 @@ void imap_session::run()
             if (m_auth_mech != "PLAIN")
             {
                 std::string user, token;
-                if (!sasl_bearer(m_auth_mech, raw, user, token) || user.empty())
+                if (!socketley::sasl::parse_bearer(m_auth_mech, raw, user, token) || user.empty())
                     finish(m_auth_tag, "NO", "[AUTHENTICATIONFAILED] Malformed response");
                 else
                     sign_in(m_auth_tag, user, token);

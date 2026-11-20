@@ -1,5 +1,5 @@
 #include "pop3_session.h"
-#include "mail_sasl.h"
+#include "../../shared/crypto/sasl_bearer.h"
 
 #include <algorithm>
 #include <charconv>
@@ -213,7 +213,7 @@ void pop3_session::command(std::string_view line)
         if (m_sasl_mech != "plain")
         {
             std::string user, token;
-            if (!socketley::base64::decode(line, raw) || !sasl_bearer(m_sasl_mech, raw, user, token) || user.empty())
+            if (!socketley::base64::decode(line, raw) || !socketley::sasl::parse_bearer(m_sasl_mech, raw, user, token) || user.empty())
                 err("[AUTH] authentication failed");
             else
                 sign_in(std::move(user), std::move(token));
