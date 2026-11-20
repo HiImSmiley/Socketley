@@ -4,20 +4,120 @@
 
 #include <charconv>
 #include <cstdio>
+#include <iostream>
+#include <map>
+#include <unordered_map>
 
 #include "lua_context.h"
+#include "../runtime/runtime_instance.h"
+#include "../runtime/runtime_manager.h"
 #include "../../runtime/stream/stream_command.h"
 
 namespace
 {
 
-enum tag : int { tag_produce = 0, tag_read = 1, tag_topics = 2 };
+enum tag : int { tag_produce = 0, tag_read = 1, tag_topics = 2, tag_commit = 3, tag_lag = 4 };
 
 constexpr const char* produce_usage =
     "usage: socketley.stream.produce(runtime, topic, value [, {key=, headers={name=value}}] [, callback])";
 constexpr const char* read_usage =
     "usage: socketley.stream.read(runtime, topic, partition, offset [, {max=}] [, callback])";
 constexpr const char* topics_usage = "usage: socketley.stream.topics(runtime [, callback])";
+constexpr const char* commit_usage =
+    "usage: socketley.stream.commit(runtime, group, topic, partition, offset [, callback])";
+constexpr const char* lag_usage = "usage: socketley.stream.lag(runtime [, group] [, callback])";
+constexpr const char* subscribe_usage =
+    "usage: socketley.stream.subscribe(runtime, topic, {group=, from=\"latest\"|\"earliest\"|<ms>, batch=} | nil, "
+    "function(records, partition, topic))";
+
+const char* usage_of(int t)
+{
+    switch (t)
+    {
+        case tag_produce: return produce_usage;
+        case tag_read: return read_usage;
+        case tag_topics: return topics_usage;
+        case tag_commit: return commit_usage;
+        default: return lag_usage;
+    }
+}
+
+// A whole number from 0 at `idx`, below 2^53 where a Lua number holds it exactly.
+bool whole_at(lua_State* L, int idx, int64_t& out)
+{
+    if (lua_type(L, idx) != LUA_TNUMBER)
+        return false;
+    const lua_Number v = lua_tonumber(L, idx);
+    if (v < 0 || v > 9007199254740992.0 || v != static_cast<lua_Number>(static_cast<int64_t>(v)))
+        return false;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+// The consume verb's answer as a table of records, each {offset=, timestamp=, key=, value=}; false when it does not
+// read, nothing pushed then.
+bool push_records(lua_State* L, std::string_view reply, uint32_t& n, uint64_t& next)
+{
+    socketley::bytes::reader r(reply);
+    if (!r.u32(n) || !r.u64(next))
+        return false;
+    lua_createtable(L, static_cast<int>(n), 0);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t off = 0, ts = 0;
+        std::string key, value;
+        if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 30) || !r.bytes(value, 1u << 30))
+            break;
+        lua_createtable(L, 0, 4);
+        lua_pushnumber(L, static_cast<lua_Number>(off));
+        lua_setfield(L, -2, "offset");
+        lua_pushnumber(L, static_cast<lua_Number>(static_cast<int64_t>(ts)));
+        lua_setfield(L, -2, "timestamp");
+        lua_pushlstring(L, key.data(), key.size());
+        lua_setfield(L, -2, "key");
+        lua_pushlstring(L, value.data(), value.size());
+        lua_setfield(L, -2, "value");
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return true;
+}
+
+std::string consume_payload(std::string_view topic, uint32_t part, std::string_view from, uint32_t count,
+                            uint32_t wait_ms, uint32_t hold_ms)
+{
+    socketley::bytes::writer w(socketley::stream::command_prefix);
+    w.u8(static_cast<uint8_t>(socketley::stream::verb::consume));
+    w.bytes(topic);
+    w.u32(part);
+    w.bytes(from);
+    w.u32(count);
+    w.u32(wait_ms);
+    w.u32(hold_ms);
+    return w.take();
+}
+
+std::vector<std::string_view> fields(std::string_view line)
+{
+    std::vector<std::string_view> f;
+    for (size_t i = 0; i <= line.size();)
+    {
+        const size_t tab = std::min(line.find('\t', i), line.size());
+        f.push_back(line.substr(i, tab - i));
+        i = tab + 1;
+    }
+    return f;
+}
+
+template <class F>
+void each_line(std::string_view text, F&& fn)
+{
+    while (!text.empty())
+    {
+        const size_t nl = text.find('\n');
+        fn(text.substr(0, nl));
+        text.remove_prefix(nl == std::string_view::npos ? text.size() : nl + 1);
+    }
+}
 
 bool bytes_at(lua_State* L, int idx, std::string& out)
 {
@@ -31,15 +131,388 @@ bool bytes_at(lua_State* L, int idx, std::string& out)
 
 }   // namespace
 
-lua_stream_client::lua_stream_client(lua_context& ctx, runtime_instance& owner)
-    : lua_request_client(ctx, owner, "socketley.stream", "stream")
+// ─── subscriptions ──────────────────────────────────────────────────────────
+//
+// A subscription is a read at each partition's position that waits at the end for what comes next, posted again when
+// it is answered: the stream parks it (consume's wait) and answers when records arrive. Records the function takes
+// move the position, and with a group are committed as that group's, from which a later subscription goes on;
+// records it gives back with false are asked for again a second later (consume's hold). A group here is a name the
+// positions are kept under, not a membership: each subscription of it reads every partition.
+class lua_stream_client::feed : public request_origin
 {
+public:
+    feed(lua_context& ctx, runtime_instance& owner) : m_ctx(ctx), m_owner(owner) {}
+    ~feed() override { end_all(); }
+
+    int start(std::string runtime, std::string topic, std::string group, std::string from, uint32_t batch, int fn,
+              std::string& why)
+    {
+        if (m_subs.size() >= 256)
+        {
+            why = "this runtime already holds 256 stream subscriptions";
+            return 0;
+        }
+        auto s = std::make_unique<sub>();
+        s->id = m_next_id++;
+        s->runtime = std::move(runtime);
+        s->topic = std::move(topic);
+        s->group = std::move(group);
+        s->from = std::move(from);
+        s->batch = batch;
+        s->fn = fn;
+        sub& ref = *s;
+        m_subs.emplace(ref.id, std::move(s));
+        if (!post(ref, kind::list, -1, socketley::stream::command(socketley::stream::verb::topics)))
+        {
+            why = "the request channel is full";
+            forget(ref);
+            return 0;
+        }
+        return ref.id;
+    }
+
+    bool stop(int id)
+    {
+        const auto it = m_subs.find(id);
+        if (it == m_subs.end() || it->second->ended)
+            return false;
+        finish(*it->second);
+        return true;
+    }
+
+    void end_all()
+    {
+        if (auto* mgr = m_owner.get_runtime_manager())
+            mgr->requests().drop_origin(this);
+        lua_State* L = m_ctx.state().lua_state();
+        for (auto& [id, s] : m_subs)
+            if (s->fn != LUA_NOREF)
+                luaL_unref(L, LUA_REGISTRYINDEX, s->fn);
+        m_subs.clear();
+        m_asks.clear();
+    }
+
+    void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override
+    {
+        const auto it = m_asks.find(cookie);
+        if (it == m_asks.end())
+            return;
+        const ask a = it->second;
+        m_asks.erase(it);
+        const auto si = m_subs.find(a.sub);
+        if (si == m_subs.end())
+            return;
+        sub& s = *si->second;
+        --s.outstanding;
+        if (s.ended)
+        {
+            if (s.outstanding == 0)
+                m_subs.erase(si);
+            return;
+        }
+        if (st != request_status::ok || reply.starts_with("error: "))
+        {
+            const std::string why = st != request_status::ok ? std::string(request_status_text(st))
+                                                             : std::string(reply.substr(7));
+            if (a.k == kind::commit)
+            {
+                // The records were taken; their commit is said once and tried again with the next.
+                say(s, "the commit of " + s.topic + "/" + std::to_string(a.part) + " failed: " + why);
+                return;
+            }
+            // Without its topic or its group's positions it cannot begin; a read is tried again a second later.
+            if (++s.failures > 10 || a.k != kind::read)
+                return end(s, why);
+            return read(s, a.part, 1000);
+        }
+        switch (a.k)
+        {
+            case kind::list: return listed(s, reply);
+            case kind::committed: return begin_reading(s, reply);
+            case kind::read: return deliver(s, a.part, reply);
+            case kind::commit: return;
+        }
+    }
+
+private:
+    enum class kind : uint8_t { list, committed, read, commit };
+    struct ask
+    {
+        int sub;
+        kind k;
+        int32_t part;
+    };
+    struct sub
+    {
+        int id{0};
+        std::string runtime, topic, group, from;
+        uint32_t batch{100};
+        int fn{LUA_NOREF};
+        // The next offset of each partition, -1 until the first read says it.
+        std::vector<int64_t> pos;
+        uint32_t failures{0};
+        uint32_t outstanding{0};
+        bool ended{false};
+        bool warned{false};
+    };
+
+    bool post(sub& s, kind k, int32_t part, std::string payload)
+    {
+        auto* mgr = m_owner.get_runtime_manager();
+        if (!mgr)
+            return false;
+        const uint64_t cookie = m_next++;
+        m_asks.emplace(cookie, ask{s.id, k, part});
+        if (!mgr->requests().post_owned(this, cookie, s.runtime, std::move(payload), request_class::background))
+        {
+            m_asks.erase(cookie);
+            return false;
+        }
+        ++s.outstanding;
+        return true;
+    }
+
+    void listed(sub& s, std::string_view reply)
+    {
+        int parts = -1;
+        each_line(reply, [&](std::string_view line) {
+            const size_t sp = line.find(' ');
+            const size_t at = line.find("partitions=");
+            if (sp != std::string_view::npos && line.substr(0, sp) == s.topic && at != std::string_view::npos)
+                std::from_chars(line.data() + at + 11, line.data() + line.size(), parts);
+        });
+        if (parts <= 0)
+            return end(s, "topic " + s.topic + " does not exist on " + s.runtime);
+        s.pos.assign(static_cast<size_t>(parts), -1);
+        if (s.group.empty())
+            return begin_reading(s, {});
+        socketley::bytes::writer w(socketley::stream::command_prefix);
+        w.u8(static_cast<uint8_t>(socketley::stream::verb::lag_all));
+        w.bytes(s.group);
+        if (!post(s, kind::committed, -1, w.take()))
+            end(s, "the request channel is full");
+    }
+
+    // Each partition from what the group committed, else from `from`; then a read posted at each.
+    void begin_reading(sub& s, std::string_view committed)
+    {
+        each_line(committed, [&](std::string_view line) {
+            const auto f = fields(line);
+            int32_t part = -1;
+            int64_t off = -1;
+            if (f.size() == 5 && f[0] == s.group && f[1] == s.topic)
+            {
+                std::from_chars(f[2].data(), f[2].data() + f[2].size(), part);
+                std::from_chars(f[3].data(), f[3].data() + f[3].size(), off);
+                if (part >= 0 && static_cast<size_t>(part) < s.pos.size() && off >= 0)
+                    s.pos[static_cast<size_t>(part)] = off;
+            }
+        });
+        for (size_t p = 0; p < s.pos.size(); ++p)
+            read(s, static_cast<int32_t>(p), 0);
+    }
+
+    void read(sub& s, int32_t part, uint32_t hold_ms)
+    {
+        const int64_t at = s.pos[static_cast<size_t>(part)];
+        const std::string from = at >= 0 ? std::to_string(at) : s.from;
+        if (!post(s, kind::read, part, consume_payload(s.topic, static_cast<uint32_t>(part), from, s.batch, 5000, hold_ms)))
+            end(s, "the request channel is full");
+    }
+
+    void deliver(sub& s, int32_t part, std::string_view reply)
+    {
+        lua_State* L = m_ctx.state().lua_state();
+        const int top = lua_gettop(L);
+        uint32_t n = 0;
+        uint64_t next = 0;
+        lua_rawgeti(L, LUA_REGISTRYINDEX, s.fn);
+        if (!push_records(L, reply, n, next))
+        {
+            lua_settop(L, top);
+            return end(s, "the stream's answer does not read");
+        }
+        s.failures = 0;
+        if (n == 0)
+        {
+            // The wait ran out with nothing new: the position the stream resolved is where to ask from.
+            lua_settop(L, top);
+            s.pos[static_cast<size_t>(part)] = static_cast<int64_t>(next);
+            return read(s, part, 0);
+        }
+        lua_pushinteger(L, part);
+        lua_pushlstring(L, s.topic.data(), s.topic.size());
+        const int id = s.id;
+        bool taken = true;
+        {
+            lua_deadline::scope guard(L, "a socketley.stream.subscribe callback", m_ctx.callback_timeout_ms(),
+                                      m_ctx.owner_name().c_str());
+            if (lua_pcall(L, 3, 1, 0) != 0)
+            {
+                const char* msg = lua_tostring(L, -1);
+                std::cerr << lua_diag::tag(m_ctx.owner_name()) << " a socketley.stream.subscribe callback raised: "
+                          << (msg ? msg : "(no message)") << "; the records are given again in a second" << std::endl;
+                taken = false;
+            }
+            else
+                taken = !(lua_type(L, -1) == LUA_TBOOLEAN && !lua_toboolean(L, -1));
+        }
+        lua_settop(L, top);
+        // The function may have ended this subscription, or the runtime, so `s` is not touched again: looked up anew.
+        const auto it = m_subs.find(id);
+        if (it == m_subs.end() || it->second->ended || m_ctx.registrations_severed())
+            return;
+        sub& live = *it->second;
+        if (!taken)
+            return read(live, part, 1000);
+        live.pos[static_cast<size_t>(part)] = static_cast<int64_t>(next);
+        if (!live.group.empty())
+        {
+            socketley::bytes::writer w(socketley::stream::command_prefix);
+            w.u8(static_cast<uint8_t>(socketley::stream::verb::commit));
+            w.bytes(live.group);
+            w.bytes(live.topic);
+            w.u32(static_cast<uint32_t>(part));
+            w.u64(next);
+            w.bytes("");
+            post(live, kind::commit, part, w.take());
+        }
+        read(live, part, 0);
+    }
+
+    void say(sub& s, const std::string& what)
+    {
+        if (s.warned)
+            return;
+        s.warned = true;
+        std::cerr << lua_diag::tag(m_ctx.owner_name()) << " socketley.stream.subscribe(" << s.runtime << ", "
+                  << s.topic << "): " << what << std::endl;
+    }
+
+    void end(sub& s, const std::string& why)
+    {
+        std::cerr << lua_diag::tag(m_ctx.owner_name()) << " socketley.stream.subscribe(" << s.runtime << ", "
+                  << s.topic << ") ends: " << why << std::endl;
+        finish(s);
+    }
+
+    void finish(sub& s)
+    {
+        s.ended = true;
+        if (s.fn != LUA_NOREF)
+            luaL_unref(m_ctx.state().lua_state(), LUA_REGISTRYINDEX, s.fn);
+        s.fn = LUA_NOREF;
+        if (s.outstanding == 0)
+            forget(s);
+    }
+
+    void forget(sub& s)
+    {
+        const int id = s.id;
+        if (s.fn != LUA_NOREF)
+            luaL_unref(m_ctx.state().lua_state(), LUA_REGISTRYINDEX, s.fn);
+        m_subs.erase(id);
+    }
+
+    lua_context& m_ctx;
+    runtime_instance& m_owner;
+    std::map<int, std::unique_ptr<sub>> m_subs;
+    std::unordered_map<uint64_t, ask> m_asks;
+    uint64_t m_next{1};
+    int m_next_id{1};
+};
+
+lua_stream_client::lua_stream_client(lua_context& ctx, runtime_instance& owner)
+    : lua_request_client(ctx, owner, "socketley.stream", "stream"), m_feed(std::make_unique<feed>(ctx, owner))
+{
+}
+
+lua_stream_client::~lua_stream_client() = default;
+
+void lua_stream_client::cancel()
+{
+    lua_request_client::cancel();
+    m_feed->end_all();
 }
 
 void lua_stream_client::install(sol::state& lua, sol::table& sk)
 {
-    static constexpr function fns[] = {{"produce", tag_produce}, {"read", tag_read}, {"topics", tag_topics}};
+    static constexpr function fns[] = {{"produce", tag_produce}, {"read", tag_read}, {"topics", tag_topics},
+                                       {"commit", tag_commit}, {"lag", tag_lag}};
     install_table(lua, sk, "stream", fns);
+    lua_State* L = lua.lua_state();
+    sol::table t = sk["stream"];
+    t.push();
+    lua_pushlightuserdata(L, this);
+    lua_pushcclosure(L, &subscribe_thunk, 1);
+    lua_setfield(L, -2, "subscribe");
+    lua_pushlightuserdata(L, this);
+    lua_pushcclosure(L, &unsubscribe_thunk, 1);
+    lua_setfield(L, -2, "unsubscribe");
+    lua_pop(L, 1);
+}
+
+int lua_stream_client::subscribe_thunk(lua_State* L)
+{
+    auto* self = static_cast<lua_stream_client*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const auto refuse_with = [L](std::string why) {
+        lua_pushnil(L);
+        lua_pushlstring(L, why.data(), why.size());
+        return 2;
+    };
+    if (!self)
+        return 0;
+    if (self->m_ctx.registrations_severed())
+        return refuse_with("this runtime has been stopped, so it makes no more calls");
+    std::string runtime, topic, group, from = "latest";
+    uint32_t batch = 100;
+    if (lua_gettop(L) != 4 || !bytes_at(L, 1, runtime) || runtime.empty() || !bytes_at(L, 2, topic) || topic.empty() ||
+        (lua_type(L, 3) != LUA_TTABLE && lua_type(L, 3) != LUA_TNIL) || lua_type(L, 4) != LUA_TFUNCTION)
+        return refuse_with(subscribe_usage);
+    if (lua_type(L, 3) == LUA_TTABLE)
+    {
+        lua_getfield(L, 3, "group");
+        if (lua_type(L, -1) != LUA_TNIL && (!bytes_at(L, -1, group) || group.empty() || group.size() > 255))
+            return refuse_with("socketley.stream.subscribe: group= is a name of 1 to 255 bytes");
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "from");
+        int64_t ms = 0;
+        if (lua_type(L, -1) == LUA_TSTRING)
+        {
+            bytes_at(L, -1, from);
+            if (from != "latest" && from != "earliest")
+                return refuse_with("socketley.stream.subscribe: from= is \"latest\", \"earliest\" or a time in ms");
+        }
+        else if (whole_at(L, -1, ms))
+            from = "@" + std::to_string(ms);
+        else if (lua_type(L, -1) != LUA_TNIL)
+            return refuse_with("socketley.stream.subscribe: from= is \"latest\", \"earliest\" or a time in ms");
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "batch");
+        int64_t b = 0;
+        if (whole_at(L, -1, b) && b >= 1 && b <= 10000)
+            batch = static_cast<uint32_t>(b);
+        else if (lua_type(L, -1) != LUA_TNIL)
+            return refuse_with("socketley.stream.subscribe: batch= is a whole number from 1 to 10000");
+        lua_pop(L, 1);
+    }
+    lua_pushvalue(L, 4);
+    const int fn = luaL_ref(L, LUA_REGISTRYINDEX);
+    std::string why;
+    const int id = self->m_feed->start(std::move(runtime), std::move(topic), std::move(group), std::move(from), batch,
+                                       fn, why);
+    if (id == 0)
+        return refuse_with(why);
+    lua_pushinteger(L, id);
+    return 1;
+}
+
+int lua_stream_client::unsubscribe_thunk(lua_State* L)
+{
+    auto* self = static_cast<lua_stream_client*>(lua_touserdata(L, lua_upvalueindex(1)));
+    int64_t id = 0;
+    lua_pushboolean(L, self && whole_at(L, 1, id) && self->m_feed->stop(static_cast<int>(id)));
+    return 1;
 }
 
 lua_stream_client::mode lua_stream_client::begin(lua_State* L, int t)
@@ -50,7 +523,33 @@ lua_stream_client::mode lua_stream_client::begin(lua_State* L, int t)
     const int logical = has_cb ? nargs - 1 : nargs;
     std::string target;
     if (logical < 1 || lua_type(L, 1) != LUA_TSTRING || !bytes_at(L, 1, target) || target.empty())
-        return refuse(t == tag_produce ? produce_usage : t == tag_read ? read_usage : topics_usage);
+        return refuse(usage_of(t));
+    if (t == tag_commit)
+    {
+        std::string group, topic;
+        int64_t part = 0, off = 0;
+        if (logical != 5 || !bytes_at(L, 2, group) || group.empty() || group.size() > 255 || !bytes_at(L, 3, topic) ||
+            !whole_at(L, 4, part) || part > UINT32_MAX || !whole_at(L, 5, off))
+            return refuse(commit_usage);
+        socketley::bytes::writer w(sm::command_prefix);
+        w.u8(static_cast<uint8_t>(sm::verb::commit));
+        w.bytes(group);
+        w.bytes(topic);
+        w.u32(static_cast<uint32_t>(part));
+        w.u64(static_cast<uint64_t>(off));
+        w.bytes("");
+        return send(L, t, target, w.take());
+    }
+    if (t == tag_lag)
+    {
+        std::string group;
+        if (logical > 2 || (logical == 2 && (!bytes_at(L, 2, group) || group.size() > 255)))
+            return refuse(lag_usage);
+        socketley::bytes::writer w(sm::command_prefix);
+        w.u8(static_cast<uint8_t>(sm::verb::lag_all));
+        w.bytes(group);
+        return send(L, t, target, w.take());
+    }
     if (t == tag_topics)
     {
         if (logical != 1)
@@ -178,33 +677,60 @@ int lua_stream_client::push_values(lua_State* L, int t, request_status st, std::
         }
         return 1;
     }
-    socketley::bytes::reader r(reply);
+    if (t == tag_commit)
+    {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (t == tag_lag)
+    {
+        // "group\ttopic\tpartition\tcommitted\tend" a line, end -1 where no shard said it.
+        lua_newtable(L);
+        each_line(reply, [&](std::string_view line) {
+            const auto f = fields(line);
+            if (f.size() != 5)
+                return;
+            int64_t part = 0, committed = 0, end = -1;
+            std::from_chars(f[2].data(), f[2].data() + f[2].size(), part);
+            std::from_chars(f[3].data(), f[3].data() + f[3].size(), committed);
+            std::from_chars(f[4].data(), f[4].data() + f[4].size(), end);
+            for (const std::string_view k : {f[0], f[1]})
+            {
+                lua_pushlstring(L, k.data(), k.size());
+                lua_rawget(L, -2);
+                if (lua_type(L, -1) != LUA_TTABLE)
+                {
+                    lua_pop(L, 1);
+                    lua_newtable(L);
+                    lua_pushlstring(L, k.data(), k.size());
+                    lua_pushvalue(L, -2);
+                    lua_rawset(L, -4);
+                }
+            }
+            lua_createtable(L, 0, 3);
+            lua_pushnumber(L, static_cast<lua_Number>(committed));
+            lua_setfield(L, -2, "committed");
+            if (end >= 0)
+            {
+                lua_pushnumber(L, static_cast<lua_Number>(end));
+                lua_setfield(L, -2, "end");
+                lua_pushnumber(L, static_cast<lua_Number>(std::max<int64_t>(0, end - committed)));
+                lua_setfield(L, -2, "lag");
+            }
+            lua_rawseti(L, -2, static_cast<int>(part));
+            lua_pop(L, 2);
+        });
+        return 1;
+    }
     uint32_t n = 0;
     uint64_t next = 0;
-    if (!r.u32(n) || !r.u64(next))
+    lua_createtable(L, 0, 2);
+    if (!push_records(L, reply, n, next))
     {
+        lua_pop(L, 1);
         lua_pushnil(L);
         lua_pushstring(L, "the stream's answer does not read");
         return 2;
-    }
-    lua_createtable(L, 0, 2);
-    lua_createtable(L, static_cast<int>(n), 0);
-    for (uint32_t i = 0; i < n; ++i)
-    {
-        uint64_t off = 0, ts = 0;
-        std::string key, value;
-        if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 30) || !r.bytes(value, 1u << 30))
-            break;
-        lua_createtable(L, 0, 4);
-        lua_pushnumber(L, static_cast<lua_Number>(off));
-        lua_setfield(L, -2, "offset");
-        lua_pushnumber(L, static_cast<lua_Number>(static_cast<int64_t>(ts)));
-        lua_setfield(L, -2, "timestamp");
-        lua_pushlstring(L, key.data(), key.size());
-        lua_setfield(L, -2, "key");
-        lua_pushlstring(L, value.data(), value.size());
-        lua_setfield(L, -2, "value");
-        lua_rawseti(L, -2, static_cast<int>(i + 1));
     }
     lua_setfield(L, -2, "records");
     lua_pushnumber(L, static_cast<lua_Number>(next));

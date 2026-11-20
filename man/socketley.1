@@ -20570,11 +20570,45 @@ local r, why = socketley.stream.produce("events", "orders", json, { key = id, he
 local got = socketley.stream.read("events", "orders", 0, 1200, { max = 50 })
 for _, rec in ipairs(got.records) do print(rec.offset, rec.key, rec.value) end \-\- then from got.next
 local topics = socketley.stream.topics("events")  \-\- { orders = 6, ... }
+socketley.stream.commit("events", "mailer", "orders", 0, got.next)
+local lag = socketley.stream.lag("events", "mailer")  \-\- lag.mailer.orders[0].lag
+local id = socketley.stream.subscribe("events", "orders", { group = "mailer", from = "earliest", batch = 100 },
+    function(records, partition, topic)
+        for _, rec in ipairs(records) do send_mail(rec.value) end
+        return true  \-\- false: give them again in a second
+    end)
+socketley.stream.unsubscribe(id)
 .fi
 .PP
 A record is keyed into its partition as a Java producer would key it, and a
 read is answered by the shard that leads the partition, whichever the script
 asked.
+.PP
+.B subscribe
+reads every partition of the topic from
+.B from
+(\fBlatest\fR unless given,
+.BR earliest ,
+or a time in milliseconds), each read waiting at the partition's end for what
+comes next, and calls the function with up to
+.B batch
+records of one partition at a time. A function that returns
+.B false
+or raises is given the same records again a second later; anything else takes
+them. With
+.BR group ,
+what is taken is committed as that group's offset, and a later subscription of
+the group, in this runtime or after a restart, goes on from there. A group of a
+script is a name its positions are kept under, not a membership: two
+subscriptions of one group each read every partition, and a group a Kafka
+client has joined refuses a script's commit.
+.B commit
+and
+.B lag
+are the CLI's, the lag's ends asked of the shards that lead them. A
+subscription ends when the runtime stops or its script is reloaded, when the
+topic does not exist, and after ten failed reads in a row, each said in the
+log.
 .SH REGISTERED TYPES
 A runtime type beyond the built-in fifteen is delivered as a manifest plus a
 worker binary.

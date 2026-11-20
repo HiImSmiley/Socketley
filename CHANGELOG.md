@@ -49,6 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `socketley mqtt-passwd` writes the SCRAM credentials of the password beside its hash; mqtt and mail read such a
   line as before.
 - Duration flags take `y` (365 days).
+- `socketley.stream.subscribe`, `unsubscribe`, `commit` and `lag` in scripts: a subscription reads every partition of
+  a topic, waits at each end for what comes next, gives its function the records a batch at a time, and with
+  `group=` commits what the function took, so a restarted runtime or a reloaded script goes on from there.
 - A stream takes batches compressed with gzip, snappy, lz4 and zstd, opens them to check their records, and opens
   them for `consume`, `socketley.stream.read`, `stream dump --records` and the cleaner of a compacted topic.
 
