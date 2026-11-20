@@ -7,6 +7,7 @@
 #include <utility>
 
 #include <netinet/in.h>
+#include <poll.h>
 #include <netinet/tcp.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -15,6 +16,8 @@
 #include "../crypto/tls_context.h"
 #include "../net/socket_tuning.h"
 #include "../runtime/runtime_instance.h"
+#include "../util/logging.h"
+#include "../util/settings.h"
 #include "../util/wall_clock.h"
 
 namespace socketley::http
@@ -178,7 +181,7 @@ void conn_server::connect_done(const std::shared_ptr<server_conn>& c, int res)
 
 void conn_server::forget_if_idle(const std::shared_ptr<server_conn>& c)
 {
-    if (!c->rd.pending && !c->wr_pending && !c->cn_pending)
+    if (!c->rd.pending && !c->wr_pending && !c->cn_pending && !c->pl_pending)
         std::erase(m_closing, c);
 }
 
@@ -262,6 +265,9 @@ void conn_server::accept_done(struct io_uring_cqe* cqe)
                 m_loop.close_fd(fd);
                 return;
             }
+            // The socket the key would go to, told now; a build without kernel TLS turns it off for every connection.
+            if (c->ssl && m_ktls && !tls_context::allow_kernel_tls(c->ssl, fd))
+                m_ktls = false;
             m_conns.emplace(c->id, c);
             runtime_instance::stat_add(m_rt.m_stat_total_connections, 1);
             m_rt.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
@@ -297,7 +303,7 @@ bool conn_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
         accept_done(cqe);
         return true;
     }
-    if (!is_read_op(req->type) && req->type != op_write && req->type != op_connect)
+    if (!is_read_op(req->type) && req->type != op_write && req->type != op_connect && req->type != op_poll)
         return false;
     // Not this server's: an owner with several asks each in turn, and a connection is forgotten only after its last.
     auto c = conn_of(req);
@@ -309,6 +315,16 @@ bool conn_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
         write_done(c, cqe->res);
     else if (req == &c->cn)
         connect_done(c, cqe->res);
+    else if (req == &c->pl)
+    {
+        c->pl_pending = false;
+        if (c->dead)
+            forget_if_idle(c);
+        else if (cqe->res < 0 || (cqe->res & (POLLERR | POLLHUP)))
+            close_conn(c);
+        else
+            flush(c);
+    }
     return true;
 }
 
@@ -511,16 +527,98 @@ void conn_server::tls_seal(server_conn& c)
     tls_context::take_out(c.ssl, c.tls_out);
 }
 
+void conn_server::use_kernel_tls(size_t min)
+{
+    m_ktls = socketley::settings::flag("SOCKETLEY_KERNEL_TLS", true);
+    m_ktls_min = min;
+}
+
+bool conn_server::kernel_steps(const std::shared_ptr<server_conn>& c)
+{
+    for (;;)
+    {
+        // Records OpenSSL made before a mark go out the usual way, first.
+        tls_context::take_out(c->ssl, c->tls_out);
+        if (!c->tls_out.empty())
+            return true;
+        switch (tls_context::kernel_step(c->ssl))
+        {
+            case tls_context::kernel_step_result::progressed: continue;
+            case tls_context::kernel_step_result::idle: return true;
+            case tls_context::kernel_step_result::wait:
+                c->pl = io_request{};
+                c->pl.owner = m_owner;
+                c->pl.buffer = reinterpret_cast<char*>(c.get());
+                c->pl.fd = c->fd;
+                c->pl.type = op_poll;
+                c->pl_pending = m_loop.submit_poll_add(c->fd, POLLOUT, &c->pl);
+                if (!c->pl_pending)
+                    close_conn(c);
+                return false;
+            case tls_context::kernel_step_result::failed:
+                close_conn(c);
+                return false;
+        }
+    }
+}
+
+bool conn_server::tls_ready(const std::shared_ptr<server_conn>& c)
+{
+    // The key goes on the socket once every byte before its mark is on the wire, not merely taken from OpenSSL, and a
+    // record OpenSSL sends typed under the kernel's key goes after what was written before it: both wait for that.
+    const bool on_wire = c->tls_out.empty() && c->sent >= c->sending.size();
+    if (c->ktls == 2)
+        return !tls_context::has_pending_out(c->ssl) || !on_wire || kernel_steps(c);
+    if (c->ktls == 0 && m_ktls && c->handshaken && (c->ktls_wanted || c->out.size() >= m_ktls_min))
+    {
+        c->ktls_wanted = false;
+        switch (tls_context::start_kernel_tls(c->ssl))
+        {
+            case tls_context::kernel_switch::on: c->ktls = 1; break;
+            case tls_context::kernel_switch::no: break;
+            case tls_context::kernel_switch::unavailable:
+                m_ktls = false;
+                LOG_WARN("the kernel has no TLS layer to give (modprobe tls), so TLS is encrypted here");
+                break;
+            case tls_context::kernel_switch::failed: close_conn(c); return false;
+        }
+    }
+    if (c->ktls == 0)
+    {
+        tls_seal(*c);
+        return true;
+    }
+    // Handing over: what was written before the key's mark goes first, and `out` waits for the kernel to encrypt it.
+    tls_context::take_out(c->ssl, c->tls_out);
+    if (!c->tls_out.empty() || c->sent < c->sending.size())
+        return true;
+    if (!kernel_steps(c))
+        return false;
+    if (!c->tls_out.empty())
+        return true;
+    if (!tls_context::kernel_ready(c->ssl))
+    {
+        close_conn(c);
+        return false;
+    }
+    c->ktls = 2;
+    return true;
+}
+
 void conn_server::flush(const std::shared_ptr<server_conn>& c)
 {
-    if (c->dead || c->wr_pending || c->cn_pending)
+    if (c->dead || c->wr_pending || c->cn_pending || c->pl_pending)
         return;
     if (c->ssl)
-        tls_seal(*c);
+    {
+        if (!tls_ready(c))
+            return;
+    }
     else if (!c->keep_alive && finish_now(c))
         return;
-    // What goes out next: the answers themselves, or the records a TLS connection made of them.
-    std::string& next = c->ssl ? c->tls_out : c->out;
+    // What goes out next: the answers themselves, or the records a TLS connection made of them; under kernel TLS the
+    // answers again, once no record of OpenSSL's is left before them.
+    std::string& next = !c->ssl || (c->ktls == 2 && c->tls_out.empty()) ? c->out : c->tls_out;
     if (c->sent >= c->sending.size())
     {
         // The last send is done with its buffer, which takes what was answered since and keeps its capacity.
@@ -628,7 +726,7 @@ void conn_server::close_conn(const std::shared_ptr<server_conn>& c)
     }
     m_conns.erase(c->id);
     m_rt.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
-    if (c->rd.pending || c->wr_pending || c->cn_pending)
+    if (c->rd.pending || c->wr_pending || c->cn_pending || c->pl_pending)
         m_closing.push_back(c);
     // The descriptor just given back is room for the accept that ran out.
     resume_accept();

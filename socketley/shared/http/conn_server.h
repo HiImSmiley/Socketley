@@ -30,8 +30,9 @@ struct server_conn
     int fd{-1};
     sockaddr_storage peer{};
     socketley::ring_read rd;
-    io_request wr{}, cn{};
-    bool wr_pending{false}, cn_pending{false}, dead{false};
+    io_request wr{}, cn{}, pl{};
+    // pl: a TLS record of OpenSSL's own the kernel could not take yet, sent when the socket has room.
+    bool wr_pending{false}, cn_pending{false}, pl_pending{false}, dead{false};
     // The far side wrote its last and this one may still write, for a runtime whose read_ended() keeps it open.
     bool read_eof{false};
     // An answer is made on a later turn, so nothing more is read off this connection meanwhile.
@@ -60,6 +61,11 @@ struct server_conn
     ssl_st* ssl{nullptr};
     bool handshaken{false};
     std::string tls_out;
+    // Kernel TLS: 0 OpenSSL encrypts; 1 the key is being handed over, the records before its mark going out first and
+    // `out` waiting; 2 the kernel encrypts, so `out` and a file sent by sendfile go to the socket as they are.
+    uint8_t ktls{0};
+    // The runtime asked for the switch at the next flush, for file bytes it would send by sendfile.
+    bool ktls_wanted{false};
     size_t sent{0};
     int64_t last{0};
     // 16 KiB a read, growing to 256 KiB for a connection that streams (shared/net/read_buffer.h); its bytes are
@@ -116,6 +122,16 @@ public:
     // Every connection accepted from here on speaks TLS with `ctx`'s certificate, the runtime reading and writing
     // plaintext as before; `ctx` outlives the server.
     void use_tls(const tls_context* ctx) { m_tls = ctx; }
+    // A TLS connection's send key handed to the kernel once it has `min` bytes to send at once, or its runtime asks:
+    // off when SOCKETLEY_KERNEL_TLS is, or the build or the kernel has no TLS layer, said once.
+    void use_kernel_tls(size_t min);
+    void want_kernel_tls(server_conn& c) const
+    {
+        if (m_ktls && c.ssl && c.ktls == 0)
+            c.ktls_wanted = true;
+    }
+    // The kernel encrypts what is written to the socket, sendfile's included.
+    static bool kernel_sends(const server_conn& c) { return c.ktls == 2; }
     // The port on `addr` (network order), every shard's at once when `shared`; -1 with `why` when it cannot be.
     bool listen_tcp(uint32_t addr, uint16_t port, bool shared, std::string& why);
     // A Unix socket at `path`, made 0660 in place of whatever was there; false with `why` when it cannot be.
@@ -198,6 +214,11 @@ private:
     bool tls_in(const std::shared_ptr<server_conn>& c, const char* p, size_t n);
     // `out` encrypted onto `tls_out`, with whatever records the handshake left.
     void tls_seal(server_conn& c);
+    // What a TLS connection sends next made ready: sealed, the key handed over, or left as it is for the kernel;
+    // false when nothing is to be sent now (the connection closed, or a poll waits for room).
+    bool tls_ready(const std::shared_ptr<server_conn>& c);
+    // OpenSSL's own records under kernel TLS sent, and a key that is due put on the socket; false as tls_ready is.
+    bool kernel_steps(const std::shared_ptr<server_conn>& c);
     // After serve(): the next read, unless the connection waits, closes, or owes its client too much.
     void after_serve(const std::shared_ptr<server_conn>& c);
     // A connection that is not kept alive, its last answer sent by a direct send() and closed in this turn, so the FIN
@@ -210,6 +231,8 @@ private:
     io_handler* m_owner;
     runtime_instance& m_rt;
     const tls_context* m_tls{nullptr};
+    bool m_ktls{false};
+    size_t m_ktls_min{64u << 10};
     conn_hooks& m_hooks;
     size_t m_max_conns;
 
