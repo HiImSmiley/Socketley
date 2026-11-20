@@ -34,6 +34,8 @@ namespace
 {
 
 constexpr size_t   scid_len        = 18;
+// The versions this side speaks, in its order of preference: QUIC v2 (RFC 9369), then v1.
+constexpr uint32_t versions_spoken[] = {NGTCP2_PROTO_VER_V2, NGTCP2_PROTO_VER_V1};
 // What a stream and the connection may be sent before this side gives the window back; ngtcp2 grows them toward the
 // maxima as the round trip asks.
 constexpr uint64_t stream_window   = 1u << 20;
@@ -672,11 +674,11 @@ void endpoint::packet(const sockaddr_storage& local, socklen_t local_len, const 
     {
         // A version this side does not speak: the ones it does, so the client can choose again.
         uint8_t out[256];
-        uint32_t versions[] = {NGTCP2_PROTO_VER_V1};
         uint8_t unused = 0;
         random(&unused, 1);
         const ngtcp2_ssize n = ngtcp2_pkt_write_version_negotiation(out, sizeof out, unused, vc.scid, vc.scidlen,
-                                                                     vc.dcid, vc.dcidlen, versions, 1);
+                                                                     vc.dcid, vc.dcidlen, versions_spoken,
+                                                                     std::size(versions_spoken));
         if (n > 0)
             send(local, local_len, remote, remote_len, out, static_cast<size_t>(n), 0);
         return;
@@ -769,6 +771,11 @@ void endpoint::read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage
             ngtcp2_ccerr_set_tls_alert(&hc->err, ngtcp2_conn_get_tls_alert(hc->q), nullptr, 0);
         else if (hc->err.error_code == 0)
             ngtcp2_ccerr_set_liberr(&hc->err, r, nullptr, 0);
+        close(hc);
+        return;
+    }
+    if (hc->closing)
+    {
         close(hc);
         return;
     }
@@ -961,6 +968,9 @@ std::shared_ptr<conn> endpoint::new_conn(const ngtcp2_pkt_hd& hd, const ngtcp2_c
     settings.max_stream_window = stream_window_max;
     settings.cc_algo = cc;
     settings.handshake_timeout = handshake_timeout_ns;
+    // QUIC v2 (RFC 9369) for a client that offers it, without a round trip more (RFC 9368), v1 for one that does not.
+    settings.preferred_versions = versions_spoken;
+    settings.preferred_versionslen = std::size(versions_spoken);
     if (odcid)
     {
         // The address is proven: the amplification limit no longer holds this connection back.
@@ -1521,6 +1531,12 @@ std::shared_ptr<conn> endpoint::dial(const sockaddr_storage& to, socklen_t to_le
     settings.max_stream_window = stream_window_max;
     settings.cc_algo = cc;
     settings.handshake_timeout = handshake_timeout_ns;
+    // Begun in v1, which every server speaks, with v2 offered first, so a server that takes the client's order moves the
+    // connection to it, as ngtcp2's and aioquic's do (RFC 9368).
+    settings.preferred_versions = versions_spoken;
+    settings.preferred_versionslen = std::size(versions_spoken);
+    settings.available_versions = versions_spoken;
+    settings.available_versionslen = std::size(versions_spoken);
     ngtcp2_transport_params params;
     ngtcp2_transport_params_default(&params);
     params.initial_max_stream_data_bidi_local = stream_window;
@@ -1627,7 +1643,17 @@ bool owns(const endpoint& e, const io_request* req)
 }
 
 void completion(endpoint& e, io_request* req, int res) { e.cqe(req, res); }
-void flush(endpoint& e) { e.flush_dirty(); }
+void flush(endpoint& e)
+{
+    // A connection closed inside another one's read, which its own read did not come round to close.
+    std::vector<std::shared_ptr<conn>> due;
+    for (const auto& hc : e.conns)
+        if (hc && hc->closing && !hc->dead)
+            due.push_back(hc);
+    for (const auto& hc : due)
+        e.close(hc);
+    e.flush_dirty();
+}
 size_t open_conns(const endpoint& e) { return e.open_conns(); }
 
 counters counted(const endpoint& e)
@@ -1667,6 +1693,11 @@ void close(conn& c, uint64_t code)
     if (c.dead || !c.ep)
         return;
     ngtcp2_ccerr_set_application_error(&c.err, code, nullptr, 0);
+    if (c.ep->reading > 0)
+    {
+        c.closing = true;
+        return;
+    }
     c.ep->close(c.shared_from_this());
 }
 size_t max_head_of(const conn& c) { return c.ep->o.max_head; }

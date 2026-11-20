@@ -43,6 +43,10 @@ struct conn : std::enable_shared_from_this<conn>
     ngtcp2_ccerr   err{};
     bool           dead{false};
     bool           dirty{false};
+    // Closed by its application inside ngtcp2's read, and closed once the read returns: ngtcp2 processes the 1-RTT
+    // packets it held back before it lets go of the handshake's keys, and a close written then went in a Handshake
+    // packet too, as a transport APPLICATION_ERROR a client may read first.
+    bool           closing{false};
     // The peer as text, for a log; its address itself stays in `remote`.
     std::string    peer;
     // The client address it is counted under, as it opened -- and whether it is counted there yet.  Only from the

@@ -68,6 +68,7 @@ from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import StreamDataReceived
+from aioquic.quic.packet import QuicProtocolVersion
 cert, key, out = sys.argv[1], sys.argv[2], sys.argv[3]
 def answer(wire):
     q = dns.message.from_wire(wire)
@@ -83,6 +84,9 @@ class DoQ(QuicConnectionProtocol):
         if isinstance(e, StreamDataReceived):
             self.buf[e.stream_id] = self.buf.get(e.stream_id, b"") + e.data
             if e.end_stream:
+                # The version the connection ended up in, which a server preferring v2 moves a client offering it to.
+                with open(out + ".versions", "a") as f:
+                    f.write("v2\n" if self._quic._version == QuicProtocolVersion.VERSION_2 else "v1\n")
                 m = answer(self.buf.pop(e.stream_id)[2:])
                 self._quic.send_stream_data(e.stream_id, len(m).to_bytes(2, "big") + m, end_stream=True)
                 self.transmit()
@@ -104,7 +108,9 @@ class H3(QuicConnectionProtocol):
                 self.h3.send_data(ev.stream_id, m, end_stream=True)
                 self.transmit()
 async def main():
-    c1 = QuicConfiguration(is_client=False, alpn_protocols=["doq"]); c1.load_cert_chain(cert, key)
+    c1 = QuicConfiguration(is_client=False, alpn_protocols=["doq"],
+                           supported_versions=[QuicProtocolVersion.VERSION_2, QuicProtocolVersion.VERSION_1])
+    c1.load_cert_chain(cert, key)
     c2 = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN); c2.load_cert_chain(cert, key)
     await serve("127.0.0.60", 8853, configuration=c1, create_protocol=DoQ)
     await serve("127.0.0.60", 4433, configuration=c2, create_protocol=H3)
@@ -170,6 +176,8 @@ if [ "$(st up doh_post)" -ge 1 ]; then ok "and taken by the --doh behind the ent
 expect "quic:// to aioquic's DoQ server" "$(q a.fq.test A)" "198.18.0.99"
 expect "h3:// to aioquic's HTTP/3 server" "$(q a.fh.test A)" "198.18.0.99"
 expect "each asked by name" "$(tr A-Z a-z < "$T/foreign.asked" 2>/dev/null | sort -u | tr '\n' ' ')" "a.fh.test. a.fq.test. "
+expect "a quic:// forwarder offering QUIC v2 is moved to it by a server that prefers it" \
+    "$(sort -u "$T/foreign.asked.versions" 2>/dev/null | tr '\n' ' ')" "v2 "
 
 # ── refused ─────────────────────────────────────────────────────────────────
 has "a certificate not for the name the target gives: SERVFAIL" \

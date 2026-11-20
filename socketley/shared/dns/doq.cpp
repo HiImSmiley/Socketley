@@ -69,54 +69,52 @@ struct doq_server::impl final : quic::app
         return true;
     }
 
-    int protocol_error(quic::conn& qc)
+    // The connection closed with DOQ_PROTOCOL_ERROR (RFC 9250 4.3), which the endpoint writes once ngtcp2's read is
+    // over; nothing more of it is read meanwhile.
+    int64_t protocol_error(quic::conn& qc)
     {
         ++c.protocol_errors;
-        return quic::fail(qc, doq_protocol_error);
+        quic::close(qc, doq_protocol_error);
+        return 0;
     }
 
     int64_t data(quic::conn& qc, int64_t sid, const uint8_t* d, size_t n, bool fin) override
     {
         dconn* dc = doq_of(qc);
-        if (!dc)
+        if (!dc || qc.closing)
             return 0;
         // Queries come on streams the client opens both ways (RFC 9250 4.2); any other is a protocol error.
         if ((sid & 0x3) != 0)
             {
-                protocol_error(qc);
-                return -1;
+                return protocol_error(qc);
             }
         dstream& st = dc->streams[sid];
         if (st.asked)
         {
             if (n)
                 {
-                protocol_error(qc);
-                return -1;
+                return protocol_error(qc);
             }
             return 0;
         }
         st.in.append(reinterpret_cast<const char*>(d), n);
         if (st.in.size() > max_query)
             {
-                protocol_error(qc);
-                return -1;
+                return protocol_error(qc);
             }
         if (st.in.size() >= 2)
         {
             const size_t len = (static_cast<uint8_t>(st.in[0]) << 8) | static_cast<uint8_t>(st.in[1]);
             if (st.in.size() > 2 + len)
                 {
-                protocol_error(qc);
-                return -1;
+                return protocol_error(qc);
             }
             if (st.in.size() == 2 + len)
             {
                 // The ID of a DoQ message is 0 (RFC 9250 4.2.1).
                 if (len < 12 || st.in[2] != 0 || st.in[3] != 0)
                     {
-                protocol_error(qc);
-                return -1;
+                return protocol_error(qc);
             }
                 st.asked = true;
                 ++c.queries;
@@ -157,8 +155,7 @@ struct doq_server::impl final : quic::app
         }
         if (fin)
             {
-                protocol_error(qc);
-                return -1;
+                return protocol_error(qc);
             }
         return static_cast<int64_t>(n);
     }

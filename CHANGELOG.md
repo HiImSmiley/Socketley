@@ -102,6 +102,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   messages name the runtime (`storage <name>:`, `proxy <name>:`).
 - `/metrics` has the `socketley_quic_*` series of every runtime with a QUIC endpoint (HTTP/3, `--doq`, `quic://` and
   `h3://` forwarders): connections, handshakes, Retries, lost packets, bytes each way, and `socketley_quic_rtt_seconds`.
+- QUIC v2 (RFC 9369) beside v1 on every QUIC endpoint: a client that offers v2 is moved to it by compatible version
+  negotiation (RFC 9368), a Version Negotiation names v2 and v1, and a `quic://` or `h3://` forwarder offers v2 first.
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.

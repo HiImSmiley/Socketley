@@ -34,7 +34,12 @@ size_t open_conns(const endpoint&) { return 0; }
 void endpoint_free::operator()(endpoint*) const {}
 endpoint_ptr open_client(const options&, app&, event_loop&, std::string&) { return {}; }
 std::shared_ptr<conn> dial(endpoint&, const sockaddr_storage&, socklen_t, const std::string&, std::string&) { return {}; }
-void close(conn&, uint64_t) {}
+// As the endpoint's inside ngtcp2's read: the code kept and the connection marked closing, closed once the read is over.
+void close(conn& c, uint64_t code)
+{
+    c.err.error_code = code;
+    c.closing = true;
+}
 uint64_t now_ns() { return 0; }
 }   // namespace socketley::quic
 const char* tls_context::server_name(const SSL*) { return "k7m2q9x4w8r3t6y5u1i0o2p4a6.resolver.lab"; }
@@ -58,7 +63,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     // Any session: server_name() above answers for it, and the destructor above frees none.
     qc.ssl = reinterpret_cast<ssl_st*>(&qc);
     FUZZ_CHECK(app.ready(qc), "a connection's keys make its state");
-    for (size_t at = 0; at + 3 <= size && !qc.dead;)
+    for (size_t at = 0; at + 3 <= size && !qc.dead && !qc.closing;)
     {
         const uint8_t id = data[at], flags = data[at + 1];
         const size_t len = std::min<size_t>(data[at + 2] * 16u + 1, size - at - 3);
@@ -71,7 +76,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         }
         const int64_t took = app.data(qc, sid, data + at, len, flags & 1);
         at += len;
-        FUZZ_CHECK(took == -1 ? qc.err.error_code == 2 : took == int64_t(len), "a stream's bytes taken whole or refused");
+        // A protocol error closes the connection with DOQ_PROTOCOL_ERROR (2) and takes nothing of it.
+        FUZZ_CHECK(qc.closing ? took == 0 && qc.err.error_code == 2 : took == int64_t(len),
+                   "a stream's bytes taken whole, or the connection closed for a protocol error");
         // QUIC takes what the server has to send a few bytes at a time, and the stream ends with its last.
         for (int round = 0; round < 64 && !qc.dead; ++round)
         {
