@@ -152,12 +152,7 @@ bool db_run::start(std::string& why)
     if (!why.empty())
         return false;
     m_idp.configure(m_owner.get_idp(), m_owner.get_idp_audience());
-    for (std::string_view list = m_owner.get_origins(); !list.empty();)
-    {
-        const std::string_view one = http_trim_ows(take_item(list));
-        if (!one.empty())
-            m_origins.emplace_back(one);
-    }
+    m_origins = socketley::http::cors::origins::parse(m_owner.get_origins());
 
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_shards > 1, false, why))
         return false;
@@ -1336,17 +1331,8 @@ void db_run::answered(const conn& c)
 
 std::string db_run::cors(const request& rq) const
 {
-    if (rq.origin.empty())
-        return {};
     // A named origin is answered with the browser's credentials; `*` lets any page in, but not with them.
-    for (const auto& o : m_origins)
-        if (o == rq.origin)
-            return "Access-Control-Allow-Origin: " + rq.origin +
-                   "\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Expose-Headers: ETag\r\nVary: Origin\r\n";
-    for (const auto& o : m_origins)
-        if (o == "*")
-            return "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: ETag\r\n";
-    return "Vary: Origin\r\n";
+    return socketley::http::cors::decide(m_origins, rq.origin, true, "ETag").headers;
 }
 
 void db_run::end_lapsed_feeds()
@@ -1438,10 +1424,9 @@ void db_run::handle(const std::shared_ptr<conn>& c, request& rq)
         // A browser's preflight, answered for an origin this database answers at all.
         respond(c, 204, "",
                 allow + (allow.starts_with("Access-Control-Allow-Origin")
-                             ? "Access-Control-Allow-Methods: GET, PUT, PATCH, DELETE, POST\r\n"
-                               "Access-Control-Allow-Headers: Authorization, Content-Type, If-Match, If-None-Match, Last-Event-ID\r\n"
-                               "Access-Control-Max-Age: 600\r\n"
-                             : ""));
+                             ? socketley::http::cors::preflight("GET, PUT, PATCH, DELETE, POST",
+                                                                "Authorization, Content-Type, If-Match, If-None-Match, Last-Event-ID")
+                             : std::string()));
         return;
     }
     principal who;
@@ -1471,7 +1456,7 @@ void db_run::handle(const std::shared_ptr<conn>& c, request& rq)
         const bool json = rq.content_type.starts_with("application/json") || rq.method == "DELETE";
         const bool same_site = rq.origin.empty() || rq.origin == "https://" + rq.host ||
                                rq.origin == "http://" + rq.host ||
-                               std::find(m_origins.begin(), m_origins.end(), rq.origin) != m_origins.end();
+                               std::find(m_origins.named.begin(), m_origins.named.end(), rq.origin) != m_origins.named.end();
         if (!json || !same_site)
         {
             respond(c, json ? 403 : 415,

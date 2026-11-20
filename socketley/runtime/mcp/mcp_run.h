@@ -9,6 +9,7 @@
 
 #include <time.h>
 
+#include "../../shared/http/cors.h"
 #include "mcp_protocol.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/key_bar.h"
@@ -86,8 +87,7 @@ private:
     int64_t m_keys_mtime{-1};
     int64_t m_keys_checked{-1};
     std::string m_keys_error;
-    std::vector<std::string> m_origins;
-    bool m_any_origin{false};
+    socketley::http::cors::origins m_origins;
     uint64_t m_refused{0};
     io_request m_tick_req{};
     __kernel_timespec m_tick_ts{};

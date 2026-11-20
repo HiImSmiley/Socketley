@@ -69,15 +69,7 @@ bool mcp_run::start(std::string& why)
     m_info.title = m_info.name;
     m_info.version = SOCKETLEY_VERSION;
     m_info.instructions = std::string(m_owner.get_instructions());
-    std::string_view list = m_owner.get_origins();
-    while (!list.empty())
-        if (const std::string_view o = take_item(list, ','); !o.empty())
-        {
-            if (o == "*")
-                m_any_origin = true;
-            else
-                m_origins.emplace_back(o);
-        }
+    m_origins = socketley::http::cors::origins::parse(m_owner.get_origins());
     if (!m_owner.get_keys_path().empty() && !reload_keys(why))
         return false;
     if (!m_owner.get_idp().empty())
@@ -434,12 +426,9 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
 
         // A page of another site is not let call it, as the revision asks of every server; a client that is no
         // browser sends no Origin.
-        const bool origin_ok = origin.empty() || m_any_origin ||
-                               std::find(m_origins.begin(), m_origins.end(), origin) != m_origins.end();
-        std::string cors;
-        if (!origin.empty() && origin_ok)
-            cors = "Access-Control-Allow-Origin: " + (m_any_origin ? std::string("*") : origin) +
-                   "\r\nAccess-Control-Expose-Headers: WWW-Authenticate\r\nVary: Origin\r\n";
+        const auto decided = socketley::http::cors::decide(m_origins, origin, false, "WWW-Authenticate");
+        const bool origin_ok = decided.allowed;
+        const std::string cors = origin_ok ? decided.headers : std::string();
         if (!origin_ok)
         {
             answer(c, 403, R"({"error":"this origin may not call the server"})");
@@ -467,9 +456,8 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         }
         if (method == "OPTIONS")
         {
-            answer(c, 204, {}, cors + "Access-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: Authorization, "
-                                      "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id\r\n"
-                                      "Access-Control-Max-Age: 600\r\n");
+            answer(c, 204, {}, cors + socketley::http::cors::preflight("POST", "Authorization, Content-Type, MCP-Protocol-Version, "
+                                                                                  "Mcp-Method, Mcp-Name, Mcp-Session-Id"));
             continue;
         }
         // No stream of its own and no session to end, as 2026-07-28 has it.

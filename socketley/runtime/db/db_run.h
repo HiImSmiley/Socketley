@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <time.h>
 
+#include "../../shared/http/cors.h"
 #include "db_schema.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/key_bar.h"
@@ -235,7 +236,7 @@ private:
     socketley::idp::session_verifier m_idp;
     std::vector<service_key> m_keys;
     socketley::http::key_bar m_wrong_keys;
-    std::vector<std::string> m_origins;
+    socketley::http::cors::origins m_origins;
     std::optional<socketley::file_stamp> m_schema_stamp;
     std::optional<socketley::file_stamp> m_keys_stamp;
     int64_t m_files_checked{0};

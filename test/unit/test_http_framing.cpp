@@ -7,6 +7,8 @@
 
 #include "shared/http/http_framing.h"
 #include "shared/http/request_head.h"
+#include "shared/http/cors.h"
+#include "shared/http/sse.h"
 
 #include <string>
 #include <utility>
@@ -272,4 +274,43 @@ TEST_CASE("a request field value holding a NUL is refused")
 {
     CHECK_FALSE(http_scan_request_headers(std::string_view("Host: x\r\nX-A: a\0b", 17)).ok);
     CHECK(http_scan_request_headers("Host: x\r\nX-A: a\x01" "b\t c").ok);
+}
+
+TEST_CASE("an event is written a data line for each line and read back whole, a comment and a half event left alone")
+{
+    namespace sse = socketley::http::sse;
+    std::string out;
+    sse::event(out, "0-17,1-4", "record", "{\"a\":1}\nsecond line");
+    sse::comment(out);
+    sse::event(out, {}, {}, "plain");
+    CHECK(out == "id: 0-17,1-4\nevent: record\ndata: {\"a\":1}\ndata: second line\n\n: ping\n\ndata: plain\n\n");
+    std::string buf = out + "id: 9\ndata: half";
+    std::vector<sse::received> got;
+    sse::read(buf, [&](const sse::received& e) { got.push_back(e); });
+    REQUIRE(got.size() == 2);
+    CHECK(got[0].id == "0-17,1-4");
+    CHECK(got[0].name == "record");
+    CHECK(got[0].data == "{\"a\":1}\nsecond line");
+    CHECK(got[1].data == "plain");
+    CHECK(buf == "id: 9\ndata: half");
+    CHECK(sse::head("X: y\r\n").find("Content-Type: text/event-stream\r\n") != std::string::npos);
+    CHECK(sse::head("X: y\r\n").ends_with("X: y\r\nConnection: close\r\n\r\n"));
+}
+
+TEST_CASE("a named origin is answered as itself, * as any page without credentials, another refused")
+{
+    namespace cors = socketley::http::cors;
+    const auto o = cors::origins::parse("https://a.test, *");
+    auto a = cors::decide(o, "https://a.test", true, "ETag");
+    CHECK(a.allowed);
+    CHECK(a.headers == "Access-Control-Allow-Origin: https://a.test\r\nAccess-Control-Allow-Credentials: true\r\n"
+                       "Access-Control-Expose-Headers: ETag\r\nVary: Origin\r\n");
+    a = cors::decide(o, "https://b.test", true, "ETag");
+    CHECK(a.allowed);
+    CHECK(a.headers == "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: ETag\r\n");
+    a = cors::decide(cors::origins::parse("https://a.test"), "https://b.test", false);
+    CHECK_FALSE(a.allowed);
+    CHECK(a.headers == "Vary: Origin\r\n");
+    CHECK(cors::decide(o, "", false).allowed);
+    CHECK(cors::decide(o, "", false).headers.empty());
 }
