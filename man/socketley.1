@@ -15834,7 +15834,18 @@ the forwarder answers this machine alone. Read at start.
 .BI \-\-blocklist " files"
 Files of names that a resolving client is answered for with
 .B \-\-block\-answer
-instead of their records, comma\-separated. A line is a hosts line
+instead of their records, comma\-separated. A source that begins with
+.B http://
+or
+.B https://
+is a URL: shard 0 fetches it into
+.IR state\-dir /dns/ name .resolver/lists/
+and asks for it again a day after it last did, with the ETag it was given, so
+a list that did not change is answered 304 and not sent again; a fetch that
+fails is tried again within the hour, and the copy before it stays in force.
+The list is compiled from the copy as from a file.
+.B lists \-\-update
+fetches every URL now. A line is a hosts line
 (an address, then names; each name itself), a name (itself),
 .BI *. name
 (every name below it), or
@@ -15929,8 +15940,13 @@ to a multiple of 468 bytes (RFC 8467); one that offers keepalive (RFC 7828) is
 told the idle time, over DoT and TCP and never over UDP. On every transport a
 client cookie (RFC 7873) is answered with a server cookie of RFC 9018's form.
 .TP
-.BI \-\-doh " port"
-DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port that
+.BI \-\-doh " port\fR|\fPunix"
+DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port, or
+with
+.B unix
+on a socket beside the daemon's
+.RI ( daemon\-socket .rt/ name .doh.sock,
+mode 0660), shard 0's alone, which takes no port at all. Either way, it
 answers
 .B GET /dns\-query?dns=
 (the query in base64url, unpadded) and
@@ -15946,7 +15962,9 @@ HTTP/3, so
 .BI https:// name /dns\-query
 is the resolver's address for browsers and phones. The client is the address
 the entrance forwards in X\-Forwarded\-For, taken only from a connection of
-this machine; one
+this machine (127.0.0.1, ::1 or the socket); a request to
+.BI /dns\-query/ id
+names a device of the policy (see A resolver's policy); one
 .B \-\-recursion
 does not name is answered 403. A request that is not one is answered 400, 405,
 413 or 415, another path 404. Requires
@@ -16166,6 +16184,138 @@ inside address, and everyone else the zone's own.
 .BI "hosts " file
 Every line of a hosts file as A and AAAA records, relative to the policy's
 directory unless absolute.
+.TP
+.BI "allow " name " \fR[\fPgroup=" g "\fR] [\fPuntil=" time \fR]
+.TQ
+.BI "deny " name " \fR[\fPgroup=" g "\fR] [\fPuntil=" time \fR]
+The name and every name below it never blocked, or always blocked, for the
+group's clients or, without
+.BR group= ,
+for every client, until the unix time
+.B until=
+gives or for ever. Of the lines that hold a question, the longest name decides,
+.B allow
+when both name it; either decides before the lists. A denied name is answered
+as a listed one, with Extended DNS Error 15 naming the line.
+.TP
+.BI "rewrite " "name address\fR|\fPtarget" " \fR[\fPgroup=" g \fR]
+The name, or with
+.B *.
+every name below it, answered with the address (A or AAAA, the other type
+NODATA, no PTR of its own), or as an alias of
+.IR target :
+a CNAME to it, then the target's records as the resolver finds them. With
+.BR group= ,
+for the group's clients alone.
+.TP
+.BI "pause \fR[\fPgroup=" g "\fR] [\fPuntil=" time \fR]
+Nothing blocked for the group, or for every client, until then or until the
+line goes; neither the lists nor a
+.B deny
+line.
+.TP
+.BI "device " "name id" " \fR[\fPgroup=" g \fR]
+A client that names
+.I id
+is this device, in its group whatever its address: a DoT client as the first
+label of the name it asks for (its SNI, as
+.IB id .dns.example
+under a certificate for
+.BR *.dns.example ),
+a DoH client as the last segment of its path
+.RB ( /dns\-query/ \fIid\fR).
+A device is answered from wherever it asks, inside
+.B \-\-recursion
+or not, which is what gives a phone its own resolver on every network; anyone
+else from outside it is refused. Ids are compared in a time that says nothing
+of how much of one matched; one that leaked lets its holder use the device's
+filter, and read nothing. The device's name is in its query log lines as
+.BR device= .
+.SS A resolver's verbs
+\fIdns\fB verb\fR ... for a runtime with
+.B \-\-recursion
+or
+.BR \-\-forward ;
+an authoritative runtime alone refuses them. The cache and the tops are each
+shard's, so every shard is asked and the answers summed; what lives in the
+resolver's files (the logs of every shard, the lists, the policy) is shard 0's
+to read and change. The policy is edited a line at a time and in force at once,
+each edit checked as the whole file before it is written; comments and other
+lines stay as they were.
+.TP
+.BI "lookup " name " \fR[\fItype\fR] [\fB\-\-client\fR \fIaddress\fR] [\fB\-\-trace\fR]"
+What a client (this machine unless
+.B \-\-client
+says) is answered for the name and why: resolved, from the cache, answered here,
+blocked (with the list or policy line), refused; whether it was validated, how
+long it took, any Extended DNS Error, and the records. A client
+.B \-\-recursion
+does not admit is said to be refused.
+.B \-\-trace
+names each server asked while it was resolved.
+.TP
+.BI "flush \fR[\fI" name \fR]
+The name, every type of it, or the whole cache emptied on every shard.
+.TP
+.BI "top \fR[\fB\-\-clients\fR] [\fB\-\-blocked\fR] [\fB\-\-count\fR \fIn\fR] [\fB\-\-since\fR \fIduration\fR]"
+The names asked most since the runtime started, the blocked or the clients,
+ten unless
+.B \-\-count
+says, each with its count;
+.B \-\-since
+counts from the query log instead.
+.TP
+.BI "lists \fR[\fB\-\-update\fR]"
+Each list with its kind, its rules, what it skipped, when it was compiled, and
+for a URL when it was last fetched and how;
+.B \-\-update
+fetches every URL now and answers once the lists are compiled again.
+.TP
+.BI "log \fR[\fB\-\-follow\fR] [\fB\-\-client\fR \fIaddress\fR] [\fB\-\-blocked\fR] [\fB\-\-name\fR \fIglob\fR] [\fB\-\-since\fR \fIduration\fR] [\fB\-\-limit\fR \fIn\fR]"
+The query log of every shard in time order, the last 100 lines of the last hour
+unless
+.B \-\-limit
+and
+.B \-\-since
+say;
+.B \-\-follow
+prints them, then every second what came after.
+.TP
+.BI "block \fR[\fI" name " \fR[\fB\-\-for\fR \fIduration\fR] [\fB\-\-group\fR \fIg\fR]]"
+.TQ
+.BI "allow \fR[\fI" name " \fR[\fB\-\-for\fR \fIduration\fR] [\fB\-\-group\fR \fIg\fR]]"
+A
+.B deny
+or
+.B allow
+line for the name, replacing one for the same name and group; with
+.B \-\-remove
+.IR name ,
+that line taken away. Alone, the lines there are, with the time left on each.
+.TP
+.BI "pause \fR[\fB\-\-for\fR \fIduration\fR] [\fB\-\-group\fR \fIg\fR] | pause off \fR[\fB\-\-group\fR \fIg\fR]"
+Blocking paused, for a while or until
+.BR off .
+.TP
+.BI "group add" "|" "set " "name key" = "value ... | group del " "name | group list"
+A group made or its settings changed
+.RB ( log= ,
+.BR block\-answer= ),
+or taken away once no line names it.
+.TP
+.BI "client set " "address\fR|\fPblock group" " | client del " "address\fR|\fPblock" " | client list"
+.TP
+.BI "record add " "name type value" " \fR[\fB\-\-ttl\fR \fIs\fR] [\fB\-\-clients\fR \fIlist\fR] | record del " "name \fR[\fItype \fR[\fIvalue\fR]] | record list"
+.TP
+.BI "device add " name " \fR[\fB\-\-group\fR \fIg\fR] | device del " "name" " | device show " name " | device list"
+A device given an id of 128 random bits, as 26 letters and digits, and shown
+with the name its DoT client asks for and its DoH URL under the runtime's
+first
+.BR \-\-domain ,
+and the URL as a QR code in the terminal (light modules drawn, for a dark
+background).
+.B show
+says it again.
 .SS Names runtimes are reached by
 Whenever the names of its runtimes change, the daemon writes them into
 .IR state\-dir /.dns/names .
@@ -26496,6 +26646,13 @@ A test aid that names the servers a dns runtime's resolver starts from instead
 of the root servers: addresses with an optional :port, comma-separated, so a
 test can build a namespace of its own from dns runtimes.
 Default: the root servers' own addresses (see Resolving).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_LIST_REFRESH
+A test aid: how many seconds a dns runtime keeps a list it fetched from a URL
+before it asks for it again. Default: 86400 (see
+.BR \-\-blocklist ).
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

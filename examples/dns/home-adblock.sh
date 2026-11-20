@@ -12,20 +12,18 @@
 #   https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt
 #   https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
 #   https://big.oisd.nl/domainswild
-# They are files to the runtime: fetch one with curl and point --blocklist at it.
+# A URL is fetched by the runtime and asked for again every day with its ETag;
+# a file is read again whenever it changes.
 #
 # USAGE:
-#   ./home-adblock.sh [list-file]
+#   ./home-adblock.sh [list-file-or-url]
 #
 # =============================================================================
 
 set -e
 
-LIST="${1:-/etc/socketley/lists/ads.txt}"
-if [ ! -f "$LIST" ]; then
-    mkdir -p "$(dirname "$LIST")"
-    curl -fsSL https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt -o "$LIST"
-fi
+LIST="${1:-https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt}"
+mkdir -p /etc/socketley/lists
 # Names that a list blocks and that this household needs anyway.
 ALLOW=/etc/socketley/lists/allow.txt
 [ -f "$ALLOW" ] || printf '# one name a line, never blocked\n' > "$ALLOW"
@@ -36,3 +34,12 @@ echo "Asking it:"
 dig @127.0.0.1 +short example.org
 dig @127.0.0.1 doubleclick.net | grep -E 'status|EDE' || true
 socketley stats home | grep -E '^(resolver_queries|cache_hits|blocked|validated_secure|list_rules):'
+
+# What a device of the LAN is answered and why, the lists, the names asked most.
+socketley home lookup doubleclick.net --client 192.168.1.20
+socketley home lists
+socketley home top --blocked
+
+# A name a list blocks that this household needs, and a break from blocking.
+socketley home allow login.microsoftonline.com
+socketley home pause --for 10m

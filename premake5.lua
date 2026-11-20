@@ -2018,7 +2018,7 @@ project "fuzz_dns_resolver"
         "socketley/shared/dns/wire.cpp", "socketley/shared/dns/message.cpp", "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
         "socketley/shared/dns/filter.cpp", "socketley/shared/dns/resolver.cpp",
         "socketley/shared/dns/resolver_validate.cpp", "socketley/shared/dns/validator.cpp",
-        "socketley/shared/dns/canonical.cpp"
+        "socketley/shared/dns/canonical.cpp", "socketley/shared/dns/policy.cpp", "socketley/shared/dns/text.cpp"
     }
     links { "crypto" }
 
@@ -3860,9 +3860,11 @@ project "test_dns_core"
         "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
         "socketley/shared/dns/filter.cpp",
         "socketley/shared/dns/policy.cpp",
+        "socketley/shared/dns/text.cpp",
         "socketley/shared/http/doh.cpp",
         "socketley/shared/util/base64.cpp"
     }
+    links(tls_libs())
 
     filter "configurations:Debug"
         defines { "DEBUG" }

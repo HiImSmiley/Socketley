@@ -39,6 +39,8 @@
 
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/net/endpoint.h"
+#include "../../shared/net/unix_listener.h"
+#include "../../shared/ipc/worker_protocol.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/ring_read.h"
@@ -302,7 +304,10 @@ public:
     {
         if (m_doh)
             m_doh->on_loop_turn();
+        if (m_role)
+            m_role->finish_jobs();
     }
+    resolve_role* role_mut() { return m_role.get(); }
 
 private:
     struct udp_ep
@@ -348,6 +353,8 @@ private:
         uint32_t resolving{0};
         // Inside tcp_answer, where an answer that came at once is appended and flushed with the rest.
         bool in_answer{false};
+        // The first label of the name a DoT client asked for, which may be a device's id (--policy).
+        std::string device;
         // DoT: the session, and whether its handshake is done. `out` then holds what TLS made of the answers, and
         // answers wait in `later` until tcp_flush encrypts them, so a record half sent is never written into.
         SSL* ssl{nullptr};
@@ -631,7 +638,8 @@ bool dns_run::start(std::string& why)
     }
     if (m_role)
         m_role->set_idle(tcp_idle_secs, m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : dot_idle_secs);
-    if (m_role && m_owner.get_doh_port())
+    // A unix socket is one listener, so shard 0 alone serves it; a port is every shard's.
+    if (m_role && (m_owner.get_doh_port() || (m_owner.get_doh_unix() && m_owner.get_shard_index() == 0)))
     {
         m_doh = std::make_unique<doh_server>(m_owner, m_loop, this, *m_role);
         if (!m_doh->start(m_owner.get_doh_port(), shards, why))
@@ -1329,6 +1337,12 @@ bool dns_run::tls_in(const std::shared_ptr<tcp_conn>& c, std::string_view raw, s
         if (r == 0)
             return true;   // its next flight goes out with the flush after this read
         c->handshaken = true;
+        if (const char* sni = tls_context::server_name(c->ssl))
+        {
+            const std::string_view name(sni);
+            if (const size_t dot = name.find('.'); dot != std::string_view::npos && dot > 0)
+                c->device = name.substr(0, dot);
+        }
     }
     char buf[16384];
     for (;;)
@@ -1388,19 +1402,20 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
         const auto* q = reinterpret_cast<const uint8_t*>(src.data()) + off + 2;
         off += 2 + len;
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
-        if (m_role && len >= header_len && !(q[2] & 0x80) && !own_name(q, len) && m_role->admits(c->peer))
+        if (m_role && len >= header_len && !(q[2] & 0x80) && !own_name(q, len) && m_role->admits(c->peer, c->device))
         {
             ++(c->ssl ? m_c.dot_queries : m_c.tcp_queries);
             size_t n = 0;
             const transport via = c->ssl ? transport::dot : transport::tcp;
-            const auto o = m_role->serve(q, len, c->peer, via, out + 2, max_message, n);
+            const auto o = m_role->serve(q, len, c->peer, via, out + 2, max_message, n, c->device);
             if (o == resolve_role::outcome::miss)
             {
                 // Answered when found, after whatever is found sooner.
                 ++c->resolving;
                 std::weak_ptr<tcp_conn> wc = c;
-                m_role->resolve(q, len, c->peer, via,
-                                [this, wc](const uint8_t* m, size_t mlen) { tcp_later(wc, m, mlen); });
+                m_role->resolve(
+                    q, len, c->peer, via, [this, wc](const uint8_t* m, size_t mlen) { tcp_later(wc, m, mlen); },
+                    c->device);
                 if (c->dead)
                     return 0;
                 continue;
@@ -2088,6 +2103,12 @@ std::string dns_instance::ds_records(std::string& why) const
     return out;
 }
 
+std::string dns_instance::doh_socket(std::string_view runtime_name)
+{
+    return socketley::unix_sock::companion_path(socketley_paths::resolve().socket_path.string(),
+                                                std::string(runtime_name) + ".doh");
+}
+
 std::vector<std::string> dns_instance::zone_paths() const
 {
     auto paths = socketley::dns::split_csv(m_zones);
@@ -2224,11 +2245,13 @@ std::string dns_instance::config_refusal() const
         return "dns: --tls secures --dot, DNS over TLS on a port of its own such as 853; port 53 never speaks TLS\n";
     if (m_dot_port && !get_tls())
         return "dns: --dot requires --tls, with --cert and --key or the certificate of its entrance (--proxy)\n";
-    if (m_doh_port && !resolves())
+    if (serves_doh() && !resolves())
         return "dns: --doh answers what it resolves, and without --recursion or --forward it resolves nothing\n";
+    if (m_doh_unix && doh_socket(get_name()).empty())
+        return "dns: --doh unix puts its socket beside the daemon's, and the daemon's socket path leaves no room for it\n";
     if (m_doh_port && (m_doh_port == effective_port() || m_doh_port == m_dot_port))
         return "dns: --doh needs a port of its own; " + std::to_string(m_doh_port) + " is taken by another of its own\n";
-    if (!get_domains().empty() && !m_doh_port)
+    if (!get_domains().empty() && !serves_doh())
         return "dns: --domain names what the entrance reaches over HTTP, and a dns runtime speaks it only with --doh\n";
     if (m_dot_port && m_dot_port == effective_port())
         return "dns: --dot needs a port of its own; " + std::to_string(m_dot_port) + " is the runtime's port\n";
@@ -2318,6 +2341,21 @@ void dns_instance::on_loop_turn()
     m_graveyard.reap();
     if (m_run)
         m_run->on_loop_turn();
+}
+
+bool dns_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call)
+{
+    auto* role = m_run ? m_run->role_mut() : nullptr;
+    if (role)
+        return role->run_verb(call, [this, ticket](std::string text) { answer_verb(ticket, text); });
+    // An authoritative runtime alone has none of a resolver's to say, and says why.
+    static constexpr std::string_view resolver_verbs[] = {"lookup", "flush", "top",   "lists",  "log",   "block",
+                                                          "allow",  "pause", "group", "client", "record", "device"};
+    if (std::find(std::begin(resolver_verbs), std::end(resolver_verbs), call.words[0]) == std::end(resolver_verbs))
+        return false;
+    answer_verb(ticket, "error: " + std::string(get_name()) +
+                            " resolves for nobody; edit it with --recursion or --forward to give it " + call.words[0]);
+    return true;
 }
 
 std::string dns_instance::stats_lines() const

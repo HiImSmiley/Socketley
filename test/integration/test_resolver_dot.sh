@@ -39,6 +39,7 @@ for c in dig kdig openssl python3; do
     command -v "$c" >/dev/null 2>&1 || { echo "  SKIP: $c is required"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 done
 ip addr add 127.0.0.50/32 dev lo 2>/dev/null
+ip addr add 127.0.0.4/32 dev lo 2>/dev/null
 
 daemon_isolate resolver_dot
 T="$SOCKETLEY_TMPD"
@@ -243,6 +244,31 @@ for _ in $(seq 1 20); do
     [ "${dq:-0}" -ge 20 ] && break; sleep 0.25
 done
 if [ "${dq:-0}" -ge 20 ]; then ok "and counted ($dq)"; else bad "and counted" "dot_queries ${dq:-none}"; fi
+
+# ── shards: tickets and devices ─────────────────────────────────────────────
+# A session resumed on whichever of four shards the port hands the next connection to, since every shard seals its
+# tickets with the keys of the runtime's region; and a device's id, the first label of the name the client asks for.
+printf '||ads.example.lab^\n' > "$T/ads.txt"
+printf 'group kids block-answer=nxdomain\ndevice tablet k7m2q9x4w8r3t6y5u1i0o2p4a6 group=kids\n' > "$T/dev.policy"
+"$BIN" create dns fours -p 53 --bind 127.0.0.4 --recursion 10.99.0.0/16 --dot 853 --tls --cert "$T/rs.pem" --key "$T/rs.key" \
+    --shards 4 --blocklist "$T/ads.txt" --policy "$T/dev.policy" -s >/dev/null 2>&1
+RS="$RS fours"
+lab_wait 127.0.0.4 853 tcp || { echo "  FATAL: fours' DoT never bound"; exit 2; }
+sleep 1.5
+sess() { sleep 0.6 | timeout 10 openssl s_client -connect 127.0.0.4:853 -CAfile "$T/ca.pem" -alpn dot -tls1_3 "$@" 2>&1; }
+sess -sess_out "$T/s.pem" >/dev/null
+reused=0
+for _ in $(seq 1 12); do sess -sess_in "$T/s.pem" | grep -q '^Reused, TLSv1.3' && reused=$((reused + 1)); done
+expect "a session resumed on every connection over four shards" "$reused" 12
+sni() { kdig +tls +tls-ca="$T/ca.pem" +tls-hostname=resolver.lab "$@" +time=5 +retry=0 @127.0.0.4 -p 853 ads.example.lab A; }
+# This machine is outside --recursion here: a device is answered from wherever it asks, and nobody else.
+has "a client naming a device's id in SNI is the device, in its group" \
+    "$(sni +tls-sni=k7m2q9x4w8r3t6y5u1i0o2p4a6.resolver.lab)" "NXDOMAIN"
+expect "admitted from an address --recursion does not name" \
+    "$(kdig +tls +tls-ca="$T/ca.pem" +tls-hostname=resolver.lab +tls-sni=k7m2q9x4w8r3t6y5u1i0o2p4a6.resolver.lab \
+        +time=5 +retry=0 @127.0.0.4 -p 853 www.example.lab A +short)" "198.18.0.1"
+has "one naming no device is refused" "$(sni +tls-sni=resolver.lab)" "REFUSED"
+has "nor one naming another id" "$(sni +tls-sni=k7m2q9x4w8r3t6y5u1i0o2p4a7.resolver.lab)" "REFUSED"
 
 # ── the entrance's certificate ──────────────────────────────────────────────
 "$BIN" create proxy front -p 8443 --bind 127.0.0.1 -s >/dev/null 2>&1

@@ -62,7 +62,9 @@ doh_server::~doh_server() = default;
 bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
 {
     // Loopback alone: the entrance reaches it there, and only a client of this machine may speak to it unencrypted.
-    if (!m_http.listen_tcp(htonl(INADDR_LOOPBACK), port, shards > 1, why))
+    const bool ok = port ? m_http.listen_tcp(htonl(INADDR_LOOPBACK), port, shards > 1, why)
+                         : m_http.listen_unix(dns_instance::doh_socket(m_owner.get_name()), why);
+    if (!ok)
     {
         why = "--doh: " + why;
         return false;
@@ -170,12 +172,16 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         }
         (method == "GET" ? m_c.get : m_c.post) += 1;
         // The client is the one the entrance saw, when it is the entrance that asks: 127.0.0.1 or ::1, and not the
-        // rest of 127/8, from which a tunnel hands its visitors on.
+        // rest of 127/8, from which a tunnel hands its visitors on, or the socket of --doh unix, which is this user's.
         sockaddr_storage client = c->peer;
-        if (!xff.empty() && is_entrance_hop(c->peer))
+        if (!xff.empty() && (c->peer.ss_family == AF_UNIX || is_entrance_hop(c->peer)))
             if (sockaddr_storage f; forwarded_client(xff, f))
                 client = f;
-        if (!m_role.admits(client))
+        // /dns-query/<id> names a device of the policy.
+        const std::string device(v.path.size() > socketley::http::doh::path.size() + 1
+                                     ? v.path.substr(socketley::http::doh::path.size() + 1)
+                                     : std::string_view{});
+        if (!m_role.admits(client, device))
         {
             ++m_c.forbidden;
             respond(*c, 403, "text/plain", "this resolver does not answer this client\n");
@@ -185,7 +191,7 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         std::string out(max_message, '\0');
         size_t n = 0;
         const auto o = m_role.serve(q, msg.size(), client, transport::doh, reinterpret_cast<uint8_t*>(out.data()),
-                                    out.size(), n);
+                                    out.size(), n, device);
         if (o == resolve_role::outcome::answered && n > 0)
         {
             out.resize(n);
@@ -214,7 +220,7 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
             cc->waiting = false;
             if (!cc->in_serve)
                 m_http.resume(cc);
-        });
+        }, device);
         if (c->waiting)
             return;
     }

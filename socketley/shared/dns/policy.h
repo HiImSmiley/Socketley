@@ -6,6 +6,15 @@
 //   client <address or block> <group>          the longest block that holds a client names its group
 //   record <name> <type> <value> [ttl=<seconds>] [clients=<group|local|lan|block>,...]
 //   hosts <file>                               every line of a hosts file, a record for each name
+//   allow <name> [group=<g>] [until=<unix s>]  the name and every name below it never blocked
+//   deny <name> [group=<g>] [until=<unix s>]   ... always blocked
+//   rewrite <name> <address or name> [group=<g>] answered with the address, or as an alias of the name
+//   pause [group=<g>] [until=<unix s>]         nothing blocked for the group, or for everyone
+//   device <name> <id> [group=<g>]             a client that names the id (DoT's SNI, DoH's path) is this device
+//
+// Of allow and deny the longest name that holds the question decides, allow when both name it; a line past its
+// until= is no longer in force. A device's id is the first label of the name a DoT client asks for and the path's
+// last segment of a DoH one (/dns-query/<id>), and puts it in its group whatever its address.
 //
 // A record's name may start with "*." for every name below it; A and AAAA records give their PTR too. A record with
 // clients= is answered only to those (a view, for split horizon); a name the policy holds is answered from it alone,
@@ -43,6 +52,32 @@ struct policy_view
     std::vector<size_t> groups;
 };
 
+// An allow or deny line.
+struct policy_rule
+{
+    std::string name;           // lower case wire form
+    bool allow{false};
+    long group{-1};             // -1 for every client
+    int64_t until{0};           // unix seconds, 0 for ever
+    int line{0};
+};
+
+struct policy_rewrite
+{
+    std::string name;           // lower case wire form, without the "*." of a wildcard
+    bool wildcard{false};
+    std::string target;         // wire form of the alias, empty when it is an address
+    long group{-1};
+    int line{0};
+};
+
+struct policy_device
+{
+    std::string name;
+    std::string id;
+    size_t group{0};
+};
+
 struct policy_record
 {
     std::string owner;          // lower case wire form, without the "*." of a wildcard
@@ -68,6 +103,18 @@ public:
     size_t groups() const { return m_groups.size(); }
     size_t records() const { return m_records.size(); }
 
+    // What allow and deny say of `qname` for a client of `group` at `now_s`: the deciding line, or nullptr.
+    const policy_rule* rule_for(std::string_view qname, size_t group, int64_t now_s) const;
+    // Whether blocking is paused for `group` at `now_s`.
+    bool paused(size_t group, int64_t now_s) const;
+    // The rewrite of `qname` for `group`, or nullptr; an address rewrite is held as records and is not one of these.
+    const policy_rewrite* rewrite_for(std::string_view qname, size_t group) const;
+    // The device whose id is `id`, compared in constant time; nullptr for none.
+    const policy_device* device(std::string_view id) const;
+    size_t devices() const { return m_devices.size(); }
+    const std::vector<policy_device>& device_list() const { return m_devices; }
+    size_t rules() const { return m_rules.size() + m_rewrites.size() + m_pauses.size(); }
+
     // The records for `qname` (lower case wire form) of `qtype` a client of `group` is given, a CNAME for any type;
     // `held` says whether the policy answers the name at all for that client, so a type it lacks is NODATA.
     void find(std::string_view qname, uint16_t qtype, size_t group, const sockaddr_storage& client,
@@ -81,6 +128,10 @@ private:
     std::vector<policy_group> m_groups{policy_group{"default", log_level::full, {}}};
     std::vector<std::pair<ip_block, size_t>> m_clients;
     std::vector<policy_record> m_records;
+    std::vector<policy_rule> m_rules;
+    std::vector<policy_rewrite> m_rewrites;
+    std::vector<std::pair<long, int64_t>> m_pauses;   // group (-1 every one), until
+    std::vector<policy_device> m_devices;
 };
 
 }   // namespace socketley::dns

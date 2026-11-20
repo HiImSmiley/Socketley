@@ -32,6 +32,7 @@ ok()  { TOTAL=$((TOTAL+1)); PASS=$((PASS+1)); echo "  PASS: $1"; }
 bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', want '$3'"; fi; }
 has() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "'$3' not in: $2" ;; esac; }
+lacks() { case "$2" in *"$3"*) bad "$1" "'$3' in: $2" ;; *) ok "$1" ;; esac; }
 
 echo "=== Integration: DNS over HTTPS ==="
 for c in curl kdig openssl python3; do
@@ -282,6 +283,47 @@ done
 get=$(awk -F: '$1=="doh_get"{print $2}' <<<"$st"); post=$(awk -F: '$1=="doh_post"{print $2}' <<<"$st")
 if [ "${get:-0}" -ge 3 ] && [ "${post:-0}" -ge 10 ]; then ok "and counted, GET $get and POST $post"; else
     bad "and counted" "doh_get ${get:-none} doh_post ${post:-none}"; fi
+
+# ── --doh unix ──────────────────────────────────────────────────────────────
+# DoH on a socket beside the daemon's, shard 0's alone, which the entrance routes to as unix:<path>; the socket's
+# peer is a process of this machine, and the client the entrance names in X-Forwarded-For is believed from it.
+"$BIN" create dns uhome -p 53 --bind 127.0.0.6 --recursion local --doh unix --domain udoh.home.lab --shards 2 -s \
+    >/dev/null 2>&1
+RS="$RS uhome"
+sock=""
+for _ in $(seq 1 100); do
+    sock=$(find "$(dirname "$SOCKETLEY_SOCKET")" -name 'uhome.doh.sock' 2>/dev/null | head -1)
+    [ -S "$sock" ] && break; sleep 0.1
+done
+if [ -S "$sock" ]; then ok "--doh unix: a socket beside the daemon's"; else bad "--doh unix: a socket beside the daemon's" "none"; fi
+expect "made this user's alone" "$(stat -c %a "$sock" 2>/dev/null)" 660
+expect "and no port of loopback taken" "$(ss -ltnp 2>/dev/null | grep -c 'uhome')" 0
+code=$(curl -s --max-time 10 --unix-socket "$sock" -o "$T/u.bin" -w '%{http_code}' "http://x/dns-query?dns=$b64")
+read -r rc addr _ <<<"$(answer "$T/u.bin")"
+expect "answered on it" "$code $rc $addr" "200 0 198.18.0.1"
+expect "a forwarded client named from it is believed, and refused if --recursion lacks it" \
+    "$(curl -s --max-time 10 --unix-socket "$sock" -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.9.0.1' "http://x/dns-query?dns=$b64")" 403
+route=""
+for _ in $(seq 1 100); do
+    route=$(find "$HOME" -name 'routes-*' -exec cat {} + 2>/dev/null | grep '^route udoh.home.lab ')
+    [ -n "$route" ] && break; sleep 0.1
+done
+expect "the entrance routes its --domain to the socket" "$route" "route udoh.home.lab unix:$sock"
+code=""
+for _ in $(seq 1 100); do
+    code=$(via --http2 --resolve "udoh.home.lab:$GATE:127.0.0.1" -o "$T/u.bin" -w '%{http_code}' \
+        "https://udoh.home.lab:$GATE/dns-query?dns=$b64")
+    [ "$code" = 200 ] && break; sleep 0.1
+done
+read -r rc addr _ <<<"$(answer "$T/u.bin")"
+expect "curl through the entrance to the socket" "$code $rc $addr" "200 0 198.18.0.1"
+expect "curl --doh-url through it" \
+    "$(curl -s --max-time 10 --cacert "$T/ca.pem" --resolve "udoh.home.lab:$GATE:127.0.0.1" \
+        --doh-url "https://udoh.home.lab:$GATE/dns-query" "http://www.example.lab:8080/")" "fetched through DoH"
+"$BIN" edit uhome --doh 18054 --restart >/dev/null 2>&1
+if lab_wait 127.0.0.1 18054 tcp && [ ! -S "$sock" ]; then ok "edited to a port, the socket goes"; else
+    bad "edited to a port, the socket goes" "$(ls -l "$sock" 2>&1)"; fi
+lacks "and is no longer kept as unix" "$("$BIN" show uhome)" '"doh_unix"'
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

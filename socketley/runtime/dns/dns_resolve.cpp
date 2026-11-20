@@ -2,6 +2,7 @@
 #include "dns_instance.h"
 
 #include "../../shared/dns/special_use.h"
+#include "../../shared/dns/text.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/ipc/memfd_region.h"
 #include "../../shared/net/dns_client.h"
@@ -17,6 +18,9 @@
 #include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/util/wall_clock.h"
+#include "../../shared/util/hex.h"
+#include "../../shared/crypto/jws.h"
+#include "../../shared/http/https_client.h"
 #include "../../shared/persist/paths.h"
 
 #include <filesystem>
@@ -107,6 +111,9 @@ const char* transport_name(transport t)
 
 bool recursion_access::admits(const sockaddr_storage& peer) const
 {
+    // A unix socket's peer is a process of this machine, which only this user's may reach.
+    if (peer.ss_family == AF_UNIX)
+        return local || lan;
     if (local && is_loopback(peer))
         return true;
     if (lan)
@@ -305,6 +312,9 @@ resolve_role::~resolve_role()
     m_resolver.reset();
     if (m_build && m_build->th.joinable())
         m_build->th.join();
+    for (auto& j : m_jobs)
+        if (j->th.joinable())
+            j->th.join();
     if (m_snap_writer.joinable())
         m_snap_writer.join();
     if (m_cache_base)
@@ -738,42 +748,81 @@ void resolve_role::load_lists()
         m_filter = filter_view{};
         m_image.clear();
         m_list_names.clear();
+        m_list_state.clear();
+        m_fetches.clear();
+        for (auto& w : std::exchange(m_lists_waiters, {}))
+            w({});
         if (!m_lists_image.empty())
             ::unlink(m_lists_image.c_str());
         return;
     }
     std::vector<std::pair<std::string, bool>> sources;
+    std::vector<std::string> names;
     for (std::string_view rest = blocks; !rest.empty();)
         if (const std::string_view item = trim(take_item(rest)); !item.empty())
             sources.emplace_back(std::string(item), false);
     for (std::string_view rest = allows; !rest.empty();)
         if (const std::string_view item = trim(take_item(rest)); !item.empty())
             sources.emplace_back(std::string(item), true);
-    for (const auto& [src, allow] : sources)
+    // A list from a URL is read from the copy fetch_lists() keeps of it.
+    std::vector<list_fetch> fetches;
+    for (auto& [src, allow] : sources)
     {
+        names.push_back(src);
+        if (src.starts_with("http://") || src.starts_with("https://"))
+        {
+            list_fetch f;
+            f.url = src;
+            f.path = list_path(src);
+            for (const auto& old : m_fetches)
+                if (old.url == src)
+                    f = old;
+            if (f.next_ms == 0)
+            {
+                // Fetched again a day after the last time it was asked, whatever this run's age.
+                const list_stamp asked = stamp_of(f.path + ".etag");
+                f.next_ms = asked.size < 0 ? 1 : asked.mtime_ns / 1000000 + list_refresh_ms();
+            }
+            src = f.path;
+            fetches.push_back(std::move(f));
+        }
         m_list_sources.push_back(src);
         m_list_stamps.push_back(stamp_of(src));
     }
+    m_fetches = std::move(fetches);
     m_build = std::make_unique<list_build>();
     list_build* b = m_build.get();
-    b->names = m_list_sources;
+    b->names = names;
     b->flags = m_lists_from;
     if (std::max<uint32_t>(m_owner.get_shards(), 1) > 1)
         b->file = m_lists_image;
     // Read and compiled off the loop: a million rules take a second, which no query should wait for.
+    for (size_t i = 0; i < sources.size(); ++i)
+        sources[i].first = m_list_sources[i];
     b->th = std::thread([b, sources] {
         filter_builder fb;
+        b->states.resize(sources.size());
         for (size_t i = 0; i < sources.size(); ++i)
         {
             std::string text;
-            if (!socketley::read_file(sources[i].first, text, socketley::read_options{false, size_t(256) << 20, false}))
+            list_state& st = b->states[i];
+            const std::string& file = sources[i].first;
+            if (!socketley::read_file(file, text, socketley::read_options{false, size_t(256) << 20, false}))
             {
-                b->why += sources[i].first + " could not be read; ";
+                st.why = b->names[i] != file ? "not fetched yet" : "could not be read";
+                if (b->names[i] == file)
+                    b->why += file + " could not be read; ";
                 continue;
             }
             filter_builder::counts c;
             if (!fb.add_list(static_cast<uint16_t>(i), text, sources[i].second, c))
-                b->why += sources[i].first + " holds more rules than a resolver takes; ";
+            {
+                st.why = "more rules than a resolver takes";
+                b->why += b->names[i] + " holds more rules than a resolver takes; ";
+            }
+            st.rules = c.rules;
+            st.unsupported = c.unsupported;
+            st.invalid = c.invalid;
         }
         b->image = fb.build();
         b->rules = fb.size();
@@ -846,8 +895,110 @@ bool resolve_role::log_key(int64_t day)
     return true;
 }
 
+std::string resolve_role::list_path(const std::string& source) const
+{
+    const std::string d = jws::sha256(source);
+    return resolver_dir() + "/lists/" + hex_encode(d.data(), 8) + ".list";
+}
+
+int64_t resolve_role::list_refresh_ms()
+{
+    return settings::number<int64_t>("SOCKETLEY_DNS_LIST_REFRESH").value_or(86400) * 1000;
+}
+
+void resolve_role::fetch_lists(bool now)
+{
+    if (!m_lists_leader || m_fetch_busy || m_fetches.empty())
+        return;
+    const int64_t t = wall::now_ms();
+    struct item
+    {
+        size_t at;
+        std::string url, path, status;
+        bool ok{false};
+    };
+    auto items = std::make_shared<std::vector<item>>();
+    for (size_t i = 0; i < m_fetches.size(); ++i)
+        if (now || m_fetches[i].next_ms <= t)
+            items->push_back({i, m_fetches[i].url, m_fetches[i].path, {}, false});
+    if (items->empty())
+        return;
+    m_fetch_busy = true;
+    // Off the loop, with the client the ACME and webhook calls use: a list is a few megabytes once a day, and the
+    // copy it leaves is what the compile, on a thread of its own as well, reads.
+    off_loop(
+        [items](bool&) {
+            std::error_code ec;
+            for (item& it : *items)
+            {
+                std::filesystem::create_directories(std::filesystem::path(it.path).parent_path(), ec);
+                https_client::client c;
+                std::string err, etag;
+                if (!c.init(err))
+                {
+                    it.status = "error: " + err;
+                    continue;
+                }
+                std::vector<std::pair<std::string, std::string>> headers;
+                if (socketley::read_file(it.path + ".etag", etag, socketley::read_options{true, 1024, true}) &&
+                    !etag.empty() && std::filesystem::exists(it.path, ec))
+                    headers.emplace_back("If-None-Match", etag);
+                https_client::reply r;
+                const std::string when = std::to_string(wall::now_sec());
+                if (!c.request("GET", it.url, {}, {}, r, err, 120, size_t(256) << 20, headers))
+                {
+                    it.status = "error: " + err;
+                    continue;
+                }
+                if (r.status == 304)
+                {
+                    it.ok = true;
+                    it.status = "not modified";
+                }
+                else if (r.status == 200)
+                {
+                    if (!socketley::replace_file(it.path, r.body, socketley::durability::data, &err))
+                    {
+                        it.status = "error: " + err;
+                        continue;
+                    }
+                    it.ok = true;
+                    it.status = "fetched, " + std::to_string(r.body.size()) + " bytes";
+                    etag = r.header("etag");
+                }
+                else
+                {
+                    it.status = "error: HTTP " + std::to_string(r.status);
+                    continue;
+                }
+                // Written each time it is asked, so its time says when the list was last asked for.
+                if (!socketley::replace_file(it.path + ".etag", etag, socketley::durability::none)) {}
+            }
+            return std::string();
+        },
+        [this, items, t](std::string) {
+            m_fetch_busy = false;
+            const int64_t every = list_refresh_ms();
+            for (const item& it : *items)
+            {
+                if (it.at >= m_fetches.size() || m_fetches[it.at].url != it.url)
+                    continue;
+                list_fetch& f = m_fetches[it.at];
+                f.status = it.status;
+                f.asked_ms = wall::now_ms();
+                // A source that failed is asked again within the hour, sooner if the period is shorter.
+                f.next_ms = t + (it.ok ? every : std::min<int64_t>(every, 3600 * 1000));
+                if (!it.ok)
+                    LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + it.url + ": " + it.status).c_str());
+            }
+        });
+}
+
 void resolve_role::tick()
 {
+    finish_jobs();
+    if (m_lists_leader)
+        fetch_lists(false);
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
         load_policy();
     flush_log();
@@ -866,14 +1017,21 @@ void resolve_role::tick()
             if (!m_filter.attach(m_image)) {}   // the same bytes that just read back
             m_list_names = std::move(m_build->names);
             ++m_c.list_compiles;
+            m_list_state = std::move(m_build->states);
+            for (auto& st : m_list_state)
+                st.compiled_ms = wall::now_ms();
             LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(m_filter.rules()) +
                       " rules from " + std::to_string(m_list_names.size()) + " lists").c_str());
         }
         else if (!m_build->image.empty())
             LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the lists' image did not read back").c_str());
+        else
+            m_list_state = std::move(m_build->states);
         m_build.reset();
+        for (auto& w : std::exchange(m_lists_waiters, {}))
+            w(lists_text());
     }
-    else if (m_lists_leader && !m_build && lists_changed())
+    else if (m_lists_leader && !m_build && !m_fetch_busy && lists_changed())
         load_lists();
     if (!m_lists_leader)
         follow_lists();
@@ -1012,16 +1170,6 @@ size_t resolve_role::local_answer(const query_view& q, const uint8_t* query, uin
     return finish_answer(q, out, n, cap, tcp, ede_code, ede_text);
 }
 
-size_t resolve_role::blocked_answer(const query_view& q, const uint8_t* query, const filter_view::verdict& v,
-                                    uint8_t* out, size_t cap, bool tcp) const
-{
-    char why[160];
-    const std::string list = v.list < m_list_names.size() ? m_list_names[v.list] : std::string("a list");
-    const int len = std::snprintf(why, sizeof why, "blocked by %s line %u", list.c_str(), v.line);
-    const std::string_view text(why, len > 0 ? std::min<size_t>(static_cast<size_t>(len), sizeof why - 1) : 0);
-    return block_with(q, query, text, out, cap, tcp);
-}
-
 size_t resolve_role::policy_answer(const query_view& q, const uint8_t* query,
                                    const std::vector<const policy_record*>& recs, uint8_t* out, size_t cap,
                                    bool tcp) const
@@ -1117,14 +1265,67 @@ void resolve_role::prefetch(const query_view& q)
     arm_timer();
 }
 
+void resolve_role::set_client(const sockaddr_storage& peer, std::string_view device)
+{
+    m_device = device.empty() ? nullptr : m_policy.device(device);
+    m_group = m_device ? m_device->group : m_policy.group_of(peer);
+}
+
+bool resolve_role::blocked(std::string_view name, char (&why)[160]) const
+{
+    const int64_t now_s = wall::now_sec();
+    if (m_policy.rules() && m_policy.paused(m_group, now_s))
+        return false;
+    if (const policy_rule* r = m_policy.rules() ? m_policy.rule_for(name, m_group, now_s) : nullptr)
+    {
+        if (r->allow)
+            return false;
+        std::snprintf(why, sizeof why, "blocked by the policy, line %d", r->line);
+        return true;
+    }
+    if (!m_filter.attached())
+        return false;
+    const filter_view::verdict fv = m_filter.check(name);
+    if (fv.what != filter_view::verdict_kind::blocked)
+        return false;
+    const std::string list = fv.list < m_list_names.size() ? m_list_names[fv.list] : std::string("a list");
+    std::snprintf(why, sizeof why, "blocked by %s line %u", list.c_str(), fv.line);
+    return true;
+}
+
+size_t resolve_role::compose_rewrite(const query_view& q, const uint8_t* query, std::string_view target,
+                                     const resolution& r, uint8_t* out, size_t cap, bool tcp) const
+{
+    std::memcpy(out, query, q.question_end);
+    // Made here, so never validated, whatever the target's answer was.
+    finish_header(q, out, r.rcode, false);
+    size_t n = q.question_end;
+    wr16(out + 6, 0);
+    wr16(out + 8, 0);
+    if (n + 12 + target.size() + r.sections.size() > cap)
+        return finish_answer(q, out, n, cap, tcp, ede::none, {});
+    wr16(out + n, 0xC00C);
+    wr16(out + n + 2, type::CNAME);
+    wr16(out + n + 4, rclass::IN);
+    wr32(out + n + 6, local_ttl);
+    wr16(out + n + 10, static_cast<uint16_t>(target.size()));
+    std::memcpy(out + n + 12, target.data(), target.size());
+    n += 12 + target.size();
+    std::memcpy(out + n, r.sections.data(), r.sections.size());
+    n += r.sections.size();
+    wr16(out + 6, static_cast<uint16_t>(r.an + 1));
+    wr16(out + 8, r.ns);
+    return finish_answer(q, out, n, cap, tcp, ede::none, {});
+}
+
 resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, const sockaddr_storage& peer,
-                                          transport via, uint8_t* out, size_t cap, size_t& n)
+                                          transport via, uint8_t* out, size_t cap, size_t& n, std::string_view device)
 {
     query_view q;
     m_how = "-";
     m_via = via;
     m_to = &peer;
-    m_group = m_policy.group_of(peer);
+    set_client(peer, device);
     outcome o = serve_now(query, len, peer, is_stream(via), out, cap, n, q);
 #ifndef SOCKETLEY_NO_LUA
     if (o == outcome::answered && m_owner.lua() && std::string_view(m_how) != "script")
@@ -1141,7 +1342,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
 void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, transport via, uint8_t rc, const char* how,
                             int64_t ms)
 {
-    const log_level level = m_policy.group(m_policy.group_of(peer)).log;
+    const log_level level = m_policy.group(m_group < m_policy.groups() ? m_group : 0).log;
     if (level == log_level::none)
         return;
     char client[INET6_ADDRSTRLEN] = "unix";
@@ -1182,9 +1383,10 @@ void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, t
         name[at++] = '.';
     name[at] = 0;
     char line[1400];
-    const int len = std::snprintf(line, sizeof line, "client=%s proto=%s q=%s t=%u rc=%s st=%s ms=%lld", client,
-                                  transport_name(via), name, q.qtype, rcodes[rc & 15], how,
-                                  static_cast<long long>(ms));
+    int len = std::snprintf(line, sizeof line, "client=%s proto=%s q=%s t=%u rc=%s st=%s ms=%lld", client,
+                            transport_name(via), name, q.qtype, rcodes[rc & 15], how, static_cast<long long>(ms));
+    if (m_device && len > 0 && static_cast<size_t>(len) < sizeof line)
+        len += std::snprintf(line + len, sizeof line - static_cast<size_t>(len), " device=%.64s", m_device->name.c_str());
     if (len > 0)
         m_log->add(wall::now_ms_coarse(), std::string_view(line, std::min<size_t>(static_cast<size_t>(len), sizeof line - 1)));
     if (m_log && m_log->counted().lines % 512 == 0)
@@ -1273,6 +1475,10 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         }
     }
     m_top_names.add(q.name());
+    if (peer.ss_family == AF_INET)
+        m_top_clients.add({reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr), 4});
+    else if (peer.ss_family == AF_INET6)
+        m_top_clients.add({reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr), 16});
 
     // Names answered here and never asked about.
     m_how = "local";
@@ -1306,24 +1512,26 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         case special_name::none:
             break;
     }
-    if (m_filter.attached())
+    // Mozilla's signal that this network filters, so Firefox does not turn DNS over HTTPS on by itself.
+    if ((m_filter.attached() || m_policy.rules()) && q.name() == use_application_dns)
     {
-        // Mozilla's signal that this network filters, so Firefox does not turn DNS over HTTPS on by itself.
-        if (q.name() == use_application_dns)
-        {
-            ++m_c.local;
-            n = local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
-            return outcome::answered;
-        }
-        const filter_view::verdict fv = m_filter.check(q.name());
-        if (fv.what == filter_view::verdict_kind::blocked)
-        {
-            ++m_c.blocked;
-            m_how = "blocked";
-            m_top_blocked.add(q.name());
-            n = blocked_answer(q, query, fv, out, cap, tcp);
-            return outcome::answered;
-        }
+        ++m_c.local;
+        n = local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+        return outcome::answered;
+    }
+    if (char why[160]; blocked(q.name(), why))
+    {
+        ++m_c.blocked;
+        m_how = "blocked";
+        m_top_blocked.add(q.name());
+        n = block_with(q, query, why, out, cap, tcp);
+        return outcome::answered;
+    }
+    // A name the policy makes an alias of another is the resolver's to answer, for the other.
+    if (m_policy.rules() && m_policy.rewrite_for(q.name(), m_group))
+    {
+        ++m_c.misses;
+        return outcome::miss;
     }
     if (const size_t got = from_cache(q, query, out, cap, tcp, false); got)
     {
@@ -1331,20 +1539,21 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         m_how = "hit";
         n = got;
         // A chain cached before a list named its target is blocked as the name asked, as on the way in.
-        if (m_filter.attached() && rd16(out + 6) > 1)
+        if ((m_filter.attached() || m_policy.rules()) && rd16(out + 6) > 1)
         {
             record_reader rr(out, got);
             record_view r;
             std::string target;
+            char why[160];
             while (rr.next(r) && r.section == 0)
-                if (r.type == type::CNAME && expand_rdata(out, got, r.type, r.rdata_at, r.rdlen, target))
-                    if (const auto fv = m_filter.check(target); fv.what == filter_view::verdict_kind::blocked)
-                    {
-                        ++m_c.blocked;
-                        m_how = "blocked";
-                        n = blocked_answer(q, query, fv, out, cap, tcp);
-                        break;
-                    }
+                if (r.type == type::CNAME && expand_rdata(out, got, r.type, r.rdata_at, r.rdlen, target) &&
+                    blocked(target, why))
+                {
+                    ++m_c.blocked;
+                    m_how = "blocked";
+                    n = block_with(q, query, why, out, cap, tcp);
+                    break;
+                }
         }
         return outcome::answered;
     }
@@ -1353,16 +1562,21 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
 }
 
 void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_storage& peer, transport via,
-                           later_fn later)
+                           later_fn later, std::string_view device)
 {
     query_view q;
     if (read_query(query, len, q) != query_verdict::ok)
         return;
     // The question kept for the answer, and the client's view of it.
     std::string kept(reinterpret_cast<const char*>(query), q.question_end);
+    // A rewritten name is resolved as its target, for the answer made of both.
+    set_client(peer, device);
+    const policy_rewrite* rw = m_policy.rules() ? m_policy.rewrite_for(q.name(), m_group) : nullptr;
+    std::string target = rw ? rw->target : std::string();
     m_resolver->resolve(
-        q.name(), q.qtype,
-        [this, q, kept = std::move(kept), peer, via, later = std::move(later), asked = now_ms()](const resolution& r) {
+        target.empty() ? q.name() : std::string_view(target), q.qtype,
+        [this, q, kept = std::move(kept), peer, via, later = std::move(later), asked = now_ms(),
+         device = std::string(device), target](const resolution& r) {
             if (m_stopped)
                 return;
             const bool tcp = is_stream(via);
@@ -1370,14 +1584,14 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
             struct answering
             {
                 resolve_role& role;
-                answering(resolve_role& r, transport v, const sockaddr_storage* p) : role(r)
+                answering(resolve_role& r, transport v, const sockaddr_storage* p, std::string_view d) : role(r)
                 {
                     role.m_via = v;
                     role.m_to = p;
-                    role.m_group = role.m_policy.group_of(*p);
+                    role.set_client(*p, d);
                 }
                 ~answering() { role.m_to = nullptr; }
-            } answering_for{*this, via, &peer};
+            } answering_for{*this, via, &peer, device};
             // The line said once the answer goes, with how long it took.
             const char* how = r.rcode == rcode::SERVFAIL ? "servfail" : "miss";
             struct logged
@@ -1412,16 +1626,24 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 later(buf.data(), out_len);
             };
             // A name the chain led through that a list blocks is blocked as the name asked (CNAME cloaking).
-            if (m_filter.attached())
+            char why[160];
+            if (m_filter.attached() || m_policy.rules())
                 for (const std::string& name : r.chain)
-                    if (const auto fv = m_filter.check(name); fv.what == filter_view::verdict_kind::blocked)
+                    if (blocked(name, why))
                     {
                         ++m_c.blocked;
                         how = "blocked";
-                        out_len = blocked_answer(q, qb, fv, buf.data(), buf.size(), tcp);
+                        out_len = block_with(q, qb, why, buf.data(), buf.size(), tcp);
                         hand_on();
                         return;
                     }
+            if (!target.empty())
+            {
+                how = "rewritten";
+                out_len = compose_rewrite(q, qb, target, r, buf.data(), buf.size(), tcp);
+                hand_on();
+                return;
+            }
             if (r.rcode == rcode::SERVFAIL)
             {
                 ++m_c.servfail;
@@ -1489,6 +1711,17 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
         arm_timer();
         return true;
     }
+    if (m_trace)
+        if (query_view qv; read_query(query, len, qv) == query_verdict::ok)
+        {
+            char at[INET6_ADDRSTRLEN] = "?";
+            if (to.addr.ss_family == AF_INET)
+                ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(to.addr).sin_addr, at, sizeof at);
+            else if (to.addr.ss_family == AF_INET6)
+                ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(to.addr).sin6_addr, at, sizeof at);
+            m_trace->push_back("asked " + std::string(at) + " for " + to_text(qv.name()) + " " + type_text(qv.qtype) +
+                               (tcp ? " over TCP" : ""));
+        }
     auto x = std::make_unique_for_overwrite<exchange>();
     x->ticket = ticket;
     x->tcp = tcp;

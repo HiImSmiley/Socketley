@@ -202,6 +202,8 @@ inline constexpr setting table[] = {
      "the port a dns runtime's resolver asks the servers a referral names on"},
     {"SOCKETLEY_DNS_RESOLVER", kind::text, audience::test, 0, 0, "none",
      "the mailbox directory of the dns runtime daemon.resolver names, which the daemon sets for its workers"},
+    {"SOCKETLEY_DNS_LIST_REFRESH", kind::number, audience::test, 1, 31536000, "86400",
+     "how many seconds a dns runtime keeps a list it fetched from a URL before it asks for it again"},
     {"SOCKETLEY_DNS_UPSTREAM_CA", kind::text, audience::test, 0, 0, "the system's roots",
      "the CA file a resolver checks the certificates of its tls:// and https:// forwarders against"},
     {"SOCKETLEY_DNS_TRUST_ANCHOR", kind::text, audience::test, 0, 0, "the root's KSK-2017 and KSK-2024",

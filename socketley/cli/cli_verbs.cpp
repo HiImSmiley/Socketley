@@ -5,12 +5,16 @@
 #include "cli.h"
 
 #include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "../daemon/ipc_client.h"
+#include "../shared/ipc/ipc_framing.h"
 #include "../shared/json/json_doc.h"
 
 namespace
@@ -42,6 +46,23 @@ constexpr verb verbs[] = {
     {"idp", "logout", "logout", shape::name_rest, {}, "logout"},
     {"idp", "ssh-cert", "ssh-cert", shape::name_rest, {}, "ssh-cert [--key <file.pub>]"},
     {"dns", "dnssec", "dnssec", shape::name_rest, {}, "dnssec"},
+    {"dns", "lookup", "verb", shape::name_verb_rest, {}, "lookup <name> [type] [--client <address>] [--trace]"},
+    {"dns", "flush", "verb", shape::name_verb_rest, {}, "flush [name]"},
+    {"dns", "top", "verb", shape::name_verb_rest, {}, "top [--clients] [--blocked] [--count <n>] [--since <duration>]"},
+    {"dns", "lists", "verb", shape::name_verb_rest, {}, "lists [--update]"},
+    {"dns", "log", "verb", shape::name_verb_rest, {},
+     "log [--follow] [--client <address>] [--blocked] [--name <glob>] [--since <duration>] [--limit <n>]"},
+    {"dns", "block", "verb", shape::name_verb_rest, {},
+     "block [<name> [--for <duration>] [--group <group>]] | block --remove <name> [--group <group>]"},
+    {"dns", "allow", "verb", shape::name_verb_rest, {},
+     "allow [<name> [--for <duration>] [--group <group>]] | allow --remove <name> [--group <group>]"},
+    {"dns", "pause", "verb", shape::name_verb_rest, {}, "pause [--for <duration>] [--group <group>] | pause off [--group <group>]"},
+    {"dns", "group", "verb", shape::name_verb_rest, {},
+     "group add <name> [log=full|hash|none] [block-answer=<answer>] | group set <name> <key=value>... | group del <name> | group list"},
+    {"dns", "client", "verb", shape::name_verb_rest, {}, "client set <address or block> <group> | client del <address or block> | client list"},
+    {"dns", "record", "verb", shape::name_verb_rest, {},
+     "record add <name> <type> <value> [--ttl <seconds>] [--clients <who>,...] | record del <name> [type [value]] | record list"},
+    {"dns", "device", "verb", shape::name_verb_rest, {}, "device add <name> [--group <group>] | device del <name> | device show <name> | device list"},
     {"tunnel", "invite", "tunnel", shape::name_verb_rest, {}, "invite <agent> [--http ..] [--tcp ..] [--udp ..]"},
     {"tunnel", "set", "tunnel", shape::name_verb_rest, {}, "set <agent> [--http ..] [--tcp ..] [--udp ..]"},
     {"tunnel", "list", "tunnel", shape::name_verb_rest, {}, "list"},
@@ -117,6 +138,47 @@ std::string type_of(std::string_view name)
     return {};
 }
 
+// `log --follow`: the newest lines, then every second what came after the last one shown, until interrupted.
+int follow_log(const std::string& name, int argc, char** argv)
+{
+    std::vector<std::string> flags;
+    for (int i = 3; i < argc; ++i)
+        if (std::string_view(argv[i]) != "--follow")
+            flags.emplace_back(argv[i]);
+    const auto now_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    };
+    long long cursor = now_ms() - 3600 * 1000;
+    for (;;)
+    {
+        std::string command = "verb";
+        ipc_frame::append_arg(command += ' ', name);
+        command += " log";
+        for (const auto& f : flags)
+            ipc_frame::append_arg(command += ' ', f);
+        command += " --after " + std::to_string(cursor);
+        std::string reply;
+        if (const int rc = ipc_send(command, reply); rc != 0)
+        {
+            std::cout << reply;
+            return rc < 0 ? ipc_report_failure(rc) : rc;
+        }
+        for (std::string_view rest = reply; !rest.empty();)
+        {
+            const size_t nl = rest.find('\n');
+            const std::string_view line = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+            if (line.starts_with("# "))
+                cursor = std::strtoll(std::string(line.substr(2)).c_str(), nullptr, 10);
+            else if (!line.empty())
+                std::cout << line << "\n";
+        }
+        std::cout.flush();
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+}
+
 int run(std::vector<std::string> words)
 {
     std::vector<char*> av;
@@ -174,6 +236,10 @@ int cli_runtime_verb(int argc, char** argv)
         return argc >= 3 ? cli_runtime_action(argc, argv) : (std::cout << "unknown command or runtime: " << name << "\n", 1);
     if (word == "help" || word == "--help" || word == "-h")
         return help(name, type), 0;
+    if (type == "dns" && word == "log")
+        for (int i = 3; i < argc; ++i)
+            if (std::string_view(argv[i]) == "--follow")
+                return follow_log(name, argc, argv);
     for (const verb& v : verbs)
     {
         if (v.type != type || v.name != word)

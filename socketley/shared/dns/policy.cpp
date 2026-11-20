@@ -1,10 +1,12 @@
 #include "policy.h"
 #include "wire.h"
 
+#include "../crypto/mac.h"
 #include "../net/peer_address.h"
 #include "../persist/read_file.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <charconv>
 
 namespace socketley::dns
@@ -226,8 +228,10 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
             }
             if (pass == 0)
             {
-                if (kw != "client" && kw != "record" && kw != "hosts")
-                    return fail("'" + std::string(kw) + "' is not one of group, client, record, hosts");
+                if (kw != "client" && kw != "record" && kw != "hosts" && kw != "allow" && kw != "deny" &&
+                    kw != "rewrite" && kw != "pause" && kw != "device")
+                    return fail("'" + std::string(kw) +
+                                "' is not one of group, client, record, hosts, allow, deny, rewrite, pause, device");
                 continue;
             }
             const auto group_index = [&](std::string_view n) -> long {
@@ -236,6 +240,103 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
                         return static_cast<long>(i);
                 return -1;
             };
+            // The group= and until= a line of allow, deny, rewrite, pause or device may end in.
+            long group = -1;
+            int64_t until = 0;
+            const auto options = [&](std::string_view rest, bool takes_until) {
+                for (std::string_view w = next_word(rest); !w.empty(); w = next_word(rest))
+                {
+                    if (w.starts_with("group="))
+                    {
+                        if ((group = group_index(w.substr(6))) < 0)
+                            return fail("no group is called '" + std::string(w.substr(6)) + "'");
+                    }
+                    else if (takes_until && w.starts_with("until="))
+                    {
+                        const std::string_view v = w.substr(6);
+                        if (std::from_chars(v.data(), v.data() + v.size(), until).ec != std::errc{} || until <= 0)
+                            return fail("until= is a time in unix seconds, not '" + std::string(v) + "'");
+                    }
+                    else
+                        return fail(std::string(kw) + " takes group=" + (takes_until ? " and until=" : "") + ", not '" +
+                                    std::string(w) + "'");
+                }
+                return true;
+            };
+            if (kw == "allow" || kw == "deny")
+            {
+                policy_rule r;
+                r.allow = kw == "allow";
+                r.line = line_no;
+                const std::string_view name = next_word(words);
+                if (name.empty() || !to_wire(name.starts_with("*.") ? name.substr(2) : name, r.name))
+                    return fail(std::string(kw) + " needs a name, not '" + std::string(name) + "'");
+                if (!options(words, true))
+                    return false;
+                r.group = group;
+                r.until = until;
+                next.m_rules.push_back(std::move(r));
+                continue;
+            }
+            if (kw == "pause")
+            {
+                if (!options(words, true))
+                    return false;
+                next.m_pauses.emplace_back(group, until);
+                continue;
+            }
+            if (kw == "rewrite")
+            {
+                const std::string_view name = next_word(words), to = next_word(words);
+                if (name.empty() || to.empty())
+                    return fail("rewrite needs a name and an address or a name");
+                if (!options(words, false))
+                    return false;
+                uint8_t a[16];
+                const std::string addr(to);
+                const bool v6 = ::inet_pton(AF_INET6, addr.c_str(), a) == 1;
+                if (v6 || ::inet_pton(AF_INET, addr.c_str(), a) == 1)
+                {
+                    // An address is a record the group alone is given, with no PTR of its own.
+                    policy_view view;
+                    if (group >= 0)
+                        view.groups.push_back(static_cast<size_t>(group));
+                    if (std::string e; !next.add_record(name, v6 ? "AAAA" : "A", to, 300, group >= 0 ? &view : nullptr,
+                                                        line_no, e, false))
+                        return fail(e);
+                    continue;
+                }
+                policy_rewrite r;
+                r.line = line_no;
+                r.group = group;
+                r.wildcard = name.starts_with("*.");
+                if (!to_wire(r.wildcard ? name.substr(2) : name, r.name))
+                    return fail("'" + std::string(name) + "' is not a name");
+                if (!to_wire(to, r.target) || r.target == r.name)
+                    return fail("'" + std::string(to) + "' is neither an address nor another name");
+                next.m_rewrites.push_back(std::move(r));
+                continue;
+            }
+            if (kw == "device")
+            {
+                policy_device d;
+                d.name = std::string(next_word(words));
+                d.id = lower(next_word(words));
+                const bool label = !d.id.empty() && d.id.size() <= 63 &&
+                                   std::all_of(d.id.begin(), d.id.end(), [](char c) {
+                                       return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                                   });
+                if (d.name.empty() || !label)
+                    return fail("device needs a name and an id of letters, digits and hyphens, at most 63");
+                if (!options(words, false))
+                    return false;
+                d.group = group < 0 ? 0 : static_cast<size_t>(group);
+                for (const auto& o : next.m_devices)
+                    if (o.name == d.name || o.id == d.id)
+                        return fail("device " + d.name + " or its id is named twice");
+                next.m_devices.push_back(std::move(d));
+                continue;
+            }
             if (kw == "client")
             {
                 const std::string_view who = next_word(words), g = next_word(words);
@@ -357,6 +458,52 @@ size_t policy::group_of(const sockaddr_storage& client) const
             bits = b.bits;
         }
     return best;
+}
+
+const policy_rule* policy::rule_for(std::string_view qname, size_t group, int64_t now_s) const
+{
+    const policy_rule* best = nullptr;
+    for (const auto& r : m_rules)
+    {
+        if ((r.group >= 0 && static_cast<size_t>(r.group) != group) || (r.until && r.until <= now_s) ||
+            !is_subdomain(qname, r.name))
+            continue;
+        if (!best || r.name.size() > best->name.size() || (r.name.size() == best->name.size() && r.allow))
+            best = &r;
+    }
+    return best;
+}
+
+bool policy::paused(size_t group, int64_t now_s) const
+{
+    for (const auto& [g, until] : m_pauses)
+        if ((g < 0 || static_cast<size_t>(g) == group) && (!until || until > now_s))
+            return true;
+    return false;
+}
+
+const policy_rewrite* policy::rewrite_for(std::string_view qname, size_t group) const
+{
+    const policy_rewrite* best = nullptr;
+    for (const auto& r : m_rewrites)
+    {
+        if (r.group >= 0 && static_cast<size_t>(r.group) != group)
+            continue;
+        const bool hit = r.wildcard ? qname.size() > r.name.size() && is_subdomain(qname, r.name) : qname == r.name;
+        if (hit && (!best || (best->wildcard && !r.wildcard) || (best->wildcard == r.wildcard && r.name.size() > best->name.size())))
+            best = &r;
+    }
+    return best;
+}
+
+const policy_device* policy::device(std::string_view id) const
+{
+    const policy_device* found = nullptr;
+    // Every id compared, so how long it takes says nothing of which one matched or how far.
+    for (const auto& d : m_devices)
+        if (crypto::secure_equal(d.id, id) && !found)
+            found = &d;
+    return found;
 }
 
 void policy::find(std::string_view qname, uint16_t qtype, size_t group, const sockaddr_storage& client,

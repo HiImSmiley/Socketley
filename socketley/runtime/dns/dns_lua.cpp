@@ -3,6 +3,7 @@
 #include "dns_resolve.h"
 #include "dns_instance.h"
 
+#include "../../shared/dns/text.h"
 #include "../../shared/dns/wire.h"
 
 #ifndef SOCKETLEY_NO_LUA
@@ -17,46 +18,6 @@ namespace socketley::dns
 #ifndef SOCKETLEY_NO_LUA
 namespace
 {
-
-struct type_name
-{
-    const char* name;
-    uint16_t code;
-};
-constexpr type_name type_names[] = {{"A", 1},     {"NS", 2},   {"CNAME", 5}, {"SOA", 6},     {"PTR", 12}, {"MX", 15},
-                                    {"TXT", 16},  {"AAAA", 28}, {"SRV", 33},  {"DS", 43},     {"DNSKEY", 48},
-                                    {"TLSA", 52}, {"HTTPS", 65}, {"CAA", 257}, {"ANY", 255}};
-
-std::string type_text(uint16_t t)
-{
-    for (const auto& n : type_names)
-        if (n.code == t)
-            return n.name;
-    return "TYPE" + std::to_string(t);
-}
-
-uint16_t type_code(std::string_view s)
-{
-    for (const auto& n : type_names)
-        if (s == n.name)
-            return n.code;
-    return 0;
-}
-
-// A wire name as a script reads it: labels joined by dots, no trailing dot, "." for the root.
-std::string name_text(std::string_view wire)
-{
-    std::string out;
-    for (size_t i = 0; i < wire.size() && wire[i];)
-    {
-        const size_t l = static_cast<uint8_t>(wire[i]);
-        if (!out.empty())
-            out += '.';
-        out.append(wire.substr(i + 1, l));
-        i += 1 + l;
-    }
-    return out.empty() ? std::string(".") : out;
-}
 
 sol::table question_table(sol::state& L, const query_view& q, const sockaddr_storage& peer, transport via)
 {

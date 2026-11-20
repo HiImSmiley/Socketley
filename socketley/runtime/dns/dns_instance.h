@@ -156,6 +156,12 @@ public:
     // --domain; 0 for none.
     void set_doh_port(uint16_t port) { m_doh_port = port; }
     uint16_t get_doh_port() const { return m_doh_port; }
+    // DoH on a unix socket beside the daemon's instead (--doh unix), shard 0's alone, which the entrance reaches.
+    void set_doh_unix(bool on) { m_doh_unix = on; }
+    bool get_doh_unix() const { return m_doh_unix; }
+    bool serves_doh() const { return m_doh_port != 0 || m_doh_unix; }
+    // That socket's path, empty when the daemon's socket leaves no room for one.
+    static std::string doh_socket(std::string_view runtime_name);
     uint64_t get_logs_keep() const { return m_logs_keep; }
     // Whether it resolves at all: --recursion or --forward given.
     bool resolves() const { return !m_recursion.empty() || !m_forward.empty(); }
@@ -165,6 +171,8 @@ public:
     void teardown(event_loop& loop) override;
     void on_loop_turn() override;
     bool runs_drained() override;
+    // lookup, flush, top, lists, log, block, allow, pause, group, client, record, device (dns_verbs.cpp).
+    bool run_verb(uint64_t ticket, const worker_proto::verb_call& call) override;
 
     size_t get_connection_count() const override;
     std::string stats_lines() const override;
@@ -192,6 +200,7 @@ private:
     uint16_t    m_dot_port{0};
     std::string m_policy;
     uint16_t    m_doh_port{0};
+    bool        m_doh_unix{false};
 
     std::unique_ptr<socketley::dns::dns_run> m_run;
     // Runs the ring still owes completions to, freed once it owes them none.

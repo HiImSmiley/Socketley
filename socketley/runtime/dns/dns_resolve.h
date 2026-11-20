@@ -31,6 +31,7 @@
 #include "dns_upstream.h"
 
 class dns_instance;
+namespace worker_proto { struct verb_call; }
 
 namespace socketley::dns
 {
@@ -87,7 +88,11 @@ public:
     // The role made from the runtime's settings; false with why.
     bool start(std::string& why);
     void stop();
-    bool admits(const sockaddr_storage& peer) const { return m_access.admits(peer); }
+    // A client --recursion names, or one over DoT or DoH that names a device's id, from wherever it is.
+    bool admits(const sockaddr_storage& peer, std::string_view device = {}) const
+    {
+        return m_access.admits(peer) || (!device.empty() && m_policy.device(device));
+    }
 
     enum class outcome : uint8_t
     {
@@ -99,10 +104,12 @@ public:
 
     // The query `q` from `peer` answered into `out` when it can be now -- from the cache, the special names, the
     // lists, or a refusal -- with no allocation on the way.
+    // `device` is the id the client named (DoT's SNI, DoH's path), which may make it a device of the policy.
     outcome serve(const uint8_t* q, size_t len, const sockaddr_storage& peer, transport via, uint8_t* out, size_t cap,
-                  size_t& n);
+                  size_t& n, std::string_view device = {});
     // A query serve() called a miss resolved, and `later` called with its answer, perhaps before this returns.
-    void resolve(const uint8_t* q, size_t len, const sockaddr_storage& peer, transport via, later_fn later);
+    void resolve(const uint8_t* q, size_t len, const sockaddr_storage& peer, transport via, later_fn later,
+                 std::string_view device = {});
     // How long a stream connection may stay quiet, which keepalive tells the client (RFC 7828), in seconds.
     void set_idle(uint32_t tcp_secs, uint32_t dot_secs) { m_idle_tcp = tcp_secs; m_idle_dot = dot_secs; }
     // The query log's gathered lines handed to the ring.
@@ -117,6 +124,13 @@ public:
     // resolver_transport
     bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) override;
     void cancel(uint64_t ticket) override;
+
+    // A verb of `socketley <name> <verb> ...` (dns_verbs.cpp), answered through `done` once, now or on a later turn;
+    // false for no verb of a resolver's.
+    using verb_done = std::function<void(std::string)>;
+    bool run_verb(const worker_proto::verb_call& call, verb_done done);
+    // The verbs' work done off the loop handed back, each turn and each tick.
+    void finish_jobs();
 
     struct counters
     {
@@ -147,8 +161,6 @@ private:
                       size_t cap, bool tcp, size_t& n, outcome& o);
     void lua_on_answer(const query_view& q, const sockaddr_storage& peer, const uint8_t* query, uint8_t* out,
                        size_t cap, bool tcp, size_t& n, outcome& o, const char* how, int64_t ms);
-    size_t blocked_answer(const query_view& q, const uint8_t* query, const filter_view::verdict& v, uint8_t* out,
-                          size_t cap, bool tcp) const;
     size_t from_cache(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp, bool stale);
     void finish_header(const query_view& q, uint8_t* out, uint8_t rcode, bool ad) const;
     size_t finish_answer(const query_view& q, uint8_t* out, size_t n, size_t cap, bool tcp, uint16_t ede_code,
@@ -186,6 +198,13 @@ private:
     // Whether a --forward rule other than the root's holds `name`, which is then asked rather than answered here.
     bool forwarded(std::string_view name) const;
 
+    // What each list held when last compiled, by the source's index.
+    struct list_state
+    {
+        uint64_t rules{0}, unsupported{0}, invalid{0};
+        std::string why;
+        int64_t compiled_ms{0};
+    };
     // The lists, compiled off the loop and swapped in between two turns.
     std::string m_image;
     filter_view m_filter;
@@ -200,6 +219,7 @@ private:
         // The image file written for the other shards, empty for none.
         std::string file;
         std::string flags;
+        std::vector<list_state> states;
     };
     std::unique_ptr<list_build> m_build;
     // The files of the image in force, by the index a verdict names.
@@ -223,8 +243,16 @@ private:
     std::string m_policy_path;
     list_stamp m_policy_stamp;
     void load_policy();
-    // The group of the client whose answer is being made, for its block answer and its log line.
+    // The group of the client whose answer is being made, for its block answer and its log line, and its device.
     size_t m_group{0};
+    const policy_device* m_device{nullptr};
+    void set_client(const sockaddr_storage& peer, std::string_view device);
+    // Whether `name` is blocked for that client, with why: the policy's allow and deny, then the lists, none while
+    // its group is paused.
+    bool blocked(std::string_view name, char (&why)[160]) const;
+    // An alias the policy rewrites the question to, answered as a CNAME and the target's records.
+    size_t compose_rewrite(const query_view& q, const uint8_t* query, std::string_view target, const resolution& r,
+                           uint8_t* out, size_t cap, bool tcp) const;
     // log=hash's key, one a day, shared by the shards through a file of the day's own.
     int64_t m_log_key_day{-1};
     uint64_t m_log_k0{0}, m_log_k1{0};
@@ -274,6 +302,43 @@ private:
     top_k m_top_names{256};
     top_k m_top_blocked{256};
     top_k m_top_clients{256};
+
+    // A verb's work on a thread of its own (reading the logs, editing the policy), its answer given on the loop.
+    struct verb_job
+    {
+        std::thread th;
+        std::atomic<bool> done{false};
+        std::string out;
+        verb_done then;
+        bool policy_changed{false};
+    };
+    std::vector<std::unique_ptr<verb_job>> m_jobs;
+    void off_loop(std::function<std::string(bool& policy_changed)> work, verb_done then);
+    std::string resolver_dir() const;
+    // A lookup's question answered as a client's would be, then said as text (dns_verbs.cpp).
+    void lookup(const std::vector<std::string>& words, verb_done done);
+    // The servers asked while a traced lookup runs, each a line; null while none does.
+    std::shared_ptr<std::vector<std::string>> m_trace;
+    std::string top_lines() const;
+    std::string lists_text() const;
+    std::vector<list_state> m_list_state;
+    // The answers `lists --update` owes, given once the lists it asked for are compiled.
+    std::vector<verb_done> m_lists_waiters;
+    // --blocklist and --allowlist given as http:// or https://: fetched by shard 0 into the resolver's directory, again
+    // after a day with the ETag it was given, the copy compiled as a file would be.
+    struct list_fetch
+    {
+        std::string url, path;
+        int64_t next_ms{0};
+        std::string status;
+        int64_t asked_ms{0};
+    };
+    std::vector<list_fetch> m_fetches;
+    bool m_fetch_busy{false};
+    void fetch_lists(bool now);
+    std::string list_path(const std::string& source) const;
+    // How long a fetched list is kept before it is asked for again (SOCKETLEY_DNS_LIST_REFRESH, a day by default).
+    static int64_t list_refresh_ms();
 };
 
 }   // namespace socketley::dns

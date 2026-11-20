@@ -1,0 +1,11 @@
+group kids log=hash block-answer=nxdomain
+client 10.0.0.0/8 kids
+record nas.home.arpa A 192.168.1.10 ttl=60 clients=kids,lan
+record note.home.arpa TXT "two words"
+allow ok.ads.example group=kids until=2000000000
+deny ads.example
+rewrite old.example new.example
+rewrite *.wild.example 192.0.2.7 group=kids
+pause group=kids until=1999999999
+pause
+device phone k7m2q9x4w8r3t6y5u1i0o2p4a6 group=kids

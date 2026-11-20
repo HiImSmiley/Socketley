@@ -19,6 +19,7 @@
 #include "shared/dns/filter.h"
 #include "shared/dns/message.h"
 #include "shared/dns/special_use.h"
+#include "shared/dns/text.h"
 #include "shared/dns/wire.h"
 
 using namespace socketley::dns;
@@ -816,4 +817,128 @@ TEST_CASE("policy: groups, clients, records, views and the lines it refuses")
     }
     CHECK_FALSE(p.parse("group g\ngroup g\n", "/", why));
     CHECK(why == "line 2: group g is named twice");
+}
+
+TEST_CASE("policy: allow and deny, pause, rewrite and devices")
+{
+    const auto addr = [](const char* ip) {
+        sockaddr_storage s{};
+        auto* a = reinterpret_cast<sockaddr_in*>(&s);
+        a->sin_family = AF_INET;
+        inet_pton(AF_INET, ip, &a->sin_addr);
+        return s;
+    };
+    policy p;
+    std::string why;
+    REQUIRE(p.parse("group kids\n"
+                    "deny ads.example\n"
+                    "allow ok.ads.example\n"
+                    "deny games.example group=kids\n"
+                    "deny soon.example until=1000\n"
+                    "deny both.example\nallow both.example\n"
+                    "pause group=kids until=2000\n"
+                    "rewrite old.example new.example\n"
+                    "rewrite *.wild.example target.example group=kids\n"
+                    "rewrite fixed.example 192.0.2.7\n"
+                    "device phone k7m2q9x4w8r3t6y5u1i0o2p4a6 group=kids\n"
+                    "device laptop abc\n",
+                    "/", why));
+    const size_t kids = 1;
+    const auto rule = [&](const char* n, size_t g, int64_t now) { return p.rule_for(wire_of(n), g, now); };
+    REQUIRE(rule("ads.example.", 0, 0));
+    CHECK_FALSE(rule("ads.example.", 0, 0)->allow);
+    CHECK_FALSE(rule("x.y.ads.example.", 0, 0)->allow);             // every name below it
+    CHECK(rule("ok.ads.example.", 0, 0)->allow);                     // the longer name decides
+    CHECK(rule("a.ok.ads.example.", 0, 0)->allow);
+    CHECK(rule("both.example.", 0, 0)->allow);                       // allow when both say the same name
+    CHECK(rule("games.example.", 0, 0) == nullptr);                  // another group's
+    CHECK(rule("games.example.", kids, 0) != nullptr);
+    CHECK(rule("soon.example.", 0, 999) != nullptr);
+    CHECK(rule("soon.example.", 0, 1000) == nullptr);                // past its until=
+    CHECK(rule("adsexample.", 0, 0) == nullptr);
+    CHECK(rule("notads.example.", 0, 0) == nullptr);                 // a label is a label, not a suffix of bytes
+    CHECK(p.paused(kids, 1999));
+    CHECK_FALSE(p.paused(kids, 2000));
+    CHECK_FALSE(p.paused(0, 0));
+    REQUIRE(p.rewrite_for(wire_of("old.example."), 0));
+    CHECK(p.rewrite_for(wire_of("old.example."), 0)->target == wire_of("new.example."));
+    CHECK(p.rewrite_for(wire_of("x.old.example."), 0) == nullptr);   // the name alone, without a "*."
+    CHECK(p.rewrite_for(wire_of("a.wild.example."), 0) == nullptr);
+    CHECK(p.rewrite_for(wire_of("a.wild.example."), kids) != nullptr);
+    CHECK(p.rewrite_for(wire_of("wild.example."), kids) == nullptr);
+    // An address is a record of the name's, which a type it is not answers NODATA.
+    std::vector<const policy_record*> recs;
+    bool held = false;
+    p.find(wire_of("fixed.example."), type::A, 0, addr("192.0.2.1"), recs, held);
+    REQUIRE(recs.size() == 1);
+    CHECK(recs[0]->rdata == std::string("\xc0\x00\x02\x07", 4));
+    p.find(wire_of("7.2.0.192.in-addr.arpa."), type::PTR, 0, addr("192.0.2.1"), recs, held);
+    CHECK_FALSE(held);                                               // and no PTR of its own
+    REQUIRE(p.device("k7m2q9x4w8r3t6y5u1i0o2p4a6"));
+    CHECK(p.device("k7m2q9x4w8r3t6y5u1i0o2p4a6")->name == "phone");
+    CHECK(p.device("k7m2q9x4w8r3t6y5u1i0o2p4a6")->group == kids);
+    CHECK(p.device("abc")->group == 0);
+    CHECK(p.device("k7m2q9x4w8r3t6y5u1i0o2p4a") == nullptr);
+    CHECK(p.device("") == nullptr);
+    CHECK(p.devices() == 2);
+
+    for (const char* bad : {"deny\n", "deny a..b\n", "allow x.example group=nobody\n", "deny x.example until=soon\n",
+                            "pause until=0\n", "rewrite x.example\n", "rewrite x.example x.example\n",
+                            "rewrite x.example y.example until=5\n", "device phone\n", "device phone UPPER_case\n",
+                            "device a id1\ndevice a id2\n", "device a id1\ndevice b id1\n", "pause group=kids\n"})
+    {
+        CAPTURE(bad);
+        CHECK_FALSE(p.parse(bad, "/", why));
+    }
+}
+
+TEST_CASE("text: types, rcodes and records as dig prints them")
+{
+    CHECK(type_text(type::AAAA) == "AAAA");
+    CHECK(type_text(4242) == "TYPE4242");
+    CHECK(type_code("aaaa") == type::AAAA);
+    CHECK(type_code("TYPE65") == 65);
+    CHECK(type_code("TYPE") == 0);
+    CHECK(type_code("TYPE70000") == 0);
+    CHECK(type_code("bogus") == 0);
+    CHECK(rcode_text(3) == "NXDOMAIN");
+    CHECK(rcode_text(9) == "9");
+    CHECK(name_text(wire_of("a.example.")) == "a.example");
+    CHECK(name_text(std::string(1, '\0')) == ".");
+    // An answer of an A, an MX, a TXT and a type it does not spell, then an OPT with EDE 15.
+    std::string m("\x12\x34\x81\x80\x00\x01\x00\x04\x00\x00\x00\x01", 12);
+    m += wire_of("x.example.") + std::string("\x00\x01\x00\x01", 4);
+    const auto rr = [&](uint16_t t, std::string rd) {
+        m += std::string("\xc0\x0c", 2);
+        m += static_cast<char>(t >> 8);
+        m += static_cast<char>(t);
+        m += std::string("\x00\x01\x00\x00\x01\x2c", 6);
+        m += static_cast<char>(rd.size() >> 8);
+        m += static_cast<char>(rd.size());
+        m += rd;
+    };
+    rr(type::A, std::string("\xc0\x00\x02\x01", 4));
+    rr(type::MX, std::string("\x00\x0a", 2) + std::string("\xc0\x0c", 2));
+    rr(type::TXT, std::string("\x05" "a \"b\\", 6));
+    rr(4242, std::string("\xab\xcd", 2));
+    m += std::string("\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x08\x00\x0f\x00\x04\x00\x0fno", 19);
+    record_reader reader(reinterpret_cast<const uint8_t*>(m.data()), m.size());
+    record_view r;
+    std::vector<std::string> lines;
+    while (reader.next(r))
+        if (r.type != type::OPT)
+            lines.push_back(record_text(reader, r));
+    REQUIRE(lines.size() == 4);
+    CHECK(lines[0] == "x.example.\t300\tIN\tA\t192.0.2.1");
+    CHECK(lines[1] == "x.example.\t300\tIN\tMX\t10 x.example.");
+    CHECK(lines[2] == "x.example.\t300\tIN\tTXT\t\"a \\\"b\\\\\"");
+    CHECK(lines[3] == "x.example.\t300\tIN\tTYPE4242\t\\# 2 ABCD");
+    uint16_t code = 0;
+    std::string text;
+    REQUIRE(ede_of(reinterpret_cast<const uint8_t*>(m.data()), m.size(), code, text));
+    CHECK(code == 15);
+    CHECK(text == "no");
+    // An option that says it runs past its record is no EDE.
+    m[m.size() - 6] = 0x40;
+    CHECK_FALSE(ede_of(reinterpret_cast<const uint8_t*>(m.data()), m.size(), code, text));
 }

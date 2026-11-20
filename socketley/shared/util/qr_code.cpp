@@ -369,4 +369,30 @@ std::string svg(std::string_view text)
     return out;
 }
 
+std::string terminal(std::string_view text)
+{
+    const auto m = encode(text);
+    if (m.empty())
+        return {};
+    // A quiet zone of two modules, light like the rest of the light modules.
+    const long side = static_cast<long>(m.size()) + 4;
+    const auto dark = [&](long y, long x) {
+        y -= 2;
+        x -= 2;
+        return y >= 0 && x >= 0 && y < static_cast<long>(m.size()) && x < static_cast<long>(m.size()) &&
+               m[static_cast<size_t>(y)][static_cast<size_t>(x)];
+    };
+    std::string out;
+    for (long y = 0; y < side; y += 2)
+    {
+        for (long x = 0; x < side; ++x)
+        {
+            const bool top = !dark(y, x), bottom = y + 1 < side && !dark(y + 1, x);
+            out += top && bottom ? "\u2588" : top ? "\u2580" : bottom ? "\u2584" : " ";
+        }
+        out += '\n';
+    }
+    return out;
+}
+
 }   // namespace socketley::qr

@@ -935,6 +935,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.dns_logs_keep = d->get_logs_keep();
             cfg.dns_dot = d->get_dot_port();
             cfg.dns_doh = d->get_doh_port();
+            cfg.dns_doh_unix = d->get_doh_unix();
             cfg.dns_policy = d->get_policy();
             break;
         }
@@ -1521,6 +1522,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_int_field("dot", cfg.dns_dot);
             if (cfg.dns_doh)
                 append_int_field("doh", cfg.dns_doh);
+            if (cfg.dns_doh_unix)
+                append_bool_field("doh_unix", true);
             if (!cfg.dns_policy.empty())
                 append_str_field("policy", cfg.dns_policy);
             break;
@@ -2013,6 +2016,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.dns_logs_keep = json_get_size(d, "logs_keep", 7ull * 86400);
             cfg.dns_dot = static_cast<uint16_t>(std::min<uint64_t>(json_get_size(d, "dot", 0), 65535));
             cfg.dns_doh = static_cast<uint16_t>(std::min<uint64_t>(json_get_size(d, "doh", 0), 65535));
+            cfg.dns_doh_unix = json_get_bool(d, "doh_unix");
             cfg.dns_policy = json_get_string(d, "policy");
             break;
         case runtime_sync:

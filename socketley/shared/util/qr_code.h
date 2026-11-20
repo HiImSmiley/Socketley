@@ -14,4 +14,8 @@ std::vector<std::vector<bool>> encode(std::string_view text);
 // The code as an SVG of dark squares on white with its four-module quiet zone, empty when it does not fit.
 std::string svg(std::string_view text);
 
+// The code as lines of a terminal, two rows of modules a line in half blocks, the light modules drawn so a terminal
+// with a dark background shows dark on light; empty when it does not fit.
+std::string terminal(std::string_view text);
+
 }   // namespace socketley::qr

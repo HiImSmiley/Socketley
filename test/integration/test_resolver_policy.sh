@@ -63,6 +63,10 @@ record *.dev.home.arpa A 192.168.1.60 ttl=30
 hosts hosts
 # split horizon: inside, www.example.lab is the box under the stairs
 record www.example.lab A 192.168.1.80 clients=lan,kids
+# rewrites
+rewrite old.example.lab www.example.lab
+rewrite *.kidsonly.lab 198.18.0.99 group=kids
+rewrite search.lab www.other.lab group=kids
 EOF
 "$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion lan --blocklist "$T/ads.txt" --policy "$T/home.policy" -s \
     >/dev/null 2>&1
@@ -97,6 +101,17 @@ expect "for them a type the policy does not hold is NODATA" "$(a 10.9.0.1 www.ex
 expect "default: a listed name answered 0.0.0.0" "$(a 127.0.0.1 ads.example.lab)" "0.0.0.0"
 has "kids, the longest block: their block-answer, NXDOMAIN" "$(q 10.9.0.3 ads.example.lab A)" "status: NXDOMAIN"
 expect "lan, the wider block: the runtime's" "$(a 10.9.0.2 ads.example.lab)" "0.0.0.0"
+
+# ── rewrites ────────────────────────────────────────────────────────────────
+out=$(q 127.0.0.1 old.example.lab A +noall +answer)
+has "rewrite to a name: the alias" "$out" "CNAME	www.example.lab."
+has "and the target's answer after it" "$out" "198.18.0.1"
+has "an alias's AAAA: the target's" "$(q 127.0.0.1 +short old.example.lab AAAA)" "2001:db8::1"
+expect "rewrite to an address, the group's: its clients given it" "$(a 10.9.0.3 x.kidsonly.lab)" "198.18.0.99"
+has "the others what the names have" "$(q 127.0.0.1 x.kidsonly.lab A)" "status: NXDOMAIN"
+has "a group's rewrite to a name: the group's alias" "$(q 10.9.0.3 search.lab A +noall +answer)" "CNAME	www.other.lab."
+has "with its answer" "$(q 10.9.0.3 +short search.lab A)" "198.18.1.7"
+has "and not the others'" "$(q 127.0.0.1 search.lab A)" "status: NXDOMAIN"
 
 # ── logs ────────────────────────────────────────────────────────────────────
 q 10.9.0.1 mail.example.lab A >/dev/null

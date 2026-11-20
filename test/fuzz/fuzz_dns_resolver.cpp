@@ -10,11 +10,16 @@
 //   1  the rest is a client's query: read_query, and when it reads an OPT written after it, which reads back;
 //   2  the rest is a list: compiled, and every name it took found in the image;
 //   3  the rest is written over a cache region full of entries: every lookup is a miss or an answer that parses;
-//   4  the rest is record data: parse_rrsig, parse_dnskey, parse_nsec3, expand_rdata never read past it.
+//   4  the rest is record data: parse_rrsig, parse_dnskey, parse_nsec3, expand_rdata never read past it;
+//   5  the rest is a policy file (a hosts line skipped, which names a file): parsed, and when it parses every device
+//      found by its id, every name of a line asked for its rule, its rewrite and its records without a fault;
+//   6  the rest is a message, each record said as text and its extended error read, never past the message.
 #include "fuzz_common.h"
 #include "shared/dns/cache.h"
 #include "shared/dns/filter.h"
 #include "shared/dns/message.h"
+#include "shared/dns/policy.h"
+#include "shared/dns/text.h"
 #include "shared/dns/resolver.h"
 #include "shared/dns/validator.h"
 #include "shared/dns/wire.h"
@@ -249,6 +254,62 @@ void record_data(const uint8_t* d, size_t n)
             FUZZ_CHECK(out.size() <= 2 * dn::max_name + 20, "expanded data is bounded by its names");
 }
 
+void policy_file(const uint8_t* d, size_t n)
+{
+    const std::string_view text(reinterpret_cast<const char*>(d), n);
+    if (text.find("hosts") != std::string_view::npos)
+        return;
+    dn::policy p;
+    std::string why;
+    if (!p.parse(text, "/nonexistent", why))
+    {
+        FUZZ_CHECK(why.starts_with("line "), "a refusal names its line");
+        return;
+    }
+    for (const auto& dev : p.device_list())
+        FUZZ_CHECK(p.device(dev.id) == &dev, "a device is found by its id");
+    sockaddr_storage peer{};
+    peer.ss_family = AF_INET;
+    std::vector<const dn::policy_record*> recs;
+    bool held = false;
+    // Every word of the file that reads as a name, asked as one.
+    for (size_t at = 0; at < text.size();)
+    {
+        size_t end = text.find_first_of(" \t\n", at);
+        if (end == std::string_view::npos)
+            end = text.size();
+        std::string w;
+        if (end > at && dn::host_to_wire(text.substr(at, end - at), w))
+            for (size_t g = 0; g < p.groups(); ++g)
+            {
+                (void)p.rule_for(w, g, 1000);
+                (void)p.rewrite_for(w, g);
+                (void)p.paused(g, 1000);
+                p.find(w, dn::type::A, g, peer, recs, held);
+                FUZZ_CHECK(held || recs.empty(), "records come only for a name the policy holds");
+            }
+        at = end + 1;
+    }
+}
+
+void message_text(const uint8_t* d, size_t n)
+{
+    dn::record_reader rr(d, n);
+    dn::record_view r;
+    while (rr.next(r))
+    {
+        FUZZ_CHECK(r.rdata_at + r.rdlen <= n, "a record's data lies within the message");
+        const std::string line = dn::record_text(rr, r);
+        FUZZ_CHECK(line.size() <= 4 * dn::max_name + 4 * 65535 + 64, "a record's text is bounded by its data");
+    }
+    uint16_t code = 0;
+    std::string ede;
+    if (dn::ede_of(d, n, code, ede))
+        FUZZ_CHECK(ede.size() < n, "an extended error's text lies within the message");
+    (void)dn::type_text(n ? d[0] : 0);
+    (void)dn::type_code(std::string_view(reinterpret_cast<const char*>(d), std::min<size_t>(n, 16)));
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -258,13 +319,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         return 0;
     const uint8_t* d = data + 1;
     const size_t n = size - 1;
-    switch (data[0] % 5)
+    switch (data[0] % 7)
     {
         case 0: upstream_answer(d, n); break;
         case 1: client_query(d, n); break;
         case 2: list(d, n); break;
         case 3: scribbled_cache(d, n); break;
-        default: record_data(d, n); break;
+        case 4: record_data(d, n); break;
+        case 5: policy_file(d, n); break;
+        default: message_text(d, n); break;
     }
     return 0;
 }

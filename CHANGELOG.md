@@ -46,6 +46,19 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   address, a hash under a key of the day, or no line.
 - A dns runtime's script answers, blocks, refuses or drops questions in `on_query(q)` and `on_answer(q, a)`, and
   any runtime's script asks names with `socketley.dns.resolve(name, type [, fn])`.
+- A resolver's verbs: `socketley <dns> lookup <name> [type] [--client a] [--trace]` says what a client is answered and
+  why; `flush [name]`, `top [--clients|--blocked] [--since d]`, `lists [--update]`, `log [--follow] [--client a]
+  [--blocked] [--name glob]`; and the policy edited a line at a time and in force at once: `block` and `allow`
+  (`--for`, `--group`, `--remove`), `pause [--for d] | pause off`, `group`, `client`, `record` and `device`, which
+  gives a phone an id for its DoT name and DoH URL and prints the URL as a QR code. Any runtime's own verbs now reach
+  its worker the same way (`socketley verb <name> <verb> ...`), every shard asked and the answers joined on shard 0.
+- The policy takes `allow` and `deny` lines (for a group, until a time), `rewrite <name> <address|name>`, `pause`, and
+  `device <name> <id> [group=g]`: a DoT client naming the id as the first label of its SNI, or a DoH client asking
+  `/dns-query/<id>`, is that device and in its group whatever its address.
+- `--blocklist` and `--allowlist` take `http://` and `https://` URLs, fetched by shard 0 and asked for again a day
+  later with their ETag.
+- `--doh unix` serves DoH on a socket beside the daemon's instead of a port of loopback, which the entrance routes
+  `--domain` to.
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
   that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine. The
   daemon says at start when it names no dns runtime that resolves.

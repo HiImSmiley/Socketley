@@ -2764,6 +2764,16 @@ def dnsresolver_seeds():
         "rrsig": b"\4" + rrsig,
         "nsec3": b"\4" + nsec3,
         "dnskey_ed25519": b"\4" + struct.pack("!HBB", 257, 3, 15) + b"k" * 32,
+        "policy": b"\5" + (b"group kids log=hash block-answer=nxdomain\nclient 10.0.0.0/8 kids\n"
+                           b"record nas.home.arpa A 192.168.1.10 ttl=60 clients=kids,lan\n"
+                           b"record note.home.arpa TXT \"two words\"\n"
+                           b"allow ok.ads.example group=kids until=2000000000\ndeny ads.example\n"
+                           b"rewrite old.example new.example\nrewrite *.wild.example 192.0.2.7 group=kids\n"
+                           b"pause group=kids until=1999999999\npause\n"
+                           b"device phone k7m2q9x4w8r3t6y5u1i0o2p4a6 group=kids\n"),
+        "policy_bad": b"\5" + b"group g\ndevice a b\ndevice c b\n",
+        "message_text": b"\6" + answer + opt,
+        "message_soa": b"\6" + nx,
     }
 
 
