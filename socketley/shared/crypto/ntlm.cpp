@@ -66,8 +66,12 @@ bool utf16_field(std::string_view msg, size_t at, bool wide, std::string& out)
     std::string_view raw;
     if (!field(msg, at, raw))
         return false;
+    // An OEM name is in a code page the message does not name, so only ASCII is taken for what it says.
     if (!wide)
     {
+        for (const char c : raw)
+            if (static_cast<unsigned char>(c) >= 0x80)
+                return false;
         out.assign(raw);
         return true;
     }

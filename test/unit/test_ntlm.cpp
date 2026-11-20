@@ -238,3 +238,19 @@ TEST_CASE("NTLM's signature, as SPNEGO's mechListMIC is made, under MS-NLMP 4.2.
     CHECK(socketley::ntlm::sign(key, plain, true, 0, types) == unhex("01000000a1ceb6aad03a98f900000000"));
     CHECK(socketley::ntlm::sign(std::string(15, '\x55'), kx, false, 0, types).empty());
 }
+
+TEST_CASE("an AUTHENTICATE in OEM names is read in ASCII alone, and a name past it refused")
+{
+    // fuzz_ntlmssp's find: OEM (no NEGOTIATE_UNICODE), a workstation of "ff" and a domain holding 0xDA.
+    const std::string bad = unhex(
+        "4e544c4d5353500003000000180018005800000018001800700000000200020088000000060006008a00000002000200900000000000000092000000300200"
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        "00000000000000006666666666666666da66666666666666666666");
+    socketley::ntlm::authenticate a;
+    CHECK_FALSE(socketley::ntlm::parse_authenticate(bad, a));
+    std::string good = bad;
+    good[good.size() - 11] = 'f';
+    REQUIRE(socketley::ntlm::parse_authenticate(good, a));
+    CHECK(a.domain == "ff");
+    CHECK(a.user == "ffffff");
+}
