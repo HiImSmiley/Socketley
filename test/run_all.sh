@@ -322,6 +322,7 @@ fuzz_corpus_of() {
         fuzz_ntlmssp)        corpus=ntlmssp ;;
         fuzz_spnego)         corpus=spnego ;;
         fuzz_ndr_srvsvc)     corpus=ndrsrvsvc ;;
+        fuzz_stream_config)  corpus=streamconfig ;;
         *)                   corpus= ;;
     esac
 }
