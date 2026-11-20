@@ -648,6 +648,12 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
     }
     if (m == "MKCOL")
     {
+        // A body would say what to make the folder of, which no type here says (RFC 4918 9.3).
+        if (!c->body.empty())
+        {
+            app_reply(c, 415, "MKCOL takes no body.\n");
+            return;
+        }
         if (bucket.empty())
         {
             app_reply(c, 403, "The root holds buckets, made by MKCOL /~dav/<bucket>/.\n");
@@ -680,7 +686,9 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         q.max_keys = 1;
         // A folder that exists, by its marker or by anything under it, is 405 and written nothing, as RFC 4918 has
         // it: clients make a file's folder before each upload, and a write each time would queue them on one key.
-        m_node.list(bucket, q, [this, weak, bucket, marker](st s, list_page p)
+        // A file of the folder's name is 405 as well: MKCOL makes nothing over what is mapped (RFC 4918 9.3.1).
+        const std::string file = marker.substr(0, marker.size() - 1);
+        m_node.list(bucket, q, [this, weak, bucket, marker, file](st s, list_page p)
         {
             auto cc = weak.lock();
             if (!cc || cc->dead)
@@ -688,6 +696,16 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
             if (s == st::ok && (!p.objects.empty() || !p.prefixes.empty()))
             {
                 app_reply(cc, 405, "The folder exists.\n");
+                return;
+            }
+            m_store.stat_object(bucket, file, [this, weak, bucket, marker](st fst, const object_meta& fm)
+            {
+            auto cc2 = weak.lock();
+            if (!cc2 || cc2->dead)
+                return;
+            if (fst == st::ok && !is_delete_marker(fm))
+            {
+                app_reply(cc2, 405, "A file of that name is there.\n");
                 return;
             }
             s3_error err;
@@ -699,7 +717,8 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                     app_reply(c2, s2 == st::ok ? 201 : s2 == st::no_such_bucket ? 409 : 507);
             }, err);
             if (!w)
-                app_reply(cc, err.status ? err.status : 500, err.message + "\n");
+                app_reply(cc2, err.status ? err.status : 500, err.message + "\n");
+            });
         });
         return;
     }
@@ -789,8 +808,21 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 std::weak_ptr<conn> weak = cc;
                 dav_unless_taken(cc, dst_b, dst_k, true, [this, weak, b, prefix, dst_b, dst_k, copy]()
                 {
-                    if (auto c2 = weak.lock(); c2 && !c2->dead)
-                        dav_tree(c2, b, prefix, dst_b, dst_k, copy);
+                    auto c2 = weak.lock();
+                    if (!c2 || c2->dead)
+                        return;
+                    dav_clear(c2, dst_b, dst_k.substr(0, dst_k.size() - 1), [this, weak, b, prefix, dst_b, dst_k, copy](bool ok)
+                    {
+                        auto c3 = weak.lock();
+                        if (!c3 || c3->dead)
+                            return;
+                        if (!ok)
+                        {
+                            app_reply(c3, 403, "What is at the Destination could not be taken away.\n");
+                            return;
+                        }
+                        dav_tree(c3, b, prefix, dst_b, dst_k, copy);
+                    });
                 });
             }
             else
@@ -834,7 +866,10 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 return;
             }
             split_dav(decoded, dst_b, dst_k);
-            if (dst_b.empty() || dst_k.empty() || dst_k.back() == '/')
+            // A Destination with a slash names the resource all the same, a file once this lands there.
+            while (!dst_k.empty() && dst_k.back() == '/')
+                dst_k.pop_back();
+            if (dst_b.empty() || dst_k.empty())
             {
                 app_reply(cc, 409, "A file's Destination is a file.\n");
                 return;
@@ -853,10 +888,43 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
             if ((move ? !dav_may_change(cc, b, k, false, true) : !dav_if_holds(cc, b, k)) ||
                 !dav_may_change(cc, dst_b, dst_k, false, true, false))
                 return;
-            if (move && dst_b == b)
-                dav_rename(cc, std::move(b), std::move(k), std::move(dst_k));
-            else
-                dav_copy_file(cc, std::move(b), std::move(k), std::move(dst_b), std::move(dst_k), move);
+            // A folder of the Destination's name goes first when it may be written over; a file there is replaced.
+            std::weak_ptr<conn> weak = cc;
+            const auto go = [this, weak, b, k, dst_b, dst_k, move](bool ok)
+            {
+                auto c2 = weak.lock();
+                if (!c2 || c2->dead)
+                    return;
+                if (!ok)
+                {
+                    app_reply(c2, 403, "What is at the Destination could not be taken away.\n");
+                    return;
+                }
+                if (move && dst_b == b)
+                    dav_rename(c2, b, k, dst_k);
+                else
+                    dav_copy_file(c2, b, k, dst_b, dst_k, move);
+            };
+            list_query probe;
+            probe.prefix   = dst_k + "/";
+            probe.max_keys = 1;
+            m_node.list(dst_b, probe, [this, weak, dst_b, dst_k, go](st s, list_page p)
+            {
+                auto c2 = weak.lock();
+                if (!c2 || c2->dead)
+                    return;
+                if (s != st::ok || (p.objects.empty() && p.prefixes.empty()))
+                {
+                    go(true);
+                    return;
+                }
+                if (const std::string_view o = c2->req.header("overwrite"); o == "F" || o == "f")
+                {
+                    app_reply(c2, 412, "The Destination exists, and Overwrite is F.\n");
+                    return;
+                }
+                dav_clear(c2, dst_b, dst_k, go);
+            });
             return;
         }
         app_reply(cc, 405, "Not a method of a file.\n");
@@ -980,6 +1048,16 @@ void storage_run::dav_list(const std::shared_ptr<conn>& c, std::string bucket, s
 
 void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key)
 {
+    // A body is a propfind document or nothing; what does not parse as one is the client's mistake (RFC 4918 9.1).
+    if (!c->body.empty())
+    {
+        xml::node doc;
+        if (!xml::reader(c->body).document(doc) || doc.name != "propfind" || doc.ns != "DAV:")
+        {
+            app_reply(c, 400, "A PROPFIND's body is a well-formed DAV:propfind.\n");
+            return;
+        }
+    }
     const std::string_view depth = c->req.header("depth");
     const bool children = depth != "0";
     // The root: every bucket its user owns, every bucket a policy lets the user list, or every bucket for an admin.
@@ -1518,6 +1596,84 @@ void storage_run::dav_rename(const std::shared_ptr<conn>& c, std::string b, std:
     });
 }
 
+void storage_run::dav_clear(const std::shared_ptr<conn>& c, std::string bucket, std::string name,
+                            std::function<void(bool)> then)
+{
+    // Overwrite: T takes away what is at the Destination first, a file or a folder of that name (RFC 4918 9.8.4,
+    // 9.9.3): the file's key, and every key under the folder's, each judged as its own DELETE.
+    const std::string_view o = c->req.header("overwrite");
+    if (o == "F" || o == "f" || name.empty())
+    {
+        then(true);
+        return;
+    }
+    struct clearing
+    {
+        std::vector<std::string> keys;
+        size_t at{0}, inflight{0};
+        bool ok{true}, done{false};
+    };
+    auto cl = std::make_shared<clearing>();
+    std::weak_ptr<conn> weak = c;
+    auto step = std::make_shared<std::function<void()>>();
+    *step = [this, weak, bucket, cl, then, step]()
+    {
+        auto cc = weak.lock();
+        while (cc && cl->ok && cl->inflight < 16 && cl->at < cl->keys.size())
+        {
+            const std::string k = cl->keys[cl->at++];
+            if (!app_allowed(cc, "DELETE", bucket, k))
+            {
+                cl->ok = false;
+                break;
+            }
+            ++cl->inflight;
+            m_store.remove_version(bucket, k, {}, [this, bucket, k, cl, step](remove_result rr)
+            {
+                --cl->inflight;
+                if (rr.status == st::ok && rr.existed)
+                    notify_delete(bucket, k);
+                else if (rr.status != st::ok && rr.status != st::no_such_key)
+                    cl->ok = false;
+                (*step)();
+            });
+        }
+        if (cl->inflight == 0 && !cl->done && (cl->at == cl->keys.size() || !cl->ok || !cc))
+        {
+            cl->done = true;
+            auto f = std::move(*step);
+            then(cl->ok && cc);
+        }
+    };
+    m_store.stat_object(bucket, name, [this, bucket, name, cl, step](st s, const object_meta& m)
+    {
+        if (s == st::ok && !is_delete_marker(m))
+            cl->keys.push_back(name);
+        list_query q;
+        q.prefix   = name + "/";
+        q.max_keys = 1000;
+        auto page = std::make_shared<std::function<void(list_query)>>();
+        *page = [this, bucket, cl, step, page](list_query qq)
+        {
+            m_node.list(bucket, qq, [cl, step, page, qq](st r, list_page p) mutable
+            {
+                for (list_entry& e : p.objects)
+                    cl->keys.push_back(std::move(e.key));
+                if (r == st::ok && p.truncated)
+                {
+                    qq.resume_at  = p.resume_at;
+                    qq.has_resume = true;
+                    (*page)(qq);
+                    return;
+                }
+                auto f = std::move(*page);
+                (*step)();
+            });
+        };
+        (*page)(q);
+    });
+}
+
 void storage_run::dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key,
                                    bool folder, std::function<void()> then)
 {
@@ -1543,10 +1699,20 @@ void storage_run::dav_unless_taken(const std::shared_ptr<conn>& c, const std::st
         m_store.stat_object(bucket, key, [answer](st s, const object_meta&) { answer(s == st::ok); });
         return;
     }
+    // A folder's Destination is taken by anything under it, or by a file of its name.
     list_query q;
     q.prefix   = key;
     q.max_keys = 1;
-    m_node.list(bucket, q, [answer](st s, list_page p) { answer(s == st::ok && !p.objects.empty()); });
+    const std::string file = !key.empty() && key.back() == '/' ? key.substr(0, key.size() - 1) : key;
+    m_node.list(bucket, q, [this, bucket, file, answer](st s, list_page p)
+    {
+        if (s == st::ok && !p.objects.empty())
+        {
+            answer(true);
+            return;
+        }
+        m_store.stat_object(bucket, file, [answer](st s2, const object_meta& m) { answer(s2 == st::ok && !is_delete_marker(m)); });
+    });
 }
 
 void storage_run::dav_purge(const std::shared_ptr<conn>& c, std::string bucket)

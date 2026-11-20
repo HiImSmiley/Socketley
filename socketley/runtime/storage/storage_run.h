@@ -1036,6 +1036,9 @@ public:
                        std::string dst_k, bool move);
     // A MOVE of a file within its bucket by renaming it in the store, a copy where the store cannot.
     void dav_rename(const std::shared_ptr<conn>& c, std::string b, std::string k, std::string dst_k);
+    // What a COPY or MOVE with Overwrite: T finds at `name`, a file and a folder of it, taken away first; `then` with
+    // false when a key of it may not be removed.
+    void dav_clear(const std::shared_ptr<conn>& c, std::string bucket, std::string name, std::function<void(bool)> then);
 
     // A file's PUT through the drive, once its locks let it, and then down the S3 path as it arrives.
     void dav_put(const std::shared_ptr<conn>& c, std::string bucket, std::string key);

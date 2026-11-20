@@ -135,6 +135,24 @@ check "which S3 sees" "$(code --aws-sigv4 "aws:amz:us-east-1:s3" -u "$A" -I "$U/
 check "a second MKCOL of it is 405" "$(code -u "$A" -X MKCOL "$U/~dav/docs/")" 405
 check "MKCOL in a bucket makes a folder" "$(code -u "$A" -X MKCOL "$U/~dav/docs/a")" 201
 check "a second MKCOL of a folder is 405" "$(code -u "$A" -X MKCOL "$U/~dav/docs/a")" 405
+# What litmus asks of MKCOL and PROPFIND, here for when litmus is not installed (RFC 4918 9.1, 9.3).
+check "MKCOL with a body is 415" "$(code -u "$A" -X MKCOL -H 'Content-Type: text/plain' -d 'what' "$U/~dav/docs/withbody")" 415
+check "and made nothing" "$(code -u "$A" -X PROPFIND -H 'Depth: 0' "$U/~dav/docs/withbody/")" 404
+check "MKCOL over a file is 405" "$(code -u "$A" -T /dev/null "$U/~dav/docs/plain" >/dev/null; code -u "$A" -X MKCOL "$U/~dav/docs/plain")" 405
+check "a PROPFIND whose body is no XML is 400" \
+    "$(code -u "$A" -X PROPFIND -H 'Depth: 0' -H 'Content-Type: application/xml' -d '<foo>' "$U/~dav/docs/")" 400
+# Overwrite: T takes away what is at the Destination, a folder too (RFC 4918 9.8.4, 9.9.3).
+code -u "$A" -X MKCOL "$U/~dav/docs/coll" >/dev/null
+code -u "$A" -T /dev/null "$U/~dav/docs/coll/inner.txt" >/dev/null
+check "a file COPY onto a folder with Overwrite: T replaces it" \
+    "$(code -u "$A" -X COPY -H "Destination: $U/~dav/docs/coll/" -H 'Overwrite: T' "$U/~dav/docs/plain")" 201
+check "and the folder's files went with it" "$(code -u "$A" "$U/~dav/docs/coll/inner.txt")" 404
+check "and the file is there in its place" "$(code -u "$A" "$U/~dav/docs/coll")" 200
+code -u "$A" -X MKCOL "$U/~dav/docs/src2" >/dev/null; code -u "$A" -T /dev/null "$U/~dav/docs/src2/x.txt" >/dev/null
+check "a folder MOVE onto a file with Overwrite: F is 412" \
+    "$(code -u "$A" -X MOVE -H "Destination: $U/~dav/docs/coll/" -H 'Overwrite: F' "$U/~dav/docs/src2/")" 412
+check "and with Overwrite: T takes its place" \
+    "$(code -u "$A" -X MOVE -H "Destination: $U/~dav/docs/coll/" "$U/~dav/docs/src2/"; code -u "$A" "$U/~dav/docs/coll/x.txt")" "201200"
 check "the folder is S3's marker object" "$(s3 -s -o /dev/null -w '%{http_code}' -I "$U/docs/a/")" 200
 printf 'one' > "$T/one"; head -c 300000 /dev/urandom > "$T/big"
 check "PUT of a file is 201" "$(code -u "$A" -T "$T/one" "$U/~dav/docs/a/one.txt")" 201
