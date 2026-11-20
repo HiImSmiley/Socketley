@@ -116,6 +116,15 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
                 cc->out += frame;
         },
         filetime_now);
+    // An asynchronous answer comes on a turn of its own, so it is sent as it is made.
+    c->smb->set_push([this, weak](std::string frame)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        cc->out += frame;
+        m_server.flush(cc);
+    });
     c->smb->set_idle_listener([this, weak]()
     {
         auto cc = weak.lock();

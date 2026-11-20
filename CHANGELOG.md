@@ -62,8 +62,11 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   secret of at least 20 characters), every request signed and, where the client
   can, sealed; share modes held across shards, folders renamed without a copy,
   a file held open readable after another client renames or deletes it, and
-  `smbclient -L` listing the shares. Byte-range locks, change notifications and
-  leases come next; the man page's "Network drives" says what is not yet done.
+  `smbclient -L` listing the shares. Change notifications and leases come next;
+  the man page's "Network drives" says what is not yet done.
+- **SMB byte-range locks**, shared and exclusive, held against every other
+  client's reads, writes and locks on every shard, waited for (PENDING, then
+  granted, cancelled or ended by a close), and let go with a client that goes.
 
 ### Changed
 

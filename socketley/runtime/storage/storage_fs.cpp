@@ -483,6 +483,31 @@ public:
         m_run.handle_op("N" + w.take(), [](fs::fs_err) {});
     }
 
+    void lock(std::vector<fs::range_req> ranges, bool unlock, std::function<void(fs::fs_err)> cb) override
+    {
+        bytes::writer w;
+        w.u64(m_id);
+        w.flag(unlock);
+        w.u32(static_cast<uint32_t>(ranges.size()));
+        for (const fs::range_req& r : ranges)
+        {
+            w.u64(r.off);
+            w.u64(r.len);
+            w.flag(r.exclusive);
+        }
+        auto alive = m_alive;
+        m_run.handle_op("B" + w.take(), [alive, cb](fs::fs_err e)
+        {
+            if (*alive)
+                cb(e);
+        });
+    }
+
+    bool blocked(uint64_t off, uint64_t len, bool write) const override
+    {
+        return m_run.ranges_blocked(m_bucket + '\0' + m_key, m_id, off, len, write);
+    }
+
 private:
     void read_pinned(uint64_t off, uint32_t len, const std::function<void(fs::fs_err, std::string)>& cb)
     {
@@ -771,6 +796,11 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
             cb(fs::fs_err::ok, h);
         });
     });
+}
+
+void storage_backing::watch_locks(std::weak_ptr<std::function<void()>> fn)
+{
+    m_run.m_range_watchers.push_back(std::move(fn));
 }
 
 void storage_backing::stage(const fs::who& w, const fs::share& s, std::string key, bool keep,

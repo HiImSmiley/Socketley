@@ -123,6 +123,8 @@ void storage_run::fs_tick()
                 m_handles_dropped = false;
         });
     }
+    if (!m_ranges_synced && !m_ranges_syncing && m_store.shards() > 1)
+        ranges_sync();
     if (m_locks_synced || m_store.shards() <= 1)
     {
         m_locks_synced = true;
@@ -155,6 +157,47 @@ void storage_run::fs_tick()
     });
 }
 
+void storage_run::ranges_sync()
+{
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    m_ranges_syncing = true;
+    // Shard 0 that started knows no lock, so none its siblings were told of before holds any more.
+    if (m_store.shard() == 0)
+    {
+        m_node.fs_each(std::string(1, 'W'), [](uint32_t, bool, std::string_view) {}, [this, alive]()
+        {
+            if (alive.expired() || !*alive.lock())
+                return;
+            m_ranges_syncing = false;
+            m_ranges_synced  = true;
+        });
+        return;
+    }
+    m_ranges_told_since.clear();
+    m_node.fs_call(0, std::string(1, 'Q'), [this, alive](bool ok, std::string_view answer)
+    {
+        if (alive.expired() || !*alive.lock())
+            return;
+        m_ranges_syncing = false;
+        bytes::reader r(answer.empty() ? answer : answer.substr(1));
+        uint32_t n = 0;
+        if (!ok || answer.empty() || answer[0] != static_cast<char>(fs::fs_err::ok) || !r.u32(n))
+            return;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            std::string_view one;
+            std::string key;
+            std::vector<fs::range_lock> held;
+            if (!r.view(one, dump_max) || !fs::decode_ranges(one, key, held))
+                return;
+            if (!m_ranges_told_since.contains(key))
+                ranges_apply(key, std::move(held));
+        }
+        m_ranges_told_since.clear();
+        m_ranges_synced = true;
+    });
+}
+
 void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
 {
     if (body.empty())
@@ -183,6 +226,32 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             m_locks.forget(body.substr(1));
             reply(true, {});
             return;
+        // From shard 0: a key's byte-range locks as they now are, and all of them gone with a shard 0 that started.
+        case 'P':
+        {
+            std::string key;
+            std::vector<fs::range_lock> held;
+            if (!fs::decode_ranges(body.substr(1), key, held))
+            {
+                reply(false, {});
+                return;
+            }
+            if (m_ranges_syncing)
+                m_ranges_told_since.insert(key);
+            ranges_apply(key, std::move(held));
+            reply(true, {});
+            return;
+        }
+        case 'W':
+        {
+            std::vector<std::string> keys;
+            for (const auto& [k, v] : m_ranges)
+                keys.push_back(k);
+            for (const std::string& k : keys)
+                ranges_apply(k, {});
+            reply(true, {});
+            return;
+        }
         case 'D':
         {
             bytes::writer w;
@@ -293,13 +362,13 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             answer(err_reply(m_handles.admit(bucket, id, uses, shares)));
             return;
         }
+        // What G, N and Z let go or move of an open's byte-range locks is told before the answer, as B's locks are.
         case 'G':
         {
             uint64_t id = 0;
             if (!r.u64(id))
                 break;
-            m_handles.release(id);
-            answer(err_reply(fs::fs_err::ok));
+            ranges_told(m_handles.release(id), [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'N':
@@ -307,8 +376,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint64_t id = 0;
             if (!r.u64(id) || !r.bytes(bucket, 2048))
                 break;
-            m_handles.rename(id, bucket);
-            answer(err_reply(fs::fs_err::ok));
+            ranges_told(m_handles.rename(id, bucket), [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'Z':
@@ -316,8 +384,50 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint32_t shard = 0, epoch = 0;
             if (!r.u32(shard) || !r.u32(epoch))
                 break;
-            m_handles.drop_shard(shard, epoch);
-            answer(err_reply(fs::fs_err::ok));
+            ranges_told(m_handles.drop_shard(shard, epoch), [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            return;
+        }
+        case 'B':
+        {
+            uint64_t id = 0;
+            bool unlock = false;
+            uint32_t n = 0;
+            if (!r.u64(id) || !r.flag(unlock) || !r.u32(n) || n == 0 || n > 4096 || r.left() != 17ull * n)
+                break;
+            std::vector<fs::range_req> want(n);
+            bool read = true;
+            for (fs::range_req& q : want)
+                read = read && r.u64(q.off) && r.u64(q.len) && r.flag(q.exclusive);
+            if (!read)
+                break;
+            std::string key;
+            const fs::fs_err s = unlock ? m_handles.unlock(id, want, key) : m_handles.lock(id, want, key);
+            // An unlock refused part way has given up the ranges before the one it was refused at.
+            if (key.empty() || (!unlock && s != fs::fs_err::ok))
+            {
+                answer(err_reply(s));
+                return;
+            }
+            ranges_told({key}, [answer, s]() { answer(err_reply(s)); });
+            return;
+        }
+        // A shard that starts: every key's locks, which it then checks its reads and writes against.
+        case 'Q':
+        {
+            bytes::writer w;
+            std::vector<std::string> enc;
+            size_t total = 0;
+            for (const std::string& k : m_handles.locked_keys())
+            {
+                enc.push_back(fs::encode_ranges(k, m_handles.ranges_of(k)));
+                total += enc.back().size() + 4;
+                if (total > dump_max)
+                    break;
+            }
+            w.u32(static_cast<uint32_t>(enc.size()));
+            for (const std::string& e : enc)
+                w.bytes(e);
+            answer(err_reply(fs::fs_err::ok) + w.take());
             return;
         }
         case 'X':
@@ -340,7 +450,7 @@ void storage_run::handle_op(std::string body, std::function<void(fs::fs_err)> cb
 {
     auto read = [cb](std::string_view answer)
     {
-        if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err::precondition))
+        if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err_last))
             cb(fs::fs_err::busy);
         else
             cb(static_cast<fs::fs_err>(answer[0]));
@@ -361,12 +471,65 @@ void storage_run::handle_op(std::string body, std::function<void(fs::fs_err)> cb
     });
 }
 
+void storage_run::ranges_told(const std::vector<std::string>& keys, std::function<void()> then)
+{
+    if (keys.empty())
+    {
+        then();
+        return;
+    }
+    for (const std::string& k : keys)
+        ranges_apply(k, m_handles.ranges_of(k));
+    if (m_store.shards() <= 1)
+    {
+        then();
+        return;
+    }
+    auto left = std::make_shared<size_t>(keys.size());
+    for (const std::string& k : keys)
+        m_node.fs_each("P" + fs::encode_ranges(k, m_handles.ranges_of(k)), [](uint32_t, bool, std::string_view) {},
+                       [left, then]()
+                       {
+                           if (--*left == 0)
+                               then();
+                       });
+}
+
+void storage_run::ranges_apply(const std::string& key, std::vector<fs::range_lock> held)
+{
+    if (held.empty())
+        m_ranges.erase(key);
+    else
+        m_ranges[key] = std::move(held);
+    // The waiting locks are woken on the next turn, never inside the change: a handle let go mid-close tells one.
+    if (m_range_wake_due)
+        return;
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    m_range_wake_due = m_io.after(std::chrono::nanoseconds(0), [this, alive](int64_t)
+    {
+        if (alive.expired() || !*alive.lock())
+            return;
+        m_range_wake_due = false;
+        auto watchers = m_range_watchers;
+        std::erase_if(m_range_watchers, [](const auto& w) { return w.expired(); });
+        for (const auto& w : watchers)
+            if (const auto fn = w.lock())
+                (*fn)();
+    });
+}
+
+bool storage_run::ranges_blocked(const std::string& key, uint64_t id, uint64_t off, uint64_t len, bool write) const
+{
+    const auto it = m_ranges.find(key);
+    return it != m_ranges.end() && fs::range_blocked(it->second, id, off, len, write);
+}
+
 void storage_run::lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb)
 {
     auto read = [cb](std::string_view answer)
     {
         fs::lock_entry e;
-        if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err::precondition))
+        if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err_last))
         {
             cb(fs::fs_err::busy, {});
             return;

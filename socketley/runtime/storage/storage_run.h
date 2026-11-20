@@ -1067,9 +1067,16 @@ public:
     void lock_decide(std::string body, std::function<void(std::string)> answer);
     // A lock request run by shard 0, from wherever it is asked.
     void lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
-    // An open's share modes, decided in shard 0's table: H admits one, G gives one up, N follows a rename, Z drops
-    // every open of a shard that started again.
+    // An open's share modes and byte-range locks, decided in shard 0's table: H admits one, G gives one up, N follows
+    // a rename, Z drops every open of a shard that started again, B locks or unlocks ranges.
     void handle_op(std::string body, std::function<void(fs::fs_err)> cb);
+    // Shard 0 tells every shard the locks of `keys` as they now are, itself first, and then calls `then`.
+    void ranges_told(const std::vector<std::string>& keys, std::function<void()> then);
+    // A key's locks as this shard knows them, each waiting lock woken to try again.
+    void ranges_apply(const std::string& key, std::vector<fs::range_lock> held);
+    bool ranges_blocked(const std::string& key, uint64_t id, uint64_t off, uint64_t len, bool write) const;
+    // A starting shard asks shard 0 for every key's locks; a starting shard 0 tells its siblings there are none.
+    void ranges_sync();
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.
@@ -1705,6 +1712,14 @@ private:
     // The share modes of every shard's opens, shard 0's alone in use, and whether this shard has had its old ones
     // dropped there.
     fs::handle_table m_handles;
+    // Every key's byte-range locks as shard 0 last told them, what wakes a lock that waits, and whether this shard
+    // has taken in all of them since it started (the keys told meanwhile are newer than that dump).
+    std::unordered_map<std::string, std::vector<fs::range_lock>> m_ranges;
+    std::vector<std::weak_ptr<std::function<void()>>> m_range_watchers;
+    bool        m_range_wake_due{false};
+    bool        m_ranges_synced{false};
+    bool        m_ranges_syncing{false};
+    std::unordered_set<std::string> m_ranges_told_since;
     bool        m_handles_dropped{false};
     uint64_t    m_next_handle{1};
     // This start's, in every handle id between the shard's 16 bits and the counter's 32.

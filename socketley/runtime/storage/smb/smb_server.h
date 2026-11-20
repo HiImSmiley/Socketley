@@ -55,6 +55,8 @@ public:
     bool busy() const { return m_busy; }
     // Called when the answer a busy frame waited on has gone, so the caller may take the next.
     void set_idle_listener(std::function<void()> fn) { m_idle = std::move(fn); }
+    // Where an asynchronous answer goes, a frame of its own sent whenever it is made (`send` when unset).
+    void set_push(send_fn fn) { m_push = std::move(fn); }
     // The connection is over: every open file's writes are committed as a close would.
     void closing();
     // Once a second or so: the files written and quiet since are committed.
@@ -63,6 +65,7 @@ public:
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
     size_t opens() const { return m_opens.size(); }
+    size_t pending() const { return m_pending.size(); }
     uint16_t dialect() const { return m_dialect; }
 
 private:
@@ -138,6 +141,25 @@ private:
         // A session or tree the message being answered made, whose id its answer's header carries.
         uint64_t made_session{0};
         uint32_t made_tree{0};
+        // The message being answered went asynchronous under this id, and every one of the frame that did.
+        uint64_t async_id{0};
+        std::vector<uint64_t> went_async;
+    };
+    // A request answered STATUS_PENDING whose answer comes later: a lock that waits for the ranges it wants.
+    struct waiting
+    {
+        header   req;
+        bool     sealed{false};
+        uint64_t vid{0};
+        std::vector<fs::range_req> ranges;
+        // Its interim answer is still in the frame being answered, so its final one waits for that to go.
+        bool     interim_out{false};
+        bool     trying{false};
+        bool     again{false};
+        // The final answer made while the interim was still held.
+        bool     done{false};
+        uint32_t done_status{0};
+        std::string done_body;
     };
     using reply = std::function<void(uint32_t status, std::string body)>;
 
@@ -159,6 +181,13 @@ private:
     void do_query_info(uint64_t vid, std::string_view msg, reply r);
     void do_set_info(uint64_t vid, std::string_view msg, reply r);
     void do_ioctl(open* o, std::string_view msg, reply r);
+    void do_lock(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
+    // A request gone asynchronous answered at last, in a frame of its own signed or sealed as its request was.
+    void complete(uint64_t async_id, uint32_t status, std::string body);
+    // Every waiting request that `which` picks answered with `status`, as a CLOSE or a CANCEL ends it.
+    void end_waiting(const std::function<bool(const waiting&)>& which, uint32_t status);
+    // Each lock that waits tried again, after another open's locks changed.
+    void retry_locks();
     void open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q, reply r);
 
     // The open a request names, or the one its compound's last CREATE made; null when there is none of its tree.
@@ -184,7 +213,12 @@ private:
     send_fn              m_send;
     std::function<uint64_t()> m_now;
     std::function<void()> m_idle;
+    send_fn              m_push;
     bool                 m_busy{false};
+    std::map<uint64_t, waiting> m_pending;
+    uint64_t             m_next_async{1};
+    // What the store calls when any key's locks change, while this connection lives.
+    std::shared_ptr<std::function<void()>> m_lock_watch;
 
     uint16_t             m_dialect{0};
     uint16_t             m_cipher{0};

@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "fs_handles.h"
 #include "fs_types.h"
 
 namespace socketley::fs
@@ -76,8 +77,14 @@ public:
     virtual ~handle() = default;
     // Empty past the end; a folder's, or a file made by the open, has none.
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
-    // The open now names `key`, a rename it made, which its share modes follow.
+    // The open now names `key`, a rename it made, which its share modes and locks follow.
     virtual void renamed(std::string key) = 0;
+    // Byte-range locks: every range of `ranges` locked or none (lock_conflict), or with `unlock` each given up in
+    // order (not_locked at the first this open does not hold as it names it).
+    virtual void lock(std::vector<range_req> ranges, bool unlock, std::function<void(fs_err)> cb) = 0;
+    // Whether a read (or a write) of `len` bytes at `off` through this open meets another's lock, as this shard
+    // knows them; every shard knows a lock before its LOCK is answered.
+    virtual bool blocked(uint64_t off, uint64_t len, bool write) const = 0;
 };
 
 class backing
@@ -111,6 +118,8 @@ public:
                       std::function<void(fs_err)> cb) = 0;
     // The bytes a share holds at most and has free for `w`, 0 and 0 when it is not bounded.
     virtual void space(const who& w, const share& s, std::function<void(uint64_t total, uint64_t free)> cb) = 0;
+    // `fn` called whenever any key's byte-range locks change, while it lives, so a lock that waits is tried again.
+    virtual void watch_locks(std::weak_ptr<std::function<void()>> fn) = 0;
 };
 
 }   // namespace socketley::fs

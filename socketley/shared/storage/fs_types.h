@@ -33,7 +33,10 @@ enum class fs_err : uint8_t
     cross_share,
     // A condition the client set (WebDAV's If, an ETag) does not hold.
     precondition,
+    // An unlock of a byte range the open did not lock as it names it.
+    not_locked,
 };
+inline constexpr fs_err fs_err_last = fs_err::not_locked;
 
 // The status a WebDAV or HTTP client is answered for each, share_P76 8.2.8.
 inline int http_status(fs_err e)
@@ -61,6 +64,7 @@ inline int http_status(fs_err e)
         case fs_err::not_supported: return 501;
         case fs_err::cross_share:   return 502;
         case fs_err::precondition:  return 412;
+        case fs_err::not_locked:    return 409;
         case fs_err::io:            return 500;
     }
     return 500;
@@ -92,6 +96,7 @@ inline const char* name_of(fs_err e)
         case fs_err::conflict:      return "conflict";
         case fs_err::cross_share:   return "cross_share";
         case fs_err::precondition:  return "precondition";
+        case fs_err::not_locked:    return "not_locked";
     }
     return "io";
 }

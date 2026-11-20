@@ -35,6 +35,7 @@ public:
     void move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
               std::function<void(fs::fs_err)> cb) override;
     void space(const fs::who& w, const fs::share& s, std::function<void(uint64_t, uint64_t)> cb) override;
+    void watch_locks(std::weak_ptr<std::function<void()>> fn) override;
 
 private:
     // A folder's rename, its keys listed and then each renamed.

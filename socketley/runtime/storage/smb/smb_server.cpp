@@ -90,6 +90,8 @@ connection::connection(const server_config& cfg, fs::backing& store, std::string
                        std::function<uint64_t()> now)
     : m_cfg(cfg), m_store(store), m_peer(std::move(peer)), m_send(std::move(send)), m_now(std::move(now))
 {
+    m_lock_watch = std::make_shared<std::function<void()>>([this]() { retry_locks(); });
+    m_store.watch_locks(m_lock_watch);
 }
 
 connection::~connection()
@@ -119,6 +121,7 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::not_supported: return status::not_supported;
         case fs::fs_err::cross_share:   return status::not_same_device;
         case fs::fs_err::busy:          return status::insufficient_resources;
+        case fs::fs_err::not_locked:    return status::range_not_locked;
         default:                        return status::access_denied;
     }
 }
@@ -286,6 +289,13 @@ void connection::answer(const std::shared_ptr<work>& w, const header& req, uint3
         h.tree_id = w->last_tree = w->made_tree;
         w->made_tree = 0;
     }
+    // The interim answer of a request gone asynchronous names it by its async id, and grants its credits.
+    if (status == status::pending && w->async_id)
+    {
+        h.flags |= flag_async;
+        h.async_id = w->async_id;
+        w->async_id = 0;
+    }
     std::string msg;
     write_header(msg, h);
     msg += body.empty() ? build_error() : body;
@@ -344,8 +354,111 @@ void connection::finish(const std::shared_ptr<work>& w)
     out += frame;
     m_busy = false;
     m_send(std::move(out));
+    // What went asynchronous in this frame may be answered now its interim answer has gone, and some already were.
+    for (const uint64_t aid : w->went_async)
+        if (const auto it = m_pending.find(aid); it != m_pending.end())
+        {
+            it->second.interim_out = true;
+            if (it->second.done)
+                complete(aid, it->second.done_status, std::move(it->second.done_body));
+        }
     if (m_idle)
         m_idle();
+}
+
+void connection::complete(uint64_t aid, uint32_t st, std::string body)
+{
+    const auto it = m_pending.find(aid);
+    if (it == m_pending.end())
+        return;
+    if (!it->second.interim_out)
+    {
+        it->second.done = true;
+        it->second.done_status = st;
+        it->second.done_body = std::move(body);
+        return;
+    }
+    const waiting p = std::move(it->second);
+    m_pending.erase(it);
+    header h;
+    h.command       = p.req.command;
+    h.status        = st;
+    h.flags         = flag_response | flag_async;
+    h.message_id    = p.req.message_id;
+    h.async_id      = aid;
+    h.session_id    = p.req.session_id;
+    h.credit_charge = p.req.credit_charge;
+    // Its credits came with the interim answer.
+    h.credits       = 0;
+    std::string msg;
+    write_header(msg, h);
+    msg += body.empty() ? build_error() : body;
+    const auto s = m_sessions.find(p.req.session_id);
+    if (s == m_sessions.end() || !s->second.valid)
+        return;
+    if (p.sealed)
+        msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
+                           p.req.session_id, msg);
+    else if (!s->second.guest)
+        sign(m_dialect, m_signing, s->second.keys.signing, msg);
+    std::string out;
+    write_frame_length(out, msg.size());
+    out += msg;
+    (m_push ? m_push : m_send)(std::move(out));
+}
+
+void connection::end_waiting(const std::function<bool(const waiting&)>& which, uint32_t st)
+{
+    std::vector<uint64_t> ids;
+    for (const auto& [aid, p] : m_pending)
+        if (which(p))
+            ids.push_back(aid);
+    for (const uint64_t aid : ids)
+        complete(aid, st, {});
+}
+
+void connection::retry_locks()
+{
+    std::vector<uint64_t> ids;
+    for (const auto& [aid, p] : m_pending)
+        if (!p.ranges.empty() && !p.done)
+            ids.push_back(aid);
+    for (const uint64_t aid : ids)
+    {
+        const auto it = m_pending.find(aid);
+        if (it == m_pending.end())
+            continue;
+        waiting& p = it->second;
+        if (p.trying)
+        {
+            p.again = true;
+            continue;
+        }
+        open* o = open_of(p.vid);
+        if (!o || !o->handle)
+        {
+            complete(aid, status::file_closed, {});
+            continue;
+        }
+        p.trying = true;
+        p.again = false;
+        auto alive = m_alive;
+        o->handle->lock(p.ranges, false, [this, alive, aid](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            const auto q = m_pending.find(aid);
+            if (q == m_pending.end())
+                return;
+            q->second.trying = false;
+            if (e == fs::fs_err::ok)
+                complete(aid, status::success, build_empty());
+            else if (e != fs::fs_err::lock_conflict)
+                complete(aid, status_of(e), {});
+            else if (q->second.again)
+                retry_locks();
+        });
+    }
 }
 
 void connection::let_go(open& o)
@@ -376,6 +489,8 @@ void connection::let_go(open& o)
 
 void connection::closing()
 {
+    // Nothing more is answered on a connection that is gone.
+    m_pending.clear();
     for (auto& [vid, o] : m_opens)
         let_go(o);
     m_opens.clear();
@@ -415,6 +530,18 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     }
     if (c == cmd::cancel)
     {
+        // The request it names by its async id, or by its message id while it had none (MS-SMB2 3.3.5.16).
+        if (h.flags & flag_async)
+        {
+            if (const auto it = m_pending.find(h.async_id);
+                it != m_pending.end() && it->second.req.session_id == h.session_id)
+                complete(h.async_id, status::cancelled, {});
+        }
+        else
+            end_waiting([&h](const waiting& p)
+            {
+                return p.req.message_id == h.message_id && p.req.session_id == h.session_id;
+            }, status::cancelled);
         r(status::success, {});
         return;
     }
@@ -439,6 +566,7 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     if (c == cmd::logoff)
     {
         const uint64_t sid = se.id;
+        end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::range_not_locked);
         std::erase_if(m_opens, [this, sid](auto& p)
         {
             if (p.second.session != sid)
@@ -466,6 +594,8 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     {
         const uint64_t sid = se.id;
         const uint32_t tid = h.tree_id;
+        end_waiting([sid, tid](const waiting& p) { return p.req.session_id == sid && p.req.tree_id == tid; },
+                    status::range_not_locked);
         std::erase_if(m_opens, [this, sid, tid](auto& p)
         {
             if (p.second.session != sid || p.second.tree != tid)
@@ -526,8 +656,7 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         case cmd::query_directory: do_query_directory(vid, msg, std::move(r)); return;
         case cmd::query_info:      do_query_info(vid, msg, std::move(r)); return;
         case cmd::set_info:        do_set_info(vid, msg, std::move(r)); return;
-        // Byte-range locks are granted and not yet held against other clients.
-        case cmd::lock:            r(status::success, build_empty()); return;
+        case cmd::lock:            do_lock(w, h, vid, msg, std::move(r)); return;
         default:                   r(status::not_supported, {}); return;
     }
 }
@@ -1125,6 +1254,86 @@ void connection::tick()
             due.push_back(vid);
     for (const uint64_t vid : due)
         commit(vid, [](uint32_t) {});
+    // A wake that was lost (a shard that went while it told a change) costs a waiting lock a second, not forever.
+    retry_locks();
+}
+
+void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r)
+{
+    lock_req q;
+    open* o = open_of(vid);
+    if (!parse_lock(msg, q) || !o)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (o->pipe || o->directory || !o->handle)
+    {
+        r(status::invalid_device_request, {});
+        return;
+    }
+    // Every element unlocks when the first does, or locks in one of the four ways there are, failing at once when
+    // there are several (MS-SMB2 3.3.5.14); the unlocks before one that is refused stand, as smbtorture's
+    // multiple-unlock has Windows do.
+    const bool unlock = q.locks.front().flags & lock_unlock;
+    std::vector<fs::range_req> ranges;
+    uint32_t refused = status::success;
+    for (const lock_element& e : q.locks)
+    {
+        const uint32_t kind = e.flags & ~lock_fail_immediately;
+        if (unlock ? e.flags != lock_unlock
+                   : (kind != lock_shared && kind != lock_exclusive) ||
+                         (q.locks.size() > 1 && !(e.flags & lock_fail_immediately)))
+        {
+            refused = status::invalid_parameter;
+            break;
+        }
+        if (e.length != 0 && e.offset + (e.length - 1) < e.offset)
+        {
+            refused = status::invalid_lock_range;
+            break;
+        }
+        ranges.push_back({e.offset, e.length, kind == lock_exclusive});
+    }
+    if (refused != status::success && (!unlock || ranges.empty()))
+    {
+        r(refused, {});
+        return;
+    }
+    const bool wait = !unlock && !(q.locks.front().flags & lock_fail_immediately);
+    auto alive = m_alive;
+    o->handle->lock(ranges, unlock, [this, alive, w, h, vid, ranges, wait, refused, r](fs::fs_err e)
+    {
+        if (!*alive)
+            return;
+        if (e == fs::fs_err::ok)
+        {
+            r(refused, refused == status::success ? build_empty() : std::string{});
+            return;
+        }
+        if (e != fs::fs_err::lock_conflict)
+        {
+            r(status_of(e), {});
+            return;
+        }
+        if (!wait || !open_of(vid))
+        {
+            r(status::lock_not_granted, {});
+            return;
+        }
+        // It waits, answered STATUS_PENDING now and for good once the ranges are free, or a CANCEL, its CLOSE, its
+        // tree's or session's end ends it.
+        const uint64_t aid = m_next_async++;
+        waiting p;
+        p.req = h;
+        p.sealed = w->sealed;
+        p.vid = vid;
+        p.ranges = ranges;
+        m_pending.emplace(aid, std::move(p));
+        w->async_id = aid;
+        w->went_async.push_back(aid);
+        r(status::pending, {});
+    });
 }
 
 void connection::do_close(uint64_t vid, std::string_view msg, reply r)
@@ -1149,6 +1358,8 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
         const file_basics b = entry_of(*o).basics;
         const auto done = [this, vid, q, b, r](uint32_t st2)
         {
+            // A lock that waits on this open ends with it, never having been granted (smbtorture's cancel).
+            end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::range_not_locked);
             m_opens.erase(vid);
             r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});
         };
@@ -1204,6 +1415,11 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
     if (q.length > max_io)
     {
         r(status::invalid_parameter, {});
+        return;
+    }
+    if (o->handle && o->handle->blocked(q.offset, q.length, false))
+    {
+        r(status::file_lock_conflict, {});
         return;
     }
     const uint64_t size = o->staging ? o->staging->size() : o->n.size;
@@ -1289,11 +1505,16 @@ void connection::do_write(uint64_t vid, std::string_view msg, reply r)
             r(p ? st : status::file_closed, {});
             return;
         }
+        // An offset of all ones writes at the end, as a file opened to append asks (MS-SMB2 3.3.5.13).
+        const uint64_t at = q.offset == ~uint64_t{0} ? p->staging->size() : q.offset;
+        if (p->handle && p->handle->blocked(at, data.size(), true))
+        {
+            r(status::file_lock_conflict, {});
+            return;
+        }
         p->dirty = true;
         ++p->writes;
         p->last_write_ms = m_now() / 10000;
-        // An offset of all ones writes at the end, as a file opened to append asks (MS-SMB2 3.3.5.13).
-        const uint64_t at = q.offset == ~uint64_t{0} ? p->staging->size() : q.offset;
         p->staging->write(at, data, [alive, n = data.size(), r](fs::fs_err e)
         {
             if (!*alive)

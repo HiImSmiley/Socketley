@@ -358,6 +358,47 @@ struct client
         return h.status;
     }
 
+    // A LOCK of `els` (offset, length, flags), its header in `h`.
+    uint32_t lock(const file_id& id, const std::vector<lock_element>& els, header* out = nullptr)
+    {
+        std::string b;
+        p16(b, 48);
+        p16(b, static_cast<uint16_t>(els.size()));
+        p32(b, 0);
+        b += id_bytes(id);
+        for (const lock_element& e : els)
+        {
+            p64(b, e.offset);
+            p64(b, e.length);
+            p32(b, e.flags);
+            p32(b, 0);
+        }
+        header h;
+        send(cmd::lock, b, h);
+        if (out)
+            *out = h;
+        return h.status;
+    }
+
+    // A CANCEL of the request gone asynchronous under `async_id`, which has no answer of its own.
+    void cancel(uint64_t async_id)
+    {
+        header h;
+        h.command    = static_cast<uint16_t>(cmd::cancel);
+        h.flags      = flag_async;
+        h.async_id   = async_id;
+        h.session_id = session;
+        std::string m;
+        write_header(m, h);
+        std::string b;
+        p16(b, 4);
+        p16(b, 0);
+        m += b;
+        if (!keys.signing.empty())
+            ::socketley::storage::smb::sign(dialect, signing, keys.signing, m);
+        conn->take(m);
+    }
+
     uint32_t close(const file_id& id)
     {
         std::string b;
@@ -844,4 +885,122 @@ TEST_CASE("a folder's rename takes everything under it, and is refused onto a fo
     CHECK(c.store.objects.contains("archiv/"));
     CHECK_FALSE(c.store.objects.contains("docs/a.txt"));
     CHECK_FALSE(c.store.objects.contains("docs/"));
+}
+
+TEST_CASE("byte-range locks between two connections: held against reads and writes, refused, waited for, cancelled")
+{
+    client a;
+    client b(&a.store);
+    for (client* c : {&a, &b})
+    {
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    a.store.objects["db.bin"] = std::string(200, 'd');
+    file_id fa, fb;
+    REQUIRE(a.create("db.bin", disp_open, 0, fa) == status::success);
+    REQUIRE(b.create("db.bin", disp_open, 0, fb) == status::success);
+    constexpr uint32_t sh = lock_shared | lock_fail_immediately, ex = lock_exclusive | lock_fail_immediately;
+
+    // a's exclusive lock: b neither reads nor writes inside it, reads beside it, and is refused a lock over it.
+    REQUIRE(a.lock(fa, {{0, 10, ex}}) == status::success);
+    std::string got;
+    CHECK(b.read(fb, 0, 5, got) == status::file_lock_conflict);
+    CHECK(b.read(fb, 9, 5, got) == status::file_lock_conflict);
+    CHECK(b.read(fb, 10, 5, got) == status::success);
+    CHECK(b.write(fb, 5, "x") == status::file_lock_conflict);
+    CHECK(b.lock(fb, {{5, 1, sh}}) == status::lock_not_granted);
+    CHECK(b.lock(fb, {{20, 5, ex}, {9, 2, ex}}) == status::lock_not_granted);
+    // and the first of those two was let go with the second: a takes it.
+    CHECK(a.lock(fa, {{20, 5, ex}}) == status::success);
+    // a reads and writes its own exclusive range.
+    CHECK(a.read(fa, 0, 5, got) == status::success);
+    CHECK(a.write(fa, 0, "aa") == status::success);
+    // Unlocked as it was locked, and once only.
+    CHECK(a.lock(fa, {{0, 10, lock_unlock}}) == status::success);
+    CHECK(a.lock(fa, {{0, 10, lock_unlock}}) == status::range_not_locked);
+    CHECK(a.lock(fa, {{20, 4, lock_unlock}}) == status::range_not_locked);
+    CHECK(b.read(fb, 0, 5, got) == status::success);
+
+    // A shared lock: both read, nobody writes, not even its holder; a second shared lock stacks beside it.
+    REQUIRE(a.lock(fa, {{50, 10, sh}}) == status::success);
+    CHECK(b.lock(fb, {{55, 10, sh}}) == status::success);
+    CHECK(b.read(fb, 50, 10, got) == status::success);
+    CHECK(a.write(fa, 52, "a") == status::file_lock_conflict);
+    CHECK(b.write(fb, 52, "b") == status::file_lock_conflict);
+    CHECK(a.lock(fa, {{50, 1, ex}}) == status::lock_not_granted);
+
+    // What a LOCK may not ask: no kind, several of which one would wait, a range past 2^64.
+    CHECK(a.lock(fa, {{0, 1, 0}}) == status::invalid_parameter);
+    CHECK(a.lock(fa, {{0, 1, sh}, {5, 1, lock_shared}}) == status::invalid_parameter);
+    CHECK(a.lock(fa, {{~uint64_t{0} - 1, 3, ex}}) == status::invalid_lock_range);
+    // An unlock before a lock in one request: the request is refused and the unlock stands.
+    REQUIRE(a.lock(fa, {{30, 1, ex}}) == status::success);
+    CHECK(a.lock(fa, {{30, 1, lock_unlock}, {31, 1, ex}}) == status::invalid_parameter);
+    CHECK(b.lock(fb, {{30, 1, ex}}) == status::success);
+    CHECK(b.lock(fb, {{30, 1, lock_unlock}}) == status::success);
+
+    // b waits for a range a holds: STATUS_PENDING now, with an async id, and success once a lets it go.
+    REQUIRE(a.lock(fa, {{100, 10, ex}}) == status::success);
+    header ih;
+    REQUIRE(b.lock(fb, {{100, 10, lock_exclusive}}, &ih) == status::pending);
+    CHECK((ih.flags & flag_async) != 0);
+    CHECK(ih.async_id != 0);
+    CHECK(b.conn->pending() == 1);
+    b.sent.clear();
+    a.store.wake();
+    CHECK(b.sent.empty());
+    REQUIRE(a.lock(fa, {{100, 10, lock_unlock}}) == status::success);
+    a.store.wake();
+    REQUIRE(b.sent.size() == 1);
+    header fh;
+    REQUIRE(parse_header(b.sent[0].substr(4), fh));
+    CHECK(fh.status == status::success);
+    CHECK((fh.flags & flag_async) != 0);
+    CHECK(fh.async_id == ih.async_id);
+    CHECK(fh.message_id == ih.message_id);
+    CHECK(signature_holds(b.dialect, b.signing, b.keys.signing, b.sent[0].substr(4)));
+    CHECK(b.conn->pending() == 0);
+    CHECK(a.lock(fa, {{105, 1, sh}}) == status::lock_not_granted);
+
+    // A CANCEL ends a wait with STATUS_CANCELLED, and so does its own open's CLOSE.
+    REQUIRE(b.lock(fb, {{120, 10, ex}}) == status::success);
+    REQUIRE(a.lock(fa, {{120, 10, lock_exclusive}}, &ih) == status::pending);
+    a.sent.clear();
+    a.cancel(ih.async_id);
+    REQUIRE(a.sent.size() == 1);
+    REQUIRE(parse_header(a.sent[0].substr(4), fh));
+    CHECK(fh.status == status::cancelled);
+    CHECK(fh.async_id == ih.async_id);
+    REQUIRE(a.lock(fa, {{120, 10, lock_exclusive}}, &ih) == status::pending);
+    file_id fa2;
+    REQUIRE(a.create("db.bin", disp_open, 0, fa2) == status::success);
+    a.sent.clear();
+    std::string cl;
+    p16(cl, 24);
+    p16(cl, 0);
+    p32(cl, 0);
+    std::string close_req = a.request(cmd::close, cl + client::id_bytes(fa), a.session, a.tree);
+    ::socketley::storage::smb::sign(a.dialect, a.signing, a.keys.signing, close_req);
+    a.conn->take(close_req);
+    // The CLOSE's answer, and the wait it ended, never granted.
+    REQUIRE(a.sent.size() == 2);
+    REQUIRE(parse_header(a.sent[0].substr(4), fh));
+    CHECK(fh.status == status::range_not_locked);
+    CHECK(a.conn->pending() == 0);
+
+    // A client that goes while it holds a lock lets it go: b's wait for it ends in success.
+    REQUIRE(b.lock(fb, {{120, 10, lock_unlock}}) == status::success);
+    REQUIRE(a.lock(fa2, {{150, 10, ex}}) == status::success);
+    REQUIRE(b.lock(fb, {{150, 10, lock_exclusive}}, &ih) == status::pending);
+    b.sent.clear();
+    a.conn->closing();
+    a.conn.reset();
+    a.store.wake();
+    REQUIRE(b.sent.size() == 1);
+    REQUIRE(parse_header(b.sent[0].substr(4), fh));
+    CHECK(fh.status == status::success);
+    CHECK(b.close(fb) == status::success);
+    CHECK(a.store.handles->ranges_of("db.bin").empty());
 }

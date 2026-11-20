@@ -59,6 +59,7 @@ inline constexpr uint32_t file_lock_conflict      = 0xC0000054;
 inline constexpr uint32_t lock_not_granted        = 0xC0000055;
 inline constexpr uint32_t delete_pending          = 0xC0000056;
 inline constexpr uint32_t logon_failure           = 0xC000006D;
+inline constexpr uint32_t range_not_locked        = 0xC000007E;
 inline constexpr uint32_t disk_full               = 0xC000007F;
 inline constexpr uint32_t insufficient_resources  = 0xC000009A;
 inline constexpr uint32_t media_write_protected   = 0xC00000A2;
@@ -75,6 +76,7 @@ inline constexpr uint32_t not_a_directory         = 0xC0000103;
 inline constexpr uint32_t cancelled               = 0xC0000120;
 inline constexpr uint32_t file_closed             = 0xC0000128;
 inline constexpr uint32_t fs_driver_required      = 0xC000019C;
+inline constexpr uint32_t invalid_lock_range      = 0xC00001A1;
 inline constexpr uint32_t user_session_deleted    = 0xC0000203;
 inline constexpr uint32_t network_session_expired = 0xC000035C;
 }   // namespace status

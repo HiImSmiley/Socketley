@@ -56,3 +56,53 @@ TEST_CASE("DesiredAccess as the uses it asks for")
     CHECK(uses_of_access(0x02000000, false) == use_read);
     CHECK(uses_of_access(0x00000080, false) == 0);                         // FILE_READ_ATTRIBUTES alone
 }
+
+TEST_CASE("byte-range locks: exclusive over any, shared over another's exclusive, given up with the open")
+{
+    handle_table t;
+    REQUIRE(t.admit("b/k", 1, use_read | use_write, use_all) == fs_err::ok);
+    REQUIRE(t.admit("b/k", 2, use_read | use_write, use_all) == fs_err::ok);
+    std::string key;
+    REQUIRE(t.lock(1, {{0, 10, true}}, key) == fs_err::ok);
+    CHECK(key == "b/k");
+    CHECK(t.lock(2, {{9, 1, false}}, key) == fs_err::lock_conflict);
+    CHECK(t.lock(2, {{10, 5, true}}, key) == fs_err::ok);
+    // An exclusive lock meets even its own open's; a shared one stacks on its own open's exclusive one.
+    CHECK(t.lock(1, {{0, 1, true}}, key) == fs_err::lock_conflict);
+    CHECK(t.lock(1, {{0, 1, false}}, key) == fs_err::ok);
+    // All or none.
+    CHECK(t.lock(2, {{100, 1, true}, {5, 1, true}}, key) == fs_err::lock_conflict);
+    CHECK(t.lock(1, {{100, 1, true}}, key) == fs_err::ok);
+    // A lock of no length meets one it lies strictly inside, and nothing at its edge.
+    CHECK(t.lock(2, {{5, 0, true}}, key) == fs_err::lock_conflict);
+    CHECK(t.lock(2, {{0, 0, true}}, key) == fs_err::ok);
+    CHECK(t.lock(99, {{0, 1, true}}, key) == fs_err::stale);
+
+    const auto& held = t.ranges_of("b/k");
+    CHECK(held.size() == 5);
+    // Reads: another's exclusive lock alone; writes: any lock but the writer's own exclusive one.
+    CHECK(range_blocked(held, 2, 0, 1, false));
+    CHECK_FALSE(range_blocked(held, 1, 0, 1, false));
+    CHECK_FALSE(range_blocked(held, 1, 1, 9, true));
+    CHECK(range_blocked(held, 1, 0, 1, true));
+    CHECK_FALSE(range_blocked(held, 2, 20, 5, true));
+    CHECK_FALSE(range_blocked(held, 2, 0, 0, true));
+
+    // Unlocks name a range as it was locked; the ones before a refused one are given up.
+    CHECK(t.unlock(1, {{100, 1, false}, {0, 3, false}}, key) == fs_err::not_locked);
+    CHECK(t.lock(2, {{100, 1, true}}, key) == fs_err::ok);
+    // The wire form every shard is told.
+    std::string k2;
+    std::vector<range_lock> back;
+    REQUIRE(decode_ranges(encode_ranges("b/k", t.ranges_of("b/k")), k2, back));
+    CHECK(k2 == "b/k");
+    CHECK(back == t.ranges_of("b/k"));
+    CHECK_FALSE(decode_ranges(encode_ranges("b/k", t.ranges_of("b/k")) + "x", k2, back));
+    // A rename takes the open's locks along; the release of an open gives up every one of its locks.
+    CHECK(t.rename(2, "b/new") == std::vector<std::string>{"b/k", "b/new"});
+    CHECK(t.ranges_of("b/new").size() == 3);
+    CHECK(t.release(1) == std::vector<std::string>{"b/k"});
+    CHECK(t.ranges_of("b/k").empty());
+    CHECK(t.drop_shard(0, 1) == std::vector<std::string>{"b/new"});
+    CHECK(t.locked_keys().empty());
+}

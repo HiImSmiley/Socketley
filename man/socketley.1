@@ -14757,13 +14757,21 @@ Two clients on one file meet the share modes they opened it with, on whichever
 shard each landed: a writer is refused beside a reader that shares only reading.
 A client that has a file open reads it on after another client renames or
 deletes it, and reads what another client wrote once that client closed it.
+A byte-range lock is held against every other client, on every shard: a read
+inside another's exclusive lock, or a write inside any lock but the writer's own
+exclusive one, is FILE_LOCK_CONFLICT; a lock over another's is LOCK_NOT_GRANTED,
+or waits, answered PENDING, until the holder unlocks, closes or goes, which the
+kernel client's
+.BR fcntl (2)
+locks through a mount without
+.B nobrl
+use. A client that is killed lets its locks go with its connection.
 .B smbclient \-L
 and Explorer's
 .B \e\eserver
 list the shares a user may see.
 .PP
-Not yet: byte-range locks are granted and not held against other clients,
-change notifications, leases and oplocks are refused, a rename in a bucket that
+Not yet: change notifications, leases and oplocks are refused, a rename in a bucket that
 keeps versions is refused as NOT_SUPPORTED, an object
 stored encrypted, compressed or in a tier is read through S3 or
 .B /~dav/

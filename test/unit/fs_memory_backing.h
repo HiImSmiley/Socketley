@@ -236,9 +236,16 @@ public:
     {
         std::shared_ptr<handle_table> table;
         const std::map<std::string, std::string>* objects{nullptr};
+        // The backing, gone before its handles in a fuzz run's teardown, which `alive` tells.
+        memory_backing* owner{nullptr};
+        std::shared_ptr<bool> alive;
         uint64_t id{0};
         std::string key, bytes;
-        ~mem_handle() override { table->release(id); }
+        ~mem_handle() override
+        {
+            if (!table->release(id).empty() && *alive)
+                owner->locks_changed();
+        }
         void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) override
         {
             if (const auto it = objects->find(key); it != objects->end())
@@ -248,10 +255,41 @@ public:
         void renamed(std::string to) override
         {
             key = to;
-            table->rename(id, to);
+            if (!table->rename(id, to).empty() && *alive)
+                owner->locks_changed();
+        }
+        void lock(std::vector<range_req> ranges, bool unlock, std::function<void(fs_err)> cb) override
+        {
+            std::string k;
+            const fs_err e = unlock ? table->unlock(id, ranges, k) : table->lock(id, ranges, k);
+            if ((e == fs_err::ok || unlock) && *alive)
+                owner->locks_changed();
+            cb(e);
+        }
+        bool blocked(uint64_t off, uint64_t len, bool write) const override
+        {
+            return range_blocked(table->ranges_of(key), id, off, len, write);
         }
     };
     std::shared_ptr<handle_table> handles{std::make_shared<handle_table>()};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    std::vector<std::weak_ptr<std::function<void()>>> watchers;
+    size_t lock_changes{0};
+    ~memory_backing() override { *m_alive = false; }
+    void watch_locks(std::weak_ptr<std::function<void()>> fn) override { watchers.push_back(std::move(fn)); }
+    // A change wakes the waiting locks at the next wake(), as the storage wakes them on its loop's next turn.
+    void locks_changed() { ++lock_changes; }
+    void wake()
+    {
+        if (lock_changes == woken)
+            return;
+        woken = lock_changes;
+        auto now = watchers;
+        for (const auto& w : now)
+            if (const auto fn = w.lock())
+                (*fn)();
+    }
+    size_t woken{0};
     uint64_t next_handle{1};
     void open(const who&, const share&, std::string key, uint32_t uses, uint32_t shares,
               std::function<void(fs_err, std::shared_ptr<handle>)> cb) override
@@ -265,6 +303,8 @@ public:
         auto h = std::make_shared<mem_handle>();
         h->table = handles;
         h->objects = &objects;
+        h->owner = this;
+        h->alive = m_alive;
         h->id = id;
         h->key = key;
         if (const auto it = objects.find(key); it != objects.end())
