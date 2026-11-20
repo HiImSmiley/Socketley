@@ -6,90 +6,13 @@
 #include <vector>
 
 #include "lua_context.h"
+#include "lua_lane.h"
 #include "lua_suspend.h"
 #include "../crypto/password_hash.h"
 #include "../loop/event_loop.h"
 #include "../loop/file_io.h"
 #include "../loop/hash_pool.h"
 #include "../runtime/runtime_instance.h"
-
-// The thread the hashes are made on and the loop's end of it, freed only once the ring owes it nothing.
-class lua_password_client::lane final : public io_handler
-{
-public:
-    // Hashes of one runtime under way at once, past which a call is made on the spot.
-    static constexpr size_t max_jobs = 64;
-
-    explicit lane(event_loop& loop) : m_loop(loop), m_fio(loop, this)
-    {
-        reap(loop);
-        m_pool.name("lua password");
-        if (!m_pool.attach(m_fio))
-            m_pool.stop();
-    }
-
-    ~lane() override { m_loop.deregister_owner(this); }
-
-    void on_cqe(struct io_uring_cqe* cqe) override
-    {
-        auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
-        if (req && socketley::file_io::owns_type(req->type))
-            m_fio.on_cqe(cqe);
-    }
-
-    // Whether a job given now goes to the thread, so its answer comes on a later turn and never under the call.
-    bool takes() const { return m_pool.enabled() && m_jobs < max_jobs && !m_retired; }
-
-    // `work` on the thread, then `done` on the loop unless the lane was cancelled meanwhile.
-    void submit(std::function<void()> work, std::function<void()> done)
-    {
-        ++m_jobs;
-        const uint64_t epoch = m_epoch;
-        m_pool.submit(0, std::move(work), [this, epoch, done = std::move(done)] {
-            --m_jobs;
-            if (epoch == m_epoch && !m_retired)
-                done();
-        });
-    }
-
-    void cancel() { ++m_epoch; }
-
-    // Let go by its client: freed now when the ring owes it nothing, and by a later lane's reap otherwise.
-    void retire()
-    {
-        m_retired = true;
-        m_pool.retire(m_loop);
-        if (m_loop.owner_inflight(this) == 0)
-            delete this;
-        else
-            graveyard().push_back(this);
-    }
-
-private:
-    static std::vector<lane*>& graveyard()
-    {
-        // Never destroyed, so a lane still owed a completion at exit is not freed under the ring.
-        static auto* g = new std::vector<lane*>();
-        return *g;
-    }
-
-    static void reap(event_loop& loop)
-    {
-        std::erase_if(graveyard(), [&](lane* l) {
-            if (&l->m_loop != &loop || loop.owner_inflight(l) != 0)
-                return false;
-            delete l;
-            return true;
-        });
-    }
-
-    event_loop& m_loop;
-    socketley::file_io m_fio;
-    socketley::hash_pool m_pool{1};
-    size_t m_jobs{0};
-    uint64_t m_epoch{0};
-    bool m_retired{false};
-};
 
 lua_password_client::lua_password_client(lua_context& ctx, runtime_instance& owner) : m_ctx(ctx), m_owner(owner)
 {
@@ -175,7 +98,7 @@ int lua_password_client::call(lua_State* L, bool verify)
     if (loop && !m_ctx.registrations_severed())
     {
         if (!m_lane)
-            m_lane = new lane(*loop);
+            m_lane = new lua_lane(*loop, "lua password");
         if (m_lane->takes())
             id = m_ctx.suspender().enrol_await(L);
     }

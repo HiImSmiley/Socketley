@@ -11,6 +11,8 @@
 class lua_context;
 class runtime_instance;
 
+class lua_lane;
+
 class lua_password_client
 {
 public:
@@ -27,7 +29,6 @@ public:
     void cancel();
 
 private:
-    class lane;
 
     static int hash_thunk(lua_State* L);
     static int verify_thunk(lua_State* L);
@@ -36,7 +37,7 @@ private:
     lua_context&      m_ctx;
     runtime_instance& m_owner;
     // The loop's side, made at the first call that waits and outliving this object while the ring owes it anything.
-    lane*             m_lane{nullptr};
+    lua_lane*         m_lane{nullptr};
 };
 
 #endif // SOCKETLEY_NO_LUA
