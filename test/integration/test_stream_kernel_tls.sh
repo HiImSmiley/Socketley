@@ -40,8 +40,6 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" kt topic create big >/dev/null 2>&1 && "$BIN" kt topic create small >/dev/null 2>&1 && ok || bad "the topics are made" ""
 
-zero_copy() { "$BIN" stats kt 2>/dev/null | sed -n 's/.*zero_copy_bytes[^0-9]*\([0-9]*\).*/\1/p' | head -1; }
-
 tally < <(timeout 120 python3 - "$P" "$HERE" "$T/c.pem" "$BIN" 2>&1 <<'PY'
 import sys, ssl, subprocess, hashlib
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); ca = sys.argv[3]; BIN = sys.argv[4]
@@ -49,6 +47,7 @@ import lib_kafka as k
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
 def zero_copy():
+    k.settled(BIN, "kt")
     out = subprocess.run([BIN, "stats", "kt"], capture_output=True, text=True).stdout
     for line in out.splitlines():
         if line.startswith("zero_copy_bytes:"):
@@ -75,7 +74,8 @@ s = conn()
 err, part = k.fetch(s, "small", 0, 0)
 got = [r[2] for b in k.read_batches(part[4]) for r in b[2]]
 check("a small fetch over TLS reads its record", got == [b"tiny"], got)
-check("and goes through memory: nothing by sendfile", zero_copy() == before, (before, zero_copy()))
+after = zero_copy()
+check("and goes through memory: nothing by sendfile", after == before, (before, after))
 
 # One connection: a large fetch that switches, then fetches after it on the same connection.
 got = []

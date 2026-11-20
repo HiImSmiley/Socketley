@@ -26,6 +26,7 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 . "$HERE/lib_verdicts.sh"
+. "$HERE/lib_stream.sh"
 
 echo "=== Integration: client quotas and throttling ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
@@ -168,6 +169,7 @@ grep -q 'producer_byte_rate=20000' "$("$BIN" show q 2>/dev/null | python3 -c 'im
     || bad "the quotas are kept in a file" ""
 run_py restarted
 run_py enforce
+stream_settled q
 st=$("$BIN" stats q 2>/dev/null | awk -F: '$1 ~ /throttled$/ {s += $2} END {print s + 0}')
 [ "$st" -gt 0 ] && ok || bad "stats count the throttled answers" "$("$BIN" stats q 2>&1 | grep thrott)"
 

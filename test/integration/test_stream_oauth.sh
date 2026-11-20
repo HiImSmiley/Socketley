@@ -28,6 +28,7 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 . "$HERE/lib_verdicts.sh"
+. "$HERE/lib_stream.sh"
 
 echo "=== Integration: a stream signs Kafka clients in with an idp's access tokens (OAUTHBEARER) ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
@@ -181,6 +182,7 @@ check("while the service's connection goes on", k.list_offsets(c, "svc.orders", 
 PY
 )
 
+stream_settled ev
 failed=$("$BIN" stats ev 2>/dev/null | awk -F: '$1 ~ /auth_failures$/ {s += $2} END {print s + 0}')
 [ "$failed" -ge 4 ] && ok || bad "the refused tokens are counted as failed sign-ins" "$("$BIN" stats ev 2>&1 | grep auth)"
 

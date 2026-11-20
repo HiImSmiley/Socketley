@@ -27,6 +27,7 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 . "$HERE/lib_verdicts.sh"
+. "$HERE/lib_stream.sh"
 
 echo "=== Integration: --no-cluster makes a stream's shards one broker on one port ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
@@ -167,6 +168,7 @@ check("after it, each partition reads the compacted file, the newest record of e
 PY
 )
 
+stream_settled nc
 rel=$(stat_sum relayed_requests)
 [ "$rel" -gt 0 ] && ok || bad "the shards count what they relayed" "$("$BIN" stats nc 2>&1 | grep relayed)"
 [ "$(stat_sum relayed_bytes)" -gt 0 ] && ok || bad "and the record bytes that went across" "$("$BIN" stats nc 2>&1 | grep relayed)"

@@ -736,3 +736,22 @@ def consumer_describe(c, groups, v=0):
         r.tags()
         out[gid] = (err, state, ep, assignor, members)
     return out
+
+
+_settled_n = [0]
+
+
+def settled(bin_path, runtime, tries=150):
+    """Returns once every shard's figures in `stats` are from after everything sent before it, as lib_stream.sh's
+    stream_settled: a worker's figures reach the daemon on its own tick, and a topic made here is the marker."""
+    import os, subprocess
+    _settled_n[0] += 1
+    run = lambda *a: subprocess.run([bin_path] + list(a), capture_output=True, text=True).stdout
+    run(runtime, "topic", "create", "settled-%d-py-%d" % (os.getpid(), _settled_n[0]))
+    want = len([l for l in run(runtime, "topics").splitlines() if l.strip()])
+    for _ in range(tries):
+        counts = [int(l.split(":")[1]) for l in run("stats", runtime).splitlines() if l.split(":")[0] == "topics"]
+        if counts and min(counts) >= want:
+            return True
+        time.sleep(0.1)
+    return False

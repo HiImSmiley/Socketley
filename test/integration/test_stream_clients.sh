@@ -27,6 +27,7 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 . "$HERE/lib_verdicts.sh"
+. "$HERE/lib_stream.sh"
 
 echo "=== Integration: real Kafka clients against a stream ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit 0; }
@@ -84,9 +85,9 @@ wrong_stream() {
 }
 
 stat_of() { "$BIN" stats "$1" 2>/dev/null | sed -n "s/.*$2[^0-9]*\([0-9]*\).*/\1/p" | head -1; }
-dups() { stat_of cl duplicate_batches; }
+dups() { stream_settled cl; stat_of cl duplicate_batches; }
 # The stream refused the sign-in itself: SCRAM's server proof would make a client give up on a server that took it.
-refused_by_stream() { [ "$(stat_of "wp$1" auth_failures)" -ge 1 ] 2>/dev/null; }
+refused_by_stream() { stream_settled "wp$1"; [ "$(stat_of "wp$1" auth_failures)" -ge 1 ] 2>/dev/null; }
 
 # ─── kcat ───────────────────────────────────────────────────────────────────
 if command -v kcat >/dev/null 2>&1; then
