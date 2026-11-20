@@ -282,8 +282,9 @@ class W:
 
 
 class Conn:
-    def __init__(self, port, host="127.0.0.1", timeout=10, tls=None):
-        self.s = socket.create_connection((host, port), timeout=timeout)
+    def __init__(self, port, host="127.0.0.1", timeout=10, tls=None, source=None):
+        # From `source` when given, as a tunnel's visitor comes from 127.0.0.2.
+        self.s = socket.create_connection((host, port), timeout=timeout, source_address=(source, 0) if source else None)
         if tls is not None:
             self.s = tls.wrap_socket(self.s, server_hostname=host)
         self.corr = 0
@@ -755,3 +756,51 @@ def settled(bin_path, runtime, tries=150):
             return True
         time.sleep(0.1)
     return False
+
+
+def sasl_handshake(c, mech):
+    """SaslHandshake v1: (error, the mechanisms offered)."""
+    w = W(False)
+    w.string(mech)
+    r = c.call(17, 1, w.b)
+    return r.i16(), r.array(lambda: r.string())
+
+
+def sasl_authenticate(c, token):
+    """SaslAuthenticate v2: (error, message, the server's bytes)."""
+    w = W(True)
+    w.b += uvarint(len(token) + 1) + token
+    w.tags()
+    r = c.call(36, 2, w.b, flexible=True)
+    e = r.i16()
+    msg = r.string()
+    return e, msg, r.bytes_() or b""
+
+
+def sign_in_plain(c, user, password):
+    e, mechs = sasl_handshake(c, "PLAIN")
+    if e:
+        return e, "PLAIN not offered: %s" % mechs
+    e, msg, _ = sasl_authenticate(c, b"\0" + user.encode() + b"\0" + password.encode())
+    return e, msg
+
+
+def sign_in_scram(c, user, password, mech="SCRAM-SHA-256"):
+    import base64, hashlib, hmac, os
+    e, _ = sasl_handshake(c, mech)
+    if e:
+        return e, "handshake"
+    h = hashlib.sha256 if mech.endswith("256") else hashlib.sha512
+    first_bare = "n=%s,r=%s" % (user, base64.b64encode(os.urandom(18)).decode())
+    e, msg, sf = sasl_authenticate(c, ("n,," + first_bare).encode())
+    if e:
+        return e, msg
+    sf = sf.decode()
+    a = dict(x.split("=", 1) for x in sf.split(","))
+    salted = hashlib.pbkdf2_hmac(h().name, password.encode(), base64.b64decode(a["s"]), int(a["i"]))
+    ck = hmac.new(salted, b"Client Key", h).digest()
+    final_wo = "c=biws,r=" + a["r"]
+    sig = hmac.new(h(ck).digest(), (first_bare + "," + sf + "," + final_wo).encode(), h).digest()
+    proof = bytes(x ^ y for x, y in zip(ck, sig))
+    e, msg, _ = sasl_authenticate(c, (final_wo + ",p=" + base64.b64encode(proof).decode()).encode())
+    return e, msg

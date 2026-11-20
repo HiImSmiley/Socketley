@@ -435,7 +435,8 @@ void stream_run::accepted(const std::shared_ptr<socketley::http::server_conn>& s
     c->authed = m_owner.get_anonymous();
     if (c->authed)
         c->principal = "User:ANONYMOUS";
-    c->loopback = is_loopback(c->peer);
+    // This machine is 127.0.0.1 and ::1 only: a tunnel hands its visitors to a service here from 127.0.0.2.
+    c->loopback = is_entrance_hop(c->peer);
     sockaddr_storage local{};
     socklen_t len = sizeof local;
     // The address the client reached, of either family, which the metadata it is answered with names again.
