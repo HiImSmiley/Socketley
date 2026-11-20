@@ -321,6 +321,7 @@ cli_commands() {
     echo -e "  ${BOLD}mqtt-pub${NC} ${BOLD}mqtt-sub${NC} ${BOLD}mqtt-sessions${NC} ${BOLD}mqtt-kick${NC} ${BOLD}mqtt-retained${NC} ${BOLD}mqtt-passwd${NC}"
     echo -e "  ${BOLD}idp-user${NC} ${BOLD}idp-ssh${NC} ${BOLD}dnssec${NC} ${BOLD}tunnel${NC} <edge> <verb>, ${BOLD}metrics${NC} <rt> <verb>,"
     echo -e "  ${BOLD}mail${NC} [<mail>] <verb>, ${BOLD}send${NC} <mail> --to ...: the runtime goes after the command."
+    echo -e "  ${BOLD}stream${NC} <stream> <verb>, ${BOLD}stream-check${NC} <stream>: a stream's verbs and its check, as above."
     echo -e "  ${BOLD}verb${NC} <name> <verb> ...: what a runtime's own verbs run as, carried to its worker whole."
     echo ""
 
