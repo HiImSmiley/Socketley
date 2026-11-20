@@ -133,6 +133,8 @@ private:
     void decide_at(const std::string& normal, bool allow, const std::string& sub, int64_t now,
                    std::function<void(bool)> then);
     void device_token(const std::shared_ptr<conn>& c, const client& cl, std::string device_code);
+    // The client credentials grant: a token whose subject is the client itself, for a service signing in as itself.
+    void service_token(const std::shared_ptr<conn>& c, const client& cl, const params& p);
     void device_answered(const std::shared_ptr<conn>& c, const client& cl, device_poll what, const device_entry& e);
     // A grant of this shard's let go of, with its user code and its count at the address that asked; the next one after.
     using device_map = std::unordered_map<std::string, device_entry, string_hash, string_equal>;

@@ -54,6 +54,11 @@ TEST_CASE("a clients file is read whole or not at all")
     CHECK_FALSE(parse_clients("a s https://a.example/cb\na t https://a.example/cb\n", c, why));
     CHECK(why.find("twice") != std::string::npos);
     CHECK_FALSE(parse_clients("we/ird s https://a.example/cb\n", c, why));
+    // `service` alone is a line: a client with no redirect that signs in as itself.
+    REQUIRE(parse_clients("svc s3cret service\nweb s https://a.example/cb\n", c, why));
+    CHECK(c[0].service);
+    CHECK(c[0].redirects.empty());
+    CHECK_FALSE(c[1].service);
 }
 
 TEST_CASE("a loopback redirect is taken at any port, and nothing that only reads like this machine is")

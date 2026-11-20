@@ -16,6 +16,10 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Added
 
+- The idp serves the client credentials grant (RFC 6749 4.4) to a confidential client marked `service` in
+  `--clients`: an access token whose subject is `client:<id>`, for a service that signs in as itself (a stream's
+  OAUTHBEARER, `sasl.oauthbearer.method=oidc` in librdkafka). A public client and one not marked are
+  `unauthorized_client`; discovery names the grant.
 - A dns runtime with `--recursion local|lan|<blocks>` or `--forward [zone=]host[:port]` is a resolver for those
   clients: from the root down (or a forwarder), with a cache, DNSSEC validation from the root's KSK-2017 and
   KSK-2024, and the names RFC 6761 keeps answered locally. `--blocklist` and `--allowlist` take hosts, domain and

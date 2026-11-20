@@ -16854,6 +16854,18 @@ The provider serves:
 .IP \(bu 2
 the authorization code flow with PKCE, and refresh tokens;
 .IP \(bu 2
+the client credentials grant (RFC 6749 4.4) for a confidential client marked
+.BR service ,
+whose access token names the client itself, its
+.B sub
+.BI client: id
+and its audience the client (or the
+.B resource
+asked for, one of
+.BR \-\-resources ),
+with no refresh token and no ID token; only a runtime that takes such tokens
+(a stream's OAUTHBEARER) takes it, the others refuse it as no account's;
+.IP \(bu 2
 discovery at
 .BR /.well\-known/openid\-configuration ;
 .IP \(bu 2
@@ -16986,7 +16998,10 @@ lets the client sign a person in by the device grant, as
 does. One address, or one IPv6 /48, may hold at most twenty grants waiting at a
 shard.
 .B ssh
-lets the client's access tokens ask for SSH certificates. The file is read again
+lets the client's access tokens ask for SSH certificates.
+.B service
+lets a confidential client have tokens of its own by the client credentials
+grant, as a service signing in as itself; a public client is refused it. The file is read again
 when it changes. If it breaks while the runtime runs, the clients read before
 stay in use.
 .TP

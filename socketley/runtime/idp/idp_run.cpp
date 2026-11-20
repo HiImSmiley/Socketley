@@ -702,7 +702,7 @@ void idp_run::discovery(const std::shared_ptr<conn>& c)
                 ",\"end_session_endpoint\":" + socketley::json::quote(i + "/logout") +
                 ",\"device_authorization_endpoint\":" + socketley::json::quote(i + "/device_authorization") +
                 ",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\","
-                "\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"],\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":"
+                "\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\",\"client_credentials\"],\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":"
                 "[\"ES256\"],\"scopes_supported\":[\"openid\",\"profile\",\"email\",\"offline_access\"],"
                 "\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"none\"],"
                 "\"code_challenge_methods_supported\":[\"S256\"],\"claims_supported\":[\"sub\",\"name\","
@@ -1943,6 +1943,47 @@ void idp_run::send_tokens(const std::shared_ptr<conn>& c, const client& cl, cons
     respond(c, 200, "application/json", body, any_origin);
 }
 
+void idp_run::service_token(const std::shared_ptr<conn>& c, const client& cl, const params& p)
+{
+    // Only a client that proved its secret, and one its line allows it, is a principal of its own (RFC 6749 4.4).
+    if (cl.is_public())
+    {
+        json_error(c, 400, "unauthorized_client", "a public client has no credentials to sign in with");
+        return;
+    }
+    if (!cl.service)
+    {
+        json_error(c, 400, "unauthorized_client", "the client may not use client_credentials; give it `service` in "
+                                                  "--clients");
+        return;
+    }
+    std::string aud = cl.id;
+    if (const std::string_view asked = param(p, "resource"); !asked.empty())
+    {
+        aud = canonical_resource(asked);
+        if (aud.empty() || std::find(m_resources.begin(), m_resources.end(), aud) == m_resources.end())
+        {
+            json_error(c, 400, "invalid_target", "the resource is not one this provider gives tokens for");
+            return;
+        }
+    }
+    const int64_t now = wall::now_sec();
+    const std::string scope = socketley::json::quote(param(p, "scope"));
+    std::string claims;
+    claims.reserve(320);
+    claims.append("\"iss\":").append(m_issuer_json).append(",\"sub\":").append(socketley::json::quote(std::string(service_prefix) + cl.id));
+    claims.append(",\"iat\":").append(std::to_string(now)).append(",\"iat_ms\":").append(std::to_string(wall::now_ms()));
+    claims.append(",\"aud\":").append(socketley::json::quote(aud)).append(",\"client_id\":").append(socketley::json::quote(cl.id));
+    claims.append(",\"scope\":").append(scope).append(",\"jti\":\"").append(random_b64url(32));
+    claims.append("\",\"exp\":").append(std::to_string(now + token_secs)).append(",\"admin\":false");
+    const std::string access = sign_token(m_key, m_kid, "at+jwt", claims);
+    ++m_c.tokens;
+    respond(c, 200, "application/json",
+            "{\"access_token\":\"" + access + "\",\"token_type\":\"Bearer\",\"expires_in\":" +
+                std::to_string(token_secs) + ",\"scope\":" + scope + "}",
+            any_origin);
+}
+
 const client* idp_run::requesting_client(const std::shared_ptr<conn>& c, const request& rq, const params& p)
 {
     const std::string ip = client_ip(*c, rq);
@@ -2073,7 +2114,13 @@ void idp_run::token(const std::shared_ptr<conn>& c, const request& rq, bool fetc
         device_token(c, *cl, std::string(param(p, "device_code")));
         return;
     }
-    json_error(c, 400, "unsupported_grant_type", "only authorization_code, refresh_token and device_code are served");
+    if (grant == "client_credentials")
+    {
+        service_token(c, *cl, p);
+        return;
+    }
+    json_error(c, 400, "unsupported_grant_type",
+               "only authorization_code, refresh_token, device_code and client_credentials are served");
 }
 
 void idp_run::refresh_grant(const std::shared_ptr<conn>& c, const client& cl, const claims& r, const account& who)

@@ -115,7 +115,7 @@ const standing* session_verifier::standing_of(const std::string& sub)
     return it == m_standing.end() ? nullptr : &it->second;
 }
 
-bool session_verifier::verified(std::string_view token, bool bearer, int64_t now, who& out)
+bool session_verifier::verified(std::string_view token, bool bearer, int64_t now, who& out, bool services)
 {
     for (const auto& k : m_keys->keys)
     {
@@ -132,6 +132,17 @@ bool session_verifier::verified(std::string_view token, bool bearer, int64_t now
                 LOG_WARN(("idp: an access token given to client \"" + c["aud"] +
                           "\" was refused; --idp-audience names the clients whose tokens this runtime takes").c_str());
             return false;
+        }
+        // A client signed in as itself has no account to ask; its token holds until it expires.
+        if (c["sub"].starts_with(service_prefix))
+        {
+            if (!bearer || !services || c["sub"].substr(service_prefix.size()) != c["client_id"])
+                return false;
+            int64_t exp = 0;
+            const std::string e = c["exp"];
+            std::from_chars(e.data(), e.data() + e.size(), exp);
+            out = who{c["sub"], {}, {}, false, issued_ms(c), {}, true, exp};
+            return true;
         }
         // The token's signature says who; whether that sign-in still holds, and the admin bit, the account says now.
         const standing* s = standing_of(c["sub"]);
@@ -180,12 +191,12 @@ bool session_verifier::check(std::string_view cookies, who& out)
     return found && !two;
 }
 
-bool session_verifier::check_bearer(std::string_view token, who& out)
+bool session_verifier::check_bearer(std::string_view token, who& out, bool services)
 {
     if (!enabled())
         return false;
     reload();
-    return m_keys && !token.empty() && verified(token, true, wall::now_sec(), out);
+    return m_keys && !token.empty() && verified(token, true, wall::now_sec(), out, services);
 }
 
 bool session_verifier::holds(const std::string& sub, int64_t given_ms, bool& admin)

@@ -20,6 +20,8 @@ namespace socketley::idp
 
 // The cookie an idp runtime signs a browser in with, which every runtime that trusts it reads.
 inline constexpr std::string_view session_cookie_name = "skl_idp";
+// The subject of a token the client credentials grant gave, before the client's id; no account id starts so.
+inline constexpr std::string_view service_prefix = "client:";
 // The same session as a cookie of the provider's host alone, which the provider takes its own sign-in from where it is
 // served over HTTPS: a page on another name under the same domain can set a skl_idp of its own that the browser sends
 // here first (at a longer path), but no __Host- cookie of another host's.
@@ -45,6 +47,8 @@ struct client
     bool device{false};
     // Whether its access tokens may ask for SSH certificates, which `ssh` in place of a redirect allows.
     bool ssh{false};
+    // Whether it may have tokens of its own by the client credentials grant (RFC 6749 4.4), which `service` allows.
+    bool service{false};
 
     // What a person is shown it is, and whether it named itself by the https address of its metadata document.
     std::string name;
@@ -56,7 +60,7 @@ struct client
 };
 
 // `id secret redirect [redirect...]` a line, `-` as the secret for a public client, `device` among the redirects
-// for the device grant, `ssh` for SSH certificates, `#` starting a comment; false with `why` naming the line for anything else, so a client is
+// for the device grant, `ssh` for SSH certificates, `service` for the client credentials grant, `#` starting a comment; false with `why` naming the line for anything else, so a client is
 // never half read.
 bool parse_clients(std::string_view text, std::vector<client>& out, std::string& why);
 

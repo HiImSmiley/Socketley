@@ -47,13 +47,17 @@ public:
         int64_t issued_ms{0};
         // The session or grant it is of, which a sign-out of that one alone ends; empty for none.
         std::string sid;
+        // The client credentials grant's: `sub` is client:<id>, no account stands behind it, and it holds until it
+        // expires, `expires` in seconds.
+        bool service{false};
+        int64_t expires{0};
     };
 
     // The signed-in account a request's Cookie fields name, false when none does.
     bool check(std::string_view cookies, who& out);
     // The account an access token names, for an `Authorization: Bearer`, when the client it was given to is one of
-    // the audiences configure() named.
-    bool check_bearer(std::string_view token, who& out);
+    // the audiences configure() named; with `services`, a client credentials token of such a client as well.
+    bool check_bearer(std::string_view token, who& out, bool services = false);
     // Whether a sign-in check() or check_bearer() took, the account `sub` given it at `given_ms`, still holds by its
     // account's standing now, and with `admin` whether the account is an admin now; for what lives past one request.
     bool holds(const std::string& sub, int64_t given_ms, bool& admin);
@@ -87,7 +91,7 @@ private:
     standing_table m_standing;
     std::optional<socketley::file_stamp> m_standing_stamp;
     bool m_standing_read{false};
-    bool verified(std::string_view token, bool bearer, int64_t now, who& out);
+    bool verified(std::string_view token, bool bearer, int64_t now, who& out, bool services = false);
     // Sessions already verified, so a signature is checked once a session and not once a request; the standing is
     // looked up on every request, so a remembered session never outlives its account's sign-out.
     verified_tokens m_seen;
