@@ -1903,6 +1903,9 @@ std::string stream_run::stats() const
     st::put(out, "log_bytes", log_bytes);
     st::put(out, "log_room_bytes", room);
     st::put(out, "log_rooms", m_ring.rooms);
+    st::put(out, "log_inline_writes", m_ring.inline_writes);
+    st::put(out, "log_ring_writes", m_ring.ring_writes);
+    st::put(out, "log_slow_inline", m_ring.slow_inline);
     st::put(out, "groups", m_groups.all().size());
     st::put(out, "requests", m_c.requests);
     st::put(out, "records_in", m_c.records_in);

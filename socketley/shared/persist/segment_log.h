@@ -80,6 +80,10 @@ public:
     uint64_t fsyncs{0};
     uint64_t rooms{0};
     uint64_t write_errors{0};
+    // Appends written from the loop, those left to the ring, and inline ones that took past a millisecond, after
+    // which the ring writes them all for ten seconds.
+    uint64_t inline_writes{0}, ring_writes{0}, slow_inline{0};
+    int64_t inline_off_until_ms{0};
 
 private:
     event_loop& m_loop;

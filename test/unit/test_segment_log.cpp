@@ -258,6 +258,9 @@ TEST_CASE("retention lets go of whole old segments, never the one written last, 
     }
     const size_t segs = l->segment_count();
     REQUIRE(segs > 2);
+    // Each small append was written from the loop, none handed to the ring's workers.
+    CHECK(h.ring->inline_writes >= 12);
+    CHECK(h.ring->ring_writes == 0);
     l->retain(1000 + 500);
     CHECK(l->segment_count() == segs);
     l->retain(1000 + 5000);

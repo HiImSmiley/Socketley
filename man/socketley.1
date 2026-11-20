@@ -20831,11 +20831,21 @@ reads. A produced batch is written to its log straight from the request, with
 the offsets the log assigns written into it in place, and a consumer is sent
 the bytes of the file with
 .BR sendfile (2),
-so a record is copied once on its way in and not at all on its way out. Every
-write and sync goes over the ring; at most one chain of writes and its
+so a record is copied once on its way in and not at all on its way out. At
+most one chain of writes and its
 .BR fdatasync (2)
-is in flight per partition, and each loop turn submits one for every partition
-written to, so many producers share one sync.
+is in flight per partition, and each loop turn makes one for every partition
+written to, so many producers share one sync. A turn's appends to a partition of
+up to 64 KiB are written into the page cache from the loop, since ext4 takes no
+non-blocking buffered write and the ring would hand each to a worker thread;
+larger ones and every sync go over the ring, and so does everything for ten
+seconds after a write from the loop took more than a millisecond.
+.B stats
+counts
+.BR log_inline_writes ,
+.B log_ring_writes
+and
+.BR log_slow_inline .
 .PP
 A batch may be compressed with any codec Kafka has:
 .BR gzip ,

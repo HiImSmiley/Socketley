@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -613,6 +614,9 @@ void log::when_durable(int64_t end, std::function<void(bool)> fn)
     m_waiters.emplace_back(end, std::move(fn));
 }
 
+// The bytes of a turn's appends written from the loop rather than by the ring.
+static constexpr uint64_t inline_max = 64u << 10;
+
 void log::end_of_turn(int64_t now_ms)
 {
     if (m_offline || m_destroyed || in_flight())
@@ -649,21 +653,67 @@ void log::end_of_turn(int64_t now_ms)
                 if (std::find(fds.begin(), fds.end(), m_segs[i].fd) == fds.end())
                     fds.push_back(m_segs[i].fd);
     }
-    const size_t ops = f->writes.size() + fds.size();
-    f->reqs.resize(ops);
-    f->remaining = static_cast<uint32_t>(ops);
     f->end = f->writes.empty() ? m_written : f->writes.back().end;
     event_loop& loop = m_ring.loop();
-    if (!loop.reserve_sqes(static_cast<unsigned>(ops)))
+    // At most every write, every sync and a nop, whichever of them go to the ring.
+    if (!loop.reserve_sqes(static_cast<unsigned>(f->writes.size() + fds.size() + 1)))
     {
         // Put back for the next turn, in order.
         for (size_t i = f->writes.size(); i-- > 0;)
             m_queued.insert(m_queued.begin(), std::move(f->writes[i]));
         return;
     }
-    size_t k = 0;
+    // A small append is written here: ext4 takes no RWF_NOWAIT buffered write, so the ring would hand each to an
+    // io-wq thread and wait 8-32 us for it, where a write into the page cache takes a few.
+    size_t first_ring = 0;
+    uint64_t small = 0;
     for (const auto& w : f->writes)
+        small += w.len;
+    if (small <= inline_max && now_ms >= m_ring.inline_off_until_ms)
+        for (; first_ring < f->writes.size(); ++first_ring)
+        {
+            pending& w = f->writes[first_ring];
+            const auto began = std::chrono::steady_clock::now();
+            const ssize_t r = ::pwrite(w.fd, w.data, w.len, static_cast<off_t>(w.pos));
+            const int e = errno;
+            // One that blocked (dirty pages throttled, a journal waited on) hands the next ten seconds to the ring.
+            if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(1))
+            {
+                ++m_ring.slow_inline;
+                m_ring.inline_off_until_ms = now_ms + 10000;
+            }
+            if (r == static_cast<ssize_t>(w.len))
+            {
+                ++m_ring.inline_writes;
+                continue;
+            }
+            if (r < 0 && e != EAGAIN && e != EINTR)
+            {
+                f->ok = false;
+                f->why = std::string("write failed: ") + std::strerror(e);
+                first_ring = f->writes.size();
+                fds.clear();
+                break;
+            }
+            // What was not written goes to the ring, from where this write stopped.
+            if (r > 0)
+            {
+                w.data += r;
+                w.pos += static_cast<uint64_t>(r);
+                w.len -= static_cast<uint32_t>(r);
+            }
+            break;
+        }
+    const size_t ring_writes = f->writes.size() - first_ring;
+    const bool nop = ring_writes == 0 && fds.empty();
+    const size_t ops = ring_writes + fds.size() + (nop ? 1 : 0);
+    f->reqs.resize(ops);
+    f->remaining = static_cast<uint32_t>(ops);
+    m_ring.ring_writes += ring_writes;
+    size_t k = 0;
+    for (size_t i = first_ring; i < f->writes.size(); ++i)
     {
+        const pending& w = f->writes[i];
         io_request& r = f->reqs[k];
         r.owner = &m_ring;
         r.buffer = reinterpret_cast<char*>(f.get());
@@ -671,6 +721,16 @@ void log::end_of_turn(int64_t now_ms)
         r.length = w.len;
         ++k;
         loop.submit_file_write(w.fd, w.data, w.len, w.pos, &r, !fds.empty() && k < ops);
+    }
+    // Everything written here and nothing to sync: the flight ends through the ring all the same, on a later turn.
+    if (nop)
+    {
+        io_request& r = f->reqs[k];
+        r.owner = &m_ring;
+        r.buffer = reinterpret_cast<char*>(f.get());
+        r.type = op_nop;
+        ++k;
+        loop.submit_nop(&r);
     }
     for (const int fd : fds)
     {
