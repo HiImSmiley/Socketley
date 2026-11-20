@@ -1606,6 +1606,25 @@ project "fuzz_h2_session"
 
 -- ─── Fuzz: the Sieve interpreter's step budget, over scripts and messages made to cost ───
 
+project "fuzz_h2_client"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_h2_client.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/http/hpack.cpp",
+        "socketley/shared/http/h2_client.cpp"
+    }
+
+    fuzz_target_settings()
+
+-- ─── Fuzz: the Sieve interpreter's step budget, over scripts and messages made to cost ───
+
 project "fuzz_sieve_budget"
     kind "ConsoleApp"
     language "C++"

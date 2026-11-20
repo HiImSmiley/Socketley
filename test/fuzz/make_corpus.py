@@ -2428,6 +2428,7 @@ KEPT_BUDGET = {
     "httpcodecs": 44,    # 37 kept, all lf-
     "mailsessions": 72,  # 64 kept, 60 of them lf-
     "h2session": 52,     # 44 kept, 43 of them lf-
+    "h2client": 24,      # 0 kept
     "statejson": 68,     # 60 kept, all lf-
     "editmerge": 68,     # 62 kept, 60 of them lf-
     "wsreassembly": 84,  # 78 kept, all lf-
@@ -3503,6 +3504,43 @@ def sievebudget_seeds():
     out["includes"] = bytes([2, 0, 0, 1, 1, 1, 1, 1, 8]) + bytes([6, 6, 6, 6, 6, 6, 6, 6] * 8)
     return out
 
+def h2client_seeds():
+    import struct
+    def fr(t, flags, sid, payload=b""):
+        return struct.pack(">I", len(payload))[1:] + bytes([t, flags]) + struct.pack(">I", sid) + payload
+    DATA, HEADERS, PRIORITY, RST, SETTINGS, PUSH, PING, GOAWAY, WU, CONT = range(10)
+    ok_head = b"\x88"                                     # :status 200, indexed
+    ct = b"\x0f\x10\x17application/dns-message"           # content-type, literal, never indexed
+    answer = b"\x00\x00\x81\x80" + b"\x00\x01" * 2 + b"\x00" * 4
+    def seed(opening, cut, body, settings=True, midway=False):
+        return bytes([opening | (0x10 if settings else 0) | (0x20 if midway else 0), cut]) + body
+    return {
+        # One request answered whole, then two, then over CONTINUATIONs and cut into reads of a byte.
+        "one": seed(1, 0, fr(HEADERS, 4, 1, ok_head + ct) + fr(DATA, 1, 1, answer)),
+        "two": seed(2, 7, fr(HEADERS, 4, 3, ok_head) + fr(DATA, 1, 3, answer) + fr(HEADERS, 4, 1, ok_head) +
+                    fr(DATA, 1, 1, answer)),
+        "continuation": seed(1, 1, fr(HEADERS, 0, 1, ok_head) + fr(CONT, 4, 1, ct) + fr(DATA, 1, 1, answer)),
+        "headers_end_stream": seed(1, 0, fr(HEADERS, 5, 1, b"\x8d")),                     # 404, no body
+        "interim_then_final": seed(1, 0, fr(HEADERS, 4, 1, b"\x08\x03100") + fr(HEADERS, 4, 1, ok_head) +
+                                   fr(DATA, 1, 1, answer)),
+        "padded_data": seed(1, 0, fr(HEADERS, 4, 1, ok_head) + fr(DATA, 9, 1, b"\x04" + answer + b"\0" * 4)),
+        "reset": seed(3, 0, fr(RST, 0, 3, struct.pack(">I", 7)) + fr(HEADERS, 4, 1, ok_head) + fr(DATA, 1, 1, answer)),
+        "goaway_part": seed(3, 0, fr(GOAWAY, 0, 0, struct.pack(">II", 1, 0)) + fr(HEADERS, 5, 1, ok_head)),
+        "settings_window": seed(4, 0, fr(SETTINGS, 0, 0, struct.pack(">HI", 4, 10) + struct.pack(">HI", 3, 1)) +
+                                fr(WU, 0, 0, struct.pack(">I", 1000)) + fr(WU, 0, 1, struct.pack(">I", 1000)),
+                                settings=False),
+        "settings_bad_frame_size": seed(1, 0, fr(SETTINGS, 0, 0, struct.pack(">HI", 5, 100)), settings=False),
+        "ping": seed(0, 0, fr(PING, 0, 0, b"12345678") + fr(PING, 1, 0, b"abcdefgh")),
+        "push_refused": seed(1, 0, fr(PUSH, 4, 1, struct.pack(">I", 2) + ok_head)),
+        "data_on_unknown": seed(1, 0, fr(DATA, 1, 9, answer)),
+        "data_before_head": seed(1, 0, fr(DATA, 1, 1, answer)),
+        "bad_hpack": seed(1, 0, fr(HEADERS, 5, 1, b"\xff\xff\xff\xff\xff")),
+        "frame_too_long": seed(1, 0, struct.pack(">I", 0x10000)[1:] + bytes([DATA, 0]) + struct.pack(">I", 1)),
+        "midway_request": seed(1, 3, fr(HEADERS, 4, 1, ok_head) + fr(DATA, 1, 1, answer) + fr(WU, 0, 0, struct.pack(">I", 5)),
+                               midway=True),
+        "unknown_type": seed(1, 0, fr(0x22, 0, 0, b"x") + fr(HEADERS, 5, 1, ok_head)),
+    }
+
 def h2session_seeds():
     import struct
     def fr(t, flags, sid, payload=b""):
@@ -3649,6 +3687,7 @@ def main(argv):
                         ("httpcodecs", httpcodecs_seeds()),
                         ("mailsessions", mailsessions_seeds()),
                         ("h2session", h2session_seeds()),
+                        ("h2client", h2client_seeds()),
                         ("statejson", statejson_seeds()),
                         ("editmerge", editmerge_seeds()),
                         ("wsreassembly", wsreassembly_seeds()),
