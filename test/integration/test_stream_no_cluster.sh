@@ -49,7 +49,8 @@ grep -q 'no-cluster: its 4 shards answer as one broker' "$SOCKETLEY_DLOG" && ok 
 show=$("$BIN" show nc 2>&1)
 python3 -c 'import json,sys; assert json.loads(sys.argv[1]).get("no_cluster") is True' "$show" 2>/dev/null && ok \
     || bad "show and the runtime's state keep no_cluster" "$show"
-"$BIN" nc topic create comp --partitions 4 --compact --config segment.bytes=16384 >/dev/null 2>&1 \
+# The cleaner waits twenty seconds after a segment's newest record, so the reads before it are read before it.
+"$BIN" nc topic create comp --partitions 4 --compact --config segment.bytes=16384 --config min.compaction.lag.ms=20000 >/dev/null 2>&1 \
     && ok || bad "a compacted topic of small segments is made" ""
 
 stat_sum() { "$BIN" stats nc 2>/dev/null | awk -F: -v k="$1" '$1 ~ k"$" {s += $2} END {print s + 0}'; }

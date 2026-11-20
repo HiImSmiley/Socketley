@@ -287,7 +287,9 @@ TEST_CASE("a compaction keeps the newest record of each key at its own offset")
         REQUIRE(l->append_copy(b.finish(), 0, out));
         h.settle(*l);
     }
-    auto plan = l->plan_compaction(1700000000000, 86400000);
+    // Under min.compaction.lag.ms of a minute, records a second old are left alone, and an hour later taken.
+    CHECK_FALSE(l->plan_compaction(1700000001000, 86400000, 60000));
+    auto plan = l->plan_compaction(1700000000000 + 3600000, 86400000, 60000);
     REQUIRE(plan);
     plan->run();
     REQUIRE(plan->ok);

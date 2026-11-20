@@ -955,10 +955,12 @@ void stream_run::compact_next(int64_t now_ms)
         return;
     partition* p = candidates[m_compact_cursor++ % candidates.size()];
     const topic_meta* t = m_topics.find(p->topic);
-    int64_t horizon = 86400000;
+    int64_t horizon = 86400000, lag = 0;
     if (auto it = t->configs.find("delete.retention.ms"); it != t->configs.end())
         std::from_chars(it->second.data(), it->second.data() + it->second.size(), horizon);
-    std::shared_ptr<seglog::compaction> plan = p->log->plan_compaction(now_ms, horizon);
+    if (auto it = t->configs.find("min.compaction.lag.ms"); it != t->configs.end())
+        std::from_chars(it->second.data(), it->second.data() + it->second.size(), lag);
+    std::shared_ptr<seglog::compaction> plan = p->log->plan_compaction(now_ms, horizon, lag);
     if (!plan)
         return;
     m_compacting = true;

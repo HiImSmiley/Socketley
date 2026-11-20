@@ -1145,7 +1145,7 @@ compaction::~compaction()
         ::close(active.fd);
 }
 
-std::unique_ptr<compaction> log::plan_compaction(int64_t now_ms, int64_t delete_retention_ms) const
+std::unique_ptr<compaction> log::plan_compaction(int64_t now_ms, int64_t delete_retention_ms, int64_t min_lag_ms) const
 {
     if (m_offline || m_destroyed || m_segs.size() < 2)
         return nullptr;
@@ -1157,7 +1157,7 @@ std::unique_ptr<compaction> log::plan_compaction(int64_t now_ms, int64_t delete_
     for (size_t i = 0; i + 1 < m_segs.size(); ++i)
     {
         const segment& s = m_segs[i];
-        if (s.base >= m_durable_seg)
+        if (s.base >= m_durable_seg || (min_lag_ms > 0 && s.max_ts > now_ms - min_lag_ms))
             break;
         c->sealed.push_back({s.base, ::dup(s.fd), s.size});
         c->bytes_before += s.size;

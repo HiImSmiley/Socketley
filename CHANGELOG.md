@@ -165,6 +165,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   by sendfile all the same. `stats` counts `relayed_requests` and `relayed_bytes`.
 - A stream takes batches compressed with gzip, snappy, lz4 and zstd, opens them to check their records, and opens
   them for `consume`, `socketley.stream.read`, `stream dump --records` and the cleaner of a compacted topic.
+- A compacted topic's `min.compaction.lag.ms` is acted on: the cleaner takes only segments whose every record is at
+  least that old. It was taken and described, and ignored.
 - A stream coordinates KIP-848 consumer groups (`group.protocol=consumer` in librdkafka 2.4 and later, the Java
   client's `consumer`): ConsumerGroupHeartbeat and ConsumerGroupDescribe, the assignors `uniform` (the default) and
   `range` on the broker, subscriptions by regex resolved there, static members, and a partition handed to its new
