@@ -29050,13 +29050,13 @@ which is what glibc turns an
 .B fstat
 into.
 .IP \(bu 2
+A client's first dial and a proxy's setup, which wait for a name's first
+answer before the runtime serves anything: two seconds at most, from the
+resolver below, or from
 .BR getaddrinfo (3)
-on a client's first dial.
-It happens before the runtime serves anything, so a start against a resolver
-that is not answering takes as long as the resolver does.
-A proxy's setup asks its backends' names of the resolver below and waits at
-most two seconds for the first answers before it serves; a name not answered
-by then is asked again by the idle sweep.
+on a thread for a name it cannot say, so a start against a resolver that is not
+answering takes those two seconds and not the resolver's own retries. A client's start then fails; a
+proxy's name is asked again by the idle sweep.
 Other lookups ask the nameservers of
 .I /etc/resolv.conf
 from the loop itself, after checking

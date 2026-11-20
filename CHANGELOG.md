@@ -84,6 +84,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - A proxy's backend given by name is asked of the loop's resolver (and `daemon.resolver`'s) instead of getaddrinfo,
   its first answer waited for up to two seconds before the proxy serves, and an entrance route to a host name no
   longer holds the proxy's loop while it resolves.
+- A client's first dial to a name asks the loop's resolver (and `daemon.resolver`'s) instead of getaddrinfo, waiting
+  two seconds at most.
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.

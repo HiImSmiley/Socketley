@@ -26,6 +26,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "dns_client.h"
 #include "endpoint.h"
@@ -114,18 +115,16 @@ public:
     // How many threads of this process wait on the system's resolver now, for a test to read.
     static int threads_waiting() { return waiting().load(std::memory_order_relaxed); }
 
-    // The same question answered on the calling thread, for a start path that waits for its dial anyway.
-    state lookup_now(const std::string& host, int family, std::vector<address>& out)
+    // The same question waited for, for a start path that waits for its dial anyway: the loop's resolver asked until
+    // it answers, and a name it cannot say the system's on a thread, either one given up on after `within`.
+    state lookup_now(const std::string& host, int family, std::vector<address>& out,
+                     std::chrono::milliseconds within = std::chrono::milliseconds(2000))
     {
-        if (m_entries.size() > max_entries)
-            prune(std::chrono::steady_clock::now());
-        auto e = std::make_shared<entry>();
-        answer(*e, host, family);
-        m_entries[host + '\n' + std::to_string(family)] = e;
-        if (e->addrs.empty())
-            return state::failed;
-        out = e->addrs;
-        return state::ready;
+        const auto until = std::chrono::steady_clock::now() + within;
+        state st;
+        while ((st = lookup(host, family, out)) == state::pending && std::chrono::steady_clock::now() < until)
+            ::usleep(500);
+        return st == state::pending ? state::failed : st;
     }
 
     // Forgets what is known of `host`, so the next lookup asks again at once, as after a connect that failed.
