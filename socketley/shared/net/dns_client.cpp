@@ -426,6 +426,11 @@ void dns_client::take(job& j, question& q, const uint8_t* msg, size_t len)
         }
         else if (r.type == dns::type::TXT)
             q.records.push_back({0, dns::character_strings(rd, r.rdlen), ttl});
+        else if (r.type == dns::type::PTR)
+        {
+            if (std::string target = rr.name_text(r.rdata_at); !target.empty())
+                q.records.push_back({0, std::move(target), ttl});
+        }
         else if (r.type == dns::type::TLSA && r.rdlen >= 3)
             q.records.push_back({0, std::string(reinterpret_cast<const char*>(rd), r.rdlen), ttl});
         else if (r.type == dns::type::A && r.rdlen == 4)

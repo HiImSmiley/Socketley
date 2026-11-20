@@ -6,6 +6,7 @@
 #include "lua_db_api.h"
 #include "lua_mqtt_api.h"
 #include "lua_stream_api.h"
+#include "lua_dns_api.h"
 #include "lua_cache_api.h"
 #include "lua_password.h"
 #include "lua_mail_api.h"
@@ -1249,6 +1250,8 @@ void lua_context::cancel_timers()
         m_mqtt_client->cancel();
     if (m_stream_client)
         m_stream_client->cancel();
+    if (m_dns_client)
+        m_dns_client->cancel();
     if (m_mail_client)
         m_mail_client->cancel();
     if (m_cache_client)
@@ -3302,6 +3305,11 @@ void lua_context::register_bindings(runtime_instance* owner)
     if (!m_stream_client)
         m_stream_client = std::make_unique<lua_stream_client>(*this, *owner);
     m_stream_client->install(m_lua, sk);
+    if (!m_dns_client)
+        m_dns_client = std::make_unique<lua_dns_client>(*this, *owner);
+    sk.push();
+    m_dns_client->install(m_lua.lua_state(), -1);
+    lua_pop(m_lua.lua_state(), 1);
     if (!m_mail_client)
         m_mail_client = std::make_unique<lua_mail_client>(*this, *owner);
     m_mail_client->install(m_lua, sk);
