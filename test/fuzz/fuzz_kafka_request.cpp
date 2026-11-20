@@ -138,6 +138,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         case 42: pair<k::DeleteGroupsRequest, k::DeleteGroupsResponse>(body, vbyte, response); break;
         case 44: pair<k::IncrementalAlterConfigsRequest, k::IncrementalAlterConfigsResponse>(body, vbyte, response); break;
         case 47: pair<k::OffsetDeleteRequest, k::OffsetDeleteResponse>(body, vbyte, response); break;
+        case 68: pair<k::ConsumerGroupHeartbeatRequest, k::ConsumerGroupHeartbeatResponse>(body, vbyte, response); break;
+        case 69: pair<k::ConsumerGroupDescribeRequest, k::ConsumerGroupDescribeResponse>(body, vbyte, response); break;
         case 60: pair<k::DescribeClusterRequest, k::DescribeClusterResponse>(body, vbyte, response); break;
         case 61: pair<k::DescribeProducersRequest, k::DescribeProducersResponse>(body, vbyte, response); break;
         case 75: pair<k::DescribeTopicPartitionsRequest, k::DescribeTopicPartitionsResponse>(body, vbyte, response); break;

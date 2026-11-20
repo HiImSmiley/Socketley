@@ -626,6 +626,744 @@ void ApiVersionsResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool ConsumerGroupDescribeRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        group_ids.clear();
+        if (n > 0)
+        {
+            group_ids.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                group_ids.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    include_authorized_operations = r.i8() != 0;
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupDescribeRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(group_ids.size())) : w.count(static_cast<int32_t>(group_ids.size()));
+        for (const auto& e : group_ids)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    w.i8(include_authorized_operations ? 1 : 0);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupDescribeResponse::TopicPartitions::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupDescribeResponse::TopicPartitions::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    (true) ? w.compact_string(topic_name, false) : w.string(topic_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupDescribeResponse::Assignment::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topic_partitions.clear();
+        if (n > 0)
+        {
+            topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupDescribeResponse::Assignment::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topic_partitions.size())) : w.count(static_cast<int32_t>(topic_partitions.size()));
+        for (const auto& e : topic_partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupDescribeResponse::Member::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        member_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        instance_id_null = is_null;
+        instance_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_id_null = is_null;
+        rack_id = s;
+    }
+    member_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        client_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        client_host = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        subscribed_topic_names.clear();
+        if (n > 0)
+        {
+            subscribed_topic_names.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                subscribed_topic_names.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        subscribed_topic_regex_null = is_null;
+        subscribed_topic_regex = s;
+    }
+    if (!assignment.decode(r, v))
+        return false;
+    if (!target_assignment.decode(r, v))
+        return false;
+    if (v >= 1)
+    {
+        member_type = r.i8();
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupDescribeResponse::Member::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    (true) ? w.compact_string(instance_id, instance_id_null) : w.string(instance_id, instance_id_null);
+    (true) ? w.compact_string(rack_id, rack_id_null) : w.string(rack_id, rack_id_null);
+    w.i32(member_epoch);
+    (true) ? w.compact_string(client_id, false) : w.string(client_id, false);
+    (true) ? w.compact_string(client_host, false) : w.string(client_host, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(subscribed_topic_names.size())) : w.count(static_cast<int32_t>(subscribed_topic_names.size()));
+        for (const auto& e : subscribed_topic_names)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    (true) ? w.compact_string(subscribed_topic_regex, subscribed_topic_regex_null) : w.string(subscribed_topic_regex, subscribed_topic_regex_null);
+    assignment.encode(w, v);
+    target_assignment.encode(w, v);
+    if (v >= 1)
+    {
+        w.i8(member_type);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_state = s;
+    }
+    group_epoch = r.i32();
+    assignment_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        assignor_name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        members.clear();
+        if (n > 0)
+        {
+            members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!members.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    authorized_operations = r.i32();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupDescribeResponse::DescribedGroup::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    (true) ? w.compact_string(group_state, false) : w.string(group_state, false);
+    w.i32(group_epoch);
+    w.i32(assignment_epoch);
+    (true) ? w.compact_string(assignor_name, false) : w.string(assignor_name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(members.size())) : w.count(static_cast<int32_t>(members.size()));
+        for (const auto& e : members)
+            e.encode(w, v);
+    }
+    w.i32(authorized_operations);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupDescribeResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        groups.clear();
+        if (n > 0)
+        {
+            groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!groups.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupDescribeResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(groups.size())) : w.count(static_cast<int32_t>(groups.size()));
+        for (const auto& e : groups)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupHeartbeatRequest::TopicPartitions::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupHeartbeatRequest::TopicPartitions::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupHeartbeatRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        group_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        member_id = s;
+    }
+    member_epoch = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        instance_id_null = is_null;
+        instance_id = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        rack_id_null = is_null;
+        rack_id = s;
+    }
+    rebalance_timeout_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        subscribed_topic_names_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        subscribed_topic_names.clear();
+        if (n > 0)
+        {
+            subscribed_topic_names.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                subscribed_topic_names.push_back(((true) ? r.compact_string_nn() : r.string_nn()));
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        {
+            bool is_null = false;
+            std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+            if (is_null && !(v >= 1))
+                return false;
+            subscribed_topic_regex_null = is_null;
+            subscribed_topic_regex = s;
+        }
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        server_assignor_null = is_null;
+        server_assignor = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        topic_partitions_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        topic_partitions.clear();
+        if (n > 0)
+        {
+            topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupHeartbeatRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(group_id, false) : w.string(group_id, false);
+    (true) ? w.compact_string(member_id, false) : w.string(member_id, false);
+    w.i32(member_epoch);
+    (true) ? w.compact_string(instance_id, instance_id_null) : w.string(instance_id, instance_id_null);
+    (true) ? w.compact_string(rack_id, rack_id_null) : w.string(rack_id, rack_id_null);
+    w.i32(rebalance_timeout_ms);
+    if (subscribed_topic_names_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(subscribed_topic_names.size())) : w.count(static_cast<int32_t>(subscribed_topic_names.size()));
+        for (const auto& e : subscribed_topic_names)
+            (true) ? w.compact_string(e, false) : w.string(e, false);
+    }
+    if (v >= 1)
+    {
+        (true) ? w.compact_string(subscribed_topic_regex, (subscribed_topic_regex_null && v >= 1)) : w.string(subscribed_topic_regex, (subscribed_topic_regex_null && v >= 1));
+    }
+    (true) ? w.compact_string(server_assignor, server_assignor_null) : w.string(server_assignor, server_assignor_null);
+    if (topic_partitions_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topic_partitions.size())) : w.count(static_cast<int32_t>(topic_partitions.size()));
+        for (const auto& e : topic_partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupHeartbeatResponse::TopicPartitions::decode(reader& r, int16_t v)
+{
+    (void)v;
+    topic_id = r.uuid_();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupHeartbeatResponse::TopicPartitions::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.uuid_(topic_id);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupHeartbeatResponse::Assignment::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topic_partitions.clear();
+        if (n > 0)
+        {
+            topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupHeartbeatResponse::Assignment::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topic_partitions.size())) : w.count(static_cast<int32_t>(topic_partitions.size()));
+        for (const auto& e : topic_partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ConsumerGroupHeartbeatResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        member_id_null = is_null;
+        member_id = s;
+    }
+    member_epoch = r.i32();
+    heartbeat_interval_ms = r.i32();
+    if ((true) && r.i8() < 0)
+        assignment_null = true;
+    else
+    {
+        assignment_null = false;
+        if (!assignment.decode(r, v))
+            return false;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ConsumerGroupHeartbeatResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    (true) ? w.compact_string(member_id, member_id_null) : w.string(member_id, member_id_null);
+    w.i32(member_epoch);
+    w.i32(heartbeat_interval_ms);
+    if (assignment_null)
+        w.i8(-1);
+    else
+    {
+        if (true)
+            w.i8(1);
+        assignment.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool CreatePartitionsRequest::CreatePartitionsAssignment::decode(reader& r, int16_t v)
 {
     (void)v;

@@ -1570,8 +1570,12 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         {
             std::string out;
             for (const auto& [id, g] : m_groups.all())
-                out += id + " " + group_state_name(g->state) + " members=" + std::to_string(g->members.size()) +
-                       " generation=" + std::to_string(g->generation) + "\n";
+                if (g->kind == group_kind::consumer && g->cg)
+                    out += id + " " + consumer_state_name(*g->cg) + " members=" + std::to_string(g->cg->members.size()) +
+                           " epoch=" + std::to_string(g->cg->epoch) + " protocol=consumer\n";
+                else
+                    out += id + " " + group_state_name(g->state) + " members=" + std::to_string(g->members.size()) +
+                           " generation=" + std::to_string(g->generation) + "\n";
             return answer(out);
         }
         case verb::group_show:
@@ -1581,10 +1585,30 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             const group* g = m_groups.find(name);
             if (!g)
                 return answer("error: no group named " + name + " on this shard");
-            std::string out = "group " + name + " " + group_state_name(g->state) + " protocol " + g->protocol_name +
-                              " generation " + std::to_string(g->generation) + "\n";
-            for (const auto& [id, m] : g->members)
-                out += "  member " + id + " client " + m.client_id + " host " + m.client_host + "\n";
+            std::string out;
+            if (g->kind == group_kind::consumer && g->cg)
+            {
+                const consumer_group& cg = *g->cg;
+                out = "group " + name + " " + consumer_state_name(cg) + " protocol consumer assignor " + cg.assignor +
+                      " epoch " + std::to_string(cg.epoch) + "\n";
+                for (const auto& [id, m] : cg.members)
+                {
+                    out += "  member " + id + " epoch " + std::to_string(m.static_left ? -2 : m.epoch) + " client " +
+                           m.client_id + " host " + m.client_host + " partitions";
+                    for (const auto& [t, ps] : m.assigned)
+                        for (const int32_t p : ps)
+                            if (const topic_meta* tm = m_topics.find(t))
+                                out += " " + tm->name + "/" + std::to_string(p);
+                    out += "\n";
+                }
+            }
+            else
+            {
+                out = "group " + name + " " + group_state_name(g->state) + " protocol " + g->protocol_name +
+                      " generation " + std::to_string(g->generation) + "\n";
+                for (const auto& [id, m] : g->members)
+                    out += "  member " + id + " client " + m.client_id + " host " + m.client_host + "\n";
+            }
             for (const auto& [t, parts] : g->offsets)
                 for (const auto& [pi, c] : parts)
                 {

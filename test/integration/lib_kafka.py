@@ -612,6 +612,8 @@ def heartbeat(c, group, gen, member, v=3):
 def offset_commit(c, group, gen, member, topic, partition, offset, v=2):
     w = W(v >= 8)
     w.string(group).i32(gen).string(member)
+    if v >= 7:
+        w.string(None)
     if 2 <= v <= 4:
         w.i64(-1)
     w.count(1).string(topic).count(1).i32(partition).i64(offset)
@@ -627,6 +629,8 @@ def offset_commit(c, group, gen, member, topic, partition, offset, v=2):
 def offset_fetch(c, group, topic, partition, v=1):
     w = W(v >= 6)
     w.string(group).count(1).string(topic).count(1).i32(partition).tags()
+    if v >= 7:
+        w.i8(0)
     w.tags()
     r = c.call(9, v, w.b, flexible=v >= 6)
     if v >= 3:
@@ -651,3 +655,84 @@ def delete_records(c, topic, partition, before, v=1):
     r = c.call(21, v, w.b, flexible=v >= 2)
     r.i32()
     return r.array(lambda: (r.string(), r.array(lambda: (r.i32(), r.i64(), r.i16(), r.tags())[1:3]), r.tags())[1])[0][0]
+
+
+def consumer_heartbeat(c, group, member, epoch, topics=None, regex=None, assignor=None, owned=None,
+                       rebalance_ms=30000, instance=None, v=1):
+    """ConsumerGroupHeartbeat (KIP-848); owned is a list of (topic id, [partitions]) or None for unchanged.
+    Answers (error, message, member id, epoch, interval, assignment or None)."""
+    w = W(True)
+    w.string(group).string(member).i32(epoch).string(instance).string(None).i32(rebalance_ms)
+    if topics is None:
+        w.b += b"\x00"
+    else:
+        w.count(len(topics))
+        for t in topics:
+            w.string(t)
+    if v >= 1:
+        w.string(regex)
+    w.string(assignor)
+    if owned is None:
+        w.b += b"\x00"
+    else:
+        w.count(len(owned))
+        for tid, parts in owned:
+            w.b += tid
+            w.count(len(parts))
+            for p in parts:
+                w.i32(p)
+            w.tags()
+    w.tags()
+    r = c.call(68, v, w.b, flexible=True)
+    r.i32()
+    err = r.i16()
+    msg = r.string()
+    mid = r.string()
+    ep = r.i32()
+    interval = r.i32()
+    assignment = None
+    if r.i8() >= 0:
+        assignment = r.array(lambda: (r.uuid(), r.array(r.i32), r.tags())[:2])
+        r.tags()
+    return err, msg, mid, ep, interval, assignment
+
+
+def consumer_describe(c, groups, v=0):
+    """ConsumerGroupDescribe: {group: (error, state, epoch, assignor, [(member, epoch, [(topic, [parts])])])}."""
+    w = W(True)
+    w.count(len(groups))
+    for g in groups:
+        w.string(g)
+    w.i8(0).tags()
+    r = c.call(69, v, w.b, flexible=True)
+    r.i32()
+
+    def assignment():
+        tps = r.array(lambda: (r.uuid(), r.string(), r.array(r.i32), r.tags()))
+        r.tags()
+        return [(t[1], sorted(t[2])) for t in tps]
+
+    def member():
+        mid = r.string(); r.string(); r.string()
+        ep = r.i32()
+        r.string(); r.string()
+        r.array(r.string)
+        r.string()
+        a = assignment()
+        assignment()
+        if v >= 1:
+            r.i8()
+        r.tags()
+        return (mid, ep, a)
+
+    out = {}
+    for _ in range(r.uv() - 1):
+        err = r.i16(); r.string()
+        gid = r.string(); state = r.string()
+        ep = r.i32(); r.i32()
+        assignor = r.string()
+        members = r.array(member)
+        r.i32()
+        r.tags()
+        out[gid] = (err, state, ep, assignor, members)
+    return out

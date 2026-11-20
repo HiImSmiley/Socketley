@@ -1091,6 +1091,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --no-cluster (the shards one broker on -p alone)        ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Verbs: topics, topic create|show|delete, produce, consume,     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        groups, group show                                      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Groups: classic and KIP-848 (group.protocol=consumer), the     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        broker assigning with uniform or range                  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create stream events -p 9092 --anonymous -s ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""

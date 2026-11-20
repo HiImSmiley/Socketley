@@ -43,15 +43,15 @@ constexpr api_range served[] = {
     {1, 4, 12},   // Fetch
     {2, 1, 7},    // ListOffsets
     {3, 0, 12},   // Metadata
-    {8, 2, 8},    // OffsetCommit
-    {9, 1, 7},    // OffsetFetch
+    {8, 2, 9},    // OffsetCommit: v9 is the one a KIP-848 member commits with
+    {9, 1, 9},    // OffsetFetch: v8 asks for several groups, v9 names the KIP-848 member asking
     {10, 0, 4},   // FindCoordinator
     {11, 0, 9},   // JoinGroup
     {12, 0, 4},   // Heartbeat
     {13, 0, 5},   // LeaveGroup
     {14, 0, 5},   // SyncGroup
     {15, 0, 5},   // DescribeGroups
-    {16, 0, 4},   // ListGroups
+    {16, 0, 5},   // ListGroups
     {17, 0, 1},   // SaslHandshake: after v0 the tokens follow bare, after v1 in SaslAuthenticate
     {18, 0, 4},   // ApiVersions
     {19, 2, 7},   // CreateTopics
@@ -70,6 +70,8 @@ constexpr api_range served[] = {
     {47, 0, 0},   // OffsetDelete
     {60, 0, 1},   // DescribeCluster
     {61, 0, 0},   // DescribeProducers
+    {68, 0, 1},   // ConsumerGroupHeartbeat (KIP-848)
+    {69, 0, 1},   // ConsumerGroupDescribe
     {75, 0, 0},   // DescribeTopicPartitions
 };
 
@@ -219,6 +221,8 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 47: return offset_delete(c, v, corr, r);
         case 60: return describe_cluster(c, v, corr, r);
         case 61: return describe_producers(c, v, corr, r);
+        case 68: return consumer_group_heartbeat(c, v, corr, r);
+        case 69: return consumer_group_describe(c, v, corr, r);
         case 75: return describe_topic_partitions(c, v, corr, r);
         default: break;
     }
@@ -422,14 +426,22 @@ int stream_run::route(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, i
     switch (api)
     {
         case 8: { k::OffsetCommitRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
-        case 9: { k::OffsetFetchRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
         case 11: { k::JoinGroupRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
         case 12: { k::HeartbeatRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
         case 13: { k::LeaveGroupRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
         case 14: { k::SyncGroupRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
         case 47: { k::OffsetDeleteRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
+        case 68: { k::ConsumerGroupHeartbeatRequest q; return q.decode(r, v) ? to_coordinator(q.group_id) : -1; }
+        case 9:
+            if (v < 8)
+            {
+                k::OffsetFetchRequest q;
+                return q.decode(r, v) ? to_coordinator(q.group_id) : -1;
+            }
+            [[fallthrough]];
         case 15:
         case 42:
+        case 69:
         {
             // Several groups: each answered by its coordinator, in the order asked.
             std::vector<std::string> ids;
@@ -439,6 +451,22 @@ int stream_run::route(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, i
                 if (!q.decode(r, v))
                     return -1;
                 for (auto id : q.groups)
+                    ids.emplace_back(id);
+            }
+            else if (api == 9)
+            {
+                k::OffsetFetchRequest q;
+                if (!q.decode(r, v))
+                    return -1;
+                for (const auto& g : q.groups)
+                    ids.emplace_back(g.group_id);
+            }
+            else if (api == 69)
+            {
+                k::ConsumerGroupDescribeRequest q;
+                if (!q.decode(r, v))
+                    return -1;
+                for (auto id : q.group_ids)
                     ids.emplace_back(id);
             }
             else
@@ -476,6 +504,10 @@ int stream_run::route(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, i
                 };
                 if (api == 15)
                     pick(k::DescribeGroupsResponse{}, [](auto& x) -> auto& { return x.groups; });
+                else if (api == 9)
+                    pick(k::OffsetFetchResponse{}, [](auto& x) -> auto& { return x.groups; });
+                else if (api == 69)
+                    pick(k::ConsumerGroupDescribeResponse{}, [](auto& x) -> auto& { return x.groups; });
                 else
                     pick(k::DeleteGroupsResponse{}, [](auto& x) -> auto& { return x.results; });
             });
@@ -1860,7 +1892,7 @@ bool stream_run::offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32
     int16_t e = coordinator_shard(q.group_id) != m_shard ? err::not_coordinator
                 : !may(*c, acl_op::read, acl_resource::group, q.group_id)
                     ? err::group_authorization_failed
-                    : m_groups.may_commit(q.group_id, gen, v >= 1 ? q.member_id : "");
+                    : m_groups.may_commit(q.group_id, gen, v >= 1 ? q.member_id : "", v);
     const int64_t now = now_ms();
     std::vector<std::pair<std::string, std::string>> records;
     for (const auto& t : q.topics)
@@ -1934,10 +1966,67 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
     if (!q.decode(r, v))
         return bad_request(c);
     k::OffsetFetchResponse resp;
-    if (coordinator_shard(q.group_id) != m_shard)
+    // One group's offsets, of the topics asked or all of them, into `topics`; the group's error.
+    const auto one = [&](std::string_view gid, std::string_view member, int32_t epoch, bool all, const auto& asked,
+                         auto& topics) -> int16_t {
+        if (coordinator_shard(gid) != m_shard)
+            return err::not_coordinator;
+        if (!may(*c, acl_op::describe, acl_resource::group, gid))
+            return err::group_authorization_failed;
+        if (!member.empty())
+            if (const int16_t e = m_groups.may_fetch(gid, member, epoch); e != err::none)
+                return e;
+        const group* g = m_groups.find(gid);
+        const auto entry = [&](std::string_view topic, int32_t p, auto& out) {
+            out.partition_index = p;
+            out.committed_offset = -1;
+            out.committed_leader_epoch = -1;
+            out.metadata_null = false;
+            if (!g)
+                return;
+            auto t = g->offsets.find(std::string(topic));
+            if (t == g->offsets.end())
+                return;
+            auto it = t->second.find(p);
+            if (it == t->second.end())
+                return;
+            out.committed_offset = it->second.offset;
+            out.committed_leader_epoch = it->second.leader_epoch;
+            out.metadata = it->second.metadata;
+        };
+        if (all)
+        {
+            if (g)
+                for (const auto& [t, parts] : g->offsets)
+                {
+                    auto& tr = topics.emplace_back();
+                    tr.name = t;
+                    for (const auto& [p, cm] : parts)
+                        entry(t, p, tr.partitions.emplace_back());
+                }
+        }
+        else
+            for (const auto& t : asked)
+            {
+                auto& tr = topics.emplace_back();
+                tr.name = t.name;
+                for (const int32_t p : t.partition_indexes)
+                    entry(t.name, p, tr.partitions.emplace_back());
+            }
+        return err::none;
+    };
+    if (v >= 8)
+        for (const auto& gq : q.groups)
+        {
+            auto& gr = resp.groups.emplace_back();
+            gr.group_id = gq.group_id;
+            gr.error_code = one(gq.group_id, gq.member_id_null ? std::string_view() : gq.member_id, gq.member_epoch,
+                                gq.topics_null, gq.topics, gr.topics);
+        }
+    else
     {
-        resp.error_code = err::not_coordinator;
-        if (v < 2)
+        resp.error_code = one(q.group_id, {}, -1, v >= 2 && q.topics_null, q.topics, resp.topics);
+        if (resp.error_code == err::not_coordinator && v < 2)
             for (const auto& t : q.topics)
             {
                 auto& tr = resp.topics.emplace_back();
@@ -1945,52 +2034,7 @@ bool stream_run::offset_fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_
                 for (const int32_t p : t.partition_indexes)
                     tr.partitions.push_back({p, -1, -1, {}, false, err::not_coordinator});
             }
-        respond(c, 9, v, corr, resp);
-        return true;
     }
-    if (!may(*c, acl_op::describe, acl_resource::group, q.group_id))
-    {
-        resp.error_code = err::group_authorization_failed;
-        respond(c, 9, v, corr, resp);
-        return true;
-    }
-    const group* g = m_groups.find(q.group_id);
-    const auto entry = [&](std::string_view topic, int32_t p, k::OffsetFetchResponse::OffsetFetchResponsePartition& out) {
-        out.partition_index = p;
-        out.committed_offset = -1;
-        out.committed_leader_epoch = -1;
-        out.metadata_null = false;
-        if (!g)
-            return;
-        auto t = g->offsets.find(std::string(topic));
-        if (t == g->offsets.end())
-            return;
-        auto it = t->second.find(p);
-        if (it == t->second.end())
-            return;
-        out.committed_offset = it->second.offset;
-        out.committed_leader_epoch = it->second.leader_epoch;
-        out.metadata = it->second.metadata;
-    };
-    if (v >= 2 && q.topics_null)
-    {
-        if (g)
-            for (const auto& [t, parts] : g->offsets)
-            {
-                auto& tr = resp.topics.emplace_back();
-                tr.name = t;
-                for (const auto& [p, cm] : parts)
-                    entry(t, p, tr.partitions.emplace_back());
-            }
-    }
-    else
-        for (const auto& t : q.topics)
-        {
-            auto& tr = resp.topics.emplace_back();
-            tr.name = t.name;
-            for (const int32_t p : t.partition_indexes)
-                entry(t.name, p, tr.partitions.emplace_back());
-        }
     respond(c, 9, v, corr, resp);
     return true;
 }
@@ -2020,7 +2064,7 @@ bool stream_run::offset_delete(const std::shared_ptr<kconn>& c, int16_t v, int32
             pr.partition_index = p.partition_index;
             if (resp.error_code)
                 continue;
-            if (g->state != group_state::empty)
+            if (group_coordinator::subscribed_to(*g, t.name))
                 pr.error_code = err::group_subscribed_to_topic;
             else
             {
@@ -2082,6 +2126,14 @@ bool stream_run::describe_groups(const std::shared_ptr<kconn>& c, int16_t v, int
             d.group_state = "Dead";
             continue;
         }
+        if (g->kind == group_kind::consumer)
+        {
+            // Kafka's answer for a KIP-848 group, which ConsumerGroupDescribe describes.
+            d.error_code = err::group_id_not_found;
+            d.error_message = "the group is a consumer group, not a classic one";
+            d.error_message_null = false;
+            continue;
+        }
         d.group_state = group_state_name(g->state);
         d.protocol_type = g->protocol_type;
         d.protocol_data = g->state == group_state::stable ? std::string_view(g->protocol_name) : std::string_view();
@@ -2109,21 +2161,160 @@ bool stream_run::list_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t
     if (!q.decode(r, v))
         return bad_request(c);
     k::ListGroupsResponse resp;
+    const auto named = [](const std::vector<std::string_view>& filter, std::string_view what) {
+        return filter.empty() || std::any_of(filter.begin(), filter.end(), [&](std::string_view f) {
+                   return f.size() == what.size() && std::equal(f.begin(), f.end(), what.begin(), [](char a, char b) {
+                              return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+                          });
+               });
+    };
     for (const auto& [id, g] : m_groups.all())
     {
-        const std::string_view state = group_state_name(g->state);
+        const bool consumer = g->kind == group_kind::consumer && g->cg;
+        const std::string_view state = consumer ? consumer_state_name(*g->cg) : group_state_name(g->state);
+        const std::string_view type = consumer ? "consumer" : "classic";
         if (!may(*c, acl_op::describe, acl_resource::group, id))
             continue;
-        if (!q.states_filter.empty() &&
-            std::none_of(q.states_filter.begin(), q.states_filter.end(), [&](std::string_view s) { return s == state; }))
+        if (!named(q.states_filter, state) || !named(q.types_filter, type))
             continue;
         auto& lg = resp.groups.emplace_back();
         lg.group_id = g->id;
-        lg.protocol_type = g->protocol_type;
+        lg.protocol_type = consumer ? std::string_view("consumer") : std::string_view(g->protocol_type);
         lg.group_state = state;
-        lg.group_type = "classic";
+        lg.group_type = type;
     }
     respond(c, 16, v, corr, resp);
+    return true;
+}
+
+bool stream_run::consumer_group_heartbeat(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::ConsumerGroupHeartbeatRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    consumer_answer a;
+    if (coordinator_shard(q.group_id) != m_shard)
+        a.error = err::not_coordinator;
+    else if (!may(*c, acl_op::read, acl_resource::group, q.group_id))
+        a.error = err::group_authorization_failed;
+    else
+    {
+        consumer_beat b;
+        b.group = std::string(q.group_id);
+        b.member_id = std::string(q.member_id);
+        b.client_id = c->client_id;
+        b.client_host = peer_text(c->peer);
+        b.epoch = q.member_epoch;
+        b.rebalance_timeout_ms = q.rebalance_timeout_ms;
+        b.may_name = v == 0;
+        if (!q.instance_id_null)
+            b.instance_id = std::string(q.instance_id);
+        if (!q.rack_id_null)
+            b.rack_id = std::string(q.rack_id);
+        if (v >= 1 && !q.subscribed_topic_regex_null)
+            b.regex = std::string(q.subscribed_topic_regex);
+        if (!q.server_assignor_null)
+            b.assignor = std::string(q.server_assignor);
+        if (!q.subscribed_topic_names_null)
+            b.topics = std::vector<std::string>(q.subscribed_topic_names.begin(), q.subscribed_topic_names.end());
+        if (!q.topic_partitions_null)
+        {
+            tp_set owned;
+            for (const auto& tp : q.topic_partitions)
+                owned[tp.topic_id].insert(tp.partitions.begin(), tp.partitions.end());
+            b.owned = std::move(owned);
+        }
+        a = m_groups.consumer_heartbeat(now_ms(), b, m_topics.all(), [&](std::string_view topic) {
+            return may(*c, acl_op::describe, acl_resource::topic, topic);
+        });
+    }
+    k::ConsumerGroupHeartbeatResponse resp;
+    resp.error_code = a.error;
+    if (!a.message.empty())
+    {
+        resp.error_message = a.message;
+        resp.error_message_null = false;
+    }
+    if (!a.error)
+    {
+        resp.member_id = a.member_id;
+        resp.member_id_null = false;
+        resp.member_epoch = a.epoch;
+        resp.heartbeat_interval_ms = a.interval_ms;
+    }
+    if (a.assignment)
+    {
+        resp.assignment_null = false;
+        for (const auto& [t, ps] : *a.assignment)
+            resp.assignment.topic_partitions.push_back({t, std::vector<int32_t>(ps.begin(), ps.end())});
+    }
+    respond(c, 68, v, corr, resp);
+    return true;
+}
+
+bool stream_run::consumer_group_describe(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::ConsumerGroupDescribeRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::ConsumerGroupDescribeResponse resp;
+    const auto assignment = [&](const tp_set& s, k::ConsumerGroupDescribeResponse::Assignment& out) {
+        for (const auto& [t, ps] : s)
+        {
+            const topic_meta* tm = m_topics.find(t);
+            out.topic_partitions.push_back({t, tm ? std::string_view(tm->name) : std::string_view(),
+                                            std::vector<int32_t>(ps.begin(), ps.end())});
+        }
+    };
+    for (const auto& id : q.group_ids)
+    {
+        auto& d = resp.groups.emplace_back();
+        d.group_id = id;
+        if (coordinator_shard(id) != m_shard)
+        {
+            d.error_code = err::not_coordinator;
+            continue;
+        }
+        if (!may(*c, acl_op::describe, acl_resource::group, id))
+        {
+            d.error_code = err::group_authorization_failed;
+            continue;
+        }
+        const group* g = m_groups.find(id);
+        if (!g || g->kind != group_kind::consumer || !g->cg)
+        {
+            // What librdkafka and the Java admin take to ask DescribeGroups instead.
+            d.error_code = err::group_id_not_found;
+            d.error_message = g ? "the group is not a consumer group" : "no such group";
+            d.error_message_null = false;
+            continue;
+        }
+        const consumer_group& cg = *g->cg;
+        d.group_state = consumer_state_name(cg);
+        d.group_epoch = cg.epoch;
+        d.assignment_epoch = cg.assignment_epoch;
+        d.assignor_name = cg.assignor;
+        for (const auto& [mid, m] : cg.members)
+        {
+            auto& dm = d.members.emplace_back();
+            dm.member_id = m.id;
+            dm.instance_id = m.instance_id;
+            dm.instance_id_null = m.instance_id.empty();
+            dm.rack_id = m.rack_id;
+            dm.rack_id_null = m.rack_id.empty();
+            dm.member_epoch = m.static_left ? -2 : m.epoch;
+            dm.client_id = m.client_id;
+            dm.client_host = m.client_host;
+            dm.subscribed_topic_names.assign(m.topics.begin(), m.topics.end());
+            dm.subscribed_topic_regex = m.regex_text;
+            dm.subscribed_topic_regex_null = m.regex_text.empty();
+            assignment(m.assigned, dm.assignment);
+            if (auto t = cg.target.find(mid); t != cg.target.end())
+                assignment(t->second, dm.target_assignment);
+            dm.member_type = 1;
+        }
+    }
+    respond(c, 69, v, corr, resp);
     return true;
 }
 

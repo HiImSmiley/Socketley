@@ -71,4 +71,9 @@ inline constexpr int16_t unknown_topic_id = 100;
 inline constexpr int16_t fenced_leader_epoch = 74;
 inline constexpr int16_t unknown_leader_epoch = 75;
 inline constexpr int16_t unsupported_compression_type = 76;
+inline constexpr int16_t fenced_member_epoch = 110;
+inline constexpr int16_t unreleased_instance_id = 111;
+inline constexpr int16_t unsupported_assignor = 112;
+inline constexpr int16_t stale_member_epoch = 113;
+inline constexpr int16_t invalid_regular_expression = 128;
 }   // namespace socketley::kafka::err

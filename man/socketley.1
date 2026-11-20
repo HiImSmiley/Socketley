@@ -20853,6 +20853,32 @@ keeps its committed offsets in a log of its own,
 .BR <dir>/__consumer_offsets\-<shard> ,
 in the records Kafka keeps them in.
 .PP
+A group speaks the classic protocol (JoinGroup and SyncGroup, the client's
+leader assigning) or KIP-848's, which librdkafka 2.4 and later speak with
+.B group.protocol=consumer
+and the Java client with
+.BR group.protocol=consumer :
+the coordinator resolves each member's topics, a regex among them (RE2's
+syntax, matched against the whole name, never an internal topic), and assigns
+the partitions itself with
+.B uniform
+(the default: the members' counts differ by at most one, each partition kept by
+the member that had it as far as that allows) or
+.B range
+(each topic in ranges over its members, as the classic range assignor), as the
+client's
+.B group.remote.assignor
+names. A partition reaches its new member only after the one before said, in a
+heartbeat, that it gave it up. Every heartbeat is answered at once; a member
+holding its share is asked to beat every 5 seconds, one on its way to it every
+half second, and one silent for 45 seconds is out of the group, its partitions
+given to the others. A member commits with its epoch at OffsetCommit v9. A
+group is of one kind while it has members, and becomes the other, its offsets
+kept, once it has none; a classic member is refused a KIP-848 group with
+members (INCONSISTENT_GROUP_PROTOCOL), and a KIP-848 one a classic group with
+members (GROUP_ID_NOT_FOUND). Groups are not kept over a restart: a member
+comes back to UNKNOWN_MEMBER_ID and joins again, as a classic one does.
+.PP
 The broker's address in the metadata is the first name of
 .B \-\-domain
 when it is given, and otherwise the address the client reached it at, so
@@ -20868,8 +20894,9 @@ up to
 .BR max_wait_ms ,
 the first batch whole however large), ListOffsets (earliest, latest, by
 time), OffsetForLeaderEpoch, FindCoordinator, JoinGroup, SyncGroup, Heartbeat,
-LeaveGroup, OffsetCommit, OffsetFetch, OffsetDelete, DescribeGroups,
-ListGroups, DeleteGroups, InitProducerId, CreateTopics, DeleteTopics,
+LeaveGroup, ConsumerGroupHeartbeat, ConsumerGroupDescribe, OffsetCommit,
+OffsetFetch, OffsetDelete, DescribeGroups, ListGroups, DeleteGroups,
+InitProducerId, CreateTopics, DeleteTopics,
 CreatePartitions, DeleteRecords, DescribeConfigs, AlterConfigs,
 IncrementalAlterConfigs, DescribeCluster, DescribeLogDirs, DescribeProducers
 and DescribeTopicPartitions, each from Kafka's lowest version to the highest
@@ -21151,7 +21178,8 @@ read, its CRC does not hold, or its records do not open.
 .BI "socketley " stream " groups"
 .TP
 .BI "socketley " stream " group show " group
-A group's members and its committed offsets with their lag.
+A group's members and its committed offsets with their lag; for a KIP-848
+group its assignor and epoch, and each member's epoch and partitions.
 .TP
 .BI "socketley " stream " lag " \fR[\fIgroup\fR]
 Every group's committed offset of each partition, the partition's end and how

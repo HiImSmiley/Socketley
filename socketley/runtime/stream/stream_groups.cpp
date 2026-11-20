@@ -77,6 +77,18 @@ void group_coordinator::join(int64_t now_ms, const join_request& r, join_cb cb)
         return cb(out);
     }
     group& g = get_or_make(r.group);
+    if (g.kind == group_kind::consumer)
+    {
+        // A KIP-848 group with members takes no classic member; one without becomes classic again.
+        if (!memberless(g))
+        {
+            out.error = err::inconsistent_group_protocol;
+            return cb(out);
+        }
+        g.kind = group_kind::classic;
+        g.cg.reset();
+        g.protocol_type.clear();
+    }
     if (!g.members.empty())
     {
         if (g.protocol_type != r.protocol_type)
@@ -470,6 +482,11 @@ void group_coordinator::tick(int64_t now_ms)
     for (auto& [gid, gp] : m_groups)
     {
         group& g = *gp;
+        if (g.kind == group_kind::consumer)
+        {
+            consumer_tick(g, now_ms);
+            continue;
+        }
         std::vector<std::string> expired;
         for (const auto& [id, m] : g.members)
             if (!g.waiting_join.contains(id) && !g.waiting_sync.contains(id) && now_ms - m.last_heard_ms > m.session_timeout_ms)
@@ -493,15 +510,30 @@ void group_coordinator::tick(int64_t now_ms)
     }
 }
 
-int16_t group_coordinator::may_commit(std::string_view group_id, int32_t generation, std::string_view member_id)
+int16_t group_coordinator::may_commit(std::string_view group_id, int32_t generation, std::string_view member_id,
+                                      int16_t version)
 {
     if (group_id.empty())
         return err::invalid_group_id;
     const group* g = find(group_id);
     if (generation < 0 && member_id.empty())
-        return !g || g->state == group_state::empty ? err::none : err::unknown_member_id;
+        return !g || memberless(*g) ? err::none : err::unknown_member_id;
     if (!g)
         return err::unknown_member_id;
+    if (g->kind == group_kind::consumer)
+    {
+        if (!g->cg)
+            return err::unknown_member_id;
+        auto it = g->cg->members.find(std::string(member_id));
+        if (it == g->cg->members.end())
+            return err::unknown_member_id;
+        if (version < 9)
+            return err::unsupported_version;
+        // A commit sent just before the heartbeat that raised its epoch still counts.
+        if (generation != it->second.epoch && generation != it->second.previous_epoch)
+            return err::stale_member_epoch;
+        return err::none;
+    }
     if (g->state == group_state::completing)
         return err::rebalance_in_progress;
     if (!g->members.contains(std::string(member_id)))
@@ -528,7 +560,7 @@ void group_coordinator::apply_delete(const std::string& group_id, const std::str
     t->second.erase(partition);
     if (t->second.empty())
         g->offsets.erase(t);
-    if (g->offsets.empty() && g->members.empty() && g->state == group_state::empty)
+    if (g->offsets.empty() && memberless(*g))
         m_groups.erase(group_id);
 }
 
@@ -538,7 +570,7 @@ int16_t group_coordinator::remove(std::string_view id, std::vector<std::pair<std
     if (it == m_groups.end())
         return err::group_id_not_found;
     group& g = *it->second;
-    if (g.state != group_state::empty || !g.members.empty())
+    if (!memberless(g))
         return err::non_empty_group;
     for (const auto& [t, parts] : g.offsets)
         for (const auto& [p, c] : parts)

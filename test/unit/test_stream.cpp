@@ -3,6 +3,9 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <unistd.h>
 
@@ -289,6 +292,298 @@ TEST_CASE("a join whose protocols no member shares is refused, and so is a sessi
     quick.session_timeout_ms = 100;
     g.join(0, quick, [&](const st::join_reply& x) { c = x; });
     CHECK(c.error == socketley::kafka::err::invalid_session_timeout);
+}
+
+// ─── KIP-848 groups ─────────────────────────────────────────────────────────
+
+namespace
+{
+namespace e = socketley::kafka::err;
+
+struct cg_fixture
+{
+    st::group_coordinator g;
+    std::map<std::string, st::topic_meta> topics;
+    std::function<bool(std::string_view)> any = [](std::string_view) { return true; };
+
+    void topic(const std::string& name, int parts, uint8_t idbyte)
+    {
+        st::topic_meta t;
+        t.name = name;
+        t.id[0] = idbyte;
+        t.owners.assign(static_cast<size_t>(parts), 0);
+        topics[name] = t;
+    }
+    k::uuid id(const std::string& name) { return topics[name].id; }
+    st::consumer_answer join(int64_t now, const std::string& member, std::vector<std::string> subs,
+                             std::optional<std::string> assignor = std::nullopt)
+    {
+        st::consumer_beat b;
+        b.group = "g";
+        b.member_id = member;
+        b.epoch = 0;
+        b.rebalance_timeout_ms = 30000;
+        b.topics = std::move(subs);
+        b.assignor = std::move(assignor);
+        b.owned = st::tp_set{};
+        return g.consumer_heartbeat(now, b, topics, any);
+    }
+    st::consumer_answer beat(int64_t now, const std::string& member, int32_t epoch,
+                             std::optional<st::tp_set> owned = std::nullopt)
+    {
+        st::consumer_beat b;
+        b.group = "g";
+        b.member_id = member;
+        b.epoch = epoch;
+        b.owned = std::move(owned);
+        return g.consumer_heartbeat(now, b, topics, any);
+    }
+};
+
+size_t count(const st::tp_set& s)
+{
+    size_t n = 0;
+    for (const auto& [t, ps] : s)
+        n += ps.size();
+    return n;
+}
+
+bool disjoint(const st::tp_set& a, const st::tp_set& b)
+{
+    for (const auto& [t, ps] : a)
+        if (auto it = b.find(t); it != b.end())
+            for (const int32_t p : ps)
+                if (it->second.contains(p))
+                    return false;
+    return true;
+}
+}   // namespace
+
+TEST_CASE("KIP-848: a second member gets its share only after the first gave it up, and no partition is held twice")
+{
+    cg_fixture f;
+    f.topic("t", 4, 1);
+    auto a = f.join(0, "A", {"t"});
+    REQUIRE(a.error == 0);
+    CHECK(a.epoch == 1);
+    REQUIRE(a.assignment);
+    CHECK(count(*a.assignment) == 4);
+    CHECK(a.interval_ms == f.g.heartbeat_ms);
+    st::tp_set a_has = *a.assignment;
+    CHECK(f.beat(10, "A", 1, a_has).assignment == std::nullopt);
+
+    // B joins: the target splits, but A still holds everything, so B is told an empty share and to beat again soon.
+    auto b = f.join(20, "B", {"t"});
+    REQUIRE(b.error == 0);
+    CHECK(b.epoch == 2);
+    REQUIRE(b.assignment);
+    CHECK(count(*b.assignment) == 0);
+    CHECK(b.interval_ms == st::group_coordinator::reconciling_heartbeat_ms);
+    CHECK(std::string(st::consumer_state_name(*f.g.find("g")->cg)) == "Reconciling");
+
+    // A is told to keep two; its epoch stays until it says it gave the other two up.
+    auto a2 = f.beat(30, "A", 1, a_has);
+    REQUIRE(a2.error == 0);
+    CHECK(a2.epoch == 1);
+    REQUIRE(a2.assignment);
+    CHECK(count(*a2.assignment) == 2);
+    // Still holding them, B gets nothing yet.
+    auto b2 = f.beat(40, "B", 2, st::tp_set{});
+    CHECK(b2.assignment == std::nullopt);
+    a_has = *a2.assignment;
+    auto a3 = f.beat(50, "A", 1, a_has);
+    REQUIRE(a3.error == 0);
+    CHECK(a3.epoch == 2);
+    auto b3 = f.beat(60, "B", 2, st::tp_set{});
+    REQUIRE(b3.assignment);
+    CHECK(count(*b3.assignment) == 2);
+    CHECK(disjoint(a_has, *b3.assignment));
+    CHECK(b3.interval_ms == f.g.heartbeat_ms);
+    CHECK(std::string(st::consumer_state_name(*f.g.find("g")->cg)) == "Stable");
+
+    // A commit with the member's epoch is taken; an old epoch, the classic OffsetCommit version, or no member are not.
+    CHECK(f.g.may_commit("g", 2, "A", 9) == e::none);
+    CHECK(f.g.may_commit("g", 1, "A", 9) == e::none);
+    CHECK(f.g.may_commit("g", 0, "A", 9) == e::stale_member_epoch);
+    CHECK(f.g.may_commit("g", 2, "A", 8) == e::unsupported_version);
+    CHECK(f.g.may_commit("g", -1, "", 9) == e::unknown_member_id);
+    CHECK(f.g.may_fetch("g", "B", 2) == e::none);
+    CHECK(f.g.may_fetch("g", "C", 2) == e::unknown_member_id);
+}
+
+TEST_CASE("KIP-848: an epoch ahead or behind is fenced, the one before with nothing new is not")
+{
+    cg_fixture f;
+    f.topic("t", 2, 1);
+    auto a = f.join(0, "A", {"t"});
+    REQUIRE(a.epoch == 1);
+    CHECK(f.beat(1, "A", 7).error == e::fenced_member_epoch);
+    CHECK(f.beat(1, "Z", 1).error == e::unknown_member_id);
+    // A second member raises A to epoch 2 once A gave its half up.
+    f.join(2, "B", {"t"});
+    const st::tp_set all = *a.assignment;
+    auto a2 = f.beat(3, "A", 1, all);
+    REQUIRE(a2.assignment);
+    auto a3 = f.beat(4, "A", 1, *a2.assignment);
+    REQUIRE(a3.epoch == 2);
+    // The answer was lost: epoch 1 again, holding a subset of what it has, is taken; holding more is fenced.
+    CHECK(f.beat(5, "A", 1, *a2.assignment).error == e::none);
+    CHECK(f.beat(6, "A", 1, all).error == e::fenced_member_epoch);
+    // Fenced, it joins again with epoch 0 and the same id, and is given a share again.
+    auto again = f.join(7, "A", {"t"});
+    CHECK(again.error == e::none);
+    CHECK(again.epoch > 2);
+}
+
+TEST_CASE("KIP-848: a member silent past its session is removed and its partitions go to the others")
+{
+    cg_fixture f;
+    f.topic("t", 4, 1);
+    auto a = f.join(0, "A", {"t"});
+    auto b = f.join(0, "B", {"t"});
+    auto a2 = f.beat(1, "A", 1, *a.assignment);
+    REQUIRE(a2.assignment);
+    CHECK(f.beat(2, "A", 1, *a2.assignment).epoch == 2);
+    auto b2 = f.beat(4, "B", b.epoch, st::tp_set{});
+    REQUIRE(b2.assignment);
+    CHECK(count(*b2.assignment) == 2);
+    f.g.tick(f.g.consumer_session_ms - 100);
+    CHECK(f.g.find("g")->cg->members.size() == 2);
+    // A keeps beating; B goes silent.
+    f.beat(f.g.consumer_session_ms - 50, "A", f.g.find("g")->cg->members["A"].epoch);
+    f.g.tick(f.g.consumer_session_ms + 10);
+    REQUIRE(f.g.find("g")->cg->members.size() == 1);
+    auto a3 = f.beat(f.g.consumer_session_ms + 20, "A", f.g.find("g")->cg->members["A"].epoch);
+    REQUIRE(a3.assignment);
+    CHECK(count(*a3.assignment) == 4);
+}
+
+TEST_CASE("KIP-848: range shares each topic in ranges, uniform balances unequal subscriptions")
+{
+    cg_fixture f;
+    f.topic("a", 3, 1);
+    f.topic("b", 3, 2);
+    f.join(0, "m1", {"a", "b"}, "range");
+    f.join(0, "m2", {"a", "b"}, "range");
+    const auto& cg = *f.g.find("g")->cg;
+    CHECK(cg.assignor == "range");
+    // Co-partitioned: m1 has partitions 0 and 1 of both topics, m2 partition 2 of both.
+    CHECK(cg.target.at("m1").at(f.id("a")) == std::set<int32_t>{0, 1});
+    CHECK(cg.target.at("m1").at(f.id("b")) == std::set<int32_t>{0, 1});
+    CHECK(cg.target.at("m2").at(f.id("a")) == std::set<int32_t>{2});
+
+    cg_fixture u;
+    u.topic("a", 6, 1);
+    u.topic("b", 2, 2);
+    u.join(0, "x", {"a", "b"});
+    u.join(0, "y", {"a"});
+    u.join(0, "z", {"a"});
+    const auto& t = u.g.find("g")->cg->target;
+    // Eight partitions over three members; only x can take b's two.
+    CHECK(count(t.at("x")) + count(t.at("y")) + count(t.at("z")) == 8);
+    CHECK(t.at("x").contains(u.id("b")));
+    CHECK(t.at("x").at(u.id("b")).size() == 2);
+    for (const auto& m : {"x", "y", "z"})
+    {
+        CHECK(count(t.at(m)) >= 2);
+        CHECK(count(t.at(m)) <= 3);
+    }
+    CHECK(u.join(0, "w", {"a"}, "cooperative-sticky").error == e::unsupported_assignor);
+}
+
+TEST_CASE("KIP-848: a regex reaches the topics that match it, one made later too, and never an internal one")
+{
+    cg_fixture f;
+    f.topic("orders.eu", 1, 1);
+    f.topic("payments", 1, 2);
+    f.topic("__consumer_offsets", 1, 3);
+    f.topics["__consumer_offsets"].internal = true;
+    st::consumer_beat b;
+    b.group = "g";
+    b.member_id = "A";
+    b.rebalance_timeout_ms = 1000;
+    b.regex = "orders\\..*|__.*";
+    b.owned = st::tp_set{};
+    auto a = f.g.consumer_heartbeat(0, b, f.topics, f.any);
+    REQUIRE(a.error == 0);
+    REQUIRE(a.assignment);
+    CHECK(a.assignment->size() == 1);
+    CHECK(a.assignment->contains(f.id("orders.eu")));
+    f.topic("orders.us", 2, 4);
+    auto a2 = f.beat(1, "A", a.epoch, *a.assignment);
+    REQUIRE(a2.assignment);
+    CHECK(count(*a2.assignment) == 3);
+    b.regex = "orders(";
+    b.member_id = "B";
+    CHECK(f.g.consumer_heartbeat(2, b, f.topics, f.any).error == e::invalid_regular_expression);
+    // A named topic the member may not describe is refused rather than quietly left out.
+    auto none = [](std::string_view t) { return t != "payments"; };
+    st::consumer_beat c;
+    c.group = "g";
+    c.member_id = "C";
+    c.rebalance_timeout_ms = 1000;
+    c.topics = std::vector<std::string>{"payments"};
+    c.owned = st::tp_set{};
+    CHECK(f.g.consumer_heartbeat(3, c, f.topics, none).error == e::topic_authorization_failed);
+}
+
+TEST_CASE("KIP-848: a static member that leaves with -2 keeps its partitions for the one that comes back")
+{
+    cg_fixture f;
+    f.topic("t", 2, 1);
+    st::consumer_beat b;
+    b.group = "g";
+    b.member_id = "A1";
+    b.instance_id = "host-a";
+    b.rebalance_timeout_ms = 1000;
+    b.topics = std::vector<std::string>{"t"};
+    b.owned = st::tp_set{};
+    auto a = f.g.consumer_heartbeat(0, b, f.topics, f.any);
+    REQUIRE(a.assignment);
+    const int32_t epoch = a.epoch;
+    // Another process with the same instance id while the first is still in is refused.
+    b.member_id = "A2";
+    CHECK(f.g.consumer_heartbeat(1, b, f.topics, f.any).error == e::unreleased_instance_id);
+    st::consumer_beat leave;
+    leave.group = "g";
+    leave.member_id = "A1";
+    leave.instance_id = "host-a";
+    leave.epoch = -2;
+    CHECK(f.g.consumer_heartbeat(2, leave, f.topics, f.any).epoch == -2);
+    auto back = f.g.consumer_heartbeat(3, b, f.topics, f.any);
+    REQUIRE(back.error == 0);
+    CHECK(back.member_id == "A2");
+    CHECK(back.epoch == epoch);
+    REQUIRE(back.assignment);
+    CHECK(*back.assignment == *a.assignment);
+    CHECK(f.g.find("g")->cg->members.size() == 1);
+}
+
+TEST_CASE("KIP-848: a classic group with members is not taken over, an empty one is, offsets and all")
+{
+    cg_fixture f;
+    f.topic("t", 1, 1);
+    f.g.initial_delay_ms = 0;
+    st::join_reply jr;
+    f.g.join(0, member("g", ""), [&](const st::join_reply& r) { jr = r; });
+    REQUIRE(jr.error == 0);
+    CHECK(f.join(1, "A", {"t"}).error == e::group_id_not_found);
+    f.g.leave(2, "g", {jr.member_id}, {});
+    f.g.apply_commit("g", "t", 0, st::committed{42, -1, "", 0});
+    auto a = f.join(3, "A", {"t"});
+    REQUIRE(a.error == 0);
+    const st::group* g = f.g.find("g");
+    CHECK(g->kind == st::group_kind::consumer);
+    CHECK(g->offsets.at("t").at(0).offset == 42);
+    // And back: a classic join is refused while the KIP-848 member is in, and taken once it left.
+    st::join_reply refused;
+    f.g.join(4, member("g", ""), [&](const st::join_reply& r) { refused = r; });
+    CHECK(refused.error == e::inconsistent_group_protocol);
+    CHECK(f.beat(5, "A", -1).epoch == -1);
+    st::join_reply ok;
+    f.g.join(6, member("g", ""), [&](const st::join_reply& r) { ok = r; });
+    CHECK(ok.error == 0);
+    CHECK(f.g.find("g")->kind == st::group_kind::classic);
 }
 
 // ─── topics and offsets ─────────────────────────────────────────────────────

@@ -165,6 +165,12 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   by sendfile all the same. `stats` counts `relayed_requests` and `relayed_bytes`.
 - A stream takes batches compressed with gzip, snappy, lz4 and zstd, opens them to check their records, and opens
   them for `consume`, `socketley.stream.read`, `stream dump --records` and the cleaner of a compacted topic.
+- A stream coordinates KIP-848 consumer groups (`group.protocol=consumer` in librdkafka 2.4 and later, the Java
+  client's `consumer`): ConsumerGroupHeartbeat and ConsumerGroupDescribe, the assignors `uniform` (the default) and
+  `range` on the broker, subscriptions by regex resolved there, static members, and a partition handed to its new
+  member only once the one before gave it up. OffsetCommit v9 and OffsetFetch v8/v9 (several groups at once, the
+  member asking) and ListGroups v5 (`types`) come with it. A group is classic or KIP-848 while it has members, and
+  goes from one to the other, its offsets kept, once it has none.
 
 A stream is refused without `--users` or `--anonymous`, and refuses `--listen` and `--lua`.
 
