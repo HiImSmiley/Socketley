@@ -33,6 +33,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stge2e
 
@@ -132,7 +133,7 @@ series_is() {   # label series want
 }
 run_py() {   # port mode [args]   -> counted into the totals
     local out rc p f
-    out=$(python3 "$HERE/lib_storage_e2e.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_e2e.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL)'
     p=$(echo "$out" | grep -c '^  PASS'); f=$(echo "$out" | grep -c '^  FAIL')
     PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))
@@ -204,15 +205,15 @@ arm() {   # shards port
     sleep 0.5
 }
 
-arm 1 "$P1"
-arm 4 "$P4"
+HW=49 arm 1 "$P1"
+HW=49 arm 4 "$P4"
 
 echo "== a credentials file, read by every shard =="
 printf '# e2e\nAKIAONE:secret-one\nAKIATWO:secret-two\n' > "$T/creds"
 "$BIN" create storage e2ecr -p "$PC" --dir "$T/datacr" --credentials "$T/creds" --shards 4 -s >/dev/null 2>&1
 expect "a sharded runtime with a credentials file is made" "$?" 0
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PC/")" = 403 ] && break; sleep 0.1; done
-run_py "$PC" "$T/creds" creds
+HW=6 run_py "$PC" "$T/creds" creds
 
 echo "== a proxy in front of a sharded runtime =="
 "$BIN" create storage e2ebk -p "$PB" --dir "$T/databk" --anonymous --shards 4 -s >/dev/null 2>&1
@@ -280,7 +281,7 @@ curl -s -o /dev/null -X PUT "http://127.0.0.1:$PB/rpcb"
 expect "a server whose script uses socketley.storage is made" "$?" 0
 sleep 0.5
 before=$(stat_sum e2ebk shard_commits_sent)
-run_py "$PS" "$PB" rpc
+HW=11 run_py "$PS" "$PB" rpc
 sleep 1
 after=$(stat_sum e2ebk shard_commits_sent)
 [ "$after" -gt "$before" ] && ok "puts by script crossed between shards ($((after - before)))" || bad "no put by script crossed" "$before -> $after"

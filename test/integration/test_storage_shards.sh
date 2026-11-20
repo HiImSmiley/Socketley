@@ -34,6 +34,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgshards
 
@@ -85,7 +86,7 @@ wait_nodes() {   # node...
 }
 run_py() {   # a mode of the library, whose lines are the test's
     local out rc
-    out=$(python3 "$HERE/lib_storage_shards.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_shards.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL)' | while IFS= read -r line; do
         case "$line" in
             "  PASS:"*) echo "$line" ;;
@@ -136,17 +137,17 @@ expect "with an object put through shard 3" "$(code --unix-socket "${N4[3]}" -X 
 expect "read through shard 1" "$(curl -s --unix-socket "${N4[1]}" http://x/shared/again)" again
 
 echo "== copies and create-only puts =="
-run_py copy "${N4[@]}"
+HW=14 run_py copy "${N4[@]}"
 
 echo "== one key put through every shard at once =="
-run_py storm "$BIN" "${N4[@]}"
+HW=9 run_py storm "$BIN" "${N4[@]}"
 
 echo "== what crosses =="
-run_py cross "$BIN" "${N4[@]}"
+HW=6 run_py cross "$BIN" "${N4[@]}"
 
 echo "== the same listing through every shard =="
-run_py populate "${N4[@]}"
-run_py verify 0 "${N4[@]}"
+HW=2 run_py populate "${N4[@]}"
+HW=17 run_py verify 0 "${N4[@]}"
 cp -r "$DATA" "$DATA1"
 "$BIN" create storage stg1 --listen "unix:$SOCK1" --dir "$DATA1" --anonymous -s >/dev/null 2>&1
 rc=$?
@@ -154,7 +155,7 @@ rc=$?
 # for (exit 2, still supervised); whether it then serves is the check below.
 expect "a one-shard runtime on a copy of the files is made" "$([ "$rc" = 0 ] || [ "$rc" = 2 ] && echo 0 || echo "$rc")" 0
 wait_nodes "$SOCK1" && ok "and answers" || bad "one-shard node" "no answer"
-run_py equiv -- "${N4[@]}" -- "$SOCK1"
+HW=75 run_py equiv -- "${N4[@]}" -- "$SOCK1"
 
 echo "== one shard crosses nothing =="
 bad_one=0
@@ -185,6 +186,7 @@ has "$st4" "shard_commits_sent:" && has "$st4" "shard_list_fanouts:" \
 echo "== a different shard count on the same directory =="
 # The check above put later0 already.
 prior=1
+declare -A verify_checks=([1]=5 [2]=9 [3]=13 [4]=17)
 for n in 2 1 3 4; do
     "$BIN" stop stg >/dev/null 2>&1
     sleep 0.5
@@ -193,7 +195,7 @@ for n in 2 1 3 4; do
     "$BIN" start stg >/dev/null 2>&1
     NN=($(nodes "$n"))
     wait_nodes "${NN[@]}" && ok "$n shard(s) answer" || { bad "$n nodes" "no answer from ${NN[*]}"; continue; }
-    run_py verify "$prior" "${NN[@]}"
+    HW=${verify_checks[$n]} run_py verify "$prior" "${NN[@]}"
     prior=$((prior+1))
 done
 

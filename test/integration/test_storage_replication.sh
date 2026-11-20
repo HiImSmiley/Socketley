@@ -50,6 +50,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgrepl
 
@@ -102,7 +103,7 @@ wait_nodes() {   # node...
 run_lib() {   # label mode args...
     local label=$1; shift
     local out rc p f
-    out=$(python3 "$HERE/lib_storage_replication.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_replication.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -178,12 +179,12 @@ fi
 grep -q "$REPL_SK" "$SOCKETLEY_DLOG" && bad "no secret reaches the log" "$(grep -n "$REPL_SK" "$SOCKETLEY_DLOG")" \
     || ok "no secret reaches the log"
 
-run_lib "the main half ran" main "$PS" "$PD"
-run_lib "the policy half ran" policy "$PD"
-run_lib "the down half ran" down "$PS" "$PD"
-run_lib "the crash half ran" crash "$PS" "$PD" "$PSLOW" "$DATA"
-run_lib "the loop half ran" loop "$PS" "$PD"
-run_lib "the admin half ran" admin "$PD"
+HW=43 run_lib "the main half ran" main "$PS" "$PD"
+HW=14 run_lib "the policy half ran" policy "$PD"
+HW=7 run_lib "the down half ran" down "$PS" "$PD"
+HW=12 run_lib "the crash half ran" crash "$PS" "$PD" "$PSLOW" "$DATA"
+HW=6 run_lib "the loop half ran" loop "$PS" "$PD"
+HW=5 run_lib "the admin half ran" admin "$PD"
 
 # ── two shards ──────────────────────────────────────────────────────────────
 SOCK="$SOCKETLEY_TMPD/rshard.sock"
@@ -193,7 +194,7 @@ if ! "$BIN" create storage rshard --listen "unix:$SOCK" --dir "$SOCKETLEY_TMPD/s
     bad "create with --shards 2" "the runtime was not created"
 else
     wait_nodes "${NODES[@]}" || bad "both shards answer" "no answer from ${NODES[*]}"
-    run_lib "the shards half ran" shards "$PD" "${NODES[@]}"
+    HW=6 run_lib "the shards half ran" shards "$PD" "${NODES[@]}"
 fi
 
 grep -q "$REPL_SK" "$SOCKETLEY_DLOG" && bad "and still none at the end" "$(grep -n "$REPL_SK" "$SOCKETLEY_DLOG")" \

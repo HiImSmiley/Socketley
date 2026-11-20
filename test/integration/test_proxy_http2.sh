@@ -27,6 +27,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate pxh2
 P=$((SL_PORT_BASE+1840))
@@ -351,10 +352,10 @@ LUA
 "$BIN" create proxy ent3 -p "$E3" --tls --cert "$T/e.pem" --key "$T/e.key" --lua "$T/refuse.lua" -s >/dev/null 2>&1
 for _ in $(seq 1 60); do f=$(find "$T" -name 'routes-ent3' | head -1)
     [ -n "$f" ] && grep -q echo.example.com "$f" && break; sleep 0.2; done
-h3out=$(python3 "$HERE/lib_proxy_http3.py" "$E" "$T/e.pem" "$T/big.txt" "$E2" "$E3" 2>&1)
-echo "$h3out" | sed -n 's/^  \(PASS\|FAIL\|SKIP\)/  \1/p'
-h3p=$(echo "$h3out" | sed -n 's/^Results: \([0-9]*\) passed.*/\1/p')
-h3f=$(echo "$h3out" | sed -n 's/^Results: [0-9]* passed, \([0-9]*\) failed/\1/p')
+# Its checks are counted from its own lines, beside helper's own FAIL when it died or ran fewer than it has.
+h3out=$(helper 15 python3 "$HERE/lib_proxy_http3.py" "$E" "$T/e.pem" "$T/big.txt" "$E2" "$E3")
+echo "$h3out" | grep -E '^  (PASS|FAIL|SKIP|helper )'
+h3p=$(grep -c '^  PASS' <<<"$h3out"); h3f=$(grep -c '^  FAIL' <<<"$h3out")
 TOTAL=$((TOTAL + h3p + h3f)); PASS=$((PASS + h3p)); FAIL=$((FAIL + h3f))
 
 echo ""

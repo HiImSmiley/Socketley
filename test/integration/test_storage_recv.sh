@@ -25,6 +25,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 PORT=$((SL_PORT_BASE+1791))
 NAME=stgrecv
@@ -41,6 +42,7 @@ trap cleanup EXIT
 echo "=== Integration: how the storage runtime's connections receive ==="
 command -v python3 >/dev/null 2>&1 || { echo "  FAIL: python3 is required"; exit 1; }
 
+declare -A checks=([default]=41 [single]=39 [tiny]=40 [none]=39)
 for mode in default single tiny none; do
     daemon_isolate stgrecv
     case $mode in
@@ -60,7 +62,7 @@ for mode in default single tiny none; do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null && break
         sleep 0.1
     done
-    python3 "$HERE/lib_storage_recv.py" "$PORT" "$BIN" "$NAME" "$mode"
+    helper "${checks[$mode]}" python3 "$HERE/lib_storage_recv.py" "$PORT" "$BIN" "$NAME" "$mode"
     rc=$?
     [ "$rc" -ne 0 ] && FAILED=$((FAILED+rc))
     "$BIN" stop "$NAME" >/dev/null 2>&1 || true

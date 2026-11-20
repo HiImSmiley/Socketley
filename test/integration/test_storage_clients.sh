@@ -35,6 +35,7 @@ COMPAT="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
 [ -d "$COMPAT" ] && PATH="$COMPAT:$PATH"
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgclients
 
@@ -97,7 +98,7 @@ head -c 104857600 /dev/urandom > "$WORK/big.bin"
 
 # ─── boto3 ──────────────────────────────────────────────────────────────────
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import boto3' 2>/dev/null; then
-    python3 "$HERE/lib_storage_clients.py" "$PORT" "$AK" "$SK"
+    helper 101 python3 "$HERE/lib_storage_clients.py" "$PORT" "$AK" "$SK"
     rc=$?
     [ "$rc" -eq 0 ] && pass "the boto3 half" || fail "the boto3 half" "$rc assertions failed"
     # Again over two shards, where a key's owner, an upload's and a document's are often another process.
@@ -107,7 +108,7 @@ if command -v python3 >/dev/null 2>&1 && python3 -c 'import boto3' 2>/dev/null; 
             sleep 0.1
         done
         echo "--- the same over two shards ---"
-        python3 "$HERE/lib_storage_clients.py" "$PORT2" "$AK" "$SK"
+        helper 101 python3 "$HERE/lib_storage_clients.py" "$PORT2" "$AK" "$SK"
         rc=$?
         [ "$rc" -eq 0 ] && pass "the boto3 half over two shards" || fail "the boto3 half over two shards" "$rc assertions failed"
     else

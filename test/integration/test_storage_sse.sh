@@ -56,6 +56,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgsse
 
@@ -107,7 +108,7 @@ wait_nodes() {   # node...
 run_lib() {   # label runtime mode args...
     local label=$1 rt=$2; shift 2
     local out rc p f
-    out=$(RUNTIME=$rt python3 "$HERE/lib_storage_sse.py" "$@" 2>&1); rc=$?
+    out=$(RUNTIME=$rt helper "${HW:-}" python3 "$HERE/lib_storage_sse.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL|SKIP)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -160,12 +161,12 @@ wait_up "http://127.0.0.1:$P1/" || bad "the runtime comes up" "no answer on $P1"
 contains "show names the key file" "$("$BIN" show sse 2>&1)" "\"sse_key_file\": \"$KEY\""
 out=$("$BIN" edit sse --sse-key-file "$T/hex.key" 2>&1)
 contains "edit refuses the key file and points at import" "$out" "import"
-run_lib "the main half ran" sse main "$P1" "$DATA"
-run_lib "the recovery half ran" sse recovery "$P1" "$DATA"
-run_lib "the tamper half ran" sse tamper "$P1" "$DATA"
-run_lib "the layout half ran" sse layout "$P1" "$DATA"
-run_lib "the pool half ran" sse pool "$P1" "$DATA"
-run_lib "the policy half ran" sse policy "$P1"
+HW=97 run_lib "the main half ran" sse main "$P1" "$DATA"
+HW=11 run_lib "the recovery half ran" sse recovery "$P1" "$DATA"
+HW=13 run_lib "the tamper half ran" sse tamper "$P1" "$DATA"
+HW=17 run_lib "the layout half ran" sse layout "$P1" "$DATA"
+HW=14 run_lib "the pool half ran" sse pool "$P1" "$DATA"
+HW=13 run_lib "the policy half ran" sse policy "$P1"
 "$BIN" stop sse >/dev/null 2>&1
 
 # ── a TLS runtime with a master key, for SSE-C ──────────────────────────────
@@ -174,7 +175,7 @@ if ! "$BIN" create storage ssetls -p "$P2" --dir "$T/tlsobjects" --anonymous --s
     bad "create with --tls" "the runtime was not created"
 else
     wait_up "https://localhost:$P2/" --cacert "$CERTS/srv.pem" || bad "the TLS runtime comes up" "no answer on $P2"
-    run_lib "the TLS half ran" ssetls tls "$P2" "$CERTS/srv.pem" "$T/tlsobjects"
+    HW=65 run_lib "the TLS half ran" ssetls tls "$P2" "$CERTS/srv.pem" "$T/tlsobjects"
     "$BIN" stop ssetls >/dev/null 2>&1
 fi
 
@@ -183,7 +184,7 @@ if ! "$BIN" create storage ssenokey -p "$P3" --dir "$T/nokey" --anonymous -s >/d
     bad "create without a key" "the runtime was not created"
 else
     wait_up "http://127.0.0.1:$P3/" || bad "the keyless runtime comes up" "no answer on $P3"
-    run_lib "the keyless half ran" ssenokey nokey "$P3"
+    HW=5 run_lib "the keyless half ran" ssenokey nokey "$P3"
     "$BIN" stop ssenokey >/dev/null 2>&1
 fi
 
@@ -193,7 +194,7 @@ if ! "$BIN" create storage ssetlsnokey -p "$P3" --dir "$T/tlsnokey" --anonymous 
     bad "create with --tls and no key" "the runtime was not created"
 else
     wait_up "https://localhost:$P3/" --cacert "$CERTS/srv.pem" || bad "the keyless TLS runtime comes up" "no answer on $P3"
-    run_lib "the keyless TLS half ran" ssetlsnokey tlsnokey "$P3" "$CERTS/srv.pem" "$T/tlsnokey"
+    HW=8 run_lib "the keyless TLS half ran" ssetlsnokey tlsnokey "$P3" "$CERTS/srv.pem" "$T/tlsnokey"
     "$BIN" stop ssetlsnokey >/dev/null 2>&1
 fi
 
@@ -206,7 +207,7 @@ if ! "$BIN" create storage sses --listen "unix:$SOCK" --dir "$SDATA" --anonymous
     bad "create with --shards 2" "the runtime was not created"
 else
     wait_nodes "${NODES[@]}" || bad "both shards answer" "no answer from ${NODES[*]}"
-    run_lib "the shards half ran" sses shards "${NODES[@]}" "$SDATA"
+    HW=16 run_lib "the shards half ran" sses shards "${NODES[@]}" "$SDATA"
 fi
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

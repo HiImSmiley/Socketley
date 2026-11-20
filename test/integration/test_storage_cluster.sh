@@ -27,6 +27,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgcluster
 # A node's queue lets go of what it holds past this, so the test reaches a node far behind with a few writes.
@@ -108,33 +109,33 @@ fi
 
 run_lib() {   # label mode node...
     local label=$1 out rc p f; shift
-    out=$(python3 "$HERE/lib_storage_cluster.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_cluster.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL)'
     p=$(echo "$out" | grep -c '^  PASS'); f=$(echo "$out" | grep -c '^  FAIL')
     PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))
     [ "$rc" -ne 0 ] && [ "$f" -eq 0 ] && bad "$label" "exit $rc: $out"
 }
-run_lib "the cluster half ran" main "cla:$PA" "clb:$PB" "clc:$PC"
+HW=45 run_lib "the cluster half ran" main "cla:$PA" "clb:$PB" "clc:$PC"
 
 # ── a fourth node joins, and a node begins again empty ─────────────────────
-run_lib "the data for the join was written" keep "cla:$PA" "clb:$PB" "clc:$PC"
+HW=1 run_lib "the data for the join was written" keep "cla:$PA" "clb:$PB" "clc:$PC"
 for n in cla clb clc cld; do cluster_file "$n" joined > "$T/$n.cluster"; done
 "$BIN" create storage cld -p "$PX" --dir "$T/d" --credentials "$T/creds" --nodes "$T/cld.cluster" -s >/dev/null 2>&1 ||
     bad "the fourth node is made" "create failed"
 for n in cla clb clc; do "$BIN" stop "$n" >/dev/null 2>&1; "$BIN" start "$n" >/dev/null 2>&1; done
 wait_up "$PA" && wait_up "$PB" && wait_up "$PC" && wait_up "$PX" || bad "the four nodes come up" "no answer"
-run_lib "the join half ran" join "cla:$PA" "clb:$PB" "clc:$PC" "cld:$PX"
+HW=8 run_lib "the join half ran" join "cla:$PA" "clb:$PB" "clc:$PC" "cld:$PX"
 "$BIN" stop clb >/dev/null 2>&1
 rm -rf "$T/b"
 "$BIN" start clb >/dev/null 2>&1
 wait_up "$PB" || bad "the emptied node comes up" "no answer on $PB"
-run_lib "the again half ran" same "cla:$PA" "clb:$PB"
+HW=1 run_lib "the again half ran" same "cla:$PA" "clb:$PB"
 
 # ── a write answered once the other nodes have it ──────────────────────────
 for n in cla clb clc cld; do { cluster_file "$n" joined; echo "sync 3 2000"; } > "$T/$n.cluster"; done
 for n in cla clb clc cld; do "$BIN" stop "$n" >/dev/null 2>&1; "$BIN" start "$n" >/dev/null 2>&1; done
 wait_up "$PA" && wait_up "$PB" && wait_up "$PC" && wait_up "$PX" || bad "the four nodes come up with sync" "no answer"
-run_lib "the sync half ran" sync "cla:$PA" "clb:$PB" "clc:$PC" "cld:$PX"
+HW=6 run_lib "the sync half ran" sync "cla:$PA" "clb:$PB" "clc:$PC" "cld:$PX"
 printf 'self clx\nnode clx http://127.0.0.1:%s\nnode cla http://127.0.0.1:%s\nkey AKIACLUSTERNODES0001 %s\nsync 2\n' \
     "$PX" "$PA" "$NODE_SK" > "$T/toomany.cluster"
 out=$("$BIN" create storage clx -p "$PX" --dir "$T/x2" --credentials "$T/creds" --nodes "$T/toomany.cluster" -s 2>&1)

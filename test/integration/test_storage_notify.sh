@@ -54,6 +54,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgnotify
 
@@ -111,7 +112,7 @@ wait_nodes() {   # node...
 run_lib() {   # label runtime mode args...
     local label=$1 rt=$2; shift 2
     local out rc p f
-    out=$(RUNTIME=$rt python3 "$HERE/lib_storage_notify.py" "$@" 2>&1); rc=$?
+    out=$(RUNTIME=$rt helper "${HW:-}" python3 "$HERE/lib_storage_notify.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -164,11 +165,11 @@ if "$BIN" show nt 2>&1 | grep -q "\"notify_targets\": \"$TARGETS\""; then
 else
     bad "show names the targets file" "$("$BIN" show nt 2>&1)"
 fi
-run_lib "the main half ran" nt main "$P1" "$HOOK" "$OTHER"
-run_lib "the dns half ran" nt dns "$P1" "$NAMED" "$SOCKETLEY_STORAGE_NOTIFY_HOSTS"
+HW=63 run_lib "the main half ran" nt main "$P1" "$HOOK" "$OTHER"
+HW=5 run_lib "the dns half ran" nt dns "$P1" "$NAMED" "$SOCKETLEY_STORAGE_NOTIFY_HOSTS"
 if [ -s "$CERT" ]; then
-    run_lib "the tls half ran" nt tls "$P1" "$SECURE" "$CERT" "$KEY"
-    run_lib "the keep half ran" nt keep "$P1" "$HOOK" "$SECURE" "$CERT" "$KEY"
+    HW=3 run_lib "the tls half ran" nt tls "$P1" "$SECURE" "$CERT" "$KEY"
+    HW=7 run_lib "the keep half ran" nt keep "$P1" "$HOOK" "$SECURE" "$CERT" "$KEY"
 else
     echo "  SKIP: openssl is required for the https webhook"
     run_lib "the keep half ran" nt keep "$P1" "$HOOK"
@@ -178,17 +179,17 @@ fi
 sleep 0.5
 "$BIN" start nt >/dev/null 2>&1
 wait_up "$P1" || bad "the runtime comes back" "no answer on $P1"
-run_lib "the restart half ran" nt restart "$P1" "$HOOK"
-run_lib "the crash half ran" nt crash "$P1" "$HOOK" "$DATA"
+HW=2 run_lib "the restart half ran" nt restart "$P1" "$HOOK"
+HW=8 run_lib "the crash half ran" nt crash "$P1" "$HOOK" "$DATA"
 # Four kills each, so a stop and a start between them keep under the supervisor's bound on restarts in a burst.
 for sb in nstage notifyb; do
     "$BIN" stop nt >/dev/null 2>&1
     sleep 0.5
     "$BIN" start nt >/dev/null 2>&1
     wait_up "$P1" || bad "the runtime comes back for $sb" "no answer on $P1"
-    run_lib "the staged half ran on $sb" nt staged "$P1" "$HOOK" "$sb"
+    HW=17 run_lib "the staged half ran on $sb" nt staged "$P1" "$HOOK" "$sb"
 done
-run_lib "the drop half ran" nt drop "$P1" "$HOOK"
+HW=2 run_lib "the drop half ran" nt drop "$P1" "$HOOK"
 "$BIN" stop nt >/dev/null 2>&1
 
 # ── users ───────────────────────────────────────────────────────────────────
@@ -199,7 +200,7 @@ if ! "$BIN" create storage ntu -p "$P2" --dir "$SOCKETLEY_TMPD/users" --credenti
     bad "create with --credentials" "the runtime was not created"
 else
     wait_up "$P2" || bad "the users runtime comes up" "no answer on $P2"
-    run_lib "the users half ran" ntu users "$P2" "$HOOK"
+    HW=10 run_lib "the users half ran" ntu users "$P2" "$HOOK"
     "$BIN" stop ntu >/dev/null 2>&1
 fi
 
@@ -212,7 +213,7 @@ if ! "$BIN" create storage nts --listen "unix:$SOCK" --dir "$SDATA" --anonymous 
     bad "create with --shards 2" "the runtime was not created"
 else
     wait_nodes "${NODES[@]}" || bad "both shards answer" "no answer from ${NODES[*]}"
-    run_lib "the shards half ran" nts shards "$HOOK" "${NODES[@]}"
+    HW=7 run_lib "the shards half ran" nts shards "$HOOK" "${NODES[@]}"
 fi
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

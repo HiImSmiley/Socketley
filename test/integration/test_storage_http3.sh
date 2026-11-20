@@ -29,6 +29,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgh3
 P1=$((SL_PORT_BASE+1874))
@@ -80,7 +81,7 @@ expect "and both shards listen on its UDP port" \
 
 # ── over QUIC ───────────────────────────────────────────────────────────────
 head -c 25165824 /dev/urandom > "$T/big"
-python3 "$HERE/lib_storage_http3.py" "$P1" "$T/cert.pem" "$T/big" > "$T/h3.out" 2>&1
+helper 14 python3 "$HERE/lib_storage_http3.py" "$P1" "$T/cert.pem" "$T/big" > "$T/h3.out" 2>&1
 cat "$T/h3.out"
 n_pass=$(grep -c '^  PASS' "$T/h3.out"); n_fail=$(grep -c '^  FAIL' "$T/h3.out")
 PASS=$((PASS + n_pass)); FAIL=$((FAIL + n_fail)); TOTAL=$((TOTAL + n_pass + n_fail))

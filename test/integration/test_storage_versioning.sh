@@ -43,6 +43,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgver
 export SOCKETLEY_STORAGE_LIFECYCLE_DAY_SECS=2
@@ -82,7 +83,7 @@ wait_nodes() {   # node...
 run_lib() {   # label runtime mode args...
     local label=$1 rt=$2; shift 2
     local out rc p f
-    out=$(RUNTIME=$rt python3 "$HERE/lib_storage_versioning.py" "$@" 2>&1); rc=$?
+    out=$(RUNTIME=$rt helper "${HW:-}" python3 "$HERE/lib_storage_versioning.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL|SKIP)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -100,8 +101,8 @@ if ! "$BIN" create storage ver -p "$P1" --dir "$DATA" --anonymous -s >/dev/null 
     exit 1
 fi
 wait_up "$P1" || bad "the runtime comes up" "no answer on $P1"
-run_lib "the main half ran" ver main "$P1" "$DATA"
-run_lib "the recovery half ran" ver recovery "$P1" "$DATA"
+HW=93 run_lib "the main half ran" ver main "$P1" "$DATA"
+HW=20 run_lib "the recovery half ran" ver recovery "$P1" "$DATA"
 "$BIN" stop ver >/dev/null 2>&1
 
 # ── two shards ──────────────────────────────────────────────────────────────
@@ -112,7 +113,7 @@ if ! "$BIN" create storage vers --listen "unix:$SOCK" --dir "$SDATA" --anonymous
     bad "create with --shards 2" "the runtime was not created"
 else
     wait_nodes "${NODES[@]}" || bad "both shards answer" "no answer from ${NODES[*]}"
-    run_lib "the shards half ran" vers shards "${NODES[@]}"
+    HW=13 run_lib "the shards half ran" vers shards "${NODES[@]}"
 fi
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

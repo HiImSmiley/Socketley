@@ -23,6 +23,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 PORT=$((SL_PORT_BASE+1792))
 NAME=stgslow
@@ -52,7 +53,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 
-python3 "$HERE/lib_storage_slow_upload.py" "$PORT" "$BIN" "$NAME" "$AK" "$SK"
+helper 32 python3 "$HERE/lib_storage_slow_upload.py" "$PORT" "$BIN" "$NAME" "$AK" "$SK"
 rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "  FAILED"

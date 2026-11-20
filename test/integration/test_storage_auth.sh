@@ -24,6 +24,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgauth
 
@@ -99,7 +100,7 @@ else
     expect "an anonymous request to a signed runtime is 403" "$(code "http://127.0.0.1:$P1/")" 403
     WPID=$(worker_pid sig)
     [ -n "$WPID" ] || bad "stats names the worker" "no pid"
-    python3 "$HERE/lib_storage_auth.py" "$P1" "$SOCKETLEY_TMPD/objsig" "${WPID:-0}" signed | tee "$SOCKETLEY_TMPD/signed.out"
+    helper 96 python3 "$HERE/lib_storage_auth.py" "$P1" "$SOCKETLEY_TMPD/objsig" "${WPID:-0}" signed | tee "$SOCKETLEY_TMPD/signed.out"
     rc=${PIPESTATUS[0]}
     if [ "$rc" -ne 0 ]; then bad "the signed half" "$rc assertions failed"; else ok "the signed half passed"; fi
 
@@ -143,7 +144,7 @@ if ! "$BIN" create storage cred -p "$P2" --dir "$SOCKETLEY_TMPD/objcred" --crede
     bad "create with --credentials" "the runtime was not created"
 else
     wait_up "$P2" || bad "the credentials runtime comes up" "no answer on $P2"
-    python3 "$HERE/lib_storage_auth.py" "$P2" "$SOCKETLEY_TMPD/objcred" 0 credfile
+    helper 13 python3 "$HERE/lib_storage_auth.py" "$P2" "$SOCKETLEY_TMPD/objcred" 0 credfile
     rc=$?
     if [ "$rc" -ne 0 ]; then bad "the credentials-file half" "$rc assertions failed"; else ok "the credentials-file half passed"; fi
 fi
@@ -153,7 +154,7 @@ if ! "$BIN" create storage both -p "$P3" --dir "$SOCKETLEY_TMPD/objboth" --acces
     bad "create with credentials and --anonymous" "the runtime was not created"
 else
     wait_up "$P3" || bad "the mixed runtime comes up" "no answer on $P3"
-    python3 "$HERE/lib_storage_auth.py" "$P3" "$SOCKETLEY_TMPD/objboth" 0 both
+    helper 7 python3 "$HERE/lib_storage_auth.py" "$P3" "$SOCKETLEY_TMPD/objboth" 0 both
     rc=$?
     if [ "$rc" -ne 0 ]; then bad "the mixed half" "$rc assertions failed"; else ok "the mixed half passed"; fi
 fi

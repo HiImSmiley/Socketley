@@ -24,6 +24,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgkill
 
@@ -53,7 +54,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 
-python3 "$HERE/lib_storage_killput.py" "$PORT" "$DATA" stgk "$ROUNDS"
+helper 34 python3 "$HERE/lib_storage_killput.py" "$PORT" "$DATA" stgk "$ROUNDS"
 rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "  FAILED"

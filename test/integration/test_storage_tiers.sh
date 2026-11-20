@@ -22,6 +22,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgtiers
 PS=$((SL_PORT_BASE+1991))
@@ -69,7 +70,7 @@ echo "COLD http://127.0.0.1:$PT/cold/arch us-east-1 $ADMIN_AK $ADMIN_SK" > "$T/t
 wait_up "$PT" || bad "the tier comes up" "no answer on $PT"
 wait_up "$PS" || bad "the source comes up" "no answer on $PS"
 
-out=$(python3 "$HERE/lib_storage_tiers.py" "tsrc:$PS" "$T/src" "$PT" 2>&1); rc=$?
+out=$(helper 18 python3 "$HERE/lib_storage_tiers.py" "tsrc:$PS" "$T/src" "$PT" 2>&1); rc=$?
 echo "$out" | grep -E '^  (PASS|FAIL)'
 p=$(echo "$out" | grep -c '^  PASS'); f=$(echo "$out" | grep -c '^  FAIL')
 PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))

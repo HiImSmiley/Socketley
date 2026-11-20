@@ -23,6 +23,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgcors
 
@@ -59,7 +60,7 @@ wait_nodes() {   # node...
 }
 run_py() {   # a mode of the library, whose lines are the test's
     local out rc p f
-    out=$(python3 "$HERE/lib_storage_cors.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_cors.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL|SKIP)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -87,13 +88,13 @@ expect "a storage runtime is made" "$?" 0
 wait_nodes "$SOCK" && ok "and answers" || bad "node" "no answer from $SOCK"
 
 echo "== the rules, the preflight and the actual requests =="
-run_py basic "$SOCK"
+HW=70 run_py basic "$SOCK"
 [ -s "$D/one/web/cors" ] && ok "the rules are a file in the bucket's directory" || bad "cors file" "$(ls -la "$D/one/web")"
 
 echo "== a restart =="
 restart one
 wait_nodes "$SOCK" && ok "the runtime is back" || bad "restart" "no answer"
-run_py persist "$SOCK"
+HW=4 run_py persist "$SOCK"
 
 echo "== the same directory split in two =="
 "$BIN" stop one >/dev/null 2>&1
@@ -102,7 +103,7 @@ sleep 0.3
 expect "the runtime is split in two" "$?" 0
 "$BIN" start one >/dev/null 2>&1
 wait_nodes "$D/one#0.sock" "$D/one#1.sock" && ok "both shards answer" || bad "split" "no answer"
-run_py persist "$D/one#0.sock" "$D/one#1.sock"
+HW=8 run_py persist "$D/one#0.sock" "$D/one#1.sock"
 "$BIN" stop one >/dev/null 2>&1
 
 # ── two shards ──────────────────────────────────────────────────────────────
@@ -111,10 +112,10 @@ echo "== two shards =="
 expect "a runtime of two shards is made" "$?" 0
 N=("$D/two#0.sock" "$D/two#1.sock")
 wait_nodes "${N[@]}" && ok "both shards answer" || bad "nodes" "no answer from ${N[*]}"
-run_py shards "${N[@]}"
+HW=18 run_py shards "${N[@]}"
 restart two
 wait_nodes "${N[@]}" && ok "both shards are back after a restart" || bad "restart" "no answer"
-run_py persist "${N[@]}"
+HW=8 run_py persist "${N[@]}"
 
 # ── signatures ──────────────────────────────────────────────────────────────
 echo "== a runtime that wants signatures =="
@@ -122,7 +123,7 @@ if python3 -c "import boto3" 2>/dev/null; then
     "$BIN" create storage sig -p "$PT" --dir "$D/sig" --access-key "$AK" --secret-key "$SK" -s >/dev/null 2>&1
     expect "a signed runtime is made" "$?" 0
     for _ in $(seq 1 100); do [ "$(code "http://127.0.0.1:$PT/")" != 000 ] && break; sleep 0.1; done
-    run_py signed "$PT" "$AK" "$SK"
+    HW=7 run_py signed "$PT" "$AK" "$SK"
 else
     echo "  SKIP: boto3 is not installed"
 fi

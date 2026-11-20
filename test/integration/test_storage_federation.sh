@@ -21,6 +21,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgfed
 P=$((SL_PORT_BASE+1995))
@@ -83,7 +84,7 @@ out=$("$BIN" create storage fedx -p "$P" --dir "$T/x" --credentials "$T/creds" -
     >/dev/null 2>&1 || { echo "  FAIL [create]: the runtime was not created"; exit 1; }
 wait_up "$P" || bad "the runtime comes up" "no answer on $P"
 
-out=$(python3 "$HERE/lib_storage_federation.py" "$P" "$T" "$PL" 2>&1); rc=$?
+out=$(helper 25 python3 "$HERE/lib_storage_federation.py" "$P" "$T" "$PL" 2>&1); rc=$?
 echo "$out" | grep -E '^  (PASS|FAIL)'
 p=$(echo "$out" | grep -c '^  PASS'); f=$(echo "$out" | grep -c '^  FAIL')
 PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))

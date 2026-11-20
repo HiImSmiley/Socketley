@@ -32,6 +32,7 @@ COMPAT="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
 [ -d "$COMPAT" ] && PATH="$COMPAT:$PATH"
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgvhost
 
@@ -66,7 +67,7 @@ step() {
 }
 run_py() {   # a mode of the library, whose lines are the test's
     local out rc p f
-    out=$(python3 "$HERE/lib_storage_vhost.py" "$1" "$PORT" "$AK" "$SK" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_vhost.py" "$1" "$PORT" "$AK" "$SK" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL|SKIP)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -112,16 +113,16 @@ expect "edit --domain is refused" "$rc" 1
 contains "and points at import" "$out" "import"
 
 echo "== boto3 =="
-run_py boto3
+HW=38 run_py boto3
 echo "== Hosts chosen by hand =="
-run_py raw
+HW=18 run_py raw
 
 echo "== a restart =="
 "$BIN" stop stgvh >/dev/null 2>&1
 sleep 0.3
 "$BIN" start stgvh >/dev/null 2>&1
 wait_port "$PORT" && ok "the runtime is back" || bad "restart" "no answer"
-run_py after
+HW=2 run_py after
 
 head -c 12582912 /dev/urandom > "$WORK/big.bin"
 mkdir -p "$WORK/src/d"

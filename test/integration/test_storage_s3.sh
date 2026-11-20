@@ -20,6 +20,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgs3
 
@@ -47,7 +48,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 
-python3 "$HERE/lib_storage_s3.py" "$PORT" "$DATA"
+helper 216 python3 "$HERE/lib_storage_s3.py" "$PORT" "$DATA"
 rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "  FAILED"

@@ -24,6 +24,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgfull
 
@@ -84,7 +85,7 @@ for _ in $(seq 1 100); do
 done
 
 rc=0
-python3 "$HERE/lib_storage_diskfull.py" tmpfs "$PORT1" "$MNT_TMPFS/objects" "$MNT_TMPFS" stgt || rc=$?
+helper 38 python3 "$HERE/lib_storage_diskfull.py" tmpfs "$PORT1" "$MNT_TMPFS/objects" "$MNT_TMPFS" stgt || rc=$?
 
 if [ "$HAVE_EXT4" = 1 ]; then
     mkdir -p "$MNT_EXT4/objects"
@@ -96,7 +97,7 @@ if [ "$HAVE_EXT4" = 1 ]; then
         curl -s -o /dev/null "http://127.0.0.1:$PORT2/" 2>/dev/null && break
         sleep 0.1
     done
-    python3 "$HERE/lib_storage_diskfull.py" ext4 "$PORT2" "$MNT_EXT4/objects" "$MNT_EXT4" stge || rc=$((rc + $?))
+    helper 38 python3 "$HERE/lib_storage_diskfull.py" ext4 "$PORT2" "$MNT_EXT4/objects" "$MNT_EXT4" stge || rc=$((rc + $?))
 fi
 
 if [ "$rc" -ne 0 ]; then

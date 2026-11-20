@@ -21,6 +21,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgh2
 P1=$((SL_PORT_BASE+1871))
@@ -87,7 +88,7 @@ expect "twenty requests in parallel go over one connection" \
     " 19 0  1 1 "
 
 # ── over two shards in the clear, frame by frame ────────────────────────────
-python3 "$HERE/lib_storage_http2.py" "$P2" "$BIN" stgh2c > "$T/frames.out" 2>&1
+helper 21 python3 "$HERE/lib_storage_http2.py" "$P2" "$BIN" stgh2c > "$T/frames.out" 2>&1
 cat "$T/frames.out"
 n_pass=$(grep -c '^  PASS' "$T/frames.out"); n_fail=$(grep -c '^  FAIL' "$T/frames.out")
 PASS=$((PASS + n_pass)); FAIL=$((FAIL + n_fail)); TOTAL=$((TOTAL + n_pass + n_fail))

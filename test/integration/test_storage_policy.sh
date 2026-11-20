@@ -35,6 +35,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgpolicy
 
@@ -84,7 +85,7 @@ wait_nodes() {   # node...
 }
 run_py() {   # a mode of the library, whose lines are the test's
     local out rc p f
-    out=$(python3 "$HERE/lib_storage_policy.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_policy.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL|SKIP)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -115,22 +116,22 @@ expect "a signed runtime is made" "$?" 0
 wait_port "http://127.0.0.1:$PT/" && ok "and answers" || bad "pol" "no answer on $PT"
 
 echo "== the configuration, and public read on a prefix =="
-run_py config "$PT"
+HW=118 run_py config "$PT"
 [ -s "$D/pol/pub/policy" ] && ok "the policy is a file in the bucket's directory" || bad "policy file" "$(ls -la "$D/pol/pub" 2>&1)"
 echo "== explicit denials =="
-run_py deny "$PT"
+HW=38 run_py deny "$PT"
 echo "== aws:SourceIp =="
-run_py sourceip "$PT"
+HW=13 run_py sourceip "$PT"
 echo "== the policy and on_request =="
-run_py hook "$PT"
+HW=7 run_py hook "$PT"
 echo "== a key that is not there =="
-run_py missing "$PT"
-run_py brokenprep "$PT"
+HW=18 run_py missing "$PT"
+HW=5 run_py brokenprep "$PT"
 
 echo "== a restart =="
 restart pol
 wait_port "http://127.0.0.1:$PT/" && ok "the runtime is back" || bad "restart" "no answer"
-run_py persist "$PT"
+HW=3 run_py persist "$PT"
 
 echo "== a stored policy that does not compile =="
 write_broken() {
@@ -143,13 +144,13 @@ write_broken
 wait_port "http://127.0.0.1:$PT/" && ok "the runtime starts with it" || bad "broken start" "no answer"
 grep -q "the policy of bucket brk does not compile (NotPrincipal is not supported)" "$SOCKETLEY_DLOG" \
     && ok "the log says the bucket refuses every request, and why" || bad "broken log" "$(grep -i brk "$SOCKETLEY_DLOG" | tail -3)"
-run_py broken "$PT"
+HW=11 run_py broken "$PT"
 "$BIN" stop pol >/dev/null 2>&1
 sleep 0.3
 write_broken
 "$BIN" start pol >/dev/null 2>&1
 wait_port "http://127.0.0.1:$PT/" && ok "and starts with it again" || bad "broken restart" "no answer"
-run_py brokenfix "$PT"
+HW=4 run_py brokenfix "$PT"
 
 # ── aws:SecureTransport ─────────────────────────────────────────────────────
 echo "== aws:SecureTransport =="
@@ -162,7 +163,7 @@ if [ -s "$CERTS/srv.pem" ]; then
         --key "$CERTS/srv-key.pem" -s >/dev/null 2>&1
     expect "a TLS runtime is made" "$?" 0
     wait_port "https://localhost:$PTLS/" --cacert "$CERTS/srv.pem" && ok "and answers" || bad "ptls" "no answer on $PTLS"
-    run_py secure "$PT" "$PTLS" "$CERTS/srv.pem"
+    HW=8 run_py secure "$PT" "$PTLS" "$CERTS/srv.pem"
     "$BIN" stop ptls >/dev/null 2>&1
 else
     echo "  SKIP: openssl could not make a certificate"
@@ -173,7 +174,7 @@ echo "== a runtime with --anonymous =="
 "$BIN" create storage panon --listen "unix:$D/anon.sock" --dir "$D/anon" --anonymous -s >/dev/null 2>&1
 expect "an anonymous runtime is made" "$?" 0
 wait_nodes "$D/anon.sock" && ok "and answers" || bad "panon" "no answer"
-run_py anon "$D/anon.sock"
+HW=9 run_py anon "$D/anon.sock"
 "$BIN" stop panon >/dev/null 2>&1
 
 # ── two shards ──────────────────────────────────────────────────────────────
@@ -182,12 +183,12 @@ echo "== two shards =="
 expect "a runtime of two shards is made" "$?" 0
 N=("$D/two#0.sock" "$D/two#1.sock")
 wait_nodes "${N[@]}" && ok "both shards answer" || bad "nodes" "no answer from ${N[*]}"
-run_py shards "${N[@]}"
+HW=14 run_py shards "${N[@]}"
 echo "== a shard that misses a change =="
-run_py propagation "${N[@]}" "$SOCKETLEY_STORAGE_DOC_FAULT" "$D/two"
+HW=19 run_py propagation "${N[@]}" "$SOCKETLEY_STORAGE_DOC_FAULT" "$D/two"
 restart ptwo
 wait_nodes "${N[@]}" && ok "both shards are back after a restart" || bad "restart" "no answer"
-run_py persist "${N[@]}"
+HW=6 run_py persist "${N[@]}"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

@@ -28,6 +28,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgbktlc
 
@@ -70,7 +71,7 @@ wait_nodes() {   # node...
 run_lib() {   # label runtime mode args...
     local label=$1 rt=$2; shift 2
     local out rc p f
-    out=$(RUNTIME=$rt python3 "$HERE/lib_storage_bucket_lifecycle.py" "$@" 2>&1); rc=$?
+    out=$(RUNTIME=$rt helper "${HW:-}" python3 "$HERE/lib_storage_bucket_lifecycle.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -90,13 +91,13 @@ if ! "$BIN" create storage lc -p "$P1" --dir "$DATA" --access-key "$AK" --secret
     exit 1
 fi
 wait_up "$P1" || bad "the runtime comes up" "no answer on $P1"
-run_lib "the main half ran" lc main "$P1"
+HW=65 run_lib "the main half ran" lc main "$P1"
 
 "$BIN" stop lc >/dev/null 2>&1
 sleep 0.5
 "$BIN" start lc >/dev/null 2>&1
 wait_up "$P1" || bad "the runtime comes back" "no answer on $P1"
-run_lib "the restart half ran" lc restart "$P1"
+HW=3 run_lib "the restart half ran" lc restart "$P1"
 "$BIN" stop lc >/dev/null 2>&1
 
 # ── two shards ──────────────────────────────────────────────────────────────
@@ -107,12 +108,12 @@ if ! "$BIN" create storage lcs --listen "unix:$SOCK" --dir "$SDATA" --anonymous 
     bad "create with --shards 2" "the runtime was not created"
 else
     wait_nodes "${NODES[@]}" || bad "both shards answer" "no answer from ${NODES[*]}"
-    LC_DATA="$SDATA" run_lib "the shards half ran" lcs shards "${NODES[@]}"
+    HW=15 LC_DATA="$SDATA" run_lib "the shards half ran" lcs shards "${NODES[@]}"
     "$BIN" stop lcs >/dev/null 2>&1
     sleep 0.5
     "$BIN" start lcs >/dev/null 2>&1
     wait_nodes "${NODES[@]}" || bad "both shards come back" "no answer from ${NODES[*]}"
-    run_lib "the shards restart half ran" lcs shards_restart "${NODES[@]}"
+    HW=2 run_lib "the shards restart half ran" lcs shards_restart "${NODES[@]}"
 fi
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

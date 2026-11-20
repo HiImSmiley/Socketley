@@ -21,6 +21,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stglarge
 
@@ -68,7 +69,7 @@ if [ -z "$WPID" ]; then
     exit 1
 fi
 
-python3 "$HERE/lib_storage_large.py" "$PORT" "$WPID" "$SIZE_MIB" "$RSS_MIB"
+helper 13 python3 "$HERE/lib_storage_large.py" "$PORT" "$WPID" "$SIZE_MIB" "$RSS_MIB"
 rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "  FAILED"

@@ -21,6 +21,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgcompress
 exec 2>&1
@@ -68,7 +69,7 @@ wait_up "$P" || bad "the runtime comes up" "no answer on $P"
 shown=$("$BIN" show cz 2>&1)
 grep -q '"compress": 1' <<<"$shown" && ok "show names the age" || bad "show names the age" "$shown"
 
-out=$(python3 "$HERE/lib_storage_compress.py" cz "$P" "$T/data" 2>&1); rc=$?
+out=$(helper 24 python3 "$HERE/lib_storage_compress.py" cz "$P" "$T/data" 2>&1); rc=$?
 echo "$out" | grep -E '^  (PASS|FAIL)'
 p=$(echo "$out" | grep -c '^  PASS'); f=$(echo "$out" | grep -c '^  FAIL')
 PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))

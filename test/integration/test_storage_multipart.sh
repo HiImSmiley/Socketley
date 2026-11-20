@@ -29,6 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export HERE
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgmpu
 
@@ -73,7 +74,7 @@ worker_pid() {
     echo "$p"
 }
 lib() {   # runtime port dir mode
-    RUNTIME=$1 python3 "$HERE/lib_storage_multipart.py" "$2" "$3" "$4"
+    RUNTIME=$1 helper "${HW:-}" python3 "$HERE/lib_storage_multipart.py" "$2" "$3" "$4"
 }
 run_half() {   # label runtime port dir mode
     lib "$2" "$3" "$4" "$5"
@@ -93,14 +94,14 @@ if ! "$BIN" create storage mp -p "$P1" --dir "$DATA" --access-key "$AK" --secret
 fi
 wait_up "$P1" || bad "the runtime comes up" "no answer on $P1"
 
-run_half "the main half passed" mp "$P1" "$DATA" main
+HW=86 run_half "the main half passed" mp "$P1" "$DATA" main
 
 # ── a stop and a start ──────────────────────────────────────────────────────
 "$BIN" stop mp >/dev/null 2>&1
 sleep 0.5
 "$BIN" start mp >/dev/null 2>&1
 wait_up "$P1" || bad "the runtime comes back" "no answer on $P1"
-run_half "the half after a stop and a start passed" mp "$P1" "$DATA" resume
+HW=5 run_half "the half after a stop and a start passed" mp "$P1" "$DATA" resume
 
 # ── a kill while a part is arriving ─────────────────────────────────────────
 python3 - "$P1" "$(python3 -c 'import json,os;print(json.load(open(os.environ["MPU_STATE"]))["u2"])')" <<'PYEOF' &
@@ -129,7 +130,7 @@ for _ in $(seq 1 100); do
     sleep 0.2
 done
 if [ -n "$wpid" ] && [ -n "${np:-}" ] && [ "$np" != "$wpid" ]; then ok "the supervisor replaces the killed worker"; else bad "the supervisor replaces the killed worker" "old $wpid new ${np:-none}"; fi
-run_half "the half after the kill passed" mp "$P1" "$DATA" killed
+HW=5 run_half "the half after the kill passed" mp "$P1" "$DATA" killed
 
 # ── expiry ──────────────────────────────────────────────────────────────────
 EDATA="$SOCKETLEY_TMPD/expobjects"
@@ -138,13 +139,13 @@ if ! "$BIN" create storage mpe -p "$P2" --dir "$EDATA" --access-key "$AK" --secr
 else
     wait_up "$P2" || bad "the expiring runtime comes up" "no answer on $P2"
     contains "show names the expiry" "$("$BIN" show mpe 2>&1)" '"mpu_expire": 4'
-    RUNTIME=mpe run_half "the expiry half passed" mpe "$P2" "$EDATA" expire
+    HW=6 RUNTIME=mpe run_half "the expiry half passed" mpe "$P2" "$EDATA" expire
     # An upload begun before a stop that outlives the expiry is gone at the next start.
     "$BIN" stop mpe >/dev/null 2>&1
     sleep 6
     "$BIN" start mpe >/dev/null 2>&1
     wait_up "$P2" || bad "the expiring runtime comes back" "no answer on $P2"
-    run_half "the half after the expiry passed a stop passed" mpe "$P2" "$EDATA" reaped
+    HW=2 run_half "the half after the expiry passed a stop passed" mpe "$P2" "$EDATA" reaped
 fi
 
 # ── the quota ───────────────────────────────────────────────────────────────
@@ -153,7 +154,7 @@ if ! "$BIN" create storage mpq -p "$P3" --dir "$QDATA" --access-key "$AK" --secr
     bad "create with --max-bytes" "the runtime was not created"
 else
     wait_up "$P3" || bad "the quota runtime comes up" "no answer on $P3"
-    run_half "the quota half passed" mpq "$P3" "$QDATA" quota
+    HW=9 run_half "the quota half passed" mpq "$P3" "$QDATA" quota
 fi
 
 # ── a big object ────────────────────────────────────────────────────────────
@@ -173,7 +174,7 @@ else
     wait_up "$P4" || bad "the big-object runtime comes up" "no answer on $P4"
     WPID=$(worker_pid mpl)
     if [ -z "$WPID" ]; then bad "stats names the worker" "no pid"; else
-        WPID=$WPID run_half "the big-object half passed" mpl "$P4" "$LDATA" large
+        HW=4 WPID=$WPID run_half "the big-object half passed" mpl "$P4" "$LDATA" large
     fi
 fi
 

@@ -13,6 +13,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stglistcost
 
@@ -39,5 +40,5 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 
-python3 "$HERE/lib_storage_listing_cost.py" "$P1"
+helper 14 python3 "$HERE/lib_storage_listing_cost.py" "$P1"
 exit $?

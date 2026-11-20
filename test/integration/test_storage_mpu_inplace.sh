@@ -22,6 +22,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgmpi
 
@@ -57,7 +58,7 @@ wait_node() {   # node
 node_pid() { ss -lxpn 2>/dev/null | grep -F "$1 " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1; }
 run_lib() {   # label mode data nodes... [-- pids...]
     local label=$1; shift
-    python3 "$HERE/lib_storage_mpu_inplace.py" "$@"
+    helper "${HW:-}" python3 "$HERE/lib_storage_mpu_inplace.py" "$@"
     local rc=$?
     if [ "$rc" -ne 0 ]; then bad "$label" "$rc assertions failed"; else ok "$label"; fi
 }
@@ -74,14 +75,14 @@ wait_node "$SOCK1" || bad "the runtime comes up" "no answer on $SOCK1"
 PID1=$(node_pid "$SOCK1")
 [ -n "$PID1" ] || bad "the worker is found" "no pid listens on $SOCK1"
 
-run_lib "an upload of equal parts is written once" bytes "$DATA1" "$SOCK1" -- "$PID1"
-run_lib "every shape of upload makes the same object" shapes "$DATA1" "$SOCK1"
-run_lib "parts are sent before a restart" before "$DATA1" "$SOCK1"
+HW=10 run_lib "an upload of equal parts is written once" bytes "$DATA1" "$SOCK1" -- "$PID1"
+HW=59 run_lib "every shape of upload makes the same object" shapes "$DATA1" "$SOCK1"
+HW=1 run_lib "parts are sent before a restart" before "$DATA1" "$SOCK1"
 "$BIN" stop mpi >/dev/null 2>&1
 sleep 0.5
 "$BIN" start mpi >/dev/null 2>&1
 wait_node "$SOCK1" || bad "the runtime comes back" "no answer on $SOCK1"
-run_lib "and the upload completes after it" after "$DATA1" "$SOCK1"
+HW=9 run_lib "and the upload completes after it" after "$DATA1" "$SOCK1"
 
 # ── four shards ─────────────────────────────────────────────────────────────
 DATA4="$DISK/objects-four"
@@ -94,7 +95,7 @@ for i in 0 1 2 3; do
     wait_node "$D/four#$i.sock" || bad "shard $i comes up" "no answer on $D/four#$i.sock"
     P4+=("$(node_pid "$D/four#$i.sock")")
 done
-run_lib "every step through another shard makes the same object, written once" shards "$DATA4" "${N4[@]}" -- "${P4[@]}"
+HW=102 run_lib "every step through another shard makes the same object, written once" shards "$DATA4" "${N4[@]}" -- "${P4[@]}"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

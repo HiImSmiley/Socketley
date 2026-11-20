@@ -27,6 +27,7 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgusers
 
@@ -78,7 +79,7 @@ wait_nodes() {   # node...
 }
 run_py() {   # a mode of the library, whose lines are the test's
     local out rc p f
-    out=$(python3 "$HERE/lib_storage_users.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_users.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL|SKIP)'
     p=$(echo "$out" | grep -c '^  PASS')
     f=$(echo "$out" | grep -c '^  FAIL')
@@ -138,24 +139,24 @@ expect "a runtime with users is made" "$?" 0
 wait_port "$PT" && ok "and answers" || bad "users" "no answer on $PT"
 
 echo "== ownership and another user's bucket =="
-run_py basic "$PT"
+HW=46 run_py basic "$PT"
 first=$(head -1 "$D/users/alice-a/created"); owner=$(sed -n 2p "$D/users/alice-a/created")
 [ -n "$first" ] && [ "$owner" = "alice" ] && ok "the owner is the second line of the bucket's created file" \
     || bad "created file" "$(cat "$D/users/alice-a/created")"
 [ "$(wc -l < "$D/users/legacy-l/created")" = 0 ] && ok "and a bucket of the default owner has none" \
     || bad "legacy created" "$(cat "$D/users/legacy-l/created")"
 echo "== grants =="
-run_py grant "$PT"
+HW=19 run_py grant "$PT"
 echo "== explicit denials =="
-run_py deny "$PT"
+HW=31 run_py deny "$PT"
 
 echo "== a restart =="
 restart users
 wait_port "$PT" && ok "the runtime is back" || bad "restart" "no answer"
-run_py persist "$PT"
+HW=9 run_py persist "$PT"
 
 echo "== an edit of the credentials and of a policy file =="
-run_py reload "$PT" "$CREDS" "$D/conf/bob.json"
+HW=9 run_py reload "$PT" "$CREDS" "$D/conf/bob.json"
 grep -q "credentials reloaded from $CREDS" "$SOCKETLEY_DLOG" && ok "the log says the credentials were reloaded" \
     || bad "reload log" "$(grep -i credentials "$SOCKETLEY_DLOG" | tail -3)"
 grep -q "credentials not reloaded, the old set stays: .*bob.json\|credentials not reloaded, the old set stays: .*policy of user bob" \
@@ -170,10 +171,10 @@ echo "== two shards =="
 expect "a runtime of two shards is made" "$?" 0
 N=("$D/two#0.sock" "$D/two#1.sock")
 wait_nodes "${N[@]}" && ok "both shards answer" || bad "nodes" "no answer from ${N[*]}"
-run_py shards "${N[@]}"
+HW=24 run_py shards "${N[@]}"
 restart ushards
 wait_nodes "${N[@]}" && ok "both shards are back after a restart" || bad "restart" "no answer"
-run_py shardspersist "${N[@]}"
+HW=6 run_py shardspersist "${N[@]}"
 "$BIN" stop ushards >/dev/null 2>&1
 
 # ── a file without users ────────────────────────────────────────────────────
@@ -182,7 +183,7 @@ printf '%s:%s\n%s:%s\n' "$LK1" "$LSK1" "$LK2" "$LSK2" > "$D/legacy-creds"
 "$BIN" create storage ulegacy -p "$PL" --dir "$D/legacy" --credentials "$D/legacy-creds" -s >/dev/null 2>&1
 expect "a runtime with a file of plain keys is made" "$?" 0
 wait_port "$PL" && ok "and answers" || bad "ulegacy" "no answer on $PL"
-run_py legacy "$PL"
+HW=7 run_py legacy "$PL"
 expect "its bucket's created file is one line, as before users" "$(wc -l < "$D/legacy/old-1/created")" 0
 "$BIN" stop ulegacy >/dev/null 2>&1
 

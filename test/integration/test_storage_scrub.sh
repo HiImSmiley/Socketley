@@ -22,6 +22,7 @@ export BIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+. "$HERE/lib_verdicts.sh"
 
 daemon_isolate stgscrub
 
@@ -50,7 +51,7 @@ wait_up() {
 }
 run_lib() {
     local label=$1 out rc p f; shift
-    out=$(python3 "$HERE/lib_storage_scrub.py" "$@" 2>&1); rc=$?
+    out=$(helper "${HW:-}" python3 "$HERE/lib_storage_scrub.py" "$@" 2>&1); rc=$?
     echo "$out" | grep -E '^  (PASS|FAIL)'
     p=$(echo "$out" | grep -c '^  PASS'); f=$(echo "$out" | grep -c '^  FAIL')
     PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))
@@ -76,7 +77,7 @@ out=$("$BIN" create storage scx -p "$P1" --dir "$T/x" --credentials "$T/creds" -
 wait_up "$P1" || bad "the runtime comes up" "no answer on $P1"
 shown=$("$BIN" show sc1 2>&1)
 grep -q '"scrub": 2' <<<"$shown" && ok "show names the scrub's period" || bad "show names the scrub's period" "$shown"
-run_lib "the alone half ran" alone "sc1:$P1" "$T/one"
+HW=8 run_lib "the alone half ran" alone "sc1:$P1" "$T/one"
 told=$(grep -c "does not hold the bytes its header names; restore it from a copy" "$SOCKETLEY_DLOG")
 [ "$told" = 4 ] && ok "each corrupt copy is logged once, saying what to do, however many passes find it" \
     || bad "each corrupt copy is logged once, saying what to do, however many passes find it" "$told lines for 4"
@@ -91,7 +92,7 @@ done
 "$BIN" create storage scb -p "$PB" --dir "$T/b" --credentials "$T/creds" --nodes "$T/scb.nodes" -s >/dev/null 2>&1 \
     || { echo "  FAIL [create]: the nodes were not created"; exit 1; }
 wait_up "$PA" && wait_up "$PB" || bad "the nodes come up" "no answer on $PA or $PB"
-run_lib "the heal half ran" heal "sca:$PA" "$T/a" "scb:$PB"
+HW=8 run_lib "the heal half ran" heal "sca:$PA" "$T/a" "scb:$PB"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"
