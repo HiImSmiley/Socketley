@@ -1,0 +1,53 @@
+# What the network drive tests share -- only ever sourced, since run_all.sh globs test_*.sh.
+#
+# drive_start NAME [create flags...]: a storage runtime NAME with ann, ben and cid in its credentials, S3 on $P1 and
+# SMB on $PS (and WebDAV at $U/~dav/); the bucket "fotos" is ann's. Then s3 WHO ..., smb WHO SHARE PROTO CMDS,
+# dav WHO ... and check NAME GOT WANT, and drive_python, which names a Python that has smbprotocol or is empty.
+# The caller has sourced lib_daemon.sh and lib_ports.sh and said daemon_isolate and daemon_start.
+
+PASS=0; FAIL=0
+check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "  FAIL [$1]: got '$2', want '$3'"; fi; }
+drive_done() { echo "  $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]; }
+
+KA=AKIADRIVEANN00000000; SA=driveannsecretdriveannsecretdriveann0000
+KB=AKIADRIVEBEN00000000; SB=drivebensecretdrivebensecretdriveben0000
+KC=AKIADRIVECID00000000; SC=drivecidsecretdrivecidsecretdrivecid0000
+ANN="$KA:$SA"; BEN="$KB:$SB"; CID="$KC:$SC"
+
+drive_start() {
+    local name=$1; shift
+    T="$SOCKETLEY_TMPD"
+    P1=$((SL_PORT_BASE + 1931))
+    PS=$((SL_PORT_BASE + 1932))
+    U="http://127.0.0.1:$P1"
+    cat > "$T/creds" <<CREDS
+[ann]
+$KA:$SA
+[ben]
+$KB:$SB
+[cid]
+$KC:$SC
+CREDS
+    "$BIN" create storage "$name" -p "$P1" --dir "$T/d" --credentials "$T/creds" --smb "127.0.0.1:$PS" -s "$@" \
+        >"$T/create.out" 2>&1 || { echo "  FAIL [create]: the runtime was not created: $(cat "$T/create.out")"; exit 1; }
+    local _
+    for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
+    for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PS") 2>/dev/null && break; sleep 0.1; done
+}
+
+s3() { local who=$1; shift; curl -s -m 120 --aws-sigv4 "aws:amz:us-east-1:s3" -u "$who" "$@"; }
+dav() { local who=$1; shift; curl -s -m 120 -u "$who" "$@"; }
+# smb WHO SHARE PROTO CMDS [smbclient options...]: WHO as KEY:SECRET.
+smb() {
+    local who=$1 share=$2 proto=$3 cmds=$4; shift 4
+    smbclient "//127.0.0.1/$share" -p "$PS" -U "${who%%:*}%${who#*:}" -m "$proto" -c "$cmds" "$@" 2>&1
+}
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# A Python that imports smbprotocol: $SMB_PYTHON when it does, else python3 when it does, else nothing.
+drive_python() {
+    local p
+    for p in "${SMB_PYTHON:-}" python3; do
+        [ -n "$p" ] && "$p" -c 'import smbprotocol, smbclient' 2>/dev/null && { echo "$p"; return; }
+    done
+}
