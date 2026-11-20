@@ -349,6 +349,8 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_origins(cfg.origins);
     if (asked("routes", !cfg.stream_routes.empty()))
         sm.set_routes(cfg.stream_routes);
+    if (asked("keys", !cfg.stream_keys.empty()))
+        sm.set_keys(cfg.stream_keys);
     if (asked("idp", !cfg.idp.empty()))
         sm.set_idp(cfg.idp);
     if (asked("idp_audience", !cfg.idp_audience.empty()))

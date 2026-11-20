@@ -1026,6 +1026,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_web = sm->get_web_port();
             cfg.origins = std::string(sm->get_origins());
             cfg.stream_routes = std::string(sm->get_routes());
+            cfg.stream_keys = std::string(sm->get_keys());
             cfg.idp = std::string(sm->get_idp());
             cfg.idp_audience = std::string(sm->get_idp_audience());
             cfg.stream_dir = std::string(sm->get_dir());
@@ -1653,6 +1654,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("origins", cfg.origins);
             if (!cfg.stream_routes.empty())
                 append_str_field("routes", cfg.stream_routes);
+            if (!cfg.stream_keys.empty())
+                append_str_field("keys", cfg.stream_keys);
             if (!cfg.idp.empty())
                 append_str_field("idp", cfg.idp);
             if (!cfg.idp_audience.empty())
@@ -2141,6 +2144,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.stream_web = json_get_uint16(d, "web");
             cfg.origins = json_get_string(d, "origins");
             cfg.stream_routes = json_get_string(d, "routes");
+            cfg.stream_keys = json_get_string(d, "keys");
             cfg.idp = json_get_string(d, "idp");
             cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.stream_dir = json_get_string(d, "dir");

@@ -36,6 +36,9 @@ public:
     // Where a topic's records go besides their consumers, a rule a line (--routes).
     void set_routes(std::string_view path) { m_routes = std::string(path); }
     std::string_view get_routes() const { return m_routes; }
+    // Keys a client signs in with by PLAIN, `name secret [admin]` a line (--keys).
+    void set_keys(std::string_view path) { m_keys = std::string(path); }
+    std::string_view get_keys() const { return m_keys; }
     // The idp runtime whose access tokens sign clients in by OAUTHBEARER, and the clients whose tokens are taken.
     void set_idp(std::string_view n) { m_idp = std::string(n); }
     std::string_view get_idp() const { return m_idp; }
@@ -99,6 +102,7 @@ private:
     std::string m_users;
     std::string m_acl;
     std::string m_routes;
+    std::string m_keys;
     std::string m_idp;
     std::string m_idp_audience;
     uint16_t m_web{0};

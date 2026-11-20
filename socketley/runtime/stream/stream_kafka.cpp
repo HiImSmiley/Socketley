@@ -17,6 +17,7 @@
 #include "../../shared/ipc/stream_command.h"
 #include "stream_instance.h"
 #include "kafka/kafka_errors.h"
+#include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/crypto/sasl_bearer.h"
 #include "../../shared/ipc/shard_target.h"
@@ -289,6 +290,8 @@ void stream_run::sub_request(const kconn& from, uint32_t s, std::string frame, s
         sc->forwarded = true;
         sc->principal = from.principal;
         sc->peer = from.peer;
+        sc->admin = from.admin;
+        sc->idp_admin = from.idp_admin;
         sc->client_id = from.client_id;
         sc->in = std::move(frame);
         sc->on_done = std::move(done);
@@ -301,6 +304,9 @@ void stream_run::sub_request(const kconn& from, uint32_t s, std::string frame, s
     w.bytes(frame);
     w.bytes(from.principal);
     w.bytes(std::string_view(reinterpret_cast<const char*>(&from.peer), sizeof from.peer));
+    // Whether the account administers, which the shard that answers judges as this one would.
+    w.flag(from.admin);
+    w.flag(from.idp_admin);
     const uint64_t cookie = m_next_cookie++;
     if (!mgr || !mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), s), w.take()))
     {
@@ -2210,7 +2216,7 @@ bool stream_run::describe_client_quotas(const std::shared_ptr<kconn>& c, int16_t
     if (!q.decode(r, v))
         return bad_request(c);
     k::DescribeClientQuotasResponse resp;
-    if (!may(*c, acl_op::describe_configs, acl_resource::cluster, "kafka-cluster"))
+    if (!administers(*c, acl_op::describe_configs, acl_resource::cluster, "kafka-cluster"))
     {
         resp.error_code = err::cluster_authorization_failed;
         resp.entries_null = true;
@@ -2273,7 +2279,7 @@ bool stream_run::alter_client_quotas(const std::shared_ptr<kconn>& c, int16_t v,
     if (!q.decode(r, v))
         return bad_request(c);
     k::AlterClientQuotasResponse resp;
-    const bool allowed = may(*c, acl_op::alter_configs, acl_resource::cluster, "kafka-cluster");
+    const bool allowed = administers(*c, acl_op::alter_configs, acl_resource::cluster, "kafka-cluster");
     quota_table next = m_quota;
     std::deque<std::string> why;
     bool changed = false;
@@ -2683,7 +2689,7 @@ bool stream_run::delete_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
             d.error_code = name.empty() ? err::unknown_topic_id : err::unknown_topic_or_partition;
             return;
         }
-        if (!may(*c, acl_op::del, acl_resource::topic, tm->name))
+        if (!administers(*c, acl_op::del, acl_resource::topic, tm->name))
         {
             d.error_code = err::topic_authorization_failed;
             return;
@@ -2724,7 +2730,7 @@ bool stream_run::create_partitions(const std::shared_ptr<kconn>& c, int16_t v, i
         std::string why;
         if (!tm)
             tr.error_code = err::unknown_topic_or_partition;
-        else if (!may(*c, acl_op::alter, acl_resource::topic, tm->name))
+        else if (!administers(*c, acl_op::alter, acl_resource::topic, tm->name))
             tr.error_code = err::topic_authorization_failed;
         else if (t.count <= static_cast<int32_t>(tm->owners.size()) || t.count > 10000)
         {
@@ -2784,7 +2790,7 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
             partition* part = tm ? local(tm->name, p.partition_index) : nullptr;
             if (!tm)
                 pr.error_code = err::unknown_topic_or_partition;
-            else if (!may(*c, acl_op::del, acl_resource::topic, tm->name))
+            else if (!administers(*c, acl_op::del, acl_resource::topic, tm->name))
                 pr.error_code = err::topic_authorization_failed;
             else if (!part)
                 pr.error_code = err::not_leader_or_follower;
@@ -2911,7 +2917,7 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
         else if (!tm)
             res.error = err::unknown_topic_or_partition;
-        else if (!may(*c, acl_op::alter_configs, acl_resource::topic, tm->name))
+        else if (!administers(*c, acl_op::alter_configs, acl_resource::topic, tm->name))
             res.error = err::topic_authorization_failed;
         else
         {
@@ -3239,7 +3245,7 @@ bool stream_run::describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32
         resp.error_message = "this stream keeps no ACLs: who signs in may do everything";
         resp.error_message_null = false;
     }
-    else if (!may(*c, acl_op::describe, acl_resource::cluster, "kafka-cluster"))
+    else if (!administers(*c, acl_op::describe, acl_resource::cluster, "kafka-cluster"))
         resp.error_code = err::cluster_authorization_failed;
     else
         // The file's rules and the API's, a resource each, as kafka-acls.sh --list prints them.
@@ -3290,7 +3296,7 @@ bool stream_run::create_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t
             fail(err::security_disabled, "this stream keeps no ACLs; give it --acl, whose rules the API's join");
             continue;
         }
-        if (!may(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster"))
+        if (!administers(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster"))
         {
             fail(err::cluster_authorization_failed, "creating ACLs needs alter on the cluster");
             continue;
@@ -3372,7 +3378,7 @@ bool stream_run::delete_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t
         return bad_request(c);
     k::DeleteAclsResponse resp;
     const bool security = !m_owner.get_acl().empty();
-    const bool allowed = security && may(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster");
+    const bool allowed = security && administers(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster");
     std::vector<acl_rule> keep = m_acl_api.rules();
     std::vector<bool> gone(keep.size(), false);
     // The rules matched, the API's first in the order kept, those of the file reported as not removable.
@@ -3625,15 +3631,16 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
     // SCRAM gives no password away and is offered on any port; PLAIN sends it, so only over TLS or from this machine.
     // The --users file's accounts and those AlterUserScramCredentials gave.
     const bool accounts = !m_owner.get_users().empty() || !m_scram.empty();
+    const bool keys = !m_owner.get_keys().empty();
     // A bearer token is as good as a password for its hour, so it is taken where PLAIN is.
     const bool tokens = m_idp && (c->loopback || c->ssl);
     if (accounts)
     {
         resp.mechanisms.push_back("SCRAM-SHA-256");
         resp.mechanisms.push_back("SCRAM-SHA-512");
-        if (c->loopback || c->ssl)
-            resp.mechanisms.push_back("PLAIN");
     }
+    if ((accounts || keys) && (c->loopback || c->ssl))
+        resp.mechanisms.push_back("PLAIN");
     if (tokens)
         resp.mechanisms.push_back("OAUTHBEARER");
     c->scram.reset();
@@ -3642,7 +3649,7 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         c->sasl = 2;
     else if (accounts && q.mechanism == "SCRAM-SHA-512")
         c->sasl = 3;
-    else if (accounts && q.mechanism == "PLAIN" && (c->loopback || c->ssl))
+    else if ((accounts || keys) && q.mechanism == "PLAIN" && (c->loopback || c->ssl))
         c->sasl = 1;
     else if (tokens && q.mechanism == "OAUTHBEARER")
         c->sasl = 4;
@@ -3734,7 +3741,7 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
         if (c->authed && c->principal != "User:" + name)
             return refuse(err::sasl_authentication_failed,
                           "Authentication failed: signing in again must keep the principal (KIP-368)");
-        sign_in(c, name);
+        sign_in(c, name, from_idp);
         c->session_ends_ms = who.expires > 0 ? who.expires * 1000 : 0;
         // A person's account is asked again every second; a service has none, and its token ends it.
         c->idp_sub = who.service ? std::string() : who.sub;
@@ -3752,6 +3759,18 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
             missed();
             return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
         }
+        // A --keys key is its secret, compared in constant time, before the --users file's scrypt.
+        if (const auto key = m_keys.find(std::string(m.user)); key != m_keys.end())
+        {
+            if (!socketley::crypto::secure_equal(key->second.secret, m.secret))
+            {
+                missed();
+                return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
+            }
+            sign_in(c, std::string(m.user), from_keys);
+            answer(c, err::none, std::string(), std::string());
+            return true;
+        }
         // scrypt costs tens of milliseconds, which the loop does not spend; a name nobody has costs the same.
         if (!m_pool.enabled())
             return refuse(err::sasl_authentication_failed, "PLAIN cannot be checked now; sign in with SCRAM");
@@ -3765,7 +3784,7 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
                 return;
             if (*matched && known)
             {
-                sign_in(cc, user);
+                sign_in(cc, user, from_users);
                 answer(cc, err::none, std::string(), std::string());
             }
             else
@@ -3818,7 +3837,8 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
                       std::string("Authentication failed during authentication due to invalid credentials with SASL "
                                   "mechanism ") + mech);
     }
-    sign_in(c, c->scram->user());
+    const std::string user = c->scram->user();
+    sign_in(c, user, m_users.scram_of(user, c->sasl == 3) || m_users.hash_of(user) ? from_users : from_api);
     answer(c, err::none, std::string(), final_msg);
     return true;
 }

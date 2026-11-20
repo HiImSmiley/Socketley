@@ -40,7 +40,8 @@ P=$((SL_PORT_BASE + 1850))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
-"$BIN" create stream nc -p "$P" --shards 4 --no-cluster --anonymous --dir "$T/data" -s >/dev/null 2>&1 \
+printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"; chmod 600 "$T/keys"
+"$BIN" create stream nc -p "$P" --shards 4 --no-cluster --anonymous --keys "$T/keys" --dir "$T/data" -s >/dev/null 2>&1 \
     && ok || bad "a stream of four shards under --no-cluster is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 ss -ltn 2>/dev/null | grep -q ":$P " && ok || bad "port $P is bound" "$(ss -ltn | grep ":$P")"
@@ -105,7 +106,9 @@ for p in range(8):
 check("and reads every one back", reads == [(0, [b"p%d" % p]) for p in range(8)], reads)
 ends = [k.list_offsets(c, "spread", p, -1)[:2] for p in range(8)]
 check("ListOffsets answers every partition's end", ends == [(0, 1)] * 8, ends)
-gone = [k.delete_records(c, "spread", p, 1) for p in range(8)]
+adm = k.Conn(port)
+k.sign_in_plain(adm, "ops", "opsadminkey0123456789")
+gone = [k.delete_records(adm, "spread", p, 1) for p in range(8)]
 check("DeleteRecords takes every partition to offset 1", gone == [(1, 0)] * 8, gone)
 outs = [k.fetch(c, "spread", p, 0)[1][1] for p in range(8)]
 check("and a fetch below it is OFFSET_OUT_OF_RANGE on each", outs == [1] * 8, outs)

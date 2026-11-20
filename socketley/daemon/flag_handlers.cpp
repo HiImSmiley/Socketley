@@ -2474,6 +2474,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             }
             sm->set_acl(pa.args[++i]);
             return 0;
+        // Keys a client signs in with by PLAIN, `name secret [admin]` a line, as mcp's --keys.
+        case fnv1a("--keys"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--keys requires the absolute path of a file with one key a line: name secret [admin]\n";
+                return 1;
+            }
+            sm->set_keys(pa.args[++i]);
+            return 0;
         // Where a topic's records go besides their consumers, the rule grammar mqtt's --routes has.
         case fnv1a("--routes"):
             if (next.empty() || next.front() != '/')

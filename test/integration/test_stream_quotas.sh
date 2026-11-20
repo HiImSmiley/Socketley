@@ -38,7 +38,8 @@ P=$((SL_PORT_BASE + 1760))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
-"$BIN" create stream q -p "$P" --shards 2 --anonymous --dir "$T/data" -s >/dev/null 2>&1 \
+printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"; chmod 600 "$T/keys"
+"$BIN" create stream q -p "$P" --shards 2 --anonymous --keys "$T/keys" --dir "$T/data" -s >/dev/null 2>&1 \
     && ok || bad "a stream of two shards is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 for t in qt kc ck kp; do "$BIN" q topic create "$t" --partitions 1 >/dev/null 2>&1 || bad "topic $t is made" ""; done
@@ -103,10 +104,13 @@ def fetch_throttle(c, client, topic="qt"):
     return r.i32()
 
 c = k.Conn(port)
+# The quota APIs are an admin's: a --keys key ending in admin, signed in by PLAIN.
+adm = k.Conn(port)
+k.sign_in_plain(adm, "ops", "opsadminkey0123456789")
 if phase == "set":
     _, vs = k.api_versions(c)
     check("ApiVersions offers DescribeClientQuotas and AlterClientQuotas v0-1", vs.get(48) == (0, 1) and vs.get(49) == (0, 1), vs)
-    errs = alter(c, [([("client-id", "slow")], [("producer_byte_rate", 20000.0, False)]),
+    errs = alter(adm, [([("client-id", "slow")], [("producer_byte_rate", 20000.0, False)]),
                      ([("user", None)], [("consumer_byte_rate", 50000.0, False)]),
                      ([("client-id", "busy")], [("request_percentage", 0.001, False)]),
                      ([("client-id", "kcslow")], [("producer_byte_rate", 20000.0, False)]),
@@ -118,19 +122,19 @@ if phase == "set":
                      ([("user", "a"), ("user", "b")], [("producer_byte_rate", 5.0, False)])])
     check("three quotas are set, and an unserved key, an ip entity, a negative value and a type twice are "
           "INVALID_REQUEST", errs == [0, 0, 0, 0, 0, 0, 42, 42, 42, 42], errs)
-    check("validate_only stores nothing", alter(c, [([("client-id", "dry")], [("producer_byte_rate", 1.0, False)])], True) == [0]
-          and "dry" not in str(describe(c, [])[1]), describe(c, []))
+    check("validate_only stores nothing", alter(adm, [([("client-id", "dry")], [("producer_byte_rate", 1.0, False)])], True) == [0]
+          and "dry" not in str(describe(adm, [])[1]), describe(adm, []))
 if phase in ("set", "restarted"):
-    e, all_ = describe(c, [])
+    e, all_ = describe(adm, [])
     want = {(("client-id", "slow"),): {"producer_byte_rate": 20000.0}, (("user", None),): {"consumer_byte_rate": 50000.0},
             (("client-id", "busy"),): {"request_percentage": 0.001}}
     want.update({(("client-id", c),): {"producer_byte_rate": 20000.0} for c in ("kcslow", "ckslow", "kpslow")})
     check(phase + ": DescribeClientQuotas with no filter gives every quota set", (e, all_) == (0, want), (e, all_))
     check(phase + ": an exact client-id match gives that one",
-          describe(c, [("client-id", 0, "slow")])[1] == {(("client-id", "slow"),): {"producer_byte_rate": 20000.0}})
-    check(phase + ": a default user match gives the default", list(describe(c, [("user", 1, None)])[1]) == [(("user", None),)])
+          describe(adm, [("client-id", 0, "slow")])[1] == {(("client-id", "slow"),): {"producer_byte_rate": 20000.0}})
+    check(phase + ": a default user match gives the default", list(describe(adm, [("user", 1, None)])[1]) == [(("user", None),)])
     check(phase + ": any client-id, strict, leaves the user's out",
-          sorted(describe(c, [("client-id", 2, None)], True)[1]) == sorted([(("client-id", x),) for x in ("busy", "slow", "kcslow", "ckslow", "kpslow")]))
+          sorted(describe(adm, [("client-id", 2, None)], True)[1]) == sorted([(("client-id", x),) for x in ("busy", "slow", "kcslow", "ckslow", "kpslow")]))
 if phase == "enforce":
     t_fast = produce(c, "fast", 100000)
     check("a client no produce quota names is not throttled", t_fast == 0, t_fast)

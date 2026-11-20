@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
 # Who a stream takes as this machine and who administers it: 127.0.0.1 and ::1 are this machine, a tunnel's visitor
-# from 127.0.0.2 is not (R12-S2).
+# from 127.0.0.2 is not (R12-S2); without --acl an admin account alone administers, a --users or --keys line ending
+# in admin, never a client because of where it connects from (R12-S3, S9, S10).
 #
 # What each part would catch:
 #   * PLAIN in the clear offered to a tunnel's visitor, which comes from 127.0.0.2
 #   * that visitor, without --acl, taken as an administrator
+#   * a signed-in client without admin setting everybody's quota, adding a SCRAM user or deleting a topic, from
+#     127.0.0.1 as from anywhere
+#   * an admin account's line (--users or --keys) not let administer, a --keys key not signing in, a wrong one taken
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -30,7 +34,10 @@ trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
 printf 'eraser\n' | "$BIN" mqtt-passwd "$T/users" bob >/dev/null 2>&1 || bad "bob's line is written" ""
-"$BIN" create stream ev -p "$P" --users "$T/users" --dir "$T/d" -s >/dev/null 2>&1 \
+printf 'rootpassword\n' | "$BIN" mqtt-passwd "$T/users" root --admin >/dev/null 2>&1 || bad "root's line is written, admin" ""
+printf 'svc  servicekey0123456789\nops  operatorskey0123456789 admin\n' > "$T/keys"
+chmod 600 "$T/keys"
+"$BIN" create stream ev -p "$P" --users "$T/users" --keys "$T/keys" --dir "$T/d" -s >/dev/null 2>&1 \
     || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create orders --partitions 1 >/dev/null 2>&1
@@ -41,6 +48,16 @@ P = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:400]))
+def alter_quota(c, user, val):
+    import struct
+    w = k.W(True); w.count(1); w.count(1); w.string("user").string(user).tags()
+    w.count(1); w.string("producer_byte_rate"); w.b += struct.pack(">d", val); w.i8(0).tags(); w.tags(); w.i8(0).tags()
+    r = c.call(49, 1, w.b, True); r.i32()
+    return r.array(lambda: (r.i16(), r.string(), r.array(lambda: (r.string(), r.string(), r.tags())), r.tags())[:2])[0][0]
+def delete_topic(c, name):
+    w = k.W(False); w.i32(1); w.string(name); w.i32(10000)
+    r = c.call(20, 1, w.b); r.i32()
+    return r.array(lambda: (r.string(), r.i16()))[0][1]
 def alter_scram(c, user, pw):
     salt = os.urandom(16); salted = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 4096)
     w = k.W(True); w.count(0); w.count(1)
@@ -58,6 +75,26 @@ c = k.Conn(P, source="127.0.0.2")
 e, msg = k.sign_in_scram(c, "bob", "eraser")
 check("the visitor signs in by SCRAM", e == 0, (e, msg))
 check("and, without --acl, may not add a SCRAM user as this machine would", alter_scram(c, "mallory", "pw") == 31)
+# The administration is an admin account's, wherever a client connects from.
+c = k.Conn(P)
+e, msg = k.sign_in_scram(c, "bob", "eraser")
+check("bob from 127.0.0.1 may not set a quota", e == 0 and alter_quota(c, "x", 1.0) == 31)
+check("nor add a SCRAM user", alter_scram(c, "mallory", "pw") == 31)
+check("nor delete a topic", delete_topic(c, "orders") == 29)
+c = k.Conn(P)
+e, msg = k.sign_in_scram(c, "root", "rootpassword")
+check("root, whose line ends in admin, sets a quota", e == 0 and alter_quota(c, "x", 1048576.0) == 0, (e, msg))
+c = k.Conn(P)
+e, msg = k.sign_in_plain(c, "svc", "servicekey0123456789")
+check("a --keys key signs in by PLAIN", e == 0, (e, msg))
+check("a key without admin may not set a quota", alter_quota(c, "y", 1.0) == 31)
+c = k.Conn(P)
+e, msg = k.sign_in_plain(c, "svc", "wrongwrongwrongwrong")
+check("a wrong key is refused", e != 0, (e, msg))
+c = k.Conn(P)
+e, msg = k.sign_in_plain(c, "ops", "operatorskey0123456789")
+check("a key ending in admin sets a quota", e == 0 and alter_quota(c, "y", 1048576.0) == 0, (e, msg))
+check("and deletes a topic", delete_topic(c, "orders") == 0)
 PY
 )
 

@@ -21144,11 +21144,26 @@ writes, whose lines carry the SCRAM credentials of each password beside its
 scrypt hash, so the same file serves an mqtt, a mail and a stream runtime.
 SCRAM\-SHA\-256 and SCRAM\-SHA\-512 are offered on every port, since they give
 no password away; PLAIN, which sends it, only to a client on this machine. A
+line ending in
+.B admin
+.RB ( "mqtt passwd \-\-admin" )
+is an account that administers the stream. A
 client has ten seconds from connecting to sign in, sends nothing but
 ApiVersions, SaslHandshake and SaslAuthenticate before it has, and an address
 that fails ten times within five minutes is refused until they have passed.
 The file is read again within a second of a change; one that does not read
 keeps the accounts it had.
+.TP
+.BI "\-\-keys " file
+Keys a client signs in with by SASL PLAIN, absolute:
+.I name secret
+a line, a secret of 16 characters or more, and
+.B admin
+after it for a key that administers the stream, the form mcp's
+.B \-\-keys
+reads. PLAIN is taken where it is for
+.BR \-\-users ,
+and the file is read again within a second.
 .TP
 .BI "\-\-idp " idp ", \-\-idp\-audience " clients
 Sign clients in with OAUTHBEARER (KIP-255), the access token of an idp runtime
@@ -21396,8 +21411,18 @@ not removed by DeleteAcls, whose answer says so for each, and either needs
 alter on the cluster.
 Without
 .BR \-\-acl ,
-whoever signs in may do everything, a group of another client's included, and
-CreateAcls is SECURITY_DISABLED.
+whoever signs in produces, consumes and makes topics, a group of another
+client's included, and CreateAcls is SECURITY_DISABLED; the administration
+(DeleteTopics, DeleteRecords, CreatePartitions, AlterConfigs, the quota, ACL and
+SCRAM APIs) is an admin account's alone: a
+.B \-\-users
+or
+.B \-\-keys
+line ending in
+.BR admin ,
+or an admin of the
+.BR \-\-idp .
+Where a client connects from makes it no admin.
 .PP
 AlterUserScramCredentials gives users of SCRAM-SHA-256 and -512 beside the
 .B \-\-users
@@ -21409,7 +21434,7 @@ a user's alterations are made all or none. DescribeUserScramCredentials names
 the API's users, and a file's user when asked for. These and the quota APIs need
 alter (describe) on the cluster with
 .BR \-\-acl ,
-and without it a client on this machine or an idp admin. Kafka's own tool gives
+and without it an admin account. Kafka's own tool gives
 a user:
 .PP
 .EX

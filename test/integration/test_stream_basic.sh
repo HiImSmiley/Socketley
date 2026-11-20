@@ -44,7 +44,8 @@ out=$("$BIN" create stream closed -p "$P" 2>&1) && bad "a stream that says nobod
     || { grep -q -- "--anonymous" <<<"$out" && ok || bad "the refusal names --anonymous" "$out"; }
 out=$("$BIN" create stream lua -p "$P" --anonymous --lua /dev/null 2>&1) && bad "--lua is refused" "it was made" || ok
 
-"$BIN" create stream events -p "$P" --anonymous --dir "$T/data" --partitions 2 -s >/dev/null 2>&1 \
+printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"; chmod 600 "$T/keys"
+"$BIN" create stream events -p "$P" --anonymous --keys "$T/keys" --dir "$T/data" --partitions 2 -s >/dev/null 2>&1 \
     && ok || bad "the stream is made and started" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 
@@ -206,11 +207,13 @@ if phase == "first":
     check("a partition never committed reads -1", off == -1 and e == 0, (off, e))
     c4.close()
 
-    # DeleteRecords moves the start; what lies before it is out of range.
-    lw, e = k.delete_records(c, "twice", 0, 0)
+    # DeleteRecords moves the start; what lies before it is out of range. It is an admin's: a key ending in admin.
+    adm = k.Conn(port)
+    k.sign_in_plain(adm, "ops", "opsadminkey0123456789")
+    lw, e = k.delete_records(adm, "twice", 0, 0)
     check("DeleteRecords to 0 is a no-op that answers 0", e == 0 and lw == 0, (lw, e))
     k.produce(c, "twice", 1, k.batch([(None, b"a", []), (None, b"b", []), (None, b"c", [])]))
-    lw, e = k.delete_records(c, "twice", 1, 2)
+    lw, e = k.delete_records(adm, "twice", 1, 2)
     check("DeleteRecords moves the low watermark", e == 0 and lw == 2, (lw, e))
     err, p = k.fetch(c, "twice", 1, 0)
     check("a fetch below it is OFFSET_OUT_OF_RANGE", p[1] == 1, p[:4])

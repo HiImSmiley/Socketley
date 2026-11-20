@@ -393,7 +393,12 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   address. `inbox.tolerance` is at most a day, and a webhook delivered again within it is answered and not written
   twice.
 
-A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
+- `--keys` on a stream: `name secret [admin]` a line, signing in by SASL PLAIN. Without `--acl` a stream's
+  administration (deleting topics and records, partitions, settings, quotas, ACLs, SCRAM) is an admin account's: a
+  `--users` or `--keys` line ending in `admin`, or an idp admin, never a client because of the address it connects
+  from.
+
+A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
 
 ## [0.2.1] - 2026-11-17

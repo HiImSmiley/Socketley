@@ -143,6 +143,15 @@ bool stream_run::start(std::string& why)
         m_idp = std::make_unique<socketley::idp::session_verifier>();
         m_idp->configure(m_owner.get_idp(), m_owner.get_idp_audience());
     }
+    if (!m_owner.get_keys().empty())
+    {
+        load_keys(true);
+        if (m_keys_stamp.empty())
+        {
+            why = "--keys " + std::string(m_owner.get_keys()) + " could not be read";
+            return false;
+        }
+    }
     if (!m_owner.get_users().empty())
     {
         load_users(true);
@@ -377,6 +386,8 @@ void stream_run::tick()
         m_last_second_ms = now;
         if (!m_owner.get_users().empty())
             load_users(false);
+        if (!m_owner.get_keys().empty())
+            load_keys(false);
         if (!m_owner.get_acl().empty())
             load_acl(false);
         load_meta();
@@ -854,9 +865,15 @@ void stream_run::load_meta()
 
 bool stream_run::admin_may(const kconn& c, acl_op op) const
 {
+    return administers(c, op, acl_resource::cluster, "kafka-cluster");
+}
+
+bool stream_run::administers(const kconn& c, acl_op op, acl_resource res, std::string_view name) const
+{
+    // With --acl the file's say, as Kafka's authorizer's; without it an admin account's alone, never an address's.
     if (!m_owner.get_acl().empty())
-        return may(c, op, acl_resource::cluster, "kafka-cluster");
-    return c.loopback || c.idp_admin;
+        return may(c, op, res, name);
+    return c.admin || c.idp_admin;
 }
 
 void stream_run::load_quotas()
@@ -1165,6 +1182,36 @@ void stream_run::compact_next(int64_t now_ms)
 
 // ─── accounts ───────────────────────────────────────────────────────────────
 
+void stream_run::load_keys(bool first)
+{
+    const std::string path(m_owner.get_keys());
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+    {
+        if (first)
+            LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": --keys " + path + ": " + std::strerror(errno)).c_str());
+        return;
+    }
+    const std::string stamp = std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+                              std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+    if (stamp == m_keys_stamp)
+        return;
+    std::string text, why;
+    std::vector<socketley::service_key> parsed;
+    if (!socketley::read_file(path, text) || !socketley::parse_service_keys(text, 16, parsed, why))
+    {
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": --keys " + path + ": " +
+                  (why.empty() ? std::string("unreadable") : why) + "; the keys it had are kept").c_str());
+        if (!first)
+            m_keys_stamp = stamp;
+        return;
+    }
+    m_keys.clear();
+    for (auto& k : parsed)
+        m_keys[k.name] = std::move(k);
+    m_keys_stamp = stamp;
+}
+
 void stream_run::load_users(bool first)
 {
     const std::string path(m_owner.get_users());
@@ -1266,9 +1313,12 @@ void stream_run::ask(uint32_t s, std::string payload, sub_done done)
     m_subs.emplace(cookie, std::move(done));
 }
 
-void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)
+void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from)
 {
     c->authed = true;
+    c->admin = from == from_users ? m_users.is_admin(user)
+             : from == from_keys  ? m_keys.contains(user) && m_keys.at(user).admin
+                                  : false;
     c->principal = "User:" + user;
     c->sasl = 0;
     c->scram.reset();
@@ -1544,7 +1594,9 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         {
             // A sibling's client asked what only shard 0 writes; answered here as if it had asked here.
             std::string frame, principal, peer;
-            if (!r.bytes(frame, 256u << 20) || !r.bytes(principal, 1024) || !r.bytes(peer, sizeof(sockaddr_storage)))
+            bool admin = false, idp_admin = false;
+            if (!r.bytes(frame, 256u << 20) || !r.bytes(principal, 1024) || !r.bytes(peer, sizeof(sockaddr_storage)) ||
+                !r.flag(admin) || !r.flag(idp_admin))
                 return answer("");
             auto c = std::make_shared<kconn>();
             c->authed = true;
@@ -1552,6 +1604,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             c->ticket = ticket;
             // Judged as the client the sibling serves, by its principal and from its address.
             c->principal = principal;
+            c->admin = admin;
+            c->idp_admin = idp_admin;
             std::memcpy(&c->peer, peer.data(), std::min(peer.size(), sizeof c->peer));
             c->in = std::move(frame);
             run_forwarded(c);

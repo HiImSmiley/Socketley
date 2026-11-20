@@ -277,6 +277,7 @@ struct runtime_config
     std::string stream_acl;
     uint16_t stream_web{0};
     std::string stream_routes;
+    std::string stream_keys;
     std::string stream_dir;
     uint64_t stream_keep_secs = 7ull * 86400;
     bool stream_keep_forever = false;

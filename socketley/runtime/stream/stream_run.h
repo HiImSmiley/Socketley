@@ -35,6 +35,7 @@
 #include "stream_web.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
+#include "../../shared/crypto/service_keys.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/crypto/sasl.h"
 #include "../../shared/http/conn_server.h"
@@ -149,6 +150,9 @@ struct kconn : socketley::http::server_conn
     bool muted{false};
     // Signed in by an idp token of an admin account, which without --acl may do the cluster's administration.
     bool idp_admin{false};
+    // Signed in by an account whose --users or --keys line says admin, which without --acl administers the stream.
+    bool admin{false};
+
     // A forwarded request's ticket on the channel, or with `on_done` the shard's own sub-request it answers.
     uint64_t ticket{0};
     std::function<void(bool, std::string_view)> on_done;
@@ -347,8 +351,10 @@ private:
     uint64_t m_cdc_records{0};
     // The ACLs and SCRAM credentials the admin APIs gave, from shard 0's meta files, read again when they changed.
     void load_meta();
-    // What the cluster's administration asks (quotas, SCRAM): the ACL file's say with --acl, and without it a client on
-    // this machine or an idp admin.
+    // An administrative act (topics deleted, settings, partitions, records deleted, quotas, ACLs, SCRAM): the ACL
+    // file's say over the resource with --acl, and without it an admin account's alone (--users or --keys admin, an
+    // idp admin).
+    bool administers(const kconn& c, acl_op op, acl_resource res, std::string_view name) const;
     bool admin_may(const kconn& c, acl_op op) const;
     // A request that does not decode ends its connection, as Kafka ends one.
     bool bad_request(const std::shared_ptr<kconn>& c);
@@ -503,7 +509,12 @@ private:
     int64_t next_producer_id();
     // The --users file read again when it changed; a file that does not read keeps the accounts it had.
     void load_users(bool first);
-    void sign_in(const std::shared_ptr<kconn>& c, std::string user);
+    // Where an account stands, which sign_in keeps and the sweep compares.
+    static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4;
+    void sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
+    void load_keys(bool first);
+    std::unordered_map<std::string, socketley::service_key> m_keys;
+    std::string m_keys_stamp;
     // The --acl file read again when it changed; one that does not read keeps the rules it had.
     void load_acl(bool first);
     // Whether the connection's principal may do `op` to the resource; everything when there is no --acl.

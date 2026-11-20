@@ -38,7 +38,8 @@ if ! kafka_start "$PK"; then
 fi
 echo "  Kafka $(kafka_version) on $PK"
 daemon_start "$BIN"
-"$BIN" create stream vs -p "$PS" --anonymous --dir "$SOCKETLEY_TMPD/data" -s >/dev/null 2>&1 \
+printf 'ops opsadminkey0123456789 admin\n' > "$SOCKETLEY_TMPD/keys"; chmod 600 "$SOCKETLEY_TMPD/keys"
+"$BIN" create stream vs -p "$PS" --anonymous --keys "$SOCKETLEY_TMPD/keys" --dir "$SOCKETLEY_TMPD/data" -s >/dev/null 2>&1 \
     && ok || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$PS " && break; sleep 0.1; done
 
@@ -109,7 +110,12 @@ def scenario(port):
     out["commit old gen"] = k.offset_commit(cc, "g1", gen + 5, mid2, "vs", 0, 2)
     out["offset fetch"] = k.offset_fetch(cc, "g1", "vs", 0)
     out["offset fetch none"] = k.offset_fetch(cc, "g1", "vs", 2)
-    out["delete records"] = k.delete_records(c, "vs", 0, 1)
+    # The stream's administration is an admin's; Kafka without an authorizer takes anyone's.
+    adm = c
+    if port == ps:
+        adm = k.Conn(port)
+        k.sign_in_plain(adm, "ops", "opsadminkey0123456789")
+    out["delete records"] = k.delete_records(adm, "vs", 0, 1)
     out["earliest after delete"] = k.list_offsets(c, "vs", 0, -2)[:2]
     return out
 s = scenario(ps)
