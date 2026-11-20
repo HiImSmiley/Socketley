@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <filesystem>
 
-#include "mqtt_command.h"
+#include "../../shared/ipc/mqtt_command.h"
 #include "mqtt_run.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/util/logging.h"

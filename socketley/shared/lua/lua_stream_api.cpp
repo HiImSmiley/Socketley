@@ -11,7 +11,7 @@
 #include "lua_context.h"
 #include "../runtime/runtime_instance.h"
 #include "../runtime/runtime_manager.h"
-#include "../../runtime/stream/stream_command.h"
+#include "../ipc/stream_command.h"
 
 namespace
 {

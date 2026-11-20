@@ -21,7 +21,7 @@
 
 #include "mail_aliases.h"
 #include "mail_bayes.h"
-#include "mail_command.h"
+#include "../../shared/ipc/mail_command.h"
 #include "dav_store.h"
 #include "imap_session.h"
 #include "managesieve_session.h"

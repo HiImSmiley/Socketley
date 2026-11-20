@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <chrono>
 
-#include "mqtt_command.h"
+#include "../../shared/ipc/mqtt_command.h"
 #include "mqtt_instance.h"
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/runtime/runtime_manager.h"

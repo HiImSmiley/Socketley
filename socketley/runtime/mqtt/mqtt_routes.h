@@ -23,23 +23,22 @@
 #include <vector>
 
 #include "mqtt_broker.h"
+#include "../../shared/ipc/delivery_queue.h"
+#include "../../shared/ipc/runtime_target.h"
 #include "../../shared/loop/backlog_gate.h"
 
 namespace socketley::mqtt
 {
 
-enum class target_kind : uint8_t { cache_stream, cache_channel, db, storage, server, mqtt, webhook, stream };
+using socketley::target_kind;
 
-// A request waiting for its target, numbered so one sent again goes back to where it stood.
-struct route_request
-{
-    uint64_t    seq{0};
-    std::string bytes;
-};
+using route_request = socketley::queued_request;
 
-const char* target_kind_name(target_kind k);
+using socketley::target_kind_name;
 
-struct route
+// A rule's queue is a delivery_queue: its next try put off from 200 ms, doubled up to five seconds, since a target
+// here is cheap to ask.
+struct route : socketley::delivery_queue
 {
     std::string filter;
     target_kind kind{target_kind::cache_stream};
@@ -50,16 +49,6 @@ struct route
     std::string detail;
     std::string text;
 
-    // Requests built and not yet sent, oldest first; those in flight are held by whoever sent them.
-    std::deque<route_request> queue;
-    uint64_t next_seq{0};
-    size_t   inflight{0};
-    int64_t  retry_at_ms{0};
-    uint32_t backoff_ms{0};
-    uint64_t delivered{0};
-    uint64_t failed{0};
-    uint64_t dropped{0};
-    backlog_gate gate;
     // A storage rule's lines gathered for its next object.
     std::string batch;
     size_t   batch_lines{0};
@@ -69,10 +58,6 @@ struct route
 
     // A new request at the end, the oldest dropped past `limit`.
     void push(std::string bytes, size_t limit);
-    // A request that was sent and must go again, before every later one.
-    void put_back(route_request q);
-    // The next try put off, twice as long as the last up to five seconds, since a target here is cheap to ask.
-    void back_off(int64_t now);
 };
 
 class route_table
@@ -112,9 +97,8 @@ private:
     std::vector<route> m_routes;
 };
 
-// What each target kind's answer says: delivered, refused for good (dropped and counted), or worth another try.
-enum class reply_verdict : uint8_t { delivered, refused, retry };
-reply_verdict judge_reply(target_kind k, std::string_view reply, std::string& why);
+using socketley::reply_verdict;
+using socketley::judge_reply;
 
 // A topic's levels that a filter's '+' matched, in order; empty when the topic does not match.
 bool plus_levels(std::string_view filter, std::string_view topic, std::vector<std::string_view>& out);

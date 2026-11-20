@@ -6,12 +6,11 @@
 #include <ctime>
 
 #include "mqtt_auth.h"
-#include "mqtt_command.h"
 #include "mqtt_topics.h"
-#include "../cache/stream_log.h"
-#include "../stream/stream_command.h"
+#include "../../shared/ipc/stream_command.h"
 #include "../../shared/http/http_url.h"
-#include "../../shared/ipc/one_command.h"
+#include "../../shared/ipc/cache_command.h"
+#include "../../shared/ipc/mqtt_command.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/lua/db_call.h"
@@ -23,22 +22,6 @@
 
 namespace socketley::mqtt
 {
-
-const char* target_kind_name(target_kind k)
-{
-    switch (k)
-    {
-        case target_kind::cache_stream:  return "cache stream";
-        case target_kind::cache_channel: return "cache channel";
-        case target_kind::db:            return "db";
-        case target_kind::storage:       return "storage";
-        case target_kind::server:        return "server";
-        case target_kind::mqtt:          return "mqtt";
-        case target_kind::webhook:       return "webhook";
-        case target_kind::stream:        return "stream";
-    }
-    return "?";
-}
 
 bool plus_levels(std::string_view filter, std::string_view topic, std::vector<std::string_view>& out)
 {
@@ -148,36 +131,6 @@ std::string expand_time(std::string_view tpl, int64_t now_ms)
     return out;
 }
 
-bool placeholders_ok(std::string_view tpl, size_t plus_count, bool allow_time, bool allow_topic, std::string& why)
-{
-    for (size_t i = 0; i + 1 < tpl.size(); ++i)
-    {
-        if (tpl[i] != '%')
-            continue;
-        const char k = tpl[i + 1];
-        if (k >= '1' && k <= '9')
-        {
-            if (static_cast<size_t>(k - '0') > plus_count)
-            {
-                why = std::string("%") + k + " names a '+' the filter does not have";
-                return false;
-            }
-        }
-        else if (k == 't' && !allow_topic)
-        {
-            why = "%t holds '/', which this name cannot";
-            return false;
-        }
-        else if ((k == 'Y' || k == 'm' || k == 'd' || k == 'H' || k == 'M') && !allow_time)
-        {
-            why = std::string("%") + k + " is a time, which only a storage prefix takes";
-            return false;
-        }
-        ++i;
-    }
-    return true;
-}
-
 std::string_view trim(std::string_view s)
 {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
@@ -185,16 +138,6 @@ std::string_view trim(std::string_view s)
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
         s.remove_suffix(1);
     return s;
-}
-
-bool valid_runtime_name(std::string_view n)
-{
-    if (n.empty() || n.size() > 128)
-        return false;
-    for (const char c : n)
-        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '#'))
-            return false;
-    return true;
 }
 
 }   // namespace
@@ -238,105 +181,18 @@ bool route_table::parse(std::string_view text, std::string& why)
         route r;
         r.filter = std::string(filter);
         r.text   = std::string(filter) + " " + std::string(target);
-        const size_t scheme_end = target.find("://");
-        if (scheme_end == std::string_view::npos)
-            return refuse("`" + std::string(target) + "` is not cache://, db://, storage://, server://, mqtt://, stream:// or a URL");
-        const std::string_view scheme = target.substr(0, scheme_end);
-        // A webhook names a host and not a runtime: the message is POSTed to it as JSON.
-        if (scheme == "http" || scheme == "https")
-        {
-            socketley::http_target t;
-            std::string problem;
-            if (!socketley::parse_http_url(target, t, problem))
-                return refuse(problem);
-            r.kind = target_kind::webhook;
-            r.name = std::string(target);
-            m_routes.push_back(std::move(r));
-            continue;
-        }
-        std::string_view path = target.substr(scheme_end + 3);
-        const std::string_view runtime = socketley::take_item(path, '/');
-        if (!valid_runtime_name(runtime))
-            return refuse("`" + std::string(runtime) + "` is not a runtime name");
-        r.runtime = std::string(runtime);
+        constexpr uint32_t kinds = kind_bit(target_kind::cache_stream) | kind_bit(target_kind::cache_channel) |
+                                   kind_bit(target_kind::db) | kind_bit(target_kind::storage) |
+                                   kind_bit(target_kind::server) | kind_bit(target_kind::mqtt) |
+                                   kind_bit(target_kind::webhook) | kind_bit(target_kind::stream);
+        socketley::runtime_target t;
         std::string problem;
-        if (scheme == "cache")
-        {
-            const std::string_view kind = socketley::take_item(path, '/');
-            if ((kind != "stream" && kind != "channel") || path.empty())
-                return refuse("a cache target is cache://<runtime>/stream/<key> or cache://<runtime>/channel/<name>");
-            r.kind = kind == "stream" ? target_kind::cache_stream : target_kind::cache_channel;
-            r.name = std::string(path);
-            if (r.name.find_first_of(" \t") != std::string::npos)
-                return refuse("a cache key holds no space");
-            if (!placeholders_ok(r.name, plus_count, false, true, problem))
-                return refuse(problem);
-        }
-        else if (scheme == "db")
-        {
-            const std::string_view coll = socketley::take_item(path, '/');
-            if (coll.empty() || path.find('/') != std::string_view::npos)
-                return refuse("a db target is db://<runtime>/<collection>[/<id>]");
-            r.kind   = target_kind::db;
-            r.name   = std::string(coll);
-            r.detail = std::string(path);
-            if (r.name.find("%c") != std::string::npos)
-                return refuse("%c is not put into a collection name");
-            if (!placeholders_ok(r.name, 0, false, false, problem) ||
-                !placeholders_ok(r.detail, plus_count, false, false, problem))
-                return refuse(problem);
-        }
-        else if (scheme == "storage")
-        {
-            const std::string_view bucket = socketley::take_item(path, '/');
-            if (bucket.empty())
-                return refuse("a storage target is storage://<runtime>/<bucket>[/<prefix>]");
-            r.kind   = target_kind::storage;
-            r.name   = std::string(bucket);
-            r.detail = std::string(path);
-            if (!r.detail.empty() && r.detail.back() != '/')
-                r.detail += '/';
-            if (r.name.find("%c") != std::string::npos || r.detail.find("%c") != std::string::npos)
-                return refuse("%c is not put into a storage object, which holds the messages of many clients");
-            if (!placeholders_ok(r.name, 0, false, false, problem) || !placeholders_ok(r.detail, 0, true, false, problem))
-                return refuse(problem);
-        }
-        else if (scheme == "server")
-        {
-            if (!path.empty())
-                return refuse("a server target is server://<runtime>");
-            r.kind = target_kind::server;
-        }
-        else if (scheme == "mqtt")
-        {
-            if (path.empty())
-                return refuse("an mqtt target is mqtt://<runtime>/<topic>");
-            r.kind = target_kind::mqtt;
-            r.name = std::string(path);
-            if (!placeholders_ok(r.name, plus_count, false, true, problem))
-                return refuse(problem);
-        }
-        else if (scheme == "stream")
-        {
-            // The topic, and after ?key= the record's key, both with the rule's placeholders.
-            const size_t q = path.find('?');
-            r.kind = target_kind::stream;
-            r.name = std::string(path.substr(0, q));
-            if (q != std::string_view::npos)
-            {
-                if (!path.substr(q).starts_with("?key="))
-                    return refuse("a stream target is stream://<runtime>/<topic>[?key=<key>]");
-                r.detail = std::string(path.substr(q + 5));
-            }
-            if (r.name.empty() || r.name.find_first_of("/ \t") != std::string::npos)
-                return refuse("a stream target is stream://<runtime>/<topic>[?key=<key>], the topic one name");
-            if (!placeholders_ok(r.name, plus_count, false, true, problem) ||
-                !placeholders_ok(r.detail, plus_count, false, true, problem))
-                return refuse(problem);
-        }
-        else
-            return refuse("`" + std::string(scheme) + "://` is not cache://, db://, storage://, server://, mqtt://, "
-                          "stream:// or http(s)://");
+        if (!socketley::parse_runtime_target(target, {kinds, true, plus_count}, t, problem))
+            return refuse(problem);
+        r.kind    = t.kind;
+        r.runtime = std::move(t.runtime);
+        r.name    = std::move(t.name);
+        r.detail  = std::move(t.detail);
         m_routes.push_back(std::move(r));
     }
     return true;
@@ -350,19 +206,12 @@ std::string route_table::request_for(const route& r, const message& m, const std
         {
             const std::string key = expand(r.name, m, plus, false, true);
             const std::string qos = std::to_string(m.qos);
-            const std::string_view args[] = {"xadd", key, "*", "topic", m.topic, "payload", m.payload,
-                                             "qos", qos, "client", m.from_client};
-            std::string cmd(socketley::one_command_marker);
-            cmd += "xapply " + key + " ";
-            stream_args_encode(cmd, args, std::size(args));
-            return cmd;
+            const std::string_view fields[] = {"topic", m.topic, "payload", m.payload, "qos", qos, "client", m.from_client};
+            return socketley::cache_xadd_request(key, fields, std::size(fields));
         }
         case target_kind::cache_channel:
         {
-            std::string cmd(socketley::one_command_marker);
-            cmd += "publish " + expand(r.name, m, plus, false, true) + " ";
-            cmd += m.payload;
-            return cmd;
+            return socketley::cache_publish_request(expand(r.name, m, plus, false, true), m.payload);
         }
         case target_kind::db:
         {
@@ -432,6 +281,7 @@ std::string route_table::request_for(const route& r, const message& m, const std
                                                      m.payload, headers);
         }
         case target_kind::storage:
+        case target_kind::mail:
             break;
     }
     return {};
@@ -504,26 +354,7 @@ void route::push(std::string bytes, size_t limit)
     if (queue.size() >= limit)
         full = "mqtt: the rule for " + filter + " holds " + std::to_string(limit) +
                " requests its target has not taken; the oldest are dropped";
-    if (!gate.admit(queue.size(), 1, limit, full.c_str(), "mqtt rule request(s) were dropped"))
-    {
-        queue.pop_front();
-        ++dropped;
-    }
-    queue.push_back({++next_seq, std::move(bytes)});
-}
-
-void route::back_off(int64_t now)
-{
-    backoff_ms  = std::min<uint32_t>(backoff_ms ? backoff_ms * 2 : 200, 5000);
-    retry_at_ms = now + backoff_ms;
-}
-
-void route::put_back(route_request q)
-{
-    auto at = queue.begin();
-    while (at != queue.end() && at->seq < q.seq)
-        ++at;
-    queue.insert(at, std::move(q));
+    delivery_queue::push(std::move(bytes), limit, full.c_str(), "mqtt rule request(s) were dropped");
 }
 
 std::string route_table::save(const std::vector<std::vector<const route_request*>>& flying) const
@@ -594,77 +425,5 @@ void route_table::load(std::string_view bytes)
     }
 }
 
-reply_verdict judge_reply(target_kind k, std::string_view reply, std::string& why)
-{
-    switch (k)
-    {
-        case target_kind::cache_stream:
-        case target_kind::cache_channel:
-            if (reply.starts_with("error") || reply.starts_with("ERR") || reply.starts_with("-") ||
-                reply.starts_with("wrong") || reply.starts_with("usage"))
-            {
-                why = std::string(reply.substr(0, reply.find('\n')));
-                return reply_verdict::refused;
-            }
-            return reply_verdict::delivered;
-        case target_kind::db:
-        {
-            socketley::json::jvalue v;
-            int status = 0;
-            if (socketley::json::json_reader(reply).document(v))
-                if (const auto* s = socketley::json::member(v, "status"))
-                    std::from_chars(s->s.data(), s->s.data() + s->s.size(), status);
-            if (status >= 200 && status < 300)
-                return reply_verdict::delivered;
-            why = std::string(reply.substr(0, 200));
-            return status >= 500 || status == 0 ? reply_verdict::retry : reply_verdict::refused;
-        }
-        case target_kind::storage:
-        {
-            storage_rpc::reply r;
-            if (!storage_rpc::decode(reply, storage_rpc::op::put, r))
-            {
-                why = "the storage's answer does not read";
-                return reply_verdict::retry;
-            }
-            if (r.ok)
-                return reply_verdict::delivered;
-            why = r.code + ": " + r.message;
-            return r.code == "ServiceUnavailable" || r.code == "SlowDown" || r.code == "InternalError"
-                       ? reply_verdict::retry
-                       : reply_verdict::refused;
-        }
-        case target_kind::mqtt:
-            if (reply == "ok")
-                return reply_verdict::delivered;
-            why = std::string(reply.substr(0, 200));
-            return reply_verdict::refused;
-        case target_kind::server:
-            return reply_verdict::delivered;
-        case target_kind::stream:
-            if (!reply.starts_with("error"))
-                return reply_verdict::delivered;
-            why = std::string(reply.substr(0, 200));
-            // A partition offline or a shard that did not answer may take it later; a topic that is not there will not.
-            return reply.find("offline") != std::string_view::npos || reply.find("not durable") != std::string_view::npos ||
-                           reply.find("did not answer") != std::string_view::npos ||
-                           reply.find("could not be reached") != std::string_view::npos
-                       ? reply_verdict::retry
-                       : reply_verdict::refused;
-        case target_kind::webhook:
-        {
-            // The status alone, as a webhook says what it has to say in it.
-            int status = 0;
-            std::from_chars(reply.data(), reply.data() + reply.size(), status);
-            if (status >= 200 && status < 300)
-                return reply_verdict::delivered;
-            why = status ? "the webhook answered " + std::string(reply) : "the webhook did not answer";
-            // One that is down, busy or asks for time is tried again; one that says the message is wrong is not.
-            return status == 0 || status == 408 || status == 429 || status >= 500 ? reply_verdict::retry
-                                                                                  : reply_verdict::refused;
-        }
-    }
-    return reply_verdict::refused;
-}
 
 }   // namespace socketley::mqtt

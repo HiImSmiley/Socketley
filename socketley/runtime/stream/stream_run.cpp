@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "stream_command.h"
+#include "../../shared/ipc/stream_command.h"
 #include "stream_instance.h"
 #include "stream_partitioner.h"
 #include "kafka/kafka_errors.h"

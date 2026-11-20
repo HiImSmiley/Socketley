@@ -10,6 +10,7 @@
 // Blocks are cut where Redis cuts its nodes, because MAXLEN ~ removes whole
 // ones and a different cut would trim a different count.
 
+#include "../../shared/ipc/cache_command.h"
 #include "../../shared/util/nh_hash.h"
 #include <algorithm>
 #include <cerrno>
@@ -150,37 +151,9 @@ inline bool stream_parse_id(std::string_view s, stream_id& id, uint64_t missing_
     return true;
 }
 
-// ─── A stream write as one replication record ───────────────────────────────
-
-// Arguments as <length>:<bytes>, the form in which a stream write survives the
-// text line a follower and the journal split on spaces.
-inline void stream_args_encode(std::string& out, const std::string_view* a, size_t n)
-{
-    char len[24];
-    for (size_t i = 0; i < n; ++i)
-    {
-        const auto r = std::to_chars(len, len + sizeof(len), a[i].size());
-        out.append(len, r.ptr);
-        out.push_back(':');
-        out.append(a[i].data(), a[i].size());
-    }
-}
-
-inline bool stream_args_decode(std::string_view in, std::vector<std::string_view>& out)
-{
-    while (!in.empty())
-    {
-        size_t len = 0;
-        const auto r = std::from_chars(in.data(), in.data() + in.size(), len);
-        if (r.ec != std::errc{} || r.ptr == in.data() || r.ptr == in.data() + in.size() || *r.ptr != ':')
-            return false;
-        const size_t head = static_cast<size_t>(r.ptr - in.data()) + 1;
-        if (in.size() - head < len) return false;
-        out.push_back(in.substr(head, len));
-        in.remove_prefix(head + len);
-    }
-    return true;
-}
+// A stream write as one replication record: socketley::stream_args_encode, in shared/ipc/cache_command.h.
+using socketley::stream_args_encode;
+using socketley::stream_args_decode;
 
 // ─── The stream ─────────────────────────────────────────────────────────────
 

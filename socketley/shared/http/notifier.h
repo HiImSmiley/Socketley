@@ -23,10 +23,12 @@
 #include "outbound_http.h"
 #include "../persist/outbox.h"
 #include "../ipc/request_channel.h"
+#include "../ipc/runtime_target.h"
 #include "../loop/backlog_gate.h"
 #include "../loop/event_loop.h"
 #include "../loop/file_io.h"
 #include "../loop/hash_pool.h"
+#include "../net/reconnect_policy.h"
 
 class runtime_manager;
 
@@ -38,7 +40,7 @@ namespace socketley
 // runtime that mails each to its addresses.
 struct notify_target
 {
-    enum class kind : uint8_t { webhook, cache_stream, cache_channel, server, mqtt, mail, stream };
+    using kind = target_kind;
     std::string name;
     kind        k{kind::webhook};
     http_target http;
@@ -161,7 +163,7 @@ private:
         std::deque<pending> q;
         bool        busy{false};
         uint32_t    flying{0};
-        uint32_t    failures{0};
+        reconnect_policy pause{backoff_first_ms, backoff_cap_ms};
         std::chrono::steady_clock::time_point next_try{};
         // When an event was last queued for it, for forget_idle().
         std::chrono::steady_clock::time_point used{};

@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-#include "mail_command.h"
+#include "../../shared/ipc/mail_command.h"
 #include "smtp_session.h"
 
 namespace socketley::mail

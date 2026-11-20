@@ -14,7 +14,7 @@
 #include <poll.h>
 #include <unistd.h>
 
-#include "mqtt_command.h"
+#include "../../shared/ipc/mqtt_command.h"
 #include "mqtt_instance.h"
 #include "mqtt_lua.h"
 #include "../idp/idp_session.h"
@@ -1570,7 +1570,7 @@ void mqtt_run::pump_routes()
                 }
                 r.queue.pop_front();
                 ++r.delivered;
-                r.backoff_ms = 0;
+                r.took();
                 m_routes_dirty = true;
                 continue;
             }
@@ -1620,7 +1620,7 @@ void mqtt_run::post_route(size_t i)
         {
             case reply_verdict::delivered:
                 ++r.delivered;
-                r.backoff_ms = 0;
+                r.took();
                 break;
             case reply_verdict::refused:
                 ++r.failed;
@@ -1671,7 +1671,7 @@ void mqtt_run::on_request_reply(uint64_t cookie, request_status st, std::string_
     {
         case reply_verdict::delivered:
             ++r.delivered;
-            r.backoff_ms = 0;
+            r.took();
             break;
         case reply_verdict::refused:
             ++r.failed;

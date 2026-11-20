@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 #include "../daemon/ipc_client.h"
-#include "../runtime/mail/mail_command.h"
+#include "../shared/ipc/mail_command.h"
 #include "../runtime/mail/mail_instance.h"
 #include "../shared/loop/blocking_write.h"
 #include "../shared/ipc/ipc_framing.h"

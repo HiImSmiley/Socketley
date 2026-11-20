@@ -1,6 +1,6 @@
 #include "stream_instance.h"
 
-#include "stream_command.h"
+#include "../../shared/ipc/stream_command.h"
 #include "stream_run.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/util/logging.h"

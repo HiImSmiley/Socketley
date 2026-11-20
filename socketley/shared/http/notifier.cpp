@@ -3,17 +3,16 @@
 #include <algorithm>
 #include <cstdlib>
 
-#include "../../runtime/cache/stream_log.h"
-#include "../../runtime/mqtt/mqtt_codec.h"
-#include "../../runtime/stream/stream_command.h"
-#include "../../runtime/mqtt/mqtt_command.h"
-#include "../../runtime/mail/mail_command.h"
+#include "../ipc/stream_command.h"
+#include "../ipc/mqtt_command.h"
+#include "../ipc/mail_command.h"
 #include "../json/json_doc.h"
 #include "../util/byte_codec.h"
 #include "../ipc/route_relay.h"
 #include "../runtime/runtime_manager.h"
 #include "../util/logging.h"
 #include "../util/number_parse.h"
+#include "../ipc/cache_command.h"
 #include "../ipc/one_command.h"
 #include "../util/text_list.h"
 
@@ -49,72 +48,36 @@ bool parse_notify_targets(std::string_view text, std::vector<notify_target>& out
             why = where + "a target's name is letters, digits, '-', '_' and '.'";
             return false;
         }
-        // Another runtime of the daemon: a cache's stream or channel, a server's clients, or a broker's topic.
-        const std::string_view url = fields[1];
-        if (url.starts_with("mqtt://"))
-        {
-            std::string_view rest = url.substr(7);
-            t.runtime = std::string(take_item(rest, '/'));
-            t.topic = std::string(rest);
-            t.k = notify_target::kind::mqtt;
-            if (t.runtime.empty() || fields.size() == 3 || !socketley::mqtt::valid_topic(t.topic) ||
-                t.topic.front() == '$')
-            {
-                why = where + "a broker target is mqtt://<runtime>/<topic>, the topic without + or #";
-                return false;
-            }
-        }
-        else if (url.starts_with("stream://"))
-        {
-            // A record in a stream's topic, keyed by what the event is about: a bucket's object, a mailbox, an alert.
-            std::string_view rest = url.substr(9);
-            t.runtime = std::string(take_item(rest, '/'));
-            t.topic = std::string(rest);
-            t.k = notify_target::kind::stream;
-            if (t.runtime.empty() || fields.size() == 3 || t.topic.empty() ||
-                t.topic.find_first_of("/ \t?#") != std::string::npos)
-            {
-                why = where + "a stream target is stream://<runtime>/<topic>";
-                return false;
-            }
-        }
-        else if (url.starts_with("mail://"))
-        {
-            std::string_view rest = url.substr(7);
-            t.runtime = std::string(take_item(rest, '/'));
-            t.topic = std::string(rest);
-            t.k = notify_target::kind::mail;
-            if (t.runtime.empty() || fields.size() == 3 || t.topic.find('@') == std::string::npos ||
-                t.topic.find_first_of(" \t") != std::string::npos)
-            {
-                why = where + "a mail target is mail://<runtime>/<address>[,<address>...]";
-                return false;
-            }
-        }
-        else if (url.starts_with("cache://") || url.starts_with("server://"))
-        {
-            const bool cache = url.starts_with("cache://");
-            std::string_view rest = url.substr(cache ? 8 : 9);
-            t.runtime = std::string(take_item(rest, '/'));
-            if (cache && rest.starts_with("stream/"))
-                t.k = notify_target::kind::cache_stream;
-            else if (cache && rest.starts_with("channel/"))
-                t.k = notify_target::kind::cache_channel;
-            else if (!cache && rest.empty())
-                t.k = notify_target::kind::server;
-            if (cache)
-                t.topic = std::string(rest.substr(rest.find('/') + 1));
-            if (t.k == notify_target::kind::webhook || t.runtime.empty() || fields.size() == 3 ||
-                (cache && (t.topic.empty() || t.topic.find_first_of(" \t") != std::string::npos)))
-            {
-                why = where + "a runtime target is cache://<runtime>/stream/<key>, cache://<runtime>/channel/<channel>, "
-                              "server://<runtime> or mqtt://<runtime>/<topic>";
-                return false;
-            }
-        }
-        else if (std::string err; !parse_http_url(fields[1], t.http, err))
+        // Another runtime of the daemon or a webhook, in the grammar every runtime's targets are written in.
+        constexpr uint32_t kinds = kind_bit(target_kind::cache_stream) | kind_bit(target_kind::cache_channel) |
+                                   kind_bit(target_kind::server) | kind_bit(target_kind::mqtt) |
+                                   kind_bit(target_kind::stream) | kind_bit(target_kind::mail) |
+                                   kind_bit(target_kind::webhook);
+        runtime_target rt;
+        std::string err;
+        if (!parse_runtime_target(fields[1], {kinds, false, 0}, rt, err))
         {
             why = where + err;
+            return false;
+        }
+        t.k = rt.kind;
+        t.runtime = std::move(rt.runtime);
+        if (t.k != notify_target::kind::webhook)
+            t.topic = std::move(rt.name);
+        if (t.k == notify_target::kind::stream && rt.keyed)
+        {
+            why = where + "a stream target is stream://<runtime>/<topic>, its records keyed by what the event is about";
+            return false;
+        }
+        if (t.k == notify_target::kind::webhook)
+        {
+            const std::string ca = std::move(t.http.ca_file);
+            t.http = std::move(rt.http);
+            t.http.ca_file = ca;
+        }
+        else if (fields.size() == 3)
+        {
+            why = where + "ca= is for an https target, not a runtime target";
             return false;
         }
         if (!t.http.ca_file.empty() && !t.http.tls)
@@ -593,7 +556,7 @@ void notifier::finish_webhook(lane& l, uint64_t id, bool ok)
     m_box.done(id);
     l.q.erase(it);
     --m_queued;
-    l.failures = 0;
+    l.pause.reset();
     l.next_try = {};
     start(l);
 }
@@ -652,12 +615,11 @@ void notifier::start_runtime(lane& l, const pending& ev)
     else if (t.k == notify_target::kind::stream)
         cmd = socketley::stream::publish_request(t.topic, ev.sub, ev.sub.empty(), ev.json, "content-type=application/json\n");
     else if (t.k == notify_target::kind::cache_channel)
-        cmd += "publish " + t.topic + " " + ev.json;
+        cmd = cache_publish_request(t.topic, ev.json);
     else
     {
-        const std::string_view args[] = {"xadd", t.topic, "*", "event", ev.json};
-        cmd += "xapply " + t.topic + " ";
-        stream_args_encode(cmd, args, std::size(args));
+        const std::string_view fields[] = {"event", ev.json};
+        cmd = cache_xadd_request(t.topic, fields, std::size(fields));
     }
     const uint64_t cookie = ++m_next_cookie;
     m_asked.emplace(cookie, &l);
@@ -688,15 +650,14 @@ void notifier::delivered(lane& l)
     m_box.done(l.q.front().id);
     l.q.pop_front();
     --m_queued;
-    l.failures = 0;
+    l.pause.reset();
     l.next_try = {};
 }
 
 void notifier::back_off(lane& l)
 {
     ++m_c.failed;
-    ++l.failures;
-    const int64_t pause = std::min(backoff_cap_ms, backoff_first_ms << std::min<uint32_t>(l.failures - 1, 16));
+    const int64_t pause = l.pause.next();
     l.next_try = std::chrono::steady_clock::now() + std::chrono::milliseconds(pause);
     arm_timer();
 }

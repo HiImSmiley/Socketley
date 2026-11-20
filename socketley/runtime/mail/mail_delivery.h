@@ -20,7 +20,7 @@
 
 #include <openssl/ssl.h>
 
-#include "mail_command.h"
+#include "../../shared/ipc/mail_command.h"
 #include "mail_dkim.h"
 #include "mail_sieve.h"
 #include "mail_spool.h"

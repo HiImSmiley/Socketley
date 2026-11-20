@@ -4,7 +4,7 @@
 #include "runtime/mqtt/mqtt_auth.h"
 #include "runtime/mqtt/mqtt_broker.h"
 #include "runtime/mqtt/mqtt_codec.h"
-#include "runtime/mqtt/mqtt_command.h"
+#include "shared/ipc/mqtt_command.h"
 #include "runtime/mqtt/mqtt_routes.h"
 #include "runtime/mqtt/mqtt_topics.h"
 

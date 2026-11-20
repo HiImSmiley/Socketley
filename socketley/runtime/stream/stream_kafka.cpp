@@ -13,7 +13,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-#include "stream_command.h"
+#include "../../shared/ipc/stream_command.h"
 #include "stream_instance.h"
 #include "kafka/kafka_errors.h"
 #include "../../shared/crypto/password_hash.h"

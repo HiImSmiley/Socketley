@@ -3,7 +3,7 @@
 #include "lua_mail_api.h"
 
 #include "lua_context.h"
-#include "../../runtime/mail/mail_command.h"
+#include "../ipc/mail_command.h"
 
 namespace
 {

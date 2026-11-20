@@ -4722,7 +4722,39 @@ project "test_mqtt"
     files { "test/unit/test_mqtt.cpp", "socketley/runtime/mqtt/mqtt_codec.cpp", "socketley/runtime/mqtt/mqtt_topics.cpp",
             "socketley/runtime/mqtt/mqtt_auth.cpp", "socketley/shared/crypto/password_file.cpp", "socketley/runtime/mqtt/mqtt_broker.cpp",
             "socketley/runtime/mqtt/mqtt_broker_store.cpp", "socketley/runtime/mqtt/mqtt_routes.cpp",
-            "socketley/shared/util/base64.cpp", "socketley/shared/http/http_url.cpp" }
+            "socketley/shared/util/base64.cpp", "socketley/shared/http/http_url.cpp",
+            "socketley/shared/ipc/runtime_target.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_runtime_target"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_runtime_target.cpp", "socketley/shared/ipc/runtime_target.cpp", "socketley/shared/http/http_url.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

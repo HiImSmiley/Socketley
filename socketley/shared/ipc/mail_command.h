@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-#include "../../shared/util/byte_codec.h"
+#include "../util/byte_codec.h"
 
 namespace socketley::mail
 {

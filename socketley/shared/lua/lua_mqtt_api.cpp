@@ -4,7 +4,7 @@
 
 #include "lua_context.h"
 #include "../../runtime/mqtt/mqtt_codec.h"
-#include "../../runtime/mqtt/mqtt_command.h"
+#include "../ipc/mqtt_command.h"
 
 namespace
 {
