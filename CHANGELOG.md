@@ -97,6 +97,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   span no name is in, a type a name has not, a name a wildcard stands for, each answered with AD and not asked again,
   its negative records living no longer than the SOA's minimum. `synthesized` and `denial_records` in `stats`, and
   `socketley_dns_synthesized_total`.
+- `SOCKETLEY_QUIC_CC` and `SOCKETLEY_QUIC_RETRY_AFTER` set every QUIC endpoint (HTTP/3, `--doq`, `quic://` and `h3://`
+  forwarders); `SOCKETLEY_STORAGE_HTTP3_CC` and `_RETRY_AFTER` are still read when they are not set. A QUIC endpoint's
+  messages name the runtime (`storage <name>:`, `proxy <name>:`).
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.

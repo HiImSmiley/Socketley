@@ -13814,7 +13814,7 @@ lost packet.
 Over a 50 ms path that loses one packet in a hundred, as Wi\-Fi and mobile links do,
 a download ran ten to twenty times faster than with CUBIC.
 On a clean path it was as fast.
-.B SOCKETLEY_STORAGE_HTTP3_CC=cubic
+.B SOCKETLEY_QUIC_CC=cubic
 (or
 .BR reno )
 chooses another congestion control.
@@ -13822,7 +13822,7 @@ AES\-128\-GCM is offered first, because every packet is sealed on its own and
 AES\-128\-GCM costs a quarter less than AES\-256.
 .PP
 While more than
-.B SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER
+.B SOCKETLEY_QUIC_RETRY_AFTER
 handshakes are under way (default 64; 0 means always), a new client is sent a Retry.
 The client must prove its address before the runtime keeps any state for it
 (RFC 9000 8.1.2), so datagrams with forged sources cannot fill the table.
@@ -26936,19 +26936,14 @@ Use it when a proxy in front forwards UDP from a port other than the runtime's
 own. 0 advertises no port. Default: the runtime's port.
 .TP
 .B SOCKETLEY_STORAGE_HTTP3_CC
-Selects the congestion controller that HTTP/3 sends with:
-.BR bbr ,
-.B cubic
-or
-.BR reno .
-Default:
-.BR bbr .
+The older name of
+.BR SOCKETLEY_QUIC_CC ,
+read when that is not set.
 .TP
 .B SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER
-Sets how many QUIC handshakes may be under way before a new client is sent a
-Retry.
-A client that is sent a Retry must prove its address first. 0 sends a Retry to
-every client. Default: 64.
+The older name of
+.BR SOCKETLEY_QUIC_RETRY_AFTER ,
+read when that is not set.
 .TP
 .B SOCKETLEY_STORAGE_SPLICE_MIN
 Sets the body size in bytes from which a storage GET is sent by splice from the
@@ -27917,6 +27912,33 @@ when the daemon names one), and a name that resolver cannot say goes to the
 system's on a thread, as a client's reconnect does; either way it gives up at
 the call's deadline. A resolver that does not answer therefore costs a call its
 timeout, rather than costing the loop every retry the resolver makes.
+.TP
+.B SOCKETLEY_QUIC_CC
+Selects the congestion controller every QUIC endpoint sends with -- a storage
+runtime's and a proxy's HTTP/3, a dns runtime's
+.BR \-\-doq ,
+a resolver's
+.B quic://
+and
+.B h3://
+forwarders:
+.BR bbr ,
+.B cubic
+or
+.BR reno .
+A value that is none of them is said in the log under the runtime's name, and
+BBR is used. Default:
+.BR bbr .
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_QUIC_RETRY_AFTER
+Sets how many QUIC handshakes may be under way on one of a runtime's endpoints
+before a new client is sent a Retry, which it answers from its address before
+any state is kept for it (RFC 9000 8.1.2). 0 sends a Retry to every client.
+Default: 64.
+.IP
+Inherited by worker processes, which have no command line of their own.
 .TP
 .B SOCKETLEY_RAFT_TICK_MS
 Sets the Raft tick, in milliseconds, of a daemon started with

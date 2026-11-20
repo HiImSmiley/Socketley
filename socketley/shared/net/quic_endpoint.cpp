@@ -173,6 +173,8 @@ struct endpoint
     iovec       in_iov{};
     alignas(cmsghdr) char in_cbuf[CMSG_SPACE(sizeof(ucred))]{};
     // Every step between a datagram and a stream's bytes; the application is reached only through `a`.
+    // SOCKETLEY_QUIC_CC and SOCKETLEY_QUIC_RETRY_AFTER, over what the runtime asked for.
+    void take_settings();
     bool open(uint16_t port, uint32_t shard, uint32_t shards, const std::string& cert, const std::string& key,
               const std::string& ca);
     void arm_inbox();
@@ -295,6 +297,30 @@ std::string address_key(const sockaddr_storage& a)
 // ─── The endpoint ───────────────────────────────────────────────────────────
 
 
+void endpoint::take_settings()
+{
+    // The storage runtime's names, from before QUIC served more than its HTTP/3, still read when the new are not set.
+    const char* cc = settings::text("SOCKETLEY_QUIC_CC");
+    if (!cc || !*cc)
+        cc = settings::text("SOCKETLEY_STORAGE_HTTP3_CC");
+    if (cc && *cc)
+    {
+        const std::string_view v(cc);
+        if (v == "bbr")
+            this->cc = NGTCP2_CC_ALGO_BBR;
+        else if (v == "reno")
+            this->cc = NGTCP2_CC_ALGO_RENO;
+        else if (v == "cubic")
+            this->cc = NGTCP2_CC_ALGO_CUBIC;
+        else
+            LOG_WARN((this->o.who + ": SOCKETLEY_QUIC_CC is none of bbr, cubic, reno; bbr is used").c_str());
+    }
+    if (const auto v = settings::number<size_t>("SOCKETLEY_QUIC_RETRY_AFTER"))
+        this->retry_after = *v;
+    else if (const auto old = settings::number<size_t>("SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER"))
+        this->retry_after = *old;
+}
+
 bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::string& cert, const std::string& key,
                     const std::string& ca)
 {
@@ -350,20 +376,7 @@ bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::s
     if (want6 && !open_socket(socks[1], AF_INET6, at6, sizeof(sockaddr_in6)) && !want4)
         return false;
 
-    if (const char* cc = settings::text("SOCKETLEY_STORAGE_HTTP3_CC"); cc && *cc)
-    {
-        const std::string_view v(cc);
-        if (v == "bbr")
-            this->cc = NGTCP2_CC_ALGO_BBR;
-        else if (v == "reno")
-            this->cc = NGTCP2_CC_ALGO_RENO;
-        else if (v == "cubic")
-            this->cc = NGTCP2_CC_ALGO_CUBIC;
-        else
-            LOG_WARN("storage: SOCKETLEY_STORAGE_HTTP3_CC is none of bbr, cubic, reno; bbr is used");
-    }
-    if (const auto v = settings::number<size_t>("SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER"))
-        this->retry_after = *v;
+    take_settings();
     this->shard = shard;
     if (shards > 1)
     {
@@ -1564,6 +1577,7 @@ endpoint_ptr open_client(const options& o, app& a, event_loop& loop, std::string
         e->cc = NGTCP2_CC_ALGO_RENO;
     else if (o.cc == "cubic")
         e->cc = NGTCP2_CC_ALGO_CUBIC;
+    e->take_settings();
     if (ngtcp2_crypto_ossl_init() != 0 || !(e->cctx = SSL_CTX_new(TLS_client_method())))
     {
         err = "no TLS context for QUIC";

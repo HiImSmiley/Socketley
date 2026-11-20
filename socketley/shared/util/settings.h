@@ -101,15 +101,21 @@ inline constexpr setting table[] = {
     {"SOCKETLEY_PROXY_HTTP2", kind::flag, audience::tuning, 0, 0, "on", "HTTP/2 on a proxy's TLS listener"},
     {"SOCKETLEY_PROXY_HTTP3", kind::flag, audience::tuning, 0, 0, "on", "HTTP/3 on a proxy's TLS listener"},
 
+    // ─── QUIC, every runtime's: HTTP/3, DNS over QUIC, a forwarder dialled ───
+    {"SOCKETLEY_QUIC_CC", kind::text, audience::tuning, 0, 0, "bbr",
+     "every QUIC endpoint's congestion controller: bbr, cubic or reno"},
+    {"SOCKETLEY_QUIC_RETRY_AFTER", kind::number, audience::tuning, 0, no_max, "64",
+     "QUIC handshakes under way past which a client must prove its address"},
+
     // ─── storage ───
     {"SOCKETLEY_STORAGE_HTTP2", kind::flag, audience::tuning, 0, 0, "on", "HTTP/2 on a storage runtime"},
     {"SOCKETLEY_STORAGE_HTTP3", kind::flag, audience::tuning, 0, 0, "on", "HTTP/3 on a storage runtime with TLS"},
     {"SOCKETLEY_STORAGE_HTTP3_ADVERTISE", kind::number, audience::tuning, 0, 65535, "the runtime's port",
      "the port Alt-Svc names for HTTP/3; 0 names none"},
     {"SOCKETLEY_STORAGE_HTTP3_CC", kind::text, audience::tuning, 0, 0, "bbr",
-     "HTTP/3's congestion controller: bbr, cubic or reno"},
+     "the older name of SOCKETLEY_QUIC_CC, read when that is not set"},
     {"SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER", kind::number, audience::tuning, 0, no_max, "64",
-     "QUIC handshakes under way past which a client must prove its address"},
+     "the older name of SOCKETLEY_QUIC_RETRY_AFTER, read when that is not set"},
     {"SOCKETLEY_STORAGE_SPLICE_MIN", kind::number, audience::tuning, 0, no_max, "65536",
      "the size from which a GET is spliced from its file"},
     {"SOCKETLEY_STORAGE_HOT_BYTES", kind::number, audience::tuning, 0, no_max, "33554432",

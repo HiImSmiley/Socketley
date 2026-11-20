@@ -73,17 +73,13 @@ bool storage_run::h3_open(uint16_t port, uint16_t advertise, uint32_t shard, uin
     o.ca        = ca;
     o.bind      = std::string(m_owner.get_bind_address());
     o.max_head  = max_head;
-    // This runtime's own dials, which the endpoint's defaults otherwise answer for.
-    if (const char* cc = settings::text("SOCKETLEY_STORAGE_HTTP3_CC"); cc && *cc)
-        o.cc = cc;
-    if (const auto v = settings::number<size_t>("SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER"))
-        o.retry_after = *v;
+    o.who       = "storage " + std::string(m_owner.get_name());
     m_h3_host = std::make_unique<storage_h3_host>(*this);
     std::string err;
     m_h3 = h3::open(o, *m_h3_host, m_loop, err);
     if (!m_h3)
     {
-        LOG_WARN(("storage: HTTP/3 not offered -- " + err).c_str());
+        LOG_WARN(("storage " + std::string(m_owner.get_name()) + ": HTTP/3 not offered -- " + err).c_str());
         m_h3_host.reset();
         return false;
     }

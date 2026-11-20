@@ -151,6 +151,8 @@ struct options
     // off at every loss, so a link that loses a packet in a hundred at 50 ms -- Wi-Fi, mobile -- carried a download
     // ten to twenty times faster than with CUBIC, and as fast without loss.
     std::string cc{"bbr"};
+    // The runtime the endpoint is, for its messages: "storage <name>", "proxy <name>".
+    std::string who{"http3"};
 };
 
 struct endpoint_free { void operator()(endpoint* e) const; };

@@ -77,13 +77,14 @@ bool proxy_instance::h3_open(uint16_t port)
     o.bind       = std::string(get_bind_address());
     o.max_head   = proxy_client_connection::MAX_HEADER_SIZE;
     o.max_streams = h3_max_live;
+    o.who        = "proxy " + std::string(get_name());
     m_h3_host = std::make_unique<proxy_h3_host>(*this);
     std::string err;
     m_h3 = socketley::h3::open(o, *m_h3_host, *m_loop, err);
     if (!m_h3)
     {
         // An entrance without HTTP/3 still serves; only a browser's try over UDP is wasted, and it falls back.
-        LOG_WARN(("proxy: HTTP/3 not offered -- " + err).c_str());
+        LOG_WARN(("proxy " + std::string(get_name()) + ": HTTP/3 not offered -- " + err).c_str());
         m_h3_host.reset();
         return false;
     }
