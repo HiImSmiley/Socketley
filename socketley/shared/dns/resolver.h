@@ -74,6 +74,10 @@ struct resolver_options
     int max_ns_lookups{3};
     int64_t max_ms{10000};
     int64_t attempt_ms{800};
+    // Questions under way past which a client's next one is not started but answered SERVFAIL, EDE 14 (not ready),
+    // at once: each holds sockets for a second or two, so a flood of names at a slow zone would hold a socket each.
+    // 0 for no bound.
+    size_t max_jobs{4096};
     // DNSSEC: answers validated from these DS records of the root down (KSK-2017 and KSK-2024 unless replaced);
     // empty turns validation off, and every answer is then insecure.
     bool validate{true};
@@ -150,6 +154,8 @@ public:
         uint64_t secure{0}, insecure{0}, bogus{0}, trust_fetches{0};
         // Client questions answered from a secure zone's validated NSEC, NSEC3 and wildcard records (RFC 8198).
         uint64_t synthesized{0};
+        // Client questions not started because max_jobs were under way.
+        uint64_t refused_busy{0};
     };
     const counters& counted() const { return m_c; }
     // The NSEC, NSEC3 and wildcard records kept to answer from (RFC 8198).

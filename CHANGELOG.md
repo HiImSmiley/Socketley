@@ -393,7 +393,10 @@ what they refuse needs a change:
   question was resolved upstream again. `--recursion local` and a policy
   view's `local` mean 127.0.0.1 and ::1, not the rest of 127/8, from which a
   tunnel hands on its visitors from the internet: they were answered as this
-  machine.
+  machine. A resolver has at most 4096 client questions under way a shard (or a
+  quarter of its open-file limit, `SOCKETLEY_DNS_MAX_JOBS`); past them a question
+  is answered at once, stale or SERVFAIL with EDE 14, where a flood of random
+  names at a slow zone held a socket for each.
 
 ### Fixed
 

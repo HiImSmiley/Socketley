@@ -34,6 +34,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sstream>
 #include <unistd.h>
@@ -346,6 +347,12 @@ bool resolve_role::start(std::string& why)
     resolver_options o;
     const uint16_t port = settings::number<uint16_t>("SOCKETLEY_DNS_UPSTREAM_PORT").value_or(53);
     o.port = port;
+    // The pool of questions under way, a shard's: 4096, or a quarter of the descriptors this process may open when that
+    // is less, since each question holds a socket or two while it waits.
+    if (const auto jobs = settings::number<size_t>("SOCKETLEY_DNS_MAX_JOBS"))
+        o.max_jobs = *jobs;
+    else if (rlimit nofile{}; ::getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY)
+        o.max_jobs = std::max<size_t>(64, std::min<size_t>(o.max_jobs, nofile.rlim_cur / 4));
     if (!m_owner.get_forward().empty() && !parse_forward(m_owner.get_forward(), 53, o.forwards, why))
         return false;
     // The zones the machine's other dns runtimes serve are asked of them directly, as their authority, never
@@ -2045,6 +2052,7 @@ std::string resolve_role::stats_lines() const
         << "synthesized:" << rc.synthesized << "\n"
         << "denial_records:" << (m_resolver ? m_resolver->denial_records() : 0) << "\n"
         << "jobs_busy:" << (m_resolver ? m_resolver->busy() : 0) << "\n"
+        << "jobs_refused:" << rc.refused_busy << "\n"
         << "list_rules:" << m_filter.rules() << "\n"
         << "snapshot_loaded:" << m_c.snapshot_loaded << "\n"
         << "list_compiles:" << m_c.list_compiles << "\n"

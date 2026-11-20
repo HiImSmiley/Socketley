@@ -208,6 +208,10 @@ inline constexpr setting table[] = {
      "the servers a dns runtime's resolver starts from, as addresses with :port, comma-separated"},
     {"SOCKETLEY_DNS_UPSTREAM_PORT", kind::number, audience::test, 1, 65535, "53",
      "the port a dns runtime's resolver asks the servers a referral names on"},
+    {"SOCKETLEY_DNS_MAX_JOBS", kind::number, audience::tuning, 0, 1048576,
+     "4096, or a quarter of the open-file limit when that is less",
+     "client questions a dns runtime's resolver has under way, a shard's, past which the next is SERVFAIL at once; 0 "
+     "for no bound"},
     {"SOCKETLEY_DNS_RESOLVER", kind::text, audience::test, 0, 0, "none",
      "the mailbox directory of the dns runtime daemon.resolver names, which the daemon sets for its workers"},
     {"SOCKETLEY_DNS_LIST_REFRESH", kind::number, audience::test, 1, 31536000, "86400",

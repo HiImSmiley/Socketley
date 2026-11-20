@@ -218,6 +218,14 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
             finish(ref, a.rcode, to_rr(a.an), to_rr(a.ns), ede::none, {}, true, now_ms, security::secure);
             return id;
         }
+    // A full pool answers a client's question now rather than queueing it, so the caller gives what it kept, stale, or
+    // SERVFAIL; what joined a question already under way, and what needs no upstream, came before this.
+    if (!internal && m_o.max_jobs && m_jobs.size() > m_o.max_jobs)
+    {
+        ++m_c.refused_busy;
+        finish(ref, rcode::SERVFAIL, {}, {}, ede::not_ready, "too many questions under way", false, now_ms);
+        return id;
+    }
     start(ref, now_ms);
     return id;
 }

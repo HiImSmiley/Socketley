@@ -412,6 +412,8 @@ constexpr field dns_fields[] = {
     gauge("denial_records", "socketley_dns_denial_records",
           "NSEC, NSEC3 and wildcard records a resolver keeps to answer from."),
     gauge("jobs_busy", "socketley_dns_jobs_busy", "Questions a resolver is resolving now."),
+    counter("jobs_refused", "socketley_dns_jobs_refused_total",
+            "Client questions a resolver answered SERVFAIL (EDE 14) at once, its pool of questions under way full."),
     gauge("list_rules", "socketley_dns_list_rules", "Rules of a resolver's block and allow lists.", merge::max),
     counter("list_compiles", "socketley_dns_list_compiles_total", "Times a resolver's lists were compiled."),
     counter("dot_conns", "socketley_dns_dot_connections_total", "DNS over TLS connections a dns runtime took."),

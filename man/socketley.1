@@ -16690,6 +16690,7 @@ and
 .BR synthesized ,
 .BR denial_records ,
 .BR jobs_busy ,
+.BR jobs_refused ,
 .B list_rules
 and the ten names asked most and blocked most
 .RB ( top_name ,
@@ -28159,6 +28160,19 @@ when the daemon names one), and a name that resolver cannot say goes to the
 system's on a thread, as a client's reconnect does; either way it gives up at
 the call's deadline. A resolver that does not answer therefore costs a call its
 timeout, rather than costing the loop every retry the resolver makes.
+.TP
+.B SOCKETLEY_DNS_MAX_JOBS
+How many client questions a dns runtime's resolver has under way at once, a
+shard's. A question past them is not queued: it is answered at once from what
+the cache kept, stale, or SERVFAIL with EDE 14 (not ready), and counted as
+.BR jobs_refused ,
+since each question under way holds a socket or two while it waits, and a
+flood of names at a slow zone would otherwise hold a socket each. A question
+that joins one already under way, and one the cache or a validated denial
+answers, is never refused. 0 means no bound. Default: 4096, or a quarter of the
+open\-file limit when that is less.
+.IP
+Inherited by worker processes, which have no command line of their own.
 .TP
 .B SOCKETLEY_QUIC_CC
 Selects the congestion controller every QUIC endpoint sends with -- a storage
