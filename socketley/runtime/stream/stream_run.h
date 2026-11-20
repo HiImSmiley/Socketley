@@ -140,6 +140,10 @@ struct fetch_wait
     bool has_error{false};
 };
 
+// The file bytes of one answer past which a TLS client's send key goes to the kernel: a start, to be measured as
+// 17e4948e5 measured each runtime's (loopback, one core, SOCKETLEY_KERNEL_TLS=0/1 interleaved).
+inline constexpr uint64_t kernel_tls_min = 64u << 10;
+
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
 public:

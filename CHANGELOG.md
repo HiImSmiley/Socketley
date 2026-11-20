@@ -97,6 +97,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `socketley mqtt-passwd` writes the SCRAM credentials of the password beside its hash; mqtt and mail read such a
   line as before.
 - Duration flags take `y` (365 days).
+- A stream's large fetch over TLS hands the connection's send key to the kernel, which encrypts the segment
+  files as they go by sendfile, as other runtimes' large answers over TLS already did.
 - `socketley.stream.subscribe`, `unsubscribe`, `commit` and `lag` in scripts: a subscription reads every partition of
   a topic, waits at each end for what comes next, gives its function the records a batch at a time, and with
   `group=` commits what the function took, so a restarted runtime or a reloaded script goes on from there.

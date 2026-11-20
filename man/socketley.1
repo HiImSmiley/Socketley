@@ -20759,9 +20759,14 @@ Every port speaks TLS with that certificate (clients'
 or
 .BR SASL_SSL );
 PLAIN is then offered on every connection, since its password no longer
-crosses in the clear. A fetch's records are encrypted on their way, so they go
-through memory rather than by
-.BR sendfile .
+crosses in the clear. A fetch of 64 KiB or more of the segment files hands the
+connection's send key to the kernel (TLS 1.3, where the kernel has a TLS layer),
+which from then on encrypts what is written to the socket, so the records go by
+.B sendfile
+as in the clear; a smaller fetch, or one where the kernel cannot, is encrypted
+here and goes through memory.
+.B SOCKETLEY_KERNEL_TLS=0
+keeps every connection's encryption here.
 .TP
 .BI "\-\-ca " file
 Clients present a certificate that CA signed, and its common name is who they

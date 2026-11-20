@@ -168,6 +168,7 @@ bool stream_run::start(std::string& why)
         }
         m_mtls = !m_owner.get_ca_path().empty();
         m_boot.use_tls(&m_tls);
+        m_boot.use_kernel_tls(kernel_tls_min);
     }
     m_cleaner.name("stream-clean");
     if (!m_cleaner.attach(m_io))
@@ -180,7 +181,10 @@ bool stream_run::start(std::string& why)
     {
         m_own = std::make_unique<socketley::http::conn_server>(m_loop, this, m_owner, *this, 100000);
         if (m_owner.get_tls())
+        {
             m_own->use_tls(&m_tls);
+            m_own->use_kernel_tls(kernel_tls_min);
+        }
         if (!m_own->listen_tcp(addr, broker_port(m_shard), false, why))
             return false;
         m_own->start_accepting();
@@ -478,8 +482,9 @@ bool stream_run::pump(const std::shared_ptr<kconn>& c)
             c->pieces.pop_front();
             continue;
         }
-        // Over TLS the bytes are encrypted here, so they come through memory; in the clear they go by sendfile.
-        if (!c->ssl && !socketley::file_send::cold(p.fd, p.pos, p.len))
+        // In the clear, or once the kernel holds a TLS connection's key, the bytes go by sendfile; else they are
+        // encrypted here, so they come through memory.
+        if ((!c->ssl || socketley::http::conn_server::kernel_sends(*c)) && !socketley::file_send::cold(p.fd, p.pos, p.len))
         {
             uint64_t sent = 0;
             const auto r = socketley::file_send::send(c->fd, c->sock_flags, p.fd, p.pos, p.len, sent);
@@ -584,6 +589,15 @@ void stream_run::send_frame(const std::shared_ptr<kconn>& c, int16_t, int16_t, i
     else if (at < mem.size())
         c->pieces.push_back(piece{mem.substr(at)});
     m_c.bytes_out += head_len + mem.size();
+    // A fetch of enough file bytes to a TLS client has the kernel encrypt them, so they go by sendfile too.
+    if (c->ssl && !c->forwarded)
+    {
+        uint64_t spans = 0;
+        for (const auto& s : body.splices())
+            spans += s.len;
+        if (spans >= kernel_tls_min)
+            server_of(c)->want_kernel_tls(*c);
+    }
 }
 
 // ─── topics ─────────────────────────────────────────────────────────────────
