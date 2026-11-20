@@ -1390,9 +1390,7 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
         if (m_role && len >= header_len && !(q[2] & 0x80) && !own_name(q, len) && m_role->admits(c->peer))
         {
-            ++m_c.tcp_queries;
-            if (c->ssl)
-                ++m_c.dot_queries;
+            ++(c->ssl ? m_c.dot_queries : m_c.tcp_queries);
             size_t n = 0;
             const transport via = c->ssl ? transport::dot : transport::tcp;
             const auto o = m_role->serve(q, len, c->peer, via, out + 2, max_message, n);

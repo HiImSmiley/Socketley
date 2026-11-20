@@ -322,12 +322,20 @@ constexpr field db_fields[] = {
 constexpr family dns_queries{"socketley_dns_queries_total", kind::counter, "Queries a dns runtime took, by transport."};
 constexpr family dns_responses{"socketley_dns_responses_total", kind::counter,
                                "Answers a dns runtime gave, by response code."};
+constexpr family dns_cache_lookups{"socketley_dns_cache_lookups_total", kind::counter,
+                                   "Questions a resolver looked up in its cache, by what it found."};
+constexpr family dns_validations{"socketley_dns_validations_total", kind::counter,
+                                 "Answers a resolver validated by DNSSEC, by the verdict."};
+constexpr family dns_upstream_by_transport{"socketley_dns_upstream_queries_by_transport_total", kind::counter,
+                                           "Questions a resolver sent to encrypted forwarders, by transport."};
 
 constexpr field dns_fields[] = {
     gauge("zones", "socketley_dns_zones", "Zones a dns runtime serves.", merge::first),
     gauge("records", "socketley_dns_records", "Records in the zones a dns runtime serves.", merge::first),
     member("udp_queries", dns_queries, "transport", "udp"),
     member("tcp_queries", dns_queries, "transport", "tcp"),
+    member("dot_queries", dns_queries, "transport", "dot"),
+    member("doh_requests", dns_queries, "transport", "doh"),
     member("noerror", dns_responses, "rcode", "NOERROR"),
     member("nxdomain", dns_responses, "rcode", "NXDOMAIN"),
     member("refused", dns_responses, "rcode", "REFUSED"),
@@ -351,6 +359,32 @@ constexpr field dns_fields[] = {
     counter("zone_reloads", "socketley_dns_zone_reloads_total", "Zone files read again after a change."),
     counter("zone_reload_failures", "socketley_dns_zone_reload_failures_total",
             "Zone files that changed and could not be read."),
+    // A resolver's.
+    counter("resolver_queries", "socketley_dns_resolver_queries_total", "Questions a resolver was asked to resolve."),
+    member("cache_hits", dns_cache_lookups, "result", "hit"),
+    member("cache_misses", dns_cache_lookups, "result", "miss"),
+    member("cache_stale", dns_cache_lookups, "result", "stale"),
+    member("cache_prefetch", dns_cache_lookups, "result", "prefetch"),
+    gauge("cache_bytes", "socketley_dns_cache_bytes", "Bytes of answers a resolver's cache holds."),
+    counter("blocked", "socketley_dns_blocked_total", "Questions a resolver's lists, script or policy blocked."),
+    counter("rate_limited", "socketley_dns_rate_limited_total", "Questions past a client's --rate-limit."),
+    counter("resolver_servfail", "socketley_dns_resolver_servfail_total", "Questions a resolver answered SERVFAIL."),
+    counter("upstream_queries", "socketley_dns_upstream_queries_total", "Questions a resolver sent upstream."),
+    counter("upstream_failed", "socketley_dns_upstream_failed_total", "Upstream questions that failed."),
+    counter("upstream_timeouts", "socketley_dns_upstream_timeouts_total", "Upstream questions given up on."),
+    member("upstream_dot_sent", dns_upstream_by_transport, "transport", "dot"),
+    member("upstream_doh_sent", dns_upstream_by_transport, "transport", "doh"),
+    counter("upstream_tls_failed", "socketley_dns_upstream_tls_failed_total",
+            "Questions to tls:// and https:// forwarders their connection failed."),
+    member("validated_secure", dns_validations, "result", "secure"),
+    member("validated_insecure", dns_validations, "result", "insecure"),
+    member("validated_bogus", dns_validations, "result", "bogus"),
+    gauge("jobs_busy", "socketley_dns_jobs_busy", "Questions a resolver is resolving now."),
+    gauge("list_rules", "socketley_dns_list_rules", "Rules of a resolver's block and allow lists.", merge::max),
+    counter("list_compiles", "socketley_dns_list_compiles_total", "Times a resolver's lists were compiled."),
+    counter("dot_conns", "socketley_dns_dot_connections_total", "DNS over TLS connections a dns runtime took."),
+    counter("dot_handshake_failed", "socketley_dns_dot_handshake_failed_total", "DoT handshakes that failed."),
+    counter("doh_forbidden", "socketley_dns_doh_forbidden_total", "DoH requests from clients --recursion does not name."),
 };
 
 // ── idp ─────────────────────────────────────────────────────────────────────

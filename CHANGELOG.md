@@ -37,6 +37,10 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - A resolver keeps its cache across a restart: written to `cache-<shard>.snap` when it stops, read back when it
   starts with the time it was down taken off every TTL.
 - With `--shards`, a resolver's lists are compiled once, by shard 0, and read by the others.
+- A resolver's figures are on `/metrics`: `socketley_dns_cache_lookups_total{result}`, `_validations_total{result}`,
+  `_blocked_total`, `_upstream_queries_total`, `_upstream_queries_by_transport_total{transport}`, `_cache_bytes`,
+  `_jobs_busy`, `_list_rules` and the rest, and `socketley_dns_queries_total` takes `transport="dot"` and `"doh"`; a
+  DoT question is counted as DoT and no longer as TCP as well.
 - `--policy <file>` gives a resolver groups of clients (`client <block> <group>`), names of its own (`record`, with
   wildcards, PTRs and views for split horizon), `hosts` files, and per group a block answer and a log level: the
   address, a hash under a key of the day, or no line.
