@@ -29,10 +29,22 @@
 namespace socketley::dns
 {
 
+// How a forwarder is asked: plain DNS over UDP and TCP, DNS over TLS (tls://), or DNS over HTTPS (https://).
+enum class upstream_kind : uint8_t
+{
+    plain,
+    tls,
+    https,
+};
+
 struct server
 {
     sockaddr_storage addr{};
     socklen_t len{0};
+    upstream_kind kind{upstream_kind::plain};
+    // An encrypted target's: the name its certificate is checked against, and the path a DoH query is posted to.
+    std::string name;
+    std::string path;
 };
 
 // Where the questions for a zone go instead of down from the root.

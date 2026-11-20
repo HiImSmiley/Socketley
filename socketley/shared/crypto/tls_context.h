@@ -171,6 +171,9 @@ public:
     // Accepts "dot" from a DoT client that lists it, as RFC 7858's ALPN registration has it; a client that lists
     // none is served the same.
     void enable_dot(bool on);
+    // A client's ALPN offer, in the wire's form (each protocol after its length byte), and what the server chose.
+    static bool offer_alpn(SSL* ssl, std::string_view wire_list);
+    static std::string_view negotiated_alpn(SSL* ssl);
     static bool negotiated_h2(SSL* ssl);
     // The system's trusted roots: OpenSSL's own default, which is where the
     // build's OPENSSLDIR says, and the bundle each common distribution keeps,

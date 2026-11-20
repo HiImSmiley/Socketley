@@ -1746,7 +1746,7 @@ flags_options() {
     echo "│ --rrl <n>              │ Answers a second to one client /24  │"
     echo "│ --dnssec               │ Sign the zones; DS: socketley dnssec│"
     echo "│ --recursion <who>      │ Resolve for local, lan, blocks      │"
-    echo "│ --forward <list>       │ [zone=]host[:port], ns://host       │"
+    echo "│ --forward <list>       │ [zone=]host[:port], ns://, tls://   │"
     echo "│ --blocklist <files>    │ Names answered 0.0.0.0 and ::       │"
     echo "│ --allowlist <files>    │ Names never blocked                 │"
     echo "│ --block-answer <a>     │ null|nxdomain|nodata|refused|addr   │"

@@ -192,17 +192,45 @@ bool parse_forward(std::string_view text, uint16_t default_port, std::vector<for
             recursive = false;
             item.remove_prefix(5);
         }
-        else if (item.starts_with("tls://") || item.starts_with("https://") || item.starts_with("quic://") ||
-                 item.starts_with("h3://"))
+        else if (item.starts_with("quic://") || item.starts_with("h3://"))
         {
             why = "--forward: '" + std::string(item) +
-                  "' is an encrypted target, which this build does not carry yet; give host[:port] or ns://host[:port]";
+                  "' is DNS over QUIC, which this build does not carry yet; give host[:port], tls://, https:// or ns://";
             return false;
         }
         server s;
-        if (!parse_address(item, default_port, s))
+        // tls://address[:port]#name and https://address[:port][/path]#name: the certificate is checked against
+        // the name, which the address alone cannot give.
+        const bool tls = item.starts_with("tls://"), https = item.starts_with("https://");
+        if (tls || https)
         {
-            why = "--forward requires [zone=]host[:port] or ns://host[:port] with an address, not '" +
+            const std::string_view whole = item;
+            item.remove_prefix(tls ? 6 : 8);
+            const size_t hash = item.find('#');
+            if (hash == std::string_view::npos || hash + 1 == item.size())
+            {
+                why = "--forward: '" + std::string(whole) + "' needs the name its certificate is for after '#', as " +
+                      (tls ? "tls://9.9.9.9#dns.quad9.net" : "https://9.9.9.9/dns-query#dns.quad9.net");
+                return false;
+            }
+            s.name = std::string(item.substr(hash + 1));
+            item = item.substr(0, hash);
+            if (https)
+            {
+                const size_t slash = item.find('/');
+                s.path = slash == std::string_view::npos ? std::string("/dns-query") : std::string(item.substr(slash));
+                item = item.substr(0, slash);
+            }
+            s.kind = tls ? upstream_kind::tls : upstream_kind::https;
+        }
+        else if (item.find("://") != std::string_view::npos)
+        {
+            why = "--forward: '" + std::string(item) + "' is no target; give host[:port], ns://, tls:// or https://";
+            return false;
+        }
+        if (!parse_address(item, tls ? 853 : https ? 443 : default_port, s))
+        {
+            why = "--forward requires [zone=]host[:port], ns://, tls:// or https:// with an address, not '" +
                   std::string(item) + "'";
             return false;
         }
@@ -523,6 +551,8 @@ void resolve_role::mailbox_done(int res)
 void resolve_role::stop()
 {
     m_stopped = true;
+    if (m_up)
+        m_up->stop();
     if (m_box_fd >= 0)
     {
         if (m_box_armed && !m_loop.submit_cancel_request(&m_box_req)) {}
@@ -615,6 +645,8 @@ void resolve_role::load_lists()
 void resolve_role::tick()
 {
     flush_log();
+    if (m_up)
+        m_up->tick(now_ms());
     if (m_build && m_build->done.load(std::memory_order_acquire))
     {
         m_build->th.join();
@@ -948,7 +980,8 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
     // Names answered here and never asked about.
     m_how = "local";
     std::string_view zone;
-    switch (classify_special(q.name(), &zone))
+    // A name the operator forwards is the forwarder's, a home network's reverse zone to its router most of all.
+    switch (forwarded(q.name()) ? special_name::none : classify_special(q.name(), &zone))
     {
         case special_name::localhost:
         {
@@ -1112,10 +1145,41 @@ void resolve_role::arm_timer()
         m_requests[&m_timer] = 0;
 }
 
+bool resolve_role::forwarded(std::string_view name) const
+{
+    if (!m_resolver)
+        return false;
+    for (const forward_rule& f : m_resolver->options().forwards)
+        if (f.zone.size() > 1 && is_subdomain(name, f.zone))
+            return true;
+    return false;
+}
+
 bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp)
 {
     if (m_stopped)
         return false;
+    if (to.kind != upstream_kind::plain)
+    {
+        if (!m_up)
+            m_up = std::make_unique<upstream_pool>(m_loop, m_handler, [this](uint64_t t, std::string_view msg) {
+                if (m_stopped)
+                    return;
+                if (msg.empty())
+                {
+                    ++m_c.upstream_failed;
+                    m_resolver->failed(t, now_ms());
+                }
+                else
+                    m_resolver->answer(t, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), now_ms());
+                arm_timer();
+            });
+        if (!m_up->send(ticket, to, query, len))
+            return false;
+        ++m_c.upstream_sent;
+        arm_timer();
+        return true;
+    }
     auto x = std::make_unique_for_overwrite<exchange>();
     x->ticket = ticket;
     x->tcp = tcp;
@@ -1169,6 +1233,8 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
 
 void resolve_role::cancel(uint64_t ticket)
 {
+    if (m_up)
+        m_up->cancel(ticket);
     const auto it = m_exchanges.find(ticket);
     if (it == m_exchanges.end() || it->second->cancelled)
         return;
@@ -1203,6 +1269,8 @@ void resolve_role::finish_exchange(exchange& x, int res)
 bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 {
     if (m_log && m_log->on_cqe(cqe, req->type))
+        return true;
+    if (m_up && m_up->on_cqe(req, cqe))
         return true;
     const auto r = m_requests.find(req);
     if (r == m_requests.end())
@@ -1294,6 +1362,12 @@ std::string resolve_role::stats_lines() const
         << "upstream_timeouts:" << rc.timeouts << "\n"
         << "upstream_tcp:" << rc.tcp << "\n"
         << "upstream_mismatched:" << rc.mismatched << "\n"
+        << "upstream_dot_sent:" << (m_up ? m_up->counted().dot_sent : 0) << "\n"
+        << "upstream_doh_sent:" << (m_up ? m_up->counted().doh_sent : 0) << "\n"
+        << "upstream_tls_connects:" << (m_up ? m_up->counted().connects : 0) << "\n"
+        << "upstream_tls_failed:" << (m_up ? m_up->counted().failed : 0) << "\n"
+        << "upstream_h2:" << (m_up ? m_up->counted().h2 : 0) << "\n"
+        << "upstream_h1:" << (m_up ? m_up->counted().h1 : 0) << "\n"
         << "referrals_followed:" << rc.referrals << "\n"
         << "lame_answers:" << rc.lame << "\n"
         << "questions_joined:" << rc.joined << "\n"

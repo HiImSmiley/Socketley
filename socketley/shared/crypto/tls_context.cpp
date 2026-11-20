@@ -1592,6 +1592,31 @@ void tls_context::enable_dot(bool on)
 #endif
 }
 
+bool tls_context::offer_alpn(SSL* ssl, std::string_view wire_list)
+{
+#if SOCKETLEY_HAS_TLS
+    return SSL_set_alpn_protos(ssl, reinterpret_cast<const unsigned char*>(wire_list.data()),
+                               static_cast<unsigned int>(wire_list.size())) == 0;
+#else
+    (void)ssl;
+    (void)wire_list;
+    return false;
+#endif
+}
+
+std::string_view tls_context::negotiated_alpn(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    const unsigned char* p = nullptr;
+    unsigned int n = 0;
+    SSL_get0_alpn_selected(ssl, &p, &n);
+    return p ? std::string_view(reinterpret_cast<const char*>(p), n) : std::string_view{};
+#else
+    (void)ssl;
+    return {};
+#endif
+}
+
 bool tls_context::negotiated_h2(SSL* ssl)
 {
 #if SOCKETLEY_HAS_TLS

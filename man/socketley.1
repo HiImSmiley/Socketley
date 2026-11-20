@@ -15660,13 +15660,25 @@ Where questions go instead of down from the root, comma\-separated:
 for a forwarder, which is asked with RD set and whose answer is taken as it
 stands, or
 .BI ns:// host [: port ]
-for an authoritative server, asked as one. A target given as
+for an authoritative server, asked as one,
+.BI tls:// host [: port ]# name
+for a forwarder asked over DNS over TLS (port 853 unless given), or
+.BI https:// host [: port ][/ path ]# name
+for one asked over DNS over HTTPS (port 443, path /dns\-query unless given),
+over HTTP/2 where it offers it and HTTP/1.1 where it does not. The certificate
+of an encrypted forwarder is checked against the system's roots for
+.IR name ;
+one that is not for it is not asked, and its questions fail over to the next
+target or are answered SERVFAIL. One connection to each is kept while questions
+go to it, and closed after 30 seconds without one. A target given as
 .IB zone = target
 holds for the names in that zone, and the targets after it without a zone go
 with it; a target before any zone holds for every name. The longest zone that
 holds a name wins:
-.B "\-\-forward 9.9.9.9,fritz.box=192.168.1.1,168.192.in\-addr.arpa=192.168.1.1"
-asks the router about its own names and addresses and 9.9.9.9 about the rest.
+.B "\-\-forward tls://9.9.9.9#dns.quad9.net,fritz.box=192.168.1.1,168.192.in\-addr.arpa=192.168.1.1"
+asks the router about its own names and addresses and Quad9 about the rest,
+encrypted. A private block's reverse zone that a target is given for is asked
+of it rather than answered here.
 Targets are addresses. Without
 .BR \-\-recursion ,
 the forwarder answers this machine alone. Read at start.
@@ -26213,6 +26225,16 @@ own keys; or
 .BR none ,
 which turns validation off so that every answer is insecure.
 Default: the root's KSK\-2017 (20326) and KSK\-2024 (38696) (see Resolving).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_UPSTREAM_CA
+A test aid: the CA file a resolver checks the certificates of its
+.B tls://
+and
+.B https://
+forwarders against.
+Default: the system's roots.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

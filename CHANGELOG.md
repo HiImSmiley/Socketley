@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   DoT (RFC 8467), keepalive is offered over TCP and DoT (RFC 7828), and client cookies get a server cookie (RFC 9018).
 - `--doh <port>` answers DNS over HTTPS (RFC 8484, GET and POST of `/dns-query`) on 127.0.0.1; with `--domain` the
   entrance serves it over TLS, HTTP/2 and HTTP/3, taking the client's address from the entrance's X-Forwarded-For.
+- `--forward` takes `tls://addr[:port]#name` (DNS over TLS) and `https://addr[:port][/path]#name` (DNS over HTTPS,
+  HTTP/2 or HTTP/1.1), one connection kept to each and its certificate checked against `name`. A private block's
+  reverse zone given a forwarder (`168.192.in-addr.arpa=192.168.1.1`) is asked of it instead of answered locally.
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
   that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine.
 

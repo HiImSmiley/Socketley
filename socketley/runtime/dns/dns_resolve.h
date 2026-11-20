@@ -27,6 +27,7 @@
 #include "../../shared/net/ip_block.h"
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/util/top_k.h"
+#include "dns_upstream.h"
 
 class dns_instance;
 
@@ -166,6 +167,10 @@ private:
     size_t m_cache_len{0};
     cache m_cache;
     std::unique_ptr<resolver> m_resolver;
+    // tls:// and https:// forwarders, a connection to each kept.
+    std::unique_ptr<upstream_pool> m_up;
+    // Whether a --forward rule other than the root's holds `name`, which is then asked rather than answered here.
+    bool forwarded(std::string_view name) const;
 
     // The lists, compiled off the loop and swapped in between two turns.
     std::string m_image;
