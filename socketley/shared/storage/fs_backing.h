@@ -154,6 +154,18 @@ public:
             cb(e, static_cast<uint32_t>(got.size()));
         });
     }
+    // Calls `sink` with every change of a key of `s`'s bucket below `folder` ("" the bucket's root, else ending in '/'):
+    // its children's, or with `tree` every key's below it, whichever shard or protocol made it, until the id it
+    // returns is given to unwatch; 0 when nothing is watched, which a refusal is without `ready`. `ready` runs once a
+    // change any shard makes reaches it.
+    virtual uint64_t watch(const who& w, const share& s, std::string folder, bool tree,
+                           std::function<void(const key_change&)> sink, std::function<void()> ready)
+    {
+        (void)w, (void)s, (void)folder, (void)tree, (void)sink;
+        ready();
+        return 0;
+    }
+    virtual void unwatch(uint64_t id) { (void)id; }
     // An open of `key` that does `ask.uses` and lets others do `ask.shares` (fs_handles.h), with the lease it asks
     // for: fs_err::sharing when another open of it refuses this one or this one refuses it, fs_err::breaking while
     // another client's lease is broken for it (asked again once a lease changes). Its bytes are pinned when it reads

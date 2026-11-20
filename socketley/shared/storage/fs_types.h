@@ -109,4 +109,14 @@ inline const char* name_of(fs_err e)
     return "io";
 }
 
+// A change to a key, as a watcher of a folder it is below is told of it.
+enum class change_action : uint8_t { added = 1, removed = 2, modified = 3, renamed = 4 };
+struct key_change
+{
+    change_action action{change_action::modified};
+    std::string   key;
+    // A rename's: the key it had.
+    std::string   old_key;
+};
+
 }   // namespace socketley::fs

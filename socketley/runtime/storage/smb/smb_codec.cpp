@@ -1,5 +1,6 @@
 #include "smb_codec.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "../../../shared/util/unicode.h"
@@ -721,6 +722,34 @@ bool parse_change_notify(std::string_view msg, change_notify_req& out)
     out.id            = id_at(b, 8);
     out.filter        = le32(b, 24);
     return true;
+}
+
+std::string build_notify_info(const std::vector<std::pair<uint32_t, std::string>>& changes)
+{
+    std::string out;
+    size_t last = 0;
+    for (const auto& [action, name] : changes)
+    {
+        std::string windows(name);
+        std::replace(windows.begin(), windows.end(), '/', '\\');
+        std::string u16;
+        if (!socketley::unicode::to_utf16le(windows, u16))
+            continue;
+        if (!out.empty())
+        {
+            while (out.size() % 4)
+                out += '\0';
+            const uint32_t next = static_cast<uint32_t>(out.size() - last);
+            for (int k = 0; k < 4; ++k)
+                out[last + static_cast<size_t>(k)] = static_cast<char>((next >> (8 * k)) & 0xff);
+        }
+        last = out.size();
+        put32(out, 0);
+        put32(out, action);
+        put32(out, static_cast<uint32_t>(u16.size()));
+        out += u16;
+    }
+    return out;
 }
 
 bool parse_lease_ctx(std::string_view d, lease_ctx& out)

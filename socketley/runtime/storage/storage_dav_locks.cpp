@@ -3,6 +3,7 @@
 // Every shard holds the same table and checks it where the request is. Shard 0 decides each lock, refresh, unlock and
 // drop, tells every other shard the entry it made or the token it gave up, and answers only then, so a change any
 // shard takes after the answer sees the lock. A shard that starts takes in the locks its siblings hold.
+#include "s3_notify.h"
 #include "storage_run.h"
 #include "storage_dav.h"
 
@@ -231,6 +232,29 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             m_locks.forget(body.substr(1));
             reply(true, {});
             return;
+        // From shard 0: the shards that watch a bucket.
+        case 'V':
+            watch_told(body);
+            reply(true, {});
+            return;
+        // From the owner of a key: a change of it, for this shard's watches of its bucket.
+        case 'n':
+        {
+            bytes::reader r(body.substr(1));
+            std::string bucket;
+            uint8_t action = 0;
+            fs::key_change c;
+            if (!r.bytes(bucket, 255) || !r.u8(action) || action < 1 || action > 4 || !r.bytes(c.key, 4096) ||
+                !r.bytes(c.old_key, 4096))
+            {
+                reply(false, {});
+                return;
+            }
+            c.action = static_cast<fs::change_action>(action);
+            changed_here(bucket, c);
+            reply(true, {});
+            return;
+        }
         // From shard 0: a key's byte-range locks and leases as they now are, and all of them gone with a shard 0 that
         // started.
         case 'P':
@@ -347,6 +371,30 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
     };
     switch (kind)
     {
+        // A shard's watches of a bucket began or ended: every shard is told which shards watch it now.
+        case 'S':
+        {
+            uint32_t shard = 0;
+            bool on = false;
+            if (!r.bytes(bucket, 255) || !r.u32(shard) || !r.flag(on))
+                break;
+            auto& counts = m_watch_counts[bucket];
+            if (on)
+                counts[shard] = 1;
+            else
+                counts.erase(shard);
+            bytes::writer w;
+            w.bytes(bucket);
+            w.u32(static_cast<uint32_t>(counts.size()));
+            for (const auto& [sh, n] : counts)
+                w.u32(sh);
+            if (counts.empty())
+                m_watch_counts.erase(bucket);
+            std::string told = "V" + w.take();
+            watch_told(told);
+            tell({std::move(told)}, err_reply(fs::fs_err::ok));
+            return;
+        }
         case 'L':
         {
             if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.flag(infinite) || !r.u8(scope) || scope > 1 ||
@@ -760,6 +808,146 @@ void storage_run::unpin(const std::string& key)
         else
             it = m_unpin_sinks.erase(it);
     }
+}
+
+// ─── Watches of folders ─────────────────────────────────────────────────────
+
+uint64_t storage_run::watch(std::string bucket, std::string folder, bool tree,
+                            std::function<void(const fs::key_change&)> sink, std::function<void()> ready)
+{
+    bool first = true;
+    for (const auto& [id, w] : m_watches)
+        if (w.bucket == bucket)
+        {
+            first = false;
+            break;
+        }
+    const uint64_t id = m_watch_next++;
+    m_watches.emplace(id, fs_watch{bucket, std::move(folder), tree, std::move(sink)});
+    if (first)
+        watching(bucket, true, std::move(ready));
+    else
+        ready();
+    return id;
+}
+
+void storage_run::unwatch(uint64_t id)
+{
+    const auto it = m_watches.find(id);
+    if (it == m_watches.end())
+        return;
+    const std::string bucket = it->second.bucket;
+    m_watches.erase(it);
+    for (const auto& [other, w] : m_watches)
+        if (w.bucket == bucket)
+            return;
+    watching(bucket, false, []() {});
+}
+
+void storage_run::watching(const std::string& bucket, bool on, std::function<void()> then)
+{
+    bytes::writer w;
+    w.bytes(bucket);
+    w.u32(m_store.shard());
+    w.flag(on);
+    handle_op("S" + w.take(), [then = std::move(then)](fs::fs_err) { then(); });
+}
+
+void storage_run::watch_told(std::string_view body)
+{
+    bytes::reader r(body.substr(1));
+    std::string bucket;
+    uint32_t n = 0;
+    if (!r.bytes(bucket, 255) || !r.u32(n) || n > 4096)
+        return;
+    std::vector<uint32_t> shards(n);
+    for (uint32_t& sh : shards)
+        if (!r.u32(sh))
+            return;
+    if (shards.empty())
+        m_watch_shards.erase(bucket);
+    else
+        m_watch_shards[bucket] = std::move(shards);
+}
+
+void storage_run::fs_changed(const change_note& n)
+{
+    const auto it = m_watch_shards.find(n.bucket);
+    // Tags and locks are nothing a drive's client sees.
+    if (it == m_watch_shards.end() || n.event == 0 || n.lock_change || (n.event & (ev_tagging_put | ev_tagging_del)))
+        return;
+    fs::key_change c;
+    c.key = n.key;
+    if (n.event & (ev_delete | ev_marker | ev_lc_delete | ev_lc_marker))
+        c.action = fs::change_action::removed;
+    else if (!n.renamed_from.empty())
+    {
+        c.action = fs::change_action::renamed;
+        c.old_key = n.renamed_from;
+    }
+    else
+        c.action = n.existed ? fs::change_action::modified : fs::change_action::added;
+    bytes::writer w;
+    w.bytes(n.bucket);
+    w.u8(static_cast<uint8_t>(c.action));
+    w.bytes(c.key);
+    w.bytes(c.old_key);
+    const std::string body = "n" + w.take();
+    for (const uint32_t sh : it->second)
+    {
+        if (sh == m_store.shard())
+            changed_here(n.bucket, c);
+        else
+            m_node.fs_call(sh, body, [](bool, std::string_view) {});
+    }
+}
+
+namespace
+{
+
+// Whether `key` is what a watch of `folder` sees: a child of it, or with `tree` anything below it.
+bool watched_by(const std::string& folder, bool tree, std::string_view key)
+{
+    if (key.size() <= folder.size() || !key.starts_with(folder))
+        return false;
+    std::string_view rest = key.substr(folder.size());
+    if (rest.ends_with('/'))
+        rest.remove_suffix(1);
+    return tree || rest.find('/') == std::string_view::npos;
+}
+
+}   // namespace
+
+void storage_run::changed_here(const std::string& bucket, const fs::key_change& c)
+{
+    const std::string k = bucket + '\0' + (c.action == fs::change_action::renamed ? c.old_key : c.key);
+    // A rename's removal of the key it had comes after the rename, which told it already.
+    if (c.action == fs::change_action::removed)
+        if (const auto it = m_renamed_away.find(k); it != m_renamed_away.end())
+        {
+            if (--it->second == 0)
+                m_renamed_away.erase(it);
+            return;
+        }
+    if (c.action == fs::change_action::renamed)
+    {
+        if (m_renamed_away.size() > 4096)
+            m_renamed_away.clear();
+        ++m_renamed_away[k];
+    }
+    std::vector<uint64_t> ids;
+    for (const auto& [id, w] : m_watches)
+        if (w.bucket == bucket &&
+            (watched_by(w.folder, w.tree, c.key) ||
+             (c.action == fs::change_action::renamed && watched_by(w.folder, w.tree, c.old_key))))
+            ids.push_back(id);
+    // A sink may end its watch, or another's.
+    for (const uint64_t id : ids)
+        if (const auto it = m_watches.find(id); it != m_watches.end())
+        {
+            auto sink = it->second.sink;
+            sink(c);
+        }
 }
 
 void storage_run::flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then)

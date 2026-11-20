@@ -1607,6 +1607,8 @@ change_note object_store::commit_note(const commit_request& rq)
     n.replication = std::string(replication_status_of(rq.meta));
     if (has_version(rq.meta))
         n.version_id = version_of(rq.meta).id;
+    if (rq.moved)
+        n.renamed_from = rq.moved_from;
     return n;
 }
 
@@ -3693,7 +3695,11 @@ void object_store::each_version(std::string_view name,
 uint64_t object_store::stage_change(const bucket& b, const change_note& n)
 {
     if (m_sink)
-        m_sink->touched(n);
+    {
+        change_note seen = n;
+        seen.existed = n.has_object && b.objects.contains(n.key);
+        m_sink->touched(seen);
+    }
     return (b.notify || b.replication || m_mirror) && m_sink ? m_sink->stage(n) : 0;
 }
 

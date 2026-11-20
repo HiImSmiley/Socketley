@@ -245,6 +245,7 @@ void object_store::move_commit(std::shared_ptr<move_state> mv)
         rq.cause    = change_cause::copy;
         rq.who      = mv->who;
         rq.moved    = true;
+        rq.moved_from = mv->from;
         if (!mv->replace)
             rq.cond.if_none_match = "*";
         // The stamp another node of a cluster wrote it with is the old key's, and the commit gives the new key its own.

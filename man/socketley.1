@@ -14872,12 +14872,22 @@ is answered PENDING and goes on once the client acknowledges, or after 35
 seconds as if it had; what the other shards' opens of the file wrote is committed
 for it before it is answered. An open that was already there reads another
 connection's writes once they are committed.
+.PP
+A client that watches a folder (CHANGE_NOTIFY, as Explorer, the Finder and
+.B inotifywait
+on a cifs mount do) is told of every change below it, whichever protocol made it
+and on whichever shard: a file or folder added, removed, written again or renamed
+(the old name, then the new), its children's, or with WATCH_TREE everything's
+below it. Changes made while no request waits are kept for the next one; more
+than its buffer holds is STATUS_NOTIFY_ENUM_DIR, which has the client list the
+folder again, as is more than 4096 kept changes. A request still waiting when its
+folder is closed ends with STATUS_NOTIFY_CLEANUP.
 .B smbclient \-L
 and Explorer's
 .B \e\eserver
 list the shares a user may see.
 .PP
-Not yet: change notifications are refused, a directory is granted no lease, a rename in a bucket that
+Not yet: a directory is granted no lease, a rename in a bucket that
 keeps versions is refused as NOT_SUPPORTED, an object
 stored encrypted, compressed or in a tier is read through S3 or
 .B /~dav/

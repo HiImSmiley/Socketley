@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <deque>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -112,6 +113,8 @@ private:
         std::string key;
         bool       directory{false};
         bool       writable{false};
+        // The access the CREATE asked for, as it named it.
+        uint32_t   access{0};
         bool       delete_on_close{false};
         // The bytes are to be made new (a create or an overwrite) rather than staged from the object's.
         bool       fresh{false};
@@ -148,6 +151,19 @@ private:
         // Counts the breaks told it, so an acknowledgment's answer clears only the break it acknowledged, not a newer
         // one that came while the table took it in.
         uint32_t   break_seq{0};
+        // A folder's watch (CHANGE_NOTIFY): let go of with the open; the changes it asked to hear of, kept until a
+        // request takes them or more than fit one came (`notify_over`); the request waiting for them, by async id.
+        // The first request's buffer bounds what is kept between requests (as Windows sizes it), each request's
+        // what its answer carries; the requests waiting, oldest first, and whether the watch is had yet.
+        std::shared_ptr<void> watch;
+        bool       watch_asked{false};
+        bool       watch_ready{false};
+        bool       watch_tree{false};
+        uint32_t   watch_filter{0};
+        uint32_t   notify_cap{0};
+        std::vector<std::pair<uint32_t, std::string>> notify_events;
+        bool       notify_over{false};
+        std::deque<std::pair<uint64_t, uint32_t>> notify_queue;
     };
     // The compound being answered: its messages, each answer as it is made, and what a related one takes.
     struct work
@@ -194,6 +210,8 @@ private:
         std::string done_body;
         // The rest of a related compound, which waits for this one's answer (MS-SMB2 3.3.5.2.7.2).
         std::function<void()> after;
+        // A CHANGE_NOTIFY waiting for changes, which its open's CLOSE ends with STATUS_NOTIFY_CLEANUP.
+        bool notify{false};
     };
     // An answer's body, with `room` bytes at its front for its header and what goes before that on the wire (the frame's
     // length, a transform header), so a large one is sent from where it was read into.
@@ -226,6 +244,12 @@ private:
     void send_break(uint64_t vid, const fs::lease_break& b);
     void do_close(uint64_t vid, std::string_view msg, reply r);
     void do_read(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r);
+    void do_change_notify(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
+    // A change under a folder an open watches, and the answer that gives it what was kept.
+    void notified(uint64_t vid, const fs::key_change& c);
+    std::pair<uint32_t, std::string> notify_take(open& o, uint32_t room);
+    // What waits for an open's watch to be had: the interim answers of the requests made meanwhile.
+    std::unordered_map<uint64_t, std::vector<std::function<void()>>> m_watch_ready_then;
     void do_write(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r);
     void do_flush(uint64_t vid, reply r);
     void do_query_directory(uint64_t vid, std::string_view msg, reply r);

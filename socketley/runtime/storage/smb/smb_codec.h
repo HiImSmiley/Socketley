@@ -37,6 +37,7 @@ namespace status
 inline constexpr uint32_t success                 = 0x00000000;
 inline constexpr uint32_t pending                 = 0x00000103;
 inline constexpr uint32_t unsuccessful            = 0xC0000001;
+inline constexpr uint32_t notify_cleanup          = 0x0000010B;
 inline constexpr uint32_t notify_enum_dir         = 0x0000010C;
 inline constexpr uint32_t buffer_overflow         = 0x80000005;
 inline constexpr uint32_t no_more_files           = 0x80000006;
@@ -375,6 +376,14 @@ struct change_notify_req
     uint32_t filter{0};
 };
 bool parse_change_notify(std::string_view msg, change_notify_req& out);
+// What CHANGE_NOTIFY's completion filter asks to hear of (MS-SMB2 2.2.35) and the actions it is told (MS-FSCC 2.4.42).
+inline constexpr uint32_t notify_file_name = 0x1, notify_dir_name = 0x2, notify_attributes = 0x4, notify_size = 0x8,
+                          notify_last_write = 0x10, notify_creation = 0x40;
+inline constexpr uint32_t action_added = 1, action_removed = 2, action_modified = 3, action_renamed_old = 4,
+                          action_renamed_new = 5;
+// FILE_NOTIFY_INFORMATION entries, one for each action and name (relative to the watched folder, '/' between its parts,
+// written with backslashes in UTF-16LE), each on a 4-byte boundary with NextEntryOffset pointing at the next.
+std::string build_notify_info(const std::vector<std::pair<uint32_t, std::string>>& changes);
 
 // ─── Oplocks and leases ─────────────────────────────────────────────────────
 inline constexpr uint8_t oplock_none = 0, oplock_level2 = 1, oplock_exclusive = 8, oplock_batch = 9, oplock_lease = 0xFF;

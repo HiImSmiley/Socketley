@@ -1803,6 +1803,20 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
     });
 }
 
+uint64_t storage_backing::watch(const fs::who& w, const fs::share& s, std::string folder, bool tree,
+                                std::function<void(const fs::key_change&)> sink, std::function<void()> ready)
+{
+    // A folder is watched by whoever may list it.
+    if (!m_run.app_lists(judge(w), s.bucket, folder, true))
+        return 0;
+    return m_run.watch(s.bucket, std::move(folder), tree, std::move(sink), std::move(ready));
+}
+
+void storage_backing::unwatch(uint64_t id)
+{
+    m_run.unwatch(id);
+}
+
 void storage_backing::read(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
                            std::function<void(fs::fs_err, std::string)> cb)
 {

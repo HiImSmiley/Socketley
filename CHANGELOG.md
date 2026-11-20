@@ -16,6 +16,12 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Added
 
+- **SMB change notifications**: a client that watches a folder (Explorer, the
+  Finder, `inotifywait` on a cifs mount) is told of every file and folder added,
+  removed, written again or renamed below it, whether the change came over SMB,
+  S3 or WebDAV and on whichever shard; with WATCH_TREE everything below it.
+  Changes between requests are kept, too many are STATUS_NOTIFY_ENUM_DIR.
+
 - The idp serves the client credentials grant (RFC 6749 4.4) to a confidential client marked `service` in
   `--clients`: an access token whose subject is `client:<id>`, for a service that signs in as itself (a stream's
   OAUTHBEARER, `sasl.oauthbearer.method=oidc` in librdkafka). A public client and one not marked are

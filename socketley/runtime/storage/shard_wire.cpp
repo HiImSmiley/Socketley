@@ -108,6 +108,7 @@ std::string encode_commit(const commit_request& req)
         w.u64(req.base_ino);
         w.u64(req.base_dev);
     }
+    w.bytes(req.moved_from);
     return w.take();
 }
 
@@ -133,6 +134,8 @@ bool decode_commit(std::string_view payload, commit_request& out)
             !decode_record(base, base_key, out.base) || base_key != out.key)
             return false;
     }
+    if (!r.bytes(out.moved_from, name_cap))
+        return false;
     return decode_record(rec, key, out.meta) && key == out.key;
 }
 

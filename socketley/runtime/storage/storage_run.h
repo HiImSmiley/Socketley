@@ -995,7 +995,11 @@ public:
     std::vector<std::pair<std::string, std::string>> change_events(const change_note& n);
     // The store's sink for the events and copies of the changes the owner of their key makes.
     uint64_t stage(const change_note& n) override;
-    void touched(const change_note& n) override { fs_touched(n.bucket, n.key); }
+    void touched(const change_note& n) override
+    {
+        fs_touched(n.bucket, n.key);
+        fs_changed(n);
+    }
     void staged(uint64_t ticket, std::function<void()> then) override;
     void settle(uint64_t ticket, bool made, std::function<void()> then) override;
     void made(change_note n, std::function<void()> answer) override;
@@ -1748,6 +1752,34 @@ private:
     std::unordered_multimap<std::string, std::weak_ptr<std::function<void()>>> m_unpin_sinks;
     // Every handle of `key` on this shard lets go of its object file, which a commit in place takes alone.
     void unpin(const std::string& key);
+
+    // ── Watches of folders (SMB CHANGE_NOTIFY), in storage_dav_locks.cpp ──
+    // A watch on this shard; the shards that watch each bucket, as shard 0 says; shard 0's count of each shard's
+    // watches of a bucket; and the keys a rename took away lately, whose removal the rename has told already.
+    struct fs_watch
+    {
+        std::string bucket;
+        std::string folder;
+        bool        tree{false};
+        std::function<void(const fs::key_change&)> sink;
+    };
+    std::unordered_map<uint64_t, fs_watch> m_watches;
+    uint64_t m_watch_next{1};
+    std::unordered_map<std::string, std::vector<uint32_t>> m_watch_shards;
+    std::unordered_map<std::string, std::map<uint32_t, uint32_t>> m_watch_counts;
+    std::unordered_map<std::string, uint32_t> m_renamed_away;
+    uint64_t watch(std::string bucket, std::string folder, bool tree, std::function<void(const fs::key_change&)> sink,
+                   std::function<void()> ready);
+    void unwatch(uint64_t id);
+    // A change the owner of its key made, sent to every shard that watches its bucket.
+    void fs_changed(const change_note& n);
+    // A change told to this shard's watches of its bucket.
+    void changed_here(const std::string& bucket, const fs::key_change& c);
+    // This shard's watches of a bucket went from none to some or from some to none, which shard 0 is told, and
+    // `then` once every shard knows.
+    void watching(const std::string& bucket, bool on, std::function<void()> then);
+    // Shard 0's word of the shards that watch a bucket.
+    void watch_told(std::string_view body);
     // Each of `opens` has its writes committed, on whichever shard it is, and then `then`.
     void flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then);
     void flush_delivered(uint64_t open, std::function<void()> done);

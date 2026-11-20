@@ -25,6 +25,8 @@ constexpr uint32_t access_writes = 0x00000002 | 0x00000004 | 0x00000010 | 0x0000
                                    0x00080000 | 0x40000000 | 0x10000000;
 // MAXIMUM_ALLOWED, which asks for whatever the share gives: writing where it may, reading where it is read only.
 constexpr uint32_t access_maximum = 0x02000000;
+// FILE_LIST_DIRECTORY, and the generic rights that hold it.
+constexpr uint32_t access_list_directory = 0x00000001, access_generic_read = 0x80000000, access_generic_all = 0x10000000;
 // A listing is read from the store a page at a time.
 constexpr size_t list_page = 1000;
 constexpr uint16_t credits_max = 256;
@@ -725,6 +727,7 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     if (c == cmd::logoff)
     {
         const uint64_t sid = se.id;
+        end_waiting([sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
         end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::range_not_locked);
         std::erase_if(m_opens, [this, sid](auto& p)
         {
@@ -759,6 +762,10 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     {
         const uint64_t sid = se.id;
         const uint32_t tid = h.tree_id;
+        end_waiting([sid, tid](const waiting& p)
+                    {
+                        return p.notify && p.req.session_id == sid && p.req.tree_id == tid;
+                    }, status::notify_cleanup);
         end_waiting([sid, tid](const waiting& p) { return p.req.session_id == sid && p.req.tree_id == tid; },
                     status::range_not_locked);
         std::erase_if(m_opens, [this, sid, tid](auto& p)
@@ -789,11 +796,6 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
                      ? nullptr : find_open(w, q.id, se.id, h.tree_id), msg, std::move(r));
         return;
     }
-    if (c == cmd::change_notify)
-    {
-        r(status::not_supported, {});
-        return;
-    }
     // Every other command names an open file by its id, at the same place behind the StructureSize.
     file_id id;
     const size_t at = c == cmd::read || c == cmd::write ? 16 : c == cmd::query_info ? 24 : c == cmd::set_info ? 16 : 8;
@@ -816,6 +818,7 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     {
         case cmd::close:           do_close(vid, msg, std::move(r)); return;
         case cmd::read:            do_read(w, vid, msg, std::move(r)); return;
+        case cmd::change_notify:   do_change_notify(w, h, vid, msg, std::move(r)); return;
         case cmd::write:           do_write(w, vid, msg, std::move(r)); return;
         case cmd::flush:           do_flush(vid, std::move(r)); return;
         case cmd::query_directory: do_query_directory(vid, msg, std::move(r)); return;
@@ -1274,6 +1277,7 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
             o.key = dir && !key.empty() && key.back() != '/' ? key + "/" : key;
             o.directory = dir;
             o.writable = writes || fresh2;
+            o.access = q.desired_access;
             o.delete_on_close = q.options & opt_delete_on_close;
             o.fresh = fresh2 && !dir;
             o.dirty = o.fresh;
@@ -1804,6 +1808,220 @@ void connection::do_lock(const std::shared_ptr<work>& w, const header& h, uint64
     });
 }
 
+// ─── CHANGE_NOTIFY ──────────────────────────────────────────────────────────
+
+void connection::do_change_notify(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg,
+                                  reply r)
+{
+    change_notify_req q;
+    open* o = open_of(vid);
+    if (!parse_change_notify(msg, q) || !o)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    // A folder is watched, never a file (MS-SMB2 3.3.5.19), with no more asked for than a frame carries.
+    if (!o->directory || q.output_length > max_io)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    // By an open that may list it (MS-SMB2 3.3.5.19: FILE_LIST_DIRECTORY).
+    if (!(o->access & (access_list_directory | access_generic_read | access_generic_all | access_maximum)))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    // What a folder's open hears of is what its first request asked (the filter stays until the open closes); how
+    // deep, each request says.
+    if (!o->watch_asked)
+        o->watch_filter = q.filter;
+    o->watch_tree = (q.flags & notify_watch_tree) != 0;
+    // What came since the last answer is this one's at once.
+    if (o->watch_ready && (!o->notify_events.empty() || o->notify_over))
+    {
+        auto [st, body] = notify_take(*o, q.output_length);
+        r(st, std::move(body));
+        return;
+    }
+    // It waits from now, so a CANCEL that comes before its interim answer finds it; that answer goes once the watch
+    // is had, so no change made after it is missed.
+    const uint64_t aid = m_next_async++;
+    waiting pw;
+    pw.req = h;
+    pw.sealed = w->sealed;
+    pw.vid = vid;
+    pw.notify = true;
+    m_pending.emplace(aid, std::move(pw));
+    o->notify_queue.emplace_back(aid, q.output_length);
+    auto alive = m_alive;
+    const auto pending = [this, alive, w, aid, r]()
+    {
+        if (!*alive)
+            return;
+        w->async_id = aid;
+        w->went_async.push_back(aid);
+        r(status::pending, {});
+    };
+    if (o->watch_asked)
+    {
+        if (o->watch_ready)
+            pending();
+        else
+            m_watch_ready_then[vid].push_back(pending);
+        return;
+    }
+    const fs::share* sh = share_of(*o);
+    if (!sh)
+    {
+        m_pending.erase(aid);
+        o->notify_queue.pop_back();
+        r(status::file_closed, {});
+        return;
+    }
+    o->watch_asked = true;
+    o->notify_cap  = q.output_length;
+    std::string folder = o->key;
+    if (!folder.empty() && folder.back() != '/')
+        folder += '/';
+    m_watch_ready_then[vid].push_back(pending);
+    auto ready = std::make_shared<bool>(false);
+    // The store is asked for all below the folder, so a later request may watch the tree.
+    const uint64_t id = m_store.watch(who_of(*o), *sh, std::move(folder), true,
+        [this, alive, vid](const fs::key_change& c)
+        {
+            if (*alive)
+                notified(vid, c);
+        },
+        [this, alive, ready, vid]()
+        {
+            *ready = true;
+            if (!*alive)
+                return;
+            if (open* p = open_of(vid))
+                p->watch_ready = true;
+            auto then = std::move(m_watch_ready_then[vid]);
+            m_watch_ready_then.erase(vid);
+            for (auto& t : then)
+                t();
+        });
+    open* p = open_of(vid);
+    if (id == 0 && !*ready)
+    {
+        m_watch_ready_then.erase(vid);
+        if (p)
+        {
+            p->watch_asked = false;
+            p->notify_queue.clear();
+        }
+        m_pending.erase(aid);
+        r(status::access_denied, {});
+        return;
+    }
+    if (p && id)
+    {
+        fs::backing* store = &m_store;
+        p->watch = std::shared_ptr<void>(nullptr, [store, id](void*) { store->unwatch(id); });
+    }
+}
+
+void connection::notified(uint64_t vid, const fs::key_change& c)
+{
+    open* o = open_of(vid);
+    if (!o)
+        return;
+    std::string folder = o->key;
+    if (!folder.empty() && folder.back() != '/')
+        folder += '/';
+    // A name as the watch sees it: below its folder, a child of it unless it watches the tree; empty when not seen.
+    const auto seen = [&](const std::string& key, bool& dir) -> std::string
+    {
+        if (key.size() <= folder.size() || !key.starts_with(folder))
+            return {};
+        std::string rest = key.substr(folder.size());
+        dir = rest.ends_with('/');
+        if (dir)
+            rest.pop_back();
+        if (rest.empty() || (!o->watch_tree && rest.find('/') != std::string::npos))
+            return {};
+        return rest;
+    };
+    bool dir = false, old_dir = false;
+    const std::string name = seen(c.key, dir);
+    const std::string old = c.action == fs::change_action::renamed ? seen(c.old_key, old_dir) : std::string{};
+    const uint32_t names = dir || old_dir ? notify_dir_name : notify_file_name;
+    std::vector<std::pair<uint32_t, std::string>> got;
+    switch (c.action)
+    {
+        case fs::change_action::added:
+            if (!name.empty() && (o->watch_filter & names))
+                got.emplace_back(action_added, name);
+            break;
+        case fs::change_action::removed:
+            if (!name.empty() && (o->watch_filter & names))
+                got.emplace_back(action_removed, name);
+            break;
+        case fs::change_action::modified:
+            if (!name.empty() && !dir && (o->watch_filter & (notify_size | notify_last_write)))
+                got.emplace_back(action_modified, name);
+            break;
+        case fs::change_action::renamed:
+            // Into or out of what the watch sees is an arrival or a departure.
+            if (!(o->watch_filter & names))
+                break;
+            if (!old.empty() && !name.empty())
+            {
+                got.emplace_back(action_renamed_old, old);
+                got.emplace_back(action_renamed_new, name);
+            }
+            else if (!name.empty())
+                got.emplace_back(action_added, name);
+            else if (!old.empty())
+                got.emplace_back(action_removed, old);
+            break;
+    }
+    if (got.empty())
+        return;
+    if (!o->notify_over)
+    {
+        for (auto& g : got)
+            o->notify_events.push_back(std::move(g));
+        // More than the first request's buffer holds is a folder to list again (STATUS_NOTIFY_ENUM_DIR), the changes
+        // given up, as is more than a bound of them.
+        if (o->notify_events.size() > 4096 || build_notify_info(o->notify_events).size() > o->notify_cap)
+        {
+            o->notify_events.clear();
+            o->notify_over = true;
+        }
+    }
+    // The oldest request still waiting takes them; a cancelled one is gone from m_pending.
+    while (!o->notify_queue.empty())
+    {
+        const auto [aid, room] = o->notify_queue.front();
+        o->notify_queue.pop_front();
+        if (!m_pending.contains(aid))
+            continue;
+        auto [st, body] = notify_take(*o, room);
+        complete(aid, st, std::move(body));
+        break;
+    }
+}
+
+std::pair<uint32_t, std::string> connection::notify_take(open& o, uint32_t room)
+{
+    if (o.notify_over)
+    {
+        o.notify_over = false;
+        return {status::notify_enum_dir, build_buffer_resp({})};
+    }
+    // Changes that do not fit the answer are given up for a listing again, as Windows does.
+    std::string info = build_notify_info(o.notify_events);
+    o.notify_events.clear();
+    if (info.size() > room)
+        return {status::notify_enum_dir, build_buffer_resp({})};
+    return {status::success, build_buffer_resp(info)};
+}
+
 void connection::do_close(uint64_t vid, std::string_view msg, reply r)
 {
     close_req q;
@@ -1827,6 +2045,8 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
         const auto done = [this, vid, q, b, r](uint32_t st2)
         {
             // A lock that waits on this open ends with it, never having been granted (smbtorture's cancel).
+            // A CHANGE_NOTIFY on it ends with NOTIFY_CLEANUP (MS-SMB2 3.3.5.10), a lock that waited unlocked.
+            end_waiting([vid](const waiting& p) { return p.notify && p.vid == vid; }, status::notify_cleanup);
             end_waiting([vid](const waiting& p) { return p.vid == vid; }, status::range_not_locked);
             m_opens.erase(vid);
             r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});

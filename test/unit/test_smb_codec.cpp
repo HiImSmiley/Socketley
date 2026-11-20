@@ -516,3 +516,25 @@ TEST_CASE("CLOSE, READ, WRITE, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, IOCTL, LOC
     CHECK(n.filter == 0x17);
     CHECK(n.flags == notify_watch_tree);
 }
+
+TEST_CASE("CHANGE_NOTIFY's entries are 4-byte aligned, chained by NextEntryOffset, named in UTF-16 with backslashes")
+{
+    const std::string info = build_notify_info({{action_renamed_old, "a.txt"}, {action_renamed_new, "sub/bb.txt"}});
+    auto u32 = [&](size_t at)
+    {
+        return static_cast<uint32_t>(static_cast<uint8_t>(info[at])) | static_cast<uint32_t>(static_cast<uint8_t>(info[at + 1])) << 8 |
+               static_cast<uint32_t>(static_cast<uint8_t>(info[at + 2])) << 16 | static_cast<uint32_t>(static_cast<uint8_t>(info[at + 3])) << 24;
+    };
+    // The first: 12 bytes of fields and "a.txt" in UTF-16 (10), padded to 24 for the next.
+    CHECK(u32(0) == 24);
+    CHECK(u32(4) == action_renamed_old);
+    CHECK(u32(8) == 10);
+    CHECK(info.substr(12, 2) == std::string("a\0", 2));
+    // The last points at nothing, and its name's separator is a backslash.
+    CHECK(u32(24) == 0);
+    CHECK(u32(28) == action_renamed_new);
+    CHECK(u32(32) == 20);
+    CHECK(info.substr(36 + 6, 2) == std::string("\\\0", 2));
+    CHECK(info.size() == 36 + 20);
+    CHECK(build_notify_info({}).empty());
+}

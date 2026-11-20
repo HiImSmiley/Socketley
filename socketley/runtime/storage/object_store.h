@@ -444,6 +444,9 @@ struct change_note
     std::string stamp;
     // A removal of a key this node did not have, which only the other nodes of a cluster are told, since they may.
     bool        absent{false};
+    // A write that replaces an object the key had, and the key a rename's new name was the old one of.
+    bool        existed{false};
+    std::string renamed_from;
 };
 
 // Whoever sends a bucket's events and copies, told of each change by the owner of its key.
@@ -489,6 +492,8 @@ struct commit_request
     object_meta base;
     uint64_t    base_ino{0};
     uint64_t    base_dev{0};
+    // A rename's (`moved`): the key the object had.
+    std::string moved_from;
 };
 
 // A body being written, from the first byte to the commit.
