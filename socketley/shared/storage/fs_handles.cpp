@@ -16,7 +16,14 @@ constexpr uint32_t read_data = 0x00000001, write_data = 0x00000002, append_data 
 
 // A key's locks a message may carry, far past what one file is locked in.
 constexpr uint32_t max_ranges = 1u << 16;
-constexpr size_t max_key = 4096;
+constexpr size_t max_key = 4096, max_lease_key = 64;
+
+// What a lease may be granted as: reading first, then handles or writes or both (MS-SMB2 2.2.13.2.8).
+uint32_t grantable(uint32_t s)
+{
+    s &= cache_read | cache_handle | cache_write;
+    return s & cache_read ? s : 0;
+}
 
 // The last byte of a range as MS-FSA 2.1.4.10 counts it, offset + length - 1 (the byte before it for a range of no
 // length), held at the end of the 64-bit space by a range an I/O would carry past it.
@@ -65,7 +72,7 @@ bool range_blocked(const std::vector<range_lock>& held, uint64_t id, uint64_t of
     return false;
 }
 
-std::string encode_ranges(std::string_view key, const std::vector<range_lock>& held)
+std::string encode_state(std::string_view key, const std::vector<range_lock>& held, const std::vector<lease_entry>& leases)
 {
     bytes::writer w;
     w.bytes(key);
@@ -77,14 +84,21 @@ std::string encode_ranges(std::string_view key, const std::vector<range_lock>& h
         w.u64(l.len);
         w.flag(l.exclusive);
     }
+    w.u32(static_cast<uint32_t>(leases.size()));
+    for (const lease_entry& l : leases)
+    {
+        w.bytes(l.key);
+        w.u32(l.state);
+        w.flag(l.level_only);
+    }
     return w.take();
 }
 
-bool decode_ranges(std::string_view in, std::string& key, std::vector<range_lock>& held)
+bool decode_state(std::string_view in, std::string& key, std::vector<range_lock>& held, std::vector<lease_entry>& leases)
 {
     bytes::reader r(in);
     uint32_t n = 0;
-    if (!r.bytes(key, max_key) || !r.u32(n) || n > max_ranges || r.left() != 25ull * n)
+    if (!r.bytes(key, max_key) || !r.u32(n) || n > max_ranges || r.left() < 25ull * n)
         return false;
     held.clear();
     held.reserve(n);
@@ -95,7 +109,27 @@ bool decode_ranges(std::string_view in, std::string& key, std::vector<range_lock
             return false;
         held.push_back(l);
     }
+    if (!r.u32(n) || n > max_ranges || r.left() < 9ull * n)
+        return false;
+    leases.clear();
+    leases.reserve(n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        lease_entry l;
+        if (!r.bytes(l.key, max_lease_key) || !r.u32(l.state) || l.state > (cache_read | cache_handle | cache_write) ||
+            !r.flag(l.level_only))
+            return false;
+        leases.push_back(std::move(l));
+    }
     return r.left() == 0;
+}
+
+bool breaks_on_write(const std::vector<lease_entry>& leases, std::string_view mine)
+{
+    for (const lease_entry& l : leases)
+        if ((mine.empty() || l.key != mine || l.level_only) && (l.state & (cache_read | cache_write)))
+            return true;
+    return false;
 }
 
 uint32_t uses_of_access(uint32_t a, bool writable)
@@ -123,7 +157,7 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, uint32_t uses, uin
                     m_opens.erase(std::string(key));
                 return fs_err::sharing;
             }
-    list.push_back({id, uses, shares});
+    list.push_back({id, uses, shares, {}});
     m_keys[id] = std::string(key);
     return fs_err::ok;
 }
@@ -145,9 +179,14 @@ std::vector<std::string> handle_table::release(uint64_t id)
     if (k == m_keys.end())
         return {};
     std::vector<std::string> changed;
-    if (drop_ranges(id, k->second))
-        changed.push_back(k->second);
+    bool lease_gone = false;
     const auto it = m_opens.find(k->second);
+    if (it != m_opens.end())
+        for (const open_entry& e : it->second)
+            if (e.id == id && !e.lease.empty())
+                lease_gone = let_go_lease(k->second, e.lease, id);
+    if (drop_ranges(id, k->second) || lease_gone)
+        changed.push_back(k->second);
     if (it != m_opens.end())
     {
         std::erase_if(it->second, [id](const open_entry& e) { return e.id == id; });
@@ -184,6 +223,22 @@ std::vector<std::string> handle_table::rename(uint64_t id, std::string_view key)
         for (const open_entry& e : it->second)
             if (e.id == id)
                 moved = e;
+        // Its lease goes with it, as a copy where other opens of the old name hold it too.
+        if (!moved.lease.empty())
+            if (const auto ls = m_leases.find(k->second); ls != m_leases.end())
+                for (const lease& l : ls->second)
+                    if (l.key == moved.lease)
+                    {
+                        lease copy = l;
+                        copy.holder = id;
+                        copy.breaking = false;
+                        let_go_lease(k->second, moved.lease, id);
+                        m_lease_files[copy.key] = std::string(key);
+                        m_leases[std::string(key)].push_back(std::move(copy));
+                        if (changed.empty())
+                            changed = {k->second, std::string(key)};
+                        break;
+                    }
         std::erase_if(it->second, [id](const open_entry& e) { return e.id == id; });
         if (it->second.empty())
             m_opens.erase(it);
@@ -277,9 +332,282 @@ const std::vector<range_lock>& handle_table::ranges_of(std::string_view key) con
 std::vector<std::string> handle_table::locked_keys() const
 {
     std::vector<std::string> out;
-    out.reserve(m_ranges.size());
+    out.reserve(m_ranges.size() + m_leases.size());
     for (const auto& [k, v] : m_ranges)
         out.push_back(k);
+    for (const auto& [k, v] : m_leases)
+        if (!m_ranges.contains(k))
+            out.push_back(k);
+    return out;
+}
+
+std::vector<lease_entry> handle_table::leases_of(std::string_view key) const
+{
+    std::vector<lease_entry> out;
+    if (const auto it = m_leases.find(std::string(key)); it != m_leases.end())
+        for (const lease& l : it->second)
+            out.push_back({l.key, l.state, l.level_only});
+    return out;
+}
+
+bool handle_table::let_go_lease(const std::string& key, std::string_view name, uint64_t id)
+{
+    const auto ls = m_leases.find(key);
+    if (ls == m_leases.end())
+        return false;
+    const auto l = std::find_if(ls->second.begin(), ls->second.end(), [name](const lease& x) { return x.key == name; });
+    if (l == ls->second.end())
+        return false;
+    // Another open of the key that holds it keeps it, and is the one a break is told through.
+    if (const auto op = m_opens.find(key); op != m_opens.end())
+        for (const open_entry& e : op->second)
+            if (e.id != id && e.lease == name)
+            {
+                l->holder = e.id;
+                return false;
+            }
+    m_lease_files.erase(l->key);
+    ls->second.erase(l);
+    if (ls->second.empty())
+        m_leases.erase(ls);
+    return true;
+}
+
+void handle_table::break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<lease_break>& breaks)
+{
+    // A lease's break is acknowledged unless it cached reads alone (MS-SMB2 3.3.4.7); an oplock's unless it was
+    // level II (MS-FSA 2.1.4.12). NewEpoch is the lease's epoch + 1, which it then is (MS-SMB2 3.3.4.7).
+    const bool ack = l.level_only ? (l.state & cache_write) != 0 : l.state != cache_read && l.state != 0;
+    ++l.epoch;
+    breaks.push_back({l.holder, l.key, l.state, to, l.epoch, ack});
+    if (ack)
+    {
+        l.breaking    = true;
+        l.breaking_to = to;
+        l.deadline_ms = now_ms + break_wait_ms;
+    }
+    else
+        l.state = to;
+}
+
+fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& ask, int64_t now_ms, open_got& got,
+                           std::vector<lease_break>& breaks)
+{
+    const uint32_t uses = ask.uses & use_all, shares = ask.shares & use_all;
+    const std::string k(key);
+    if (!ask.lease.key.empty())
+        if (const auto f = m_lease_files.find(ask.lease.key); f != m_lease_files.end() && f->second != k)
+            return fs_err::lease_elsewhere;
+    const auto op = m_opens.find(k);
+    // `others`: an open of another lease, or of none, that reads, writes or deletes; an open of attributes alone
+    // stands in nobody's way.
+    bool conflict = false, others = false;
+    if (op != m_opens.end())
+        for (const open_entry& e : op->second)
+        {
+            conflict = conflict || (uses != 0 && e.uses != 0 && ((uses & ~e.shares) != 0 || (e.uses & ~shares) != 0));
+            others = others || (e.uses != 0 && (ask.lease.key.empty() || e.lease != ask.lease.key));
+        }
+    // What other clients cache is broken before the open, in the order of MS-FSA 2.1.5.1.2: a batch oplock on any
+    // open; with the share modes in the way, the handles a client caches (OPEN_BREAK_H), the open a sharing violation
+    // if that does not clear it; otherwise, by MS-FSA 2.1.4.12's OPEN, the writes, and for a supersede or an
+    // overwrite the reads too. An open of attributes alone breaks nothing (MS-FSA 2.1.4.12), and one waits while a
+    // break it would wait for is under way.
+    bool wait = false;
+    const auto ls = m_leases.find(k);
+    const auto other = [&](const lease& l) { return ask.lease.key.empty() || l.key != ask.lease.key; };
+    if (uses != 0 && ls != m_leases.end())
+    {
+        for (const lease& l : ls->second)
+            wait = wait || (other(l) && l.breaking);
+        constexpr uint32_t batch = cache_read | cache_handle | cache_write;
+        if (!wait)
+            for (lease& l : ls->second)
+                if (other(l) && l.level_only && l.state == batch)
+                    break_to(l, cache_read, now_ms, breaks);
+        for (const lease& l : ls->second)
+            wait = wait || (other(l) && l.breaking);
+        if (!wait)
+            for (lease& l : ls->second)
+            {
+                if (!other(l))
+                    continue;
+                uint32_t to = l.state;
+                if (conflict)
+                    to = l.state & ~cache_handle;
+                else if (ask.overwrite)
+                    to = l.state & ~(cache_read | cache_write);
+                else
+                    to = l.state & ~cache_write;
+                // A file's lease is none, R, RW, RH or RWH (MS-SMB2 3.3.1.4), so handles without reads are none; an
+                // oplock is none or level II once broken.
+                if (l.level_only)
+                    to = to & cache_read ? (to == l.state ? to : cache_read) : 0;
+                else
+                    to = grantable(to);
+                if (to == l.state)
+                    continue;
+                break_to(l, to, now_ms, breaks);
+                wait = wait || l.breaking;
+            }
+    }
+    if (wait && ask.may_wait)
+        return fs_err::breaking;
+    if (conflict)
+        return fs_err::sharing;
+    got = {};
+    std::string held;
+    // A lease of another file of no state is still a lease; a directory has none, as no directory leasing is offered.
+    if (!ask.lease.key.empty() && !ask.directory)
+    {
+        const uint32_t no_h = m_grant_handles ? 0 : cache_handle;
+        uint32_t g = grantable(ask.lease.want & ~no_h);
+        if (others)
+            g = grantable(g & ~cache_write);
+        // An open of attributes alone is granted no oplock, as Windows answers it (smbtorture smb2.oplock.exclusive4).
+        if (ask.lease.level_only && uses == 0)
+            g = 0;
+        auto& list = m_leases[k];
+        const auto same = std::find_if(list.begin(), list.end(), [&](const lease& l) { return l.key == ask.lease.key; });
+        if (same != list.end())
+        {
+            // An upgrade is had whole or not at all: only to a strict superset that the others leave room for.
+            const uint32_t want = grantable(ask.lease.want & ~no_h);
+            const bool fits = !others || !(want & cache_write);
+            if (!same->breaking && fits && (want & same->state) == same->state && want != same->state)
+            {
+                same->state = want;
+                ++same->epoch;
+            }
+            got.lease_state = same->state;
+            got.epoch = same->epoch;
+            got.breaking = same->breaking;
+            held = ask.lease.key;
+        }
+        // An oplock granted none is no oplock; a lease granted none is still the client's lease.
+        else if (!ask.lease.level_only || g != 0)
+        {
+            const auto epoch = static_cast<uint16_t>(ask.lease.epoch + 1);
+            list.push_back({ask.lease.key, g, epoch, ask.lease.level_only, false, 0, 0, id});
+            m_lease_files[ask.lease.key] = k;
+            got.lease_state = g;
+            got.epoch = epoch;
+            held = ask.lease.key;
+        }
+        if (list.empty())
+            m_leases.erase(k);
+    }
+    if (op != m_opens.end())
+        for (const open_entry& e : op->second)
+            if ((e.uses & use_write) && (e.id >> 48) != (id >> 48))
+                got.flush.push_back(e.id);
+    m_opens[k].push_back({id, uses, shares, held});
+    m_keys[id] = k;
+    return fs_err::ok;
+}
+
+fs_err handle_table::ack(uint64_t id, std::string_view name, uint32_t state, std::string& key)
+{
+    const auto k = m_keys.find(id);
+    if (k == m_keys.end())
+        return fs_err::stale;
+    key = k->second;
+    const auto ls = m_leases.find(key);
+    if (ls == m_leases.end())
+        return fs_err::stale;
+    for (lease& l : ls->second)
+    {
+        if (l.key != name)
+            continue;
+        if (!l.breaking)
+            return fs_err::stale;
+        if (state & ~l.breaking_to)
+            return fs_err::not_supported;
+        l.state = state;
+        l.breaking = false;
+        return fs_err::ok;
+    }
+    return fs_err::stale;
+}
+
+std::vector<lease_break> handle_table::written(std::string_view key, std::string_view mine, int64_t now_ms)
+{
+    std::vector<lease_break> out;
+    const auto ls = m_leases.find(std::string(key));
+    if (ls == m_leases.end())
+        return out;
+    // MS-FSA 2.1.4.12's WRITE, end-of-file, allocation and LOCK_CONTROL: READ and WRITE caching of every other lease
+    // is broken, which leaves handles alone, no state a file's lease has (MS-SMB2 3.3.1.4), so none; nothing waits
+    // (MS-SMB2 3.3.1.4). A level II oplock breaks to none, its own writer's too, as Windows does (smbtorture
+    // smb2.oplock.batch1).
+    for (lease& l : ls->second)
+    {
+        if (!mine.empty() && l.key == mine && !l.level_only)
+            continue;
+        if (l.breaking)
+        {
+            l.breaking_to = 0;
+            continue;
+        }
+        if (l.state != 0)
+            break_to(l, 0, now_ms, out);
+    }
+    return out;
+}
+
+fs_err handle_table::rename_under(std::string_view prefix, int64_t now_ms, std::vector<lease_break>& breaks,
+                                  std::vector<std::string>& changed)
+{
+    bool wait = false;
+    for (auto& [k, ls] : m_leases)
+    {
+        if (k.size() <= prefix.size() || !k.starts_with(prefix))
+            continue;
+        bool broke = false;
+        for (lease& l : ls)
+        {
+            if (l.breaking)
+            {
+                wait = true;
+                continue;
+            }
+            if (!(l.state & cache_handle))
+                continue;
+            // A batch oplock breaks to none, a lease keeps what it may without its handles.
+            break_to(l, l.level_only ? 0 : grantable(l.state & ~cache_handle), now_ms, breaks);
+            wait = wait || l.breaking;
+            broke = true;
+        }
+        if (broke)
+            changed.push_back(k);
+    }
+    if (wait)
+        return fs_err::breaking;
+    for (const auto& [k, list] : m_opens)
+        if (k.size() > prefix.size() && k.starts_with(prefix))
+            for (const open_entry& e : list)
+                if (e.uses != 0)
+                    return fs_err::access;
+    return fs_err::ok;
+}
+
+std::vector<std::string> handle_table::expire(int64_t now_ms)
+{
+    std::vector<std::string> out;
+    for (auto& [k, ls] : m_leases)
+    {
+        bool any = false;
+        // MS-SMB2 3.3.6.5 and 3.3.6.1: a break not acknowledged in time is acknowledged for the client with none.
+        for (lease& l : ls)
+            if (l.breaking && now_ms >= l.deadline_ms)
+            {
+                l.state = 0;
+                l.breaking = false;
+                any = true;
+            }
+        if (any)
+            out.push_back(k);
+    }
     return out;
 }
 

@@ -89,6 +89,12 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   granted, cancelled or ended by a close), and let go with a client that goes.
 - **Two opens of one SMB file read each other's writes** at once, where each
   read the last committed bytes until the other closed.
+- **SMB leases and oplocks**: a client caches reads and writes as it asks (open
+  handles not yet), and another client's open, write or lock -- over SMB, S3 or
+  WebDAV, on any shard -- breaks what it caches first, the open waiting
+  (PENDING) for the acknowledgment up to 35 s. A folder with a file open under it
+  is not renamed (ACCESS_DENIED), as on Windows. An open now also reads what another shard's open
+  of the file wrote, committed for it before it is answered.
 
 ### Changed
 

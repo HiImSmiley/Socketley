@@ -87,6 +87,14 @@ public:
     // Whether a read (or a write) of `len` bytes at `off` through this open meets another's lock, as this shard
     // knows them; every shard knows a lock before its LOCK is answered.
     virtual bool blocked(uint64_t off, uint64_t len, bool write) const = 0;
+    // Where a break of this open's lease is told, as shard 0 decides it, for the protocol to tell its client.
+    virtual void on_break(std::function<void(const lease_break&)> fn) = 0;
+    // The client acknowledged a break of this open's lease, caching `state` now.
+    virtual void ack(uint32_t state, std::function<void(fs_err)> cb) = 0;
+    // Where another open's ask to have this open's writes committed comes, `done` called once they are.
+    virtual void on_flush(std::function<void(std::function<void()> done)> fn) = 0;
+    // A write, a size change or a byte-range lock through this open: every other client's cache of the file ends.
+    virtual void written() = 0;
 };
 
 class backing
@@ -105,10 +113,12 @@ public:
                       std::function<void(fs_err, std::vector<entry>, std::string next)> cb) = 0;
     virtual void read(const who& w, const share& s, std::string key, uint64_t off, uint32_t len,
                       std::function<void(fs_err, std::string)> cb) = 0;
-    // An open of `key` that does `uses` and lets others do `shares` (fs_handles.h), fs_err::sharing when another open
-    // of it refuses this one or this one refuses it. Its bytes are pinned when it reads a file that is there.
-    virtual void open(const who& w, const share& s, std::string key, uint32_t uses, uint32_t shares,
-                      std::function<void(fs_err, std::shared_ptr<handle>)> cb) = 0;
+    // An open of `key` that does `ask.uses` and lets others do `ask.shares` (fs_handles.h), with the lease it asks
+    // for: fs_err::sharing when another open of it refuses this one or this one refuses it, fs_err::breaking while
+    // another client's lease is broken for it (asked again once a lease changes). Its bytes are pinned when it reads
+    // a file that is there.
+    virtual void open(const who& w, const share& s, std::string key, open_ask ask,
+                      std::function<void(fs_err, std::shared_ptr<handle>, open_got)> cb) = 0;
     // A staging of `key`, empty or holding the object's bytes as they are now (`keep`); every open of the key gets
     // the same one while any has it, and one that is not `keep` empties it for all.
     virtual void stage(const who& w, const share& s, std::string key, bool keep,
@@ -117,11 +127,14 @@ public:
     // A file's key, or a folder's and everything under it with `tree` (a folder with anything under it and no
     // `tree` is not_empty).
     virtual void remove(const who& w, const share& s, std::string key, bool tree, std::function<void(fs_err)> cb) = 0;
+    // A file's or a folder's rename; a folder's waits for the handles clients cache under it (fs_err::breaking, asked
+    // again once a lease changes) and is refused while an open under it reads, writes or deletes (fs_err::access).
     virtual void move(const who& w, const share& s, std::string from, std::string to, bool replace,
                       std::function<void(fs_err)> cb) = 0;
     // The bytes a share holds at most and has free for `w`, 0 and 0 when it is not bounded.
     virtual void space(const who& w, const share& s, std::function<void(uint64_t total, uint64_t free)> cb) = 0;
-    // `fn` called whenever any key's byte-range locks change, while it lives, so a lock that waits is tried again.
+    // `fn` called whenever any key's byte-range locks or leases change, while it lives, so a lock or an open that
+    // waits is tried again.
     virtual void watch_locks(std::weak_ptr<std::function<void()>> fn) = 0;
 };
 

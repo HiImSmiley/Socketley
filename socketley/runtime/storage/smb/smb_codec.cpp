@@ -723,6 +723,108 @@ bool parse_change_notify(std::string_view msg, change_notify_req& out)
     return true;
 }
 
+bool parse_lease_ctx(std::string_view d, lease_ctx& out)
+{
+    if (d.size() != 32 && d.size() != 52)
+        return false;
+    out = lease_ctx{};
+    std::memcpy(out.key.data(), d.data(), 16);
+    out.state = le32(d, 16);
+    out.flags = le32(d, 20);
+    if (d.size() == 52)
+    {
+        out.v2 = true;
+        std::memcpy(out.parent.data(), d.data() + 32, 16);
+        out.epoch = le16(d, 48);
+    }
+    return true;
+}
+
+std::string build_lease_ctx(const lease_ctx& l)
+{
+    std::string out(reinterpret_cast<const char*>(l.key.data()), 16);
+    put32(out, l.state);
+    put32(out, l.flags);
+    put64(out, 0);
+    if (l.v2)
+    {
+        out.append(reinterpret_cast<const char*>(l.parent.data()), 16);
+        put16(out, l.epoch);
+        put16(out, 0);
+    }
+    return out;
+}
+
+std::string build_oplock_break(uint8_t level, const file_id& id)
+{
+    std::string out;
+    put16(out, 24);
+    out += static_cast<char>(level);
+    out += '\0';
+    put32(out, 0);
+    put_id(out, id);
+    return out;
+}
+
+std::string build_lease_break(const std::array<uint8_t, 16>& key, uint16_t epoch, uint32_t flags, uint32_t from,
+                              uint32_t to)
+{
+    std::string out;
+    put16(out, 44);
+    put16(out, epoch);
+    put32(out, flags);
+    out.append(reinterpret_cast<const char*>(key.data()), 16);
+    put32(out, from);
+    put32(out, to);
+    // BreakReason, AccessMaskHint, ShareMaskHint.
+    out.append(12, '\0');
+    return out;
+}
+
+bool parse_break_ack(std::string_view msg, break_ack& out)
+{
+    if (msg.size() < header_size + 24)
+        return false;
+    out = break_ack{};
+    const uint16_t size = le16(msg, header_size);
+    std::string_view b;
+    if (size == 24)
+    {
+        if (!body_of(msg, 24, 24, b))
+            return false;
+        out.level = static_cast<uint8_t>(b[2]);
+        out.id = id_at(b, 8);
+        return true;
+    }
+    if (size != 36 || !body_of(msg, 36, 36, b))
+        return false;
+    out.lease = true;
+    std::memcpy(out.key.data(), b.data() + 8, 16);
+    out.state = le32(b, 24);
+    return true;
+}
+
+std::string build_break_ack(const break_ack& a)
+{
+    std::string out;
+    if (!a.lease)
+    {
+        put16(out, 24);
+        out += static_cast<char>(a.level);
+        out += '\0';
+        put32(out, 0);
+        put_id(out, a.id);
+        return out;
+    }
+    put16(out, 36);
+    put16(out, 0);
+    put32(out, 0);
+    out.append(reinterpret_cast<const char*>(a.key.data()), 16);
+    put32(out, a.state);
+    put64(out, 0);
+    return out;
+}
+
 std::string build_error()
 {
     std::string out;

@@ -36,6 +36,7 @@ namespace status
 {
 inline constexpr uint32_t success                 = 0x00000000;
 inline constexpr uint32_t pending                 = 0x00000103;
+inline constexpr uint32_t unsuccessful            = 0xC0000001;
 inline constexpr uint32_t notify_enum_dir         = 0x0000010C;
 inline constexpr uint32_t buffer_overflow         = 0x80000005;
 inline constexpr uint32_t no_more_files           = 0x80000006;
@@ -66,6 +67,7 @@ inline constexpr uint32_t media_write_protected   = 0xC00000A2;
 inline constexpr uint32_t file_is_a_directory     = 0xC00000BA;
 inline constexpr uint32_t not_supported           = 0xC00000BB;
 inline constexpr uint32_t pipe_disconnected       = 0xC00000B0;
+inline constexpr uint32_t invalid_oplock_protocol = 0xC00000E3;
 inline constexpr uint32_t network_name_deleted    = 0xC00000C9;
 inline constexpr uint32_t bad_network_name        = 0xC00000CC;
 inline constexpr uint32_t request_not_accepted    = 0xC00000D0;
@@ -75,6 +77,7 @@ inline constexpr uint32_t directory_not_empty     = 0xC0000101;
 inline constexpr uint32_t not_a_directory         = 0xC0000103;
 inline constexpr uint32_t cancelled               = 0xC0000120;
 inline constexpr uint32_t file_closed             = 0xC0000128;
+inline constexpr uint32_t invalid_device_state    = 0xC0000184;
 inline constexpr uint32_t fs_driver_required      = 0xC000019C;
 inline constexpr uint32_t invalid_lock_range      = 0xC00001A1;
 inline constexpr uint32_t user_session_deleted    = 0xC0000203;
@@ -370,6 +373,39 @@ struct change_notify_req
     uint32_t filter{0};
 };
 bool parse_change_notify(std::string_view msg, change_notify_req& out);
+
+// ─── Oplocks and leases ─────────────────────────────────────────────────────
+inline constexpr uint8_t oplock_none = 0, oplock_level2 = 1, oplock_exclusive = 8, oplock_batch = 9, oplock_lease = 0xFF;
+inline constexpr uint32_t lease_break_ack_required = 1;
+// The create context RqLs: a lease asked for (v1, 32 bytes; v2, 52 bytes with a parent key and an epoch).
+struct lease_ctx
+{
+    std::array<uint8_t, 16> key{};
+    uint32_t state{0};
+    uint32_t flags{0};
+    bool     v2{false};
+    std::array<uint8_t, 16> parent{};
+    uint16_t epoch{0};
+};
+bool parse_lease_ctx(std::string_view data, lease_ctx& out);
+// The answer's RqLs, the same shape as asked, with the state granted and its epoch.
+std::string build_lease_ctx(const lease_ctx& l);
+// The unsolicited break notifications (MS-SMB2 2.2.23) a server sends with message id 0xFFFFFFFFFFFFFFFF.
+std::string build_oplock_break(uint8_t level, const file_id& id);
+std::string build_lease_break(const std::array<uint8_t, 16>& key, uint16_t epoch, uint32_t flags, uint32_t from,
+                              uint32_t to);
+// OPLOCK_BREAK from the client: an oplock's acknowledgment (24 bytes) or a lease's (36 bytes); the answer is the
+// same shape.
+struct break_ack
+{
+    bool     lease{false};
+    uint8_t  level{0};
+    file_id  id;
+    std::array<uint8_t, 16> key{};
+    uint32_t state{0};
+};
+bool parse_break_ack(std::string_view msg, break_ack& out);
+std::string build_break_ack(const break_ack& a);
 
 // The answer of a refusal, and of STATUS_PENDING's interim one.
 std::string build_error();

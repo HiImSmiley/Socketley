@@ -179,15 +179,30 @@ public:
     void commit(std::function<void(fs::fs_err)> cb) override
     {
         // A commit asked for while one runs goes when it is over, with the bytes as they are then.
-        if (m_pump)
+        if (m_pump || m_announcing)
         {
             m_queued.push_back(std::move(cb));
             return;
         }
+        // Shard 0 hears of it first, so the change it makes ends no client's lease: the writer's breaks went with
+        // each WRITE, and the key's owner, which tells shard 0 of every change, cannot tell this one from another's.
+        m_announcing = true;
+        auto self = shared_from_this();
+        m_run.fs_own_put(m_bucket + '\0' + m_key, true, [this, self, cb = std::move(cb)]() mutable
+        {
+            m_announcing = false;
+            start(std::move(cb));
+        });
+    }
+
+    // The commit itself, once shard 0 knows it is the drive's.
+    void start(std::function<void(fs::fs_err)> cb)
+    {
         s3_error err;
         auto op = m_run.begin_own_put(m_bucket, m_key, object_meta{}, m_size, err, false);
         if (!op)
         {
+            m_run.fs_own_put(m_bucket + '\0' + m_key, false, []() {});
             cb(fs::fs_err::io);
             return;
         }
@@ -279,12 +294,28 @@ private:
     void end(const std::shared_ptr<pump>& p, fs::fs_err e)
     {
         p->done = true;
+        m_run.fs_own_put(m_bucket + '\0' + m_key, false, []() {});
         auto cb = std::move(p->cb);
         p->cb = nullptr;
         auto self = std::move(p->self);
         m_pump.reset();
         auto queued = std::move(m_queued);
         m_queued.clear();
+        // The key's handles on this shard pin what the commit made before it is answered, so a client that renames
+        // or removes the key next has its other opens read these bytes and not the ones they were opened on.
+        if (e == fs::fs_err::ok)
+        {
+            m_run.repin(m_bucket + '\0' + m_key, [this, self, cb, e, queued = std::move(queued)]() mutable
+            {
+                answered(std::move(cb), e, std::move(queued));
+            });
+            return;
+        }
+        answered(std::move(cb), e, std::move(queued));
+    }
+
+    void answered(std::function<void(fs::fs_err)> cb, fs::fs_err e, std::vector<std::function<void(fs::fs_err)>> queued)
+    {
         cb(e);
         if (!queued.empty())
             commit([queued = std::move(queued)](fs::fs_err e2)
@@ -402,21 +433,52 @@ private:
     uint64_t     m_size{0};
     // The commit under way, held here so the put waiting for room has an owner, and those asked for meanwhile.
     std::shared_ptr<pump> m_pump;
+    // Shard 0 is being told of a commit, which those asked meanwhile wait behind.
+    bool m_announcing{false};
     std::vector<std::function<void(fs::fs_err)>> m_queued;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 
 // ─── Handles ────────────────────────────────────────────────────────────────
 
-// An open's share modes in shard 0's table, and the object file it was opened on: read while the key holds that
-// version or none, and the key's newer version once another client has written one.
+// An open's share modes and lease in shard 0's table, and the object file it was opened on: read while the key holds
+// that version or none, and the key's newer version once another client has written one.
 class storage_handle final : public fs::handle
 {
 public:
-    storage_handle(storage_run& run, std::shared_ptr<conn> c, std::string bucket, std::string key, uint64_t id)
+    storage_handle(storage_run& run, std::shared_ptr<conn> c, std::string bucket, std::string key, uint64_t id,
+                   std::string lease)
         : m_run(run), m_store_alive(run.m_store.alive_token()), m_c(std::move(c)), m_bucket(std::move(bucket)),
-          m_key(std::move(key)), m_id(id)
+          m_key(std::move(key)), m_id(id), m_lease(std::move(lease))
     {
+        // A break that comes before the protocol has said where breaks go (its file is still being pinned) waits.
+        *m_sink = [this](const fs::lease_break& b)
+        {
+            if (m_on_break)
+                m_on_break(b);
+            else
+                m_early.push_back(b);
+        };
+        m_run.m_break_sinks[m_id] = m_sink;
+        m_run.m_flush_sinks[m_id] = m_flush;
+        // A staging of the key committed: the handle reads the object it made, even once the key is renamed.
+        *m_repin = [this](std::function<void()> done)
+        {
+            auto alive = m_alive;
+            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, done](open_result o)
+            {
+                if (!*alive)
+                {
+                    if (o.fd >= 0)
+                        ::close(o.fd);
+                    done();
+                    return;
+                }
+                pin(std::move(o));
+                done();
+            });
+        };
+        m_run.m_pin_sinks.emplace(m_bucket + '\0' + m_key, m_repin);
     }
     ~storage_handle() override
     {
@@ -427,6 +489,8 @@ public:
                 ::close(m_fd);
             return;
         }
+        m_run.m_break_sinks.erase(m_id);
+        m_run.m_flush_sinks.erase(m_id);
         if (m_fd >= 0)
             m_run.m_loop.close_fd(m_fd);
         bytes::writer w;
@@ -488,6 +552,8 @@ public:
     void renamed(std::string key) override
     {
         m_key = std::move(key);
+        m_repin = std::make_shared<std::function<void(std::function<void()>)>>(*m_repin);
+        m_run.m_pin_sinks.emplace(m_bucket + '\0' + m_key, m_repin);
         bytes::writer w;
         w.u64(m_id);
         w.bytes(m_bucket + '\0' + m_key);
@@ -527,6 +593,43 @@ public:
         return m_run.ranges_blocked(m_bucket + '\0' + m_key, m_id, off, len, write);
     }
 
+    void on_break(std::function<void(const fs::lease_break&)> fn) override
+    {
+        m_on_break = std::move(fn);
+        auto early = std::move(m_early);
+        m_early.clear();
+        for (const fs::lease_break& b : early)
+            m_on_break(b);
+    }
+
+    void ack(uint32_t state, std::function<void(fs::fs_err)> cb) override
+    {
+        bytes::writer w;
+        w.u64(m_id);
+        w.bytes(m_lease);
+        w.u32(state);
+        auto alive = m_alive;
+        m_run.handle_op("k" + w.take(), [alive, cb](fs::fs_err e)
+        {
+            if (*alive)
+                cb(e);
+        });
+    }
+
+    void on_flush(std::function<void(std::function<void()>)> fn) override { *m_flush = std::move(fn); }
+
+    void written() override
+    {
+        // Only when this shard knows of another client's cache to break, so a write costs no round trip otherwise.
+        const std::string k = m_bucket + '\0' + m_key;
+        if (!m_run.leases_stale_on_write(k, m_lease))
+            return;
+        bytes::writer w;
+        w.bytes(k);
+        w.bytes(m_lease);
+        m_run.handle_op("Y" + w.take(), [](fs::fs_err) {});
+    }
+
 private:
     void read_pinned(uint64_t off, uint32_t len, const std::function<void(fs::fs_err, std::string)>& cb)
     {
@@ -558,6 +661,15 @@ private:
     std::shared_ptr<conn> m_c;
     std::string           m_bucket, m_key;
     uint64_t              m_id{0};
+    std::string           m_lease;
+    std::shared_ptr<std::function<void(const fs::lease_break&)>> m_sink{
+        std::make_shared<std::function<void(const fs::lease_break&)>>()};
+    std::function<void(const fs::lease_break&)> m_on_break;
+    std::shared_ptr<std::function<void(std::function<void()>)>> m_repin{
+        std::make_shared<std::function<void(std::function<void()>)>>()};
+    std::shared_ptr<std::function<void(std::function<void()>)>> m_flush{
+        std::make_shared<std::function<void(std::function<void()>)>>()};
+    std::vector<fs::lease_break> m_early;
     int                   m_fd{-1};
     size_t                m_off{0};
     object_meta           m_meta;
@@ -782,8 +894,8 @@ void storage_backing::read(const fs::who& w, const fs::share& s, std::string key
     });
 }
 
-void storage_backing::open(const fs::who& w, const fs::share& s, std::string key, uint32_t uses, uint32_t shares,
-                           std::function<void(fs::fs_err, std::shared_ptr<fs::handle>)> cb)
+void storage_backing::open(const fs::who& w, const fs::share& s, std::string key, fs::open_ask ask,
+                           std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb)
 {
     auto c = judge(w);
     const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
@@ -791,28 +903,67 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
     bytes::writer bw;
     bw.bytes(s.bucket + '\0' + key);
     bw.u64(id);
-    bw.u32(uses);
-    bw.u32(shares);
+    bw.u32(ask.uses);
+    bw.u32(ask.shares);
+    bw.bytes(ask.lease.key);
+    bw.u32(ask.lease.want);
+    bw.u32(ask.lease.epoch);
+    bw.flag(ask.lease.level_only);
+    bw.flag(ask.overwrite);
+    bw.flag(ask.directory);
+    bw.flag(ask.may_wait);
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.handle_op("H" + bw.take(), [this, alive, c, s, key, id, uses, cb](fs::fs_err e)
+    m_run.handle_call("H" + bw.take(), [this, alive, c, s, key, id, ask, cb](fs::fs_err e, std::string_view more)
     {
         if (alive.expired() || !*alive.lock())
             return;
+        fs::open_got got;
+        bytes::reader r(more);
+        uint32_t epoch = 0;
+        if (e == fs::fs_err::ok &&
+            (!r.u32(got.lease_state) || !r.u32(epoch) || !r.flag(got.breaking) || !r.flag(got.flushed)))
+            e = fs::fs_err::io;
+        got.epoch = static_cast<uint16_t>(epoch);
         if (e != fs::fs_err::ok)
         {
-            cb(e, nullptr);
+            cb(e, nullptr, {});
             return;
         }
-        auto h = std::make_shared<storage_handle>(m_run, c, s.bucket, key, id);
-        if (!(uses & fs::use_read) || key.empty() || key.back() == '/')
+        auto h = std::make_shared<storage_handle>(m_run, c, s.bucket, key, id,
+                                                  got.lease_state || got.breaking ? ask.lease.key : std::string{});
+        // The file as it is now, after what other shards' opens wrote was committed for this one.
+        const auto found = [](fs::open_got& g, const object_meta& m)
         {
-            cb(fs::fs_err::ok, h);
+            g.sized = true;
+            g.size = m.size;
+            g.mtime_ms = m.mtime_ms;
+        };
+        if (key.empty() || key.back() == '/')
+        {
+            cb(fs::fs_err::ok, h, got);
             return;
         }
-        m_run.m_store.open_object(s.bucket, key, 0, [h, cb](open_result o)
+        if (!(ask.uses & fs::use_read))
         {
+            if (!got.flushed)
+            {
+                cb(fs::fs_err::ok, h, got);
+                return;
+            }
+            m_run.m_store.stat_object(s.bucket, key, [h, cb, got, found](st r, const object_meta& m) mutable
+            {
+                if (r == st::ok && !is_delete_marker(m))
+                    found(got, m);
+                cb(fs::fs_err::ok, h, got);
+            });
+            return;
+        }
+        m_run.m_store.open_object(s.bucket, key, 0, [h, cb, got, found](open_result o) mutable
+        {
+            if (o.status == st::ok && !is_delete_marker(o.meta))
+                found(got, o.meta);
             h->pin(std::move(o));
-            cb(fs::fs_err::ok, h);
+            cb(fs::fs_err::ok, h, got);
         });
     });
 }
@@ -825,7 +976,7 @@ std::shared_ptr<fs::staging> storage_run::live_staging(const std::string& bucket
 
 void storage_backing::watch_locks(std::weak_ptr<std::function<void()>> fn)
 {
-    m_run.m_range_watchers.push_back(std::move(fn));
+    m_run.m_state_watchers.push_back(std::move(fn));
 }
 
 void storage_backing::stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
@@ -1066,18 +1217,33 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         t->from = from;
         t->to = to;
         t->cb = std::move(cb);
-        // A folder that is there already, empty or not, is not written over: Windows refuses that too.
-        list_query probe;
-        probe.prefix = to;
-        probe.max_keys = 1;
-        m_run.m_node.list(s.bucket, probe, [this, t](st r, list_page p)
+        // The handles clients cache under it are given back first, and no open under it is moved from under its
+        // client (shard 0's 'T'); then a folder that is there already, empty or not, is not written over: Windows
+        // refuses that too.
+        bytes::writer w;
+        w.bytes(s.bucket + '\0' + from);
+        std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+        m_run.handle_op("T" + w.take(), [this, alive, t](fs::fs_err e)
         {
-            if (r != st::ok || !p.objects.empty() || !p.prefixes.empty())
+            if (alive.expired() || !*alive.lock())
+                return;
+            if (e != fs::fs_err::ok)
             {
-                t->cb(r != st::ok ? err_of(r) : fs::fs_err::exists);
+                t->cb(e);
                 return;
             }
-            list_tree(t, {});
+            list_query probe;
+            probe.prefix = t->to;
+            probe.max_keys = 1;
+            m_run.m_node.list(t->s.bucket, probe, [this, t](st r, list_page p)
+            {
+                if (r != st::ok || !p.objects.empty() || !p.prefixes.empty())
+                {
+                    t->cb(r != st::ok ? err_of(r) : fs::fs_err::exists);
+                    return;
+                }
+                list_tree(t, {});
+            });
         });
         return;
     }

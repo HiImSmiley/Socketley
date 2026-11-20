@@ -125,6 +125,16 @@ private:
         // IPC$'s \srvsvc, and what it answered that the client has not read yet.
         std::shared_ptr<rpc::pipe> pipe;
         std::string pipe_out;
+        // Its lease as the client named it (or its oplock, an `oplock`), what it caches, and a break the client is yet
+        // to acknowledge.
+        bool       leased{false};
+        bool       oplock{false};
+        lease_ctx  lease;
+        // The version the lease was made with, which its breaks are told in (MS-SMB2 3.3.5.9.8, 3.3.5.9.11).
+        bool       lease_v2{false};
+        uint32_t   cached{0};
+        bool       breaking{false};
+        uint32_t   breaking_to{0};
     };
     // The compound being answered: its messages, each answer as it is made, and what a related one takes.
     struct work
@@ -145,9 +155,11 @@ private:
         uint64_t async_id{0};
         std::vector<uint64_t> went_async;
     };
-    // A request answered STATUS_PENDING whose answer comes later: a lock that waits for the ranges it wants.
+    // A request answered STATUS_PENDING whose answer comes later: a lock that waits for the ranges it wants, or a
+    // CREATE for another client's lease to be broken (`retry`, called with the async id).
     struct waiting
     {
+        std::shared_ptr<std::function<void(uint64_t)>> retry;
         header   req;
         bool     sealed{false};
         uint64_t vid{0};
@@ -172,22 +184,29 @@ private:
     void do_smb1_negotiate(bool any, reply r);
     void do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
     void do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, std::string_view msg, reply r);
-    void do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, std::string_view msg, reply r);
+    void do_create(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, std::string_view msg,
+                   reply r);
+    void do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, std::string_view msg, reply r);
+    // A break of the lease or oplock `vid` holds, told to the client in a frame of its own.
+    void send_break(uint64_t vid, const fs::lease_break& b);
     void do_close(uint64_t vid, std::string_view msg, reply r);
     void do_read(uint64_t vid, std::string_view msg, reply r);
     void do_write(uint64_t vid, std::string_view msg, reply r);
     void do_flush(uint64_t vid, reply r);
     void do_query_directory(uint64_t vid, std::string_view msg, reply r);
     void do_query_info(uint64_t vid, std::string_view msg, reply r);
-    void do_set_info(uint64_t vid, std::string_view msg, reply r);
+    void do_set_info(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     void do_ioctl(open* o, std::string_view msg, reply r);
     void do_lock(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     // A request gone asynchronous answered at last, in a frame of its own signed or sealed as its request was.
     void complete(uint64_t async_id, uint32_t status, std::string body);
     // Every waiting request that `which` picks answered with `status`, as a CLOSE or a CANCEL ends it.
     void end_waiting(const std::function<bool(const waiting&)>& which, uint32_t status);
-    // Each lock that waits tried again, after another open's locks changed.
+    // Each lock and CREATE that waits tried again, after another open's locks or leases changed.
     void retry_locks();
+    // What the oplocks a client sees stand for in the table's lease states.
+    static uint32_t cached_of_oplock(uint8_t level);
+    static uint8_t oplock_of_cached(uint32_t cached);
     void open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q, reply r);
 
     // The open a request names, or the one its compound's last CREATE made; null when there is none of its tree.
@@ -235,6 +254,9 @@ private:
     uint64_t             m_next_session{1};
     uint32_t             m_next_tree{1};
     uint64_t             m_next_open{1};
+    // Each oplock is a lease of its own in the table, named by this connection and a count.
+    uint64_t             m_next_oplock{1};
+    std::string          m_oplock_prefix;
 };
 
 }   // namespace socketley::storage::smb

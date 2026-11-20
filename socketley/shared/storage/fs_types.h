@@ -35,8 +35,12 @@ enum class fs_err : uint8_t
     precondition,
     // An unlock of a byte range the open did not lock as it names it.
     not_locked,
+    // Another client's lease is being broken, and the open asks again once the break is acknowledged.
+    breaking,
+    // A lease key the client holds on another file.
+    lease_elsewhere,
 };
-inline constexpr fs_err fs_err_last = fs_err::not_locked;
+inline constexpr fs_err fs_err_last = fs_err::lease_elsewhere;
 
 // The status a WebDAV or HTTP client is answered for each, share_P76 8.2.8.
 inline int http_status(fs_err e)
@@ -65,6 +69,8 @@ inline int http_status(fs_err e)
         case fs_err::cross_share:   return 502;
         case fs_err::precondition:  return 412;
         case fs_err::not_locked:    return 409;
+        case fs_err::breaking:      return 503;
+        case fs_err::lease_elsewhere: return 409;
         case fs_err::io:            return 500;
     }
     return 500;
@@ -97,6 +103,8 @@ inline const char* name_of(fs_err e)
         case fs_err::cross_share:   return "cross_share";
         case fs_err::precondition:  return "precondition";
         case fs_err::not_locked:    return "not_locked";
+        case fs_err::breaking:      return "breaking";
+        case fs_err::lease_elsewhere: return "lease_elsewhere";
     }
     return "io";
 }

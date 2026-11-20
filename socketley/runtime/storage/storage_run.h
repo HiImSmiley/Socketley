@@ -993,6 +993,7 @@ public:
     std::vector<std::pair<std::string, std::string>> change_events(const change_note& n);
     // The store's sink for the events and copies of the changes the owner of their key makes.
     uint64_t stage(const change_note& n) override;
+    void touched(const change_note& n) override { fs_touched(n.bucket, n.key); }
     void staged(uint64_t ticket, std::function<void()> then) override;
     void settle(uint64_t ticket, bool made, std::function<void()> then) override;
     void made(change_note n, std::function<void()> answer) override;
@@ -1068,16 +1069,28 @@ public:
     void lock_decide(std::string body, std::function<void(std::string)> answer);
     // A lock request run by shard 0, from wherever it is asked.
     void lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
-    // An open's share modes and byte-range locks, decided in shard 0's table: H admits one, G gives one up, N follows
-    // a rename, Z drops every open of a shard that started again, B locks or unlocks ranges.
+    // An open's share modes, byte-range locks and lease, decided in shard 0's table: H admits one, G gives one up, N
+    // follows a rename, Z drops every open of a shard that started again, B locks or unlocks ranges, k takes a
+    // break's acknowledgment, Y breaks the leases a write or a removal makes stale.
     void handle_op(std::string body, std::function<void(fs::fs_err)> cb);
-    // Shard 0 tells every shard the locks of `keys` as they now are, itself first, and then calls `then`.
-    void ranges_told(const std::vector<std::string>& keys, std::function<void()> then);
-    // A key's locks as this shard knows them, each waiting lock woken to try again.
-    void ranges_apply(const std::string& key, std::vector<fs::range_lock> held);
+    // The same, for an answer that carries more than its status.
+    void handle_call(std::string body, std::function<void(fs::fs_err, std::string_view)> cb);
+    // Shard 0 tells every shard the locks and leases of `keys` as they now are, itself first, and then calls `then`.
+    void state_told(const std::vector<std::string>& keys, std::function<void()> then);
+    // A key's locks and leases as this shard knows them, each waiting lock and open woken to try again.
+    void state_apply(const std::string& key, std::vector<fs::range_lock> held, std::vector<fs::lease_entry> leases);
     bool ranges_blocked(const std::string& key, uint64_t id, uint64_t off, uint64_t len, bool write) const;
-    // A starting shard asks shard 0 for every key's locks; a starting shard 0 tells its siblings there are none.
-    void ranges_sync();
+    // Whether a write to `key` through lease `mine` has another client's cache to break, as this shard knows them.
+    bool leases_stale_on_write(const std::string& key, std::string_view mine) const;
+    // A starting shard asks shard 0 for every key's locks and leases; a starting shard 0 tells its siblings there
+    // are none.
+    void state_sync();
+    // Shard 0's breaks told each to the shard of the open that holds the lease, which tells its client.
+    void breaks_sent(std::vector<fs::lease_break> breaks);
+    void break_delivered(const fs::lease_break& b);
+    // A change to an object of a bucket (an S3 or WebDAV write or removal, a drive's rename or removal) that ends the
+    // caches of the drive's clients; a drive's own commit of a key is none.
+    void fs_touched(const std::string& bucket, const std::string& key);
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.
@@ -1713,17 +1726,37 @@ private:
     // The share modes of every shard's opens, shard 0's alone in use, and whether this shard has had its old ones
     // dropped there.
     fs::handle_table m_handles;
-    // Every key's byte-range locks as shard 0 last told them, what wakes a lock that waits, and whether this shard
-    // has taken in all of them since it started (the keys told meanwhile are newer than that dump).
-    std::unordered_map<std::string, std::vector<fs::range_lock>> m_ranges;
+    // Every key's byte-range locks and leases as shard 0 last told them, what wakes a lock or an open that waits, and
+    // whether this shard has taken in all of them since it started (the keys told meanwhile are newer than that dump).
+    struct key_state
+    {
+        std::vector<fs::range_lock>  ranges;
+        std::vector<fs::lease_entry> leases;
+    };
+    std::unordered_map<std::string, key_state> m_key_state;
+    // Where a break of an open's lease is told: its handle's sink, by the open's id, while the handle lives.
+    std::unordered_map<uint64_t, std::weak_ptr<std::function<void(const fs::lease_break&)>>> m_break_sinks;
+    // Where an ask to commit an open's writes is told, by the open's id, while its handle lives.
+    std::unordered_map<uint64_t, std::weak_ptr<std::function<void(std::function<void()>)>>> m_flush_sinks;
+    // Where each handle of a key on this shard pins the key's object anew, while the handle lives.
+    std::unordered_multimap<std::string, std::weak_ptr<std::function<void(std::function<void()>)>>> m_pin_sinks;
+    // Every handle of `key` on this shard pins the object it now is, then `then`.
+    void repin(const std::string& key, std::function<void()> then);
+    // Each of `opens` has its writes committed, on whichever shard it is, and then `then`.
+    void flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then);
+    void flush_delivered(uint64_t open, std::function<void()> done);
+    // The keys a drive is committing, as shard 0 has been told of them, whose change ends no lease.
+    std::unordered_map<std::string, uint32_t> m_fs_own_puts;
+    // Shard 0 told a drive's commit of `key` begins (or ends), `then` once it has heard.
+    void fs_own_put(const std::string& key, bool begins, std::function<void()> then);
     // The staging the opens of each key on this shard write, while any open has it.
     std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
     std::shared_ptr<fs::staging> live_staging(const std::string& bucket, const std::string& key) const;
-    std::vector<std::weak_ptr<std::function<void()>>> m_range_watchers;
-    bool        m_range_wake_due{false};
-    bool        m_ranges_synced{false};
-    bool        m_ranges_syncing{false};
-    std::unordered_set<std::string> m_ranges_told_since;
+    std::vector<std::weak_ptr<std::function<void()>>> m_state_watchers;
+    bool        m_state_wake_due{false};
+    bool        m_state_synced{false};
+    bool        m_state_syncing{false};
+    std::unordered_set<std::string> m_state_told_since;
     bool        m_handles_dropped{false};
     uint64_t    m_next_handle{1};
     // This start's, in every handle id between the shard's 16 bits and the counter's 32.

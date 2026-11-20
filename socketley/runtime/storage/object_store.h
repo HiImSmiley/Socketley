@@ -455,6 +455,8 @@ public:
     virtual void settle(uint64_t ticket, bool made, std::function<void()> then) = 0;
     // A change already made and durable, whose answer runs once its events are durable.
     virtual void made(change_note n, std::function<void()> answer) = 0;
+    // Every change to an object as it is staged, whether or not the bucket sends events for it.
+    virtual void touched(const change_note&) {}
 };
 
 // What the owner of a key needs to make a body a visible object.

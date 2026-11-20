@@ -65,7 +65,29 @@ void one(std::string_view msg)
                 FUZZ_CHECK(socketley::utf8::valid(r.name), "a CREATE's name read as no UTF-8");
                 FUZZ_CHECK(r.contexts.size() <= 65, "a CREATE read with more contexts than its bound");
                 for (const create_context& c : r.contexts)
+                {
                     inside(msg, c.data, "a create context's data lies outside its message");
+                    // A lease context, read and written back the same: its key, state and (v2) epoch kept.
+                    lease_ctx l;
+                    if (c.name == "RqLs" && parse_lease_ctx(c.data, l))
+                    {
+                        const std::string back = build_lease_ctx(l);
+                        lease_ctx again;
+                        FUZZ_CHECK(back.size() == c.data.size() && parse_lease_ctx(back, again) &&
+                                       again.key == l.key && again.state == l.state && again.epoch == l.epoch,
+                                   "a lease context does not read back as it was built");
+                    }
+                }
+            }
+            break;
+        }
+        case cmd::oplock_break:
+        {
+            break_ack a;
+            if (parse_break_ack(msg, a))
+            {
+                const std::string body = build_break_ack(a);
+                FUZZ_CHECK(body.size() == (a.lease ? 36u : 24u), "a break acknowledgment answered at another size");
             }
             break;
         }

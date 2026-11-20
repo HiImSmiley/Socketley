@@ -100,10 +100,13 @@ TEST_CASE("byte-range locks: exclusive over any, shared over another's exclusive
     // The wire form every shard is told.
     std::string k2;
     std::vector<range_lock> back;
-    REQUIRE(decode_ranges(encode_ranges("b/k", t.ranges_of("b/k")), k2, back));
+    std::vector<lease_entry> leases_back;
+    const std::vector<lease_entry> leases{{"guid-and-key", cache_read | cache_handle}};
+    REQUIRE(decode_state(encode_state("b/k", t.ranges_of("b/k"), leases), k2, back, leases_back));
     CHECK(k2 == "b/k");
     CHECK(back == t.ranges_of("b/k"));
-    CHECK_FALSE(decode_ranges(encode_ranges("b/k", t.ranges_of("b/k")) + "x", k2, back));
+    CHECK(leases_back == leases);
+    CHECK_FALSE(decode_state(encode_state("b/k", t.ranges_of("b/k"), leases) + "x", k2, back, leases_back));
     // A rename takes the open's locks along; the release of an open gives up every one of its locks.
     CHECK(t.rename(2, "b/new") == std::vector<std::string>{"b/k", "b/new"});
     CHECK(t.ranges_of("b/new").size() == 4);
@@ -111,4 +114,174 @@ TEST_CASE("byte-range locks: exclusive over any, shared over another's exclusive
     CHECK(t.ranges_of("b/k").empty());
     CHECK(t.drop_shard(0, 1) == std::vector<std::string>{"b/new"});
     CHECK(t.locked_keys().empty());
+}
+
+namespace
+{
+
+open_ask asking(uint32_t uses, uint32_t shares, std::string lease = {}, uint32_t want = 0)
+{
+    open_ask a;
+    a.uses = uses;
+    a.shares = shares;
+    a.lease.key = std::move(lease);
+    a.lease.want = want;
+    return a;
+}
+constexpr uint32_t R = cache_read, H = cache_handle, W = cache_write;
+
+}   // namespace
+
+TEST_CASE("leases: granted alone, broken for a second client in stages, waited for, acknowledged and timed out")
+{
+    handle_table t;
+    t.grant_handles(true);
+    open_got got;
+    std::vector<lease_break> br;
+    // Alone, a client caches all it asks; an open of attributes only beside it breaks nothing and takes no W.
+    REQUIRE(t.admit("b/k", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H | W));
+    CHECK(got.epoch == 1);
+    REQUIRE(t.admit("b/k", 2, asking(0, use_all), 0, got, br) == fs_err::ok);
+    CHECK(br.empty());
+    // A second client that reads: L1 loses W, and the open waits for the acknowledgment.
+    CHECK(t.admit("b/k", 3, asking(use_read, use_all, "L2", R | H), 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].open == 1);
+    CHECK(br[0].from == (R | H | W));
+    CHECK(br[0].to == (R | H));
+    CHECK(br[0].ack);
+    // Asked again while the break goes on: it waits, and nothing more is told.
+    br.clear();
+    CHECK(t.admit("b/k", 3, asking(use_read, use_all, "L2", R | H), 0, got, br) == fs_err::breaking);
+    CHECK(br.empty());
+    // The same lease's own open goes on, told the break is in progress.
+    REQUIRE(t.admit("b/k", 4, asking(use_read, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    CHECK(got.breaking);
+    std::string key;
+    // An acknowledgment of more than the break leaves is refused; the right one ends it.
+    CHECK(t.ack(1, "L1", R | H | W, key) == fs_err::not_supported);
+    REQUIRE(t.ack(1, "L1", R | H, key) == fs_err::ok);
+    CHECK(t.ack(1, "L1", R | H, key) == fs_err::stale);
+    REQUIRE(t.admit("b/k", 3, asking(use_read, use_all, "L2", R | H), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H));
+    // A write through L2 breaks L1's reads (MS-FSA 2.1.4.12, WRITE), and handles alone are no state of a file's lease
+    // (MS-SMB2 3.3.1.4), so to none; RH is no read-only lease, so the break asks for an acknowledgment (MS-SMB2
+    // 3.3.4.7), which the write does not wait for (MS-SMB2 3.3.1.4).
+    br = t.written("b/k", "L2", 0);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == 0);
+    CHECK(br[0].ack);
+    // A read-only lease's break asks for none.
+    handle_table v;
+    v.grant_handles(true);
+    REQUIRE(v.admit("b/r", 1, asking(use_read, use_all, "L1", R), 0, got, br) == fs_err::ok);
+    br = v.written("b/r", "L2", 0);
+    REQUIRE(br.size() == 1);
+    CHECK_FALSE(br[0].ack);
+    CHECK(v.leases_of("b/r") == std::vector<lease_entry>{{"L1", 0, false}});
+    // A key leased on one file is no lease on another.
+    CHECK(t.admit("b/other", 5, asking(use_read, use_all, "L1", R), 0, got, br) == fs_err::lease_elsewhere);
+
+    // An overwrite breaks reads and writes (MS-FSA 2.1.4.12, OPEN with OVERWRITE), handles alone being none (MS-SMB2
+    // 3.3.1.4), and a break nobody acknowledges ends as none after 35 s (MS-SMB2 3.3.6.5).
+    handle_table u;
+    u.grant_handles(true);
+    REQUIRE(u.admit("b/x", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    br.clear();
+    open_ask over = asking(use_write, use_all);
+    over.overwrite = true;
+    CHECK(u.admit("b/x", 2, over, 1000, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == 0);
+    CHECK(u.expire(1000 + break_wait_ms - 1).empty());
+    CHECK(u.expire(1000 + break_wait_ms) == std::vector<std::string>{"b/x"});
+    CHECK(u.admit("b/x", 2, over, 1000 + break_wait_ms, got, br) == fs_err::ok);
+    CHECK(u.leases_of("b/x") == std::vector<lease_entry>{{"L1", 0, false}});
+}
+
+TEST_CASE("leases: an upgrade is had whole or not at all, a share-mode conflict breaks handles, oplocks in levels")
+{
+    handle_table t;
+    t.grant_handles(true);
+    open_got got;
+    std::vector<lease_break> br;
+    REQUIRE(t.admit("b/k", 1, asking(use_read, use_all, "L1", R | H), 0, got, br) == fs_err::ok);
+    // RH asked as RW is no superset: RH stays; RWH is, and is had while nobody else holds the file.
+    REQUIRE(t.admit("b/k", 2, asking(use_read, use_all, "L1", R | W), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H));
+    REQUIRE(t.admit("b/k", 3, asking(use_read, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H | W));
+    CHECK(got.epoch == 2);
+    for (uint64_t id : {1, 2, 3})
+        t.release(id);
+    CHECK(t.leases_of("b/k").empty());
+
+    // A client caching handles, with an open that shares nothing: the newcomer's sharing conflict breaks its
+    // handles (MS-FSA 2.1.5.1.2, OPEN_BREAK_H), waits, and is a sharing violation once they are given up and the
+    // open stays.
+    REQUIRE(t.admit("b/k", 4, asking(use_read, 0, "L1", R | H), 0, got, br) == fs_err::ok);
+    br.clear();
+    CHECK(t.admit("b/k", 5, asking(use_read, use_all), 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == R);
+    std::string key;
+    REQUIRE(t.ack(4, "L1", R, key) == fs_err::ok);
+    br.clear();
+    CHECK(t.admit("b/k", 5, asking(use_read, use_all), 0, got, br) == fs_err::sharing);
+    CHECK(br.empty());
+    t.release(4);
+
+    // A batch oplock is broken to level II by any open (MS-FSA 2.1.5.1.2); a write by the holder then breaks its own
+    // level II to none, as Windows does.
+    open_ask batch = asking(use_read | use_write, use_all, "o1", R | W | H);
+    batch.lease.level_only = true;
+    REQUIRE(t.admit("b/k", 6, batch, 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | W | H));
+    br.clear();
+    CHECK(t.admit("b/k", 7, asking(use_read, use_all), 0, got, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == R);
+    REQUIRE(t.ack(6, "o1", R, key) == fs_err::ok);
+    REQUIRE(t.admit("b/k", 7, asking(use_read, use_all), 0, got, br) == fs_err::ok);
+    CHECK(breaks_on_write(t.leases_of("b/k"), "o1"));
+    br = t.written("b/k", "o1", 0);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].to == 0);
+}
+
+TEST_CASE("an open is told which other shards' opens of the file write, whose writes are committed for it first")
+{
+    handle_table t;
+    open_got got;
+    std::vector<lease_break> br;
+    const uint64_t s1 = uint64_t{1} << 48, s2 = uint64_t{2} << 48;
+    REQUIRE(t.admit("b/k", s1 | 1, asking(use_read | use_write, use_all), 0, got, br) == fs_err::ok);
+    REQUIRE(t.admit("b/k", s1 | 2, asking(use_read, use_all), 0, got, br) == fs_err::ok);
+    // The writer on its own shard shares its staging with the newcomer there: nothing to commit.
+    CHECK(got.flush.empty());
+    // A reader of another shard has the writer's writes committed first; a reader is nobody's to commit.
+    REQUIRE(t.admit("b/k", s2 | 1, asking(use_read, use_all), 0, got, br) == fs_err::ok);
+    CHECK(got.flush == std::vector<uint64_t>{s1 | 1});
+    // An open of attributes alone still sees the size as committed.
+    REQUIRE(t.admit("b/k", s2 | 2, asking(0, use_all), 0, got, br) == fs_err::ok);
+    CHECK(got.flush == std::vector<uint64_t>{s1 | 1});
+}
+
+TEST_CASE("by default no handle caching is granted: a lease asked RWH is RW, a batch oplock exclusive")
+{
+    handle_table t;
+    open_got got;
+    std::vector<lease_break> br;
+    REQUIRE(t.admit("b/k", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | W));
+    open_ask batch = asking(use_read | use_write, use_all, "o1", R | W | H);
+    batch.lease.level_only = true;
+    REQUIRE(t.admit("b/j", 2, batch, 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | W));
+    // A folder with an open under it that reads is renamed over by nobody.
+    std::vector<std::string> changed;
+    REQUIRE(t.admit("b/d/f", 3, asking(use_read, use_all), 0, got, br) == fs_err::ok);
+    CHECK(t.rename_under("b/d/", 0, br, changed) == fs_err::access);
+    CHECK(t.rename_under("b/e/", 0, br, changed) == fs_err::ok);
 }

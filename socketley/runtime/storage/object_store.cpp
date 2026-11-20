@@ -3490,6 +3490,8 @@ void object_store::each_version(std::string_view name,
 
 uint64_t object_store::stage_change(const bucket& b, const change_note& n)
 {
+    if (m_sink)
+        m_sink->touched(n);
     return (b.notify || b.replication || m_mirror) && m_sink ? m_sink->stage(n) : 0;
 }
 

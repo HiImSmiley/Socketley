@@ -188,11 +188,22 @@ public:
     void move(const who&, const share&, std::string from, std::string to, bool replace,
               std::function<void(fs_err)> cb) override
     {
-        // A folder: every key under it, its marker too, onto a name nothing is under yet.
+        // A folder: every key under it, its marker too, onto a name nothing is under yet, once the handles cached
+        // under it are given back and no open is under it.
         if (!from.empty() && from.back() == '/')
         {
             if (to.empty() || to.back() != '/')
                 to += '/';
+            std::vector<lease_break> br;
+            std::vector<std::string> changed;
+            if (const fs_err e = handles->rename_under(from, now_ms, br, changed); e != fs_err::ok)
+            {
+                breaks_sent(std::move(br));
+                if (!changed.empty())
+                    locks_changed();
+                cb(e);
+                return;
+            }
             const auto under = [this](const std::string& p)
             {
                 const auto i = objects.lower_bound(p);
@@ -251,11 +262,28 @@ public:
         memory_backing* owner{nullptr};
         std::shared_ptr<bool> alive;
         uint64_t id{0};
-        std::string key, bytes;
+        std::string key, bytes, lease;
+        std::shared_ptr<std::function<void(const lease_break&)>> sink{
+            std::make_shared<std::function<void(const lease_break&)>>()};
         ~mem_handle() override
         {
             if (!table->release(id).empty() && *alive)
                 owner->locks_changed();
+        }
+        void on_break(std::function<void(const lease_break&)> fn) override { *sink = std::move(fn); }
+        void ack(uint32_t state, std::function<void(fs_err)> cb) override
+        {
+            std::string k;
+            const fs_err e = table->ack(id, lease, state, k);
+            if (e == fs_err::ok && *alive)
+                owner->locks_changed();
+            cb(e);
+        }
+        void on_flush(std::function<void(std::function<void()>)>) override {}
+        void written() override
+        {
+            if (*alive && breaks_on_write(table->leases_of(key), lease))
+                owner->breaks_sent(table->written(key, lease, owner->now_ms));
         }
         void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) override
         {
@@ -301,7 +329,12 @@ public:
             return range_blocked(table->ranges_of(key), id, off, len, write);
         }
     };
-    std::shared_ptr<handle_table> handles{std::make_shared<handle_table>()};
+    // Handle caching granted, so the SMB server's unit tests break it as a client would see it.
+    std::shared_ptr<handle_table> handles{[] {
+        auto t = std::make_shared<handle_table>();
+        t->grant_handles(true);
+        return t;
+    }()};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::vector<std::weak_ptr<std::function<void()>>> watchers;
     size_t lock_changes{0};
@@ -314,6 +347,12 @@ public:
         if (lock_changes == woken)
             return;
         woken = lock_changes;
+        auto told = std::move(pending_breaks);
+        pending_breaks.clear();
+        for (const lease_break& b : told)
+            if (const auto it = sinks.find(b.open); it != sinks.end())
+                if (const auto fn = it->second.lock(); fn && *fn)
+                    (*fn)(b);
         auto now = watchers;
         for (const auto& w : now)
             if (const auto fn = w.lock())
@@ -321,16 +360,36 @@ public:
     }
     size_t woken{0};
     uint64_t next_handle{1};
-    void open(const who&, const share&, std::string key, uint32_t uses, uint32_t shares,
-              std::function<void(fs_err, std::shared_ptr<handle>)> cb) override
+    // The breaks decided, told each to its open's sink at the next wake(), and the time the table decides at.
+    std::vector<lease_break> pending_breaks;
+    std::map<uint64_t, std::weak_ptr<std::function<void(const lease_break&)>>> sinks;
+    int64_t now_ms{0};
+    void breaks_sent(std::vector<lease_break> b)
+    {
+        if (b.empty())
+            return;
+        pending_breaks.insert(pending_breaks.end(), b.begin(), b.end());
+        locks_changed();
+    }
+    void open(const who&, const share&, std::string key, open_ask ask,
+              std::function<void(fs_err, std::shared_ptr<handle>, open_got)> cb) override
     {
         const uint64_t id = next_handle++;
-        if (const fs_err e = handles->admit(key, id, uses, shares); e != fs_err::ok)
+        open_got got;
+        std::vector<lease_break> breaks;
+        const auto before = handles->leases_of(key);
+        const fs_err e = handles->admit(key, id, ask, now_ms, got, breaks);
+        breaks_sent(std::move(breaks));
+        if (handles->leases_of(key) != before)
+            locks_changed();
+        if (e != fs_err::ok)
         {
-            cb(e, nullptr);
+            cb(e, nullptr, {});
             return;
         }
         auto h = std::make_shared<mem_handle>();
+        h->lease = got.lease_state || got.breaking ? ask.lease.key : std::string{};
+        sinks[id] = h->sink;
         h->table = handles;
         h->objects = &objects;
         h->owner = this;
@@ -339,7 +398,7 @@ public:
         h->key = key;
         if (const auto it = objects.find(key); it != objects.end())
             h->bytes = it->second;
-        cb(fs_err::ok, h);
+        cb(fs_err::ok, h, got);
     }
 };
 

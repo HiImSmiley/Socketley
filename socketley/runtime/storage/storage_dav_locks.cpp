@@ -109,6 +109,10 @@ void storage_run::fs_tick()
 {
     const int64_t now = static_cast<int64_t>(m_store.now_ms());
     m_locks.sweep(now);
+    // A break no client acknowledged in time is taken as given, and the opens that waited on it go on.
+    if (m_store.shard() == 0)
+        if (auto keys = m_handles.expire(now); !keys.empty())
+            state_told(keys, []() {});
     // Whatever this shard held open in shard 0's table before it started is no longer held.
     if (!m_handles_dropped && m_store.shards() > 1 && m_store.shard() != 0)
     {
@@ -123,8 +127,8 @@ void storage_run::fs_tick()
                 m_handles_dropped = false;
         });
     }
-    if (!m_ranges_synced && !m_ranges_syncing && m_store.shards() > 1)
-        ranges_sync();
+    if (!m_state_synced && !m_state_syncing && m_store.shards() > 1)
+        state_sync();
     if (m_locks_synced || m_store.shards() <= 1)
     {
         m_locks_synced = true;
@@ -157,10 +161,10 @@ void storage_run::fs_tick()
     });
 }
 
-void storage_run::ranges_sync()
+void storage_run::state_sync()
 {
     std::weak_ptr<bool> alive = m_store.alive_token();
-    m_ranges_syncing = true;
+    m_state_syncing = true;
     // Shard 0 that started knows no lock, so none its siblings were told of before holds any more.
     if (m_store.shard() == 0)
     {
@@ -168,17 +172,17 @@ void storage_run::ranges_sync()
         {
             if (alive.expired() || !*alive.lock())
                 return;
-            m_ranges_syncing = false;
-            m_ranges_synced  = true;
+            m_state_syncing = false;
+            m_state_synced  = true;
         });
         return;
     }
-    m_ranges_told_since.clear();
+    m_state_told_since.clear();
     m_node.fs_call(0, std::string(1, 'Q'), [this, alive](bool ok, std::string_view answer)
     {
         if (alive.expired() || !*alive.lock())
             return;
-        m_ranges_syncing = false;
+        m_state_syncing = false;
         bytes::reader r(answer.empty() ? answer : answer.substr(1));
         uint32_t n = 0;
         if (!ok || answer.empty() || answer[0] != static_cast<char>(fs::fs_err::ok) || !r.u32(n))
@@ -188,13 +192,14 @@ void storage_run::ranges_sync()
             std::string_view one;
             std::string key;
             std::vector<fs::range_lock> held;
-            if (!r.view(one, dump_max) || !fs::decode_ranges(one, key, held))
+            std::vector<fs::lease_entry> leases;
+            if (!r.view(one, dump_max) || !fs::decode_state(one, key, held, leases))
                 return;
-            if (!m_ranges_told_since.contains(key))
-                ranges_apply(key, std::move(held));
+            if (!m_state_told_since.contains(key))
+                state_apply(key, std::move(held), std::move(leases));
         }
-        m_ranges_told_since.clear();
-        m_ranges_synced = true;
+        m_state_told_since.clear();
+        m_state_synced = true;
     });
 }
 
@@ -226,29 +231,61 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             m_locks.forget(body.substr(1));
             reply(true, {});
             return;
-        // From shard 0: a key's byte-range locks as they now are, and all of them gone with a shard 0 that started.
+        // From shard 0: a key's byte-range locks and leases as they now are, and all of them gone with a shard 0 that
+        // started.
         case 'P':
         {
             std::string key;
             std::vector<fs::range_lock> held;
-            if (!fs::decode_ranges(body.substr(1), key, held))
+            std::vector<fs::lease_entry> leases;
+            if (!fs::decode_state(body.substr(1), key, held, leases))
             {
                 reply(false, {});
                 return;
             }
-            if (m_ranges_syncing)
-                m_ranges_told_since.insert(key);
-            ranges_apply(key, std::move(held));
+            if (m_state_syncing)
+                m_state_told_since.insert(key);
+            state_apply(key, std::move(held), std::move(leases));
             reply(true, {});
             return;
         }
         case 'W':
         {
             std::vector<std::string> keys;
-            for (const auto& [k, v] : m_ranges)
+            for (const auto& [k, v] : m_key_state)
                 keys.push_back(k);
             for (const std::string& k : keys)
-                ranges_apply(k, {});
+                state_apply(k, {}, {});
+            reply(true, {});
+            return;
+        }
+        // From shard 0: an open of this shard is to have its writes committed, for another shard's open to read.
+        case 'C':
+        {
+            bytes::reader r(body.substr(1));
+            uint64_t open = 0;
+            if (!r.u64(open))
+            {
+                reply(false, {});
+                return;
+            }
+            flush_delivered(open, [reply]() { reply(true, {}); });
+            return;
+        }
+        // From shard 0: a break of the lease an open of this shard holds, for its client.
+        case 'K':
+        {
+            fs::lease_break b;
+            bytes::reader r(body.substr(1));
+            uint32_t epoch = 0;
+            if (!r.u64(b.open) || !r.bytes(b.key, 64) || !r.u32(b.from) || !r.u32(b.to) || !r.u32(epoch) ||
+                !r.flag(b.ack))
+            {
+                reply(false, {});
+                return;
+            }
+            b.epoch = static_cast<uint16_t>(epoch);
+            break_delivered(b);
             reply(true, {});
             return;
         }
@@ -353,13 +390,105 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             tell({"F" + token}, err_reply(s));
             return;
         }
+        // An open: admitted, its lease granted, and every lease it breaks told to its holder; what it changed of the
+        // key's leases is told every shard before the answer, so a write anywhere after it meets the new lease.
         case 'H':
         {
             uint64_t id = 0;
-            uint32_t uses = 0, shares = 0;
-            if (!r.bytes(bucket, 2048) || !r.u64(id) || !r.u32(uses) || !r.u32(shares))
+            uint32_t epoch = 0;
+            fs::open_ask ask;
+            if (!r.bytes(bucket, 2048) || !r.u64(id) || !r.u32(ask.uses) || !r.u32(ask.shares) ||
+                !r.bytes(ask.lease.key, 64) || !r.u32(ask.lease.want) || !r.u32(epoch) ||
+                !r.flag(ask.lease.level_only) || !r.flag(ask.overwrite) || !r.flag(ask.directory) ||
+                !r.flag(ask.may_wait))
                 break;
-            answer(err_reply(m_handles.admit(bucket, id, uses, shares)));
+            ask.lease.epoch = static_cast<uint16_t>(epoch);
+            fs::open_got got;
+            std::vector<fs::lease_break> breaks;
+            const auto before = m_handles.leases_of(bucket);
+            const fs::fs_err s = m_handles.admit(bucket, id, ask, now, got, breaks);
+            bytes::writer w;
+            w.u32(got.lease_state);
+            w.u32(got.epoch);
+            w.flag(got.breaking);
+            w.flag(!got.flush.empty());
+            std::string out = err_reply(s) + w.take();
+            breaks_sent(std::move(breaks));
+            const bool changed = m_handles.leases_of(bucket) != before;
+            // What other shards' opens wrote is committed first, so the open reads it.
+            flushes_sent(got.flush, [this, bucket, changed, answer, out = std::move(out)]()
+            {
+                if (!changed)
+                {
+                    answer(out);
+                    return;
+                }
+                state_told({bucket}, [answer, out]() { answer(out); });
+            });
+            return;
+        }
+        case 'k':
+        {
+            uint64_t id = 0;
+            std::string lease;
+            uint32_t state = 0;
+            if (!r.u64(id) || !r.bytes(lease, 64) || !r.u32(state))
+                break;
+            std::string key;
+            const fs::fs_err s = m_handles.ack(id, lease, state, key);
+            if (s != fs::fs_err::ok)
+            {
+                answer(err_reply(s));
+                return;
+            }
+            state_told({key}, [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            return;
+        }
+        // A folder about to be renamed: the handles cached under it broken first, an open under it refusing it.
+        case 'T':
+        {
+            if (!r.bytes(bucket, 2048))
+                break;
+            std::vector<fs::lease_break> breaks;
+            std::vector<std::string> changed;
+            const fs::fs_err s = m_handles.rename_under(bucket, now, breaks, changed);
+            breaks_sent(std::move(breaks));
+            state_told(changed, [answer, s]() { answer(err_reply(s)); });
+            return;
+        }
+        // A drive's commit, which its writer's own breaks went before.
+        case 'O':
+        {
+            bool begins = false;
+            if (!r.bytes(bucket, 2048) || !r.flag(begins))
+                break;
+            if (begins)
+                ++m_fs_own_puts[bucket];
+            else if (const auto it = m_fs_own_puts.find(bucket); it != m_fs_own_puts.end() && --it->second == 0)
+                m_fs_own_puts.erase(it);
+            answer(err_reply(fs::fs_err::ok));
+            return;
+        }
+        case 'Y':
+        {
+            std::string lease;
+            if (!r.bytes(bucket, 2048) || !r.bytes(lease, 64))
+                break;
+            // A change the key's owner saw, which is a drive's own commit.
+            if (lease.empty() && m_fs_own_puts.contains(bucket))
+            {
+                answer(err_reply(fs::fs_err::ok));
+                return;
+            }
+            std::vector<fs::lease_break> breaks = m_handles.written(bucket, lease, now);
+            const bool any = !breaks.empty();
+            breaks_sent(std::move(breaks));
+            if (!any)
+            {
+                answer(err_reply(fs::fs_err::ok));
+                return;
+            }
+            state_told({bucket}, [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         // What G, N and Z let go or move of an open's byte-range locks is told before the answer, as B's locks are.
@@ -368,7 +497,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint64_t id = 0;
             if (!r.u64(id))
                 break;
-            ranges_told(m_handles.release(id), [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told(m_handles.release(id), [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'N':
@@ -376,7 +505,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint64_t id = 0;
             if (!r.u64(id) || !r.bytes(bucket, 2048))
                 break;
-            ranges_told(m_handles.rename(id, bucket), [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told(m_handles.rename(id, bucket), [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'Z':
@@ -384,7 +513,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint32_t shard = 0, epoch = 0;
             if (!r.u32(shard) || !r.u32(epoch))
                 break;
-            ranges_told(m_handles.drop_shard(shard, epoch), [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told(m_handles.drop_shard(shard, epoch), [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'B':
@@ -408,7 +537,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
-            ranges_told({key}, [answer, s]() { answer(err_reply(s)); });
+            state_told({key}, [answer, s]() { answer(err_reply(s)); });
             return;
         }
         // A shard that starts: every key's locks, which it then checks its reads and writes against.
@@ -419,7 +548,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             size_t total = 0;
             for (const std::string& k : m_handles.locked_keys())
             {
-                enc.push_back(fs::encode_ranges(k, m_handles.ranges_of(k)));
+                enc.push_back(fs::encode_state(k, m_handles.ranges_of(k), m_handles.leases_of(k)));
                 total += enc.back().size() + 4;
                 if (total > dump_max)
                     break;
@@ -471,7 +600,32 @@ void storage_run::handle_op(std::string body, std::function<void(fs::fs_err)> cb
     });
 }
 
-void storage_run::ranges_told(const std::vector<std::string>& keys, std::function<void()> then)
+void storage_run::handle_call(std::string body, std::function<void(fs::fs_err, std::string_view)> cb)
+{
+    auto read = [cb](std::string_view answer)
+    {
+        if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err_last))
+            cb(fs::fs_err::busy, {});
+        else
+            cb(static_cast<fs::fs_err>(answer[0]), answer.substr(1));
+    };
+    if (m_store.shard() == 0)
+    {
+        lock_decide(std::move(body), [read](std::string answer) { read(answer); });
+        return;
+    }
+    m_node.fs_call(0, std::move(body), [read, cb](bool ok, std::string_view answer)
+    {
+        if (!ok)
+        {
+            cb(fs::fs_err::busy, {});
+            return;
+        }
+        read(answer);
+    });
+}
+
+void storage_run::state_told(const std::vector<std::string>& keys, std::function<void()> then)
 {
     if (keys.empty())
     {
@@ -479,7 +633,7 @@ void storage_run::ranges_told(const std::vector<std::string>& keys, std::functio
         return;
     }
     for (const std::string& k : keys)
-        ranges_apply(k, m_handles.ranges_of(k));
+        state_apply(k, m_handles.ranges_of(k), m_handles.leases_of(k));
     if (m_store.shards() <= 1)
     {
         then();
@@ -487,7 +641,8 @@ void storage_run::ranges_told(const std::vector<std::string>& keys, std::functio
     }
     auto left = std::make_shared<size_t>(keys.size());
     for (const std::string& k : keys)
-        m_node.fs_each("P" + fs::encode_ranges(k, m_handles.ranges_of(k)), [](uint32_t, bool, std::string_view) {},
+        m_node.fs_each("P" + fs::encode_state(k, m_handles.ranges_of(k), m_handles.leases_of(k)),
+                       [](uint32_t, bool, std::string_view) {},
                        [left, then]()
                        {
                            if (--*left == 0)
@@ -495,23 +650,24 @@ void storage_run::ranges_told(const std::vector<std::string>& keys, std::functio
                        });
 }
 
-void storage_run::ranges_apply(const std::string& key, std::vector<fs::range_lock> held)
+void storage_run::state_apply(const std::string& key, std::vector<fs::range_lock> held,
+                              std::vector<fs::lease_entry> leases)
 {
-    if (held.empty())
-        m_ranges.erase(key);
+    if (held.empty() && leases.empty())
+        m_key_state.erase(key);
     else
-        m_ranges[key] = std::move(held);
+        m_key_state[key] = {std::move(held), std::move(leases)};
     // The waiting locks are woken on the next turn, never inside the change: a handle let go mid-close tells one.
-    if (m_range_wake_due)
+    if (m_state_wake_due)
         return;
     std::weak_ptr<bool> alive = m_store.alive_token();
-    m_range_wake_due = m_io.after(std::chrono::nanoseconds(0), [this, alive](int64_t)
+    m_state_wake_due = m_io.after(std::chrono::nanoseconds(0), [this, alive](int64_t)
     {
         if (alive.expired() || !*alive.lock())
             return;
-        m_range_wake_due = false;
-        auto watchers = m_range_watchers;
-        std::erase_if(m_range_watchers, [](const auto& w) { return w.expired(); });
+        m_state_wake_due = false;
+        auto watchers = m_state_watchers;
+        std::erase_if(m_state_watchers, [](const auto& w) { return w.expired(); });
         for (const auto& w : watchers)
             if (const auto fn = w.lock())
                 (*fn)();
@@ -520,8 +676,138 @@ void storage_run::ranges_apply(const std::string& key, std::vector<fs::range_loc
 
 bool storage_run::ranges_blocked(const std::string& key, uint64_t id, uint64_t off, uint64_t len, bool write) const
 {
-    const auto it = m_ranges.find(key);
-    return it != m_ranges.end() && fs::range_blocked(it->second, id, off, len, write);
+    const auto it = m_key_state.find(key);
+    return it != m_key_state.end() && fs::range_blocked(it->second.ranges, id, off, len, write);
+}
+
+bool storage_run::leases_stale_on_write(const std::string& key, std::string_view mine) const
+{
+    const auto it = m_key_state.find(key);
+    return it != m_key_state.end() && fs::breaks_on_write(it->second.leases, mine);
+}
+
+void storage_run::breaks_sent(std::vector<fs::lease_break> breaks)
+{
+    for (fs::lease_break& b : breaks)
+    {
+        const uint32_t shard = static_cast<uint32_t>(b.open >> 48);
+        if (shard == m_store.shard())
+        {
+            break_delivered(b);
+            continue;
+        }
+        bytes::writer w;
+        w.u64(b.open);
+        w.bytes(b.key);
+        w.u32(b.from);
+        w.u32(b.to);
+        w.u32(b.epoch);
+        w.flag(b.ack);
+        // A shard that does not take it has lost the open, whose break then ends by its deadline.
+        m_node.fs_call(shard, "K" + w.take(), [](bool, std::string_view) {});
+    }
+}
+
+void storage_run::repin(const std::string& key, std::function<void()> then)
+{
+    std::vector<std::shared_ptr<std::function<void(std::function<void()>)>>> sinks;
+    for (auto [it, end] = m_pin_sinks.equal_range(key); it != end;)
+    {
+        if (auto s = it->second.lock())
+        {
+            sinks.push_back(std::move(s));
+            ++it;
+        }
+        else
+            it = m_pin_sinks.erase(it);
+    }
+    if (sinks.empty())
+    {
+        then();
+        return;
+    }
+    auto left = std::make_shared<size_t>(sinks.size());
+    for (const auto& s : sinks)
+        (*s)([left, then]()
+        {
+            if (--*left == 0)
+                then();
+        });
+}
+
+void storage_run::flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then)
+{
+    if (opens.empty())
+    {
+        then();
+        return;
+    }
+    auto left = std::make_shared<size_t>(opens.size());
+    const auto one = [left, then]()
+    {
+        if (--*left == 0)
+            then();
+    };
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    for (const uint64_t id : opens)
+    {
+        const uint32_t shard = static_cast<uint32_t>(id >> 48);
+        if (shard == m_store.shard())
+        {
+            flush_delivered(id, one);
+            continue;
+        }
+        bytes::writer w;
+        w.u64(id);
+        // A shard that does not answer has lost the open, whose writes are then as committed as they will be.
+        m_node.fs_call(shard, "C" + w.take(), [alive, one](bool, std::string_view)
+        {
+            if (!alive.expired() && *alive.lock())
+                one();
+        });
+    }
+}
+
+void storage_run::flush_delivered(uint64_t open, std::function<void()> done)
+{
+    const auto it = m_flush_sinks.find(open);
+    const auto sink = it == m_flush_sinks.end() ? nullptr : it->second.lock();
+    if (!sink || !*sink)
+    {
+        done();
+        return;
+    }
+    (*sink)(std::move(done));
+}
+
+void storage_run::break_delivered(const fs::lease_break& b)
+{
+    const auto it = m_break_sinks.find(b.open);
+    if (it == m_break_sinks.end())
+        return;
+    if (const auto sink = it->second.lock(); sink && *sink)
+        (*sink)(b);
+    else
+        m_break_sinks.erase(it);
+}
+
+void storage_run::fs_own_put(const std::string& key, bool begins, std::function<void()> then)
+{
+    bytes::writer w;
+    w.bytes(key);
+    w.flag(begins);
+    handle_op("O" + w.take(), [then](fs::fs_err) { then(); });
+}
+
+void storage_run::fs_touched(const std::string& bucket, const std::string& key)
+{
+    const std::string k = bucket + '\0' + key;
+    if (!leases_stale_on_write(k, {}))
+        return;
+    bytes::writer w;
+    w.bytes(k);
+    w.bytes({});
+    handle_op("Y" + w.take(), [](fs::fs_err) {});
 }
 
 void storage_run::lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb)

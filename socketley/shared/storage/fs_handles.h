@@ -1,9 +1,10 @@
 #pragma once
 // The opens a file protocol holds on each key, the share modes between them (MS-FSA 2.1.5.1.2) and their byte-range
-// locks (MS-FSA 2.1.5.7): a second open is refused when it would do what a first does not share, or a first does what
-// the second would not share, and a range is refused when another open's lock covers it. One table per storage
-// decides (shard 0's); every shard's opens are entered in it by id, and a shard that starts drops whatever it held
-// before.
+// locks (MS-FSA 2.1.5.7) and leases (MS-SMB2 3.3.5.9.8, MS-FSA 2.1.4.12): a second open is refused when it would do
+// what a first does not share, or a first does what the second would not share, a range is refused when another
+// open's lock covers it, and a lease another client caches the file with is broken before what it would hide is
+// done. One table per storage decides (shard 0's); every shard's opens are entered in it by id, and a shard that
+// starts drops whatever it held before.
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -42,24 +43,112 @@ struct range_req
 // exclusive lock, a write any lock but the writer's own exclusive one (MS-FSA 2.1.4.10).
 bool range_blocked(const std::vector<range_lock>& held, uint64_t id, uint64_t off, uint64_t len, bool write);
 
-// A key's locks as shard 0 tells every shard of them, and read back; false for bytes that are no such message.
-std::string encode_ranges(std::string_view key, const std::vector<range_lock>& held);
-bool decode_ranges(std::string_view in, std::string& key, std::vector<range_lock>& held);
+// What a lease lets a client cache, as SMB2_LEASE_* has it; an oplock is one of these too (level II R, exclusive RW,
+// batch RWH).
+inline constexpr uint32_t cache_read = 1, cache_handle = 2, cache_write = 4;
+// How long a break waits for its acknowledgment before it is taken as given (MS-SMB2 3.3.2.5, 35 s).
+inline constexpr int64_t break_wait_ms = 35'000;
+
+// A lease asked for with an open: whose (a client's GUID and its key, empty for none) and what it would cache.
+struct lease_req
+{
+    std::string key;
+    uint32_t    want{0};
+    // The client's epoch (SMB's v2 leases), which a new lease starts one past.
+    uint16_t    epoch{0};
+    // An oplock, whose levels are none, read, read-write and read-write-handle: a break takes handles with writes.
+    bool        level_only{false};
+};
+// A lease as every shard knows it: whose, and what it caches now.
+struct lease_entry
+{
+    std::string key;
+    uint32_t    state{0};
+    bool        level_only{false};
+    bool operator==(const lease_entry&) const = default;
+};
+// A break the holder's shard is to tell the client of, through the open `open` that holds the lease.
+struct lease_break
+{
+    uint64_t    open{0};
+    std::string key;
+    uint32_t    from{0};
+    uint32_t    to{0};
+    uint16_t    epoch{0};
+    bool        ack{false};
+};
+
+// What an open asks of the table beside its share modes, and what it is given.
+struct open_ask
+{
+    uint32_t  uses{0};
+    uint32_t  shares{0};
+    lease_req lease;
+    // It replaces the file's bytes (an overwrite or a supersede), which ends every other client's read cache.
+    bool      overwrite{false};
+    // A directory, which no lease is granted on.
+    bool      directory{false};
+    // It may wait for its breaks to be acknowledged; one that may not is admitted while they go on.
+    bool      may_wait{true};
+};
+struct open_got
+{
+    uint32_t lease_state{0};
+    uint16_t epoch{0};
+    bool     breaking{false};
+    // The opens of the key on other shards that may write, whose writes are to be committed before the open is
+    // answered, so it reads them (a shard's own opens share one staging).
+    std::vector<uint64_t> flush;
+    // There were some, as the answer to another shard says.
+    bool     flushed{false};
+    // The file's size and time as the open found it, once those writes were committed (`sized`).
+    bool     sized{false};
+    uint64_t size{0};
+    int64_t  mtime_ms{0};
+};
+
+// A key's locks and leases as shard 0 tells every shard of them, and read back; false for bytes that are no such
+// message.
+std::string encode_state(std::string_view key, const std::vector<range_lock>& held, const std::vector<lease_entry>& leases);
+bool decode_state(std::string_view in, std::string& key, std::vector<range_lock>& held, std::vector<lease_entry>& leases);
+// Whether a write through an open of lease `mine` must have another client's read or write cache broken.
+bool breaks_on_write(const std::vector<lease_entry>& leases, std::string_view mine);
 
 struct open_entry
 {
     uint64_t id{0};
     uint32_t uses{0};
     uint32_t shares{0};
+    // The lease it holds, empty for none.
+    std::string lease;
 };
 
 class handle_table
 {
 public:
     // Whether an open of `key` with `uses` and `shares` may be had beside the opens there are, entered as `id` when it
-    // may (fs_err::sharing when it may not). An open that reads, writes and deletes nothing is no party to share
-    // modes, either way.
+    // may (fs_err::sharing when it may not), leases left as they are. An open that reads, writes and deletes nothing is
+    // no party to share modes, either way.
     fs_err admit(std::string_view key, uint64_t id, uint32_t uses, uint32_t shares);
+    // The same, with a lease asked for and the leases of other clients broken first: fs_err::breaking while a break
+    // that must be acknowledged is under way (the open is not entered, and asks again), `breaks` what to tell.
+    fs_err admit(std::string_view key, uint64_t id, const open_ask& ask, int64_t now_ms, open_got& got,
+                 std::vector<lease_break>& breaks);
+    // The client acknowledged a break of its lease `lease`, held by open `id`, caching `state` now; stale for a lease
+    // not being broken, not_supported for a state the break did not leave it.
+    fs_err ack(uint64_t id, std::string_view lease, uint32_t state, std::string& key);
+    // A write, a size change, a byte-range lock or a removal of `key` through lease `mine` (empty for none, or
+    // another protocol): every other lease and a level II oplock, its own too, is broken to none, nothing waiting
+    // for an acknowledgment.
+    std::vector<lease_break> written(std::string_view key, std::string_view mine, int64_t now_ms);
+    // The breaks no client acknowledged within break_wait_ms, taken as given; the keys they were of.
+    std::vector<std::string> expire(int64_t now_ms);
+    // A folder `prefix` (its key with the slash) is to be renamed: every lease under it caching handles is broken
+    // first (MS-SMB2 3.3.1.4), fs_err::breaking while that is acknowledged, then fs_err::access if an open that
+    // reads, writes or deletes is still under it, which no folder is renamed over (MS-FSA 2.1.5.14.11's NTFS note);
+    // `changed` the keys whose leases it broke.
+    fs_err rename_under(std::string_view prefix, int64_t now_ms, std::vector<lease_break>& breaks,
+                        std::vector<std::string>& changed);
     // Each of these gives back the keys whose locks it changed, which every shard is then told.
     std::vector<std::string> release(uint64_t id);
     // The open `id` now names `key`, a rename it made, and its locks go with it.
@@ -75,10 +164,17 @@ public:
     // before it given up.
     fs_err unlock(uint64_t id, const std::vector<range_req>& ranges, std::string& key);
 
+    // Whether handle caching (H, a batch oplock) is granted; off, the most granted is RW (MS-SMB2 lets a server grant
+    // less than asked). A client that caches its handles closes them late and behind its back, so a folder renamed
+    // over such a file, or another open reading it, finds its bytes not yet committed (the Linux client's deferred
+    // close); it is off until a rename carries open files along.
+    void grant_handles(bool on) { m_grant_handles = on; }
+
     size_t size() const { return m_keys.size(); }
     std::vector<open_entry> opens_of(std::string_view key) const;
     const std::vector<range_lock>& ranges_of(std::string_view key) const;
-    // Every key that has locks, for a shard that starts and must hear all of them.
+    std::vector<lease_entry> leases_of(std::string_view key) const;
+    // Every key that has locks or leases, for a shard that starts and must hear all of them.
     std::vector<std::string> locked_keys() const;
 
 private:
@@ -88,6 +184,26 @@ private:
     std::unordered_map<std::string, std::vector<open_entry>> m_opens;
     std::unordered_map<uint64_t, std::string> m_keys;
     std::unordered_map<std::string, std::vector<range_lock>> m_ranges;
+    struct lease
+    {
+        std::string key;
+        uint32_t    state{0};
+        uint16_t    epoch{0};
+        bool        level_only{false};
+        bool        breaking{false};
+        uint32_t    breaking_to{0};
+        int64_t     deadline_ms{0};
+        // An open that holds it, through which a break is told.
+        uint64_t    holder{0};
+    };
+    // A break of `l` to `to`: told, and waited for when it takes caching of writes or handles away.
+    void break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<lease_break>& breaks);
+    // The lease `lease` of `key` given up by open `id`, gone with its last holder.
+    bool let_go_lease(const std::string& key, std::string_view lease, uint64_t id);
+    std::unordered_map<std::string, std::vector<lease>> m_leases;
+    bool m_grant_handles{false};
+    // The file each lease key is held on, which no other file may be leased under (MS-SMB2 3.3.5.9.8).
+    std::unordered_map<std::string, std::string> m_lease_files;
 };
 
 }   // namespace socketley::fs

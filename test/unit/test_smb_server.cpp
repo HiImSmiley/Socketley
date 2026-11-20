@@ -310,6 +310,85 @@ struct client
         return h.status;
     }
 
+    // A CREATE asking for an oplock, or with `lease_key` set for a lease of `lease_state` (a v1 RqLs); its header
+    // in `h`, the body back.
+    std::string create_leased(const std::string& name, uint32_t disposition, header& h, uint8_t oplock,
+                              const std::string& lease_key = {}, uint32_t lease_state = 0, uint32_t access = 0x0012019f)
+    {
+        const std::string n = u16(name);
+        std::string ctx;
+        if (!lease_key.empty())
+        {
+            p32(ctx, 0);
+            p16(ctx, 16);
+            p16(ctx, 4);
+            p16(ctx, 0);
+            p16(ctx, 24);
+            p32(ctx, 32);
+            ctx += "RqLs";
+            ctx += std::string(4, '\0');
+            ctx += lease_key;
+            p32(ctx, lease_state);
+            p32(ctx, 0);
+            p64(ctx, 0);
+        }
+        std::string b;
+        p16(b, 57);
+        b += '\0';
+        b += static_cast<char>(lease_key.empty() ? oplock : oplock_lease);
+        p32(b, 2);
+        p64(b, 0);
+        p64(b, 0);
+        p32(b, access);
+        p32(b, 0);
+        p32(b, 7);
+        p32(b, disposition);
+        p32(b, 0);
+        p16(b, 64 + 56);
+        p16(b, static_cast<uint16_t>(n.size()));
+        std::string tail = n;
+        while ((56 + tail.size()) % 8)
+            tail += '\0';
+        p32(b, ctx.empty() ? 0 : static_cast<uint32_t>(64 + 56 + tail.size()));
+        p32(b, static_cast<uint32_t>(ctx.size()));
+        return send(cmd::create, b + tail + ctx, h);
+    }
+    // The lease state a CREATE answer's RqLs grants, or ~0 for none.
+    static uint32_t lease_of(std::string_view body)
+    {
+        const uint32_t off = g32(body, 80), len = g32(body, 84);
+        if (!off || len < 16 + 8 + 32)
+            return ~0u;
+        const std::string_view c = body.substr(off - header_size, len);
+        return g32(c, 24 + 16);
+    }
+    // An OPLOCK_BREAK acknowledgment of a lease (36 bytes) or an oplock (24 bytes).
+    uint32_t ack_lease(const std::string& key, uint32_t state)
+    {
+        std::string b;
+        p16(b, 36);
+        p16(b, 0);
+        p32(b, 0);
+        b += key;
+        p32(b, state);
+        p64(b, 0);
+        header h;
+        send(cmd::oplock_break, b, h);
+        return h.status;
+    }
+    uint32_t ack_oplock(const file_id& id, uint8_t level)
+    {
+        std::string b;
+        p16(b, 24);
+        b += static_cast<char>(level);
+        b += '\0';
+        p32(b, 0);
+        b += id_bytes(id);
+        header h;
+        send(cmd::oplock_break, b, h);
+        return h.status;
+    }
+
     static std::string id_bytes(const file_id& id)
     {
         std::string s;
@@ -867,7 +946,7 @@ TEST_CASE("two connections on one file: share modes kept, a delete under a reade
     CHECK(a.close(ra) == status::success);
 }
 
-TEST_CASE("a folder's rename takes everything under it, and is refused onto a folder that is there")
+TEST_CASE("a folder's rename takes everything under it, and is refused onto a folder that is there or over an open")
 {
     client c;
     c.negotiate({dialect_311});
@@ -878,6 +957,16 @@ TEST_CASE("a folder's rename takes everything under it, and is refused onto a fo
     file_id d;
     REQUIRE(c.create("docs", disp_open, opt_directory, d, 0x00110080) == status::success);
     CHECK(c.rename(d, "taken", false) == status::object_name_collision);
+    // Another client has a file under it open: no rename over it, as Windows refuses one; once it closes, there is.
+    client other(&c.store);
+    other.negotiate({dialect_311});
+    REQUIRE(other.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(other.connect("files") == status::success);
+    file_id held;
+    REQUIRE(other.create("docs\\a.txt", disp_open, 0, held, 0x00120089) == status::success);
+    CHECK(c.rename(d, "archiv", false) == status::access_denied);
+    CHECK(c.store.objects.contains("docs/a.txt"));
+    REQUIRE(other.close(held) == status::success);
     REQUIRE(c.rename(d, "archiv", false) == status::success);
     CHECK(c.close(d) == status::success);
     CHECK(c.store.objects["archiv/a.txt"] == "aaa");
@@ -1030,4 +1119,118 @@ TEST_CASE("two opens of one file read each other's writes before either is commi
     for (const file_id& f : {x, y, z})
         CHECK(a.close(f) == status::success);
     CHECK(a.store.objects["w.bin"] == "z");
+}
+
+TEST_CASE("leases and oplocks: granted, broken for another client, the other's CREATE waits for the acknowledgment")
+{
+    client a;
+    client b(&a.store);
+    for (client* c : {&a, &b})
+    {
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    const std::string key1(16, '\x11'), key2(16, '\x22');
+    constexpr uint32_t R = 1, H = 2, W = 4;
+    header h;
+    // Alone, a client is granted the whole lease it asks for.
+    std::string body = a.create_leased("readme.txt", disp_open, h, 0, key1, R | H | W);
+    REQUIRE(h.status == status::success);
+    CHECK(static_cast<uint8_t>(body[2]) == oplock_lease);
+    CHECK(client::lease_of(body) == (R | H | W));
+    const file_id fa{g64(body, 64), g64(body, 72)};
+    // A lease key is one file's (MS-SMB2 3.3.5.9.8).
+    a.create_leased("docs\\a.txt", disp_open, h, 0, key1, R);
+    CHECK(h.status == status::invalid_parameter);
+
+    // Another client's open: a's lease loses W, with an acknowledgment asked, and b waits for it.
+    a.sent.clear();
+    body = b.create_leased("readme.txt", disp_open, h, 0, key2, R | H);
+    REQUIRE(h.status == status::pending);
+    const uint64_t waited = h.async_id;
+    a.store.wake();
+    REQUIRE(a.sent.size() == 1);
+    header bh;
+    REQUIRE(parse_header(a.sent[0].substr(4), bh));
+    CHECK(bh.command == static_cast<uint16_t>(cmd::oplock_break));
+    CHECK(bh.message_id == ~uint64_t{0});
+    CHECK(bh.session_id == 0);
+    CHECK(bh.tree_id == 0);
+    const std::string nb = a.sent[0].substr(4 + header_size);
+    CHECK(g16(nb, 0) == 44);
+    CHECK(g32(nb, 4) == lease_break_ack_required);
+    CHECK(nb.substr(8, 16) == key1);
+    CHECK(g32(nb, 24) == (R | H | W));
+    CHECK(g32(nb, 28) == (R | H));
+    // An acknowledgment of more than the break leaves is refused; the right one is had, and b's open goes on.
+    CHECK(a.ack_lease(key1, R | H | W) == status::request_not_accepted);
+    b.sent.clear();
+    REQUIRE(a.ack_lease(key1, R | H) == status::success);
+    CHECK(a.ack_lease(key1, R | H) == status::unsuccessful);
+    a.store.wake();
+    REQUIRE(b.sent.size() == 1);
+    REQUIRE(parse_header(b.sent[0].substr(4), bh));
+    CHECK(bh.status == status::success);
+    CHECK(bh.async_id == waited);
+    const std::string fbody = b.sent[0].substr(4 + header_size);
+    CHECK(client::lease_of(fbody) == (R | H));
+    const file_id fb{g64(fbody, 64), g64(fbody, 72)};
+
+    // A write through b breaks a's lease to none (MS-FSA 2.1.4.12, MS-SMB2 3.3.1.4), nothing waiting for it.
+    a.sent.clear();
+    REQUIRE(b.write(fb, 0, "b writes") == status::success);
+    a.store.wake();
+    REQUIRE(a.sent.size() == 1);
+    CHECK(g32(a.sent[0].substr(4 + header_size), 28) == 0);
+    CHECK(a.ack_lease(key1, 0) == status::success);
+    CHECK(a.close(fa) == status::success);
+    CHECK(b.close(fb) == status::success);
+
+    // A batch oplock, another client's open: broken to level II, the open waiting for the acknowledgment.
+    body = a.create_leased("docs\\a.txt", disp_open, h, oplock_batch);
+    REQUIRE(h.status == status::success);
+    CHECK(static_cast<uint8_t>(body[2]) == oplock_batch);
+    const file_id oa{g64(body, 64), g64(body, 72)};
+    a.sent.clear();
+    b.create_leased("docs\\a.txt", disp_open, h, oplock_none);
+    REQUIRE(h.status == status::pending);
+    a.store.wake();
+    REQUIRE(a.sent.size() == 1);
+    REQUIRE(parse_header(a.sent[0].substr(4), bh));
+    CHECK(bh.session_id == a.session);
+    CHECK(bh.tree_id == 0);
+    const std::string ob = a.sent[0].substr(4 + header_size);
+    CHECK(g16(ob, 0) == 24);
+    CHECK(static_cast<uint8_t>(ob[2]) == oplock_level2);
+    CHECK(g64(ob, 8) == oa.persistent);
+    // A batch oplock may not be acknowledged as a lease, nor as batch (MS-SMB2 3.3.5.22.1).
+    b.sent.clear();
+    REQUIRE(a.ack_oplock(oa, oplock_level2) == status::success);
+    CHECK(a.ack_oplock(oa, oplock_level2) == status::invalid_device_state);
+    a.store.wake();
+    REQUIRE(b.sent.size() == 1);
+    REQUIRE(parse_header(b.sent[0].substr(4), bh));
+    CHECK(bh.status == status::success);
+    CHECK(a.close(oa) == status::success);
+
+    // A holder that goes while its break is under way: its lease goes with it, and the CREATE that waited goes on.
+    body = a.create_leased("readme.txt", disp_open, h, 0, key1, R | H | W);
+    REQUIRE(h.status == status::success);
+    CHECK(client::lease_of(body) == (R | H | W));
+    client c(&a.store);
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    c.create_leased("readme.txt", disp_open, h, oplock_none);
+    REQUIRE(h.status == status::pending);
+    a.store.wake();
+    c.sent.clear();
+    a.conn->closing();
+    a.conn.reset();
+    a.store.wake();
+    REQUIRE(c.sent.size() == 1);
+    REQUIRE(parse_header(c.sent[0].substr(4), bh));
+    CHECK(bh.status == status::success);
+    CHECK(a.store.handles->leases_of("readme.txt").empty());
 }
