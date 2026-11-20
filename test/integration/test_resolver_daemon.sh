@@ -9,6 +9,7 @@
 #                questions as from the mailbox
 #   DANE         the AD bit comes across the mailbox: a TLSA record of a zone the lab signed is believed (a certificate
 #                it names taken over TLS, one it does not name refused with 4.7.5), and one of an unsigned zone is not
+#   http()       a script's socketley.http() finds a name only rs knows through the same mailbox
 #   forwarder    a forwarder that refuses at once and one that never answers: SERVFAIL with Extended DNS Error 22,
 #                within the question's ten seconds, and the runtime answers the next question at once
 #   checked      daemon.resolver naming no runtime, or a dns runtime that resolves nothing, is said at start, and
@@ -41,7 +42,7 @@ for a in 127.0.0.4 127.0.0.97; do ip addr add "$a/32" dev lo 2>/dev/null; done
 daemon_isolate resolver_daemon
 T="$SOCKETLEY_TMPD"
 SINK=2525 P=2526
-RS="rs fwdgone fwdsilent t"
+RS="rs fwdgone fwdsilent t fetch"
 PIDS=()
 cleanup() {
     for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
@@ -119,6 +120,28 @@ sleep 1.5
 logf=$(find "$HOME" -path '*rs.resolver/querylog-0/*' -name '*.log' | head -1)
 expect "rs's log has the TLSA question, asked through the mailbox" \
     "$(grep -a -c "client=unix proto=unix q=_$SINK._tcp.mx.dane.example.lab. t=52" "$logf" 2>/dev/null)" 1
+
+# ── socketley.http() through the mailbox ────────────────────────────────────
+HP=2527
+python3 -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Length", "7"); self.end_headers(); self.wfile.write(b"MAILBOX")
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.4", int(sys.argv[1])), H).serve_forever()' "$HP" >/dev/null 2>&1 &
+PIDS+=($!)
+ready_tcp 127.0.0.4 "$HP" || bad "the origin listens" "-"
+cat > "$T/fetch.lua" <<EOF
+function on_start()
+    local r = socketley.http({ url = "http://mx.dane.example.lab:$HP/", timeout_ms = 3000 })
+    socketley.log("FETCH ok=" .. tostring(r.ok) .. " body=" .. tostring(r.body) .. " err=" .. tostring(r.error))
+end
+EOF
+"$BIN" create server fetch -p 2528 --lua "$T/fetch.lua" -s >/dev/null 2>&1
+for _ in $(seq 1 100); do grep -q "FETCH ok=" "$SOCKETLEY_DLOG" 2>/dev/null && break; sleep 0.1; done
+has "socketley.http() finds a name through the mailbox, resolv.conf naming nobody" \
+    "$(grep -oE 'FETCH ok=.*' "$SOCKETLEY_DLOG" 2>/dev/null | tail -1)" "ok=true body=MAILBOX"
 
 # ── a forwarder that is gone ────────────────────────────────────────────────
 python3 - >/dev/null 2>&1 <<'PY' &

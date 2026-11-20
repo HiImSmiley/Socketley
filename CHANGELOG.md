@@ -76,6 +76,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - A client's reconnect, a server's upstream, a proxy's and a cache's names keep an address as long as its records
   live (a second to an hour) instead of thirty seconds, and at most eight threads of a worker wait on the system's
   resolver at once, where each name it could not answer had a thread of its own.
+- `socketley.http()` asks the loop's resolver, and `daemon.resolver`'s when the daemon names one, instead of
+  getaddrinfo on a thread; an address is kept as long as its records live, `SOCKETLEY_DNS_CACHE_MS` the most.
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.

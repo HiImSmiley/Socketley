@@ -24,6 +24,8 @@
 #                    above is the cache and not something else
 #   invalidation     an address that stops accepting is dropped, so the next
 #                    call resolves again rather than waiting out the lifetime
+#   its record       a record that lives a second is asked for again once it
+#                    lapses, the lifetime a ceiling and not the time kept
 #
 # The third is the one worth having.  A cache that only ever adds follows an
 # endpoint nowhere, and this daemon's client and server each decided the same
@@ -83,7 +85,7 @@ def dns():
         if len(pkt) < 12:
             continue
         tid = pkt[0:2]
-        _, off = qname_of(pkt, 12)
+        name, off = qname_of(pkt, 12)
         qtype, _ = struct.unpack("!HH", pkt[off:off+4])
         off += 4
         with lock:
@@ -92,7 +94,9 @@ def dns():
         question = pkt[12:off]
         if qtype == 1:
             hdr = tid + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
-            ans = struct.pack("!HHHIH", 0xC00C, 1, 1, 30, 4) + socket.inet_aton("127.0.0.1")
+            # brief.test's record lives a second, every other name's thirty.
+            ttl = 1 if name.startswith(b"brief") else 30
+            ans = struct.pack("!HHHIH", 0xC00C, 1, 1, ttl, 4) + socket.inet_aton("127.0.0.1")
             s.sendto(hdr + question + ans, peer)
         else:
             s.sendto(tid + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0) + question, peer)
@@ -311,6 +315,36 @@ if [ "$QD" -gt "$QB" ]; then ok
 else bad "an address that refused is dropped and asked again" \
          "queries stayed at $QD after the endpoint went away and came back" \
          "a cache that only adds would hold a dead address for the whole lifetime"; fi
+
+# ── a record that lives a second ────────────────────────────────────────────
+#
+# The address is kept as long as its record says, not the whole lifetime: eight
+# calls 400 ms apart span about three seconds, so a record of one second lapses
+# and is asked for again, and between lapses it is still kept.
+cat > "$WORK/brief.lua" <<LUAEOF
+function on_start()
+    socketley.set_interval(400, function()
+        socketley.http({ url = "http://brief.test:$PORT/x", timeout_ms = 1200 })
+    end)
+end
+LUAEOF
+
+start_daemon 60000
+R0=$(requests)
+"$BIN" create server briefer -p $((PORT+3)) --lua "$WORK/brief.lua" >/dev/null 2>&1
+"$BIN" start briefer >/dev/null 2>&1
+wait_requests 1 || bad "the briefer made its first call" "none arrived in 20s"
+QE=$(queries)
+wait_requests 8 || bad "the briefer made eight calls" "$(( $(requests) - R0 )) arrived in 20s"
+QF=$(queries)
+"$BIN" stop briefer >/dev/null 2>&1; "$BIN" remove briefer >/dev/null 2>&1
+stop_daemon
+
+echo "  a record of one second: queries after the first call=$QE after the eighth=$QF"
+# A resolve is an A and an AAAA question; every one of the seven calls asking would be fourteen.
+if [ $((QF - QE)) -ge 2 ] && [ $((QF - QE)) -lt 14 ]; then ok
+else bad "a record of one second is asked for again once it lapses, and kept until then" \
+         "$((QF - QE)) queries over seven calls after the first"; fi
 
 touch "$WORK/http.stop"
 kill "$FXPID" 2>/dev/null

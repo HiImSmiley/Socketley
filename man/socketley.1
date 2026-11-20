@@ -27617,9 +27617,10 @@ is shared, point this at a directory of your own. The file is created 0600 and
 removed when the editor exits.
 .TP
 .B SOCKETLEY_DNS_CACHE_MS
-Sets how long, in milliseconds,
+Sets how long at most, in milliseconds,
 .B socketley.http()
-reuses a resolved address before it asks the resolver again.
+reuses a resolved address before it asks the resolver again; an answer whose
+records live shorter is kept as long as they do.
 Default:
 .BR 60000 .
 .B 0
@@ -27640,7 +27641,10 @@ bounded by something. A client and a server re-resolve at most once per second
 of reconnect backoff, a proxy once per thirty-second sweep, and the rest once
 at start. Without the cache,
 .B socketley.http()
-would resolve on every call. It resolves on a thread of its own and gives up at
+would resolve on every call. It asks the loop's own resolver (the mailbox of
+.B daemon.resolver
+when the daemon names one), and a name that resolver cannot say goes to the
+system's on a thread, as a client's reconnect does; either way it gives up at
 the call's deadline. A resolver that does not answer therefore costs a call its
 timeout, rather than costing the loop every retry the resolver makes.
 .TP

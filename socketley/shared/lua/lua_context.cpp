@@ -16,7 +16,7 @@
 #endif
 #include "../crypto/tls_context.h"
 #include <strings.h>
-#include "../net/resolve_cache.h"
+#include "../net/async_resolver.h"
 #include "../http/http_framing.h"
 #include "../loop/coarse_clock.h"
 #include "../loop/line_framing.h"
@@ -1279,86 +1279,47 @@ void lua_context::update_self_state(const char* state_str)
 
 using http_clock = std::chrono::steady_clock;
 
-// The first address of host:port, asked on a thread of its own and waited for until `deadline`: getaddrinfo() has no
-// bound of its own, and a resolver that does not answer held the loop through its every retry. The thread finishes on
-// its own when the wait gave up, into state it shares, so nothing is left pointing at this frame.
-static bool resolve_within(const std::string& host, const char* port, http_clock::time_point deadline,
-                           socketley::resolve_cache::entry& out, std::string& why)
+// The names socketley.http() asked for: one Lua VM runs on one thread, so one per VM, as the loop's resolver is.
+static socketley::async_resolver& http_names()
 {
-    struct state
+    thread_local socketley::async_resolver names;
+    return names;
+}
+
+// The first address of `host` with `port` written into it, asked of the loop's resolver (daemon.resolver's mailbox
+// when the daemon names one) and waited for until `deadline`; a name it cannot say about goes to the system's resolver
+// on one of async_resolver's eight threads, which a call that gave up leaves to finish on its own. Kept as its records
+// say, at most `most`; `reuse` false asks again on every call.
+static bool resolve_within(const std::string& host, uint16_t port, http_clock::time_point deadline, bool reuse,
+                           std::chrono::seconds most, socketley::endpoint& out, std::string& why)
+{
+    socketley::async_resolver& names = http_names();
+    if (!reuse)
+        names.forget(host);
+    std::vector<socketley::endpoint> got;
+    auto st = names.lookup(host, AF_UNSPEC, got, most, most);
+    while (st == socketley::async_resolver::state::pending)
     {
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done{false};
-        int rc{EAI_FAIL};
-        socketley::resolve_cache::entry peer{};
-        bool fits{true};
-    };
-    // Threads left behind by lookups that were given up on, capped so a script calling a dead resolver in a loop
-    // cannot pile them up.
-    static std::atomic<int> outstanding{0};
-    if (outstanding.fetch_add(1, std::memory_order_relaxed) >= 8)
-    {
-        outstanding.fetch_sub(1, std::memory_order_relaxed);
-        why = "DNS resolution failed for: " + host + " (eight lookups already waiting on the resolver)";
-        return false;
+        if (http_clock::now() >= deadline)
+        {
+            why = "DNS resolution for " + host + " took longer than the request's deadline";
+            return false;
+        }
+        ::usleep(200);
+        st = names.lookup(host, AF_UNSPEC, got, most, most);
     }
-    auto st = std::make_shared<state>();
-    try
-    {
-        std::thread([st, host, port = std::string(port)] {
-            struct addrinfo hints{}, *addrs = nullptr;
-            hints.ai_family   = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            const int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &addrs);
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->rc = rc == 0 && !addrs ? EAI_FAIL : rc;
-            // The first entry, its length checked before the copy, since it decides how much is written.
-            if (rc == 0 && addrs)
-            {
-                st->fits = addrs->ai_addrlen <= sizeof(st->peer.addr);
-                if (st->fits)
-                {
-                    std::memcpy(&st->peer.addr, addrs->ai_addr, addrs->ai_addrlen);
-                    st->peer.len    = addrs->ai_addrlen;
-                    st->peer.family = addrs->ai_family;
-                }
-            }
-            if (addrs)
-                freeaddrinfo(addrs);
-            st->done = true;
-            st->cv.notify_one();
-            outstanding.fetch_sub(1, std::memory_order_relaxed);
-        }).detach();
-    }
-    catch (const std::system_error&)
-    {
-        outstanding.fetch_sub(1, std::memory_order_relaxed);
-        why = "DNS resolution failed for: " + host + " (no thread to ask on)";
-        return false;
-    }
-    std::unique_lock<std::mutex> lk(st->mu);
-    if (!st->cv.wait_until(lk, deadline, [&] { return st->done; }))
-    {
-        why = "DNS resolution for " + host + " took longer than the request's deadline";
-        return false;
-    }
-    if (st->rc != 0)
+    if (st != socketley::async_resolver::state::ready || got.empty())
     {
         why = "DNS resolution failed for: " + host;
         return false;
     }
-    if (!st->fits)
-    {
-        why = "DNS returned an address too large for: " + host;
-        return false;
-    }
-    out = st->peer;
+    out = got.front();
+    socketley::async_resolver::set_port(out, port);
     return true;
 }
 
-
-// How long a resolved address is reused before asking again.  A ceiling and
+// How long a resolved address is reused at most before asking again, a record
+// with a shorter time to live kept that long.  A ceiling and
 // not a promise: a connect that fails drops the entry at once, so this only
 // decides how long an endpoint that moved WITHOUT refusing stays wrong -- the
 // case where something else answers on the old address.  libcurl's own DNS
@@ -1565,43 +1526,23 @@ sol::table lua_http_blocking(sol::state& lua, const sol::table& opts)
         host_header = (host.find(':') != std::string::npos) ? "[" + host + "]" : host;
     }
 
-    char port_buf[8];
-    auto port_res = std::to_chars(port_buf, port_buf + sizeof(port_buf), port);
-    *port_res.ptr = '\0';
-
-    // Resolved once per host:port and then reused, because this call used to
-    // ask on every request -- the one resolver in this tree with no bound at
-    // all, on the thread the event loop runs on, and the note above this
-    // function admits neither the deadline nor the callback budget reaches it.
-    //
-    // thread_local rather than a file-scope object: nothing here takes a lock,
-    // and a cache two threads could reach would be a race rather than a
-    // saving.  One Lua VM runs on one thread, so this is one cache per VM.
-    thread_local socketley::resolve_cache dns_cache(http_resolve_lifetime());
+    // Resolved once per host and then reused, because this call used to ask on every request on the loop's thread.
     const bool reuse = http_resolve_lifetime().count() > 0;
-
-    std::string dns_key;
-    dns_key.reserve(host.size() + 8);
-    dns_key.append(host);
-    dns_key.push_back(':');
-    dns_key.append(port_buf);
-
-    socketley::resolve_cache::entry peer;
-    if (!reuse || !dns_cache.get(dns_key, peer))
+    const auto most = std::chrono::seconds(std::max<int64_t>(
+        1, std::chrono::ceil<std::chrono::seconds>(http_resolve_lifetime()).count()));
+    socketley::endpoint peer;
     {
         std::string why;
-        if (!resolve_within(host, port_buf, deadline, peer, why)) {
+        if (!resolve_within(host, static_cast<uint16_t>(port), deadline, reuse, most, peer, why)) {
             result["error"] = why;
             return result;
         }
-        if (reuse)
-            dns_cache.put(dns_key, peer);
     }
 
     // Non-blocking socket plus poll() and not SO_SNDTIMEO, which does not
     // bound connect() on Linux at all, and the socket stays non-blocking so
     // every later wait goes through the same deadline.
-    int sock = ::socket(peer.family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int sock = ::socket(peer.addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (sock < 0) { result["error"] = "socket() failed"; return result; }
 
     if (::connect(sock, reinterpret_cast<const sockaddr*>(&peer.addr), peer.len) != 0)
@@ -1610,7 +1551,7 @@ sol::table lua_http_blocking(sol::state& lua, const sol::table& opts)
         {
             // An address that will not take a connection is not one to keep,
             // so the next call asks again instead of waiting out the lifetime.
-            dns_cache.drop(dns_key);
+            http_names().forget(host);
             ::close(sock);
             result["error"] = std::string("connect() failed: ") + std::strerror(errno);
             return result;
@@ -1631,7 +1572,7 @@ sol::table lua_http_blocking(sol::state& lua, const sol::table& opts)
         {
             // Including the timeout: a cached address that stopped answering
             // is exactly the endpoint that moved, which is what this drops for.
-            dns_cache.drop(dns_key);
+            http_names().forget(host);
             ::close(sock);
             result["error"] = (ready == 0)
                 ? std::string("connect timed out after ") + std::to_string(timeout_ms) + "ms"
