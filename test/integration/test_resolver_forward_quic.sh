@@ -126,7 +126,8 @@ has "quic:// without the certificate's name is refused" "$out" "needs the name i
 
 # Our own upstream: a resolver answering DoQ on 127.0.0.2:853, and DoH behind its entrance on 8443 over HTTP/3.
 "$BIN" create proxy up-proxy -p 8443 --tls --cert "$T/s.pem" --key "$T/s.key" -s >/dev/null 2>&1
-"$BIN" create dns up -p 53 --bind 127.0.0.2 --zone up.lab --publish 127.0.0.1 --proxy-port 8443 --recursion local \
+# rs asks it from 127.0.0.2, the address this test gives lo, which local does not take for this machine: named.
+"$BIN" create dns up -p 53 --bind 127.0.0.2 --zone up.lab --publish 127.0.0.1 --proxy-port 8443 --recursion local,127.0.0.2/32 \
     --doq 853 --tls --cert "$T/s.pem" --key "$T/s.key" --doh 8054 --domain doh --rrl 0 -s >/dev/null 2>&1
 lab_wait 127.0.0.2 853 udp || { echo "  FATAL: up's DoQ never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
 route=""

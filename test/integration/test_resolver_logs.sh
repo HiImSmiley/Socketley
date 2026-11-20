@@ -78,7 +78,8 @@ today=$(( $(date -u +%s) / 86400 * 86400000 ))
 day=86400000
 
 # ── --logs, the default ─────────────────────────────────────────────────────
-"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --blocklist "$T/ads.txt" --rate-limit 3 -s >/dev/null 2>&1
+# 127.0.0.7, the second client below, is named: local is 127.0.0.1 and ::1 alone.
+"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local,127.0.0.7/32 --blocklist "$T/ads.txt" --rate-limit 3 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: rs never bound"; exit 2; }
 sleep 1.5
 D=$(find "$HOME" -type d -path "*dns/rs.resolver/querylog-0" | head -1)

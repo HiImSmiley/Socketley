@@ -15916,11 +15916,16 @@ prints.
 .BI \-\-recursion " list"
 Makes the runtime a resolver for these clients, comma\-separated:
 .B local
-(this machine),
+(this machine: 127.0.0.1, ::1 and its unix sockets, not the rest of 127/8,
+from which a tunnel hands on its visitors; name such an address to answer it),
 .B lan
 (this machine and its private networks: 10/8, 172.16/12, 192.168/16,
 100.64/10, fc00::/7 and the link\-local blocks), and addresses or blocks such
-as 192.168.1.0/24. A block wider than /8 (IPv4) or /16 (IPv6), and every
+as 192.168.1.0/24. A policy view's
+.B local
+and
+.B lan
+mean the same. A block wider than /8 (IPv4) or /16 (IPv6), and every
 address at once, is refused: a resolver anyone may ask answers forged sources
 too and is a weapon against others. Everyone else is answered as without the
 flag. Read at start.

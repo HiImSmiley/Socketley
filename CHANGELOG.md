@@ -359,7 +359,10 @@ what they refuse needs a change:
   DS in a signed zone taken as insecure, and served, where it is bogus.
   An answer too large for a UDP reply is truncated (TC) however large it is,
   where one past 4096 bytes was an empty NOERROR, and it is kept: each such
-  question was resolved upstream again.
+  question was resolved upstream again. `--recursion local` and a policy
+  view's `local` mean 127.0.0.1 and ::1, not the rest of 127/8, from which a
+  tunnel hands on its visitors from the internet: they were answered as this
+  machine.
 
 ### Fixed
 

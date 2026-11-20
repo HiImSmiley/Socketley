@@ -116,9 +116,11 @@ bool recursion_access::admits(const sockaddr_storage& peer) const
     // A unix socket's peer is a process of this machine, which only this user's may reach.
     if (peer.ss_family == AF_UNIX)
         return local || lan;
-    if (local && is_loopback(peer))
+    // This machine is 127.0.0.1 and ::1: the rest of 127/8 is where a tunnel hands on its visitors, strangers from
+    // anywhere, and neither local nor lan says to answer them.
+    if (local && is_entrance_hop(peer))
         return true;
-    if (lan)
+    if (lan && !(is_loopback(peer) && !is_entrance_hop(peer)))
     {
         const address_scope s = scope_of(reinterpret_cast<const sockaddr*>(&peer));
         if (s == address_scope::host || s == address_scope::local || s == address_scope::shared)

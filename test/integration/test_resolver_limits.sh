@@ -59,7 +59,8 @@ up() { "$BIN" create dns "$1" -p 53 --bind "$2" "${@:3}" -s >/dev/null 2>&1; lab
 up loc 127.0.0.1 --recursion local --forward slow.lab=127.0.0.50:5353
 up lan 127.0.0.2 --recursion lan
 up net 127.0.0.3 --recursion 192.168.7.0/24
-up rl 127.0.0.4 --recursion lan --rate-limit 5
+# Its clients below are 127.0.0.x apart from one another, which lan does not take for this machine: named as a block.
+up rl 127.0.0.4 --recursion lan,127.0.0.0/24 --rate-limit 5
 
 # rcode of a question to $1 from source $2
 rc() { dig +tries=1 +time=4 -b "$2" @"$1" "${3:-www.example.lab}" "${4:-A}" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p'; }

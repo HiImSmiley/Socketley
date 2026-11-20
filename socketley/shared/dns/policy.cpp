@@ -74,9 +74,10 @@ bool policy::view_admits(const policy_view& v, size_t group, const sockaddr_stor
     const auto* sa = reinterpret_cast<const sockaddr*>(&client);
     if (client.ss_family == AF_UNIX)
         return v.local || v.lan;
-    if (v.local && is_loopback(client))
+    // 127.0.0.1 and ::1, not the rest of 127/8, from which a tunnel hands on its visitors (recursion_access's rule).
+    if (v.local && is_entrance_hop(client))
         return true;
-    if (v.lan)
+    if (v.lan && !(is_loopback(client) && !is_entrance_hop(client)))
         if (const address_scope s = scope_of(sa); s == address_scope::host || s == address_scope::local ||
                                                   s == address_scope::shared)
             return true;
