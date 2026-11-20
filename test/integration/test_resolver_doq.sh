@@ -32,7 +32,7 @@ echo "=== Integration: DNS over QUIC ==="
 for c in kdig openssl python3; do
     command -v "$c" >/dev/null 2>&1 || { echo "  SKIP: $c is required"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 done
-python3 -c 'import aioquic, dns.quic' 2>/dev/null || { echo "  SKIP: python3 aioquic and dnspython are required"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
+python3 -c 'import aioquic' 2>/dev/null || { echo "  SKIP: python3 aioquic is required (pip install aioquic)"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 ip addr add 127.0.0.50/32 dev lo 2>/dev/null
 
 daemon_isolate resolver_doq
@@ -91,7 +91,8 @@ for _ in $(seq 1 20); do
 done
 if [ "${dq:-0}" -ge 13 ]; then ok "counted as doq_queries over the shards ($dq)"; else bad "counted as doq_queries" "${dq:-none}"; fi
 
-# dnspython's own DoQ client.
+# dnspython's own DoQ client, where it is installed.
+if python3 -c 'import dns.quic' 2>/dev/null; then
 expect "dnspython dns.query.quic" "$(python3 - "$T/ca.pem" <<'PY'
 import sys, dns.message, dns.query
 q = dns.message.make_query("mail.example.lab", "A")
@@ -99,6 +100,9 @@ r = dns.query.quic(q, "127.0.0.1", port=853, verify=sys.argv[1], server_hostname
 print(r.id, r.answer[0][0].to_text() if r.answer else "-")
 PY
 )" "0 198.18.0.25"
+else
+    echo "  SKIP: dnspython's DoQ client is not installed (pip install dnspython aioquic)"
+fi
 
 # A raw client on aioquic: eight streams on one connection, then the protocol errors.
 raw() { python3 - "$T/ca.pem" "$@" <<'PY'

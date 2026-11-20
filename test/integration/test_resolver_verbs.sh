@@ -200,11 +200,12 @@ has "device list" "$("$BIN" rs device list)" "phone	kids"
 has "device show: the same id" "$("$BIN" rs device show phone)" "$id"
 # The id in the DoH path makes this machine's question the kids'.
 doh() { python3 -c '
-import base64, sys, urllib.request, urllib.error, dns.message
-q = dns.message.make_query(sys.argv[2], "A")
-u = "http://127.0.0.1:18053/dns-query" + sys.argv[1] + "?dns=" + base64.urlsafe_b64encode(q.to_wire()).decode().rstrip("=")
+import base64, struct, sys, urllib.request, urllib.error
+q = struct.pack("!HHHHHH", 0, 0x0100, 1, 0, 0, 0)
+q += b"".join(bytes([len(l)]) + l.encode() for l in sys.argv[2].split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+u = "http://127.0.0.1:18053/dns-query" + sys.argv[1] + "?dns=" + base64.urlsafe_b64encode(q).decode().rstrip("=")
 r = urllib.request.Request(u, headers={"X-Forwarded-For": sys.argv[3]} if len(sys.argv) > 3 else {})
-try: print(dns.rcode.to_text(dns.message.from_wire(urllib.request.urlopen(r).read()).rcode()))
+try: print(["NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED"][urllib.request.urlopen(r).read()[3] & 15])
 except urllib.error.HTTPError as e: print(e.code)' "$@"; }
 expect "a DoH client naming the id is the device's group" "$(doh "/$id" ads.example.lab)" NXDOMAIN
 expect "one naming none is its address's" "$(doh "" ads.example.lab)" NOERROR

@@ -17,6 +17,9 @@
 # The environment a daemon started after lab_env inherits: SOCKETLEY_DNS_ROOT_HINTS=127.0.0.40:53, and
 # SOCKETLEY_DNS_TRUST_ANCHOR=none unless a test signs the lab.
 
+# Certificates a strict verifier takes, whatever a test mints (lib_certs.sh).
+. "$(dirname "${BASH_SOURCE[0]}")/lib_certs.sh"
+
 lab_enter() {
     if [ -z "${LAB_INSIDE:-}" ]; then
         if ! timeout 20 unshare -r -n -m true 2>/dev/null; then

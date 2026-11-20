@@ -8,6 +8,9 @@
 # that binds anything sources both, calls daemon_isolate before touching the
 # daemon, and puts daemon_stop last in cleanup because it deletes the state
 # directory.
+# Certificates a strict verifier takes, whatever a test mints (lib_certs.sh).
+. "$(dirname "${BASH_SOURCE[0]}")/lib_certs.sh"
+
 . "$(dirname "${BASH_SOURCE[0]}")/lib_clock.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/lib_build.sh"
 
