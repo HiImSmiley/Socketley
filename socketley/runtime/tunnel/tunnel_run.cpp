@@ -1098,14 +1098,7 @@ bool tunnel_run::start_edge(std::string& why)
     m_front = std::make_unique<front_hooks>(*this);
     m_dial = std::make_unique<leg_hooks>(*this, std::string(), service{});
     // Behind the entrance by default, which is where an agent's key travels in the clear.
-    const std::string bind = m_owner.get_bind_address().empty() ? "127.0.0.1" : std::string(m_owner.get_bind_address());
-    in_addr a{};
-    if (::inet_pton(AF_INET, bind.c_str(), &a) != 1)
-    {
-        why = "--bind must be an IPv4 address: " + bind;
-        return false;
-    }
-    if (!m_front->srv.listen_tcp(a.s_addr, m_owner.get_port(), false, why))
+    if (!m_front->srv.listen_tcp(m_owner.get_bind_address(), m_owner.get_port(), false, /*loopback=*/true, why))
         return false;
     m_front->srv.start_accepting();
     // Shares of a worker before this one ended with its links.
@@ -1168,14 +1161,15 @@ void tunnel_run::reload_agents()
             }
             auto h = std::make_unique<leg_hooks>(*this, a.name, s);
             std::string err;
-            in_addr on{htonl(INADDR_ANY)};
-            if (!s.bind.empty() && ::inet_pton(AF_INET, s.bind.c_str(), &on) != 1)
-                on.s_addr = htonl(INADDR_LOOPBACK);
+            // No address is every one of both families; one that is no IPv4 address is this machine alone, as before.
+            in_addr on{};
+            const std::string at = s.bind.empty() || ::inet_pton(AF_INET, s.bind.c_str(), &on) == 1 ? s.bind
+                                                                                                   : "127.0.0.1";
             const std::string sock = s.http ? service_socket(m_owner.get_name(), s.name) : std::string();
             if (s.http)
                 err = service_socket_refusal(m_owner.get_name(), sock);
             const bool ok = err.empty() && (s.http ? h->srv.listen_unix(sock, err)
-                                                   : h->srv.listen_tcp(on.s_addr, s.port, false, err));
+                                                   : h->srv.listen_tcp(at, s.port, false, false, err));
             if (!ok)
             {
                 LOG_WARN(("tunnel " + std::string(m_owner.get_name()) + ": the service " + s.name + " of " + a.name +

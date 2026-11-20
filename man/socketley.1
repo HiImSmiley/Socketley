@@ -3517,6 +3517,13 @@ and
 .B "ls \-\-json"
 shows it. A value that is not an IPv4 address is refused when it is given. An
 address the host does not have makes the start fail.
+.IP
+Without it, an mcp, idp, db or stream runtime, and a tunnel edge's TCP
+services, listen on every IPv6 address as well, on a socket of their own; a
+web or metrics runtime and a tunnel edge's front, which listen on 127.0.0.1
+unless given an address, listen on ::1 beside it. A host without IPv6 is served
+over IPv4 alone, with a warning in the log. Given an address, a runtime listens
+on that one alone.
 .TP
 .B \-s
 Starts the runtime immediately after creation.

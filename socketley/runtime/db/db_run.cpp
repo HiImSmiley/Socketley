@@ -158,7 +158,7 @@ bool db_run::start(std::string& why)
             m_origins.emplace_back(one);
     }
 
-    if (!m_http.listen_tcp(m_owner.bind_in_addr(), m_owner.effective_port(), m_shards > 1, why))
+    if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_shards > 1, false, why))
         return false;
     m_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (m_wake_fd < 0)

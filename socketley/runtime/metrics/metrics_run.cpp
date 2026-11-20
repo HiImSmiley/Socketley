@@ -166,8 +166,7 @@ bool metrics_run::start(std::string& why)
     m_rules->persist_at(dir + "/alerts", wall::now_ms_coarse());
 
     // Loopback unless --bind names another address, which config_refusal() lets through only behind --keys or --idp.
-    const uint32_t addr = m_owner.get_bind_address().empty() ? htonl(INADDR_LOOPBACK) : m_owner.bind_in_addr();
-    if (!m_http.listen_tcp(addr, m_owner.effective_port(), false, why))
+    if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), false, /*loopback=*/true, why))
         return false;
     m_loop.register_owner(this);
     m_http.start_accepting();

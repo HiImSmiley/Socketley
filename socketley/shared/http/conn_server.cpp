@@ -6,6 +6,7 @@
 #include <ctime>
 #include <utility>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <netinet/tcp.h>
@@ -31,6 +32,67 @@ conn_server::conn_server(event_loop& loop, io_handler* owner, runtime_instance& 
                          size_t max_conns)
     : m_loop(loop), m_owner(owner), m_rt(rt), m_hooks(hooks), m_max_conns(max_conns), m_reads(loop, ring)
 {
+}
+
+bool conn_server::bind_one(int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared, int& out,
+                           std::string& why)
+{
+    out = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (out < 0)
+    {
+        why = std::string("no socket: ") + std::strerror(errno);
+        return false;
+    }
+    int one = 1;
+    ::setsockopt(out, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (shared)
+        ::setsockopt(out, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+    if (family == AF_INET6)
+        ::setsockopt(out, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    if (::bind(out, a, len) < 0 || ::listen(out, 1024) < 0)
+    {
+        why = "port " + std::to_string(port) + (family == AF_INET6 ? " over IPv6" : "") + " could not be bound: " +
+              std::strerror(errno);
+        ::close(out);
+        out = -1;
+        return false;
+    }
+    if (!m_rt.apply_congestion(out))
+    {
+        why = "--congestion " + m_rt.get_congestion() + " was refused";
+        ::close(out);
+        out = -1;
+        return false;
+    }
+    return true;
+}
+
+bool conn_server::listen_tcp(std::string_view bind, uint16_t port, bool shared, bool loopback, std::string& why)
+{
+    sockaddr_in a4{};
+    a4.sin_family = AF_INET;
+    a4.sin_port = htons(port);
+    const std::string b(bind);
+    if (!b.empty())
+    {
+        if (::inet_pton(AF_INET, b.c_str(), &a4.sin_addr) != 1)
+        {
+            why = "--bind " + b + " is no IPv4 address";
+            return false;
+        }
+        return bind_one(AF_INET, reinterpret_cast<sockaddr*>(&a4), sizeof a4, port, shared, m_listen_fd, why);
+    }
+    a4.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);
+    if (!bind_one(AF_INET, reinterpret_cast<sockaddr*>(&a4), sizeof a4, port, shared, m_listen_fd, why))
+        return false;
+    sockaddr_in6 a6{};
+    a6.sin6_family = AF_INET6;
+    a6.sin6_port = htons(port);
+    a6.sin6_addr = loopback ? in6addr_loopback : in6addr_any;
+    if (std::string why6;
+        !bind_one(AF_INET6, reinterpret_cast<sockaddr*>(&a6), sizeof a6, port, shared, m_listen6_fd, why6))
+        LOG_WARN((std::string(m_rt.get_name()) + ": " + why6 + "; served over IPv4 alone").c_str());
+    return true;
 }
 
 bool conn_server::listen_tcp(uint32_t addr, uint16_t port, bool shared, std::string& why)
@@ -189,6 +251,7 @@ void conn_server::start_accepting()
 {
     ensure_ring();
     arm_accept();
+    arm_accept6();
 }
 
 void conn_server::ensure_ring()
@@ -204,12 +267,13 @@ void conn_server::stop()
     if (m_stopped)
         return;
     m_stopped = true;
-    if (m_listen_fd >= 0)
-    {
-        ::shutdown(m_listen_fd, SHUT_RDWR);
-        m_loop.close_fd(m_listen_fd);
-        m_listen_fd = -1;
-    }
+    for (int* fd : {&m_listen_fd, &m_listen6_fd})
+        if (*fd >= 0)
+        {
+            ::shutdown(*fd, SHUT_RDWR);
+            m_loop.close_fd(*fd);
+            *fd = -1;
+        }
     if (!m_unix_path.empty())
         ::unlink(m_unix_path.c_str());
     std::vector<std::shared_ptr<server_conn>> all;
@@ -224,6 +288,21 @@ void conn_server::on_loop_turn()
 {
     if (!m_accept_pending && !m_stopped)
         arm_accept();
+    if (!m_accept6_pending && !m_stopped)
+        arm_accept6();
+}
+
+void conn_server::arm_accept6()
+{
+    if (m_stopped || m_listen6_fd < 0 || m_accept6_pending)
+        return;
+    m_accept6_req = io_request{};
+    m_accept6_req.owner = m_owner;
+    m_accept6_req.fd = m_listen6_fd;
+    m_accept6_req.type = event_loop::supports_multishot_accept() ? op_multishot_accept : op_accept;
+    m_accept6_pending = m_accept6_req.type == op_multishot_accept
+                            ? m_loop.submit_multishot_accept(m_listen6_fd, &m_accept6_req)
+                            : m_loop.submit_accept(m_listen6_fd, nullptr, nullptr, &m_accept6_req);
 }
 
 void conn_server::arm_accept()
@@ -239,10 +318,11 @@ void conn_server::arm_accept()
                            : m_loop.submit_accept(m_listen_fd, nullptr, nullptr, &m_accept_req);
 }
 
-void conn_server::accept_done(struct io_uring_cqe* cqe)
+void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
 {
+    bool& pending = v6 ? m_accept6_pending : m_accept_pending;
     if (!(cqe->flags & IORING_CQE_F_MORE))
-        m_accept_pending = false;
+        pending = false;
     const int fd = cqe->res;
     if (fd >= 0)
     {
@@ -278,11 +358,11 @@ void conn_server::accept_done(struct io_uring_cqe* cqe)
     // Out of descriptors, an accept again at once fails again at once, so it waits for a close or the next sweep.
     if (fd == -EMFILE || fd == -ENFILE || fd == -ENOBUFS || fd == -ENOMEM)
     {
-        m_accept_starved = !m_accept_pending;
+        m_accept_starved = !pending;
         return;
     }
-    if (!m_accept_pending && !m_stopped && fd != -ECANCELED)
-        arm_accept();
+    if (!pending && !m_stopped && fd != -ECANCELED)
+        v6 ? arm_accept6() : arm_accept();
 }
 
 std::shared_ptr<server_conn> conn_server::conn_of(io_request* req)
@@ -298,9 +378,9 @@ std::shared_ptr<server_conn> conn_server::conn_of(io_request* req)
 
 bool conn_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 {
-    if (req == &m_accept_req)
+    if (req == &m_accept_req || req == &m_accept6_req)
     {
-        accept_done(cqe);
+        accept_done(cqe, req == &m_accept6_req);
         return true;
     }
     if (!is_read_op(req->type) && req->type != op_write && req->type != op_connect && req->type != op_poll)
@@ -769,10 +849,11 @@ void conn_server::sweep(int64_t now, int64_t idle_secs)
 
 void conn_server::resume_accept()
 {
-    if (!m_accept_starved || m_accept_pending || m_stopped)
+    if (!m_accept_starved || m_stopped)
         return;
     m_accept_starved = false;
     arm_accept();
+    arm_accept6();
 }
 
 }   // namespace socketley::http

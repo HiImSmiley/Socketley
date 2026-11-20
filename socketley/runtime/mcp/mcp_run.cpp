@@ -89,7 +89,7 @@ bool mcp_run::start(std::string& why)
         m_metadata_path = m_metadata_url.substr(m_metadata_url.find('/', m_metadata_url.find("://") + 3));
     }
     collect();
-    if (!m_http.listen_tcp(m_owner.bind_in_addr(), m_owner.effective_port(), m_owner.get_shards() > 1, why))
+    if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
         return false;
     m_loop.register_owner(this);
     m_http.start_accepting();

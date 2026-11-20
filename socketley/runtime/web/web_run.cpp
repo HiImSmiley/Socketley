@@ -272,8 +272,8 @@ bool web_run::start(std::string& why)
     if (!m_pool.attach(m_io))
         m_pool.stop();
     // Plain HTTP that the entrance terminates TLS for, so without --bind only this machine reaches it.
-    const uint32_t addr = m_owner.get_bind_address().empty() ? htonl(INADDR_LOOPBACK) : m_owner.bind_in_addr();
-    if (!m_http.listen_tcp(addr, m_owner.effective_port(), m_owner.get_shards() > 1, why))
+    if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1,
+                           /*loopback=*/true, why))
         return false;
     m_http.start_accepting();
     return true;

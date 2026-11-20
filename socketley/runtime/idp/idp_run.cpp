@@ -357,7 +357,7 @@ bool idp_run::start(std::string& why)
     // Only a provider that gives tokens for a resource server takes applications known by their address.
     m_fetch_attached = !m_resources.empty() && m_fetch_pool.attach(m_io);
 
-    if (!m_http.listen_tcp(m_owner.bind_in_addr(), m_owner.effective_port(), m_shards > 1, why))
+    if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_shards > 1, false, why))
         return false;
     m_http.start_accepting();
     LOG_INFO(("idp " + std::string(m_owner.get_name()) + ": issuer " + m_issuer + ", " +

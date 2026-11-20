@@ -134,6 +134,10 @@ public:
     static bool kernel_sends(const server_conn& c) { return c.ktls == 2; }
     // The port on `addr` (network order), every shard's at once when `shared`; -1 with `why` when it cannot be.
     bool listen_tcp(uint32_t addr, uint16_t port, bool shared, std::string& why);
+    // By a runtime's --bind: its IPv4 address alone, or with none every address of IPv4 and of IPv6 -- each family a
+    // listener of its own, IPv6's V6ONLY -- or, with `loopback`, 127.0.0.1 and ::1. A machine without IPv6 is served
+    // over IPv4 and the log says so; false with `why` when IPv4 cannot be bound.
+    bool listen_tcp(std::string_view bind, uint16_t port, bool shared, bool loopback, std::string& why);
     // A Unix socket at `path`, made 0660 in place of whatever was there; false with `why` when it cannot be.
     bool listen_unix(const std::string& path, std::string& why);
     // A connection to `addr`, from the IPv4 source `from_v4` (network order) unless it is 0, its outcome told by the
@@ -142,7 +146,7 @@ public:
     void start_accepting();
     // Stops accepting and closes every connection; what the ring still owes them is waited for by drained().
     void stop();
-    bool listening() const { return m_listen_fd >= 0; }
+    bool listening() const { return m_listen_fd >= 0 || m_listen6_fd >= 0; }
 
     // True when the completion was one of this server's, and it is taken; the owner's own requests go first.
     bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
@@ -196,7 +200,9 @@ public:
 
 private:
     void arm_accept();
-    void accept_done(struct io_uring_cqe* cqe);
+    void arm_accept6();
+    void accept_done(struct io_uring_cqe* cqe, bool v6 = false);
+    bool bind_one(int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared, int& out, std::string& why);
     std::shared_ptr<server_conn> conn_of(io_request* req);
     // The buffer ring, set up before the first connection so its pages are not counted against one.
     void ensure_ring();
@@ -242,6 +248,10 @@ private:
     std::string m_unix_path;
     io_request m_accept_req{};
     bool m_accept_pending{false};
+    // The IPv6 listener beside the IPv4 one, for a runtime without --bind.
+    int m_listen6_fd{-1};
+    io_request m_accept6_req{};
+    bool m_accept6_pending{false};
     // The last accept failed for want of descriptors and none is armed.
     bool m_accept_starved{false};
     bool m_stopped{false};

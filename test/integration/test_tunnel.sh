@@ -109,6 +109,9 @@ sock_of() {
 }
 for _ in $(seq 1 30); do WEB=$(sock_of web); [ -S "$WEB" ] && break; sleep 0.1; done
 [ -S "$WEB" ] && ok || bad "the edge serves the invited HTTP service on its socket" "$(find "$HOME/.local/share" -path '*tunnel*' 2>&1)"
+# A TCP service given no address is opened on every one of both families.
+[ "$(ss -Hltn "sport = :$PT" | awk '{print $4}' | sort | tr '\n' ' ')" = "0.0.0.0:$PT [::]:$PT " ] && ok \
+    || bad "a TCP service given no address listens on IPv4 and IPv6" "$(ss -Hltn "sport = :$PT")"
 
 out=$(curl -s -m 3 --unix-socket "$WEB" http://web/x -o /dev/null -w '%{http_code}' 2>&1)
 [ "$out" != 200 ] && ok || bad "with no agent connected nothing answers" "$out"

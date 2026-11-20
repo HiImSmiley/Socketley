@@ -104,6 +104,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 - HTTP/3 (a storage runtime's, an entrance's) listens over IPv6 as well as IPv4, each on a socket of its own, and on the
   address `--bind` gives instead of every IPv4 address; a client is counted against the per-address bound by its /64.
+- mcp, idp, db and stream runtimes and a tunnel edge's TCP services listen over IPv6 as well as IPv4 when no `--bind`
+  is given, each family on a socket of its own; web, metrics and a tunnel edge's front, on 127.0.0.1 by default, on
+  ::1 beside it. A stream client over IPv6 is named the broker at the address it reached.
 
 - `--zone` is no longer required on a dns runtime that resolves. A dns runtime with zones and `--recursion` or
   `--forward` is refused on a public address: make two runtimes, the resolver on a private one.

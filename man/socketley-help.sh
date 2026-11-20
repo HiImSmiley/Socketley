@@ -1070,7 +1070,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --fallback index.html (a single-page app's routes),     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --lua-pages (a .lua file answers its address),          ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --backend fastcgi://unix:/run/php/php-fpm.sock (PHP)    ${CYAN}│${NC}"
-    echo -e "${CYAN}│${NC} Binds 127.0.0.1 unless --bind: the entrance terminates TLS.    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Binds 127.0.0.1 and ::1 unless --bind; the entrance does TLS.  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create web docs -p 9500 --root /srv/docs \\  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   --domain docs -s                                             ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"

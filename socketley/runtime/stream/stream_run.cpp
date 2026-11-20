@@ -17,6 +17,7 @@
 #include "stream_instance.h"
 #include "stream_partitioner.h"
 #include "kafka/kafka_errors.h"
+#include "../../shared/net/peer_address.h"
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/net/file_send.h"
 #include "../../shared/persist/private_dir.h"
@@ -180,8 +181,7 @@ bool stream_run::start(std::string& why)
     if (!m_cleaner.attach(m_io))
         m_cleaner.stop();
     m_loop.register_owner(this);
-    const uint32_t addr = m_owner.get_bind_address().empty() ? htonl(INADDR_ANY) : m_owner.bind_in_addr();
-    if (!m_boot.listen_tcp(addr, m_port, m_shards > 1, why))
+    if (!m_boot.listen_tcp(m_owner.get_bind_address(), m_port, m_shards > 1, false, why))
         return false;
     if (m_one_broker && m_shard == 0)
         LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": --no-cluster: its " + std::to_string(m_shards) +
@@ -197,7 +197,7 @@ bool stream_run::start(std::string& why)
             m_own->use_tls(&m_tls);
             m_own->use_kernel_tls(kernel_tls_min);
         }
-        if (!m_own->listen_tcp(addr, broker_port(m_shard), false, why))
+        if (!m_own->listen_tcp(m_owner.get_bind_address(), broker_port(m_shard), false, false, why))
             return false;
         m_own->start_accepting();
     }
@@ -384,17 +384,29 @@ void stream_run::accepted(const std::shared_ptr<socketley::http::server_conn>& s
     c->authed = m_owner.get_anonymous();
     if (c->authed)
         c->principal = "User:ANONYMOUS";
-    c->loopback = c->peer.ss_family == AF_INET &&
-                  (ntohl(reinterpret_cast<const sockaddr_in*>(&c->peer)->sin_addr.s_addr) >> 24) == 127;
+    c->loopback = is_loopback(c->peer);
     sockaddr_storage local{};
     socklen_t len = sizeof local;
-    if (::getsockname(c->fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.ss_family == AF_INET)
+    // The address the client reached, of either family, which the metadata it is answered with names again.
+    if (::getsockname(c->fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
+        (local.ss_family == AF_INET || local.ss_family == AF_INET6))
     {
-        const auto* in = reinterpret_cast<const sockaddr_in*>(&local);
-        char buf[INET_ADDRSTRLEN] = {};
-        ::inet_ntop(AF_INET, &in->sin_addr, buf, sizeof buf);
+        char buf[INET6_ADDRSTRLEN] = {};
+        uint16_t port = 0;
+        if (local.ss_family == AF_INET)
+        {
+            const auto* in = reinterpret_cast<const sockaddr_in*>(&local);
+            ::inet_ntop(AF_INET, &in->sin_addr, buf, sizeof buf);
+            port = ntohs(in->sin_port);
+        }
+        else
+        {
+            const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&local);
+            ::inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof buf);
+            port = ntohs(in6->sin6_port);
+        }
         c->local_host = buf;
-        c->on_own = m_own && ntohs(in->sin_port) != m_port;
+        c->on_own = m_own && port != m_port;
     }
 }
 
