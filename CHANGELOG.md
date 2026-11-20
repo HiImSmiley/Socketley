@@ -167,6 +167,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Fixed
 
+- An HTTP/3 client that let the server open fewer streams than the server let it open aborted the worker of the
+  storage runtime or entrance it spoke to (an assertion in nghttp3), taking down what else that worker served until it
+  was started again; any client could do it. The server now hears only of the client's own limit.
 - `/metrics` writes a family's HELP and TYPE once, with every series of it under them, where a family two runtime types
   share would have had a head for each and Prometheus refused the scrape.
 - A resolver validates a wildcard's expansion in an NSEC3 zone by the span over the next closer name, as RFC 5155

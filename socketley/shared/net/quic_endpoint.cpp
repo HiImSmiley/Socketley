@@ -867,13 +867,15 @@ static ngtcp2_callbacks callbacks(bool client)
         hc->ep->a->more_streams(*hc, max);
         return 0;
     };
-    // A client may open more streams of its own.
-    c.extend_max_local_streams_bidi = [](ngtcp2_conn*, uint64_t max, void* ud) -> int
-    {
-        auto* hc = static_cast<conn*>(ud);
-        hc->ep->a->more_streams(*hc, max);
-        return 0;
-    };
+    // A client may open more streams of its own; a server's application hears only of the client's (above), since
+    // HTTP/3 takes what it is told as the client's limit and nghttp3 aborts on one lower than it had.
+    if (client)
+        c.extend_max_local_streams_bidi = [](ngtcp2_conn*, uint64_t max, void* ud) -> int
+        {
+            auto* hc = static_cast<conn*>(ud);
+            hc->ep->a->more_streams(*hc, max);
+            return 0;
+        };
     c.extend_max_stream_data = [](ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) -> int
     {
         auto* hc = static_cast<conn*>(ud);
