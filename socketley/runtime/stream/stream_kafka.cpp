@@ -709,7 +709,7 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
             const bool may_create = m_owner.get_auto_create() && (v < 4 || q.allow_auto_topic_creation) &&
                                     (may(*c, acl_op::create, acl_resource::topic, rt.name) ||
                                      may(*c, acl_op::create, acl_resource::cluster, "kafka-cluster"));
-            if (!t && may_create && !rt.name_null && topic_store::name_refusal(rt.name).empty())
+            if (!t && may_create && !rt.name_null && topic_store::name_refusal(rt.name).empty() && !topic_is_daemons(rt.name))
             {
                 if (m_shard == 0)
                 {
@@ -856,7 +856,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 e = err::transactional_id_authorization_failed;
             else if (!tm || pq.index < 0 || static_cast<size_t>(pq.index) >= tm->owners.size())
                 e = err::unknown_topic_or_partition;
-            else if (tm->internal || !may(*c, acl_op::write, acl_resource::topic, tm->name))
+            else if (tm->internal || topic_is_daemons(tm->name) || !may(*c, acl_op::write, acl_resource::topic, tm->name))
                 e = err::topic_authorization_failed;
             else if (!(part = local(tm->name, pq.index)) && m_one_broker)
             {
@@ -2615,6 +2615,11 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
         {
             e = err::invalid_replication_factor;
             why = "a stream of one node keeps one replica of each partition";
+        }
+        if (!e && topic_is_daemons(t.name))
+        {
+            e = err::invalid_topic_exception;
+            why = "a topic named __ or socketley. is the broker's own";
         }
         std::map<std::string, std::string> configs;
         for (const auto& cf : t.configs)

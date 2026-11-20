@@ -432,6 +432,8 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   from. A connection whose account's line changes or goes (a new password, a key taken out) is ended within a second.
   `--web` takes the same keys (Bearer or Basic), bars a client after ten failed sign-ins, and judges an ACL rule's
   address by the client the entrance names.
+- Topics named `socketley.` are the broker's own, as `__` ones are: a client neither makes one (CreateTopics,
+  auto-creation, `--web`) nor writes one; the operator makes them with `topic create`.
 
 A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.

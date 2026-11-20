@@ -11,6 +11,7 @@
 #     127.0.0.1 as from anywhere
 #   * an admin account's line (--users or --keys) not let administer, a --keys key not signing in, a wrong one taken
 #   * a user given a new password, or a key taken out of --keys, keeping the connection it opened before (R12-S4)
+#   * a client making or writing a socketley.* topic, where the daemon's events and audit go (R12-S6)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -42,6 +43,7 @@ chmod 600 "$T/keys"
     || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create orders --partitions 1 >/dev/null 2>&1
+"$BIN" ev topic create socketley.events --partitions 1 >/dev/null 2>&1 || bad "the operator makes socketley.events" ""
 
 tally < <(timeout 120 python3 - "$P" "$HERE" "$BIN" "$T/users" "$T/keys" 2>&1 <<'PY'
 import hashlib, os, subprocess, sys, time
@@ -96,6 +98,13 @@ c = k.Conn(P)
 e, msg = k.sign_in_plain(c, "ops", "operatorskey0123456789")
 check("a key ending in admin sets a quota", e == 0 and alter_quota(c, "y", 1048576.0) == 0, (e, msg))
 check("and deletes a topic", delete_topic(c, "orders") == 0)
+# R12-S6: socketley.* is the broker's own: a client neither makes nor writes one.
+c = k.Conn(P)
+k.sign_in_scram(c, "root", "rootpassword")
+r = k.create_topics(c, "socketley.forged", 1)
+check("a client, an admin even, may not make socketley.forged", r[0][1] != 0, r)
+_, part_err, _ = k.produce(c, "socketley.events", 0, k.batch([(None, b"forged", [])]))
+check("nor write socketley.events", part_err == 29, part_err)
 # R12-S4: an account changed under an open connection ends it, within the second the files are read again in.
 def ends(conn):
     until = time.time() + 5

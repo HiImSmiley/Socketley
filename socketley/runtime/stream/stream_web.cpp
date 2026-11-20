@@ -483,6 +483,8 @@ void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::
         const std::string name(json::string_of(doc, "topic_name"));
         if (!may(acl_op::create, acl_resource::topic, name) && !may(acl_op::create, acl_resource::cluster, "kafka-cluster"))
             return respond(c, 403, R"({"error_code":40301,"message":"not authorized to create the topic"})");
+        if (topic_is_daemons(name))
+            return respond(c, 400, R"({"error_code":40002,"message":"a topic named __ or socketley. is the broker's own"})");
         const int64_t parts = json::int_of(doc, "partitions_count", -1);
         std::string lines;
         if (const json::jvalue* cfg = json::member(doc, "configs"); cfg && cfg->k == json::jvalue::kind::array)
@@ -758,7 +760,7 @@ void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topi
             finish(cc);
     };
     const topic_meta* t = m_run.m_topics.find(topic);
-    const bool allowed = m_run.may_as(c->principal, c->acl_peer, acl_op::write, acl_resource::topic, topic);
+    const bool allowed = !topic_is_daemons(topic) && m_run.may_as(c->principal, c->acl_peer, acl_op::write, acl_resource::topic, topic);
     c->waiting = true;
     for (size_t i = 0; i < records.size(); ++i)
     {

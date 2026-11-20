@@ -26,6 +26,9 @@ const std::vector<config_key>& topic_config_keys();
 const config_key* find_config_key(std::string_view name);
 // A setting no answer shows the value of, as Kafka hides a password: the inbox's secret.
 inline bool config_is_secret(std::string_view name) { return name == "inbox.secret"; }
+// The broker's own topics, which a client neither makes nor writes: __ as Kafka's, and socketley.* where the daemon's
+// events and audit go.
+inline bool topic_is_daemons(std::string_view name) { return name.starts_with("__") || name.starts_with("socketley."); }
 // Settings that name an address, a file or a secret of the operator's: set from the CLI only, never by a client's
 // CreateTopics or AlterConfigs.
 inline bool config_is_operators(std::string_view name)
