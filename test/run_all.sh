@@ -314,6 +314,7 @@ for f in "$BIN_DIR"/fuzz_*; do
         fuzz_tunnel_mux)     corpus=tunnelmux ;;
         fuzz_kafka_request)  corpus=kafka ;;
         fuzz_decompress)     corpus=decompress ;;
+        fuzz_protobuf_wire)  corpus=protobufwire ;;
         fuzz_ssh_cert)       corpus=sshcert ;;
         fuzz_decoders)       corpus=decoders ;;
         *)

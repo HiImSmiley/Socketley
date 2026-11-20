@@ -2437,6 +2437,7 @@ KEPT_BUDGET = {
     "decoders": 24,      # 18 kept, all lf-
     "kafka": 8,          # 0 kept
     "decompress": 8,     # 0 kept
+    "protobufwire": 8,   # 0 kept
 }
 
 
@@ -2993,6 +2994,40 @@ def _kb(b, flex):
 
 def _kn(n, flex):
     return _kafka_uv(n + 1) if flex else struct.pack(">i", n)
+
+# fuzz_protobuf_wire: a message as it is, read field by field, its bytes fields read again as messages.
+
+def _pb_uv(v):
+    out = bytearray()
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+def _pb_tag(field, wire):
+    return _pb_uv((field << 3) | wire)
+
+def _pb_bytes(field, b):
+    return _pb_tag(field, 2) + _pb_uv(len(b)) + b
+
+def protobufwire_seeds():
+    label = lambda n, v: _pb_bytes(1, n) + _pb_bytes(2, v)
+    sample = _pb_tag(1, 1) + struct.pack("<d", 21.5) + _pb_tag(2, 0) + _pb_uv(1700000000000)
+    series = _pb_bytes(1, label(b"__name__", b"temperature")) + _pb_bytes(1, label(b"room", b"kitchen")) + \
+        _pb_bytes(2, sample)
+    return {
+        "varints": _pb_tag(1, 0) + _pb_uv(0) + _pb_tag(2, 0) + _pb_uv(300) + _pb_tag(15, 0) + _pb_uv((1 << 64) - 1),
+        "fixed": _pb_tag(3, 1) + struct.pack("<Q", 0x0102030405060708) + _pb_tag(4, 5) + struct.pack("<I", 7),
+        "nested": _pb_bytes(1, _pb_bytes(1, _pb_bytes(1, b"deep"))),
+        "write_request": _pb_bytes(1, series) + _pb_bytes(1, series),
+        "overlong_varint": _pb_tag(1, 0) + b"\x80\x80\x00",
+        "cut_bytes": _pb_tag(1, 2) + _pb_uv(100) + b"short",
+        "group": _pb_tag(1, 3) + _pb_tag(1, 4),
+        "field_zero": b"\x00\x01",
+        "tenth_byte_overflow": _pb_tag(1, 0) + b"\xff" * 9 + b"\x02",
+    }
+
 
 # fuzz_decompress: byte 0 the decoder (0 gzip, 1 snappy, 2 lz4, 3 zstd, 4 the writers' round trip, 5 a batch with
 # the codec in byte 1). The decoders' seeds are the real encoders' vectors of test/unit/compression_cases.inc.
@@ -3695,7 +3730,8 @@ def main(argv):
                         ("sievebudget", sievebudget_seeds()),
                         ("decoders", decoders_seeds()),
                         ("kafka", kafka_seeds()),
-                        ("decompress", decompress_seeds())):
+                        ("decompress", decompress_seeds()),
+                        ("protobufwire", protobufwire_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count
         print("%-8s %3d seeds -> %s (%d new/changed)" % (name, count, d, written))
