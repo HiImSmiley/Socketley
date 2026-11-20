@@ -10,6 +10,7 @@
 #include "../../shared/net/peer_address.h"
 #include "../../shared/ipc/daemon_client.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/keyed_hash.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
@@ -303,6 +304,8 @@ resolve_role::~resolve_role()
     m_resolver.reset();
     if (m_build && m_build->th.joinable())
         m_build->th.join();
+    if (m_snap_writer.joinable())
+        m_snap_writer.join();
     if (m_cache_base)
         ::munmap(m_cache_base, m_cache_len);
     if (m_cache_fd >= 0)
@@ -411,6 +414,24 @@ bool resolve_role::start(std::string& why)
     {
         why = "the resolver's cache of " + std::to_string(m_cache_len >> 20) + " MiB could not be made";
         return false;
+    }
+    // What the last run kept, the time it was down taken off: a restart answers from the cache at once.
+    m_snap_path = (socketley_paths::resolve().state_dir / "dns" / (std::string(m_owner.get_name()) + ".resolver") /
+                   ("cache-" + std::to_string(m_owner.get_shard_index()) + ".snap"))
+                      .string();
+    if (std::string snap; socketley::read_file(m_snap_path, snap, socketley::read_options{true, size_t(1) << 31, true}) &&
+        !snap.empty())
+    {
+        const long kept = m_cache.restore(snap, cache::now(), wall::now_sec());
+        if (kept < 0)
+            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + m_snap_path +
+                      " is not a cache snapshot of this build, or was cut short; the cache starts empty").c_str());
+        else
+        {
+            m_c.snapshot_loaded = static_cast<uint64_t>(kept);
+            LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(kept) +
+                      " answers brought back from the cache's snapshot").c_str());
+        }
     }
     m_resolver = std::make_unique<resolver>(*this, &m_cache, std::move(o));
     // The key of this process's server cookies; without randomness, no cookies at all rather than guessable ones.
@@ -559,6 +580,17 @@ void resolve_role::stop()
         m_loop.close_fd(m_box_fd);
         m_box_fd = -1;
         ::unlink(m_box_path.c_str());
+    if (!m_stopped && m_cache.attached() && !m_snap_path.empty())
+    {
+        // Taken on the loop, which is the walk of the index, and written away from it.
+        std::string snap = m_cache.snapshot(cache::now(), wall::now_sec());
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(m_snap_path).parent_path(), ec);
+        m_snap_writer = std::thread([path = m_snap_path, snap = std::move(snap)] {
+            if (!socketley::replace_file(path, snap, socketley::durability::data, nullptr, 0600))
+                LOG_WARN(("dns: the cache's snapshot " + path + " could not be written").c_str());
+        });
+    }
     }
     for (auto& [ticket, x] : m_exchanges)
         if (!x->cancelled)
@@ -1376,7 +1408,9 @@ std::string resolve_role::stats_lines() const
         << "validated_bogus:" << rc.bogus << "\n"
         << "trust_fetches:" << rc.trust_fetches << "\n"
         << "jobs_busy:" << (m_resolver ? m_resolver->busy() : 0) << "\n"
-        << "list_rules:" << m_filter.rules() << "\n";
+        << "list_rules:" << m_filter.rules() << "\n"
+        << "snapshot_loaded:" << m_c.snapshot_loaded << "\n"
+        << "list_compiles:" << m_c.list_compiles << "\n";
     const auto tops = [&](const char* label, const top_k& t) {
         for (const auto& e : t.top(10))
             out << label << ":" << to_text(e.item) << " " << e.count << "\n";

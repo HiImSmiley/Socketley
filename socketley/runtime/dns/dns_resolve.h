@@ -120,7 +120,7 @@ public:
     struct counters
     {
         uint64_t queries{0}, hits{0}, misses{0}, stale{0}, local{0}, blocked{0}, refused{0}, rate_limited{0},
-            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0};
+            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0};
     };
     const counters& counted() const { return m_c; }
 
@@ -167,6 +167,9 @@ private:
     size_t m_cache_len{0};
     cache m_cache;
     std::unique_ptr<resolver> m_resolver;
+    // cache-<shard>.snap: read at start, written at stop on a thread joined before the role goes.
+    std::string m_snap_path;
+    std::thread m_snap_writer;
     // tls:// and https:// forwarders, a connection to each kept.
     std::unique_ptr<upstream_pool> m_up;
     // Whether a --forward rule other than the root's holds `name`, which is then asked rather than answered here.

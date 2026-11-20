@@ -703,3 +703,48 @@ TEST_CASE("doh: the query a request carries, and how long its answer may be kept
     // No records at all: nothing for a cache to keep.
     CHECK(doh::max_age(reinterpret_cast<const uint8_t*>(q.data()), q.size()) == 0);
 }
+
+TEST_CASE("cache: a snapshot read back counts the time it lay, and leaves out what ran out meanwhile")
+{
+    region a(1 << 20), b(1 << 20);
+    cache c1, c2;
+    REQUIRE(c1.attach(a.base, a.len, 0));
+    REQUIRE(c2.attach(b.base, b.len, 0));
+    const uint32_t t0 = 1000;
+    one_answer long_lived(300), short_lived(20, 2);
+    long_lived.in.stale = 86400;
+    short_lived.in.stale = 100;   // servable stale until 1120: in the snapshot at 1100, run out 50 s later
+    const std::string n1 = wire_of("kept.example."), n2 = wire_of("gone.example.");
+    REQUIRE(c1.insert(cache::key{n1, type::A}, long_lived.in, t0));
+    REQUIRE(c1.insert(cache::key{n2, type::A}, short_lived.in, t0));
+    // Taken 100 s after the inserts, read back 50 s of wall clock later.
+    const std::string snap = c1.snapshot(t0 + 100, 5000);
+    CHECK(c2.restore(snap, 7, 5050) == 1);   // gone: its 20 s of stale time left ran out in the 50 s it lay
+    struct out_buf
+    {
+        uint8_t b[4096];
+        size_t qend;
+    } o;
+    const std::string q = std::string("\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12) + n1 +
+                          std::string("\x00\x01\x00\x01", 4);
+    std::memcpy(o.b, q.data(), q.size());
+    o.qend = q.size();
+    cache::hit_info info;
+    const size_t got = c2.lookup(cache::key{n1, type::A}, o.b, o.qend, sizeof o.b, 7, info);
+    REQUIRE(got > 0);
+    CHECK(info.how == cache::found::fresh);
+    // 300 - 100 at the snapshot - 50 while it lay.
+    CHECK(rd32(o.b + o.qend + 6) == 150);
+    CHECK(info.ttl_left == 150);
+    // What is not one: another magic, a byte changed, cut short.
+    std::string bad = snap;
+    bad[bad.size() / 2] ^= 0x55;
+    CHECK(c2.restore(bad, 7, 5050) == -1);
+    CHECK(c2.restore(std::string_view(snap).substr(0, snap.size() - 7), 7, 5050) == -1);
+    CHECK(c2.restore("not a snapshot at all, just text", 7, 5050) == -1);
+    // A clock set back counts as no time gone.
+    region d(1 << 20);
+    cache c3;
+    REQUIRE(c3.attach(d.base, d.len, 0));
+    CHECK(c3.restore(snap, 7, 4000) == 2);
+}

@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace socketley::dns
@@ -107,6 +108,15 @@ public:
 
     // `e` kept for `k`; false when it was not (too large, or its bucket was being written by another shard).
     bool insert(const key& k, const entry_in& e, uint32_t now_s);
+
+    // The live entries written out (cache.snap): each its key and what it answers, every TTL counted down to what is
+    // left, and how long it stays fresh and then stale from now. `wall_s` is this machine's clock, by which a load
+    // knows how long the runtime was down.
+    std::string snapshot(uint32_t now_s, int64_t wall_s) const;
+    // A snapshot read back, the time since it was written taken off every entry and those whose stale time ran out
+    // meanwhile left out: how many were kept, or -1 when `data` is not one (another version, cut short, a checksum
+    // that does not hold).
+    long restore(std::string_view data, uint32_t now_s, int64_t wall_s);
 
     // Every entry forgotten, or every entry for one name (each of its types).
     void flush_all();

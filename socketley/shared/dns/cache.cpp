@@ -1,10 +1,12 @@
 #include "cache.h"
+#include "../util/crc.h"
 #include "wire.h"
 #include "../util/keyed_hash.h"
 #include "../util/random_id.h"
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 #include <ctime>
 #include <new>
 
@@ -490,6 +492,181 @@ bool cache::reinsert(uint64_t pos)
     unlock(b);
     m_h->c.reinserted.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+namespace
+{
+
+constexpr char snap_magic[8] = {'S', 'K', 'D', 'N', 'S', 'C', 'S', '1'};
+constexpr uint32_t snap_version = 1;
+
+template <class T>
+void put(std::string& o, T v)
+{
+    o.append(reinterpret_cast<const char*>(&v), sizeof v);
+}
+
+template <class T>
+bool take(std::string_view& in, T& v)
+{
+    if (in.size() < sizeof v)
+        return false;
+    std::memcpy(&v, in.data(), sizeof v);
+    in.remove_prefix(sizeof v);
+    return true;
+}
+
+// A record's fixed fields, in this machine's byte order: the file never leaves it.
+struct snap_fields
+{
+    uint32_t fresh_left, stale_left;
+    uint8_t  what, flags, view, rcode, ad, status;
+    uint16_t qtype, qclass, keylen, an, ns, ar, ttl_count;
+    uint32_t data_len;
+};
+
+}   // namespace
+
+std::string cache::snapshot(uint32_t now_s, int64_t wall_s) const
+{
+    std::string out;
+    if (!m_h)
+        return out;
+    out.append(snap_magic, sizeof snap_magic);
+    put(out, snap_version);
+    put(out, wall_s);
+    const size_t count_at = out.size();
+    put(out, uint32_t{0});
+    uint32_t count = 0;
+    const uint32_t generation = m_h->generation.load(std::memory_order_relaxed);
+    alignas(64) uint8_t scratch[max_entry];
+    for (uint64_t i = 0; i <= m_mask; ++i)
+        for (const auto& s : m_buckets[i].slots)
+        {
+            if (s.tag.load(std::memory_order_relaxed) == 0 || s.until.load(std::memory_order_relaxed) <= now_s)
+                continue;
+            const size_t len = read_entry(pos_of(s.word.load(std::memory_order_relaxed)), scratch, sizeof scratch);
+            if (len == 0)
+                continue;
+            const auto* e = reinterpret_cast<const entry_head*>(scratch);
+            if (e->generation != generation || sizeof(entry_head) + e->keylen + 2u * e->ttl_count + e->data_len > len ||
+                e->stale_until <= now_s)
+                continue;
+            const uint8_t* name = scratch + sizeof(entry_head);
+            const uint8_t* offs = name + e->keylen;
+            std::string data(reinterpret_cast<const char*>(offs + 2u * e->ttl_count), e->data_len);
+            // Every TTL as a client would be told it now.
+            const uint32_t elapsed = now_s > e->inserted ? now_s - e->inserted : 0;
+            bool whole = true;
+            for (uint16_t k = 0; k < e->ttl_count; ++k)
+            {
+                uint16_t at = 0;
+                std::memcpy(&at, offs + 2 * k, 2);
+                if (size_t(at) + 4 > data.size())
+                {
+                    whole = false;
+                    break;
+                }
+                auto* t = reinterpret_cast<uint8_t*>(data.data()) + at;
+                const uint32_t orig = rd32(t);
+                wr32(t, orig > elapsed ? orig - elapsed : 0);
+            }
+            if (!whole)
+                continue;
+            snap_fields f{};
+            f.fresh_left = e->fresh_until > now_s ? e->fresh_until - now_s : 0;
+            f.stale_left = e->stale_until - std::max(now_s, e->fresh_until);
+            f.what = e->what;
+            f.flags = e->flags;
+            f.view = e->view;
+            f.rcode = e->rcode;
+            f.ad = e->ad;
+            f.status = e->status;
+            f.qtype = e->qtype;
+            f.qclass = e->qclass;
+            f.keylen = e->keylen;
+            f.an = e->an;
+            f.ns = e->ns;
+            f.ar = e->ar;
+            f.ttl_count = e->ttl_count;
+            f.data_len = e->data_len;
+            put(out, f);
+            out.append(reinterpret_cast<const char*>(name), e->keylen);
+            out.append(reinterpret_cast<const char*>(offs), 2u * e->ttl_count);
+            out += data;
+            ++count;
+        }
+    std::memcpy(out.data() + count_at, &count, sizeof count);
+    put(out, crc::crc32c(static_cast<const void*>(out.data()), out.size()));
+    return out;
+}
+
+long cache::restore(std::string_view data, uint32_t now_s, int64_t wall_s)
+{
+    if (!m_h || data.size() < sizeof snap_magic + 4 + 8 + 4 + 4 ||
+        std::memcmp(data.data(), snap_magic, sizeof snap_magic) != 0)
+        return -1;
+    uint32_t sum = 0;
+    std::memcpy(&sum, data.data() + data.size() - 4, 4);
+    if (crc::crc32c(static_cast<const void*>(data.data()), data.size() - 4) != sum)
+        return -1;
+    std::string_view in = data.substr(sizeof snap_magic, data.size() - sizeof snap_magic - 4);
+    uint32_t version = 0, count = 0;
+    int64_t written = 0;
+    if (!take(in, version) || version != snap_version || !take(in, written) || !take(in, count))
+        return -1;
+    // A clock set back counts as no time gone; one far ahead leaves nothing.
+    const int64_t gone = wall_s > written ? wall_s - written : 0;
+    long kept = 0;
+    std::vector<uint16_t> ttl_at;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        snap_fields f{};
+        if (!take(in, f) || in.size() < size_t(f.keylen) + 2u * f.ttl_count + f.data_len || f.keylen == 0 ||
+            f.keylen > max_name)
+            return kept;
+        const std::string_view name = in.substr(0, f.keylen);
+        ttl_at.resize(f.ttl_count);
+        if (f.ttl_count)
+            std::memcpy(ttl_at.data(), in.data() + f.keylen, 2u * f.ttl_count);
+        std::string sections(in.substr(f.keylen + 2u * f.ttl_count, f.data_len));
+        in.remove_prefix(f.keylen + 2u * f.ttl_count + f.data_len);
+        const int64_t life = int64_t(f.fresh_left) + f.stale_left;
+        if (gone >= life)
+            continue;   // past what it may be served stale for: not brought back
+        const uint32_t fresh = f.fresh_left > gone ? static_cast<uint32_t>(f.fresh_left - gone) : 0;
+        const uint32_t stale = static_cast<uint32_t>(life - gone) - fresh;
+        bool whole = true;
+        for (uint16_t at : ttl_at)
+        {
+            if (size_t(at) + 4 > sections.size())
+            {
+                whole = false;
+                break;
+            }
+            auto* t = reinterpret_cast<uint8_t*>(sections.data()) + at;
+            const uint32_t left = rd32(t);
+            wr32(t, left > gone ? static_cast<uint32_t>(left - gone) : 0);
+        }
+        if (!whole)
+            continue;
+        entry_in e;
+        e.rcode = f.rcode;
+        e.ad = f.ad != 0;
+        e.status = f.status;
+        e.an = f.an;
+        e.ns = f.ns;
+        e.ar = f.ar;
+        e.sections = sections;
+        e.ttl_at = ttl_at.data();
+        e.ttl_count = f.ttl_count;
+        e.ttl = fresh;
+        e.stale = stale;
+        const key k{name, f.qtype, f.qclass, f.flags, f.view, static_cast<kind>(f.what)};
+        if (insert(k, e, now_s))
+            ++kept;
+    }
+    return kept;
 }
 
 void cache::flush_all()
