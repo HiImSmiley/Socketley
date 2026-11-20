@@ -20,7 +20,7 @@ enum class verb : uint8_t
     topic_show = 4,      // name -> its partitions and settings
     where = 5,           // topic, partition (or all ones for "pick by key"), key -> "<partition> <shard>"
     produce = 6,         // topic, partition, key, key null, value, "k=v" header lines -> "<partition> <offset>"
-    consume = 7,         // topic, partition, from (as text), count -> records
+    consume = 7,         // topic, partition, from (as text), count [, wait ms [, hold ms]] -> records
     groups = 8,          // -> a line per group
     group_show = 9,      // name -> members and offsets with lag
     topics_changed = 10, // shard 0 to a sibling: read the topics file again
@@ -28,6 +28,9 @@ enum class verb : uint8_t
     publish = 12,        // another runtime's record: topic, key, key null, value, "k=v" header lines -> "<p> <offset>"
     lag = 13,            // group or "" -> "group\ttopic\tpartition\tcommitted\tend" lines, end -1 when led elsewhere
     end = 14,            // topic, partition -> "<high watermark>"
+    commit = 15,         // group, topic, partition, offset, metadata -> "ok" or "error: ...", at the group's shard
+    lag_all = 16,        // group or "" -> lag's lines from every shard, each end from the shard that leads it
+    ends = 17,           // -> "topic\tpartition\tend" a line, for the partitions this shard leads
 };
 
 inline std::string command(verb v)

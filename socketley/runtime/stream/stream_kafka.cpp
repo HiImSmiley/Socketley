@@ -740,6 +740,7 @@ void stream_run::answer_fetch(const std::shared_ptr<fetch_wait>& w)
 
 void stream_run::wake_fetches(partition& p)
 {
+    wake_consumes(p);
     for (auto& weak : p.waiting)
         if (auto w = weak.lock(); w && !w->done && !w->queued)
         {

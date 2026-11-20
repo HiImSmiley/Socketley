@@ -292,6 +292,7 @@ void stream_run::tick()
 {
     const int64_t now = wall::now_ms_coarse();
     m_groups.tick(now);
+    expire_consumes(now);
     std::erase_if(m_parked, [](const std::shared_ptr<fetch_wait>& w) { return w->done; });
     for (auto& [name, parts] : m_parts)
         for (auto& p : parts)
@@ -991,10 +992,213 @@ void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)
     c->bare_sasl = false;
 }
 
+// Records as the CLI prints them, from `from`: a count, the offset after them, then each one's offset, timestamp, key
+// and value as bytes; compressed batches opened.
+std::string stream_run::consume_records(partition& part, int64_t from, uint32_t count, uint32_t& n, int64_t& next)
+{
+    partition* p = &part;
+    socketley::bytes::writer w;
+    std::string body, opened;
+    n = 0;
+    next = from;
+    while (n < count)
+    {
+        seglog::span s;
+        if (p->log->read(next, 1u << 20, s) != seglog::read_status::ok || s.len == 0)
+            break;
+        std::string buf(s.len, '\0');
+        if (::pread(s.fd, buf.data(), s.len, static_cast<off_t>(s.pos)) != static_cast<ssize_t>(s.len))
+            break;
+        size_t at = 0;
+        bool progressed = false;
+        while (at + seglog::batch_prefix <= buf.size() && n < count)
+        {
+            seglog::batch_view b;
+            const char* bad = nullptr;
+            if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad))
+                break;
+            const char* bad_open = nullptr;
+            seglog::for_each_record_opened(buf.data() + at, b, opened, [&](const seglog::record_view& rec) {
+                if (rec.offset < next || n >= count)
+                    return;
+                socketley::bytes::writer one;
+                one.u64(static_cast<uint64_t>(rec.offset));
+                one.u64(static_cast<uint64_t>(rec.timestamp));
+                one.bytes(rec.key);
+                one.bytes(rec.value);
+                body += one.take();
+                ++n;
+            }, bad_open);
+            next = std::max(next, b.last_offset() + 1);
+            at += b.size();
+            progressed = true;
+        }
+        if (!progressed)
+            break;
+    }
+    w.u32(n);
+    w.u64(static_cast<uint64_t>(next));
+    return w.take() + body;
+}
+
+std::string stream_run::lag_lines(std::string_view only)
+{
+    std::string out;
+    for (const auto& [id, g] : m_groups.all())
+    {
+        if (!only.empty() && id != only)
+            continue;
+        for (const auto& [t, parts] : g->offsets)
+            for (const auto& [pi, c] : parts)
+            {
+                const partition* p = local(t, pi);
+                out += id + "\t" + t + "\t" + std::to_string(pi) + "\t" + std::to_string(c.offset) + "\t" +
+                       std::to_string(p ? p->log->high_watermark() : -1) + "\n";
+            }
+    }
+    return out;
+}
+
+std::string stream_run::end_lines() const
+{
+    std::string out;
+    for (const auto& [name, parts] : m_parts)
+        for (const auto& p : parts)
+            if (p && p->log)
+                out += name + "\t" + std::to_string(p->index) + "\t" + std::to_string(p->log->high_watermark()) + "\n";
+    return out;
+}
+
+void stream_run::gather_from(const std::shared_ptr<lag_gather>& g, uint32_t s, std::string payload, bool ends)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    const auto took = [this, g, ends](std::string_view reply) {
+        if (!reply.starts_with("error: "))
+            (ends ? g->ends : g->committed) += reply;
+        if (--g->pending == 0)
+            gather_done(g);
+    };
+    if (s == m_shard || !mgr)
+    {
+        socketley::bytes::reader r(payload);
+        uint8_t v = 0;
+        std::string only;
+        r.marker(command_prefix);
+        r.u8(v);
+        r.bytes(only, 255);
+        return took(ends ? end_lines() : lag_lines(only));
+    }
+    const uint64_t cookie = m_next_cookie++;
+    m_gathers[cookie] = g;
+    m_gather_kind[cookie] = ends;
+    if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), s), payload))
+    {
+        m_gathers.erase(cookie);
+        m_gather_kind.erase(cookie);
+        took("error: unreachable");
+    }
+}
+
+void stream_run::gather_done(const std::shared_ptr<lag_gather>& g)
+{
+    // Each partition's end from the shard that leads it, in place of the -1 a coordinator without it wrote.
+    std::unordered_map<std::string, std::string> end_of;
+    for (size_t at = 0; at < g->ends.size();)
+    {
+        const size_t nl = std::min(g->ends.find('\n', at), g->ends.size());
+        const std::string_view line(g->ends.data() + at, nl - at);
+        at = nl + 1;
+        const size_t last = line.rfind('\t');
+        if (last != std::string_view::npos)
+            end_of[std::string(line.substr(0, last))] = std::string(line.substr(last + 1));
+    }
+    std::string out;
+    for (size_t at = 0; at < g->committed.size();)
+    {
+        const size_t nl = std::min(g->committed.find('\n', at), g->committed.size());
+        const std::string_view line(g->committed.data() + at, nl - at);
+        at = nl + 1;
+        const size_t last = line.rfind('\t');
+        const size_t first = line.find('\t');
+        if (last == std::string_view::npos || first == last)
+            continue;
+        const size_t third = line.rfind('\t', last - 1);
+        const auto it = end_of.find(std::string(line.substr(first + 1, third - first - 1)));
+        out += std::string(line.substr(0, last + 1)) + (it == end_of.end() ? std::string(line.substr(last + 1)) : it->second) +
+               "\n";
+    }
+    if (auto* mgr = m_owner.get_runtime_manager())
+        mgr->requests().complete_deferred(g->ticket, request_status::ok, out);
+}
+
+void stream_run::wake_consumes(partition& p)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    for (size_t i = 0; i < m_consume_waits.size();)
+    {
+        auto& w = m_consume_waits[i];
+        uint32_t n = 0;
+        int64_t next = w.from;
+        if (!w.hold && w.topic == p.topic && w.part == p.index)
+        {
+            std::string out = consume_records(p, w.from, w.count, n, next);
+            if (n > 0)
+            {
+                if (mgr)
+                    mgr->requests().complete_deferred(w.ticket, request_status::ok, out);
+                m_consume_waits[i] = std::move(m_consume_waits.back());
+                m_consume_waits.pop_back();
+                continue;
+            }
+        }
+        ++i;
+    }
+}
+
+void stream_run::expire_consumes(int64_t now)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    std::erase_if(m_consume_waits, [&](const consume_wait& w) {
+        if (w.deadline_ms > now)
+            return false;
+        // A held read is answered with what is there now; a wait that ran out, with nothing.
+        std::string out;
+        partition* p = w.hold ? local(w.topic, w.part) : nullptr;
+        if (p)
+        {
+            uint32_t n = 0;
+            int64_t next = w.from;
+            out = consume_records(*p, w.from, w.count, n, next);
+        }
+        else
+        {
+            socketley::bytes::writer empty;
+            empty.u32(0);
+            empty.u64(static_cast<uint64_t>(w.from));
+            out = empty.take();
+        }
+        if (mgr)
+            mgr->requests().complete_deferred(w.ticket, request_status::ok, out);
+        return true;
+    });
+}
+
 // ─── the channel ────────────────────────────────────────────────────────────
 
 void stream_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
+    if (auto g = m_gathers.find(cookie); g != m_gathers.end())
+    {
+        auto gather = g->second;
+        const bool ends = m_gather_kind[cookie];
+        m_gathers.erase(g);
+        m_gather_kind.erase(cookie);
+        if (st == request_status::ok && !reply.starts_with("error: "))
+            (ends ? gather->ends : gather->committed) += reply;
+        if (--gather->pending == 0)
+            gather_done(gather);
+        return;
+    }
     if (auto r = m_relays.find(cookie); r != m_relays.end())
     {
         const uint64_t ticket = r->second;
@@ -1154,20 +1358,77 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             std::string only;
             if (!r.bytes(only, 255))
                 return answer("error: the command is cut off");
-            std::string out;
-            for (const auto& [id, g] : m_groups.all())
+            return answer(lag_lines(only));
+        }
+        case verb::ends:
+            return answer(end_lines());
+        case verb::lag_all:
+        {
+            std::string only;
+            if (!r.bytes(only, 255))
+                return answer("error: the command is cut off");
+            auto g = std::make_shared<lag_gather>();
+            g->ticket = ticket;
+            g->pending = 2 * m_shards;
+            for (uint32_t sh = 0; sh < m_shards; ++sh)
             {
-                if (!only.empty() && id != only)
-                    continue;
-                for (const auto& [t, parts] : g->offsets)
-                    for (const auto& [pi, c] : parts)
-                    {
-                        const partition* p = local(t, pi);
-                        out += id + "\t" + t + "\t" + std::to_string(pi) + "\t" + std::to_string(c.offset) + "\t" +
-                               std::to_string(p ? p->log->high_watermark() : -1) + "\n";
-                    }
+                socketley::bytes::writer lw(command_prefix);
+                lw.u8(static_cast<uint8_t>(verb::lag));
+                lw.bytes(only);
+                gather_from(g, sh, lw.take(), false);
+                gather_from(g, sh, socketley::stream::command(verb::ends), true);
             }
-            return answer(out);
+            return;
+        }
+        case verb::commit:
+        {
+            std::string group, topic, metadata;
+            uint32_t part = 0;
+            uint64_t offset = 0;
+            if (!r.bytes(group, 255) || !r.bytes(topic, 255) || !r.u32(part) || !r.u64(offset) ||
+                !r.bytes(metadata, 4096))
+                return answer("error: the command is cut off");
+            // Committed at the shard that coordinates the group, as a Kafka client's OffsetCommit is.
+            if (const uint32_t at = coordinator_shard(group); at != m_shard)
+            {
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), at), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: the shard coordinating the group could not be reached");
+                }
+                return;
+            }
+            const topic_meta* tm = m_topics.find(topic);
+            if (!tm || part >= tm->owners.size())
+                return answer("error: partition " + std::to_string(part) + " of " + topic + " does not exist");
+            if (group.empty())
+                return answer("error: a commit names its group");
+            // A script commits as Kafka's simple consumers do, outside any generation, so only a group no Kafka
+            // client has joined takes it.
+            if (const int16_t e = m_groups.may_commit(group, -1, ""); e != err::none)
+                return answer("error: group " + group + " has members a Kafka client joined, who commit for it");
+            committed cm;
+            cm.offset = static_cast<int64_t>(offset);
+            cm.metadata = metadata;
+            cm.commit_ms = socketley::wall::now_ms();
+            std::vector<std::pair<std::string, std::string>> records;
+            records.emplace_back(offset_key(group, topic, static_cast<int32_t>(part)),
+                                 offset_value(cm.offset, cm.leader_epoch, cm.metadata, cm.commit_ms));
+            persist_offsets(std::move(records), [this, ticket, group, topic, part, cm](bool ok) {
+                later([this, ticket, group, topic, part, cm, ok] {
+                    if (ok)
+                    {
+                        m_groups.apply_commit(group, topic, static_cast<int32_t>(part), cm);
+                        ++m_c.offset_commits;
+                    }
+                    if (auto* m = m_owner.get_runtime_manager())
+                        m->requests().complete_deferred(ticket, request_status::ok,
+                                                        ok ? "ok" : "error: the commit could not be written");
+                });
+            });
+            return;
         }
         case verb::end:
         {
@@ -1216,49 +1477,29 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                     off = std::clamp(off, p->log->start(), p->log->high_watermark());
                 }
             }
-            // Records as the CLI prints them: offset, timestamp, key and value, each as bytes.
-            socketley::bytes::writer w;
-            std::string body, opened;
+            uint32_t wait_ms = 0, hold_ms = 0;
+            if (r.left() >= 4)
+                r.u32(wait_ms);
+            if (r.left() >= 4)
+                r.u32(hold_ms);
+            // A script's subscription asks again later for what its function would not take: answered no sooner.
+            if (hold_ms > 0)
+            {
+                m_consume_waits.push_back({ticket, name, static_cast<int32_t>(part), off, count,
+                                           wall::now_ms_coarse() + std::min<uint32_t>(hold_ms, 10000), true});
+                return;
+            }
             uint32_t n = 0;
             int64_t next = off;
-            while (n < count)
+            std::string out = consume_records(*p, off, count, n, next);
+            // A script's subscription waits at the end for what comes next, up to ten seconds, which the channel's
+            // parked deadline of thirty is well past.
+            if (n == 0 && wait_ms > 0 && off >= p->log->high_watermark())
             {
-                seglog::span s;
-                if (p->log->read(next, 1u << 20, s) != seglog::read_status::ok || s.len == 0)
-                    break;
-                std::string buf(s.len, '\0');
-                if (::pread(s.fd, buf.data(), s.len, static_cast<off_t>(s.pos)) != static_cast<ssize_t>(s.len))
-                    break;
-                size_t at = 0;
-                bool progressed = false;
-                while (at + seglog::batch_prefix <= buf.size() && n < count)
-                {
-                    seglog::batch_view b;
-                    const char* bad = nullptr;
-                    if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad))
-                        break;
-                    const char* bad_open = nullptr;
-                    seglog::for_each_record_opened(buf.data() + at, b, opened, [&](const seglog::record_view& rec) {
-                        if (rec.offset < next || n >= count)
-                            return;
-                        socketley::bytes::writer one;
-                        one.u64(static_cast<uint64_t>(rec.offset));
-                        one.u64(static_cast<uint64_t>(rec.timestamp));
-                        one.bytes(rec.key);
-                        one.bytes(rec.value);
-                        body += one.take();
-                        ++n;
-                    }, bad_open);
-                    next = std::max(next, b.last_offset() + 1);
-                    at += b.size();
-                    progressed = true;
-                }
-                if (!progressed)
-                    break;
+                m_consume_waits.push_back({ticket, name, static_cast<int32_t>(part), off, count,
+                                           wall::now_ms_coarse() + std::min<uint32_t>(wait_ms, 10000), false});
+                return;
             }
-            w.u32(n);
-            w.u64(static_cast<uint64_t>(next));
-            std::string out = w.take() + body;
             return answer(out);
         }
         case verb::groups:

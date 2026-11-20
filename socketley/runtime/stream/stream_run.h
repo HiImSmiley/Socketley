@@ -256,7 +256,34 @@ private:
     int32_t broker_id(uint32_t shard) const { return static_cast<int32_t>(shard); }
     uint16_t broker_port(uint32_t shard) const;
     std::string advertised_host(const kconn& c) const;
+    // A script's read at the end of a partition, answered when records come or its wait runs out.
+    struct consume_wait
+    {
+        uint64_t ticket;
+        std::string topic;
+        int32_t part;
+        int64_t from;
+        uint32_t count;
+        int64_t deadline_ms;
+        // Held until its deadline rather than woken by records: asked again for records already there.
+        bool hold;
+    };
+    // lag_all's answers from the shards, gathered under the ticket that asked.
+    struct lag_gather
+    {
+        uint64_t ticket;
+        size_t pending;
+        std::string committed, ends;
+    };
     uint32_t coordinator_shard(std::string_view group) const;
+    std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next);
+    void wake_consumes(partition& p);
+    void expire_consumes(int64_t now);
+    std::string lag_lines(std::string_view group);
+    std::string end_lines() const;
+    // Shard `s`'s answer to `payload`, gathered into `g`; this shard's own computed in place.
+    void gather_from(const std::shared_ptr<lag_gather>& g, uint32_t s, std::string payload, bool ends);
+    void gather_done(const std::shared_ptr<lag_gather>& g);
 
     // A request only shard 0 answers, passed on to it; false when it could not be.
     bool forward(const std::shared_ptr<kconn>& c, std::string_view frame);
@@ -305,6 +332,9 @@ private:
     std::unordered_map<uint64_t, std::weak_ptr<kconn>> m_forwards;
     // Another runtime's records passed on to the shard leading their partition, by cookie, and the ticket they answer.
     std::unordered_map<uint64_t, uint64_t> m_relays;
+    std::vector<consume_wait> m_consume_waits;
+    std::unordered_map<uint64_t, std::shared_ptr<lag_gather>> m_gathers;
+    std::unordered_map<uint64_t, bool> m_gather_kind;
     uint64_t m_round_robin{0};
     uint64_t m_next_cookie{1};
     std::vector<std::function<void()>> m_later;
