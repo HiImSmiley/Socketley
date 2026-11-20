@@ -16298,7 +16298,9 @@ or not, which is what gives a phone its own resolver on every network; anyone
 else from outside it is refused. Ids are compared in a time that says nothing
 of how much of one matched; one that leaked lets its holder use the device's
 filter, and read nothing. The device's name is in its query log lines as
-.BR device= .
+.BR device= ,
+and the id itself in no log: not the daemon's, not the entrance's, not the
+query log. The policy file, this user's alone, is the one place it is kept.
 .SS A resolver's verbs
 \fIdns\fB verb\fR ... for a runtime with
 .B \-\-recursion
