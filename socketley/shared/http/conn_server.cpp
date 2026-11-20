@@ -535,31 +535,27 @@ void conn_server::use_kernel_tls(size_t min)
 
 bool conn_server::kernel_steps(const std::shared_ptr<server_conn>& c)
 {
-    for (;;)
+    // Records OpenSSL made before a mark go out the usual way, first.
+    switch (tls_context::drain_to_kernel(c->ssl, c->tls_out))
     {
-        // Records OpenSSL made before a mark go out the usual way, first.
-        tls_context::take_out(c->ssl, c->tls_out);
-        if (!c->tls_out.empty())
+        case tls_context::kernel_drain::cipher:
+        case tls_context::kernel_drain::clear:
             return true;
-        switch (tls_context::kernel_step(c->ssl))
-        {
-            case tls_context::kernel_step_result::progressed: continue;
-            case tls_context::kernel_step_result::idle: return true;
-            case tls_context::kernel_step_result::wait:
-                c->pl = io_request{};
-                c->pl.owner = m_owner;
-                c->pl.buffer = reinterpret_cast<char*>(c.get());
-                c->pl.fd = c->fd;
-                c->pl.type = op_poll;
-                c->pl_pending = m_loop.submit_poll_add(c->fd, POLLOUT, &c->pl);
-                if (!c->pl_pending)
-                    close_conn(c);
-                return false;
-            case tls_context::kernel_step_result::failed:
+        case tls_context::kernel_drain::wait:
+            c->pl = io_request{};
+            c->pl.owner = m_owner;
+            c->pl.buffer = reinterpret_cast<char*>(c.get());
+            c->pl.fd = c->fd;
+            c->pl.type = op_poll;
+            c->pl_pending = m_loop.submit_poll_add(c->fd, POLLOUT, &c->pl);
+            if (!c->pl_pending)
                 close_conn(c);
-                return false;
-        }
+            return false;
+        case tls_context::kernel_drain::failed:
+            close_conn(c);
+            return false;
     }
+    return false;
 }
 
 bool conn_server::tls_ready(const std::shared_ptr<server_conn>& c)
@@ -572,14 +568,12 @@ bool conn_server::tls_ready(const std::shared_ptr<server_conn>& c)
     if (c->ktls == 0 && m_ktls && c->handshaken && (c->ktls_wanted || c->out.size() >= m_ktls_min))
     {
         c->ktls_wanted = false;
-        switch (tls_context::start_kernel_tls(c->ssl))
+        switch (tls_context::switch_to_kernel(c->ssl, m_ktls,
+                                              "the kernel has no TLS layer to give (modprobe tls), so TLS is encrypted here"))
         {
             case tls_context::kernel_switch::on: c->ktls = 1; break;
-            case tls_context::kernel_switch::no: break;
-            case tls_context::kernel_switch::unavailable:
-                m_ktls = false;
-                LOG_WARN("the kernel has no TLS layer to give (modprobe tls), so TLS is encrypted here");
-                break;
+            case tls_context::kernel_switch::no:
+            case tls_context::kernel_switch::unavailable: break;
             case tls_context::kernel_switch::failed: close_conn(c); return false;
         }
     }

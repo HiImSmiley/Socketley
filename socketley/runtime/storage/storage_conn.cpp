@@ -1452,15 +1452,15 @@ bool storage_run::tls_encrypt(const std::shared_ptr<conn>& c)
         tls_context::take_out(c->ssl, c->wbuf, tls_write_cap - (c->wbuf.size() - c->woff));
     // A mark the records stopped at, met once nothing before it is left to write: the send key going to the kernel,
     // or a record of its own type sent here.
-    while (c->woff >= c->wbuf.size() && tls_context::has_pending_out(c->ssl))
+    if (c->woff >= c->wbuf.size())
     {
-        const auto step = tls_context::kernel_step(c->ssl);
-        if (step == tls_context::kernel_step_result::failed)
+        const auto next = tls_context::drain_to_kernel(c->ssl, c->wbuf, tls_write_cap);
+        if (next == tls_context::kernel_drain::failed)
         {
             close_conn(c);
             return false;
         }
-        if (step == tls_context::kernel_step_result::wait)
+        if (next == tls_context::kernel_drain::wait)
         {
             // Room on the socket says when to go on; a wait already armed for a file goes on with it instead.
             if (!c->poll_pending)
@@ -1493,9 +1493,6 @@ bool storage_run::tls_encrypt(const std::shared_ptr<conn>& c)
             }
             return true;
         }
-        if (step == tls_context::kernel_step_result::idle)
-            break;
-        tls_context::take_out(c->ssl, c->wbuf, tls_write_cap);
     }
     return true;
 }
@@ -2602,14 +2599,10 @@ void storage_run::send_file(const std::shared_ptr<conn>& c, response head, int f
     // A TLS connection of one exchange at a time takes the same path once a large object moves its key to the kernel.
     if (c->ssl && !c->stream() && !c->h2 && m_kernel_tls && len > kernel_tls_min)
     {
-        const auto k = tls_context::start_kernel_tls(c->ssl);
+        const auto k = tls_context::switch_to_kernel(c->ssl, m_kernel_tls,
+            "storage: the kernel has no TLS layer to give (modprobe tls), so objects over TLS are encrypted here");
         c->spliced = k == tls_context::kernel_switch::on;
-        if (k == tls_context::kernel_switch::unavailable)
-        {
-            m_kernel_tls = false;
-            LOG_WARN("storage: the kernel has no TLS layer to give (modprobe tls), so objects over TLS are encrypted here");
-        }
-        else if (k == tls_context::kernel_switch::failed)
+        if (k == tls_context::kernel_switch::failed)
         {
             m_loop.close_fd(fd);
             c->file_fd = -1;

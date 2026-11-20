@@ -603,17 +603,16 @@ void http_peer::advance()
 bool http_peer::flush_cipher()
 {
     std::string cipher;
-    while (tls_context::take_out(m_ssl, cipher) == 0)
+    // A mark in the stream: the send key going to the kernel, or a record of its own type sent here.
+    switch (tls_context::drain_to_kernel(m_ssl, cipher))
     {
-        // A mark in the stream: the send key going to the kernel, or a record of its own type sent here.
-        const auto step = tls_context::kernel_step(m_ssl);
-        if (step == tls_context::kernel_step_result::failed)
-        {
+        case tls_context::kernel_drain::cipher: break;
+        case tls_context::kernel_drain::clear: return false;
+        case tls_context::kernel_drain::failed:
             m_write_failed = true;
             receive();
             return true;
-        }
-        if (step == tls_context::kernel_step_result::wait)
+        case tls_context::kernel_drain::wait:
         {
             const uint64_t gen = m_gen;
             auto alive = m_alive;
@@ -632,8 +631,6 @@ bool http_peer::flush_cipher()
                 finish(false, "the ring is full");
             return true;
         }
-        if (step == tls_context::kernel_step_result::idle || !tls_context::has_pending_out(m_ssl))
-            return false;
     }
     send(std::make_shared<std::string>(std::move(cipher)), 0);
     return true;

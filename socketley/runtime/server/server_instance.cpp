@@ -1682,14 +1682,10 @@ void server_instance::serve_http(server_connection* conn, const std::string& pat
         bool plain_socket = !conn->ssl;
         if (conn->ssl && !is_html && m_kernel_tls && send_len > HTTP_KERNEL_TLS_MIN_FILE)
         {
-            const auto k = tls_context::start_kernel_tls(conn->ssl);
+            const auto k = tls_context::switch_to_kernel(conn->ssl, m_kernel_tls,
+                "server: the kernel has no TLS layer to give (modprobe tls), so files over TLS are encrypted here");
             plain_socket = k == tls_context::kernel_switch::on;
-            if (k == tls_context::kernel_switch::unavailable)
-            {
-                m_kernel_tls = false;
-                LOG_WARN("server: the kernel has no TLS layer to give (modprobe tls), so files over TLS are encrypted here");
-            }
-            else if (k == tls_context::kernel_switch::failed)
+            if (k == tls_context::kernel_switch::failed)
             {
                 drop_file();
                 conn->closing = true;
@@ -6856,17 +6852,13 @@ void server_instance::tls_flush(server_connection* conn)
     // owns, because the BIO's storage moves under an SQE -- and it rides in
     // write_batch[0] so the short-write retry needs no TLS case.
     auto cipher = tls_context::out_buffer();
-    while (SOCKETLEY_UNLIKELY(tls_context::take_out(conn->ssl, *cipher) == 0))
+    // A mark in the stream: the send key going to the kernel, or a record of its own type sent here.
+    switch (tls_context::drain_to_kernel(conn->ssl, *cipher))
     {
-        // A mark in the stream: the send key going to the kernel, or a record of its own type sent here.
-        const auto step = tls_context::kernel_step(conn->ssl);
-        if (step == tls_context::kernel_step_result::failed)
-        {
-            conn->closing = true;
-            return;
-        }
-        if (step == tls_context::kernel_step_result::wait)
-        {
+        case tls_context::kernel_drain::cipher: break;
+        case tls_context::kernel_drain::clear: return;
+        case tls_context::kernel_drain::failed: conn->closing = true; return;
+        case tls_context::kernel_drain::wait:
             if (!conn->tls_wait_pending)
             {
                 conn->tls_wait_req = { this, nullptr, conn->fd, 0, op_splice, conn->generation };
@@ -6874,9 +6866,6 @@ void server_instance::tls_flush(server_connection* conn)
                 if (!conn->tls_wait_pending)
                     conn->closing = true;
             }
-            return;
-        }
-        if (step == tls_context::kernel_step_result::idle || !tls_context::has_pending_out(conn->ssl))
             return;
     }
 

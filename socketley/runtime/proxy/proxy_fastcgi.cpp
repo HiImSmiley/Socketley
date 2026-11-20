@@ -794,15 +794,9 @@ bool proxy_instance::fcgi_kernel_file(proxy_client_connection* conn, uint64_t le
 
 bool proxy_instance::client_kernel_tls(proxy_client_connection* conn)
 {
-    if (!m_kernel_tls)
-        return false;
-    const auto k = tls_context::start_kernel_tls(conn->ssl);
-    if (k == tls_context::kernel_switch::unavailable)
-    {
-        m_kernel_tls = false;
-        LOG_WARN("proxy: the kernel has no TLS layer to give (modprobe tls), so files over TLS are encrypted here");
-    }
-    else if (k == tls_context::kernel_switch::failed)
+    const auto k = tls_context::switch_to_kernel(conn->ssl, m_kernel_tls,
+        "proxy: the kernel has no TLS layer to give (modprobe tls), so files over TLS are encrypted here");
+    if (k == tls_context::kernel_switch::failed)
         conn->closing = true;
     return k == tls_context::kernel_switch::on;
 }

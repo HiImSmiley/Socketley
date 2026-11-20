@@ -814,29 +814,22 @@ void mqtt_run::maybe_kernel_tls(conn& c, size_t bytes)
 {
     if (!m_kernel_tls || !c.handshaken || bytes < kernel_tls_min)
         return;
-    const auto k = tls_context::start_kernel_tls(c.ssl);
+    const auto k = tls_context::switch_to_kernel(c.ssl, m_kernel_tls,
+        "mqtt: the kernel has no TLS layer to give (modprobe tls), so payloads over TLS are encrypted here");
     c.ktls = k == tls_context::kernel_switch::on;
-    if (k == tls_context::kernel_switch::unavailable)
-    {
-        m_kernel_tls = false;
-        LOG_WARN("mqtt: the kernel has no TLS layer to give (modprobe tls), so payloads over TLS are encrypted here");
-    }
-    else if (k == tls_context::kernel_switch::failed)
+    if (k == tls_context::kernel_switch::failed)
         kernel_failed(c);
 }
 
 bool mqtt_run::kernel_marks(conn& c)
 {
-    for (;;)
+    m_tls_out.clear();
+    switch (tls_context::drain_to_kernel(c.ssl, m_tls_out))
     {
-        m_tls_out.clear();
-        if (tls_context::take_out(c.ssl, m_tls_out) > 0)
-        {
+        case tls_context::kernel_drain::cipher:
             queue_owned(c, m_tls_out);
             return true;
-        }
-        if (!tls_context::has_pending_out(c.ssl))
-        {
+        case tls_context::kernel_drain::clear:
             // The key goes on the socket here if it is due, with nothing written behind it yet.
             if (!tls_context::kernel_ready(c.ssl))
             {
@@ -847,12 +840,7 @@ bool mqtt_run::kernel_marks(conn& c)
             std::move(c.held.begin(), c.held.end(), std::back_inserter(c.queue));
             c.held.clear();
             return true;
-        }
-        const auto step = tls_context::kernel_step(c.ssl);
-        if (step == tls_context::kernel_step_result::progressed)
-            continue;
-        if (step == tls_context::kernel_step_result::wait)
-        {
+        case tls_context::kernel_drain::wait:
             c.wr         = io_request{};
             c.wr.owner   = this;
             c.wr.buffer  = reinterpret_cast<char*>(&c);
@@ -863,10 +851,11 @@ bool mqtt_run::kernel_marks(conn& c)
             // The ring had no room; a turn later it may.
             c.reflush    = !c.wr_pending;
             return false;
-        }
-        kernel_failed(c);
-        return false;
+        case tls_context::kernel_drain::failed:
+            break;
     }
+    kernel_failed(c);
+    return false;
 }
 
 void mqtt_run::kernel_failed(conn& c)

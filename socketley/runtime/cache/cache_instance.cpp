@@ -2202,14 +2202,10 @@ bool cache_instance::tls_flush(client_connection* conn)
         // The first large answer moves the send key to the kernel, which then encrypts all this connection sends.
         if (SOCKETLEY_UNLIKELY(!conn->tls_kernel && m_kernel_tls && conn->write_queue.bytes() >= kernel_tls_min))
         {
-            const auto k = tls_context::start_kernel_tls(conn->ssl);
+            const auto k = tls_context::switch_to_kernel(conn->ssl, m_kernel_tls,
+                "cache: the kernel has no TLS layer to give (modprobe tls), so answers over TLS are encrypted here");
             conn->tls_kernel = k == tls_context::kernel_switch::on;
-            if (k == tls_context::kernel_switch::unavailable)
-            {
-                m_kernel_tls = false;
-                LOG_WARN("cache: the kernel has no TLS layer to give (modprobe tls), so answers over TLS are encrypted here");
-            }
-            else if (k == tls_context::kernel_switch::failed)
+            if (k == tls_context::kernel_switch::failed)
             {
                 conn->closing = true;
                 return true;
@@ -2296,28 +2292,23 @@ bool cache_instance::tls_kernel_flush(client_connection* conn)
     // What OpenSSL holds goes first: the records it encrypted before the key change, then any of a type of its own
     // (an alert, a key update), each sent at its mark with nothing of this connection's in flight.
     std::string cipher;
-    while (tls_context::take_out(conn->ssl, cipher) == 0 && tls_context::has_pending_out(conn->ssl))
+    const auto next = tls_context::drain_to_kernel(conn->ssl, cipher);
+    if (next == tls_context::kernel_drain::failed)
     {
-        const auto step = tls_context::kernel_step(conn->ssl);
-        if (step == tls_context::kernel_step_result::failed)
-        {
-            conn->closing = true;
-            return true;
-        }
-        if (step == tls_context::kernel_step_result::wait)
-        {
-            // Room for the typed record, waited for as a write is, so every close decision waits for it too.
-            for (uint32_t i = 0; i < conn->write_batch_count; i++)
-                { conn->write_batch[i].clear(); conn->write_batch_seg[i].reset(); }
-            conn->write_batch_count = 0;
-            conn->write_req.type = op_poll;
-            conn->write_pending = m_loop->submit_poll_add(conn->fd, POLLOUT, &conn->write_req);
-            return conn->write_pending;
-        }
-        if (step == tls_context::kernel_step_result::idle)
-            break;
+        conn->closing = true;
+        return true;
     }
-    if (cipher.empty())
+    if (next == tls_context::kernel_drain::wait)
+    {
+        // Room for the typed record, waited for as a write is, so every close decision waits for it too.
+        for (uint32_t i = 0; i < conn->write_batch_count; i++)
+            { conn->write_batch[i].clear(); conn->write_batch_seg[i].reset(); }
+        conn->write_batch_count = 0;
+        conn->write_req.type = op_poll;
+        conn->write_pending = m_loop->submit_poll_add(conn->fd, POLLOUT, &conn->write_req);
+        return conn->write_pending;
+    }
+    if (next == tls_context::kernel_drain::clear)
     {
         // Plaintext reaches the socket only once the kernel holds the key and nothing of OpenSSL's waits.
         if (SOCKETLEY_UNLIKELY(!tls_context::kernel_ready(conn->ssl)))

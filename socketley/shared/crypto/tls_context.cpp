@@ -1811,6 +1811,37 @@ tls_context::kernel_step_result tls_context::kernel_step(SSL* ssl)
 #endif
 }
 
+tls_context::kernel_switch tls_context::switch_to_kernel(SSL* ssl, bool& enabled, std::string_view warning)
+{
+    if (!enabled)
+        return kernel_switch::no;
+    const kernel_switch k = start_kernel_tls(ssl);
+    if (k == kernel_switch::unavailable)
+    {
+        enabled = false;
+        LOG_WARN(std::string(warning).c_str());
+    }
+    return k;
+}
+
+tls_context::kernel_drain tls_context::drain_to_kernel(SSL* ssl, std::string& out, size_t max)
+{
+    for (;;)
+    {
+        if (take_out(ssl, out, max) > 0)
+            return kernel_drain::cipher;
+        if (!has_pending_out(ssl))
+            return kernel_drain::clear;
+        switch (kernel_step(ssl))
+        {
+            case kernel_step_result::progressed: continue;
+            case kernel_step_result::idle: return kernel_drain::clear;
+            case kernel_step_result::wait: return kernel_drain::wait;
+            case kernel_step_result::failed: return kernel_drain::failed;
+        }
+    }
+}
+
 bool tls_context::kernel_sends(SSL* ssl)
 {
 #if SOCKETLEY_KTLS

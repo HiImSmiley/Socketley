@@ -11974,57 +11974,54 @@ bool proxy_instance::tls_flush(Conn* conn)
     // owns, because the BIO's storage moves under an SQE -- and it rides in
     // write_batch[0] so the retry paths need no TLS case.
     auto cipher = tls_context::out_buffer();
-    while (SOCKETLEY_UNLIKELY(tls_context::take_out(conn->ssl, *cipher) == 0))
+    // A mark in the stream, on a client whose send key moves to the kernel: the key put on the socket, or a record
+    // of its own type sent here.
+    const auto next = tls_context::drain_to_kernel(conn->ssl, *cipher);
+    if (next == tls_context::kernel_drain::failed)
     {
-        // A mark in the stream, on a client whose send key moves to the kernel: the key put on the socket, or a
-        // record of its own type sent here.
-        const auto step = tls_context::kernel_step(conn->ssl);
-        if (step == tls_context::kernel_step_result::failed)
+        conn->closing = true;
+        return true;
+    }
+    if (next == tls_context::kernel_drain::clear)
+        return true;
+    if (next == tls_context::kernel_drain::wait)
+    {
+        if constexpr (std::is_same_v<Conn, proxy_client_connection>)
         {
-            conn->closing = true;
-            return true;
-        }
-        if (step == tls_context::kernel_step_result::wait)
-        {
-            if constexpr (std::is_same_v<Conn, proxy_client_connection>)
+            // Room on the socket says when to go on, judged by the descriptor and generation it was asked for.
+            if (!conn->tls_wait && m_files)
             {
-                // Room on the socket says when to go on, judged by the descriptor and generation it was asked for.
-                if (!conn->tls_wait && m_files)
+                const int fd = conn->fd;
+                const uint32_t gen = conn->generation;
+                conn->tls_wait = m_files->io.poll(fd, POLLOUT, [this, fd, gen](int64_t res)
                 {
-                    const int fd = conn->fd;
-                    const uint32_t gen = conn->generation;
-                    conn->tls_wait = m_files->io.poll(fd, POLLOUT, [this, fd, gen](int64_t res)
+                    if (!m_loop || fd < 0 || fd >= MAX_FDS || m_conn_idx[fd].side != conn_client)
+                        return;
+                    proxy_client_connection* c = m_conn_idx[fd].client;
+                    if (c->generation != gen)
+                        return;
+                    c->tls_wait = false;
+                    if (res < 0 || (res & (POLLERR | POLLHUP)) != 0 || !flush_client_write_queue(c))
                     {
-                        if (!m_loop || fd < 0 || fd >= MAX_FDS || m_conn_idx[fd].side != conn_client)
-                            return;
-                        proxy_client_connection* c = m_conn_idx[fd].client;
-                        if (c->generation != gen)
-                            return;
-                        c->tls_wait = false;
-                        if (res < 0 || (res & (POLLERR | POLLHUP)) != 0 || !flush_client_write_queue(c))
-                        {
+                        close_pair(fd, c->ex.backend_fd);
+                        return;
+                    }
+                    // A closing connection waited here to send its close_notify, which its FIN goes behind, and
+                    // with nothing else in flight no other completion comes back to end it.
+                    if (c->closing && !c->tls_wait && !c->write_pending && !tls_owes_output(c))
+                    {
+                        shutdown_client_write(c);
+                        if (!client_op_in_flight(c))
                             close_pair(fd, c->ex.backend_fd);
-                            return;
-                        }
-                        // A closing connection waited here to send its close_notify, which its FIN goes behind, and
-                        // with nothing else in flight no other completion comes back to end it.
-                        if (c->closing && !c->tls_wait && !c->write_pending && !tls_owes_output(c))
-                        {
-                            shutdown_client_write(c);
-                            if (!client_op_in_flight(c))
-                                close_pair(fd, c->ex.backend_fd);
-                        }
-                    });
-                    if (!conn->tls_wait)
-                        conn->closing = true;
-                }
+                    }
+                });
+                if (!conn->tls_wait)
+                    conn->closing = true;
             }
-            else
-                conn->closing = true;
-            return true;
         }
-        if (step == tls_context::kernel_step_result::idle || !tls_context::has_pending_out(conn->ssl))
-            return true;
+        else
+            conn->closing = true;
+        return true;
     }
 
     // Nothing is in flight (checked above), so any batch entries still held are

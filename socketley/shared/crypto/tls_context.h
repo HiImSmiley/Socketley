@@ -165,6 +165,13 @@ public:
     static bool kernel_ready(SSL* ssl);
     // The kernel holds this connection's send key, or will at a mark already written.
     static bool kernel_sends(SSL* ssl);
+    // A runtime's switch of one connection: off for good, with `warning` said once, when the kernel has no TLS layer.
+    static kernel_switch switch_to_kernel(SSL* ssl, bool& enabled, std::string_view warning);
+    // What a connection whose key goes to the kernel does next, the one decision every runtime's write path asks:
+    // send `out`, the records OpenSSL made before a mark (at most `max` taken); wait for room on the socket; go on,
+    // nothing of OpenSSL's waiting; or end.  How the caller writes and waits stays its own.
+    enum class kernel_drain { cipher, clear, wait, failed };
+    static kernel_drain drain_to_kernel(SSL* ssl, std::string& out, size_t max = SIZE_MAX);
     // Offers HTTP/2 by ALPN to a client that asks for "h2", HTTP/1.1 being what one that does not speaks; off unless a
     // runtime that serves HTTP/2 turns it on. Whether a finished handshake chose it.
     void enable_h2(bool on);

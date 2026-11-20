@@ -1615,29 +1615,22 @@ void mail_run::maybe_kernel_tls(conn& c, size_t bytes)
     // kernel's key, which carries the compressed bytes as any others.
     if (!m_kernel_tls || c.zout || bytes < kernel_tls_min)
         return;
-    const auto k = tls_context::start_kernel_tls(c.ssl);
+    const auto k = tls_context::switch_to_kernel(c.ssl, m_kernel_tls,
+        "mail: the kernel has no TLS layer to give (modprobe tls), so messages over TLS are encrypted here");
     c.ktls = k == tls_context::kernel_switch::on;
-    if (k == tls_context::kernel_switch::unavailable)
-    {
-        m_kernel_tls = false;
-        LOG_WARN("mail: the kernel has no TLS layer to give (modprobe tls), so messages over TLS are encrypted here");
-    }
-    else if (k == tls_context::kernel_switch::failed)
+    if (k == tls_context::kernel_switch::failed)
         kernel_failed(c);
 }
 
 bool mail_run::kernel_marks(conn& c)
 {
-    for (;;)
+    m_tls_out.clear();
+    switch (tls_context::drain_to_kernel(c.ssl, m_tls_out))
     {
-        m_tls_out.clear();
-        if (tls_context::take_out(c.ssl, m_tls_out) > 0)
-        {
+        case tls_context::kernel_drain::cipher:
             queue_owned(c, m_tls_out);
             return true;
-        }
-        if (!tls_context::has_pending_out(c.ssl))
-        {
+        case tls_context::kernel_drain::clear:
             // The key goes on the socket here if it is due, with nothing written behind it yet.
             if (!tls_context::kernel_ready(c.ssl))
             {
@@ -1648,12 +1641,7 @@ bool mail_run::kernel_marks(conn& c)
             std::move(c.held.begin(), c.held.end(), std::back_inserter(c.queue));
             c.held.clear();
             return true;
-        }
-        const auto step = tls_context::kernel_step(c.ssl);
-        if (step == tls_context::kernel_step_result::progressed)
-            continue;
-        if (step == tls_context::kernel_step_result::wait)
-        {
+        case tls_context::kernel_drain::wait:
             c.wr         = io_request{};
             c.wr.owner   = this;
             c.wr.buffer  = reinterpret_cast<char*>(&c);
@@ -1665,10 +1653,11 @@ bool mail_run::kernel_marks(conn& c)
             if (c.reflush)
                 retry_io(c);
             return false;
-        }
-        kernel_failed(c);
-        return false;
+        case tls_context::kernel_drain::failed:
+            break;
     }
+    kernel_failed(c);
+    return false;
 }
 
 void mail_run::kernel_failed(conn& c)
