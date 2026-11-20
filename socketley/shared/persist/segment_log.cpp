@@ -1,5 +1,6 @@
 #include "segment_log.h"
 
+#include "segment_log_codec.h"
 #include "../util/nh_hash.h"
 
 #include <algorithm>
@@ -1021,8 +1022,12 @@ void compaction::run()
     std::unordered_map<socketley::nh128, int64_t, by_hash> newest;
     uint64_t key_bytes = 0;
     bool over = false;
+    std::string opened;
     const auto note = [&](const char* p, const batch_view& b) {
-        if (b.compression() != codec::none || b.control())
+        // A batch that does not open gives no key to the table and is kept whole below.
+        std::string_view records;
+        const char* bad = nullptr;
+        if (b.control() || !open_records(p, b, opened, records, bad))
             return;
         for_each_record(p, b, [&](const record_view& r) {
             if (r.key_null)
@@ -1033,7 +1038,7 @@ void compaction::run()
             else if (r.offset > it->second)
                 it->second = r.offset;
             over = over || key_bytes > key_budget;
-        });
+        }, records);
     };
     for (const auto& s : sealed)
         if (!each_batch(s.fd, s.size, note))
@@ -1075,12 +1080,13 @@ void compaction::run()
             file.append(p, len);
         };
         const bool read = each_batch(s.fd, s.size, [&](const char* p, const batch_view& b) {
-            // What cannot be read record by record is kept whole: a compressed batch, a control batch.
-            if (b.compression() != codec::none || b.control())
+            // What cannot be read record by record is kept whole: a control batch, one that does not open.
+            std::string_view batch_records;
+            const char* bad = nullptr;
+            if (b.control() || !open_records(p, b, opened, batch_records, bad))
                 return add(p, b.size(), b);
             std::string records;
             int32_t kept = 0, total = 0;
-            const std::string_view batch_records(p + batch_header, b.size() - batch_header);
             size_t at = 0;
             for_each_record(p, b, [&](const record_view& r) {
                 // Each record's bytes, walked again alongside the views, so a kept one is copied as it was.
@@ -1097,13 +1103,15 @@ void compaction::run()
                 }
                 ++total;
                 at = end;
-            });
+            }, batch_records);
             if (kept == total)
                 return add(p, b.size(), b);
             if (kept == 0)
                 return;
-            // The batch again with the records kept, its base offset, last offset delta and producer as they were.
+            // The batch again with the records kept, its base offset, last offset delta and producer as they were;
+            // uncompressed, since what was opened is not compressed again.
             std::string nb(p, batch_header);
+            nb[22] = static_cast<char>(static_cast<uint8_t>(nb[22]) & ~attr::codec_mask);
             nb += records;
             store_be32(nb.data() + 8, static_cast<int32_t>(nb.size() - batch_prefix));
             store_be32(nb.data() + 57, kept);

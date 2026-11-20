@@ -8,6 +8,7 @@
 #   * offsets renumbered by the rewrite, so a consumer's committed offset points at another record
 #   * a batch rewritten with a CRC that no longer matches (the fetch below checks every one)
 #   * a keyless record taken into a compacted topic
+#   * a compressed batch kept whole by the cleaner, so the old values in it outlive the newer ones
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -47,7 +48,8 @@ check("a record without a key is INVALID_RECORD", e == 87, e)
 newest = {}
 for rnd in range(40):
     recs = [(b"k%d" % i, b"v%d-%d-" % (i, rnd) + b"x" * 100, []) for i in range(10)]
-    _, e, base = k.produce(c, "latest", 0, k.batch(recs))
+    # The first half as gzip, which the cleaner opens, filters and writes again uncompressed.
+    _, e, base = k.produce(c, "latest", 0, k.batch(recs, codec=1 if rnd < 20 else 0), v=7)
     for i in range(10):
         newest[b"k%d" % i] = (base + i, recs[i][1])
 check("400 records went in", e == 0 and base == 390, (e, base))
@@ -78,6 +80,8 @@ for o, key, val, _ in got:
 check("the newest record of every key is there at its own offset", all(last.get(k2) == v for k2, v in newest.items()),
       [(k2, last.get(k2), v) for k2, v in newest.items() if last.get(k2) != v][:3])
 check("offsets only rise", all(a[0] < b[0] for a, b in zip(got, got[1:])), [g[0] for g in got[:20]])
+gz = [g for g in got if int(g[2].split(b"-")[1]) < 20]
+check("no record of the gzip rounds is left, each key written again after them", not gz, [g[:2] for g in gz[:3]])
 e, end, _ = k.list_offsets(c, "latest", 0, -1)
 check("the log's end is where it was", end == 400, end)
 PY

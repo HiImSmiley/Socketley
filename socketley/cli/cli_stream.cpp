@@ -19,7 +19,7 @@
 #include "../daemon/ipc_client.h"
 #include "../shared/json/json_doc.h"
 #include "../shared/persist/read_file.h"
-#include "../shared/persist/segment_log_batch.h"
+#include "../shared/persist/segment_log_codec.h"
 #include "../shared/runtime/command_usage.h"
 
 namespace
@@ -75,6 +75,8 @@ int cli_stream_dump(int argc, char** argv)
     std::cout << "Dumping " << argv[3] << "\n";
     size_t at = 0;
     uint64_t batches = 0, bad_crc = 0;
+    std::string opened;
+    const char* bad_open = nullptr;
     while (at < data.size())
     {
         sl::batch_view b;
@@ -96,8 +98,7 @@ int cli_stream_dump(int argc, char** argv)
                   << ((b.attributes & sl::attr::log_append_time) ? "LogAppendTime" : "CreateTime") << ": " << b.max_ts
                   << " size: " << b.size() << " magic: 2 compresscodec: " << codec_name(b.compression())
                   << " crc: " << b.crc << " isvalid: " << (crc ? "true" : "false") << "\n";
-        if (records)
-            sl::for_each_record(data.data() + at, b, [](const sl::record_view& r) {
+        if (records && !sl::for_each_record_opened(data.data() + at, b, opened, [](const sl::record_view& r) {
                 std::cout << "| offset: " << r.offset << " " << "timestamp: " << r.timestamp << " keySize: "
                           << (r.key_null ? -1 : static_cast<int64_t>(r.key.size())) << " valueSize: "
                           << (r.value_null ? -1 : static_cast<int64_t>(r.value.size())) << " headerKeys: [";
@@ -105,7 +106,11 @@ int cli_stream_dump(int argc, char** argv)
                     std::cout << (i ? "," : "") << printable(r.headers[i].key);
                 std::cout << "] key: " << (r.key_null ? std::string("null") : printable(r.key))
                           << " payload: " << (r.value_null ? std::string("null") : printable(r.value)) << "\n";
-            });
+            }, bad_open))
+        {
+            std::cout << "| the records do not read: " << bad_open << "\n";
+            ++bad_crc;
+        }
         at += b.size();
     }
     return bad_crc ? 2 : 0;

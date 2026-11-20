@@ -16,6 +16,7 @@
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/net/address_key.h"
+#include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -428,6 +429,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
     op->correlation = corr;
     const bool acks0 = q.acks == 0;
     const bool acks_ok = q.acks == 0 || q.acks == 1 || q.acks == -1;
+    std::string opened;
     const int64_t now = now_ms();
     op->resp.responses.resize(q.topic_data.size());
     for (size_t ti = 0; ti < q.topic_data.size(); ++ti)
@@ -503,17 +505,46 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     e = err::transactional_id_authorization_failed;
                     break;
                 }
-                // A compacted topic keeps the newest record of each key, so a record without one has no place in it.
-                if (compacted(*tm) && b.compression() == seglog::codec::none)
+                // zstd came with Produce v7 (KIP-110), and a client asking in an older version cannot have sent it.
+                if (b.compression() == seglog::codec::zstd && v < 7)
                 {
-                    bool keyless = false;
-                    seglog::for_each_record(data + at, b, [&](const seglog::record_view& rec) { keyless |= rec.key_null; });
-                    if (keyless)
-                    {
-                        e = err::invalid_record;
-                        pr.error_message = "a compacted topic takes only records with a key";
-                        break;
-                    }
+                    e = err::unsupported_compression_type;
+                    break;
+                }
+                // The records read whole, opened when compressed, as Kafka's validator reads them: their count, their
+                // offset deltas running 0, 1, 2, and for a compacted topic a key on each, since the cleaner keeps the
+                // newest record of each key and a record without one has no place in it.
+                std::string_view records;
+                const char* why_not = nullptr;
+                if (!seglog::open_records(data + at, b, opened, records, why_not))
+                {
+                    e = err::corrupt_message;
+                    pr.error_message = why_not;
+                    break;
+                }
+                bool keyless = false, in_order = true;
+                int32_t delta = 0;
+                const bool whole = seglog::for_each_record(data + at, b, [&](const seglog::record_view& rec) {
+                    keyless |= rec.key_null;
+                    in_order &= rec.offset - b.base_offset == delta++;
+                }, records);
+                if (!whole || records.empty())
+                {
+                    e = err::corrupt_message;
+                    pr.error_message = "a record of the batch is cut off, or the batch holds another count of them";
+                    break;
+                }
+                if (!in_order || b.last_offset_delta != b.record_count - 1)
+                {
+                    e = err::invalid_record;
+                    pr.error_message = "the batch's offset deltas do not run from 0 to its last";
+                    break;
+                }
+                if (compacted(*tm) && keyless)
+                {
+                    e = err::invalid_record;
+                    pr.error_message = "a compacted topic takes only records with a key";
+                    break;
                 }
                 batches.emplace_back(at, b.size());
                 at += b.size();

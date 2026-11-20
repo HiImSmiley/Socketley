@@ -20268,6 +20268,24 @@ write and sync goes over the ring; at most one chain of writes and its
 is in flight per partition, and each loop turn submits one for every partition
 written to, so many producers share one sync.
 .PP
+A batch may be compressed with any codec Kafka has:
+.BR gzip ,
+.B snappy
+(a single block or snappy\-java's framing),
+.B lz4
+(the LZ4 frame) or
+.BR zstd ,
+the last from Produce v7 as in Kafka. It is kept as the client sent it, and its
+records are opened when it is taken, so a batch that does not open, holds
+another count of records than it says, or would open to more than 64 MiB is
+refused with
+.B CORRUPT_MESSAGE
+and never written. The CLI's
+.BR consume ,
+.B socketley.stream.read
+and the cleaner of a compacted topic open it the same way; the cleaner writes
+what it keeps of one again uncompressed.
+.PP
 Each shard is a broker of its own. With
 .BI "\-\-shards " n
 the stream listens on its port, which every shard answers, and each shard on
@@ -20530,8 +20548,8 @@ A segment file read without a daemon, a batch a line as
 prints it (offsets, sequences, producer, timestamp, size, codec, CRC and
 whether it holds), and with
 .B \-\-records
-each record of an uncompressed batch; exit 2 when a batch does not read or its
-CRC does not hold.
+each record, a compressed batch's opened first; exit 2 when a batch does not
+read, its CRC does not hold, or its records do not open.
 .TP
 .BI "socketley " stream " groups"
 .TP

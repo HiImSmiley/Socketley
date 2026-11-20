@@ -25,6 +25,7 @@
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/runtime/stats_text.h"
 #include "../../shared/crypto/password_hash.h"
+#include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/logging.h"
@@ -827,8 +828,10 @@ bool stream_run::open_offsets(std::string& why)
     m_offsets = seglog::log::open(m_ring, m_data_dir + "/__consumer_offsets-" + std::to_string(m_shard), o, rec, why);
     if (!m_offsets)
         return false;
-    m_offsets->replay([this](const char* p, const seglog::batch_view& b) {
-        seglog::for_each_record(p, b, [this](const seglog::record_view& r) {
+    std::string opened;
+    m_offsets->replay([this, &opened](const char* p, const seglog::batch_view& b) {
+        const char* bad = nullptr;
+        seglog::for_each_record_opened(p, b, opened, [this](const seglog::record_view& r) {
             std::string group, topic;
             int32_t part = 0;
             if (r.key_null || !parse_offset_key(r.key, group, topic, part))
@@ -841,7 +844,7 @@ bool stream_run::open_offsets(std::string& why)
             committed c;
             if (parse_offset_value(r.value, c.offset, c.leader_epoch, c.metadata, c.commit_ms))
                 m_groups.apply_commit(group, topic, part, c);
-        });
+        }, bad);
     });
     return true;
 }
@@ -1215,7 +1218,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             }
             // Records as the CLI prints them: offset, timestamp, key and value, each as bytes.
             socketley::bytes::writer w;
-            std::string body;
+            std::string body, opened;
             uint32_t n = 0;
             int64_t next = off;
             while (n < count)
@@ -1234,7 +1237,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                     const char* bad = nullptr;
                     if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad))
                         break;
-                    seglog::for_each_record(buf.data() + at, b, [&](const seglog::record_view& rec) {
+                    const char* bad_open = nullptr;
+                    seglog::for_each_record_opened(buf.data() + at, b, opened, [&](const seglog::record_view& rec) {
                         if (rec.offset < next || n >= count)
                             return;
                         socketley::bytes::writer one;
@@ -1244,7 +1248,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                         one.bytes(rec.value);
                         body += one.take();
                         ++n;
-                    });
+                    }, bad_open);
                     next = std::max(next, b.last_offset() + 1);
                     at += b.size();
                     progressed = true;

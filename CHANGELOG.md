@@ -49,8 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `socketley mqtt-passwd` writes the SCRAM credentials of the password beside its hash; mqtt and mail read such a
   line as before.
 - Duration flags take `y` (365 days).
+- A stream takes batches compressed with gzip, snappy, lz4 and zstd, opens them to check their records, and opens
+  them for `consume`, `socketley.stream.read`, `stream dump --records` and the cleaner of a compacted topic.
 
-A stream is refused without `--users` or `--anonymous`, and refuses `--listen`, `--tls` and `--lua`.
+A stream is refused without `--users` or `--anonymous`, and refuses `--listen` and `--lua`.
 
 ## [0.2.1] - 2026-11-17
 

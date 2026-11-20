@@ -12,6 +12,7 @@
 #   * a group whose second member is never given the leader's assignment, or a commit lost across a restart
 #   * a start that appends behind a torn end, so the next batch is unreadable to every consumer
 #   * the CLI's verbs not reaching the shard that leads the partition
+#   * a compressed batch taken without its records read, or read back other than sent by the CLI or the dump
 #   * kcat, kafka-python and confluent-kafka (where installed) failing against it
 set -uo pipefail
 
@@ -271,6 +272,65 @@ out=$("$BIN" events check 2>&1) && grep -q "bootstrap at 127.0.0.1:$P: answers K
 out=$("$BIN" stream dump "$T/data/orders-0/00000000000000000000.log" --records 2>&1)
 grep -q '^baseOffset: 0 lastOffset: 2 count: 3 .* isvalid: true$' <<<"$out" && grep -q '^| offset: 0 .* key: k1 payload: v1$' <<<"$out" \
     && ok || bad "stream dump reads the segment without a daemon, batches and records" "$out"
+
+# Compressed batches: each codec taken and read back; a broken one, a count it does not hold, zstd before Produce v7.
+"$BIN" events topic create packed >/dev/null 2>&1
+tally < <(timeout 60 python3 - "$P" "$HERE" 2>&1 <<'PY'
+import sys, struct
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
+def reseal(b):
+    b = bytearray(b)
+    struct.pack_into(">i", b, 8, len(b) - 12)
+    struct.pack_into(">I", b, 17, k.crc32c(bytes(b[21:])))
+    return bytes(b)
+c = k.Conn(port)
+names = {1: "gzip", 2: "snappy", 3: "lz4", 4: "zstd"}
+want = []
+for codec in (1, 2, 3, 4):
+    recs = [(b"k%d" % i, (names[codec] + "-%d " % i).encode() * 20, []) for i in range(5)]
+    blob = k.batch(recs, codec=codec)
+    if blob is None:
+        print("  SKIP: python module for %s is not installed" % names[codec])
+        continue
+    _, e, base = k.produce(c, "packed", 0, blob, v=7)
+    check("a %s batch is taken" % names[codec], e == 0, e)
+    want += [r[1] for r in recs]
+got = []
+off = 0
+while True:
+    err, part = k.fetch(c, "packed", 0, off)
+    bs = k.read_batches(part[4])
+    if not bs:
+        break
+    for b in bs:
+        got += [r[2] for r in b[2]]
+        off = b[1] + 1
+check("every compressed batch reads back, its records in order", got == want, (len(got), len(want)))
+good = k.batch([(b"x", b"y" * 300, [])] * 3, codec=1)
+_, e, _ = k.produce(c, "packed", 0, reseal(good[:-5]), v=7)
+check("a gzip batch cut short is CORRUPT_MESSAGE", e == 2, e)
+one = k.batch([(b"x", b"y" * 300, [])], codec=1)
+lie = bytearray(one)
+# Its header consistent with two records, the last delta 1 and the count 2, and only one record inside.
+struct.pack_into(">i", lie, 23, 1)
+struct.pack_into(">i", lie, 57, 2)
+_, e, _ = k.produce(c, "packed", 0, reseal(lie), v=7)
+check("a batch whose count its records do not hold is CORRUPT_MESSAGE", e == 2, e)
+z = k.batch([(b"x", b"zstd before v7", [])], codec=4)
+if z is not None:
+    _, e, _ = k.produce(c, "packed", 0, z, v=3)
+    check("zstd in Produce v3 is UNSUPPORTED_COMPRESSION_TYPE", e == 76, e)
+PY
+)
+out=$("$BIN" events consume packed --partition 0 --from earliest --count 20 2>&1)
+[ "$(printf '%s\n' "$out" | head -1)" = "$(python3 -c 'print("gzip-0 " * 20, end="")')" ] && ok \
+    || bad "consume from the CLI opens a gzip batch" "$(printf '%s\n' "$out" | head -2)"
+out=$("$BIN" stream dump "$T/data/packed-0/00000000000000000000.log" --records 2>&1)
+grep -q 'compresscodec: gzip .* isvalid: true$' <<<"$out" && grep -q '^| offset: 0 .* key: k0 payload: gzip-0 ' <<<"$out" \
+    && ok || bad "stream dump opens a compressed batch's records" "$(head -4 <<<"$out")"
 
 "$BIN" stop events >/dev/null 2>&1
 "$BIN" start events >/dev/null 2>&1 || bad "the stream starts again" "$(tail -3 "$SOCKETLEY_DLOG")"

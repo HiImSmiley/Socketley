@@ -38,8 +38,48 @@ def varint(v):
     return uvarint((v << 1) ^ (v >> 63) if v < 0 else v << 1)
 
 
-def batch(records, base_ts=None, producer_id=-1, epoch=-1, base_seq=-1, attributes=0):
-    """records: list of (key or None, value or None, [(hk, hv)])."""
+def compress(codec, data):
+    """The records of a batch compressed as a Kafka client does it: 1 gzip, 2 snappy, 3 lz4 frame, 4 zstd; None
+    when the module the codec needs is not installed (gzip needs none)."""
+    try:
+        if codec == 1:
+            import gzip
+            return gzip.compress(data, mtime=0)
+        if codec == 2:
+            import snappy
+            return snappy.compress(data)
+        if codec == 3:
+            import lz4.frame
+            return lz4.frame.compress(data)
+        if codec == 4:
+            import zstandard
+            return zstandard.ZstdCompressor().compress(data)
+    except ImportError:
+        return None
+    return data
+
+
+def decompress(codec, data):
+    if codec == 1:
+        import gzip
+        return gzip.decompress(data)
+    if codec == 2:
+        import snappy
+        if data.startswith(b"\x82SNAPPY\x00"):
+            import kafka.codec
+            return kafka.codec.snappy_decode(data)
+        return snappy.decompress(data)
+    if codec == 3:
+        import lz4.frame
+        return lz4.frame.decompress(data)
+    if codec == 4:
+        import zstandard
+        return zstandard.ZstdDecompressor().decompressobj().decompress(data)
+    return data
+
+
+def batch(records, base_ts=None, producer_id=-1, epoch=-1, base_seq=-1, attributes=0, codec=0):
+    """records: list of (key or None, value or None, [(hk, hv)]); codec as compress() takes it."""
     base_ts = int(time.time() * 1000) if base_ts is None else base_ts
     body = bytearray()
     for i, (k, v, hs) in enumerate(records):
@@ -51,6 +91,11 @@ def batch(records, base_ts=None, producer_id=-1, epoch=-1, base_seq=-1, attribut
         for hk, hv in hs:
             r += varint(len(hk)) + hk + varint(len(hv)) + hv
         body += varint(len(r)) + r
+    if codec:
+        body = compress(codec, bytes(body))
+        if body is None:
+            return None
+        attributes = (attributes & ~7) | codec
     after_crc = struct.pack(">hiqqqhii", attributes, len(records) - 1, base_ts, base_ts, producer_id, epoch,
                             base_seq, len(records)) + bytes(body)
     head = struct.pack(">qiib", 0, 4 + 1 + 4 + len(after_crc), 0, 2)
@@ -72,6 +117,8 @@ def read_batches(blob):
         attrs, last_delta, base_ts, max_ts, pid, pepoch, bseq, count = struct.unpack_from(">hiqqqhii", b, 21)
         recs = []
         p = 61
+        if attrs & 7:
+            b = b[:61] + decompress(attrs & 7, bytes(b[61:]))
 
         def rv():
             nonlocal p
@@ -86,30 +133,29 @@ def read_batches(blob):
                     break
             return (v >> 1) ^ -(v & 1)
 
-        if attrs & 7 == 0:
-            for _ in range(count):
-                ln = rv()
-                end = p + ln
-                p += 1
-                rv()
-                od = rv()
-                kl = rv()
-                k = None if kl < 0 else bytes(b[p:p + kl])
-                p += max(kl, 0)
-                vl = rv()
-                v = None if vl < 0 else bytes(b[p:p + vl])
-                p += max(vl, 0)
-                hs = []
-                for _h in range(rv()):
-                    hl = rv()
-                    hk = bytes(b[p:p + hl])
-                    p += hl
-                    hvl = rv()
-                    hv = bytes(b[p:p + hvl])
-                    p += hvl
-                    hs.append((hk, hv))
-                p = end
-                recs.append((base + od, k, v, hs))
+        for _ in range(count):
+            ln = rv()
+            end = p + ln
+            p += 1
+            rv()
+            od = rv()
+            kl = rv()
+            k = None if kl < 0 else bytes(b[p:p + kl])
+            p += max(kl, 0)
+            vl = rv()
+            v = None if vl < 0 else bytes(b[p:p + vl])
+            p += max(vl, 0)
+            hs = []
+            for _h in range(rv()):
+                hl = rv()
+                hk = bytes(b[p:p + hl])
+                p += hl
+                hvl = rv()
+                hv = bytes(b[p:p + hvl])
+                p += hvl
+                hs.append((hk, hv))
+            p = end
+            recs.append((base + od, k, v, hs))
         out.append((base, base + last_delta, recs))
         at += 12 + length
     return out

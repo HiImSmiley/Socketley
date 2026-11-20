@@ -11,6 +11,8 @@
 #     drops every second answer to a lose- topic; the same without idempotence is written twice, so the hook fired)
 #   * SCRAM-SHA-256 or -512 refused to the right password, or taken with a wrong one
 #   * TLS a client cannot verify or speak
+#   * a batch in gzip, snappy, lz4 or zstd refused, stored as another codec, or read back other than sent, by the
+#     client or by the CLI, which opens it itself
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -65,7 +67,8 @@ done
 # <c>-c for the commit, lose-<c> and lose-<c>-dup for the producers whose answers are lost.
 topics() {
     local c=$1
-    for spec in "cl $c-rw 1" "cl $c-g 4" "cl $c-c 1" "cl lose-$c 1" "cl lose-$c-dup 1" "cls $c-s 1" "clt $c-t 1"; do
+    for spec in "cl $c-rw 1" "cl $c-g 4" "cl $c-c 1" "cl lose-$c 1" "cl lose-$c-dup 1" "cls $c-s 1" "clt $c-t 1" \
+                "cl $c-z-gzip 1" "cl $c-z-snappy 1" "cl $c-z-lz4 1" "cl $c-z-zstd 1"; do
         set -- $spec
         "$BIN" "$1" topic create "$2" --partitions "$3" >/dev/null 2>&1 || bad "topic $2 is made on $1" ""
     done
@@ -154,6 +157,32 @@ if command -v kcat >/dev/null 2>&1; then
     grep -qi 'authentication' <<<"$out" && ! grep -q 'topic "w"' <<<"$out" && refused_by_stream $((P + 30)) && ok \
         || bad "kcat with a wrong password is refused" "$out"
 
+    # Each codec: batches of the codec on disk, read back by kcat and by the CLI, which opens them itself. Values that
+    # compress, since librdkafka sends a batch uncompressed when compressing it would not make it smaller.
+    PAD=$(printf '%0200d' 0)
+    for z in gzip snappy lz4 zstd; do
+        want=$(seq 1 30 | sed "s/^/$z-/; s/\$/ $PAD/")
+        printf '%s\n' "$want" | timeout 30 kcat -b "$B" -t "kc-z-$z" -p 0 -P -z "$z" -X linger.ms=20 -d msg 2>"$T/kcz.err" \
+            && ok || bad "kcat produces $z" "$(grep -v '^%7' "$T/kcz.err")"
+        got=$(timeout 30 kcat -b "$B" -t "kc-z-$z" -C -p 0 -o beginning -e -q 2>"$T/kc.err")
+        [ "$got" = "$want" ] && ok || bad "kcat consumes its $z batches" "$(head -c 300 <<<"$got") $(cat "$T/kc.err")"
+        # librdkafka 2.3.0 (kcat's here) wants Produce v0 served before it compresses with anything but zstd, which
+        # Kafka 4 no longer serves since KIP-896 and a stream never has, so it says so and sends the batch
+        # uncompressed; librdkafka 2.16.0 (confluent-kafka's) compresses, and its batches are checked below.
+        out=$("$BIN" stream dump "$T/plain/kc-z-$z-0/00000000000000000000.log" 2>&1)
+        if grep -q "compresscodec: $z .* isvalid: true" <<<"$out"; then
+            ok
+        elif [ "$z" != zstd ] && grep -q "Broker does not support compression type $z" "$T/kcz.err" \
+             && grep -q 'compresscodec: none .* isvalid: true' <<<"$out"; then
+            ok
+            echo "  kcat's librdkafka sends $z uncompressed to a broker without Produce v0, as to Kafka 4"
+        else
+            bad "the $z batches are kept as $z" "$(head -2 <<<"$out")"
+        fi
+        got=$("$BIN" cl consume "kc-z-$z" --partition 0 --from earliest --count 30 2>&1)
+        [ "$got" = "$want" ] && ok || bad "the CLI opens kcat's $z batches" "$(head -c 300 <<<"$got")"
+    done
+
     # TLS, verified against the test's CA.
     TX=(-X security.protocol=SSL -X ssl.ca.location="$T/ca.pem")
     printf 't1\nt2\n' | timeout 30 kcat -b "127.0.0.1:$PT" "${TX[@]}" -t kc-t -p 0 -P 2>"$T/kc.err" \
@@ -234,6 +263,8 @@ if mod == "kafka":
         except Exception as e:
             return True
     tls = dict(security_protocol="SSL", ssl_cafile=ca, ssl_check_hostname=True)
+    def packed(z):
+        return dict(compression_type=z)
     def lose(topic, idem):
         p = producer(enable_idempotence=idem, retries=20, retry_backoff_ms=20, reconnect_backoff_ms=20,
                      max_in_flight_requests_per_connection=1 if not idem else 5, linger_ms=0)
@@ -309,6 +340,8 @@ else:
         p.flush(6)
         return any(e.code() == ck.KafkaError._AUTHENTICATION for e in errs)
     tls = {"security.protocol": "SSL", "ssl.ca.location": ca}
+    def packed(z):
+        return {"compression.type": z}
     def lose(topic, idem):
         conf = {"enable.idempotence": idem, "linger.ms": 0, "batch.num.messages": 1, "retry.backoff.ms": 20,
                 "reconnect.backoff.ms": 20}
@@ -360,6 +393,17 @@ lose("lose-%s-dup" % c, False)
 got = read("lose-%s-dup" % c)
 check(who + ": without idempotence the lost answers are written twice, so the hook fired", len(got) > 12, got)
 
+# Each codec, produced the way the client compresses it and read back.
+for z in ("gzip", "snappy", "lz4", "zstd"):
+    want = ["%s-%d %s" % (z, i, "0" * 200) for i in range(1, 31)]
+    try:
+        sent = produce(producer(**packed(z)), "%s-z-%s" % (c, z), want)
+    except Exception as e:
+        sent = repr(e)
+    check(who + " produces " + z, sent is True, sent)
+    got = read("%s-z-%s" % (c, z))
+    check(who + " consumes its " + z + " batches", got == want, got[:3])
+
 # SCRAM, both hashes, and a wrong password.
 SB = "127.0.0.1:%d" % sport
 for mech in ("SCRAM-SHA-256", "SCRAM-SHA-512"):
@@ -378,6 +422,13 @@ PY
     d1=$(dups)
     [ "${d1:-0}" -gt "${d0:-0}" ] && ok || bad "the stream answered $mod's retries as duplicates" "$d0 -> $d1"
     refused_by_stream "$WP" && ok || bad "the stream itself refused $mod's wrong password" "$(stat_of "wp$WP" auth_failures)"
+    PAD=$(printf '%0200d' 0)
+    for z in gzip snappy lz4 zstd; do
+        out=$("$BIN" stream dump "$T/plain/$c-z-$z-0/00000000000000000000.log" 2>&1)
+        grep -q "compresscodec: $z .* isvalid: true" <<<"$out" && ok || bad "$mod's $z batches are kept as $z" "$(head -2 <<<"$out")"
+        got=$("$BIN" cl consume "$c-z-$z" --partition 0 --from earliest --count 30 2>&1)
+        [ "$got" = "$(seq 1 30 | sed "s/^/$z-/; s/\$/ $PAD/")" ] && ok || bad "the CLI opens $mod's $z batches" "$(head -c 300 <<<"$got")"
+    done
 done
 
 echo
