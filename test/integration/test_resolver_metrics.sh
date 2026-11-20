@@ -6,6 +6,7 @@
 #   families   the cache's lookups by result, validations by result, blocked, upstream questions, the cache's bytes,
 #              each with its TYPE; queries by transport with dot among them, a DoT question counted as DoT alone
 #   values     a miss, a hit and a block of the test's own counted where they belong
+#   tops       the names asked most and blocked most in `stats`, with their counts, and in no series of /metrics
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -89,6 +90,13 @@ if awk -v s="$sum" 'BEGIN{exit !(s > 0 && s < 10)}'; then ok "and their time sum
 has "# TYPE socketley_dns_ede_total counter" "$m" "# TYPE socketley_dns_ede_total counter"
 expect "an answer with EDE 15 (Blocked) counted under its code" "$(val 'socketley_dns_ede_total{name="rs",code="15"}')" 1
 expect "and no code it was not given" "$(grep -c 'socketley_dns_ede_total{name="rs",code="3"}' <<<"$m")" 0
+
+# The tops are stats lines, read from the same snapshot the scrape above waited for, and no series.
+st=$("$BIN" stats rs 2>/dev/null)
+expect "stats names the names asked most, with their counts" "$(grep '^top_name:' <<<"$st" | head -2 | tr '\n' '|')" \
+    "top_name:mail.example.lab. 3|top_name:www.example.lab. 2|"
+expect "and the names blocked most" "$(grep '^top_blocked:' <<<"$st" | tr '\n' '|')" "top_blocked:ads.example.lab. 1|"
+expect "neither is a series of /metrics" "$(grep -c 'top_name\|top_blocked' <<<"$m")" 0
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
