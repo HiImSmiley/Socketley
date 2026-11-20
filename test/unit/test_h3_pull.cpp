@@ -3,7 +3,7 @@
 
 // The endpoint's own structs are its translation unit's, so the cases below are compiled with it: they make the
 // connection and the stream by hand, with no socket, no QUIC and no ring, and drive pull() with a host that does what
-// the entrance does inside a take.
+// the entrance does inside a take. QUIC's own drop of a connection is, to HTTP/3, the application's gone().
 #include "shared/http/h3_endpoint.cpp"
 
 #ifdef SOCKETLEY_HTTP3
@@ -21,7 +21,7 @@ using namespace socketley::h3;
 struct letting_go_host final : host
 {
     endpoint* ep{nullptr};
-    std::shared_ptr<conn> hc;
+    std::shared_ptr<socketley::quic::conn> qc;
     bool did{false};
     // What the stream says its connection is, read right after the drop, while pull() still holds the stream.
     const conn* owner_after_drop{reinterpret_cast<const conn*>(1)};
@@ -37,7 +37,8 @@ struct letting_go_host final : host
             return;
         did = true;
         gone(st);
-        ep->drop(hc);
+        qc->dead = true;
+        ep->gone(*qc);
         owner_after_drop = st.owner;
     }
     void write_done(stream&) override {}
@@ -54,22 +55,21 @@ TEST_CASE("a stream let go of inside a take names no connection once that connec
     ep.h = &h;
     h.ep = &ep;
 
-    auto hc = std::make_shared<conn>();
+    auto qc = std::make_shared<socketley::quic::conn>();
+    auto made = std::make_unique<conn>();
+    conn* hc = made.get();
     hc->ep = &ep;
-    ep.conns.push_back(hc);
-    ep.per_address[hc->addr] = 1;
+    hc->qc = qc.get();
+    qc->app = std::move(made);
     auto owned = std::make_unique<stream>();
     stream* st = owned.get();
     st->sid = 0;
-    st->owner = hc.get();
+    st->owner = hc;
     st->opened = true;
     hc->streams[0] = std::move(owned);
-    h.hc = hc;
-
     // Kept here past the drop, so the connection the stream still named is not freed under pull() even when the
     // stream keeps naming it -- the check below is the defect, not a read of freed memory.
-    const std::shared_ptr<conn> kept = hc;
-    hc.reset();
+    h.qc = qc;
 
     pull(*st, std::string(3 * pull_slice, 'x'));
 
@@ -78,9 +78,8 @@ TEST_CASE("a stream let go of inside a take names no connection once that connec
     CHECK(h.takes == 1);
     CHECK(h.owner_after_drop == nullptr);
     CHECK(ep.doomed.empty());
-    CHECK(kept->dead);
-    CHECK(kept->streams.empty());
-    CHECK(ep.conns.empty());
+    CHECK(qc->dead);
+    CHECK(hc->streams.empty());
 }
 
 TEST_CASE("a stream let go of inside a take, its connection still open, gives the rest back to that connection")
@@ -104,13 +103,16 @@ TEST_CASE("a stream let go of inside a take, its connection still open, gives th
     endpoint ep;
     ep.h = &h;
 
-    auto hc = std::make_shared<conn>();
+    auto qc = std::make_shared<socketley::quic::conn>();
+    auto made = std::make_unique<conn>();
+    conn* hc = made.get();
     hc->ep = &ep;
-    ep.conns.push_back(hc);
+    hc->qc = qc.get();
+    qc->app = std::move(made);
     auto owned = std::make_unique<stream>();
     stream* st = owned.get();
     st->sid = 4;
-    st->owner = hc.get();
+    st->owner = hc;
     st->opened = true;
     hc->streams[4] = std::move(owned);
 
@@ -119,7 +121,7 @@ TEST_CASE("a stream let go of inside a take, its connection still open, gives th
     CHECK(h.takes == 1);
     CHECK(hc->streams.empty());
     CHECK(ep.doomed.empty());
-    CHECK_FALSE(hc->dead);
+    CHECK_FALSE(qc->dead);
 }
 
 #else
