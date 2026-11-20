@@ -1,0 +1,8 @@
+id: 0
+event: reset
+data: {}
+
+id: 1
+event: put
+data: {"collection":"orders","id":"e1","version":1,"doc":{"total":1}}
+

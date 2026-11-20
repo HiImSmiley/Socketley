@@ -1,0 +1,9 @@
+id: 8
+event: put
+data: {"collection":"orders","id":"o9","version":1,
+data: "doc":{}}
+
+id: 9
+event: put
+data: {"collection":"orders","id":"o9","version":2,"doc":[1,2]}
+

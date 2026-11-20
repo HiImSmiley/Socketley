@@ -1919,6 +1919,28 @@ project "fuzz_stream_web"
 
     fuzz_target_settings()
 
+project "fuzz_stream_routes"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_stream_routes.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_routes.cpp",
+        "socketley/runtime/stream/stream_cdc_events.cpp",
+        "socketley/shared/ipc/runtime_target.cpp",
+        "socketley/shared/http/http_url.cpp",
+        "socketley/shared/util/base64.cpp"
+    }
+
+    links { "crypto" }
+
+    fuzz_target_settings()
+
 project "fuzz_stream_config"
     kind "ConsoleApp"
     language "C++"
