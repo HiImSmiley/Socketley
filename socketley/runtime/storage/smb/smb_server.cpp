@@ -6,6 +6,7 @@
 #include "../../../shared/crypto/mac.h"
 #include "../../../shared/crypto/ntlm.h"
 #include "../../../shared/crypto/spnego.h"
+#include "../../../shared/storage/fs_handles.h"
 #include "../../../shared/storage/fs_names.h"
 #include "../../../shared/util/random_id.h"
 #include "../../../shared/util/unicode.h"
@@ -69,6 +70,12 @@ std::string share_name(std::string_view path)
 {
     const size_t slash = path.rfind('\\');
     return std::string(slash == std::string_view::npos ? path : path.substr(slash + 1));
+}
+
+// The id a key has at every open, the same as storage_fs gives a listing's entries.
+uint64_t stable_id(std::string_view bucket, std::string_view key)
+{
+    return std::hash<std::string>{}(std::string(bucket) + '\n' + std::string(key)) | 1;
 }
 
 bool same_name(std::string_view a, std::string_view b)
@@ -137,7 +144,7 @@ info_entry connection::entry_of(const open& o) const
         e.basics.end_of_file = o.staging->size();
         e.basics.allocation  = (e.basics.end_of_file + 4095) & ~uint64_t{4095};
     }
-    e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id;
+    e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id | 1;
     e.directory      = o.directory;
     e.delete_pending = o.delete_on_close;
     e.access         = o.writable ? access_all : access_read;
@@ -863,9 +870,25 @@ void connection::do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_
             r(status::access_denied, {});
             return;
         }
-        const auto opened = [this, w, q, key, sid, tid, action, writes, ro, r](fs::node n2, bool fresh2, bool dir)
+        const auto opened = [this, alive, w, q, key, sid, tid, share, who, action, writes, ro, r](fs::node n2, bool fresh2,
+                                                                                                    bool dir)
         {
+            // The share modes first: what another open refuses, or refuses it, is a sharing violation.
+            const std::string held = dir && !key.empty() && key.back() != '/' ? key + "/" : key;
+            const uint32_t uses = fs::uses_of_access(q.desired_access, !ro) | (fresh2 && !dir ? fs::use_write : 0);
+            m_store.open(who, share, held, uses, q.share_access & fs::use_all,
+                         [this, alive, w, q, key, sid, tid, share, action, writes, ro, r, n2, fresh2, dir](
+                             fs::fs_err e, std::shared_ptr<fs::handle> hd)
+            {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok)
+            {
+                r(status_of(e), {});
+                return;
+            }
             open o;
+            o.handle = std::move(hd);
             o.id = {m_next_open, m_next_open};
             ++m_next_open;
             o.session = sid;
@@ -877,6 +900,9 @@ void connection::do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_
             o.fresh = fresh2 && !dir;
             o.dirty = o.fresh;
             o.n = n2;
+            // An id that is the same for the key at every open, which a client takes for its inode number.
+            if (!o.n.file_id)
+                o.n.file_id = stable_id(share.bucket, o.key);
             create_resp a;
             a.action = action;
             a.basics = basics_of(n2);
@@ -893,15 +919,34 @@ void connection::do_create(const std::shared_ptr<work>& w, uint64_t sid, uint32_
                 else if (c.name == "QFid")
                 {
                     std::string d;
-                    put64(d, n2.file_id ? n2.file_id : o.id.volatile_id);
+                    put64(d, o.n.file_id);
                     d.append(24, '\0');
                     a.contexts.emplace_back("QFid", d);
                 }
             }
             w->last_id = o.id;
             const uint64_t vid = o.id.volatile_id;
+            const bool made_now = o.fresh;
             m_opens.emplace(vid, std::move(o));
-            r(status::success, build_create(a));
+            if (!made_now)
+            {
+                r(status::success, build_create(a));
+                return;
+            }
+            // A file made or emptied is so at once, as on Windows: a stat by its name before the close finds it.
+            commit(vid, [this, alive, vid, a, r](uint32_t st)
+            {
+                if (!*alive)
+                    return;
+                if (st != status::success)
+                {
+                    m_opens.erase(vid);
+                    r(st, {});
+                    return;
+                }
+                r(status::success, build_create(a));
+            });
+            });
         };
         if (!fresh || !want_dir)
         {
@@ -1021,30 +1066,65 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then)
         then(status::success);
         return;
     }
+    // One commit of a file at a time; what asks meanwhile is answered by the next, which finds what it must.
+    if (o->committing)
+    {
+        o->after_commit.push_back(std::move(then));
+        return;
+    }
+    o->committing = true;
+    const uint64_t writes = o->writes;
+    const auto finished = [this, vid](uint32_t st, const std::function<void(uint32_t)>& done)
+    {
+        open* q = open_of(vid);
+        std::vector<std::function<void(uint32_t)>> waiting;
+        if (q)
+        {
+            q->committing = false;
+            waiting.swap(q->after_commit);
+        }
+        done(st);
+        for (auto& w : waiting)
+            commit(vid, std::move(w));
+    };
     // A file made and never written is committed empty.
-    staged(vid, [this, vid, then](uint32_t st)
+    staged(vid, [this, vid, then, writes, finished](uint32_t st)
     {
         open* p = open_of(vid);
         if (st != status::success || !p)
         {
-            then(st);
+            finished(st, then);
             return;
         }
         auto alive = m_alive;
-        p->staging->commit([this, alive, vid, then](fs::fs_err e)
+        p->staging->commit([this, alive, vid, then, writes, finished](fs::fs_err e)
         {
             if (!*alive)
                 return;
             if (open* q = open_of(vid); q && e == fs::fs_err::ok)
             {
-                q->dirty = false;
+                // Writes that came while it was committed are the next commit's.
+                q->dirty = q->writes != writes;
                 q->fresh = false;
                 q->n.size = q->staging->size();
                 q->n.err = fs::fs_err::ok;
             }
-            then(status_of(e));
+            finished(status_of(e), then);
         });
     });
+}
+
+void connection::tick()
+{
+    // A file written and then left quiet for a second is the store's, though the client keep it open: Linux closes
+    // a second late and Windows keeps a file open as long as the program does.
+    const uint64_t now = m_now() / 10000;
+    std::vector<uint64_t> due;
+    for (const auto& [vid, o] : m_opens)
+        if (o.dirty && !o.committing && o.staging && now >= o.last_write_ms + 1000)
+            due.push_back(vid);
+    for (const uint64_t vid : due)
+        commit(vid, [](uint32_t) {});
 }
 
 void connection::do_close(uint64_t vid, std::string_view msg, reply r)
@@ -1156,6 +1236,12 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
         o->staging->read(q.offset, q.length, give);
         return;
     }
+    // Through the handle, which reads the file as it was opened when its key is gone or renamed by another client.
+    if (o->handle)
+    {
+        o->handle->read(q.offset, q.length, give);
+        return;
+    }
     const fs::share* sh = share_of(*o);
     if (!sh)
     {
@@ -1204,7 +1290,11 @@ void connection::do_write(uint64_t vid, std::string_view msg, reply r)
             return;
         }
         p->dirty = true;
-        p->staging->write(q.offset, data, [alive, n = data.size(), r](fs::fs_err e)
+        ++p->writes;
+        p->last_write_ms = m_now() / 10000;
+        // An offset of all ones writes at the end, as a file opened to append asks (MS-SMB2 3.3.5.13).
+        const uint64_t at = q.offset == ~uint64_t{0} ? p->staging->size() : q.offset;
+        p->staging->write(at, data, [alive, n = data.size(), r](fs::fs_err e)
         {
             if (!*alive)
                 return;
@@ -1550,12 +1640,7 @@ void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
                 r(status_of(e), {});
                 return;
             }
-            if (o->directory)
-            {
-                // A folder's rename moves what lies under it, which the drive's folder MOVE does; not here yet.
-                r(status::not_supported, {});
-                return;
-            }
+            // A folder's rename moves every key under it, which the backing does key by key; it has nothing to commit.
             const fs::share share = *sh;
             commit(vid, [this, alive, vid, share, to, replace, r](uint32_t st)
             {
@@ -1576,6 +1661,8 @@ void connection::do_set_info(uint64_t vid, std::string_view msg, reply r)
                     {
                         x->key = to;
                         x->staging.reset();
+                        if (x->handle)
+                            x->handle->renamed(to);
                     }
                     r(status_of(e), e == fs::fs_err::ok ? build_set_info() : std::string{});
                 });

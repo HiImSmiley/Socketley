@@ -70,6 +70,16 @@ void listener::stop()
     m_server.stop();
 }
 
+void listener::sweep(int64_t now, int64_t idle_secs)
+{
+    m_server.sweep(now, idle_secs);
+    m_server.for_each([](const std::shared_ptr<http::server_conn>& c)
+    {
+        if (auto* s = static_cast<conn*>(c.get()); s->smb)
+            s->smb->tick();
+    });
+}
+
 size_t listener::sessions() const
 {
     size_t n = 0;

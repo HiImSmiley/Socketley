@@ -19,6 +19,7 @@
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/storage/fs_locks.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/util/logging.h"
 
 namespace socketley::storage
@@ -172,6 +173,12 @@ public:
     // The staged bytes streamed into a put of the key, as a client's PUT of the same bytes would be stored.
     void commit(std::function<void(fs::fs_err)> cb) override
     {
+        // A commit asked for while one runs goes when it is over, with the bytes as they are then.
+        if (m_pump)
+        {
+            m_queued.push_back(std::move(cb));
+            return;
+        }
         s3_error err;
         auto op = m_run.begin_own_put(m_bucket, m_key, object_meta{}, m_size, err, false);
         if (!op)
@@ -271,7 +278,15 @@ private:
         p->cb = nullptr;
         auto self = std::move(p->self);
         m_pump.reset();
+        auto queued = std::move(m_queued);
+        m_queued.clear();
         cb(e);
+        if (!queued.empty())
+            commit([queued = std::move(queued)](fs::fs_err e2)
+            {
+                for (const auto& q : queued)
+                    q(e2);
+            });
     }
 
     void step(const std::shared_ptr<pump>& p)
@@ -380,8 +395,128 @@ private:
     int          m_fd{-1};
     std::string  m_tmp;
     uint64_t     m_size{0};
-    // The commit under way, held here so the put waiting for room has an owner.
+    // The commit under way, held here so the put waiting for room has an owner, and those asked for meanwhile.
     std::shared_ptr<pump> m_pump;
+    std::vector<std::function<void(fs::fs_err)>> m_queued;
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+};
+
+// ─── Handles ────────────────────────────────────────────────────────────────
+
+// An open's share modes in shard 0's table, and the object file it was opened on: read while the key holds that
+// version or none, and the key's newer version once another client has written one.
+class storage_handle final : public fs::handle
+{
+public:
+    storage_handle(storage_run& run, std::shared_ptr<conn> c, std::string bucket, std::string key, uint64_t id)
+        : m_run(run), m_store_alive(run.m_store.alive_token()), m_c(std::move(c)), m_bucket(std::move(bucket)),
+          m_key(std::move(key)), m_id(id)
+    {
+    }
+    ~storage_handle() override
+    {
+        *m_alive = false;
+        if (m_store_alive.expired() || !*m_store_alive.lock())
+        {
+            if (m_fd >= 0)
+                ::close(m_fd);
+            return;
+        }
+        if (m_fd >= 0)
+            m_run.m_loop.close_fd(m_fd);
+        bytes::writer w;
+        w.u64(m_id);
+        m_run.handle_op("G" + w.take(), [](fs::fs_err) {});
+    }
+
+    // The object file as it was opened, when it is one the drive reads as it lies.
+    void pin(open_result o)
+    {
+        if (o.status != st::ok || is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta) ||
+            !m_run.app_allowed(m_c, "GET", m_bucket, m_key, {}, &o.meta))
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            return;
+        }
+        if (m_fd >= 0)
+            m_run.m_loop.close_fd(m_fd);
+        m_fd   = o.fd;
+        m_off  = o.data_off;
+        m_meta = std::move(o.meta);
+    }
+
+    void read(uint64_t off, uint32_t len, std::function<void(fs::fs_err, std::string)> cb) override
+    {
+        auto alive = m_alive;
+        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, cb](st r, const object_meta& m)
+        {
+            if (!*alive)
+                return;
+            const bool there = r == st::ok && !is_delete_marker(m);
+            if (!there || (m_fd >= 0 && same_version(m, m_meta)))
+            {
+                read_pinned(off, len, cb);
+                return;
+            }
+            // Another client wrote the key since: its bytes are the file's now.
+            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, cb](open_result o)
+            {
+                if (!*alive)
+                {
+                    if (o.fd >= 0)
+                        ::close(o.fd);
+                    return;
+                }
+                pin(std::move(o));
+                read_pinned(off, len, cb);
+            });
+        });
+    }
+
+    void renamed(std::string key) override
+    {
+        m_key = std::move(key);
+        bytes::writer w;
+        w.u64(m_id);
+        w.bytes(m_bucket + '\0' + m_key);
+        m_run.handle_op("N" + w.take(), [](fs::fs_err) {});
+    }
+
+private:
+    void read_pinned(uint64_t off, uint32_t len, const std::function<void(fs::fs_err, std::string)>& cb)
+    {
+        if (m_fd < 0 || off >= m_meta.size)
+        {
+            cb(fs::fs_err::ok, {});
+            return;
+        }
+        auto buf = std::make_shared<std::string>(static_cast<size_t>(std::min<uint64_t>(len, m_meta.size - off)), '\0');
+        auto alive = m_alive;
+        if (!m_run.m_io.pread(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), m_off + off,
+            [alive, buf, cb](int64_t n)
+            {
+                if (!*alive)
+                    return;
+                if (n < 0)
+                {
+                    cb(fs::fs_err::io, {});
+                    return;
+                }
+                buf->resize(static_cast<size_t>(n));
+                cb(fs::fs_err::ok, std::move(*buf));
+            }))
+            cb(fs::fs_err::io, {});
+    }
+
+    storage_run&          m_run;
+    std::weak_ptr<bool>   m_store_alive;
+    std::shared_ptr<conn> m_c;
+    std::string           m_bucket, m_key;
+    uint64_t              m_id{0};
+    int                   m_fd{-1};
+    size_t                m_off{0};
+    object_meta           m_meta;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 
@@ -603,6 +738,41 @@ void storage_backing::read(const fs::who& w, const fs::share& s, std::string key
     });
 }
 
+void storage_backing::open(const fs::who& w, const fs::share& s, std::string key, uint32_t uses, uint32_t shares,
+                           std::function<void(fs::fs_err, std::shared_ptr<fs::handle>)> cb)
+{
+    auto c = judge(w);
+    const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
+                        static_cast<uint64_t>(m_run.m_handle_epoch & 0xFFFF) << 32 | (m_run.m_next_handle++ & 0xFFFFFFFF);
+    bytes::writer bw;
+    bw.bytes(s.bucket + '\0' + key);
+    bw.u64(id);
+    bw.u32(uses);
+    bw.u32(shares);
+    std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+    m_run.handle_op("H" + bw.take(), [this, alive, c, s, key, id, uses, cb](fs::fs_err e)
+    {
+        if (alive.expired() || !*alive.lock())
+            return;
+        if (e != fs::fs_err::ok)
+        {
+            cb(e, nullptr);
+            return;
+        }
+        auto h = std::make_shared<storage_handle>(m_run, c, s.bucket, key, id);
+        if (!(uses & fs::use_read) || key.empty() || key.back() == '/')
+        {
+            cb(fs::fs_err::ok, h);
+            return;
+        }
+        m_run.m_store.open_object(s.bucket, key, 0, [h, cb](open_result o)
+        {
+            h->pin(std::move(o));
+            cb(fs::fs_err::ok, h);
+        });
+    });
+}
+
 void storage_backing::stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
                             std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb)
 {
@@ -712,10 +882,120 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
     });
 }
 
+// A folder's rename: every key under it, its marker too, renamed in the store, sixteen at a time.
+struct tree_move
+{
+    std::shared_ptr<conn>   c;
+    fs::share               s;
+    std::string             from, to;
+    std::vector<list_entry> keys;
+    size_t                  at{0}, inflight{0};
+    fs::fs_err              err{fs::fs_err::ok};
+    bool                    done{false};
+    std::function<void(fs::fs_err)> cb;
+};
+
+void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume)
+{
+    list_query q;
+    q.prefix = t->from;
+    q.max_keys = 1000;
+    if (!resume.empty())
+    {
+        q.resume_at  = resume;
+        q.has_resume = true;
+    }
+    m_run.m_node.list(t->s.bucket, q, [this, t](st r, list_page p)
+    {
+        if (r != st::ok)
+        {
+            t->cb(err_of(r));
+            return;
+        }
+        for (list_entry& e : p.objects)
+            t->keys.push_back(std::move(e));
+        if (p.truncated)
+        {
+            list_tree(t, p.resume_at);
+            return;
+        }
+        if (t->keys.empty())
+        {
+            t->cb(fs::fs_err::not_found);
+            return;
+        }
+        move_tree(t);
+    });
+}
+
+void storage_backing::move_tree(std::shared_ptr<tree_move> t)
+{
+    while (t->inflight < 16 && t->at < t->keys.size() && t->err == fs::fs_err::ok)
+    {
+        const list_entry e = t->keys[t->at++];
+        const std::string dst = t->to + e.key.substr(t->from.size());
+        if (!m_run.app_allowed(t->c, "DELETE", t->s.bucket, e.key) || !m_run.app_allowed(t->c, "PUT", t->s.bucket, dst) ||
+            !m_run.app_allowed(t->c, "GET", t->s.bucket, e.key, {}, &e.meta))
+        {
+            t->err = fs::fs_err::access;
+            break;
+        }
+        ++t->inflight;
+        m_run.m_store.move(t->s.bucket, e.key, dst, false, m_run.origin_of(*t->c), [this, t, e, dst](st r)
+        {
+            --t->inflight;
+            if (r == st::ok)
+            {
+                m_run.notify_delete(t->s.bucket, e.key);
+                m_run.notify_put(t->s.bucket, dst, e.meta);
+            }
+            else if (t->err == fs::fs_err::ok)
+                t->err = err_of(r);
+            move_tree(t);
+        });
+    }
+    if (t->inflight == 0 && !t->done && (t->at == t->keys.size() || t->err != fs::fs_err::ok))
+    {
+        t->done = true;
+        t->cb(t->err);
+    }
+}
+
 void storage_backing::move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
                            std::function<void(fs::fs_err)> cb)
 {
     auto c = judge(w);
+    if (!from.empty() && from.back() == '/')
+    {
+        if (to.empty() || to.back() != '/')
+            to += '/';
+        if (from == to || to.starts_with(from) || m_run.m_store.bucket_versioning(s.bucket) != versioning::off)
+        {
+            // Into itself, or a bucket that keeps versions, whose rename would be a copy of every key.
+            cb(from == to ? fs::fs_err::ok : to.starts_with(from) ? fs::fs_err::name_invalid : fs::fs_err::not_supported);
+            return;
+        }
+        auto t = std::make_shared<tree_move>();
+        t->c = c;
+        t->s = s;
+        t->from = from;
+        t->to = to;
+        t->cb = std::move(cb);
+        // A folder that is there already, empty or not, is not written over: Windows refuses that too.
+        list_query probe;
+        probe.prefix = to;
+        probe.max_keys = 1;
+        m_run.m_node.list(s.bucket, probe, [this, t](st r, list_page p)
+        {
+            if (r != st::ok || !p.objects.empty() || !p.prefixes.empty())
+            {
+                t->cb(r != st::ok ? err_of(r) : fs::fs_err::exists);
+                return;
+            }
+            list_tree(t, {});
+        });
+        return;
+    }
     if (!m_run.app_allowed(c, "DELETE", s.bucket, from) || !m_run.app_allowed(c, "PUT", s.bucket, to))
     {
         cb(fs::fs_err::access);

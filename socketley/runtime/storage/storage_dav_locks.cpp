@@ -9,6 +9,7 @@
 #include "s3_xml.h"
 #include "s3_names.h"
 #include "../../shared/util/byte_codec.h"
+#include "../../shared/util/random_id.h"
 #include "../../shared/util/xml_doc.h"
 
 namespace socketley::storage
@@ -96,6 +97,11 @@ std::string storage_run::lock_principal(const conn& c) const
 
 void storage_run::fs_setup()
 {
+    // A start of its own in every handle id, never 0, so what an earlier start held can be told apart and dropped.
+    uint16_t e = 0;
+    if (!socketley::random_bytes(&e, sizeof e))
+        e = static_cast<uint16_t>(m_store.now_ms());
+    m_handle_epoch = e ? e : 1;
     m_node.set_fs_handler([this](std::string_view body, shard_node::fs_reply reply) { fs_serve(body, std::move(reply)); });
 }
 
@@ -103,6 +109,20 @@ void storage_run::fs_tick()
 {
     const int64_t now = static_cast<int64_t>(m_store.now_ms());
     m_locks.sweep(now);
+    // Whatever this shard held open in shard 0's table before it started is no longer held.
+    if (!m_handles_dropped && m_store.shards() > 1 && m_store.shard() != 0)
+    {
+        bytes::writer w;
+        w.u32(m_store.shard());
+        w.u32(m_handle_epoch);
+        std::weak_ptr<bool> alive = m_store.alive_token();
+        m_handles_dropped = true;
+        handle_op("Z" + w.take(), [this, alive](fs::fs_err e)
+        {
+            if (!alive.expired() && *alive.lock() && e != fs::fs_err::ok)
+                m_handles_dropped = false;
+        });
+    }
     if (m_locks_synced || m_store.shards() <= 1)
     {
         m_locks_synced = true;
@@ -264,6 +284,42 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             tell({"F" + token}, err_reply(s));
             return;
         }
+        case 'H':
+        {
+            uint64_t id = 0;
+            uint32_t uses = 0, shares = 0;
+            if (!r.bytes(bucket, 2048) || !r.u64(id) || !r.u32(uses) || !r.u32(shares))
+                break;
+            answer(err_reply(m_handles.admit(bucket, id, uses, shares)));
+            return;
+        }
+        case 'G':
+        {
+            uint64_t id = 0;
+            if (!r.u64(id))
+                break;
+            m_handles.release(id);
+            answer(err_reply(fs::fs_err::ok));
+            return;
+        }
+        case 'N':
+        {
+            uint64_t id = 0;
+            if (!r.u64(id) || !r.bytes(bucket, 2048))
+                break;
+            m_handles.rename(id, bucket);
+            answer(err_reply(fs::fs_err::ok));
+            return;
+        }
+        case 'Z':
+        {
+            uint32_t shard = 0, epoch = 0;
+            if (!r.u32(shard) || !r.u32(epoch))
+                break;
+            m_handles.drop_shard(shard, epoch);
+            answer(err_reply(fs::fs_err::ok));
+            return;
+        }
         case 'X':
         {
             if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.flag(tree))
@@ -278,6 +334,31 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             break;
     }
     answer(err_reply(fs::fs_err::io));
+}
+
+void storage_run::handle_op(std::string body, std::function<void(fs::fs_err)> cb)
+{
+    auto read = [cb](std::string_view answer)
+    {
+        if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err::precondition))
+            cb(fs::fs_err::busy);
+        else
+            cb(static_cast<fs::fs_err>(answer[0]));
+    };
+    if (m_store.shard() == 0)
+    {
+        lock_decide(std::move(body), [read](std::string answer) { read(answer); });
+        return;
+    }
+    m_node.fs_call(0, std::move(body), [read, cb](bool ok, std::string_view answer)
+    {
+        if (!ok)
+        {
+            cb(fs::fs_err::busy);
+            return;
+        }
+        read(answer);
+    });
 }
 
 void storage_run::lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb)

@@ -11,6 +11,7 @@ namespace socketley::storage
 
 class storage_run;
 struct conn;
+struct tree_move;
 
 class storage_backing final : public fs::backing
 {
@@ -24,6 +25,8 @@ public:
               std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb) override;
     void read(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
               std::function<void(fs::fs_err, std::string)> cb) override;
+    void open(const fs::who& w, const fs::share& s, std::string key, uint32_t uses, uint32_t shares,
+              std::function<void(fs::fs_err, std::shared_ptr<fs::handle>)> cb) override;
     void stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
                std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb) override;
     void make_folder(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb) override;
@@ -34,6 +37,9 @@ public:
     void space(const fs::who& w, const fs::share& s, std::function<void(uint64_t, uint64_t)> cb) override;
 
 private:
+    // A folder's rename, its keys listed and then each renamed.
+    void list_tree(std::shared_ptr<tree_move> t, std::string resume);
+    void move_tree(std::shared_ptr<tree_move> t);
     // A request's stand-in for `w`, which the policies judge as they judge an S3 request of that user.
     std::shared_ptr<conn> judge(const fs::who& w);
 

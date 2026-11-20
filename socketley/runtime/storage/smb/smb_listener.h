@@ -28,7 +28,7 @@ public:
     void set_on_accept(std::function<void()> fn) { m_on_accept = std::move(fn); }
     void on_loop_turn() { m_server.on_loop_turn(); }
     // A connection silent for longer than `idle_secs` closed; Windows sends an ECHO well inside two minutes.
-    void sweep(int64_t now, int64_t idle_secs) { m_server.sweep(now, idle_secs); }
+    void sweep(int64_t now, int64_t idle_secs);
     size_t connections() const { return m_server.size(); }
     size_t sessions() const;
     bool drained() const { return m_server.empty(); }

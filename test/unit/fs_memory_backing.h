@@ -6,6 +6,7 @@
 #include <string>
 
 #include "shared/storage/fs_backing.h"
+#include "shared/storage/fs_handles.h"
 
 namespace socketley::fs::test
 {
@@ -176,6 +177,36 @@ public:
     void move(const who&, const share&, std::string from, std::string to, bool replace,
               std::function<void(fs_err)> cb) override
     {
+        // A folder: every key under it, its marker too, onto a name nothing is under yet.
+        if (!from.empty() && from.back() == '/')
+        {
+            if (to.empty() || to.back() != '/')
+                to += '/';
+            const auto under = [this](const std::string& p)
+            {
+                const auto i = objects.lower_bound(p);
+                return i != objects.end() && i->first.starts_with(p);
+            };
+            if (!under(from))
+            {
+                cb(fs_err::not_found);
+                return;
+            }
+            if (under(to))
+            {
+                cb(fs_err::exists);
+                return;
+            }
+            std::map<std::string, std::string> moved;
+            for (auto i = objects.lower_bound(from); i != objects.end() && i->first.starts_with(from);)
+            {
+                moved[to + i->first.substr(from.size())] = std::move(i->second);
+                i = objects.erase(i);
+            }
+            objects.merge(moved);
+            cb(fs_err::ok);
+            return;
+        }
         const auto it = objects.find(from);
         if (it == objects.end())
         {
@@ -198,6 +229,48 @@ public:
     }
 
     void space(const who&, const share&, std::function<void(uint64_t, uint64_t)> cb) override { cb(total, free); }
+
+    // The key's bytes while it has any, and the bytes it was opened with once it is gone, as an object file's
+    // descriptor keeps them.
+    struct mem_handle : handle
+    {
+        std::shared_ptr<handle_table> table;
+        const std::map<std::string, std::string>* objects{nullptr};
+        uint64_t id{0};
+        std::string key, bytes;
+        ~mem_handle() override { table->release(id); }
+        void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) override
+        {
+            if (const auto it = objects->find(key); it != objects->end())
+                bytes = it->second;
+            cb(fs_err::ok, off >= bytes.size() ? std::string{} : bytes.substr(off, len));
+        }
+        void renamed(std::string to) override
+        {
+            key = to;
+            table->rename(id, to);
+        }
+    };
+    std::shared_ptr<handle_table> handles{std::make_shared<handle_table>()};
+    uint64_t next_handle{1};
+    void open(const who&, const share&, std::string key, uint32_t uses, uint32_t shares,
+              std::function<void(fs_err, std::shared_ptr<handle>)> cb) override
+    {
+        const uint64_t id = next_handle++;
+        if (const fs_err e = handles->admit(key, id, uses, shares); e != fs_err::ok)
+        {
+            cb(e, nullptr);
+            return;
+        }
+        auto h = std::make_shared<mem_handle>();
+        h->table = handles;
+        h->objects = &objects;
+        h->id = id;
+        h->key = key;
+        if (const auto it = objects.find(key); it != objects.end())
+            h->bytes = it->second;
+        cb(fs_err::ok, h);
+    }
 };
 
 }   // namespace socketley::fs::test

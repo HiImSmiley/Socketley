@@ -39,7 +39,9 @@ std::string u16(std::string_view utf8)
 // A client of one connection: it builds each request, signs it once it has a key, and reads the answer back.
 struct client
 {
-    socketley::fs::test::memory_backing store;
+    // Its own store, or another client's, so two connections meet on one.
+    socketley::fs::test::memory_backing own_store;
+    socketley::fs::test::memory_backing& store;
     server_config cfg;
     std::vector<std::string> sent;
     std::unique_ptr<connection> conn;
@@ -52,14 +54,17 @@ struct client
     session_keys keys;
     uint16_t signing{sign_aes_cmac};
 
-    client()
+    explicit client(socketley::fs::test::memory_backing* shared = nullptr) : store(shared ? *shared : own_store)
     {
         cfg.netbios_name = "NAS";
         cfg.encrypt = false;
-        store.hashes["ann"] = ntlm::nt_hash("a-secret-of-twenty-chars-or-more");
-        store.objects["readme.txt"] = "hello from the store";
-        store.objects["docs/"] = "";
-        store.objects["docs/a.txt"] = "aaa";
+        if (!shared)
+        {
+            store.hashes["ann"] = ntlm::nt_hash("a-secret-of-twenty-chars-or-more");
+            store.objects["readme.txt"] = "hello from the store";
+            store.objects["docs/"] = "";
+            store.objects["docs/a.txt"] = "aaa";
+        }
         conn = std::make_unique<connection>(cfg, store, "127.0.0.1:1234", [this](std::string f) { sent.push_back(std::move(f)); },
                                             [] { return uint64_t{0x01d9000000000000ull}; });
     }
@@ -278,7 +283,7 @@ struct client
 
     // A CREATE's status and file id.
     uint32_t create(const std::string& name, uint32_t disposition, uint32_t options, file_id& id,
-                    uint32_t access = 0x0012019f)
+                    uint32_t access = 0x0012019f, uint32_t share = 7)
     {
         const std::string n = u16(name);
         std::string b;
@@ -290,7 +295,7 @@ struct client
         p64(b, 0);
         p32(b, access);
         p32(b, 0);
-        p32(b, 7);
+        p32(b, share);
         p32(b, disposition);
         p32(b, options);
         p16(b, static_cast<uint16_t>(n.empty() ? 0 : 64 + 56));
@@ -502,7 +507,9 @@ void conversation(std::vector<uint16_t> dialects, uint16_t want)
     CHECK(c.write(id, 10, "XYZ") == status::success);
     REQUIRE(c.read(id, 0, 64, data) == status::success);
     CHECK(data == std::string("abcdef\0\0\0\0XYZ", 13));
-    CHECK(c.store.objects.count("new\xc3\xa9.bin") == 0);
+    // Made at the CREATE, empty, so a stat by its name finds it; its bytes are the store's at the close.
+    CHECK(c.store.objects.count("new\xc3\xa9.bin") == 1);
+    CHECK(c.store.objects["new\xc3\xa9.bin"].empty());
     REQUIRE(c.close(id) == status::success);
     CHECK(c.store.objects["new\xc3\xa9.bin"] == std::string("abcdef\0\0\0\0XYZ", 13));
     file_id again;
@@ -775,4 +782,66 @@ TEST_CASE("a sign-in that offered Kerberos first is closed with a mechListMIC, a
     plain.negotiate({dialect_311});
     REQUIRE(plain.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
     CHECK(plain.server_mic.empty());
+}
+
+TEST_CASE("two connections on one file: share modes kept, a delete under a reader, a write the other reads")
+{
+    client a;
+    client b(&a.store);
+    for (client* c : {&a, &b})
+    {
+        c->negotiate({dialect_311});
+        REQUIRE(c->sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c->connect("files") == status::success);
+    }
+    constexpr uint32_t read = 0x00120089, write = 0x00120116, del = 0x00110080;
+    // a reads, sharing reading only: b reads beside it, and may not write or delete.
+    file_id ra, rb, x;
+    REQUIRE(a.create("readme.txt", disp_open, 0, ra, read, 1) == status::success);
+    REQUIRE(b.create("readme.txt", disp_open, 0, rb, read, 7) == status::success);
+    CHECK(b.close(rb) == status::success);
+    CHECK(b.create("readme.txt", disp_open, 0, x, write, 7) == status::sharing_violation);
+    CHECK(b.create("readme.txt", disp_open, 0, x, del, 7) == status::sharing_violation);
+    CHECK(b.create("readme.txt", disp_open, 0, x, read, 0) == status::sharing_violation);
+    REQUIRE(a.close(ra) == status::success);
+    REQUIRE(b.create("readme.txt", disp_open, 0, x, write, 7) == status::success);
+    CHECK(b.close(x) == status::success);
+
+    // b writes over the file and closes; a, open all along, reads b's bytes.
+    REQUIRE(a.create("readme.txt", disp_open, 0, ra, read, 7) == status::success);
+    REQUIRE(b.create("readme.txt", disp_overwrite_if, 0, x, write, 7) == status::success);
+    REQUIRE(b.write(x, 0, "b wrote this") == status::success);
+    REQUIRE(b.close(x) == status::success);
+    std::string got;
+    REQUIRE(a.read(ra, 0, 100, got) == status::success);
+    CHECK(got == "b wrote this");
+
+    // b deletes it while a has it open: a reads on, and the name is gone.
+    REQUIRE(b.create("readme.txt", disp_open, opt_delete_on_close, x, del, 7) == status::success);
+    REQUIRE(b.close(x) == status::success);
+    CHECK_FALSE(a.store.objects.contains("readme.txt"));
+    CHECK(b.create("readme.txt", disp_open, 0, x, read, 7) == status::object_name_not_found);
+    REQUIRE(a.read(ra, 0, 100, got) == status::success);
+    CHECK(got == "b wrote this");
+    CHECK(a.close(ra) == status::success);
+}
+
+TEST_CASE("a folder's rename takes everything under it, and is refused onto a folder that is there")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    c.store.objects["docs/sub/deep.txt"] = "deep";
+    c.store.objects["taken/"] = "";
+    file_id d;
+    REQUIRE(c.create("docs", disp_open, opt_directory, d, 0x00110080) == status::success);
+    CHECK(c.rename(d, "taken", false) == status::object_name_collision);
+    REQUIRE(c.rename(d, "archiv", false) == status::success);
+    CHECK(c.close(d) == status::success);
+    CHECK(c.store.objects["archiv/a.txt"] == "aaa");
+    CHECK(c.store.objects["archiv/sub/deep.txt"] == "deep");
+    CHECK(c.store.objects.contains("archiv/"));
+    CHECK_FALSE(c.store.objects.contains("docs/a.txt"));
+    CHECK_FALSE(c.store.objects.contains("docs/"));
 }

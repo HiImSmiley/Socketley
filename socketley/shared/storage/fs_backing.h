@@ -68,6 +68,18 @@ public:
     virtual void commit(std::function<void(fs_err)> cb) = 0;
 };
 
+// A key held open: its share modes against every other open of it until the handle goes, and its bytes as they were
+// when it was opened, readable whatever then becomes of the key (removed, renamed, written over by another client).
+class handle
+{
+public:
+    virtual ~handle() = default;
+    // Empty past the end; a folder's, or a file made by the open, has none.
+    virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
+    // The open now names `key`, a rename it made, which its share modes follow.
+    virtual void renamed(std::string key) = 0;
+};
+
 class backing
 {
 public:
@@ -84,6 +96,10 @@ public:
                       std::function<void(fs_err, std::vector<entry>, std::string next)> cb) = 0;
     virtual void read(const who& w, const share& s, std::string key, uint64_t off, uint32_t len,
                       std::function<void(fs_err, std::string)> cb) = 0;
+    // An open of `key` that does `uses` and lets others do `shares` (fs_handles.h), fs_err::sharing when another open
+    // of it refuses this one or this one refuses it. Its bytes are pinned when it reads a file that is there.
+    virtual void open(const who& w, const share& s, std::string key, uint32_t uses, uint32_t shares,
+                      std::function<void(fs_err, std::shared_ptr<handle>)> cb) = 0;
     // A staging of `key`, empty or holding the object's bytes as they are now (`keep`).
     virtual void stage(const who& w, const share& s, std::string key, bool keep,
                        std::function<void(fs_err, std::shared_ptr<staging>)> cb) = 0;

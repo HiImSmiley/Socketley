@@ -57,6 +57,7 @@
 #include "../../shared/http/http_framing.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/util/transparent_string.h"
+#include "../../shared/storage/fs_handles.h"
 #include "../../shared/storage/fs_locks.h"
 
 // ngtcp2's packet header, named by an HTTP/3 member without its header.
@@ -1063,6 +1064,9 @@ public:
     void lock_decide(std::string body, std::function<void(std::string)> answer);
     // A lock request run by shard 0, from wherever it is asked.
     void lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
+    // An open's share modes, decided in shard 0's table: H admits one, G gives one up, N follows a rename, Z drops
+    // every open of a shard that started again.
+    void handle_op(std::string body, std::function<void(fs::fs_err)> cb);
     void dav_unless_taken(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool folder,
                           std::function<void()> then);
     // A versioned bucket's deleted files under a folder, and one of them brought back by removing its delete marker.
@@ -1695,6 +1699,13 @@ private:
     uint32_t    m_start_tries{0};
     // The drive's locks, the same on every shard, and whether this one has taken in its siblings' since it started.
     fs::lock_table m_locks;
+    // The share modes of every shard's opens, shard 0's alone in use, and whether this shard has had its old ones
+    // dropped there.
+    fs::handle_table m_handles;
+    bool        m_handles_dropped{false};
+    uint64_t    m_next_handle{1};
+    // This start's, in every handle id between the shard's 16 bits and the counter's 32.
+    uint32_t    m_handle_epoch{0};
     bool        m_locks_synced{false};
     bool        m_locks_syncing{false};
     uint32_t    m_locks_sync_tries{0};
@@ -1783,6 +1794,7 @@ private:
     friend class ::storage_instance;
     friend class storage_backing;
     friend class storage_staging;
+    friend class storage_handle;
 };
 
 }   // namespace socketley::storage

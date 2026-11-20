@@ -57,6 +57,8 @@ public:
     void set_idle_listener(std::function<void()> fn) { m_idle = std::move(fn); }
     // The connection is over: every open file's writes are committed as a close would.
     void closing();
+    // Once a second or so: the files written and quiet since are committed.
+    void tick();
 
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
@@ -101,7 +103,14 @@ private:
         // The bytes are to be made new (a create or an overwrite) rather than staged from the object's.
         bool       fresh{false};
         bool       dirty{false};
+        // Writes taken, when the last was, and the commit under way with what waits for it.
+        uint64_t   writes{0};
+        uint64_t   last_write_ms{0};
+        bool       committing{false};
+        std::vector<std::function<void(uint32_t)>> after_commit;
         std::shared_ptr<fs::staging> staging;
+        // Its share modes, and the bytes it was opened on.
+        std::shared_ptr<fs::handle> handle;
         fs::node   n;
         // A listing being given out: what was read and how far, and where the store's pages go on.
         std::vector<fs::entry> listed;
