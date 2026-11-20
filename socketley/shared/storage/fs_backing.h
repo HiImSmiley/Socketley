@@ -67,6 +67,8 @@ public:
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
     // Made the object at its key, unless the key changed since the staging began from it (fs_err::conflict).
     virtual void commit(std::function<void(fs_err)> cb) = 0;
+    // Committed and not written since: what it holds is the key's object, which a reader reads from the store.
+    virtual bool settled() const { return false; }
 };
 
 // A key held open: its share modes against every other open of it until the handle goes, and its bytes as they were
