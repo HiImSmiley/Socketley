@@ -33,9 +33,10 @@ inline constexpr uint32_t drive_max_parts = 10000;
 
 // The part size of a drive's object of `size` bytes: 8 MiB, doubled while it would take more than drive_max_parts.
 uint64_t drive_part_size(uint64_t size);
-inline uint32_t drive_part_count(uint64_t size, uint64_t part)
+// Without the sum that wraps for a size near 2^64, and as wide as the size (audit R12-H2).
+inline uint64_t drive_part_count(uint64_t size, uint64_t part)
 {
-    return size == 0 ? 0 : static_cast<uint32_t>((size + part - 1) / part);
+    return size / part + (size % part != 0);
 }
 
 struct part_digest

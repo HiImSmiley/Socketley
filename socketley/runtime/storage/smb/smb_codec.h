@@ -77,6 +77,7 @@ inline constexpr uint32_t not_same_device         = 0xC00000D4;
 inline constexpr uint32_t directory_not_empty     = 0xC0000101;
 inline constexpr uint32_t not_a_directory         = 0xC0000103;
 inline constexpr uint32_t cancelled               = 0xC0000120;
+inline constexpr uint32_t file_too_large          = 0xC0000904;
 inline constexpr uint32_t file_closed             = 0xC0000128;
 inline constexpr uint32_t invalid_device_state    = 0xC0000184;
 inline constexpr uint32_t fs_driver_required      = 0xC000019C;

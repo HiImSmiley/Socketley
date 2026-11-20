@@ -83,6 +83,11 @@ TEST_CASE("the part size is 8 MiB, doubled only past S3's 10000 parts")
     CHECK(drive_part_count(drive_part_bytes, drive_part_bytes) == 1);
     CHECK(drive_part_count(drive_part_bytes + 1, drive_part_bytes) == 2);
     CHECK(drive_part_count(10ull << 40, drive_part_size(10ull << 40)) <= drive_max_parts);
+    // Near 2^64 the count is what it is, not wrapped to nothing (audit R12-H2).
+    CHECK(drive_part_count(~uint64_t{0} - 1, drive_part_bytes) == (~uint64_t{0} - 1) / drive_part_bytes + 1);
+    CHECK(drive_part_count(~uint64_t{0}, 1) == ~uint64_t{0});
+    CHECK(drive_part_count(~uint64_t{0} - 1, drive_part_size(~uint64_t{0} - 1)) <= drive_max_parts);
+    CHECK(drive_part_count(~uint64_t{0} - 1, drive_part_size(~uint64_t{0} - 1)) > 0);
 }
 
 TEST_CASE("a drive's object has the multipart ETag, the part sizes and the whole CRC64NVME of its bytes")

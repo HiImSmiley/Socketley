@@ -154,6 +154,8 @@ public:
             cb(e, static_cast<uint32_t>(got.size()));
         });
     }
+    // The largest file the backing keeps, past which a write or a size is refused (fs_err::too_large).
+    virtual uint64_t max_file_bytes() const { return ~uint64_t{0}; }
     // Calls `sink` with every change of a key of `s`'s bucket below `folder` ("" the bucket's root, else ending in '/'):
     // its children's, or with `tree` every key's below it, whichever shard or protocol made it, until the id it
     // returns is given to unwatch; 0 when nothing is watched, which a refusal is without `ready`. `ready` runs once a

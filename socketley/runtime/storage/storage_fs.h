@@ -27,6 +27,7 @@ public:
               std::function<void(fs::fs_err, std::string)> cb) override;
     void read_into(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len, char* dst,
                    std::function<void(fs::fs_err, uint32_t)> cb) override;
+    uint64_t max_file_bytes() const override;
     uint64_t watch(const fs::who& w, const fs::share& s, std::string folder, bool tree,
                    std::function<void(const fs::key_change&)> sink, std::function<void()> ready) override;
     void unwatch(uint64_t id) override;

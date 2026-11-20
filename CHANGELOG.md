@@ -16,6 +16,11 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Security
 
+- **An SMB write or file size past 5 TiB is refused**: a write at an offset near
+  2^64 wrapped the commit's count of 8 MiB parts to zero, and the commit wrote
+  past the end of an empty list, killing the storage worker; a size of 2^64-2
+  was stored as one. A write or a size past the largest object, 5 TiB, is now
+  STATUS_FILE_TOO_LARGE, on the drive and again in its staging.
 - **SMB sign-ins are bounded before they are made**: every NTLM NEGOTIATE in a
   SESSION_SETUP made a session that was never freed, with up to 64 KiB of the
   client's blob, so one connection that had not signed in could grow the storage

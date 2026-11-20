@@ -39,8 +39,10 @@ enum class fs_err : uint8_t
     breaking,
     // A lease key the client holds on another file.
     lease_elsewhere,
+    // Bytes past the largest object the store keeps.
+    too_large,
 };
-inline constexpr fs_err fs_err_last = fs_err::lease_elsewhere;
+inline constexpr fs_err fs_err_last = fs_err::too_large;
 
 // The status a WebDAV or HTTP client is answered for each, share_P76 8.2.8.
 inline int http_status(fs_err e)
@@ -71,6 +73,7 @@ inline int http_status(fs_err e)
         case fs_err::not_locked:    return 409;
         case fs_err::breaking:      return 503;
         case fs_err::lease_elsewhere: return 409;
+        case fs_err::too_large:       return 413;
         case fs_err::io:            return 500;
     }
     return 500;
@@ -105,6 +108,7 @@ inline const char* name_of(fs_err e)
         case fs_err::not_locked:    return "not_locked";
         case fs_err::breaking:      return "breaking";
         case fs_err::lease_elsewhere: return "lease_elsewhere";
+        case fs_err::too_large:       return "too_large";
     }
     return "io";
 }

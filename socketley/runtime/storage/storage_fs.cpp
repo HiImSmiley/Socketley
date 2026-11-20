@@ -149,6 +149,12 @@ public:
             cb(fs::fs_err::io);
             return;
         }
+        // Nothing past the largest object, which every offset below is then safe to add to (audit R12-H2).
+        if (const uint64_t max = m_run.m_store.options().max_object_bytes; off > max || data.size() > max - off)
+        {
+            cb(fs::fs_err::too_large);
+            return;
+        }
         // The file being committed, or the object now, takes no write: it waits, for a staging made anew after.
         if (held())
         {
@@ -200,6 +206,11 @@ public:
         if (m_failing)
         {
             cb(fs::fs_err::io);
+            return;
+        }
+        if (n > m_run.m_store.options().max_object_bytes)
+        {
+            cb(fs::fs_err::too_large);
             return;
         }
         if (held())
@@ -628,7 +639,8 @@ private:
     void digest(digest_done then)
     {
         const uint64_t part = drive_part_size(m_size);
-        const uint32_t n = drive_part_count(m_size, part);
+        // No more than drive_max_parts, whatever the size: drive_part_size keeps it so.
+        const uint32_t n = static_cast<uint32_t>(drive_part_count(m_size, part));
         auto out = std::make_shared<std::vector<part_digest>>(n);
         if (m_under < 0 && m_hash_ok && m_hashed == m_size && part == drive_part_bytes)
         {
@@ -1801,6 +1813,11 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
         }
         cb(fs::fs_err::ok, std::move(out), p.truncated ? p.resume_at : std::string{});
     });
+}
+
+uint64_t storage_backing::max_file_bytes() const
+{
+    return m_run.m_store.options().max_object_bytes;
 }
 
 uint64_t storage_backing::watch(const fs::who& w, const fs::share& s, std::string folder, bool tree,

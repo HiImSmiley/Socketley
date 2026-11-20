@@ -126,6 +126,7 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::busy:          return status::insufficient_resources;
         case fs::fs_err::not_locked:    return status::range_not_locked;
         case fs::fs_err::lease_elsewhere: return status::invalid_parameter;
+        case fs::fs_err::too_large:     return status::file_too_large;
         default:                        return status::access_denied;
     }
 }
@@ -2221,6 +2222,13 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
         r(status::access_denied, {});
         return;
     }
+    // Nothing past the largest object the store keeps, nor an offset that wraps with the length (audit R12-H2).
+    if (const uint64_t max = m_store.max_file_bytes();
+        q.offset != ~uint64_t{0} && (q.offset > max || q.data.size() > max - q.offset))
+    {
+        r(status::file_too_large, {});
+        return;
+    }
     // The data is passed on in the bytes the frame came in, which the write holds until it is done.
     const std::string_view data = q.data;
     std::shared_ptr<const void> keep = w->buf;
@@ -2252,7 +2260,8 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
         {
             if (!*alive)
                 return;
-            r(e == fs::fs_err::ok ? status::success : status::disk_full,
+            r(e == fs::fs_err::ok ? status::success
+              : e == fs::fs_err::too_large ? status::file_too_large : status::disk_full,
               e == fs::fs_err::ok ? build_write(static_cast<uint32_t>(n)) : std::string{});
         });
     });
@@ -2496,6 +2505,11 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 return;
             }
             const uint64_t size = static_cast<uint64_t>(le32(q.buffer, 0)) | static_cast<uint64_t>(le32(q.buffer, 4)) << 32;
+            if (size > m_store.max_file_bytes())
+            {
+                r(status::file_too_large, {});
+                return;
+            }
             staged(vid, [this, alive, vid, size, r](uint32_t st)
             {
                 if (!*alive)
@@ -2509,10 +2523,11 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 p->dirty = true;
                 if (p->handle)
                     p->handle->written();
-                p->staging->truncate(size, [alive, r](fs::fs_err e)
+                p->staging->truncate(size, [this, alive, r](fs::fs_err e)
                 {
                     if (*alive)
-                        r(e == fs::fs_err::ok ? status::success : status::disk_full,
+                        r(e == fs::fs_err::ok ? status::success
+                          : e == fs::fs_err::too_large ? status::file_too_large : status::disk_full,
                           e == fs::fs_err::ok ? build_set_info() : std::string{});
                 });
             });

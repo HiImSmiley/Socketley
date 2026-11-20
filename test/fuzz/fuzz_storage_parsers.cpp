@@ -350,7 +350,7 @@ void part_digests_case(std::string_view in)
         m.size     = size;
         m.mtime_ms = static_cast<int64_t>(mtime);
         std::memcpy(m.md5.data(), in.data() + 28, 16);
-        m.parts = drive_part_count(size, drive_part_bytes);
+        m.parts = static_cast<uint32_t>(drive_part_count(size, drive_part_bytes));
     }
     uint64_t part = 0;
     std::vector<part_digest> d;
