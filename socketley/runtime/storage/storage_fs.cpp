@@ -119,12 +119,14 @@ public:
     void write(uint64_t off, std::string_view data, std::function<void(fs::fs_err)> cb) override
     {
         auto buf = std::make_shared<std::string>(data);
-        auto alive = m_alive;
+        // Each I/O holds the staging until it completes: another open reads through a staging it does not own, and
+        // its owner may close meanwhile.
+        auto self = shared_from_this();
         const uint64_t end = off + data.size();
         if (!m_run.m_io.pwrite(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), off,
-            [this, alive, buf, end, cb](int64_t r)
+            [this, self, buf, end, cb](int64_t r)
             {
-                if (!*alive)
+                if (!*m_alive)
                     return;
                 if (r != static_cast<int64_t>(buf->size()))
                 {
@@ -157,10 +159,10 @@ public:
             return;
         }
         auto buf = std::make_shared<std::string>(static_cast<size_t>(std::min<uint64_t>(len, m_size - off)), '\0');
-        auto alive = m_alive;
-        if (!m_run.m_io.pread(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), off, [alive, buf, cb](int64_t r)
+        auto self = shared_from_this();
+        if (!m_run.m_io.pread(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), off, [self, buf, cb](int64_t r)
             {
-                if (!*alive)
+                if (!*self->m_alive)
                     return;
                 if (r < 0)
                 {
