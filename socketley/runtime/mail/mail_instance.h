@@ -78,6 +78,7 @@ public:
     // The webmail and JMAP in plain HTTP on 127.0.0.1, for the entrance that --domain names it through.
     void set_web_port(uint16_t v) { m_web = v; }
     uint16_t get_web_port() const { return m_web; }
+    uint16_t web_port() const override { return m_web; }
     // LMTP (RFC 2033) from this machine, for the mailboxes.
     void set_lmtp_port(uint16_t v) { m_lmtp = v; }
     uint16_t get_lmtp_port() const { return m_lmtp; }

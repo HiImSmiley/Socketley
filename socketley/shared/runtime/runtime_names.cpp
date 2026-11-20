@@ -117,6 +117,8 @@ bool is_entrance(const runtime_instance& rt)
 
 bool speaks_http(const runtime_instance& rt)
 {
+    if (rt.web_port() != 0)
+        return true;
     switch (rt.get_type())
     {
         case runtime_server:
@@ -129,8 +131,6 @@ bool speaks_http(const runtime_instance& rt)
             return true;
         case runtime_proxy:
             return static_cast<const proxy_instance&>(rt).get_protocol() == protocol_http && !is_entrance(rt);
-        case runtime_mail:
-            return static_cast<const mail_instance&>(rt).get_web_port() != 0;
         case runtime_dns:
             return static_cast<const dns_instance&>(rt).serves_doh();
         case runtime_tunnel:
@@ -143,12 +143,12 @@ bool speaks_http(const runtime_instance& rt)
 namespace
 {
 
-// Where the entrance reaches a runtime, empty for none: a mail runtime's webmail port, whose TLS is the entrance's
-// while its own --tls is for SMTP and IMAP, and any other's own port where it does not terminate TLS itself.
+// Where the entrance reaches a runtime, empty for none: its web port (mail's webmail, a stream's REST), whose TLS is the
+// entrance's while its own --tls is for its own protocol, and any other's own port where it does not terminate TLS.
 std::string http_address(const runtime_instance& r)
 {
-    if (r.get_type() == runtime_mail)
-        return "127.0.0.1:" + std::to_string(static_cast<const mail_instance&>(r).get_web_port());
+    if (const uint16_t web = r.web_port())
+        return "127.0.0.1:" + std::to_string(web);
     // A dns runtime's DoH listener, which is plain HTTP on loopback whatever --tls says of DoT.
     if (r.get_type() == runtime_dns)
     {

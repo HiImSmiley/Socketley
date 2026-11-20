@@ -597,6 +597,9 @@ public:
     // writing 8000 into it would pin a runtime that was deliberately left to
     // its default.
     virtual uint16_t effective_port() const { return 0; }
+    // A port of HTTP on 127.0.0.1 beside a runtime's own, which speaks another protocol, for the entrance to serve
+    // its names from (mail's webmail, a stream's REST); 0 for none.
+    virtual uint16_t web_port() const { return 0; }
 
     // Out of process -- a placeholder for a runtime in a worker this daemon
     // supervises -- distinct from external/managed, and it changes only that
