@@ -276,7 +276,9 @@ struct read_req
 };
 bool parse_read(std::string_view msg, read_req& out);
 // The data's offset from the header's start in a READ answer, where the body built below puts it.
-inline constexpr size_t read_data_offset = header_size + 16;
+// A READ answer's fields before its data, and where the data begins, counted from the header.
+inline constexpr size_t read_head_size = 16;
+inline constexpr size_t read_data_offset = header_size + read_head_size;
 // A READ answer's body up to its data, which the caller appends.
 std::string build_read_head(uint32_t data_length);
 

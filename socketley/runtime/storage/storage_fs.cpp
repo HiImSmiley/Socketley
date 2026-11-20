@@ -7,6 +7,8 @@
 // WebDAV drive signs in.
 #include "storage_fs.h"
 
+#include <cstring>
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -134,6 +136,14 @@ public:
 
     void write(uint64_t off, std::string_view data, std::function<void(fs::fs_err)> cb) override
     {
+        auto copy = std::make_shared<std::string>(data);
+        const std::string_view v(*copy);
+        write_kept(off, v, std::move(copy), std::move(cb));
+    }
+
+    void write_kept(uint64_t off, std::string_view data, std::shared_ptr<const void> keep,
+                    std::function<void(fs::fs_err)> cb) override
+    {
         if (m_failing)
         {
             cb(fs::fs_err::io);
@@ -142,11 +152,10 @@ public:
         // The file being committed, or the object now, takes no write: it waits, for a staging made anew after.
         if (held())
         {
-            m_held.push_back([this, off, d = std::string(data), cb = std::move(cb)]() mutable { write(off, d, cb); });
+            m_held.push_back([this, off, data, keep, cb = std::move(cb)]() mutable { write_kept(off, data, keep, cb); });
             renew_if_consumed();
             return;
         }
-        auto buf = std::make_shared<std::string>(data);
         // Each I/O holds the staging until it completes: another open reads through a staging it does not own, and
         // its owner may close meanwhile.
         auto self = shared_from_this();
@@ -158,19 +167,19 @@ public:
         written_range(off, end);
         if (m_hdr && m_hash_ok && off == m_hashed)
         {
-            feed(buf);
+            feed(keep, data);
             m_hashed = end;
         }
         else if (off != m_hashed)
             m_hash_ok = false;
         ++m_writes_out;
-        if (!m_run.m_io.pwrite(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), m_hdr + off,
-            [this, self, buf, end, cb](int64_t r)
+        if (!m_run.m_io.pwrite(m_fd, data.data(), static_cast<uint32_t>(data.size()), m_hdr + off,
+            [this, self, keep, n = data.size(), end, cb](int64_t r)
             {
                 if (!*m_alive)
                     return;
                 written_one();
-                if (r != static_cast<int64_t>(buf->size()))
+                if (r != static_cast<int64_t>(n))
                 {
                     m_hash_ok = false;
                     cb(r == -ENOSPC || r == -EDQUOT ? fs::fs_err::no_space : fs::fs_err::io);
@@ -226,45 +235,60 @@ public:
 
     void read(uint64_t off, uint32_t len, std::function<void(fs::fs_err, std::string)> cb) override
     {
+        auto buf = std::make_shared<std::string>();
+        buf->resize_and_overwrite(len, [](char*, size_t n) { return n; });
+        read_into(off, len, buf->data(), [buf, cb = std::move(cb)](fs::fs_err e, uint32_t got)
+        {
+            buf->resize(e == fs::fs_err::ok ? got : 0);
+            cb(e, std::move(*buf));
+        });
+    }
+
+    void read_into(uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb) override
+    {
         // The object's file is the owner's alone while a commit writes into it: a read waits for it, and then reads it.
         if (m_lent)
         {
-            m_reads_held.push_back([this, off, len, cb = std::move(cb)]() mutable { read(off, len, std::move(cb)); });
+            m_reads_held.push_back([this, off, len, dst, cb = std::move(cb)]() mutable
+            {
+                read_into(off, len, dst, std::move(cb));
+            });
             return;
         }
         if (off >= m_size)
         {
-            cb(fs::fs_err::ok, {});
+            cb(fs::fs_err::ok, 0);
             return;
         }
-        auto buf = std::make_shared<std::string>(static_cast<size_t>(std::min<uint64_t>(len, m_size - off)), '\0');
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(len, m_size - off));
         auto self = shared_from_this();
         // What was written comes from this file, the rest from the object below it, and past both, zeros. The pieces
         // do not overlap, so they land in the buffer in any order.
         std::vector<piece> pieces;
-        for (const piece& pc : pieces_of(off, off + buf->size()))
+        for (const piece& pc : pieces_of(off, off + n))
+        {
             if (pc.fd >= 0)
                 pieces.push_back(pc);
+            else
+                std::memset(dst + (pc.at - off), 0, static_cast<size_t>(pc.len));
+        }
         if (pieces.empty())
         {
-            cb(fs::fs_err::ok, std::move(*buf));
+            cb(fs::fs_err::ok, n);
             return;
         }
         ++m_reads_out;
         auto left = std::make_shared<size_t>(pieces.size());
         auto failed = std::make_shared<bool>(false);
-        const auto one = [this, self, buf, cb, left, failed]()
+        const auto one = [this, self, n, cb, left, failed]()
         {
             if (--*left != 0)
                 return;
             read_done();
-            if (*failed)
-                cb(fs::fs_err::io, {});
-            else
-                cb(fs::fs_err::ok, std::move(*buf));
+            cb(*failed ? fs::fs_err::io : fs::fs_err::ok, *failed ? 0 : n);
         };
         for (const piece& pc : pieces)
-            if (!m_run.m_io.pread(pc.fd, buf->data() + (pc.at - off), static_cast<uint32_t>(pc.len), pc.from,
+            if (!m_run.m_io.pread(pc.fd, dst + (pc.at - off), static_cast<uint32_t>(pc.len), pc.from,
                 [self, failed, one](int64_t r)
                 {
                     if (!*self->m_alive)
@@ -525,12 +549,12 @@ private:
 
     bool held() const { return m_committing || m_consumed || m_renewing; }
 
-    void feed(const std::shared_ptr<std::string>& buf)
+    void feed(const std::shared_ptr<const void>& keep, std::string_view bytes)
     {
         ++m_hash_out;
         auto d = m_digests;
         auto self = shared_from_this();
-        m_run.m_hash.submit(m_lane, [d, buf]() { d->update(buf->data(), buf->size()); }, [this, self]()
+        m_run.m_hash.submit(m_lane, [d, keep, bytes]() { d->update(bytes.data(), bytes.size()); }, [this, self]()
         {
             if (--m_hash_out == 0 && m_writes_out == 0 && !m_hashed_then.empty())
             {
@@ -1432,26 +1456,37 @@ public:
 
     void read(uint64_t off, uint32_t len, std::function<void(fs::fs_err, std::string)> cb) override
     {
+        auto buf = std::make_shared<std::string>();
+        buf->resize_and_overwrite(len, [](char*, size_t n) { return n; });
+        read_into(off, len, buf->data(), [buf, cb = std::move(cb)](fs::fs_err e, uint32_t got)
+        {
+            buf->resize(e == fs::fs_err::ok ? got : 0);
+            cb(e, std::move(*buf));
+        });
+    }
+
+    void read_into(uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb) override
+    {
         // Another open of the key on this shard is writing it: its bytes are the file's until they are committed,
         // and then the object's, which a change after the commit (an S3 PUT) replaces.
         if (const auto live = m_run.live_staging(m_bucket, m_key); live && !live->settled())
         {
-            live->read(off, len, std::move(cb));
+            live->read_into(off, len, dst, std::move(cb));
             return;
         }
         auto alive = m_alive;
-        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, cb](st r, const object_meta& m)
+        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, dst, cb](st r, const object_meta& m)
         {
             if (!*alive)
                 return;
             const bool there = r == st::ok && !is_delete_marker(m);
             if (!there || (m_fd >= 0 && same_version(m, m_meta)))
             {
-                read_pinned(off, len, cb);
+                read_pinned(off, len, dst, cb);
                 return;
             }
             // Another client wrote the key since: its bytes are the file's now.
-            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, cb](open_result o)
+            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, dst, cb](open_result o)
             {
                 if (!*alive)
                 {
@@ -1460,7 +1495,7 @@ public:
                     return;
                 }
                 pin(std::move(o));
-                read_pinned(off, len, cb);
+                read_pinned(off, len, dst, cb);
             });
         });
     }
@@ -1563,29 +1598,25 @@ public:
     }
 
 private:
-    void read_pinned(uint64_t off, uint32_t len, const std::function<void(fs::fs_err, std::string)>& cb)
+    void read_pinned(uint64_t off, uint32_t len, char* dst, const std::function<void(fs::fs_err, uint32_t)>& cb)
     {
         if (m_fd < 0 || off >= m_meta.size)
         {
-            cb(fs::fs_err::ok, {});
+            cb(fs::fs_err::ok, 0);
             return;
         }
-        auto buf = std::make_shared<std::string>(static_cast<size_t>(std::min<uint64_t>(len, m_meta.size - off)), '\0');
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(len, m_meta.size - off));
         auto alive = m_alive;
-        if (!m_run.m_io.pread(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), m_off + off,
-            [alive, buf, cb](int64_t n)
+        if (!m_run.m_io.pread(m_fd, dst, n, m_off + off, [alive, cb](int64_t r)
             {
                 if (!*alive)
                     return;
-                if (n < 0)
-                {
-                    cb(fs::fs_err::io, {});
-                    return;
-                }
-                buf->resize(static_cast<size_t>(n));
-                cb(fs::fs_err::ok, std::move(*buf));
+                if (r < 0)
+                    cb(fs::fs_err::io, 0);
+                else
+                    cb(fs::fs_err::ok, static_cast<uint32_t>(r));
             }))
-            cb(fs::fs_err::io, {});
+            cb(fs::fs_err::io, 0);
     }
 
     storage_run&          m_run;
@@ -1775,54 +1806,62 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
 void storage_backing::read(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
                            std::function<void(fs::fs_err, std::string)> cb)
 {
-    auto c = judge(w);
-    m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, off, len, cb](open_result o)
+    auto buf = std::make_shared<std::string>();
+    buf->resize_and_overwrite(len, [](char*, size_t n) { return n; });
+    read_into(w, s, std::move(key), off, len, buf->data(), [buf, cb = std::move(cb)](fs::fs_err e, uint32_t got)
     {
-        const auto done = [this, &o](fs::fs_err e, std::string data, const std::function<void(fs::fs_err, std::string)>& f)
+        buf->resize(e == fs::fs_err::ok ? got : 0);
+        cb(e, std::move(*buf));
+    });
+}
+
+void storage_backing::read_into(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
+                                char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
+{
+    auto c = judge(w);
+    m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, off, len, dst, cb](open_result o)
+    {
+        const auto done = [this, &o, &cb](fs::fs_err e)
         {
             if (o.fd >= 0)
                 m_run.m_loop.close_fd(o.fd);
-            f(e, std::move(data));
+            cb(e, 0);
         };
         if (o.status != st::ok)
         {
-            done(err_of(o.status), {}, cb);
+            done(err_of(o.status));
             return;
         }
         if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &o.meta))
         {
-            done(fs::fs_err::access, {}, cb);
+            done(fs::fs_err::access);
             return;
         }
         // Bytes stored sealed, packed or in a tier are read through S3 or WebDAV until the drive opens them too.
         if (is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
         {
-            done(fs::fs_err::not_supported, {}, cb);
+            done(fs::fs_err::not_supported);
             return;
         }
         if (off >= o.meta.size)
         {
-            done(fs::fs_err::ok, {}, cb);
+            done(fs::fs_err::ok);
             return;
         }
-        auto buf = std::make_shared<std::string>(static_cast<size_t>(std::min<uint64_t>(len, o.meta.size - off)), '\0');
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(len, o.meta.size - off));
         const int fd = o.fd;
         o.fd = -1;
-        if (!m_run.m_io.pread(fd, buf->data(), static_cast<uint32_t>(buf->size()), o.data_off + off,
-            [this, fd, buf, cb](int64_t r)
+        if (!m_run.m_io.pread(fd, dst, n, o.data_off + off, [this, fd, cb](int64_t r)
             {
                 m_run.m_loop.close_fd(fd);
                 if (r < 0)
-                {
-                    cb(fs::fs_err::io, {});
-                    return;
-                }
-                buf->resize(static_cast<size_t>(r));
-                cb(fs::fs_err::ok, std::move(*buf));
+                    cb(fs::fs_err::io, 0);
+                else
+                    cb(fs::fs_err::ok, static_cast<uint32_t>(r));
             }))
         {
             m_run.m_loop.close_fd(fd);
-            cb(fs::fs_err::io, {});
+            cb(fs::fs_err::io, 0);
         }
     });
 }

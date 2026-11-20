@@ -42,6 +42,8 @@ session_keys derive_keys(uint16_t dialect, std::string_view session_key, std::st
 std::string signature_of(uint16_t dialect, uint16_t signing, std::string_view key, std::string_view msg);
 // Writes the signature into `msg` and sets its signed flag.
 void sign(uint16_t dialect, uint16_t signing, std::string_view key, std::string& msg);
+// The same of the `n` bytes at `msg`, where they lie.
+void sign(uint16_t dialect, uint16_t signing, std::string_view key, char* msg, size_t n);
 bool signature_holds(uint16_t dialect, uint16_t signing, std::string_view key, std::string_view msg);
 
 // The transform header (0xFD 'S' 'M' 'B') around `plain`, sealed under `key` with `nonce_counter` (unique per key) for
@@ -49,8 +51,14 @@ bool signature_holds(uint16_t dialect, uint16_t signing, std::string_view key, s
 inline constexpr size_t transform_size = 52;
 std::string seal_message(uint16_t cipher, std::string_view key, uint64_t nonce_counter, uint64_t session_id,
                          std::string_view plain);
+// The same where the bytes lie: the `n` at `msg` sealed in place and their transform header written to the
+// transform_size bytes at `head`.
+bool seal_in_place(uint16_t cipher, std::string_view key, uint64_t nonce_counter, uint64_t session_id, char* head,
+                   char* msg, size_t n);
 // The plain message of a transformed one, and its session; false when the tag does not hold or the header is bad.
 bool open_message(uint16_t cipher, std::string_view key, std::string_view sealed, std::string& plain);
+// The same in place: the `n` bytes at `sealed` (header and all) opened where they lie, the message after the header.
+bool open_in_place(uint16_t cipher, std::string_view key, char* sealed, size_t n);
 // The session a transform header names, without opening it.
 bool transform_session(std::string_view sealed, uint64_t& session_id);
 

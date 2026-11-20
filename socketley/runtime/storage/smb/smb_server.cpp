@@ -194,7 +194,7 @@ void connection::deliver(std::string frame)
     (m_in_take || !m_push ? m_send : m_push)(std::move(frame));
 }
 
-void connection::take(std::string frame)
+void connection::take(std::string frame, size_t off)
 {
     m_in_take = true;
     struct leave
@@ -203,14 +203,16 @@ void connection::take(std::string frame)
         ~leave() { flag = false; }
     } left{m_in_take};
     auto w = std::make_shared<work>();
-    // A sealed frame is opened with the key of the session it names, and its answer is sealed for it.
+    w->buf = std::make_shared<std::string>(std::move(frame));
+    w->frame = std::string_view(*w->buf).substr(std::min(off, w->buf->size()));
+    // A sealed frame is opened with the key of the session it names, where it lies, and its answer is sealed for it.
     uint64_t sid = 0;
-    if (transform_session(frame, sid))
+    if (transform_session(w->frame, sid))
     {
         const auto s = m_sessions.find(sid);
-        std::string plain;
-        if (s == m_sessions.end() || !s->second.valid || !open_message(m_cipher ? m_cipher : cipher_aes128_ccm,
-                                                                         s->second.keys.decrypt, frame, plain))
+        char* at = w->buf->data() + (w->frame.data() - w->buf->data());
+        if (s == m_sessions.end() || !s->second.valid ||
+            !open_in_place(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.decrypt, at, w->frame.size()))
         {
             // A frame that cannot be opened cannot be answered; the connection is over.
             deliver({});
@@ -218,18 +220,16 @@ void connection::take(std::string frame)
         }
         w->sealed = true;
         w->sealed_session = sid;
-        w->frame = std::move(plain);
+        w->frame.remove_prefix(transform_size);
     }
-    else
-        w->frame = std::move(frame);
     if (const smb1_offer o = smb1_negotiate(w->frame); o != smb1_offer::none && !m_negotiated)
     {
         ++m_inflight;
         w->barrier = true;
         m_barrier = true;
-        do_smb1_negotiate(o == smb1_offer::smb2_any, [this, w](uint32_t, std::string msg)
+        do_smb1_negotiate(o == smb1_offer::smb2_any, [this, w](uint32_t, answer_body msg)
         {
-            w->answers.push_back(std::move(msg));
+            w->answers.push_back(std::move(msg.bytes));
             finish(w);
         });
         return;
@@ -291,7 +291,7 @@ void connection::next(const std::shared_ptr<work>& w)
     w->last_session = h.session_id;
     w->last_tree    = h.tree_id;
     auto alive = m_alive;
-    dispatch(w, h, msg, [this, alive, w, h](uint32_t status, std::string body)
+    dispatch(w, h, msg, [this, alive, w, h](uint32_t status, answer_body body)
     {
         if (!*alive)
             return;
@@ -321,7 +321,7 @@ void connection::next(const std::shared_ptr<work>& w)
     });
 }
 
-void connection::answer(const std::shared_ptr<work>& w, const header& req, uint32_t status, std::string body)
+void connection::answer(const std::shared_ptr<work>& w, const header& req, uint32_t status, answer_body body)
 {
     // CANCEL has no answer.
     if (req.command == static_cast<uint16_t>(cmd::cancel))
@@ -353,15 +353,31 @@ void connection::answer(const std::shared_ptr<work>& w, const header& req, uint3
         h.async_id = w->async_id;
         w->async_id = 0;
     }
+    // A frame's one answer, made with room before it, takes its header there and goes out from where it was made.
+    if (body.room >= header_size && w->parts.size() == 1 && w->answers.empty() && body.bytes.size() > body.room)
+    {
+        std::string head;
+        write_header(head, h);
+        const size_t at = body.room - header_size;
+        std::memcpy(body.bytes.data() + at, head.data(), header_size);
+        w->answer_at = at;
+        w->answers.push_back(std::move(body.bytes));
+        return;
+    }
     std::string msg;
     write_header(msg, h);
-    msg += body.empty() ? build_error() : body;
+    if (body.room)
+        msg.append(body.bytes, body.room);
+    else
+        msg += body.bytes.empty() ? build_error() : body.bytes;
     w->answers.push_back(std::move(msg));
 }
 
-void connection::finish(const std::shared_ptr<work>& w)
+// The answers as one compound, each 8-byte aligned before the next and signed where its session signs, sealed where the
+// frame was, behind its length; empty for none.
+std::string connection::framed_joined(work& wk)
 {
-    // The answers as one compound, each 8-byte aligned before the next and signed where its session signs.
+    work* w = &wk;
     std::string frame;
     for (size_t i = 0; i < w->answers.size(); ++i)
     {
@@ -388,9 +404,74 @@ void connection::finish(const std::shared_ptr<work>& w)
         }
         if (parsed && h.command == static_cast<uint16_t>(cmd::negotiate) && m_dialect == dialect_311 && !m_preauth.empty())
             m_preauth = preauth_next(m_preauth, m);
-        frame += m;
+        if (w->answers.size() == 1)
+            frame = std::move(m);
+        else
+            frame += m;
     }
+    if (frame.empty())
+        return {};
+    if (w->sealed)
+    {
+        const auto s = m_sessions.find(w->sealed_session);
+        if (s != m_sessions.end())
+            frame = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
+                                 w->sealed_session, frame);
+    }
+    std::string out;
+    write_frame_length(out, frame.size());
+    out += frame;
+    return out;
+}
+
+// A frame's one answer, made with room before it: signed or sealed where it lies and its length written into the room,
+// so it goes out with nothing of it copied.
+std::string connection::framed_in_place(work& w)
+{
+    // Room made without a transform header's for a frame that is sealed: joined after all, so it is sealed.
+    if (w.sealed && w.answer_at < 4 + transform_size)
+    {
+        w.answers.front().erase(0, w.answer_at);
+        w.answer_at = 0;
+        return framed_joined(w);
+    }
+    std::string m = std::move(w.answers.front());
+    size_t start = w.answer_at;
+    const size_t n = m.size() - start;
+    header h;
+    const bool parsed = parse_header(std::string_view(m).substr(start), h);
+    if (w.sealed)
+    {
+        const auto s = m_sessions.find(w.sealed_session);
+        if (s != m_sessions.end() && start >= 4 + transform_size &&
+            seal_in_place(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
+                          w.sealed_session, m.data() + start - transform_size, m.data() + start, n))
+            start -= transform_size;
+    }
+    else if (parsed && h.session_id)
+    {
+        const auto s = m_sessions.find(h.session_id);
+        if (s != m_sessions.end() && s->second.valid && !s->second.guest)
+            sign(m_dialect, m_signing, s->second.keys.signing, m.data() + start, n);
+    }
+    // The room was made for exactly what goes before the message; what is left of it would be sent as bytes.
+    if (start < 4)
+        return {};
+    const size_t len = m.size() - start;
+    m[start - 4] = '\0';
+    m[start - 3] = static_cast<char>((len >> 16) & 0xff);
+    m[start - 2] = static_cast<char>((len >> 8) & 0xff);
+    m[start - 1] = static_cast<char>(len & 0xff);
+    if (start > 4)
+        m.erase(0, start - 4);
+    return m;
+}
+
+void connection::finish(const std::shared_ptr<work>& w)
+{
+    std::string out = w->answer_at ? framed_in_place(*w) : framed_joined(*w);
     w->answers.clear();
+    w->answer_at = 0;
     --m_inflight;
     if (w->barrier)
         m_barrier = false;
@@ -407,21 +488,11 @@ void connection::finish(const std::shared_ptr<work>& w)
             m_idle();
     };
     // A frame of nothing but CANCELs is answered with nothing at all; a frame of no length would break the stream.
-    if (frame.empty())
+    if (out.empty())
     {
         go_on();
         return;
     }
-    if (w->sealed)
-    {
-        const auto s = m_sessions.find(w->sealed_session);
-        if (s != m_sessions.end())
-            frame = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
-                                 w->sealed_session, frame);
-    }
-    std::string out;
-    write_frame_length(out, frame.size());
-    out += frame;
     deliver(std::move(out));
     // What went asynchronous in this frame may be answered now its interim answer has gone, and some already were.
     for (const uint64_t aid : w->went_async)
@@ -742,8 +813,8 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     switch (c)
     {
         case cmd::close:           do_close(vid, msg, std::move(r)); return;
-        case cmd::read:            do_read(vid, msg, std::move(r)); return;
-        case cmd::write:           do_write(vid, msg, std::move(r)); return;
+        case cmd::read:            do_read(w, vid, msg, std::move(r)); return;
+        case cmd::write:           do_write(w, vid, msg, std::move(r)); return;
         case cmd::flush:           do_flush(vid, std::move(r)); return;
         case cmd::query_directory: do_query_directory(vid, msg, std::move(r)); return;
         case cmd::query_info:      do_query_info(vid, msg, std::move(r)); return;
@@ -1776,7 +1847,7 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
     });
 }
 
-void connection::do_read(uint64_t vid, std::string_view msg, reply r)
+void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r)
 {
     read_req q;
     open* o = open_of(vid);
@@ -1823,8 +1894,15 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
         r(status::end_of_file, {});
         return;
     }
+    // The answer is made where the bytes are read into: room before them for the frame's length, a transform header
+    // when the frame is sealed and the answer's header, when the READ is the frame's one message, and its own head.
+    const size_t room = w->parts.size() == 1 ? 4 + (w->sealed ? transform_size : 0) + header_size : 0;
+    const size_t head = room + read_head_size;
+    auto buf = std::make_shared<std::string>();
+    buf->resize_and_overwrite(head + q.length, [](char*, size_t n) { return n; });
+    char* dst = buf->data() + head;
     auto alive = m_alive;
-    const auto give = [this, alive, q, r](fs::fs_err e, std::string data)
+    const auto give = [this, alive, q, r, buf, room, head](fs::fs_err e, uint32_t got)
     {
         if (!*alive)
             return;
@@ -1834,18 +1912,19 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
             return;
         }
         // Nothing where the file was said to have bytes is the end of it, never a success a client waits on.
-        if (data.size() < q.minimum || (data.empty() && q.length > 0))
+        if (got < q.minimum || (got == 0 && q.length > 0))
         {
             r(status::end_of_file, {});
             return;
         }
-        std::string body = build_read_head(static_cast<uint32_t>(data.size()));
-        body += data;
-        r(status::success, std::move(body));
+        const std::string h = build_read_head(got);
+        std::memcpy(buf->data() + room, h.data(), h.size());
+        buf->resize(head + got);
+        r(status::success, answer_body(std::move(*buf), room));
     };
     if (o->staging)
     {
-        o->staging->read(q.offset, q.length, give);
+        o->staging->read_into(q.offset, q.length, dst, give);
         return;
     }
     // Through the handle, which reads the file as it was opened when its key is gone or renamed by another client;
@@ -1853,7 +1932,7 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
     if (o->handle)
     {
         auto hd = o->handle;
-        hd->read(q.offset, q.length, [hd, give](fs::fs_err e, std::string data) { give(e, std::move(data)); });
+        hd->read_into(q.offset, q.length, dst, [hd, give](fs::fs_err e, uint32_t got) { give(e, got); });
         return;
     }
     const fs::share* sh = share_of(*o);
@@ -1862,10 +1941,10 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
         r(status::file_closed, {});
         return;
     }
-    m_store.read(who_of(*o), *sh, o->key, q.offset, q.length, give);
+    m_store.read_into(who_of(*o), *sh, o->key, q.offset, q.length, dst, give);
 }
 
-void connection::do_write(uint64_t vid, std::string_view msg, reply r)
+void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r)
 {
     write_req q;
     open* o = open_of(vid);
@@ -1891,9 +1970,11 @@ void connection::do_write(uint64_t vid, std::string_view msg, reply r)
         r(status::access_denied, {});
         return;
     }
-    const std::string data(q.data);
+    // The data is passed on in the bytes the frame came in, which the write holds until it is done.
+    const std::string_view data = q.data;
+    std::shared_ptr<const void> keep = w->buf;
     auto alive = m_alive;
-    staged(vid, [this, alive, vid, q, data, r](uint32_t st)
+    staged(vid, [this, alive, vid, q, data, keep, r](uint32_t st)
     {
         if (!*alive)
             return;
@@ -1916,7 +1997,7 @@ void connection::do_write(uint64_t vid, std::string_view msg, reply r)
         // Every other client's cached reads and writes of the file are stale now.
         if (p->handle)
             p->handle->written();
-        p->staging->write(at, data, [alive, n = data.size(), r](fs::fs_err e)
+        p->staging->write_kept(at, data, keep, [alive, n = data.size(), r](fs::fs_err e)
         {
             if (!*alive)
                 return;

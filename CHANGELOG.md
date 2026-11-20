@@ -128,6 +128,12 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - **An SMB file is committed without a copy**: the file it is written into is
   laid out as its object and renamed into place, where its whole size was copied
   into a new object at each close or flush (1 GiB: 2 GiB written, now 1 GiB).
+- **SMB READs and WRITEs copy nothing in user space but the socket's read**: a
+  READ is read into the buffer it is sent from and signed or sealed there, a
+  WRITE is decrypted and its signature checked where it arrived and written
+  from there (8 MiB requests: 7 to 8.9 bytes copied per byte before, 0 for a
+  READ and 1.07 for a WRITE now; 1 GiB over cifs on a laptop: reads 371 MB/s
+  before, about 650 now).
 - **An SMB file is committed in place**: a commit writes the ranges changed
   into the object's own file, behind an apply journal a start applies again, so
   a 4 KiB change to a 1 GiB file commits in about 80 to 180 ms on a laptop's

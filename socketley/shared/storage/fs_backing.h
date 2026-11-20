@@ -4,6 +4,7 @@
 // and its users; a unit or fuzz target answers it from memory. Every call answers once, through its callback, on the
 // loop that asked, and may answer before it returns.
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -62,9 +63,25 @@ class staging
 public:
     virtual ~staging() = default;
     virtual void write(uint64_t off, std::string_view data, std::function<void(fs_err)> cb) = 0;
+    // The same of bytes `keep` holds until the write is done, which need not be copied for it.
+    virtual void write_kept(uint64_t off, std::string_view data, std::shared_ptr<const void> keep,
+                            std::function<void(fs_err)> cb)
+    {
+        (void)keep;
+        write(off, data, std::move(cb));
+    }
     virtual void truncate(uint64_t size, std::function<void(fs_err)> cb) = 0;
     virtual uint64_t size() const = 0;
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
+    // The same into the `len` bytes at `dst`, which outlive the call: how many it read, 0 past the end.
+    virtual void read_into(uint64_t off, uint32_t len, char* dst, std::function<void(fs_err, uint32_t)> cb)
+    {
+        read(off, len, [dst, cb = std::move(cb)](fs_err e, std::string got)
+        {
+            std::memcpy(dst, got.data(), got.size());
+            cb(e, static_cast<uint32_t>(got.size()));
+        });
+    }
     // Made the object at its key, unless the key changed since the staging began from it (fs_err::conflict).
     virtual void commit(std::function<void(fs_err)> cb) = 0;
     // Committed and not written since: what it holds is the key's object, which a reader reads from the store.
@@ -79,6 +96,15 @@ public:
     virtual ~handle() = default;
     // Empty past the end; a folder's, or a file made by the open, has none.
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
+    // The same into the `len` bytes at `dst`, which outlive the call: how many it read.
+    virtual void read_into(uint64_t off, uint32_t len, char* dst, std::function<void(fs_err, uint32_t)> cb)
+    {
+        read(off, len, [dst, cb = std::move(cb)](fs_err e, std::string got)
+        {
+            std::memcpy(dst, got.data(), got.size());
+            cb(e, static_cast<uint32_t>(got.size()));
+        });
+    }
     // The open now names `key`, a rename it made, which its share modes and locks follow.
     virtual void renamed(std::string key) = 0;
     // The size another open's writes on this shard have given the file, committed or not, when one is writing it.
@@ -118,6 +144,16 @@ public:
                       std::function<void(fs_err, std::vector<entry>, std::string next)> cb) = 0;
     virtual void read(const who& w, const share& s, std::string key, uint64_t off, uint32_t len,
                       std::function<void(fs_err, std::string)> cb) = 0;
+    // The same into the `len` bytes at `dst`, which outlive the call: how many it read.
+    virtual void read_into(const who& w, const share& s, std::string key, uint64_t off, uint32_t len, char* dst,
+                           std::function<void(fs_err, uint32_t)> cb)
+    {
+        read(w, s, std::move(key), off, len, [dst, cb = std::move(cb)](fs_err e, std::string got)
+        {
+            std::memcpy(dst, got.data(), got.size());
+            cb(e, static_cast<uint32_t>(got.size()));
+        });
+    }
     // An open of `key` that does `ask.uses` and lets others do `ask.shares` (fs_handles.h), with the lease it asks
     // for: fs_err::sharing when another open of it refuses this one or this one refuses it, fs_err::breaking while
     // another client's lease is broken for it (asked again once a lease changes). Its bytes are pinned when it reads

@@ -92,6 +92,20 @@ size_t listener::sessions() const
     return n;
 }
 
+namespace
+{
+
+// An answer with nothing queued before it becomes the queue, and is otherwise queued after what is.
+void send_out(http::server_conn& c, std::string frame)
+{
+    if (c.out.empty())
+        c.out = std::move(frame);
+    else
+        c.out += frame;
+}
+
+}   // namespace
+
 std::shared_ptr<http::server_conn> listener::make_conn()
 {
     return std::make_shared<conn>();
@@ -113,7 +127,7 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
             if (frame.empty())
                 cc->keep_alive = false;
             else
-                cc->out += frame;
+                send_out(*cc, std::move(frame));
         },
         filetime_now);
     // An asynchronous answer comes on a turn of its own, so it is sent as it is made.
@@ -122,7 +136,7 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         auto cc = weak.lock();
         if (!cc || cc->dead)
             return;
-        cc->out += frame;
+        send_out(*cc, std::move(frame));
         m_server.flush(cc);
     });
     c->smb->set_idle_listener([this, weak]()
@@ -151,9 +165,28 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
             c->in.clear();
             break;
         }
-        std::string frame = c->in.substr(4, len);
-        c->in.erase(0, 4 + len);
-        c->smb->take(std::move(frame));
+        // The frame is handed on in the bytes it was read into when they hold no more than it, or when what follows
+        // it is the shorter to copy; a read of a large frame is given room for the next.
+        std::string frame;
+        size_t off = 0;
+        const size_t whole = 4 + len, rest = c->in.size() - whole;
+        if (!c->in_held && rest < len)
+        {
+            std::string next(c->in, whole);
+            const size_t keep = c->in.capacity();
+            frame = std::move(c->in);
+            frame.resize(whole);
+            c->in = std::move(next);
+            if (len >= (1u << 20))
+                c->in.reserve(keep);
+            off = 4;
+        }
+        else
+        {
+            frame = c->in.substr(4, len);
+            c->in.erase(0, whole);
+        }
+        c->smb->take(std::move(frame), off);
     }
     // An answer the store has yet to give holds the connection's reading until it is sent.
     c->waiting = c->smb->busy();

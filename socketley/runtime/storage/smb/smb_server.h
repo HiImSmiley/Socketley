@@ -52,8 +52,9 @@ public:
     connection(const connection&) = delete;
     connection& operator=(const connection&) = delete;
 
-    // A frame's bytes behind its 4-byte length; its answer goes out through `send`, perhaps before this returns.
-    void take(std::string frame);
+    // A frame's bytes behind its 4-byte length, from `off` of those given; its answer goes out through `send`, perhaps
+    // before this returns.
+    void take(std::string frame, size_t off = 0);
     // Whether it takes no more frames for now: as many as it answers at once are under way, or one that waits for
     // them all is.
     bool busy() const { return m_barrier || m_inflight >= max_inflight; }
@@ -148,7 +149,12 @@ private:
     struct work
     {
         std::vector<std::string_view> parts;
-        std::string frame;
+        // The bytes the frame came in, which a write's data is passed on in until it is written, and the frame in them.
+        std::shared_ptr<std::string> buf;
+        std::string_view frame;
+        // The frame's one answer begins at this offset of answers[0], the room before it for what precedes it on
+        // the wire; 0 when its answers are made to be joined.
+        size_t answer_at{0};
         size_t at{0};
         std::vector<std::string> answers;
         file_id last_id{related_id};
@@ -185,11 +191,24 @@ private:
         // The rest of a related compound, which waits for this one's answer (MS-SMB2 3.3.5.2.7.2).
         std::function<void()> after;
     };
-    using reply = std::function<void(uint32_t status, std::string body)>;
+    // An answer's body, with `room` bytes at its front for its header and what goes before that on the wire (the frame's
+    // length, a transform header), so a large one is sent from where it was read into.
+    struct answer_body
+    {
+        std::string bytes;
+        size_t      room{0};
+        answer_body() = default;
+        answer_body(std::string b) : bytes(std::move(b)) {}
+        answer_body(std::string b, size_t r) : bytes(std::move(b)), room(r) {}
+    };
+    using reply = std::function<void(uint32_t status, answer_body body)>;
 
     void next(const std::shared_ptr<work>& w);
     void finish(const std::shared_ptr<work>& w);
-    void answer(const std::shared_ptr<work>& w, const header& h, uint32_t status, std::string body);
+    void answer(const std::shared_ptr<work>& w, const header& h, uint32_t status, answer_body body);
+    // The bytes a frame's answers go out as: joined into one compound, or the one answer where it was made.
+    std::string framed_joined(work& w);
+    std::string framed_in_place(work& w);
     void dispatch(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
 
     void do_negotiate(std::string_view msg, reply r);
@@ -202,8 +221,8 @@ private:
     // A break of the lease or oplock `vid` holds, told to the client in a frame of its own.
     void send_break(uint64_t vid, const fs::lease_break& b);
     void do_close(uint64_t vid, std::string_view msg, reply r);
-    void do_read(uint64_t vid, std::string_view msg, reply r);
-    void do_write(uint64_t vid, std::string_view msg, reply r);
+    void do_read(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r);
+    void do_write(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r);
     void do_flush(uint64_t vid, reply r);
     void do_query_directory(uint64_t vid, std::string_view msg, reply r);
     void do_query_info(uint64_t vid, std::string_view msg, reply r);

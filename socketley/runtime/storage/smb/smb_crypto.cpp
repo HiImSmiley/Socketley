@@ -135,33 +135,39 @@ std::string signature_of(uint16_t dialect, uint16_t signing, std::string_view ke
 {
     if (msg.size() < header_size || key.empty())
         return {};
-    std::string zeroed(msg);
-    std::memset(zeroed.data() + 48, 0, 16);
+    // The message with its signature field taken as zero, fed in pieces so nothing of it is copied.
+    static constexpr char zeros[16] = {};
+    const std::string_view head = msg.substr(0, 48), zero(zeros, sizeof zeros), rest = msg.substr(64);
     if (dialect < dialect_300)
     {
-        const std::string mac = crypto::hmac_sha256(key, zeroed);
+        const std::string mac = crypto::hmac_sha256(key, {head, zero, rest});
         return mac.size() == 32 ? mac.substr(0, 16) : std::string{};
     }
     if (dialect == dialect_311 && signing == sign_aes_gmac)
     {
         // The nonce: the MessageId, then whether the server sent it (bit 0) and whether it is a CANCEL (bit 1).
-        std::string nonce(zeroed.substr(24, 8));
-        const uint32_t flags = le32(zeroed, 16);
-        const uint16_t command = static_cast<uint16_t>(static_cast<uint8_t>(zeroed[12]) | static_cast<uint8_t>(zeroed[13]) << 8);
+        std::string nonce(msg.substr(24, 8));
+        const uint32_t flags = le32(msg, 16);
+        const uint16_t command = static_cast<uint16_t>(static_cast<uint8_t>(msg[12]) | static_cast<uint8_t>(msg[13]) << 8);
         put32(nonce, ((flags & flag_response) ? 1u : 0u) | (command == static_cast<uint16_t>(cmd::cancel) ? 2u : 0u));
-        return crypto::aes_gmac(key, nonce, zeroed);
+        return crypto::aes_gmac(key, nonce, {head, zero, rest});
     }
-    return crypto::aes_cmac(key, zeroed);
+    return crypto::aes_cmac(key, {head, zero, rest});
 }
 
 void sign(uint16_t dialect, uint16_t signing, std::string_view key, std::string& msg)
 {
-    if (msg.size() < header_size)
+    sign(dialect, signing, key, msg.data(), msg.size());
+}
+
+void sign(uint16_t dialect, uint16_t signing, std::string_view key, char* msg, size_t n)
+{
+    if (n < header_size)
         return;
     msg[16] = static_cast<char>(static_cast<uint8_t>(msg[16]) | flag_signed);
-    const std::string s = signature_of(dialect, signing, key, msg);
+    const std::string s = signature_of(dialect, signing, key, std::string_view(msg, n));
     if (s.size() == 16)
-        std::memcpy(msg.data() + 48, s.data(), 16);
+        std::memcpy(msg + 48, s.data(), 16);
 }
 
 bool signature_holds(uint16_t dialect, uint16_t signing, std::string_view key, std::string_view msg)
@@ -170,28 +176,36 @@ bool signature_holds(uint16_t dialect, uint16_t signing, std::string_view key, s
     return s.size() == 16 && crypto::secure_equal(s, msg.substr(48, 16));
 }
 
-std::string seal_message(uint16_t cipher, std::string_view key, uint64_t nonce_counter, uint64_t session_id,
-                         std::string_view plain)
+bool seal_in_place(uint16_t cipher, std::string_view key, uint64_t nonce_counter, uint64_t session_id, char* head,
+                   char* msg, size_t n)
 {
     // Signature (the tag), Nonce (16 bytes, the cipher's own at their front), OriginalMessageSize, Reserved,
     // Flags (encrypted) and SessionId; the AAD is the header from the nonce on.
-    std::string head(transform_magic);
-    head.append(16, '\0');
+    std::string h(transform_magic);
+    h.append(16, '\0');
     std::string nonce;
     put64(nonce, nonce_counter);
     nonce.append(nonce_size(cipher) - 8, '\0');
-    head += nonce;
-    head.append(16 - nonce.size(), '\0');
-    put32(head, static_cast<uint32_t>(plain.size()));
-    put16(head, 0);
-    put16(head, 1);
-    put64(head, session_id);
-    const std::string sealed = crypto::aead_seal(aead_of(cipher), key, nonce, std::string_view(head).substr(20), plain);
-    if (sealed.size() != plain.size() + 16)
+    h += nonce;
+    h.append(16 - nonce.size(), '\0');
+    put32(h, static_cast<uint32_t>(n));
+    put16(h, 0);
+    put16(h, 1);
+    put64(h, session_id);
+    if (!crypto::aead_seal_in_place(aead_of(cipher), key, nonce, std::string_view(h).substr(20), msg, n, h.data() + 4))
+        return false;
+    std::memcpy(head, h.data(), transform_size);
+    return true;
+}
+
+std::string seal_message(uint16_t cipher, std::string_view key, uint64_t nonce_counter, uint64_t session_id,
+                         std::string_view plain)
+{
+    std::string out(transform_size, '\0');
+    out.append(plain);
+    if (!seal_in_place(cipher, key, nonce_counter, session_id, out.data(), out.data() + transform_size, plain.size()))
         return {};
-    std::memcpy(head.data() + 4, sealed.data() + plain.size(), 16);
-    head.append(sealed, 0, plain.size());
-    return head;
+    return out;
 }
 
 bool transform_session(std::string_view sealed, uint64_t& session_id)
@@ -202,19 +216,24 @@ bool transform_session(std::string_view sealed, uint64_t& session_id)
     return true;
 }
 
+bool open_in_place(uint16_t cipher, std::string_view key, char* sealed, size_t n)
+{
+    const std::string_view v(sealed, n);
+    uint64_t session = 0;
+    if (!transform_session(v, session) || static_cast<uint8_t>(v[42]) != 1 || le32(v, 36) != n - transform_size)
+        return false;
+    return crypto::aead_open_in_place(aead_of(cipher), key, v.substr(20, nonce_size(cipher)), v.substr(20, 32),
+                                      sealed + transform_size, n - transform_size, sealed + 4);
+}
+
 bool open_message(uint16_t cipher, std::string_view key, std::string_view sealed, std::string& plain)
 {
     plain.clear();
-    uint64_t session = 0;
-    if (!transform_session(sealed, session) || static_cast<uint8_t>(sealed[42]) != 1)
+    std::string buf(sealed);
+    if (!open_in_place(cipher, key, buf.data(), buf.size()))
         return false;
-    const uint32_t size = le32(sealed, 36);
-    if (size != sealed.size() - transform_size)
-        return false;
-    const std::string_view nonce = sealed.substr(20, nonce_size(cipher));
-    std::string body(sealed.substr(transform_size));
-    body.append(sealed.substr(4, 16));
-    return crypto::aead_open(aead_of(cipher), key, nonce, sealed.substr(20, 32), body, plain);
+    plain = buf.substr(transform_size);
+    return true;
 }
 
 }   // namespace socketley::storage::smb

@@ -25,6 +25,8 @@ public:
               std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb) override;
     void read(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
               std::function<void(fs::fs_err, std::string)> cb) override;
+    void read_into(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len, char* dst,
+                   std::function<void(fs::fs_err, uint32_t)> cb) override;
     void open(const fs::who& w, const fs::share& s, std::string key, fs::open_ask ask,
               std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb) override;
     void stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
