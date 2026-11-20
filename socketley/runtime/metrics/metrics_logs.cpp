@@ -86,7 +86,17 @@ bool log_store::open(const std::string& dir, int64_t keep_ms, std::string& why)
     {
         std::vector<std::pair<size_t, size_t>> recs;
         std::string data;
-        read_file(m_dir + "/" + files.back().second, recs, data);
+        const std::string newest = m_dir + "/" + files.back().second;
+        const size_t end = read_file(newest, recs, data);
+        // The newest file is the one a crash can have cut inside a record, and appending behind that would hide every
+        // later line of the day from the reader, which stops where a record does not read: the tear is cut off first.
+        if (end < data.size())
+        {
+            if (::truncate(newest.c_str(), static_cast<off_t>(end)) != 0)
+                return why = newest + " ends in a torn record that could not be cut off", false;
+            LOG_WARN(("metrics: " + newest + ": " + std::to_string(data.size() - end) +
+                      " bytes of a record a crash cut short were cut off").c_str());
+        }
         if (!recs.empty())
         {
             int64_t t = 0;
