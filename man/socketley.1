@@ -14746,14 +14746,25 @@ grants, a write as PutObject and a removal as DeleteObject.
 .PP
 A file is written at any offset into a copy of its object in the bucket's
 .IR tmp/ ,
-and becomes the object, as one put does, when the client closes it or flushes
-it; what a crash takes before that is lost, as on any file server without
-persistent handles. A rename within a share is the store's rename, which copies
-nothing. A folder is made as its marker, and removed only empty.
+and becomes the object, as one put does, when the client closes it, flushes it,
+or leaves it a second without writing; what a crash takes before that is lost, as
+on any file server without persistent handles. A file a client creates is there,
+empty, at once. A rename within a share is the store's rename, which copies
+nothing, a folder's too, key by key. A folder is made as its marker, and removed
+only empty.
+.PP
+Two clients on one file meet the share modes they opened it with, on whichever
+shard each landed: a writer is refused beside a reader that shares only reading.
+A client that has a file open reads it on after another client renames or
+deletes it, and reads what another client wrote once that client closed it.
+.B smbclient \-L
+and Explorer's
+.B \e\eserver
+list the shares a user may see.
 .PP
 Not yet: byte-range locks are granted and not held against other clients,
-change notifications, leases and oplocks are refused, a folder's rename and a
-file in a bucket that keeps versions are refused as NOT_SUPPORTED, an object
+change notifications, leases and oplocks are refused, a rename in a bucket that
+keeps versions is refused as NOT_SUPPORTED, an object
 stored encrypted, compressed or in a tier is read through S3 or
 .B /~dav/
 only, and the free space a client sees is the disk's under

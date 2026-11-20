@@ -51,8 +51,10 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - **SMB network drives** (`--smb`): the buckets as shares for Windows, macOS and
   Linux over SMB 2.0.2 to 3.1.1, signed in with NTLMv2 (the access key and a
   secret of at least 20 characters), every request signed and, where the client
-  can, sealed. Byte-range locks, change notifications, leases and folder renames
-  come next; the man page's "Network drives" says what is not yet done.
+  can, sealed; share modes held across shards, folders renamed without a copy,
+  a file held open readable after another client renames or deletes it, and
+  `smbclient -L` listing the shares. Byte-range locks, change notifications and
+  leases come next; the man page's "Network drives" says what is not yet done.
 
 ### Changed
 
@@ -73,6 +75,10 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   folder copy the objects whose ACL keeps them from that user.
 - WebDAV answers say `207 Multi-Status`, `423 Locked` and `424 Failed
   Dependency` instead of `Unknown`.
+- WebDAV under litmus: MKCOL with a body is 415 and over a file 405, a PROPFIND
+  body that is no propfind is 400, a COPY or MOVE with `Overwrite: T` takes away
+  the file or folder at its Destination first, and a client sending its PROPFIND
+  again with credentials after a 401 is no longer answered 400 (cadaver, davfs2).
 - **stream**, a durable event log that speaks the Kafka protocol, so kcat, librdkafka, the Java client, franz-go
   and kafka-python work unchanged: topics and partitions in Kafka's own segment files, consumer groups, idempotent
   producers, the admin APIs, SASL SCRAM-SHA-256/512 (and PLAIN from this machine) with the users file mqtt and mail
