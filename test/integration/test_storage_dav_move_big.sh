@@ -91,7 +91,7 @@ def write_bytes():
 def keys(prefix):
     out, token = [], None
     while True:
-        q = "/b?list-type=2&prefix=%s" % prefix + ("&continuation-token=%s" % token if token else "")
+        q = "/bkt?list-type=2&prefix=%s" % prefix + ("&continuation-token=%s" % token if token else "")
         s, body = req(nodes[1], "GET", q)
         t = body.decode()
         out += [k.split("<")[0] for k in t.split("<Key>")[1:]]
@@ -99,12 +99,12 @@ def keys(prefix):
             return out
         token = t.split("<NextContinuationToken>")[1].split("<")[0]
 
-check("a bucket is made", req(nodes[0], "PUT", "/b")[0] == 200)
+check("a bucket is made", req(nodes[0], "PUT", "/bkt")[0] == 200)
 N = 10000
 def fill(lo, hi):
     c = UnixConn(nodes[lo % len(nodes)])
     for i in range(lo, hi):
-        s, _ = req(None, "PUT", "/b/src/f%05d.txt" % i, body=("file %d\n" % i).encode(), conn=c)
+        s, _ = req(None, "PUT", "/bkt/src/f%05d.txt" % i, body=("file %d\n" % i).encode(), conn=c)
         if s != 200:
             raise RuntimeError("put %d: %d" % (i, s))
     c.close()
@@ -113,13 +113,13 @@ ts = [threading.Thread(target=fill, args=(t * N // 8, (t + 1) * N // 8)) for t i
 [t.join() for t in ts]
 big = os.urandom(MiB) * 1024
 want = hashlib.md5(big).hexdigest()
-check("a 1 GiB file is put", req(nodes[2], "PUT", "/b/src/big.bin", body=big)[0] == 200)
+check("a 1 GiB file is put", req(nodes[2], "PUT", "/bkt/src/big.bin", body=big)[0] == 200)
 del big
 check("the folder holds them all", len(keys("src/")) == N + 1, len(keys("src/")))
 
 before = write_bytes()
 t0 = time.monotonic()
-s, body = req(nodes[3], "MOVE", "/~dav/b/src/", headers={"Destination": "http://x/~dav/b/dst/"})
+s, body = req(nodes[3], "MOVE", "/~dav/bkt/src/", headers={"Destination": "http://x/~dav/bkt/dst/"})
 took = time.monotonic() - t0
 wrote = write_bytes() - before
 print("  info: a folder of %d files and 1 GiB moved in %.2f s, the workers wrote %.1f MiB" % (N + 1, took, wrote / MiB))
@@ -130,7 +130,7 @@ check("every key is under the new folder", len(moved) == N + 1 and len(set(moved
 check("and none under the old", keys("src/") == [], keys("src/")[:5])
 h = hashlib.md5()
 c = UnixConn(nodes[0])
-c.request("GET", "/b/dst/big.bin")
+c.request("GET", "/bkt/dst/big.bin")
 r = c.getresponse()
 while True:
     chunk = r.read(8 * MiB)
@@ -139,28 +139,28 @@ while True:
     h.update(chunk)
 c.close()
 check("the large file reads back as it was written", r.status == 200 and h.hexdigest() == want, (r.status, h.hexdigest()))
-check("a small one too", req(nodes[1], "GET", "/b/dst/f04242.txt") == (200, b"file 4242\n"))
+check("a small one too", req(nodes[1], "GET", "/bkt/dst/f04242.txt") == (200, b"file 4242\n"))
 
 # One file, by name, onto a free name and onto a taken one.
-check("a file MOVE is 201", req(nodes[0], "MOVE", "/~dav/b/dst/f00001.txt",
-                               headers={"Destination": "http://x/~dav/b/renamed.txt"})[0] == 201)
-check("which reads under the new name", req(nodes[2], "GET", "/b/renamed.txt") == (200, b"file 1\n"))
-check("and not the old", req(nodes[3], "GET", "/b/dst/f00001.txt")[0] == 404)
-check("a MOVE with Overwrite: F onto a file is 412", req(nodes[1], "MOVE", "/~dav/b/dst/f00002.txt",
-      headers={"Destination": "http://x/~dav/b/renamed.txt", "Overwrite": "F"})[0] == 412)
-check("which leaves both", req(nodes[0], "GET", "/b/dst/f00002.txt")[0] == 200 and
-      req(nodes[0], "GET", "/b/renamed.txt") == (200, b"file 1\n"))
-check("without it, the file is replaced", req(nodes[1], "MOVE", "/~dav/b/dst/f00002.txt",
-      headers={"Destination": "http://x/~dav/b/renamed.txt"})[0] == 201 and
-      req(nodes[2], "GET", "/b/renamed.txt") == (200, b"file 2\n"))
+check("a file MOVE is 201", req(nodes[0], "MOVE", "/~dav/bkt/dst/f00001.txt",
+                               headers={"Destination": "http://x/~dav/bkt/renamed.txt"})[0] == 201)
+check("which reads under the new name", req(nodes[2], "GET", "/bkt/renamed.txt") == (200, b"file 1\n"))
+check("and not the old", req(nodes[3], "GET", "/bkt/dst/f00001.txt")[0] == 404)
+check("a MOVE with Overwrite: F onto a file is 412", req(nodes[1], "MOVE", "/~dav/bkt/dst/f00002.txt",
+      headers={"Destination": "http://x/~dav/bkt/renamed.txt", "Overwrite": "F"})[0] == 412)
+check("which leaves both", req(nodes[0], "GET", "/bkt/dst/f00002.txt")[0] == 200 and
+      req(nodes[0], "GET", "/bkt/renamed.txt") == (200, b"file 1\n"))
+check("without it, the file is replaced", req(nodes[1], "MOVE", "/~dav/bkt/dst/f00002.txt",
+      headers={"Destination": "http://x/~dav/bkt/renamed.txt"})[0] == 201 and
+      req(nodes[2], "GET", "/bkt/renamed.txt") == (200, b"file 2\n"))
 
 # A bucket that keeps versions cannot rename in place and copies, as before.
-req(nodes[0], "PUT", "/v")
-req(nodes[0], "PUT", "/v?versioning", body=b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
-req(nodes[1], "PUT", "/v/a/one.txt", body=b"one")
-check("a MOVE in a versioned bucket is 201", req(nodes[2], "MOVE", "/~dav/v/a/one.txt",
-      headers={"Destination": "http://x/~dav/v/b/one.txt"})[0] == 201)
-check("and moves it", req(nodes[3], "GET", "/v/b/one.txt") == (200, b"one") and req(nodes[0], "GET", "/v/a/one.txt")[0] == 404)
+req(nodes[0], "PUT", "/ver")
+req(nodes[0], "PUT", "/ver?versioning", body=b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+req(nodes[1], "PUT", "/ver/a/one.txt", body=b"one")
+check("a MOVE in a versioned bucket is 201", req(nodes[2], "MOVE", "/~dav/ver/a/one.txt",
+      headers={"Destination": "http://x/~dav/ver/bkt/one.txt"})[0] == 201)
+check("and moves it", req(nodes[3], "GET", "/ver/bkt/one.txt") == (200, b"one") and req(nodes[0], "GET", "/ver/a/one.txt")[0] == 404)
 print("  %d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
 PY
@@ -169,9 +169,9 @@ rc=$?
 # The keys are where they were moved to after a restart too.
 "$BIN" stop mv >/dev/null 2>&1; sleep 0.5; "$BIN" start mv >/dev/null 2>&1
 up "$D/mv#0.sock" || { echo "  FAIL [restart]: no answer"; exit 1; }
-got=$(curl -s --unix-socket "$D/mv#1.sock" "http://x/b/renamed.txt")
+got=$(curl -s --unix-socket "$D/mv#1.sock" "http://x/bkt/renamed.txt")
 [ "$got" = "file 2" ] || { echo "  FAIL [a moved file after a restart]: got '$got'"; rc=1; }
-n=$(curl -s --unix-socket "$D/mv#2.sock" "http://x/b?list-type=2&prefix=dst/&max-keys=1000" | grep -o '<KeyCount>[0-9]*' | cut -d'>' -f2)
+n=$(curl -s --unix-socket "$D/mv#2.sock" "http://x/bkt?list-type=2&prefix=dst/&max-keys=1000" | grep -o '<KeyCount>[0-9]*' | cut -d'>' -f2)
 [ "$n" = 1000 ] || { echo "  FAIL [the moved folder after a restart]: a page of $n keys"; rc=1; }
 [ "$rc" -eq 0 ] && echo "  OK" || echo "  FAILED"
 exit "$rc"
