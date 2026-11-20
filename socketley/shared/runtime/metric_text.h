@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include "metric_catalog.h"
 
@@ -94,7 +96,10 @@ inline void append_series(std::string& out, const metric_catalog::series& s)
     out += '\n';
 }
 
-// A sink that writes each series as text, the family's head before its first series and a blank line after its last.
+// A sink that writes each series as text, grouped by family: a family's head once, all of its series under it in the
+// order they came, and a blank line after them. The format allows one head per family and Prometheus refuses a scrape
+// that gives one twice, which a family two runtime types share would otherwise get, each type's series written in a
+// run of their own. The text is written when the sink finishes, families in the order each was first seen.
 class writer
 {
 public:
@@ -103,29 +108,52 @@ public:
     writer(const writer&) = delete;
     writer& operator=(const writer&) = delete;
 
-    // A family's series must come together, since the format allows one head per family.
     void operator()(const metric_catalog::series& s)
     {
-        if (s.fam->name != m_family)
+        // Most series follow one of their own family's, so the last group is looked at before the index.
+        if (m_groups.empty() || m_groups.back().name != s.fam->name)
         {
-            finish();
-            metric_head(m_out, s.fam->name, metric_catalog::kind_name(s.fam->type), s.fam->help);
-            m_family = s.fam->name;
+            const auto it = m_index.find(std::string(s.fam->name));
+            if (it == m_index.end())
+            {
+                m_index.emplace(std::string(s.fam->name), m_groups.size());
+                m_groups.push_back(group{std::string(s.fam->name), s.fam->type, std::string(s.fam->help), {}});
+                m_last = m_groups.size() - 1;
+            }
+            else
+                m_last = it->second;
         }
-        append_series(m_out, s);
+        else
+            m_last = m_groups.size() - 1;
+        append_series(m_groups[m_last].text, s);
     }
 
-    // The blank line after the last family, idempotent, so text written after it starts a block of its own.
+    // Every family written, each with its head and a blank line after it; idempotent, so text written after it starts
+    // a block of its own.
     void finish()
     {
-        if (!m_family.empty())
+        for (const group& g : m_groups)
+        {
+            metric_head(m_out, g.name, metric_catalog::kind_name(g.type), g.help);
+            m_out += g.text;
             m_out += '\n';
-        m_family = {};
+        }
+        m_groups.clear();
+        m_index.clear();
     }
 
 private:
+    struct group
+    {
+        std::string name;
+        metric_catalog::kind type;
+        std::string help;
+        std::string text;
+    };
     std::string& m_out;
-    std::string_view m_family;
+    std::vector<group> m_groups;
+    std::unordered_map<std::string, size_t> m_index;
+    size_t m_last{0};
 };
 
 }   // namespace socketley::metric_text

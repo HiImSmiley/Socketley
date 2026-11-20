@@ -102,6 +102,18 @@ for _ in $(seq 1 60); do
     sleep 0.5
 done
 
+# The whole of it as Prometheus reads it: each family's HELP and TYPE once, its series all under them. A strict reader
+# of the test's own always, and promtool's where it is installed (on PATH, or $PROMTOOL).
+out=$(python3 "$(dirname "$0")/lib_exposition_check.py" <<<"$M")
+case "$out" in ok\ *) ok ;; *) bad "every family's head once, its series under it" "$(head -3 <<<"$out")" ;; esac
+PT=${PROMTOOL:-$(command -v promtool || true)}
+if [ -n "$PT" ] && [ -x "$PT" ]; then
+    if out=$("$PT" check metrics <<<"$M" 2>&1) || ! grep -qiE 'error|duplicate|second (HELP|TYPE)' <<<"$out"; then ok
+    else bad "promtool check metrics takes the scrape" "$(grep -iE 'error|duplicate|second' <<<"$out" | head -3)"; fi
+else
+    echo "  SKIP: promtool is not installed; the strict reader above stands for it"
+fi
+
 # ── every type, its family with the right TYPE and a series of the runtime ──
 has_type() {  # family type
     grep -qx "# TYPE $1 $2" <<<"$M"

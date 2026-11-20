@@ -171,3 +171,30 @@ TEST_CASE("a histogram line that is not one is left out, and the runtime's other
     CHECK(out.find("request_duration_seconds") == std::string::npos);
     CHECK(out.find("socketley_proxy_backend_responses_total{name=\"px\"} 7\n") != std::string::npos);
 }
+
+TEST_CASE("a family whose series come in two runs, as one two runtime types share, gets one head")
+{
+    static constexpr mc::family shared{"socketley_quic_test_total", mc::kind::counter, "A family two types share."};
+    static constexpr mc::family other{"socketley_other_total", mc::kind::counter, "Another."};
+    mc::label a[] = {{"name", "st"}}, b[] = {{"name", "dns1"}}, c[] = {{"name", "x"}};
+    std::string out;
+    {
+        socketley::metric_text::writer w(out);
+        w(mc::series::of(shared, std::span<const mc::label>(a, 1), uint64_t{3}));
+        w(mc::series::of(other, std::span<const mc::label>(c, 1), uint64_t{1}));
+        w(mc::series::of(shared, std::span<const mc::label>(b, 1), uint64_t{4}));
+    }
+    const auto count = [&](std::string_view needle) {
+        size_t n = 0;
+        for (size_t at = out.find(needle); at != std::string::npos; at = out.find(needle, at + 1))
+            ++n;
+        return n;
+    };
+    CHECK(count("# HELP socketley_quic_test_total ") == 1);
+    CHECK(count("# TYPE socketley_quic_test_total counter") == 1);
+    // Both of its series under its head, before the other family's.
+    CHECK(out.find("socketley_quic_test_total{name=\"st\"} 3\nsocketley_quic_test_total{name=\"dns1\"} 4\n") !=
+          std::string::npos);
+    CHECK(out.find("# HELP socketley_quic_test_total") < out.find("# HELP socketley_other_total"));
+    CHECK(count("# HELP socketley_other_total ") == 1);
+}
