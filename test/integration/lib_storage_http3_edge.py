@@ -19,6 +19,7 @@ usage:
                                                        server sent, "app 0x104", or "open" when none came in 3 s
 """
 import asyncio
+import os
 import hashlib
 import socket
 import sys
@@ -86,10 +87,13 @@ def config(ca, cert=None, key=None):
 
 async def open_client(port, cfg, via=None, src="127.0.0.1", wait=10):
     loop = asyncio.get_running_loop()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((src, 0))
+    # H3_HOST=::1 asks over IPv6, from the same family's loopback.
+    host = os.environ.get("H3_HOST", "127.0.0.1")
+    v6 = ":" in host
+    sock = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("::1" if v6 else src, 0))
     tr, p = await loop.create_datagram_endpoint(lambda: Client(QuicConnection(configuration=cfg)), sock=sock)
-    p.connect(("127.0.0.1", via or port))
+    p.connect((host, via or port))
     p._tr = tr
     try:
         await asyncio.wait_for(p.wait_connected(), wait)

@@ -71,6 +71,7 @@ bool storage_run::h3_open(uint16_t port, uint16_t advertise, uint32_t shard, uin
     o.cert      = cert;
     o.key       = key;
     o.ca        = ca;
+    o.bind      = std::string(m_owner.get_bind_address());
     o.max_head  = max_head;
     // This runtime's own dials, which the endpoint's defaults otherwise answer for.
     if (const char* cc = settings::text("SOCKETLEY_STORAGE_HTTP3_CC"); cc && *cc)

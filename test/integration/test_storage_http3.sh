@@ -113,6 +113,18 @@ expect "and a client that answers its Retry is served meanwhile" \
 for _ in $(seq 1 150); do [ "$(sum h3_open)" -eq 0 ] && break; sleep 0.1; done
 expect "every handshake never finished is dropped within its 10 s" "$(sum h3_open)" 0
 
+# ── IPv6 ────────────────────────────────────────────────────────────────────
+# A runtime without --bind listens on both families, IPv6 on a socket of its own, and answers from the address asked.
+if python3 -c 'import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(("::1", 0))' 2>/dev/null; then
+    expect "over IPv6: a request to [::1] is answered" \
+        "$(H3_HOST=::1 python3 "$HERE/lib_storage_http3_edge.py" peer "$P1" "$T/cert.pem" | awk '{print $NF}')" 200
+    n6=$(ss -lun 2>/dev/null | grep -cE "(\[::\]|\*):$P1 ")
+    if [ "$n6" -ge 1 ]; then ok "its UDP port on [::] beside 0.0.0.0 ($n6, a socket a shard)"; else
+        bad "its UDP port on [::] beside 0.0.0.0" "none"; fi
+else
+    echo "  SKIP: no IPv6 loopback here"
+fi
+
 # ── TLS: a client certificate asked for, a certificate renewed ──────────────
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$T/ca.key" -out "$T/ca.pem" -subj "/CN=h3 test CA" >/dev/null 2>&1
 openssl req -newkey rsa:2048 -nodes -keyout "$T/cl.key" -out "$T/cl.csr" -subj "/CN=client" >/dev/null 2>&1

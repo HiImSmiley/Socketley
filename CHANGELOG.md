@@ -90,6 +90,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Changed
 
+- HTTP/3 (a storage runtime's, an entrance's) listens over IPv6 as well as IPv4, each on a socket of its own, and on the
+  address `--bind` gives instead of every IPv4 address; a client is counted against the per-address bound by its /64.
+
 - `--zone` is no longer required on a dns runtime that resolves. A dns runtime with zones and `--recursion` or
   `--forward` is refused on a public address: make two runtimes, the resolver on a private one.
 - A dns runtime's TCP connections now inherit keepalive (60/10/3) from their listener, so a client that vanished is

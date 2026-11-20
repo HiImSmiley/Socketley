@@ -30,6 +30,8 @@ struct options
     uint32_t    shard{0};
     uint32_t    shards{1};
     std::string cert, key, ca;
+    // The address to listen on, IPv4 or IPv6, or empty for every address of both, each family a socket of its own.
+    std::string bind;
     // The runtime's name and what it serves, for the log: "storage", "HTTP/3".
     std::string who{"quic"}, what{"QUIC"};
     // The bidirectional streams a client may have open at once, the unidirectional ones it may open, and the

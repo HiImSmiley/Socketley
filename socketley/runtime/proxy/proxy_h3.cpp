@@ -74,6 +74,7 @@ bool proxy_instance::h3_open(uint16_t port)
     o.cert       = get_cert_path();
     o.key        = get_key_path();
     o.ca         = m_mesh.client_ca;
+    o.bind       = std::string(get_bind_address());
     o.max_head   = proxy_client_connection::MAX_HEADER_SIZE;
     o.max_streams = h3_max_live;
     m_h3_host = std::make_unique<proxy_h3_host>(*this);

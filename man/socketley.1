@@ -13755,7 +13755,10 @@ turns HTTP/2 off, so every client speaks HTTP/1.1.
 With
 .B \-\-tls
 a storage runtime also speaks HTTP/3 (RFC 9114) over QUIC (RFC 9000), on the
-same port number over UDP.
+same port number over UDP, over IPv4 and IPv6 alike (each a socket of its own),
+or on the one address
+.B \-\-bind
+gives.
 This requires a build with HTTP/3, which
 .B stats
 shows as \fBh3:1\fR.

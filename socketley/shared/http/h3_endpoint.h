@@ -138,6 +138,8 @@ struct options
     uint32_t    shard{0};
     uint32_t    shards{1};
     std::string cert, key, ca;
+    // The address to listen on (the runtime's --bind), or empty for every address of IPv4 and of IPv6.
+    std::string bind;
     // The bounds and dials a runtime may differ on; the defaults are what a web server wants.
     uint64_t    max_streams{128};
     size_t      max_conns{4096};

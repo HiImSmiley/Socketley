@@ -846,6 +846,7 @@ endpoint_ptr open(const options& o, host& h, event_loop& loop, std::string& err)
     q.cert = o.cert;
     q.key = o.key;
     q.ca = o.ca;
+    q.bind = o.bind;
     q.who = "storage";
     q.what = "HTTP/3";
     q.max_streams = e->o.max_streams;

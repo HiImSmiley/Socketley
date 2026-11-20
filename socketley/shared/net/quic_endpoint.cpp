@@ -104,20 +104,26 @@ struct endpoint
     bool        stopped{false};
     options     o{};
 
-    int         fd{-1};
+    // A socket a family, IPv4's and IPv6's, each read on its own.
+    struct sock
+    {
+        int fd{-1};
+        int family{AF_INET};
+        io_request rd{};
+        bool rd_pending{false};
+        msghdr msg{};
+        iovec iov{};
+        sockaddr_storage src{};
+        alignas(cmsghdr) char cbuf[256]{};
+        std::vector<uint8_t> rbuf = std::vector<uint8_t>(rx_buf);
+    };
+    sock        socks[2];
     uint16_t    port{0};
     // The certificate's context, watched for a renewed one and asking for a client's when --ca says so, as TCP's;
     // `ctx` is its OpenSSL context, set up for QUIC.
     std::unique_ptr<tls_context> tls;
     SSL_CTX*    ctx{nullptr};
     uint8_t     secret[32]{};
-    io_request  rd{};
-    bool        rd_pending{false};
-    msghdr      msg{};
-    iovec       iov{};
-    sockaddr_storage src{};
-    alignas(cmsghdr) char cbuf[256]{};
-    std::vector<uint8_t> rbuf = std::vector<uint8_t>(rx_buf);
     std::vector<uint8_t> txbuf = std::vector<uint8_t>(gso_burst * max_udp_payload);
     std::unordered_map<std::string, std::shared_ptr<conn>, string_hash, string_equal> by_cid;
     std::vector<std::shared_ptr<conn>> conns;
@@ -162,10 +168,11 @@ struct endpoint
     void arm_inbox();
     void forward(uint32_t owner, const sockaddr_storage& local, socklen_t local_len,
                              const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len);
-    void arm_read();
+    bool open_socket(sock& k, int family, const sockaddr_storage& at, socklen_t at_len);
+    void arm_read(sock& k);
     bool owns(io_request* req) const;
     void cqe(io_request* req, int res);
-    void datagram(size_t res);
+    void datagram(sock& k, size_t res);
     void packet(const sockaddr_storage& local, socklen_t local_len, const sockaddr_storage& remote,
                             socklen_t remote_len, const uint8_t* data, size_t len, bool forwarded);
     void retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& local, socklen_t local_len,
@@ -233,8 +240,14 @@ void path_addr(const ngtcp2_addr& a, sockaddr_storage& out, socklen_t& len)
 
 std::string peer_text(const sockaddr_storage& remote)
 {
+    char host[INET6_ADDRSTRLEN] = {};
+    if (remote.ss_family == AF_INET6)
+    {
+        const auto* a = reinterpret_cast<const sockaddr_in6*>(&remote);
+        ::inet_ntop(AF_INET6, &a->sin6_addr, host, sizeof host);
+        return "[" + std::string(host) + "]:" + std::to_string(ntohs(a->sin6_port));
+    }
     const auto* a = reinterpret_cast<const sockaddr_in*>(&remote);
-    char host[INET_ADDRSTRLEN] = {};
     ::inet_ntop(AF_INET, &a->sin_addr, host, sizeof host);
     return std::string(host) + ":" + std::to_string(ntohs(a->sin_port));
 }
@@ -256,9 +269,12 @@ uint64_t keep_alive_of(const conn& hc)
 
 }   // namespace
 
-// The key a client address is counted under.
+// The key a client address is counted under: an IPv4 address, or an IPv6 /64, which is what one client holds of
+// IPv6 as address_key's other users count it.
 std::string address_key(const sockaddr_storage& a)
 {
+    if (a.ss_family == AF_INET6)
+        return std::string(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(a).sin6_addr), 8);
     return std::string(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(a).sin_addr), 4);
 }
 
@@ -268,7 +284,6 @@ std::string address_key(const sockaddr_storage& a)
 bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::string& cert, const std::string& key,
                     const std::string& ca)
 {
-    const bool reuseport = shards > 1;
     if (ngtcp2_crypto_ossl_init() != 0)
         return false;
     tls = std::make_unique<tls_context>();
@@ -291,31 +306,36 @@ bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::s
     if (RAND_bytes(secret, sizeof secret) != 1)
         return false;
 
-    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return false;
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    if (reuseport)
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-    // The address a datagram came to, so the answer leaves from it; several datagrams a read, and the buffers a
-    // stream of them needs.
-    setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof one);
-    setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
-    socket_tuning::datagram_buffers(fd, 4 << 20, 4 << 20);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = INADDR_ANY;
-    a.sin_port = htons(port);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0)
-    {
-        LOG_WARN((o.who + ": " + o.what + " not offered -- UDP port " + std::to_string(port) + " could not be bound: " +
-                  std::strerror(errno)).c_str());
-        ::close(fd);
-        return false;
-    }
-    this->fd = fd;
     this->port = port;
+    this->shards = std::max<uint32_t>(shards, 1);
+    // --bind's family alone, or both; IPv6 on a socket of its own (V6ONLY), so an IPv4 client is never a mapped address.
+    sockaddr_storage at4{}, at6{};
+    auto* a4 = reinterpret_cast<sockaddr_in*>(&at4);
+    auto* a6 = reinterpret_cast<sockaddr_in6*>(&at6);
+    a4->sin_family = AF_INET;
+    a4->sin_port = htons(port);
+    a6->sin6_family = AF_INET6;
+    a6->sin6_port = htons(port);
+    a6->sin6_addr = in6addr_any;
+    bool want4 = true, want6 = true;
+    if (!o.bind.empty() && o.bind != "0.0.0.0" && o.bind != "::")
+    {
+        want4 = ::inet_pton(AF_INET, o.bind.c_str(), &a4->sin_addr) == 1;
+        want6 = !want4 && ::inet_pton(AF_INET6, o.bind.c_str(), &a6->sin6_addr) == 1;
+        if (!want4 && !want6)
+        {
+            LOG_WARN((o.who + ": " + o.what + " not offered -- " + o.bind + " is no address to bind").c_str());
+            return false;
+        }
+    }
+    else if (o.bind == "0.0.0.0")
+        want6 = false;
+    if (want4 && !open_socket(socks[0], AF_INET, at4, sizeof(sockaddr_in)))
+        return false;
+    // Where a machine has no IPv6 at all, the endpoint still serves IPv4; one bound to an IPv6 address needs it.
+    if (want6 && !open_socket(socks[1], AF_INET6, at6, sizeof(sockaddr_in6)) && !want4)
+        return false;
+
     if (const char* cc = settings::text("SOCKETLEY_STORAGE_HTTP3_CC"); cc && *cc)
     {
         const std::string_view v(cc);
@@ -331,7 +351,6 @@ bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::s
     if (const auto v = settings::number<size_t>("SOCKETLEY_STORAGE_HTTP3_RETRY_AFTER"))
         this->retry_after = *v;
     this->shard = shard;
-    this->shards = std::max<uint32_t>(shards, 1);
     if (shards > 1)
     {
         // Without its inbox a shard still serves; only a client that moved to it from another is lost.
@@ -351,11 +370,43 @@ bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::s
             setsockopt(this->inbox, SOL_SOCKET, SO_PASSCRED, &on, sizeof on);
         }
     }
-    this->rd.owner = owner;
     this->tm.owner = owner;
     this->in_rd.owner = owner;
-    arm_read();
+    for (sock& k : socks)
+        arm_read(k);
     arm_inbox();
+    return true;
+}
+
+bool endpoint::open_socket(sock& k, int family, const sockaddr_storage& at, socklen_t at_len)
+{
+    const int fd = ::socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (shards > 1)
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+    // The address a datagram came to, so the answer leaves from it; several datagrams a read, and the buffers a
+    // stream of them needs.
+    if (family == AF_INET6)
+    {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one);
+    }
+    else
+        setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof one);
+    setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
+    socket_tuning::datagram_buffers(fd, 4 << 20, 4 << 20);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&at), at_len) < 0)
+    {
+        LOG_WARN((o.who + ": " + o.what + (family == AF_INET6 ? " over IPv6" : "") + " not offered -- UDP port " +
+                  std::to_string(port) + " could not be bound: " + std::strerror(errno)).c_str());
+        ::close(fd);
+        return false;
+    }
+    k.fd = fd;
+    k.family = family;
     return true;
 }
 
@@ -396,27 +447,27 @@ void endpoint::forward(uint32_t owner, const sockaddr_storage& local, socklen_t 
         a->forwarded();
 }
 
-void endpoint::arm_read()
+void endpoint::arm_read(sock& k)
 {
-    if (rd_pending || fd < 0 || stopped)
+    if (k.rd_pending || k.fd < 0 || stopped)
         return;
-    iov.iov_base = rbuf.data();
-    iov.iov_len = rbuf.size();
-    msg = msghdr{};
-    msg.msg_name = &src;
-    msg.msg_namelen = sizeof src;
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf;
-    msg.msg_controllen = sizeof cbuf;
-    rd = io_request{};
-    rd.owner = owner;
-    rd_pending = loop->submit_recvmsg(fd, &msg, &rd);
+    k.iov.iov_base = k.rbuf.data();
+    k.iov.iov_len = k.rbuf.size();
+    k.msg = msghdr{};
+    k.msg.msg_name = &k.src;
+    k.msg.msg_namelen = sizeof k.src;
+    k.msg.msg_iov = &k.iov;
+    k.msg.msg_iovlen = 1;
+    k.msg.msg_control = k.cbuf;
+    k.msg.msg_controllen = sizeof k.cbuf;
+    k.rd = io_request{};
+    k.rd.owner = owner;
+    k.rd_pending = loop->submit_recvmsg(k.fd, &k.msg, &k.rd);
 }
 
 bool endpoint::owns(io_request* req) const
 {
-    return req == &rd || req == &tm || req == &in_rd;
+    return req == &socks[0].rd || req == &socks[1].rd || req == &tm || req == &in_rd;
 }
 
 void endpoint::cqe(io_request* req, int res)
@@ -468,47 +519,64 @@ void endpoint::cqe(io_request* req, int res)
             expire();
         return;
     }
-    rd_pending = false;
+    sock& k = req == &socks[1].rd ? socks[1] : socks[0];
+    k.rd_pending = false;
     if (stopped)
         return;
     if (res > 0)
-        datagram(static_cast<size_t>(res));
+        datagram(k, static_cast<size_t>(res));
     // What else has come is read now, without the ring: a burst of a client's packets is taken in one turn, and
     // what they call for -- acknowledgements, answers -- leaves in one write per connection rather than one each.
     for (int more = 0; res > 0 && more < 256; ++more)
     {
-        iov.iov_base = rbuf.data();
-        iov.iov_len = rbuf.size();
-        msg.msg_name = &src;
-        msg.msg_namelen = sizeof src;
-        msg.msg_controllen = sizeof cbuf;
-        msg.msg_flags = 0;
-        const ssize_t n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+        k.iov.iov_base = k.rbuf.data();
+        k.iov.iov_len = k.rbuf.size();
+        k.msg.msg_name = &k.src;
+        k.msg.msg_namelen = sizeof k.src;
+        k.msg.msg_controllen = sizeof k.cbuf;
+        k.msg.msg_flags = 0;
+        const ssize_t n = ::recvmsg(k.fd, &k.msg, MSG_DONTWAIT);
         if (n <= 0)
             break;
-        datagram(static_cast<size_t>(n));
+        datagram(k, static_cast<size_t>(n));
     }
     flush_dirty();
-    arm_read();
+    arm_read(k);
 }
 
-// A datagram msg holds, of `res` bytes: the local address from IP_PKTINFO, and the size each packet was when GRO
-// joined several.
-void endpoint::datagram(size_t res)
+// A datagram a socket's msg holds, of `res` bytes: the local address from IP_PKTINFO or IPV6_PKTINFO, and the size
+// each packet was when GRO joined several.
+void endpoint::datagram(sock& k, size_t res)
 {
     sockaddr_storage local{};
     socklen_t local_len = sizeof(sockaddr_in);
-    auto* l4 = reinterpret_cast<sockaddr_in*>(&local);
-    l4->sin_family = AF_INET;
-    l4->sin_port = htons(port);
+    if (k.family == AF_INET6)
+    {
+        auto* l6 = reinterpret_cast<sockaddr_in6*>(&local);
+        l6->sin6_family = AF_INET6;
+        l6->sin6_port = htons(port);
+        local_len = sizeof(sockaddr_in6);
+    }
+    else
+    {
+        auto* l4 = reinterpret_cast<sockaddr_in*>(&local);
+        l4->sin_family = AF_INET;
+        l4->sin_port = htons(port);
+    }
     size_t seg = res;
-    for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm))
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&k.msg); cm; cm = CMSG_NXTHDR(&k.msg, cm))
     {
         if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO)
         {
             in_pktinfo pi{};
             std::memcpy(&pi, CMSG_DATA(cm), sizeof pi);
-            l4->sin_addr = pi.ipi_addr;
+            reinterpret_cast<sockaddr_in*>(&local)->sin_addr = pi.ipi_addr;
+        }
+        else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO)
+        {
+            in6_pktinfo pi{};
+            std::memcpy(&pi, CMSG_DATA(cm), sizeof pi);
+            reinterpret_cast<sockaddr_in6*>(&local)->sin6_addr = pi.ipi6_addr;
         }
         else if (cm->cmsg_level == IPPROTO_UDP && cm->cmsg_type == UDP_GRO)
         {
@@ -519,7 +587,7 @@ void endpoint::datagram(size_t res)
         }
     }
     for (size_t off = 0; off < res; off += seg)
-        packet(local, local_len, src, msg.msg_namelen, rbuf.data() + off, std::min(seg, res - off), false);
+        packet(local, local_len, k.src, k.msg.msg_namelen, k.rbuf.data() + off, std::min(seg, res - off), false);
 }
 
 // ─── A datagram in ──────────────────────────────────────────────────────────
@@ -918,17 +986,35 @@ void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_sto
     msg.msg_namelen = remote_len;
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(in_pktinfo)) + CMSG_SPACE(sizeof(uint16_t))]{};
+    const bool v6 = remote.ss_family == AF_INET6;
+    const int fd = socks[v6 ? 1 : 0].fd;
+    if (fd < 0)
+        return;
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(uint16_t))]{};
     msg.msg_control = cbuf;
     msg.msg_controllen = sizeof cbuf;
     cmsghdr* cm = CMSG_FIRSTHDR(&msg);
-    cm->cmsg_level = IPPROTO_IP;
-    cm->cmsg_type = IP_PKTINFO;
-    cm->cmsg_len = CMSG_LEN(sizeof(in_pktinfo));
-    in_pktinfo pi{};
-    pi.ipi_spec_dst = reinterpret_cast<const sockaddr_in*>(&local)->sin_addr;
-    std::memcpy(CMSG_DATA(cm), &pi, sizeof pi);
-    size_t used = CMSG_SPACE(sizeof(in_pktinfo));
+    size_t used = 0;
+    if (v6)
+    {
+        cm->cmsg_level = IPPROTO_IPV6;
+        cm->cmsg_type = IPV6_PKTINFO;
+        cm->cmsg_len = CMSG_LEN(sizeof(in6_pktinfo));
+        in6_pktinfo pi{};
+        pi.ipi6_addr = reinterpret_cast<const sockaddr_in6*>(&local)->sin6_addr;
+        std::memcpy(CMSG_DATA(cm), &pi, sizeof pi);
+        used = CMSG_SPACE(sizeof(in6_pktinfo));
+    }
+    else
+    {
+        cm->cmsg_level = IPPROTO_IP;
+        cm->cmsg_type = IP_PKTINFO;
+        cm->cmsg_len = CMSG_LEN(sizeof(in_pktinfo));
+        in_pktinfo pi{};
+        pi.ipi_spec_dst = reinterpret_cast<const sockaddr_in*>(&local)->sin_addr;
+        std::memcpy(CMSG_DATA(cm), &pi, sizeof pi);
+        used = CMSG_SPACE(sizeof(in_pktinfo));
+    }
     if (gso && len > gso)
     {
         cm = CMSG_NXTHDR(&msg, cm);
@@ -1142,11 +1228,12 @@ void endpoint::stop()
         close(hc);
     }
     if (tm_armed && !loop->submit_timeout_remove(&tm)) {}
-    if (fd >= 0)
-    {
-        loop->close_fd(fd);
-        fd = -1;
-    }
+    for (sock& k : socks)
+        if (k.fd >= 0)
+        {
+            loop->close_fd(k.fd);
+            k.fd = -1;
+        }
     if (inbox >= 0)
     {
         loop->close_fd(inbox);
@@ -1173,7 +1260,7 @@ struct retired_list
     }
 };
 thread_local retired_list retired;
-bool busy(const endpoint& e) { return e.rd_pending || e.in_pending || e.tm_armed; }
+bool busy(const endpoint& e) { return e.socks[0].rd_pending || e.socks[1].rd_pending || e.in_pending || e.tm_armed; }
 }
 
 void endpoint_free::operator()(endpoint* e) const
@@ -1234,7 +1321,7 @@ endpoint_ptr open(const options& o, app& a, event_loop& loop, std::string& err)
 
 bool owns(const endpoint& e, const io_request* req)
 {
-    return req == &e.rd || req == &e.tm || req == &e.in_rd;
+    return req == &e.socks[0].rd || req == &e.socks[1].rd || req == &e.tm || req == &e.in_rd;
 }
 
 void completion(endpoint& e, io_request* req, int res) { e.cqe(req, res); }
