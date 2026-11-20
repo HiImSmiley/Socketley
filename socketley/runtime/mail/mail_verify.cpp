@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -617,7 +618,7 @@ thread_resolver::thread_resolver()
     if (!ok || !conf)
         return;
     std::ifstream in(conf);
-    std::vector<in_addr> servers;
+    std::vector<sockaddr_storage> servers;
     int port = 53;
     for (std::string line; std::getline(in, line);)
     {
@@ -628,8 +629,13 @@ thread_resolver::thread_resolver()
         {
             std::string a;
             ls >> a;
-            in_addr x{};
-            if (::inet_pton(AF_INET, a.c_str(), &x) == 1)
+            a = a.substr(0, a.find('%'));
+            sockaddr_storage x{};
+            if (::inet_pton(AF_INET, a.c_str(), &reinterpret_cast<sockaddr_in&>(x).sin_addr) == 1)
+                x.ss_family = AF_INET;
+            else if (::inet_pton(AF_INET6, a.c_str(), &reinterpret_cast<sockaddr_in6&>(x).sin6_addr) == 1)
+                x.ss_family = AF_INET6;
+            if (x.ss_family != 0)
                 servers.push_back(x);
         }
         else if (key == "options")
@@ -643,15 +649,37 @@ thread_resolver::thread_resolver()
                     st.retry = std::atoi(o.c_str() + 9);
             }
     }
+    // An IPv6 server goes where glibc keeps one, a slot of nsaddr_list with no family and its address in _u._ext, which
+    // res_nclose frees; res_ninit may have put the system's own there.
+    for (auto*& six : st._u._ext.nsaddrs)
+    {
+        std::free(six);
+        six = nullptr;
+    }
     st.nscount = 0;
     for (const auto& x : servers)
         if (st.nscount < MAXNS)
         {
-            sockaddr_in& sa = st.nsaddr_list[st.nscount++];
+            const int i = st.nscount++;
+            sockaddr_in& sa = st.nsaddr_list[i];
             sa = sockaddr_in{};
-            sa.sin_family = AF_INET;
-            sa.sin_port = htons(static_cast<uint16_t>(port));
-            sa.sin_addr = x;
+            if (x.ss_family == AF_INET)
+            {
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons(static_cast<uint16_t>(port));
+                sa.sin_addr = reinterpret_cast<const sockaddr_in&>(x).sin_addr;
+                continue;
+            }
+            auto* six = static_cast<sockaddr_in6*>(std::calloc(1, sizeof(sockaddr_in6)));
+            if (!six)
+            {
+                --st.nscount;
+                continue;
+            }
+            six->sin6_family = AF_INET6;
+            six->sin6_port = htons(static_cast<uint16_t>(port));
+            six->sin6_addr = reinterpret_cast<const sockaddr_in6&>(x).sin6_addr;
+            st._u._ext.nsaddrs[i] = six;
         }
 }
 

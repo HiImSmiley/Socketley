@@ -129,6 +129,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Fixed
 
+- A mail runtime's checks asked no nameserver that `SOCKETLEY_RESOLV_CONF` gave as an IPv6 address, so with only
+  such ones they found no record and a sender's DMARC `p=reject` was not enforced; every one is asked now.
 - `is_public_address` judged an IPv6 address that carries an IPv4 one (NAT64 64:ff9b::/96, 6to4, Teredo) as public,
   so a webhook or notify target could reach 127.0.0.1, 10/8 or 169.254.169.254 through a NAT64 gateway. It now
   judges the IPv4 address inside, and documentation, benchmarking and site-local blocks are not public.

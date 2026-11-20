@@ -26814,7 +26814,7 @@ The file uses the
 format, so a test can point the resolver at a nameserver of its own. Default:
 /etc/resolv.conf (see What can stop the event loop). A mail runtime's SPF, DKIM
 and DMARC lookups ask the same resolver, and for an answer too long for UDP the
-system's resolver over TCP, from these nameservers.
+system's resolver over TCP, from these nameservers, IPv4 and IPv6 alike.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
