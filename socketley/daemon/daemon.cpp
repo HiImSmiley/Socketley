@@ -1041,6 +1041,21 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
     // After the restore, so what the daemon kept is what it has, and the file adds what it has not.
     make_setup_runtimes(resolve_config_path(paths.config_path.string()), handler, manager);
 #endif
+    // daemon.resolver checked once the runtimes are there, and said when it names no dns runtime that resolves. Only
+    // said: such a runtime opens no mailbox, so every process asks resolv.conf until it is one, and one made later,
+    // as the man page allows, is taken up from then on.
+    if (!config.resolver.empty())
+    {
+        const auto* rt = manager.get(config.resolver);
+        const auto* dns = rt && rt->get_type() == runtime_dns ? static_cast<const dns_instance*>(rt) : nullptr;
+        if (!dns || !dns->resolves())
+            LOG_WARN(("daemon.resolver names '" + config.resolver + "', which is " +
+                      (!rt ? std::string("no runtime of this daemon")
+                           : !dns ? std::string("not a dns runtime")
+                                  : std::string("a dns runtime without --recursion or --forward, which resolves nothing")) +
+                      "; names are asked of /etc/resolv.conf until it is one")
+                         .c_str());
+    }
     // The page's history and the alerts are a metrics runtime's, so a daemon whose dashboard signs people in, or that
     // is told where alerts go, is given one once and after its configuration file, whose own one then counts.
     if ((metrics_port > 0 && (!config.dashboard_credentials.empty() || !config.dashboard_idp.empty())) ||

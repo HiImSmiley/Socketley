@@ -27321,7 +27321,8 @@ account. An answer's AD bit is then that runtime's own validation, so a mail
 runtime's DANE holds without a validating resolver of another program. While
 the runtime is not running, its mailbox is not there, and names are asked of
 .B /etc/resolv.conf
-as without the key.
+as without the key. When the daemon starts, it says so in its log if the key
+names no dns runtime that resolves.
 .PP
 .B config
 is the older name of the same table and still works. A file that sets both is

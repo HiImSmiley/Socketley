@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   HTTP/2 or HTTP/1.1), one connection kept to each and its certificate checked against `name`. A private block's
   reverse zone given a forwarder (`168.192.in-addr.arpa=192.168.1.1`) is asked of it instead of answered locally.
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
-  that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine.
+  that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine. The
+  daemon says at start when it names no dns runtime that resolves.
 
 ### Changed
 

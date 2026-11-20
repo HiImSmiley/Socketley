@@ -11,6 +11,8 @@
 #                it names taken over TLS, one it does not name refused with 4.7.5), and one of an unsigned zone is not
 #   forwarder    a forwarder that refuses at once and one that never answers: SERVFAIL with Extended DNS Error 22,
 #                within the question's ten seconds, and the runtime answers the next question at once
+#   checked      daemon.resolver naming no runtime, or a dns runtime that resolves nothing, is said at start, and
+#                names are asked of resolv.conf until it is one; rs made after the daemon starts is still used
 #
 # The signed lab of lib_lab_dns.sh is the only DNS asked; nothing goes to the internet.
 set -uo pipefail
@@ -141,6 +143,31 @@ for at in 127.0.0.2:refuses 127.0.0.3:"never answers"; do
     has "and the next question is answered at once" "$(dig +tries=1 +time=3 @"$a" localhost A 2>&1)" "127.0.0.1"
     took=$(( $(mono_ms) - t0 ))
     if [ "$took" -le 1000 ]; then ok "in ${took} ms"; else bad "the next question at once" "${took} ms"; fi
+done
+
+# ── daemon.resolver naming no resolver ──────────────────────────────────────
+# A daemon of its own for each, the runtime it names made by its config.lua: checked once the runtimes are there.
+daemon_stop
+for c in "nope:no runtime of this daemon" "plain:a dns runtime without --recursion or --forward"; do
+    name=${c%%:*} want=${c#*:}
+    daemon_isolate resolver_daemon_check
+    T2="$SOCKETLEY_TMPD"
+    printf '$ORIGIN plain.lab.\n$TTL 300\n@ IN SOA ns hostmaster ( 1 1800 900 604800 60 )\n  IN NS ns\nns IN A 127.0.0.9\n' \
+        > "$T2/other.zone"
+    cat > "$T2/daemon.lua" <<EOF
+daemon = { resolver = "$name" }
+runtimes = {
+    { type = "dns", name = "plain", port = 5399, bind = "127.0.0.9", zone = "$T2/other.zone", proxy = "none", start = true },
+}
+EOF
+    export SOCKETLEY_CONFIG="$T2/daemon.lua"
+    daemon_start "$BIN"
+    said=""
+    for _ in $(seq 1 50); do said=$(grep "daemon.resolver names '$name'" "$SOCKETLEY_DLOG"); [ -n "$said" ] && break; sleep 0.1; done
+    has "daemon.resolver = \"$name\" is said at start: $want" "$said" "$want"
+    has "and names go to resolv.conf until it is one" "$said" "asked of /etc/resolv.conf until it is one"
+    "$BIN" remove plain >/dev/null 2>&1
+    daemon_stop
 done
 
 echo ""
