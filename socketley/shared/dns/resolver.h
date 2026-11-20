@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 
 #include "cache.h"
+#include "denial_cache.h"
 #include "validator.h"
 #include "../util/transparent_string.h"
 
@@ -147,8 +148,12 @@ public:
         uint64_t jobs{0}, joined{0}, queries{0}, answers{0}, timeouts{0}, tcp{0}, referrals{0}, lame{0},
             mismatched{0}, budget{0}, servfail{0}, cname{0}, minimised{0};
         uint64_t secure{0}, insecure{0}, bogus{0}, trust_fetches{0};
+        // Client questions answered from a secure zone's validated NSEC, NSEC3 and wildcard records (RFC 8198).
+        uint64_t synthesized{0};
     };
     const counters& counted() const { return m_c; }
+    // The NSEC, NSEC3 and wildcard records kept to answer from (RFC 8198).
+    size_t denial_records() const { return m_denial.size(); }
 
     // The built-in root servers' addresses (IANA root hints), on `port`.
     static std::vector<server> root_hints(uint16_t port = 53);
@@ -207,6 +212,7 @@ private:
     std::vector<uint64_t> m_woken;
     // Lower-case names that are no cut, each until when (ms); a minimised question starts below them (RFC 9156 3).
     std::unordered_map<std::string, int64_t, string_hash, string_equal> m_no_cut;
+    denial_cache m_denial;
 };
 
 }   // namespace socketley::dns

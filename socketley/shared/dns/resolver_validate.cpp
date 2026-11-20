@@ -537,6 +537,33 @@ void resolver::evaluate(job& j, int64_t now_ms)
                     worse(security::insecure, ede::none);
                 else if (!proven)
                     worse(security::bogus, ede::nsec_missing);
+                // A secure proof kept to answer the questions it answers too (RFC 8198).
+                if (proven && overall == security::secure && !j.via)
+                {
+                    const uint32_t now_c = static_cast<uint32_t>(now_ms / 1000);
+                    std::vector<denial_cache::rrset> kept;
+                    for (const proof_set& p : ps)
+                    {
+                        uint32_t ttl = m_o.max_negative_ttl;
+                        for (const rr& r : j.final_auth)
+                            if (r.owner == p.owner && r.type == p.type)
+                                ttl = std::min(ttl, r.ttl);
+                        kept.push_back(denial_cache::rrset{p.owner, p.type, ttl, p.rdata, p.sigs});
+                    }
+                    m_denial.learn(t->signer, kept, now_c);
+                    if (expanded && expanded_labels < label_count(expanded->owner))
+                    {
+                        uint32_t ttl = m_o.max_ttl;
+                        for (const rr& r : j.final_answer)
+                            if (r.owner == expanded->owner && r.type == expanded->type)
+                                ttl = std::min(ttl, r.ttl);
+                        const std::string owner =
+                            std::string("\x01*", 2) + std::string(tail(expanded->owner, expanded_labels));
+                        m_denial.learn_wildcard(t->signer, denial_cache::rrset{owner, expanded->type, ttl,
+                                                                               expanded->rdata, expanded->sigs},
+                                                now_c);
+                    }
+                }
             }
         }
     }

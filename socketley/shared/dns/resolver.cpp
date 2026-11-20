@@ -203,6 +203,21 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
     // A name a referral needed may be in the cache already; a client's question the caller asked it for itself.
     if (internal && from_cache(ref, now_ms))
         return id;
+    // A client's question a secure zone's validated denial already answers, answered from it (RFC 8198).
+    if (!internal && !via && m_o.validate)
+        if (denial_cache::answer a; m_denial.synthesize(ref.qname, qtype, static_cast<uint32_t>(now_ms / 1000), a))
+        {
+            const auto to_rr = [](std::vector<denial_cache::record>& in) {
+                std::vector<rr> out;
+                out.reserve(in.size());
+                for (denial_cache::record& x : in)
+                    out.push_back(rr{std::move(x.owner), x.type, x.ttl, std::move(x.rdata), {}});
+                return out;
+            };
+            ++m_c.synthesized;
+            finish(ref, a.rcode, to_rr(a.an), to_rr(a.ns), ede::none, {}, true, now_ms, security::secure);
+            return id;
+        }
     start(ref, now_ms);
     return id;
 }

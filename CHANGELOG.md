@@ -93,6 +93,10 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - The lookups made on a thread that waits for them -- the CLI's stream check, git fetch, tunnel and ACME checks, an
   HTTPS client's, a storage runtime's LDAP link, a mail runtime's content scanner and its last way to an exchanger --
   ask the same resolver first and getaddrinfo behind it, each within a deadline (five seconds; twenty for mail).
+- A resolver answers from a secure zone's validated NSEC and NSEC3 records and its wildcards (RFC 8198): a name in a
+  span no name is in, a type a name has not, a name a wildcard stands for, each answered with AD and not asked again,
+  its negative records living no longer than the SOA's minimum. `synthesized` and `denial_records` in `stats`, and
+  `socketley_dns_synthesized_total`.
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.

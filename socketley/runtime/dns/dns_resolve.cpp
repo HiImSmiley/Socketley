@@ -2016,6 +2016,8 @@ std::string resolve_role::stats_lines() const
         << "validated_insecure:" << rc.insecure << "\n"
         << "validated_bogus:" << rc.bogus << "\n"
         << "trust_fetches:" << rc.trust_fetches << "\n"
+        << "synthesized:" << rc.synthesized << "\n"
+        << "denial_records:" << (m_resolver ? m_resolver->denial_records() : 0) << "\n"
         << "jobs_busy:" << (m_resolver ? m_resolver->busy() : 0) << "\n"
         << "list_rules:" << m_filter.rules() << "\n"
         << "snapshot_loaded:" << m_c.snapshot_loaded << "\n"

@@ -16130,6 +16130,22 @@ unsigned. An answer that validates carries AD to a client that sets AD or DO;
 one that does not is answered SERVFAIL with the Extended DNS Error that says
 why (6 to 12). A client with DO is given the RRSIG, NSEC and NSEC3 records too.
 At most 16 signatures are checked for one question.
+.PP
+The NSEC and NSEC3 records a secure zone's answers proved with, its SOA, and a
+wildcard's records an answer was expanded from are kept, and a later question
+they already answer is answered from them, with AD, and not asked again (RFC
+8198): a name in a span no name is in (NXDOMAIN), a type a name has not
+(NODATA), a name a wildcard stands for. Such an answer's SOA, NSEC and NSEC3
+records live no longer than the SOA's minimum. Nothing of an insecure zone is
+kept, and an NSEC3 span with opt-out, a delegation point or a DNAME answers
+nothing this way. Each shard keeps its own, at most 8192 records of a zone and
+4096 zones;
+.B synthesized
+in
+.B stats
+counts the questions answered so, and
+.B denial_records
+what is kept.
 .SS A resolver's script
 A dns runtime with
 .B \-\-lua
@@ -16553,6 +16569,8 @@ and
 .BR validated_insecure ,
 .BR validated_bogus ,
 .BR trust_fetches ,
+.BR synthesized ,
+.BR denial_records ,
 .BR jobs_busy ,
 .B list_rules
 and the ten names asked most and blocked most
@@ -28183,7 +28201,12 @@ a resolver adds the histograms
 .B socketley_dns_ede_total
 by
 .B code
-(the answers given with an Extended DNS Error)
+(the answers given with an Extended DNS Error), and
+.B socketley_dns_synthesized_total
+(answers made from a secure zone's validated NSEC, NSEC3 and wildcard
+records) with
+.B socketley_dns_denial_records
+(what is kept of them)
 .IP \(bu 2
 .BR socketley_idp_ *,
 among them
