@@ -53,9 +53,16 @@ rate=$(( 16 * N * 1000000000 / (t1 - t0) ))
 echo "  $(( 16 * N )) creates by 16 writers: ${rate}/s"
 check "sixteen writers on one connection are answered side by side (over 100 creates/s)" \
     "$([ "$rate" -gt 100 ] && echo yes)" yes
+# A file is the store's once its writer's client closes it, which under a lease it does a second late, or once it
+# is a second quiet: each is waited for up to 5 s.
 bad=0
 for w in $(seq 1 16); do for i in $(seq 1 $N); do
-    [ "$(s3 "$ANN" "$U/fotos/w$w/f$i")" = "writer $w file $i" ] || bad=$((bad+1))
+    ok=""
+    for _ in $(seq 1 50); do
+        [ "$(s3 "$ANN" "$U/fotos/w$w/f$i")" = "writer $w file $i" ] && { ok=1; break; }
+        sleep 0.1
+    done
+    [ -n "$ok" ] || bad=$((bad+1))
 done; done
 check "and every file is there with its own bytes" "$bad" 0
 pids=()

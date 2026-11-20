@@ -112,8 +112,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - **An SMB file is committed without a copy**: the file it is written into is
   laid out as its object and renamed into place, where its whole size was copied
   into a new object at each close or flush (1 GiB: 2 GiB written, now 1 GiB).
-- **SMB leases and oplocks**: a client caches reads and writes as it asks (open
-  handles not yet), and another client's open, write or lock -- over SMB, S3 or
+- **SMB leases and oplocks**: a client caches reads, writes and open handles as
+  it asks, and another client's open, write, rename or lock -- over SMB, S3 or
   WebDAV, on any shard -- breaks what it caches first, the open waiting
   (PENDING) for the acknowledgment up to 35 s. A folder with a file open under it
   is not renamed (ACCESS_DENIED), as on Windows. An open now also reads what another shard's open

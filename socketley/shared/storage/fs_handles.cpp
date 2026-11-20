@@ -555,40 +555,36 @@ std::vector<lease_break> handle_table::written(std::string_view key, std::string
     return out;
 }
 
-fs_err handle_table::rename_under(std::string_view prefix, int64_t now_ms, std::vector<lease_break>& breaks,
-                                  std::vector<std::string>& changed)
+fs_err handle_table::rename_under(std::string_view prefix) const
 {
-    bool wait = false;
-    for (auto& [k, ls] : m_leases)
-    {
-        if (k.size() <= prefix.size() || !k.starts_with(prefix))
-            continue;
-        bool broke = false;
-        for (lease& l : ls)
-        {
-            if (l.breaking)
-            {
-                wait = true;
-                continue;
-            }
-            if (!(l.state & cache_handle))
-                continue;
-            // A batch oplock breaks to none, a lease keeps what it may without its handles.
-            break_to(l, l.level_only ? 0 : grantable(l.state & ~cache_handle), now_ms, breaks);
-            wait = wait || l.breaking;
-            broke = true;
-        }
-        if (broke)
-            changed.push_back(k);
-    }
-    if (wait)
-        return fs_err::breaking;
     for (const auto& [k, list] : m_opens)
-        if (k.size() > prefix.size() && k.starts_with(prefix))
-            for (const open_entry& e : list)
-                if (e.uses != 0)
-                    return fs_err::access;
+        if (k.size() > prefix.size() && k.starts_with(prefix) && !list.empty())
+            return fs_err::access;
     return fs_err::ok;
+}
+
+fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64_t now_ms,
+                              std::vector<lease_break>& breaks)
+{
+    const auto ls = m_leases.find(std::string(key));
+    if (ls == m_leases.end())
+        return fs_err::ok;
+    bool wait = false;
+    for (lease& l : ls->second)
+    {
+        if (!mine.empty() && l.key == mine)
+            continue;
+        if (l.breaking)
+        {
+            wait = true;
+            continue;
+        }
+        if (!(l.state & cache_handle))
+            continue;
+        break_to(l, l.level_only ? 0 : grantable(l.state & ~cache_handle), now_ms, breaks);
+        wait = wait || l.breaking;
+    }
+    return wait ? fs_err::breaking : fs_err::ok;
 }
 
 std::vector<std::string> handle_table::expire(int64_t now_ms)

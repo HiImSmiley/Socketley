@@ -91,6 +91,9 @@ public:
     virtual void on_break(std::function<void(const lease_break&)> fn) = 0;
     // The client acknowledged a break of this open's lease, caching `state` now.
     virtual void ack(uint32_t state, std::function<void(fs_err)> cb) = 0;
+    // A rename through this open is about to be made: every other client's lease of the file gives up the handles it
+    // caches first (fs_err::breaking while they are acknowledged, asked again once a lease changes).
+    virtual void renaming(std::function<void(fs_err)> cb) = 0;
     // Where another open's ask to have this open's writes committed comes, `done` called once they are.
     virtual void on_flush(std::function<void(std::function<void()> done)> fn) = 0;
     // A write, a size change or a byte-range lock through this open: every other client's cache of the file ends.
@@ -127,8 +130,7 @@ public:
     // A file's key, or a folder's and everything under it with `tree` (a folder with anything under it and no
     // `tree` is not_empty).
     virtual void remove(const who& w, const share& s, std::string key, bool tree, std::function<void(fs_err)> cb) = 0;
-    // A file's or a folder's rename; a folder's waits for the handles clients cache under it (fs_err::breaking, asked
-    // again once a lease changes) and is refused while an open under it reads, writes or deletes (fs_err::access).
+    // A file's or a folder's rename; a folder's is refused while a file under it is open (fs_err::access).
     virtual void move(const who& w, const share& s, std::string from, std::string to, bool replace,
                       std::function<void(fs_err)> cb) = 0;
     // The bytes a share holds at most and has free for `w`, 0 and 0 when it is not bounded.

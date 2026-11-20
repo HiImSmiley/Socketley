@@ -990,6 +990,20 @@ public:
 
     void on_flush(std::function<void(std::function<void()>)> fn) override { *m_flush = std::move(fn); }
 
+    void renaming(std::function<void(fs::fs_err)> cb) override
+    {
+        bytes::writer w;
+        w.bytes(m_bucket + '\0' + m_key);
+        w.flag(false);
+        w.bytes(m_lease);
+        auto alive = m_alive;
+        m_run.handle_op("T" + w.take(), [alive, cb](fs::fs_err e)
+        {
+            if (*alive)
+                cb(e);
+        });
+    }
+
     void written() override
     {
         // Only when this shard knows of another client's cache to break, so a write costs no round trip otherwise.
@@ -1598,11 +1612,12 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         t->from = from;
         t->to = to;
         t->cb = std::move(cb);
-        // The handles clients cache under it are given back first, and no open under it is moved from under its
-        // client (shard 0's 'T'); then a folder that is there already, empty or not, is not written over: Windows
-        // refuses that too.
+        // No folder is renamed while a file under it is open (shard 0's 'T', MS-FSA 2.1.5.15.12), and none onto a
+        // folder that is there already, empty or not: Windows refuses both.
         bytes::writer w;
         w.bytes(s.bucket + '\0' + from);
+        w.flag(true);
+        w.bytes({});
         std::weak_ptr<bool> alive = m_run.m_store.alive_token();
         m_run.handle_op("T" + w.take(), [this, alive, t](fs::fs_err e)
         {

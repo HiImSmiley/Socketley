@@ -14800,15 +14800,16 @@ locks through a mount without
 use. A client that is killed lets its locks go with its connection.
 .PP
 A client may cache a file under a lease (SMB 2.1 and later) or an oplock: its
-reads and its writes, as Windows, macOS and the Linux kernel ask; open handles it
-may not cache yet, so a lease asked for with them is granted without, and a
-batch oplock is an exclusive one. Whatever another client does to the file breaks
-what stands in its way first: another open takes the writes a client caches, and
-a write, a size change, a byte-range lock or an overwrite takes everything,
-whether it comes over SMB, S3 or
+reads, its writes and its open handles, as Windows, macOS and the Linux kernel
+ask. Whatever another client does to the file breaks what stands in its way
+first: another open takes the writes a client caches, one its share modes refuse
+the handles, a rename the handles of every other client, and a write, a size
+change, a byte-range lock or an overwrite takes everything, whether it comes over
+SMB, S3 or
 .BR /~dav/ ,
 and on whichever shard. A folder is not renamed while a client has a file under
-it open. An open that waits for a client to give its writes back
+it open (ACCESS_DENIED, as on Windows; the Linux client closes what it keeps open
+and asks again). An open that waits for a client to give its writes back
 is answered PENDING and goes on once the client acknowledges, or after 35
 seconds as if it had; what the other shards' opens of the file wrote is committed
 for it before it is answered. An open that was already there reads another

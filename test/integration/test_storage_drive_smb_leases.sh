@@ -18,6 +18,9 @@
 #     one shard they share a staging, so this one is red only across shards)
 #   * a break the client acknowledges that leaves the other mount's open
 #     waiting, which a write stuck in close would show
+#   * a rename of a file the other mount caches handles of, whose compound
+#     (open, rename, close) waits for good: a close answered beside the
+#     rename's interim answer instead of after its final one
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -78,6 +81,16 @@ check "so does a WebDAV PUT" "$(fresh 'version three, from WebDAV')" "version th
 printf 'version four, from the other mount' > "$M2/cached.txt"
 check "and an overwrite through it" "$(fresh 'version four, from the other mount')" "version four, from the other mount"
 check "which S3 has too" "$(sleep 1.5; s3 "$ANN" "$U/fotos/cached.txt")" "version four, from the other mount"
+# The other mount renames the file this one holds under its lease: the handles it caches are broken first, and the
+# kernel's rename compound (open, rename, close) is answered, its close after the rename it waited for.
+printf 'held across a rename' > "$M1/renamed.txt"
+exec 8< "$M1/renamed.txt"
+read_held_r() { dd if="$M1/renamed.txt" bs=4096 count=1 status=none 2>/dev/null; }
+read_held_r >/dev/null
+check "a rename through the other mount of a file this one holds is answered" \
+    "$(timeout 20 mv "$M2/renamed.txt" "$M2/moved.txt" && echo done)" done
+check "and the file is at its new name" "$(s3 "$ANN" "$U/fotos/moved.txt")" "held across a rename"
+exec 8<&-
 exec 7<&-
 
 # A file both mounts write in turn, each reading the other's.

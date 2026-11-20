@@ -297,6 +297,26 @@ void connection::next(const std::shared_ptr<work>& w)
             return;
         answer(w, h, status, std::move(body));
         ++w->at;
+        // An operation gone asynchronous in a related compound holds the ones after it, which depend on it, until it
+        // is done (MS-SMB2 3.3.5.2.7.2): the answers so far, its interim among them, go now, and the rest after its
+        // final one; answered beside the interim, a kernel's rename compound waits on its CLOSE for good.
+        if (status == status::pending && !w->went_async.empty() && w->at < w->parts.size())
+        {
+            header nh;
+            const auto p = m_pending.find(w->went_async.back());
+            if (p != m_pending.end() && parse_header(w->parts[w->at], nh) && (nh.flags & flag_related))
+            {
+                p->second.after = [this, alive, w]()
+                {
+                    if (!*alive)
+                        return;
+                    ++m_inflight;
+                    next(w);
+                };
+                finish(w);
+                return;
+            }
+        }
         next(w);
     });
 }
@@ -442,17 +462,21 @@ void connection::complete(uint64_t aid, uint32_t st, std::string body)
     write_header(msg, h);
     msg += body.empty() ? build_error() : body;
     const auto s = m_sessions.find(p.req.session_id);
-    if (s == m_sessions.end() || !s->second.valid)
-        return;
-    if (p.sealed)
-        msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
-                           p.req.session_id, msg);
-    else if (!s->second.guest)
-        sign(m_dialect, m_signing, s->second.keys.signing, msg);
-    std::string out;
-    write_frame_length(out, msg.size());
-    out += msg;
-    (m_push ? m_push : m_send)(std::move(out));
+    if (s != m_sessions.end() && s->second.valid)
+    {
+        if (p.sealed)
+            msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
+                               p.req.session_id, msg);
+        else if (!s->second.guest)
+            sign(m_dialect, m_signing, s->second.keys.signing, msg);
+        std::string out;
+        write_frame_length(out, msg.size());
+        out += msg;
+        (m_push ? m_push : m_send)(std::move(out));
+    }
+    // The related operations that waited for it go on.
+    if (p.after)
+        p.after();
 }
 
 void connection::end_waiting(const std::function<bool(const waiting&)>& which, uint32_t st)
@@ -1078,8 +1102,8 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
             ask.shares = q.share_access & fs::use_all;
             ask.overwrite = fresh2 && !dir;
             ask.directory = dir;
-            // A CREATE with requests behind it in its compound may not wait, or the ones behind would wait with it.
-            ask.may_wait = w->at + 1 == w->parts.size();
+            // A CREATE may wait anywhere in its compound: the related requests after it wait with it.
+            ask.may_wait = true;
             // A lease is the client's GUID and its key; an oplock a lease of its own named by this connection.
             lease_ctx asked;
             bool leased = false, oplock = false;
@@ -1225,8 +1249,8 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
                     a.contexts.emplace_back("QFid", d);
                 }
             }
-            if (!aid)
-                w->last_id = o.id;
+            // The related requests of its compound name it, the ones that waited for it as well.
+            w->last_id = o.id;
             const uint64_t vid = o.id.volatile_id;
             const bool made_now = o.fresh;
             if (o.handle)
@@ -1480,9 +1504,17 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
     {
         o->breaking = true;
         o->breaking_to = b.to;
+        ++o->break_seq;
     }
     else
         o->cached = b.to;
+    if (o->leased)
+    {
+        lease_break_state& lb = m_lease_breaks[o->lease.key];
+        lb.breaking = b.ack;
+        lb.to = b.to;
+        ++lb.seq;
+    }
     // Every open of the connection that holds the lease caches what it does now.
     if (o->leased && !b.ack)
         for (auto& [v, x] : m_opens)
@@ -1523,8 +1555,9 @@ void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint
     open* o = nullptr;
     if (q.lease)
     {
+        // Any open of the lease carries its acknowledgment to the table, which knows the lease by its key.
         for (auto& [vid, x] : m_opens)
-            if (x.leased && x.lease.key == q.key && x.session == sid && (!o || x.breaking))
+            if (x.leased && x.lease.key == q.key && x.session == sid && x.handle)
                 o = &x;
         if (!o)
         {
@@ -1545,7 +1578,9 @@ void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint
     // A lease's acknowledgment (MS-SMB2 3.3.5.22.2): of a lease being broken, to a subset of what it breaks to.
     // An oplock's (MS-SMB2 3.3.5.22.1): of an oplock being broken, to a level its old one may go to; one that may
     // not ends the oplock as none and is refused.
-    if (!o->handle || !o->breaking)
+    const auto lb = q.lease ? m_lease_breaks.find(q.key) : m_lease_breaks.end();
+    const bool breaking = q.lease ? lb != m_lease_breaks.end() && lb->second.breaking : o->breaking;
+    if (!o->handle || !breaking)
     {
         r(q.lease ? status::unsuccessful : status::invalid_device_state, {});
         return;
@@ -1554,7 +1589,7 @@ void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint
     uint32_t refused = status::success;
     if (q.lease)
     {
-        if (state & ~o->breaking_to)
+        if (state & ~lb->second.to)
         {
             r(status::request_not_accepted, {});
             return;
@@ -1578,8 +1613,9 @@ void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint
             state = 0;
     }
     const uint64_t vid = o->id.volatile_id;
+    const uint32_t seq = q.lease ? lb->second.seq : o->break_seq;
     auto alive = m_alive;
-    o->handle->ack(state, [this, alive, vid, q, state, refused, r](fs::fs_err e)
+    o->handle->ack(state, [this, alive, vid, q, state, refused, seq, r](fs::fs_err e)
     {
         if (!*alive)
             return;
@@ -1589,12 +1625,17 @@ void connection::do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint
             return;
         }
         if (open* x = open_of(vid))
+        {
             for (auto& [v, y] : m_opens)
                 if (&y == x || (x->leased && y.leased && y.lease.key == x->lease.key))
-                {
-                    y.breaking = false;
                     y.cached = state;
-                }
+            // A break told meanwhile (a rename that waited for this one) is still to be acknowledged.
+            if (!q.lease && x->break_seq == seq)
+                x->breaking = false;
+        }
+        if (q.lease)
+            if (const auto l = m_lease_breaks.find(q.key); l != m_lease_breaks.end() && l->second.seq == seq)
+                l->second.breaking = false;
         if (refused != status::success)
         {
             r(refused, {});
@@ -2245,8 +2286,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     answer(status::file_closed, {});
                     return;
                 }
-                m_store.move(who_of(*p), share, p->key, to, replace,
-                             [this, alive, w, h, vid, to, r, answer, aid, keep = again.lock()](fs::fs_err e)
+                const auto moved = [this, alive, w, h, vid, to, r, answer, aid, keep = again.lock()](fs::fs_err e)
                 {
                     if (!*alive)
                         return;
@@ -2282,7 +2322,25 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                             x->handle->renamed(to);
                     }
                     answer(status_of(e), e == fs::fs_err::ok ? build_set_info() : std::string{});
-                });
+                };
+                // A file's other leases give up their handles first (the renamer's own lease is never broken); a
+                // folder's rename breaks nothing, refused while a file under it is open.
+                const auto move = [this, alive, vid, share, to, replace, moved](fs::fs_err e)
+                {
+                    if (!*alive)
+                        return;
+                    open* q = open_of(vid);
+                    if (e != fs::fs_err::ok || !q)
+                    {
+                        moved(q ? e : fs::fs_err::stale);
+                        return;
+                    }
+                    m_store.move(who_of(*q), share, q->key, to, replace, moved);
+                };
+                if (!p->directory && p->handle)
+                    p->handle->renaming(move);
+                else
+                    move(fs::fs_err::ok);
             };
             commit(vid, [this, alive, vid, r, attempt](uint32_t st)
             {

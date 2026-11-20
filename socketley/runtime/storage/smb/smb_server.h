@@ -140,6 +140,9 @@ private:
         uint32_t   cached{0};
         bool       breaking{false};
         uint32_t   breaking_to{0};
+        // Counts the breaks told it, so an acknowledgment's answer clears only the break it acknowledged, not a newer
+        // one that came while the table took it in.
+        uint32_t   break_seq{0};
     };
     // The compound being answered: its messages, each answer as it is made, and what a related one takes.
     struct work
@@ -179,6 +182,8 @@ private:
         bool     done{false};
         uint32_t done_status{0};
         std::string done_body;
+        // The rest of a related compound, which waits for this one's answer (MS-SMB2 3.3.5.2.7.2).
+        std::function<void()> after;
     };
     using reply = std::function<void(uint32_t status, std::string body)>;
 
@@ -250,6 +255,16 @@ private:
     // The frame's answer, or the end of the connection, through `send` within take() and `push` after it.
     void deliver(std::string frame);
     std::map<uint64_t, waiting> m_pending;
+    // A lease's break as this connection told it (MS-SMB2's Lease.Breaking is the lease's, not an open's): which
+    // the next acknowledgment answers, whichever open of the lease the break went through and whether it is still
+    // open, and a count, so an acknowledgment's answer clears only the break it acknowledged.
+    struct lease_break_state
+    {
+        bool     breaking{false};
+        uint32_t to{0};
+        uint32_t seq{0};
+    };
+    std::map<std::array<uint8_t, 16>, lease_break_state> m_lease_breaks;
     uint64_t             m_next_async{1};
     // What the store calls when any key's locks change, while this connection lives.
     std::shared_ptr<std::function<void()>> m_lock_watch;

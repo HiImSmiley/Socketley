@@ -143,12 +143,13 @@ public:
     std::vector<lease_break> written(std::string_view key, std::string_view mine, int64_t now_ms);
     // The breaks no client acknowledged within break_wait_ms, taken as given; the keys they were of.
     std::vector<std::string> expire(int64_t now_ms);
-    // A folder `prefix` (its key with the slash) is to be renamed: every lease under it caching handles is broken
-    // first (MS-SMB2 3.3.1.4), fs_err::breaking while that is acknowledged, then fs_err::access if an open that
-    // reads, writes or deletes is still under it, which no folder is renamed over (MS-FSA 2.1.5.14.11's NTFS note);
-    // `changed` the keys whose leases it broke.
-    fs_err rename_under(std::string_view prefix, int64_t now_ms, std::vector<lease_break>& breaks,
-                        std::vector<std::string>& changed);
+    // A folder `prefix` (its key with the slash) is to be renamed: fs_err::access while any file under it is open,
+    // breaking none of their leases (MS-FSA 2.1.5.15.12); a client closes what it keeps open and asks again.
+    fs_err rename_under(std::string_view prefix) const;
+    // The file `key` is to be renamed through an open of lease `mine`: every other lease of it caching handles gives
+    // them up first (MS-FSA 2.1.5.15.12, 2.1.4.12's SET_INFORMATION; a batch oplock to none), never the renamer's
+    // own (MS-FSA 2.1.4.12.2), fs_err::breaking while that is acknowledged.
+    fs_err renaming(std::string_view key, std::string_view mine, int64_t now_ms, std::vector<lease_break>& breaks);
     // Each of these gives back the keys whose locks it changed, which every shard is then told.
     std::vector<std::string> release(uint64_t id);
     // The open `id` now names `key`, a rename it made, and its locks go with it.
@@ -165,9 +166,7 @@ public:
     fs_err unlock(uint64_t id, const std::vector<range_req>& ranges, std::string& key);
 
     // Whether handle caching (H, a batch oplock) is granted; off, the most granted is RW (MS-SMB2 lets a server grant
-    // less than asked). A client that caches its handles closes them late and behind its back, so a folder renamed
-    // over such a file, or another open reading it, finds its bytes not yet committed (the Linux client's deferred
-    // close); it is off until a rename carries open files along.
+    // less than asked), which a test of what H changes compares against.
     void grant_handles(bool on) { m_grant_handles = on; }
 
     size_t size() const { return m_keys.size(); }
@@ -201,7 +200,7 @@ private:
     // The lease `lease` of `key` given up by open `id`, gone with its last holder.
     bool let_go_lease(const std::string& key, std::string_view lease, uint64_t id);
     std::unordered_map<std::string, std::vector<lease>> m_leases;
-    bool m_grant_handles{false};
+    bool m_grant_handles{true};
     // The file each lease key is held on, which no other file may be leased under (MS-SMB2 3.3.5.9.8).
     std::unordered_map<std::string, std::string> m_lease_files;
 };

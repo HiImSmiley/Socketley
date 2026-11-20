@@ -188,19 +188,14 @@ public:
     void move(const who&, const share&, std::string from, std::string to, bool replace,
               std::function<void(fs_err)> cb) override
     {
-        // A folder: every key under it, its marker too, onto a name nothing is under yet, once the handles cached
-        // under it are given back and no open is under it.
+        // A folder: every key under it, its marker too, onto a name nothing is under yet, while no file under it is
+        // open.
         if (!from.empty() && from.back() == '/')
         {
             if (to.empty() || to.back() != '/')
                 to += '/';
-            std::vector<lease_break> br;
-            std::vector<std::string> changed;
-            if (const fs_err e = handles->rename_under(from, now_ms, br, changed); e != fs_err::ok)
+            if (const fs_err e = handles->rename_under(from); e != fs_err::ok)
             {
-                breaks_sent(std::move(br));
-                if (!changed.empty())
-                    locks_changed();
                 cb(e);
                 return;
             }
@@ -280,6 +275,14 @@ public:
             cb(e);
         }
         void on_flush(std::function<void(std::function<void()>)>) override {}
+        void renaming(std::function<void(fs_err)> cb) override
+        {
+            std::vector<lease_break> br;
+            const fs_err e = *alive ? table->renaming(key, lease, owner->now_ms, br) : fs_err::ok;
+            if (*alive)
+                owner->breaks_sent(std::move(br));
+            cb(e);
+        }
         void written() override
         {
             if (*alive && breaks_on_write(table->leases_of(key), lease))

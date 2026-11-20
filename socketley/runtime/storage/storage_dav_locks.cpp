@@ -444,16 +444,29 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             state_told({key}, [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
-        // A folder about to be renamed: the handles cached under it broken first, an open under it refusing it.
+        // A rename about to be made: a folder's refused while a file under it is open, a file's once the other
+        // leases of it have given up their handles.
         case 'T':
         {
-            if (!r.bytes(bucket, 2048))
+            bool tree = false;
+            std::string lease;
+            if (!r.bytes(bucket, 2048) || !r.flag(tree) || !r.bytes(lease, 64))
                 break;
+            if (tree)
+            {
+                answer(err_reply(m_handles.rename_under(bucket)));
+                return;
+            }
             std::vector<fs::lease_break> breaks;
-            std::vector<std::string> changed;
-            const fs::fs_err s = m_handles.rename_under(bucket, now, breaks, changed);
+            const fs::fs_err s = m_handles.renaming(bucket, lease, now, breaks);
+            const bool any = !breaks.empty();
             breaks_sent(std::move(breaks));
-            state_told(changed, [answer, s]() { answer(err_reply(s)); });
+            if (!any)
+            {
+                answer(err_reply(s));
+                return;
+            }
+            state_told({bucket}, [answer, s]() { answer(err_reply(s)); });
             return;
         }
         // A drive's commit, which its writer's own breaks went before.

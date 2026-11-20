@@ -268,9 +268,10 @@ TEST_CASE("an open is told which other shards' opens of the file write, whose wr
     CHECK(got.flush == std::vector<uint64_t>{s1 | 1});
 }
 
-TEST_CASE("by default no handle caching is granted: a lease asked RWH is RW, a batch oplock exclusive")
+TEST_CASE("handle caching off: a lease asked RWH is RW, a batch oplock exclusive; a folder with an open is no rename")
 {
     handle_table t;
+    t.grant_handles(false);
     open_got got;
     std::vector<lease_break> br;
     REQUIRE(t.admit("b/k", 1, asking(use_read | use_write, use_all, "L1", R | H | W), 0, got, br) == fs_err::ok);
@@ -279,9 +280,38 @@ TEST_CASE("by default no handle caching is granted: a lease asked RWH is RW, a b
     batch.lease.level_only = true;
     REQUIRE(t.admit("b/j", 2, batch, 0, got, br) == fs_err::ok);
     CHECK(got.lease_state == (R | W));
-    // A folder with an open under it that reads is renamed over by nobody.
-    std::vector<std::string> changed;
-    REQUIRE(t.admit("b/d/f", 3, asking(use_read, use_all), 0, got, br) == fs_err::ok);
-    CHECK(t.rename_under("b/d/", 0, br, changed) == fs_err::access);
-    CHECK(t.rename_under("b/e/", 0, br, changed) == fs_err::ok);
+    // A folder with a file open under it, even one opened for attributes alone, is renamed by nobody
+    // (MS-FSA 2.1.5.15.12).
+    REQUIRE(t.admit("b/d/f", 3, asking(0, use_all), 0, got, br) == fs_err::ok);
+    CHECK(t.rename_under("b/d/") == fs_err::access);
+    CHECK(t.rename_under("b/e/") == fs_err::ok);
+}
+
+TEST_CASE("handle caching by default; a file's rename breaks the handles other leases cache, never the renamer's")
+{
+    handle_table t;
+    open_got got;
+    std::vector<lease_break> br;
+    REQUIRE(t.admit("b/k", 1, asking(use_read, use_all, "L1", R | H), 0, got, br) == fs_err::ok);
+    CHECK(got.lease_state == (R | H));
+    REQUIRE(t.admit("b/k", 2, asking(use_read | use_delete, use_all, "L2", R | H), 0, got, br) == fs_err::ok);
+    // L2 renames: L1 gives its handles up, and the rename waits for that; L2's own lease is not broken.
+    br.clear();
+    CHECK(t.renaming("b/k", "L2", 0, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].key == "L1");
+    CHECK(br[0].to == R);
+    CHECK(br[0].ack);
+    br.clear();
+    CHECK(t.renaming("b/k", "L2", 0, br) == fs_err::breaking);
+    CHECK(br.empty());
+    std::string key;
+    REQUIRE(t.ack(1, "L1", R, key) == fs_err::ok);
+    CHECK(t.renaming("b/k", "L2", 0, br) == fs_err::ok);
+    CHECK(t.leases_of("b/k") == std::vector<lease_entry>{{"L1", R, false}, {"L2", R | H, false}});
+    // And a rename through L1 breaks L2's.
+    br.clear();
+    CHECK(t.renaming("b/k", "L1", 0, br) == fs_err::breaking);
+    REQUIRE(br.size() == 1);
+    CHECK(br[0].key == "L2");
 }
