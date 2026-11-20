@@ -214,6 +214,12 @@ bool stream_run::start(std::string& why)
             return false;
         m_own->start_accepting();
     }
+    if (const uint16_t web = m_owner.get_web_port())
+    {
+        m_web = std::make_unique<web_front>(*this);
+        if (!m_web->start(web, why))
+            return false;
+    }
     m_boot.start_accepting();
     arm_tick();
     return true;
@@ -232,6 +238,8 @@ void stream_run::stop()
     m_boot.stop();
     if (m_own)
         m_own->stop();
+    if (m_web)
+        m_web->stop();
     for (auto& [name, parts] : m_parts)
         for (auto& p : parts)
             if (p && p->log)
@@ -245,7 +253,7 @@ bool stream_run::drained() const
 
 size_t stream_run::conn_count() const
 {
-    return m_boot.size() + (m_own ? m_own->size() : 0);
+    return m_boot.size() + (m_own ? m_own->size() : 0) + (m_web ? m_web->size() : 0);
 }
 
 void stream_run::on_cqe(struct io_uring_cqe* cqe)
@@ -258,8 +266,12 @@ void stream_run::on_cqe(struct io_uring_cqe* cqe)
         m_io.on_cqe(cqe);
         return;
     }
-    if (!m_boot.on_cqe(req, cqe) && m_own)
-        m_own->on_cqe(req, cqe);
+    if (m_boot.on_cqe(req, cqe))
+        return;
+    if (m_own && m_own->on_cqe(req, cqe))
+        return;
+    if (m_web)
+        m_web->on_cqe(req, cqe);
 }
 
 void stream_run::on_loop_turn()
@@ -267,6 +279,8 @@ void stream_run::on_loop_turn()
     m_boot.on_loop_turn();
     if (m_own)
         m_own->on_loop_turn();
+    if (m_web)
+        m_web->on_loop_turn();
     // Answers made ready during the turn, sent now that nothing they answer is still on the stack.
     for (int round = 0; round < 4 && (!m_later.empty() || !m_fetch_wake.empty()); ++round)
     {
@@ -334,6 +348,8 @@ void stream_run::tick()
 {
     const int64_t now = wall::now_ms_coarse();
     m_groups.tick(now);
+    if (m_web)
+        m_web->tick(now);
     expire_consumes(now);
     std::erase_if(m_parked, [](const std::shared_ptr<fetch_wait>& w) { return w->done; });
     for (auto& [name, parts] : m_parts)
@@ -1189,9 +1205,50 @@ void stream_run::load_acl(bool first)
 
 bool stream_run::may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const
 {
+    return may_as(c.principal, c.peer, op, kind, name);
+}
+
+bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer, acl_op op, acl_resource kind,
+                        std::string_view name) const
+{
     if (m_owner.get_acl().empty())
         return true;
-    return m_acl_all.allows(c.principal, op, kind, name, reinterpret_cast<const sockaddr*>(&c.peer));
+    return m_acl_all.allows(principal, op, kind, name, reinterpret_cast<const sockaddr*>(&peer));
+}
+
+void stream_run::complete(uint64_t ticket, std::string_view reply)
+{
+    if (ticket & local_ticket)
+    {
+        auto it = m_local_asks.find(ticket);
+        if (it == m_local_asks.end())
+            return;
+        auto fn = std::move(it->second);
+        m_local_asks.erase(it);
+        later([fn = std::move(fn), r = std::string(reply)] { fn(true, r); });
+        return;
+    }
+    if (auto* mgr = m_owner.get_runtime_manager())
+        mgr->requests().complete_deferred(ticket, request_status::ok, reply);
+}
+
+void stream_run::ask(uint32_t s, std::string payload, sub_done done)
+{
+    if (s == m_shard)
+    {
+        const uint64_t ticket = local_ticket | m_next_cookie++;
+        m_local_asks.emplace(ticket, std::move(done));
+        later([this, ticket, payload = std::move(payload)] { command(ticket, payload); });
+        return;
+    }
+    auto* mgr = m_owner.get_runtime_manager();
+    const uint64_t cookie = m_next_cookie++;
+    if (!mgr || !mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), s), std::move(payload)))
+    {
+        later([done = std::move(done)] { done(false, {}); });
+        return;
+    }
+    m_subs.emplace(cookie, std::move(done));
 }
 
 void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)
@@ -1338,8 +1395,7 @@ void stream_run::gather_done(const std::shared_ptr<lag_gather>& g)
         out += std::string(line.substr(0, last + 1)) + (it == end_of.end() ? std::string(line.substr(last + 1)) : it->second) +
                "\n";
     }
-    if (auto* mgr = m_owner.get_runtime_manager())
-        mgr->requests().complete_deferred(g->ticket, request_status::ok, out);
+    complete(g->ticket, out);
 }
 
 void stream_run::wake_consumes(partition& p)
@@ -1356,7 +1412,7 @@ void stream_run::wake_consumes(partition& p)
             if (n > 0)
             {
                 if (mgr)
-                    mgr->requests().complete_deferred(w.ticket, request_status::ok, out);
+                    complete(w.ticket, out);
                 m_consume_waits[i] = std::move(m_consume_waits.back());
                 m_consume_waits.pop_back();
                 continue;
@@ -1389,7 +1445,7 @@ void stream_run::expire_consumes(int64_t now)
             out = empty.take();
         }
         if (mgr)
-            mgr->requests().complete_deferred(w.ticket, request_status::ok, out);
+            complete(w.ticket, out);
         return true;
     });
 }
@@ -1414,9 +1470,7 @@ void stream_run::on_request_reply(uint64_t cookie, request_status st, std::strin
     {
         const uint64_t ticket = r->second;
         m_relays.erase(r);
-        if (auto* mgr = m_owner.get_runtime_manager())
-            mgr->requests().complete_deferred(ticket, request_status::ok,
-                                              st == request_status::ok ? reply : std::string_view("error: the shard leading the partition did not answer"));
+        complete(ticket, st == request_status::ok ? reply : std::string_view("error: the shard leading the partition did not answer"));
         return;
     }
     if (auto a = m_span_asks.find(cookie); a != m_span_asks.end())
@@ -1440,7 +1494,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     auto* mgr = m_owner.get_runtime_manager();
     if (!mgr)
         return;
-    const auto answer = [&](std::string_view text) { mgr->requests().complete_deferred(ticket, request_status::ok, text); };
+    const auto answer = [&](std::string_view text) { complete(ticket, text); };
     socketley::bytes::reader r(payload);
     uint8_t v = 0;
     if (!r.marker(command_prefix) || !r.u8(v))
@@ -1531,7 +1585,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                               std::to_string(t->owners.size()) + "\n";
             for (const auto& key : topic_config_keys())
                 if (t->configs.contains(key.name))
-                    out += "  " + std::string(key.name) + "=" + t->configs.at(key.name) + "\n";
+                    out += "  " + std::string(key.name) + "=" + (config_is_secret(key.name) ? std::string("(set)") : t->configs.at(key.name)) + "\n";
             for (size_t i = 0; i < t->owners.size(); ++i)
                 out += "  partition " + std::to_string(i) + " leader " + std::to_string(t->owners[i]) + "\n";
             return answer(out);
@@ -1638,9 +1692,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                         m_groups.apply_commit(group, topic, static_cast<int32_t>(part), cm);
                         ++m_c.offset_commits;
                     }
-                    if (auto* m = m_owner.get_runtime_manager())
-                        m->requests().complete_deferred(ticket, request_status::ok,
-                                                        ok ? "ok" : "error: the commit could not be written");
+                    complete(ticket, ok ? "ok" : "error: the commit could not be written");
                 });
             });
             return;
@@ -1778,7 +1830,12 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
 void stream_run::append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
                             std::string_view header_lines)
 {
-    auto* mgr = m_owner.get_runtime_manager();
+    append_one(p, key, key_null, value, header_lines, [this, ticket](std::string reply) { complete(ticket, reply); });
+}
+
+void stream_run::append_one(partition& p, std::string_view key, bool key_null, std::string_view value,
+                            std::string_view header_lines, std::function<void(std::string)> answer)
+{
     std::vector<std::pair<std::string, std::string>> owned;
     for (size_t at = 0; at < header_lines.size();)
     {
@@ -1799,8 +1856,7 @@ void stream_run::append_one(uint64_t ticket, partition& p, std::string_view key,
     seglog::log::appended a;
     if (!p.log->append_copy(bb.finish(), now, a))
     {
-        mgr->requests().complete_deferred(ticket, request_status::ok,
-                                          "error: " + p.topic + "/" + std::to_string(p.index) + " is offline: " + p.log->offline_why());
+        answer("error: " + p.topic + "/" + std::to_string(p.index) + " is offline: " + p.log->offline_why());
         return;
     }
     ++m_c.records_in;
@@ -1808,12 +1864,12 @@ void stream_run::append_one(uint64_t ticket, partition& p, std::string_view key,
     const std::string done = std::to_string(p.index) + " " + std::to_string(a.base);
     const std::string topic = p.topic;
     const int32_t index = p.index;
-    p.log->when_durable(a.last + 1, [this, mgr, ticket, done, topic, index](bool ok) {
-        later([this, mgr, ticket, done, topic, index, ok] {
+    p.log->when_durable(a.last + 1, [this, answer = std::move(answer), done, topic, index](bool ok) {
+        later([this, answer, done, topic, index, ok] {
             if (ok)
                 if (partition* q = local(topic, index))
                     wake_fetches(*q);
-            mgr->requests().complete_deferred(ticket, request_status::ok, ok ? done : "error: not durable");
+            answer(ok ? done : "error: not durable");
         });
     });
 }
@@ -1821,7 +1877,7 @@ void stream_run::append_one(uint64_t ticket, partition& p, std::string_view key,
 void stream_run::publish(uint64_t ticket, std::string_view payload)
 {
     auto* mgr = m_owner.get_runtime_manager();
-    const auto answer = [&](std::string_view text) { mgr->requests().complete_deferred(ticket, request_status::ok, text); };
+    const auto answer = [&](std::string_view text) { complete(ticket, text); };
     socketley::bytes::reader r(payload);
     uint8_t v = 0;
     std::string topic, key, value, headers;

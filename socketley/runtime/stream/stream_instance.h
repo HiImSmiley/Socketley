@@ -38,6 +38,13 @@ public:
     std::string_view get_idp() const { return m_idp; }
     void set_idp_audience(std::string_view a) { m_idp_audience = std::string(a); }
     std::string_view get_idp_audience() const { return m_idp_audience; }
+    // HTTP on 127.0.0.1 behind the entrance: the REST Proxy, server-sent events and the webhook inbox (--web), and
+    // the pages of other sites that may call it from a browser (--origins).
+    void set_web_port(uint16_t p) { m_web = p; }
+    uint16_t get_web_port() const { return m_web; }
+    uint16_t web_port() const override { return m_web; }
+    void set_origins(std::string_view o) { m_origins = std::string(o); }
+    std::string_view get_origins() const { return m_origins; }
     void set_anonymous(bool on) { m_anonymous = on; }
     bool get_anonymous() const { return m_anonymous; }
     // The data directory, absolute; empty for <state>/stream/<name>/data.
@@ -90,6 +97,8 @@ private:
     std::string m_acl;
     std::string m_idp;
     std::string m_idp_audience;
+    uint16_t m_web{0};
+    std::string m_origins;
     std::string m_dir;
     int64_t m_keep_ms{7ll * 86400 * 1000};
     std::string m_fsync{"always"};

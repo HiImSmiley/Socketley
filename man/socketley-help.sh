@@ -1090,6 +1090,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --max-bytes 500G, --shards n (a broker each, port+1+n)  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --no-cluster (the shards one broker on -p alone)        ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --idp idp --idp-audience clients (OAUTHBEARER)          ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --web port (REST Proxy, /~sse/topic, /~in/topic),       ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --origins list (pages that may call --web)              ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Verbs: topics, topic create|show|delete, produce, consume,     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        groups, group show                                      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Groups: classic and KIP-848 (group.protocol=consumer), the     ${CYAN}│${NC}"

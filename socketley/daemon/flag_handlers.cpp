@@ -2345,6 +2345,28 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
         return taken;
     switch (pa.hashes[i])
     {
+        // HTTP behind the entrance, as mail's --web: the REST Proxy, /~sse/ and /~in/.
+        case fnv1a("--web"):
+        {
+            uint64_t p = 0;
+            const auto r = std::from_chars(next.data(), next.data() + next.size(), p);
+            if (next.empty() || r.ec != std::errc() || r.ptr != next.data() + next.size() || p < 1 || p > 65535)
+            {
+                flag_out() << "--web requires a port from 1 to 65535, such as 8082\n";
+                return 1;
+            }
+            ++i;
+            sm->set_web_port(static_cast<uint16_t>(p));
+            return 0;
+        }
+        case fnv1a("--origins"):
+            if (!origins_ok(next))
+            {
+                flag_out() << origins_usage;
+                return 1;
+            }
+            sm->set_origins(pa.args[++i]);
+            return 0;
         // Any client that reaches the port produces and consumes, as mqtt's and storage's --anonymous let it.
         case fnv1a("--anonymous"):
             sm->set_anonymous(true);

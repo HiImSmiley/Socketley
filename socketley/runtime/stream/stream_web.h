@@ -1,0 +1,110 @@
+#pragma once
+// A stream's --web port, HTTP on 127.0.0.1 behind the entrance: Confluent's REST Proxy to read the topics and produce
+// (v2 and v3), /~sse/<topic> for a browser to follow a topic, and /~in/<topic>, a webhook's way in, signed by the
+// service that sends it. Every shard answers it; a record goes to the shard that leads its partition, and a stream
+// reads each partition from the shard that leads it, through the words the CLI and scripts use.
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/http/conn_server.h"
+#include "../../shared/http/cors.h"
+#include "stream_web_parse.h"
+
+namespace socketley::stream
+{
+
+class stream_run;
+struct partition;
+
+struct wconn : socketley::http::server_conn
+{
+    // Who the request is from, as the ACL file names it, and the CORS lines its answer carries.
+    std::string principal;
+    std::string cors;
+    // A browser's stream: its topic, each partition's next offset and whether its read is out, the key it keeps to.
+    bool sse{false};
+    std::string topic;
+    std::vector<int64_t> next;
+    std::vector<uint8_t> asking;
+    std::string key_filter;
+    bool key_given{false};
+    int64_t last_sent_s{0};
+    std::string client;
+    // A sign-in by the idp's cookie or a person's token, which the stream ends with.
+    std::string idp_sub, idp_sid;
+    int64_t idp_signed_in_ms{0};
+};
+
+class web_front : public socketley::http::conn_hooks
+{
+public:
+    explicit web_front(stream_run& run);
+    ~web_front() override;
+    bool start(uint16_t port, std::string& why);
+    void stop();
+    bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
+    void on_loop_turn();
+    size_t size() const;
+    // A tick of the shard: streams read further, kept alive, and ended when their sign-in no longer holds.
+    void tick(int64_t now_ms);
+
+    // conn_hooks
+    std::shared_ptr<socketley::http::server_conn> make_conn() override;
+    void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    bool keeps_open(const socketley::http::server_conn& c) const override;
+    bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
+
+private:
+    void handle(const std::shared_ptr<wconn>& c, web_request rq);
+    void route(const std::shared_ptr<wconn>& c, const web_request& rq);
+    void respond(const std::shared_ptr<wconn>& c, int status, std::string_view body,
+                 std::string_view type = "application/json", std::string_view extra = {});
+    // Answered later: the connection takes its next request once this is sent.
+    void finish(const std::shared_ptr<wconn>& c);
+
+    // The REST Proxy.
+    void v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest);
+    void v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest);
+    std::string v3_topic(std::string_view topic) const;
+    std::string v3_cluster() const;
+    // Records produced to `topic`, each answered by `one` in the order given, then `all` with the answers.
+    struct produced
+    {
+        int16_t error{0};
+        std::string message;
+        int32_t partition{-1};
+        int64_t offset{-1};
+        int64_t timestamp{0};
+    };
+    struct to_produce
+    {
+        int32_t partition{-1};
+        std::string key;
+        bool key_null{true};
+        std::string value;
+        bool value_null{false};
+        std::vector<std::pair<std::string, std::string>> headers;
+        std::string refused;
+    };
+    void produce(const std::shared_ptr<wconn>& c, const std::string& topic, std::vector<to_produce> records,
+                 std::function<void(const std::shared_ptr<wconn>&, const std::vector<produced>&)> all);
+
+    // /~sse/<topic> and /~in/<topic>.
+    void open_sse(const std::shared_ptr<wconn>& c, const web_request& rq, const std::string& topic);
+    void pump_sse(const std::shared_ptr<wconn>& c);
+    void took_records(const std::shared_ptr<wconn>& c, uint32_t part, std::string_view reply);
+    void inbox(const std::shared_ptr<wconn>& c, const web_request& rq, const std::string& topic);
+
+    stream_run& m_run;
+    socketley::http::conn_server m_http;
+    socketley::http::cors::origins m_origins;
+    std::vector<std::weak_ptr<wconn>> m_streams;
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+};
+
+}   // namespace socketley::stream

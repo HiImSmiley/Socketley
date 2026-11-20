@@ -48,6 +48,15 @@ const std::vector<config_key>& topic_config_keys()
         {"segment.jitter.ms", "0", config_key::number},
         {"segment.ms", "604800000", config_key::number},
         {"unclean.leader.election.enable", "false", config_key::boolean},
+        // The --web inbox of webhooks for the topic, the broker's own settings beside Kafka's.
+        {"inbox", "", config_key::text},
+        {"inbox.encoding", "hex", config_key::text},
+        {"inbox.fields", "", config_key::text},
+        {"inbox.header", "", config_key::text},
+        {"inbox.key-header", "", config_key::text},
+        {"inbox.prefix", "", config_key::text},
+        {"inbox.secret", "", config_key::text},
+        {"inbox.tolerance", "300", config_key::number},
     };
     return keys;
 }
@@ -145,6 +154,10 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
             if (std::string_view(k.name) == "compression.type" && value != "producer" && value != "uncompressed" &&
                 value != "gzip" && value != "snappy" && value != "lz4" && value != "zstd")
                 return "compression.type is producer, uncompressed, gzip, snappy, lz4 or zstd";
+            if (std::string_view(k.name) == "inbox" && !value.empty() && value != "standard" && value != "hmac")
+                return "inbox is standard (Standard Webhooks) or hmac";
+            if (std::string_view(k.name) == "inbox.encoding" && value != "hex" && value != "base64")
+                return "inbox.encoding is hex or base64";
             return {};
         case config_key::list:
             return {};

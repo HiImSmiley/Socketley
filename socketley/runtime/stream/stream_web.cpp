@@ -1,0 +1,1012 @@
+#include "stream_web.h"
+#include "stream_web_parse.h"
+
+#include <algorithm>
+#include <charconv>
+#include <ctime>
+
+#include "stream_instance.h"
+#include "stream_partitioner.h"
+#include "stream_run.h"
+#include "../../shared/crypto/mac.h"
+#include "../../shared/crypto/password_hash.h"
+#include "../../shared/http/cookie.h"
+#include "../../shared/http/http_framing.h"
+#include "../../shared/http/key_bar.h"
+#include "../../shared/http/request_head.h"
+#include "../../shared/http/sse.h"
+#include "../../shared/http/status.h"
+#include "../../shared/ipc/shard_target.h"
+#include "../../shared/ipc/stream_command.h"
+#include "../../shared/json/json_doc.h"
+#include "../../shared/json/json_escape.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/util/base64.h"
+#include "../../shared/util/byte_codec.h"
+#include "../../shared/util/hex.h"
+#include "../../shared/util/utf8.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::stream
+{
+
+namespace
+{
+namespace json = socketley::json;
+namespace sse = socketley::http::sse;
+
+constexpr size_t max_head = 16u << 10;
+constexpr size_t max_body = 8u << 20;
+constexpr size_t max_conns = 4096;
+
+
+
+std::string iso_time(int64_t ms)
+{
+    const time_t s = static_cast<time_t>(ms / 1000);
+    struct tm tm{};
+    gmtime_r(&s, &tm);
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms % 1000));
+    return buf;
+}
+
+std::string q(std::string_view s)
+{
+    std::string out;
+    json::quote_into(out, s);
+    return out;
+}
+
+
+// A record's key or value given to v3 as {"type": BINARY|JSON|STRING, "data": ...}: its bytes, or false with `why`.
+bool v3_data(const json::jvalue* v, std::string& out, bool& is_null, std::string& why)
+{
+    is_null = true;
+    if (!v || v->k == json::jvalue::kind::null)
+        return true;
+    const std::string_view type = json::string_of(*v, "type");
+    const json::jvalue* data = json::member(*v, "data");
+    if (!data || data->k == json::jvalue::kind::null)
+        return true;
+    is_null = false;
+    if (type == "BINARY")
+    {
+        if (data->k != json::jvalue::kind::string || !socketley::base64::decode(data->s, out))
+        {
+            why = "a BINARY key or value is base64";
+            return false;
+        }
+        return true;
+    }
+    if (type == "STRING")
+    {
+        if (data->k != json::jvalue::kind::string)
+        {
+            why = "a STRING key or value is a JSON string";
+            return false;
+        }
+        out = data->s;
+        return true;
+    }
+    if (type.empty() || type == "JSON")
+    {
+        out.clear();
+        json::write_into(out, *data);
+        return true;
+    }
+    why = "the key or value type " + std::string(type) + " needs a schema registry; BINARY, JSON and STRING are taken";
+    return false;
+}
+
+std::string data_json(std::string_view bytes)
+{
+    // JSON as it is, a UTF-8 string as a string, and other bytes as base64.
+    json::jvalue v;
+    json::json_policy any;
+    any.object_root = false;
+    if (!bytes.empty() && json::json_reader(bytes, any).document(v))
+        return std::string(bytes);
+    const bool text = socketley::utf8::valid(bytes) &&
+                      std::none_of(bytes.begin(), bytes.end(), [](char ch) {
+                          const auto u = static_cast<unsigned char>(ch);
+                          return u < 0x20 && u != '\t' && u != '\n' && u != '\r';
+                      });
+    if (text)
+        return q(bytes);
+    return "{\"base64\":" + q(socketley::base64::encode(bytes)) + "}";
+}
+}   // namespace
+
+web_front::web_front(stream_run& run)
+    : m_run(run), m_http(run.m_loop, &run, run.m_owner, *this, max_conns)
+{
+}
+
+web_front::~web_front()
+{
+    *m_alive = false;
+}
+
+bool web_front::start(uint16_t port, std::string& why)
+{
+    m_origins = socketley::http::cors::origins::parse(m_run.m_owner.get_origins());
+    if (!m_http.listen_tcp(std::string_view(), port, m_run.m_shards > 1, true, why))
+        return false;
+    m_http.start_accepting();
+    return true;
+}
+
+void web_front::stop() { m_http.stop(); }
+
+bool web_front::on_cqe(io_request* req, struct io_uring_cqe* cqe) { return m_http.on_cqe(req, cqe); }
+
+void web_front::on_loop_turn() { m_http.on_loop_turn(); }
+
+size_t web_front::size() const { return m_http.size(); }
+
+std::shared_ptr<socketley::http::server_conn> web_front::make_conn() { return std::make_shared<wconn>(); }
+
+bool web_front::keeps_open(const socketley::http::server_conn& c) const { return static_cast<const wconn&>(c).sse; }
+
+bool web_front::written(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    auto c = std::static_pointer_cast<wconn>(sc);
+    if (!c->sse)
+        return false;
+    pump_sse(c);
+    return true;
+}
+
+void web_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    auto c = std::static_pointer_cast<wconn>(sc);
+    while (socketley::http::conn_server::takes_more(*c))
+    {
+        socketley::http::request_view v;
+        int status = 400;
+        web_request rq;
+        const int r = socketley::http::take_request(c->in, max_head, max_body, v, status, [&](std::string_view f, std::string_view value) {
+            const size_t colon = f.find(':');
+            if (rq.fields.size() < 100)
+                rq.fields.emplace_back(std::string(f.substr(0, colon)), std::string(value));
+        });
+        if (r == 0)
+            break;
+        if (r < 0)
+        {
+            c->keep_alive = false;
+            respond(c, status, R"({"error_code":400,"message":"the request could not be read"})");
+            break;
+        }
+        rq.method = std::string(v.method);
+        rq.path = std::string(v.path);
+        rq.query = std::string(v.query);
+        rq.body = c->in.substr(v.head_len, v.body_len);
+        c->keep_alive = !v.close;
+        c->in.erase(0, v.head_len + v.body_len);
+        handle(c, std::move(rq));
+    }
+}
+
+void web_front::respond(const std::shared_ptr<wconn>& c, int status, std::string_view body, std::string_view type,
+                        std::string_view extra)
+{
+    std::string& o = c->out;
+    o += "HTTP/1.1 " + std::to_string(status) + " " + socketley::http::status_text(status) + "\r\n";
+    if (!body.empty() || status != 204)
+        o.append("Content-Type: ").append(type).append("\r\n");
+    o += "Content-Length: " + std::to_string(status == 204 ? 0 : body.size()) + "\r\n";
+    o += c->cors;
+    o.append(extra);
+    o += c->keep_alive ? "\r\n" : "Connection: close\r\n\r\n";
+    if (status != 204)
+        o.append(body);
+    m_http.flush(c);
+}
+
+void web_front::finish(const std::shared_ptr<wconn>& c)
+{
+    c->waiting = false;
+    m_http.resume(c);
+}
+
+void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
+{
+    const std::string origin = rq.header("origin");
+    const auto decided = socketley::http::cors::decide(m_origins, origin, true, {});
+    c->cors = decided.headers;
+    if (!decided.allowed)
+    {
+        respond(c, 403, R"({"error_code":403,"message":"this origin may not call the stream; --origins names those that may"})");
+        return;
+    }
+    if (rq.method == "OPTIONS")
+    {
+        respond(c, 204, {}, {}, socketley::http::cors::preflight("GET, POST, DELETE", "Authorization, Content-Type, Last-Event-ID"));
+        return;
+    }
+    // A webhook is let in by its signature, and nothing else of it signs in.
+    if (rq.path.starts_with("/~in/"))
+    {
+        inbox(c, rq, rq.path.substr(5));
+        return;
+    }
+    const std::string auth = rq.header("authorization");
+    std::string_view cred;
+    c->idp_sub.clear();
+    if (m_run.m_idp && http_auth_credentials(auth, "bearer", cred))
+    {
+        socketley::idp::session_verifier::who who;
+        if (!m_run.m_idp->check_bearer(cred, who, true))
+        {
+            respond(c, 401, R"({"error_code":401,"message":"the token is not one the idp gave a client of --idp-audience"})",
+                    "application/json", "WWW-Authenticate: Bearer\r\n");
+            return;
+        }
+        c->principal = "User:" + (who.service || who.username.empty() ? who.sub : who.username);
+        if (!who.service)
+        {
+            c->idp_sub = who.sub;
+            c->idp_sid = who.sid;
+            c->idp_signed_in_ms = who.issued_ms;
+        }
+        return route(c, rq);
+    }
+    if (http_auth_credentials(auth, "basic", cred) && !m_run.m_owner.get_users().empty())
+    {
+        std::string decoded;
+        const size_t colon = socketley::base64::decode(cred, decoded) ? decoded.find(':') : std::string::npos;
+        if (colon == std::string::npos || !m_run.m_pool.enabled())
+        {
+            respond(c, 401, R"({"error_code":401,"message":"Basic credentials are user:password"})", "application/json",
+                    "WWW-Authenticate: Basic realm=\"stream\"\r\n");
+            return;
+        }
+        const std::string user = decoded.substr(0, colon), password = decoded.substr(colon + 1);
+        const std::string* hash = m_run.m_users.hash_of(user);
+        auto matched = std::make_shared<bool>(false);
+        c->waiting = true;
+        socketley::http::conn_server::hold_in(*c);
+        std::weak_ptr<wconn> weak = c;
+        // scrypt costs tens of milliseconds, which the loop does not spend; a name nobody has costs the same.
+        m_run.m_pool.submit(m_run.m_pool.next_lane(),
+                            [h = hash ? *hash : m_run.m_stand_in_hash, password, matched] {
+                                *matched = socketley::crypto::password_matches(h, password);
+                            },
+                            [this, alive = m_alive, weak, matched, known = hash != nullptr, user, rq = std::move(rq)] {
+                                if (!*alive)
+                                    return;
+                                m_run.later([this, alive, weak, matched, known, user, rq] {
+                                    auto cc = weak.lock();
+                                    if (!*alive || !cc || cc->dead)
+                                        return;
+                                    socketley::http::conn_server::release_in(*cc);
+                                    if (*matched && known)
+                                    {
+                                        cc->principal = "User:" + user;
+                                        route(cc, rq);
+                                    }
+                                    else
+                                    {
+                                        ++m_run.m_c.auth_failed;
+                                        respond(cc, 401, R"({"error_code":401,"message":"the user or the password is not right"})",
+                                                "application/json", "WWW-Authenticate: Basic realm=\"stream\"\r\n");
+                                    }
+                                    if (!cc->sse)
+                                        finish(cc);
+                                });
+                            });
+        return;
+    }
+    if (m_run.m_idp)
+    {
+        socketley::idp::session_verifier::who who;
+        if (const std::string cookies = rq.header("cookie"); !cookies.empty() && m_run.m_idp->check(cookies, who))
+        {
+            c->principal = "User:" + (who.username.empty() ? who.sub : who.username);
+            c->idp_sub = who.sub;
+            c->idp_sid = who.sid;
+            c->idp_signed_in_ms = who.issued_ms;
+            return route(c, rq);
+        }
+    }
+    if (m_run.m_owner.get_anonymous())
+    {
+        c->principal = "User:ANONYMOUS";
+        return route(c, rq);
+    }
+    respond(c, 401, R"({"error_code":401,"message":"sign in: Basic with a --users account, or a Bearer token of --idp"})",
+            "application/json",
+            !m_run.m_owner.get_users().empty() ? "WWW-Authenticate: Basic realm=\"stream\"\r\n" : "WWW-Authenticate: Bearer\r\n");
+}
+
+void web_front::route(const std::shared_ptr<wconn>& c, const web_request& rq)
+{
+    const std::string_view path = rq.path;
+    if (path.starts_with("/~sse/") && rq.method == "GET")
+        return open_sse(c, rq, std::string(path.substr(6)));
+    if (path == "/v3" || path.starts_with("/v3/"))
+        return v3(c, rq, path.substr(3));
+    if (path == "/topics" || path.starts_with("/topics/"))
+        return v2_topics(c, rq, path.substr(7));
+    if (path == "/brokers" && rq.method == "GET")
+    {
+        std::string body = "{\"brokers\":[";
+        const uint32_t n = m_run.m_one_broker ? 1 : m_run.m_shards;
+        for (uint32_t s = 0; s < n; ++s)
+            body += (s ? "," : "") + std::to_string(m_run.broker_id(s));
+        return respond(c, 200, body + "]}", "application/vnd.kafka.v2+json");
+    }
+    if (path == "/" && rq.method == "GET")
+        return respond(c, 200, "{}", "application/vnd.kafka.v2+json");
+    respond(c, 404, R"({"error_code":404,"message":"HTTP 404 Not Found"})");
+}
+
+// ─── REST Proxy ─────────────────────────────────────────────────────────────
+
+std::string web_front::v3_cluster() const
+{
+    const std::string id = m_run.m_cluster_id;
+    const std::string base = "/v3/clusters/" + id;
+    std::string o = "{\"kind\":\"KafkaCluster\",\"metadata\":{\"self\":" + q(base) + ",\"resource_name\":" +
+                    q("crn:///kafka=" + id) + "},\"cluster_id\":" + q(id);
+    o += ",\"controller\":{\"related\":" + q(base + "/brokers/0") + "}";
+    for (const char* rel : {"acls", "brokers", "broker_configs", "consumer_groups", "topics", "partition_reassignments"})
+        o += ",\"" + std::string(rel) + "\":{\"related\":" + q(base + "/" + (std::string(rel) == "partition_reassignments" ? "topics/-/partitions/-/reassignment" : rel)) + "}";
+    return o + "}";
+}
+
+std::string web_front::v3_topic(std::string_view name) const
+{
+    const topic_meta* t = m_run.m_topics.find(name);
+    const std::string id = m_run.m_cluster_id;
+    const std::string self = "/v3/clusters/" + id + "/topics/" + std::string(name);
+    std::string o = "{\"kind\":\"KafkaTopic\",\"metadata\":{\"self\":" + q(self) + ",\"resource_name\":" +
+                    q("crn:///kafka=" + id + "/topic=" + std::string(name)) + "},\"cluster_id\":" + q(id) +
+                    ",\"topic_name\":" + q(name) + ",\"is_internal\":" + (t && t->internal ? "true" : "false") +
+                    ",\"replication_factor\":1,\"partitions_count\":" + std::to_string(t ? t->owners.size() : 0);
+    o += ",\"partitions\":{\"related\":" + q(self + "/partitions") + "},\"configs\":{\"related\":" + q(self + "/configs") +
+         "},\"partition_reassignments\":{\"related\":" + q(self + "/partitions/-/reassignment") +
+         "},\"authorized_operations\":[]}";
+    return o;
+}
+
+void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest)
+{
+    const auto not_found = [&](std::string msg) {
+        respond(c, 404, "{\"error_code\":404,\"message\":" + q(msg) + "}");
+    };
+    const auto may = [&](acl_op op, acl_resource kind, std::string_view name) {
+        return m_run.may_as(c->principal, c->peer, op, kind, name);
+    };
+    if (rest == "/clusters" || rest == "/clusters/")
+    {
+        if (rq.method != "GET")
+            return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})");
+        return respond(c, 200, "{\"kind\":\"KafkaClusterList\",\"metadata\":{\"self\":\"/v3/clusters\",\"next\":null},\"data\":[" +
+                                   v3_cluster() + "]}");
+    }
+    if (!rest.starts_with("/clusters/"))
+        return not_found("HTTP 404 Not Found");
+    rest.remove_prefix(10);
+    const size_t slash = rest.find('/');
+    const std::string_view id = rest.substr(0, slash);
+    rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash);
+    if (id != m_run.m_cluster_id)
+        return not_found("Cluster " + std::string(id) + " cannot be found.");
+    if (rest.empty() || rest == "/")
+        return respond(c, 200, v3_cluster());
+    if (rest == "/topics" || rest == "/topics/")
+    {
+        if (rq.method == "GET")
+        {
+            std::string body = "{\"kind\":\"KafkaTopicList\",\"metadata\":{\"self\":" +
+                               q("/v3/clusters/" + std::string(id) + "/topics") + ",\"next\":null},\"data\":[";
+            bool first = true;
+            for (const auto& [name, t] : m_run.m_topics.all())
+            {
+                if (t.internal || !may(acl_op::describe, acl_resource::topic, name))
+                    continue;
+                body += (first ? "" : ",") + v3_topic(name);
+                first = false;
+            }
+            return respond(c, 200, body + "]}");
+        }
+        if (rq.method != "POST")
+            return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})");
+        json::jvalue doc;
+        if (!json::json_reader(rq.body).document(doc) || json::string_of(doc, "topic_name").empty())
+            return respond(c, 400, R"({"error_code":400,"message":"a topic is {\"topic_name\": ..., \"partitions_count\": ...}"})");
+        const std::string name(json::string_of(doc, "topic_name"));
+        if (!may(acl_op::create, acl_resource::topic, name) && !may(acl_op::create, acl_resource::cluster, "kafka-cluster"))
+            return respond(c, 403, R"({"error_code":40301,"message":"not authorized to create the topic"})");
+        const int64_t parts = json::int_of(doc, "partitions_count", -1);
+        std::string lines;
+        if (const json::jvalue* cfg = json::member(doc, "configs"); cfg && cfg->k == json::jvalue::kind::array)
+            for (const auto& e : cfg->items)
+                lines += std::string(json::string_of(e, "name")) + "=" + std::string(json::string_of(e, "value")) + "\n";
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::topic_create));
+        w.bytes(name);
+        w.u32(static_cast<uint32_t>(parts < 0 ? 0 : parts));
+        w.bytes(lines);
+        c->waiting = true;
+        std::weak_ptr<wconn> weak = c;
+        m_run.ask(0, w.take(), [this, weak, name](bool ok, std::string_view reply) {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            if (!ok)
+                respond(cc, 503, R"({"error_code":503,"message":"shard 0, which makes topics, did not answer"})");
+            else if (reply.starts_with("error: "))
+                respond(cc, reply.find("exists") != std::string_view::npos ? 409 : 400,
+                        "{\"error_code\":" + std::string(reply.find("exists") != std::string_view::npos ? "40002" : "400") +
+                            ",\"message\":" + q(reply.substr(7)) + "}");
+            else
+            {
+                // The topics file has the topic now; this shard reads it again if shard 0 told it already.
+                m_run.topics_changed();
+                respond(cc, 201, v3_topic(name));
+            }
+            finish(cc);
+        });
+        return;
+    }
+    if (!rest.starts_with("/topics/"))
+        return not_found("HTTP 404 Not Found");
+    rest.remove_prefix(8);
+    const size_t s2 = rest.find('/');
+    const std::string topic(rest.substr(0, s2));
+    rest = s2 == std::string_view::npos ? std::string_view{} : rest.substr(s2);
+    const topic_meta* t = m_run.m_topics.find(topic);
+    if (!t || t->internal || !may(acl_op::describe, acl_resource::topic, topic))
+        return respond(c, 404, R"({"error_code":40403,"message":"This server does not host this topic-partition."})");
+    if (rest.empty() || rest == "/")
+    {
+        if (rq.method == "GET")
+            return respond(c, 200, v3_topic(topic));
+        if (rq.method != "DELETE")
+            return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})");
+        if (!may(acl_op::del, acl_resource::topic, topic))
+            return respond(c, 403, R"({"error_code":40301,"message":"not authorized to delete the topic"})");
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::topic_delete));
+        w.bytes(topic);
+        c->waiting = true;
+        std::weak_ptr<wconn> weak = c;
+        m_run.ask(0, w.take(), [this, weak](bool ok, std::string_view reply) {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            if (!ok || reply.starts_with("error: "))
+                respond(cc, ok ? 400 : 503, "{\"error_code\":400,\"message\":" + q(ok ? reply.substr(7) : "shard 0 did not answer") + "}");
+            else
+            {
+                m_run.topics_changed();
+                respond(cc, 204, {});
+            }
+            finish(cc);
+        });
+        return;
+    }
+    if (rest == "/partitions" && rq.method == "GET")
+    {
+        const std::string base = "/v3/clusters/" + m_run.m_cluster_id + "/topics/" + topic + "/partitions";
+        std::string body = "{\"kind\":\"KafkaPartitionList\",\"metadata\":{\"self\":" + q(base) + ",\"next\":null},\"data\":[";
+        for (size_t p = 0; p < t->owners.size(); ++p)
+        {
+            const std::string self = base + "/" + std::to_string(p);
+            const int32_t leader = m_run.broker_id(static_cast<uint32_t>(t->owners[p]) % m_run.m_shards);
+            body += (p ? "," : "") + std::string("{\"kind\":\"KafkaPartition\",\"metadata\":{\"self\":") + q(self) +
+                    "},\"cluster_id\":" + q(m_run.m_cluster_id) + ",\"topic_name\":" + q(topic) +
+                    ",\"partition_id\":" + std::to_string(p) + ",\"leader\":{\"related\":" +
+                    q("/v3/clusters/" + m_run.m_cluster_id + "/brokers/" + std::to_string(leader)) +
+                    "},\"replicas\":{\"related\":" + q(self + "/replicas") + "},\"reassignment\":{\"related\":" +
+                    q(self + "/reassignment") + "}}";
+        }
+        return respond(c, 200, body + "]}");
+    }
+    if (rest == "/records" && rq.method == "POST")
+    {
+        // One record, or several one after another (the streaming mode), each answered in its turn.
+        std::vector<to_produce> recs;
+        for (const std::string_view one : json_records(rq.body))
+        {
+            auto& r = recs.emplace_back();
+            json::jvalue doc;
+            if (!json::json_reader(one).document(doc))
+            {
+                r.refused = "a record is a JSON object";
+                continue;
+            }
+            r.partition = static_cast<int32_t>(json::int_of(doc, "partition_id", -1));
+            std::string why;
+            if (!v3_data(json::member(doc, "key"), r.key, r.key_null, why) ||
+                !v3_data(json::member(doc, "value"), r.value, r.value_null, why))
+                r.refused = why;
+            if (const json::jvalue* hs = json::member(doc, "headers"); hs && hs->k == json::jvalue::kind::array)
+                for (const auto& h : hs->items)
+                {
+                    std::string v;
+                    if (!socketley::base64::decode(json::string_of(h, "value"), v))
+                        r.refused = "a header's value is base64";
+                    r.headers.emplace_back(std::string(json::string_of(h, "name")), std::move(v));
+                }
+        }
+        if (recs.empty())
+            return respond(c, 400, R"({"error_code":400,"message":"no record was sent"})");
+        const std::string cluster = m_run.m_cluster_id;
+        produce(c, topic, std::move(recs), [this, topic, cluster](const std::shared_ptr<wconn>& cc, const std::vector<produced>& out) {
+            std::string body;
+            for (const auto& p : out)
+            {
+                if (!body.empty())
+                    body += "\n";
+                if (p.error)
+                    body += "{\"error_code\":" + std::to_string(p.error) + ",\"message\":" + q(p.message) + "}";
+                else
+                    body += "{\"error_code\":200,\"cluster_id\":" + q(cluster) + ",\"topic_name\":" + q(topic) +
+                            ",\"partition_id\":" + std::to_string(p.partition) + ",\"offset\":" + std::to_string(p.offset) +
+                            ",\"timestamp\":" + q(iso_time(p.timestamp)) + "}";
+            }
+            respond(cc, out.size() == 1 && out[0].error ? out[0].error : 200, body);
+        });
+        return;
+    }
+    not_found("HTTP 404 Not Found");
+}
+
+void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest)
+{
+    const std::string type = "application/vnd.kafka.v2+json";
+    const auto may = [&](acl_op op, acl_resource kind, std::string_view name) {
+        return m_run.may_as(c->principal, c->peer, op, kind, name);
+    };
+    if (rest.empty() || rest == "/")
+    {
+        std::string body = "[";
+        bool first = true;
+        for (const auto& [name, t] : m_run.m_topics.all())
+            if (!t.internal && may(acl_op::describe, acl_resource::topic, name))
+            {
+                body += (first ? "" : ",") + q(name);
+                first = false;
+            }
+        return respond(c, 200, body + "]", type);
+    }
+    rest.remove_prefix(1);
+    const size_t slash = rest.find('/');
+    const std::string topic(rest.substr(0, slash));
+    rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash);
+    const topic_meta* t = m_run.m_topics.find(topic);
+    if (!t || t->internal || !may(acl_op::describe, acl_resource::topic, topic))
+        return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})", type);
+    int32_t fixed = -1;
+    if (rest.starts_with("/partitions/"))
+    {
+        const std::string_view p = rest.substr(12);
+        int32_t v = -1;
+        const auto [end, ec] = std::from_chars(p.data(), p.data() + p.size(), v);
+        if (ec != std::errc() || end != p.data() + p.size() || v < 0 || static_cast<size_t>(v) >= t->owners.size())
+            return respond(c, 404, R"({"error_code":40402,"message":"Partition not found."})", type);
+        fixed = v;
+        rest = {};
+    }
+    if (!rest.empty())
+        return respond(c, 404, R"({"error_code":404,"message":"HTTP 404 Not Found"})", type);
+    if (rq.method == "GET")
+    {
+        std::string body = "{\"name\":" + q(topic) + ",\"configs\":{";
+        bool first = true;
+        for (const auto& [k, v] : t->configs)
+        {
+            if (k == "inbox.secret")
+                continue;
+            body += (first ? "" : ",") + q(k) + ":" + q(v);
+            first = false;
+        }
+        body += "},\"partitions\":[";
+        for (size_t p = 0; p < t->owners.size(); ++p)
+        {
+            if (fixed >= 0 && static_cast<size_t>(fixed) != p)
+                continue;
+            const int32_t b = m_run.broker_id(static_cast<uint32_t>(t->owners[p]) % m_run.m_shards);
+            body += std::string(body.back() == '[' ? "" : ",") + "{\"partition\":" + std::to_string(p) + ",\"leader\":" +
+                    std::to_string(b) + ",\"replicas\":[{\"broker\":" + std::to_string(b) + ",\"leader\":true,\"in_sync\":true}]}";
+        }
+        return respond(c, 200, body + "]}", type);
+    }
+    if (rq.method != "POST")
+        return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})", type);
+    const std::string ctype = rq.header("content-type");
+    const bool binary = ctype.find("vnd.kafka.binary") != std::string::npos;
+    if (ctype.find("avro") != std::string::npos || ctype.find("protobuf") != std::string::npos ||
+        ctype.find("jsonschema") != std::string::npos)
+        return respond(c, 415, R"({"error_code":415,"message":"a format with a schema needs a schema registry; json and binary are taken"})", type);
+    json::jvalue doc;
+    const json::jvalue* records = nullptr;
+    if (!json::json_reader(rq.body).document(doc) || !(records = json::member(doc, "records")) ||
+        records->k != json::jvalue::kind::array)
+        return respond(c, 422, R"({"error_code":42201,"message":"the body is {\"records\": [...]}"})", type);
+    std::vector<to_produce> recs;
+    for (const auto& one : records->items)
+    {
+        auto& r = recs.emplace_back();
+        r.partition = fixed >= 0 ? fixed : static_cast<int32_t>(json::int_of(one, "partition", -1));
+        const auto take = [&](std::string_view name, std::string& out, bool& is_null) {
+            const json::jvalue* v = json::member(one, name);
+            is_null = !v || v->k == json::jvalue::kind::null;
+            if (is_null)
+                return;
+            if (binary)
+            {
+                if (v->k != json::jvalue::kind::string || !socketley::base64::decode(v->s, out))
+                    r.refused = "a binary key or value is base64";
+            }
+            else
+                json::write_into(out, *v);
+        };
+        take("key", r.key, r.key_null);
+        take("value", r.value, r.value_null);
+    }
+    produce(c, topic, std::move(recs), [this, type](const std::shared_ptr<wconn>& cc, const std::vector<produced>& out) {
+        std::string body = "{\"key_schema_id\":null,\"value_schema_id\":null,\"offsets\":[";
+        for (size_t i = 0; i < out.size(); ++i)
+        {
+            const auto& p = out[i];
+            body += (i ? "," : "") + std::string("{\"partition\":") + (p.error ? "null" : std::to_string(p.partition)) +
+                    ",\"offset\":" + (p.error ? "null" : std::to_string(p.offset)) + ",\"error_code\":" +
+                    (p.error ? std::to_string(p.error) : "null") + ",\"error\":" + (p.error ? q(p.message) : "null") + "}";
+        }
+        respond(cc, 200, body + "]}", type);
+    });
+}
+
+void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topic, std::vector<to_produce> records,
+                        std::function<void(const std::shared_ptr<wconn>&, const std::vector<produced>&)> all)
+{
+    struct op
+    {
+        std::weak_ptr<wconn> conn;
+        std::vector<produced> out;
+        size_t pending{0};
+        std::function<void(const std::shared_ptr<wconn>&, const std::vector<produced>&)> all;
+    };
+    auto o = std::make_shared<op>();
+    o->conn = c;
+    o->all = std::move(all);
+    o->out.resize(records.size());
+    o->pending = records.size();
+    const auto done = [this, o](size_t) {
+        if (--o->pending > 0)
+            return;
+        auto cc = o->conn.lock();
+        if (!cc || cc->dead)
+            return;
+        o->all(cc, o->out);
+        if (cc->waiting)
+            finish(cc);
+    };
+    const topic_meta* t = m_run.m_topics.find(topic);
+    const bool allowed = m_run.may_as(c->principal, c->peer, acl_op::write, acl_resource::topic, topic);
+    c->waiting = true;
+    for (size_t i = 0; i < records.size(); ++i)
+    {
+        to_produce& r = records[i];
+        produced& p = o->out[i];
+        const auto refuse = [&](int16_t e, std::string why) {
+            p.error = e;
+            p.message = std::move(why);
+            m_run.later([done, i] { done(i); });
+        };
+        if (!t)
+        {
+            refuse(404, "the topic is gone");
+            continue;
+        }
+        if (!allowed)
+        {
+            refuse(403, "not authorized to write to " + topic);
+            continue;
+        }
+        if (!r.refused.empty())
+        {
+            refuse(400, r.refused);
+            continue;
+        }
+        if (r.value_null)
+        {
+            refuse(400, "a null value (a tombstone) is produced with a Kafka client, not here");
+            continue;
+        }
+        const auto n = static_cast<uint32_t>(t->owners.size());
+        if (r.partition >= 0 && static_cast<uint32_t>(r.partition) >= n)
+        {
+            refuse(404, "the topic has no partition " + std::to_string(r.partition));
+            continue;
+        }
+        std::string lines;
+        bool bad = false;
+        for (const auto& [k, v] : r.headers)
+        {
+            if (k.empty() || k.find_first_of("=\n") != std::string::npos || v.find('\n') != std::string::npos)
+                bad = true;
+            lines += k + "=" + v + "\n";
+        }
+        if (bad)
+        {
+            refuse(400, "a header's name has no = or newline, and its value no newline");
+            continue;
+        }
+        const uint32_t part = r.partition >= 0 ? static_cast<uint32_t>(r.partition)
+                              : r.key_null      ? static_cast<uint32_t>(m_run.m_round_robin++ % n)
+                                                : partition_for_key(r.key, n);
+        p.partition = static_cast<int32_t>(part);
+        p.timestamp = socketley::wall::now_ms();
+        const auto answered = [o, done, i](std::string_view reply) {
+            produced& pp = o->out[i];
+            if (reply.starts_with("error: "))
+            {
+                pp.error = 500;
+                pp.message = std::string(reply.substr(7));
+            }
+            else if (const size_t sp = reply.find(' '); sp != std::string_view::npos)
+                std::from_chars(reply.data() + sp + 1, reply.data() + reply.size(), pp.offset);
+            done(i);
+        };
+        const uint32_t owner = static_cast<uint32_t>(t->owners[part]) % m_run.m_shards;
+        if (owner == m_run.m_shard)
+        {
+            partition* local = m_run.local(topic, static_cast<int32_t>(part));
+            if (!local)
+            {
+                refuse(503, "the partition is not open here");
+                continue;
+            }
+            m_run.append_one(*local, r.key, r.key_null, r.value, lines, [answered](std::string reply) { answered(reply); });
+            continue;
+        }
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::produce));
+        w.bytes(topic);
+        w.u32(part);
+        w.bytes(r.key);
+        w.flag(r.key_null);
+        w.bytes(r.value);
+        w.bytes(lines);
+        m_run.ask(owner, w.take(), [answered](bool ok, std::string_view reply) {
+            answered(ok ? reply : std::string_view("error: the shard leading the partition did not answer"));
+        });
+    }
+}
+
+// ─── server-sent events ─────────────────────────────────────────────────────
+
+void web_front::open_sse(const std::shared_ptr<wconn>& c, const web_request& rq, const std::string& topic)
+{
+    const topic_meta* t = m_run.m_topics.find(topic);
+    if (!t || t->internal || !m_run.may_as(c->principal, c->peer, acl_op::read, acl_resource::topic, topic))
+        return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})");
+    // One address holds a few streams at once, as the db's feed has it.
+    c->client = socketley::http::key_bar::client(c->peer, rq.header("x-forwarded-for"));
+    size_t mine = 0;
+    std::erase_if(m_streams, [](const std::weak_ptr<wconn>& w) { return w.expired(); });
+    for (const auto& w : m_streams)
+        if (auto s = w.lock(); s && !s->dead && s->client == c->client)
+            ++mine;
+    if (!c->client.empty() && mine >= sse::max_per_client)
+        return respond(c, 429, "{\"error_code\":429,\"message\":\"an address holds at most " + std::to_string(sse::max_per_client) +
+                                   " streams at once\"}", "application/json", "Retry-After: 10\r\n");
+    const size_t n = t->owners.size();
+    c->topic = topic;
+    c->next.assign(n, -1);
+    c->asking.assign(n, 0);
+    // Where it starts: after the positions its Last-Event-ID names, or from= earliest, latest (the default) or a time.
+    const std::string from = query_param(rq.query, "from");
+    int64_t at_ms = 0;
+    const bool by_time = !from.empty() && from != "earliest" && from != "latest" &&
+                         std::from_chars(from.data(), from.data() + from.size(), at_ms).ec == std::errc();
+    for (size_t p = 0; p < n; ++p)
+        c->next[p] = from == "earliest" ? -1 : by_time ? -3 - at_ms : -2;
+    std::string last = rq.header("last-event-id");
+    if (last.empty())
+        last = query_param(rq.query, "last_event_id");
+    for (std::string_view rest = last; !rest.empty();)
+    {
+        const size_t comma = rest.find(',');
+        const std::string_view one = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        const size_t dash = one.find('-');
+        uint32_t p = 0;
+        int64_t off = 0;
+        if (dash != std::string_view::npos && std::from_chars(one.data(), one.data() + dash, p).ec == std::errc() &&
+            std::from_chars(one.data() + dash + 1, one.data() + one.size(), off).ec == std::errc() && p < n && off >= 0)
+            c->next[p] = off;
+    }
+    c->key_given = rq.query.find("key=") != std::string::npos;
+    c->key_filter = query_param(rq.query, "key");
+    c->sse = true;
+    c->keep_alive = false;
+    c->last_sent_s = socketley::wall::now_sec_coarse();
+    c->out += sse::head(c->cors);
+    m_http.flush(c);
+    m_streams.push_back(c);
+    pump_sse(c);
+}
+
+void web_front::pump_sse(const std::shared_ptr<wconn>& c)
+{
+    if (c->dead || !c->sse || c->unsent() >= sse::window)
+        return;
+    const topic_meta* t = m_run.m_topics.find(c->topic);
+    if (!t)
+    {
+        c->out += "event: gone\ndata: {}\n\n";
+        m_http.flush(c);
+        m_http.close_conn(c);
+        return;
+    }
+    for (size_t p = 0; p < c->next.size() && p < t->owners.size(); ++p)
+    {
+        if (c->asking[p])
+            continue;
+        const int64_t at = c->next[p];
+        const std::string from = at >= 0 ? std::to_string(at) : at == -1 ? "earliest" : at == -2 ? "latest" : "@" + std::to_string(-3 - at);
+        const uint32_t owner = static_cast<uint32_t>(t->owners[p]) % m_run.m_shards;
+        if (owner == m_run.m_shard)
+        {
+            partition* local = m_run.local(c->topic, static_cast<int32_t>(p));
+            if (!local)
+                continue;
+            int64_t off = local->log->start();
+            if (at == -2)
+                off = local->log->high_watermark();
+            else if (at <= -3)
+                off = local->log->offset_for_time(-3 - at);
+            else if (at >= 0)
+                off = std::clamp(at, local->log->start(), local->log->high_watermark());
+            uint32_t got = 0;
+            int64_t next = off;
+            const std::string reply = m_run.consume_records(*local, off, 500, got, next);
+            took_records(c, static_cast<uint32_t>(p), reply);
+            continue;
+        }
+        // Another shard's partition is read where it is led, its read waiting there up to ten seconds for records.
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::consume));
+        w.bytes(c->topic);
+        w.u32(static_cast<uint32_t>(p));
+        w.bytes(from);
+        w.u32(500);
+        w.u32(10000);
+        c->asking[p] = 1;
+        std::weak_ptr<wconn> weak = c;
+        m_run.ask(owner, w.take(), [this, weak, p](bool ok, std::string_view reply) {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            cc->asking[p] = 0;
+            if (ok)
+                took_records(cc, static_cast<uint32_t>(p), reply);
+            pump_sse(cc);
+        });
+    }
+}
+
+void web_front::took_records(const std::shared_ptr<wconn>& c, uint32_t part, std::string_view reply)
+{
+    if (reply.starts_with("error: "))
+        return;
+    socketley::bytes::reader r(reply);
+    uint32_t n = 0;
+    uint64_t next = 0;
+    if (!r.u32(n) || !r.u64(next))
+        return;
+    bool any = false;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t off = 0, ts = 0;
+        std::string key, value;
+        if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 20) || !r.bytes(value, 64u << 20))
+            break;
+        c->next[part] = static_cast<int64_t>(off) + 1;
+        if (c->key_given && key != c->key_filter)
+            continue;
+        // The id is every partition's next position, so a stream resumed with it misses nothing and repeats nothing.
+        std::string id;
+        for (size_t p = 0; p < c->next.size(); ++p)
+            if (c->next[p] >= 0)
+                id += (id.empty() ? "" : ",") + std::to_string(p) + "-" + std::to_string(c->next[p]);
+        sse::event(c->out, id, "record",
+                   "{\"topic\":" + q(c->topic) + ",\"partition\":" + std::to_string(part) + ",\"offset\":" + std::to_string(off) +
+                       ",\"timestamp\":" + std::to_string(ts) + ",\"key\":" + (key.empty() ? "null" : data_json(key)) +
+                       ",\"value\":" + data_json(value) + "}");
+        any = true;
+    }
+    c->next[part] = std::max<int64_t>(c->next[part], static_cast<int64_t>(next));
+    if (any)
+    {
+        c->last_sent_s = socketley::wall::now_sec_coarse();
+        m_http.flush(c);
+    }
+}
+
+void web_front::tick(int64_t now_ms)
+{
+    const int64_t now_s = now_ms / 1000;
+    std::vector<std::shared_ptr<wconn>> live;
+    std::erase_if(m_streams, [&](const std::weak_ptr<wconn>& w) {
+        auto c = w.lock();
+        if (!c || c->dead)
+            return true;
+        live.push_back(std::move(c));
+        return false;
+    });
+    for (const auto& c : live)
+    {
+        // A stream a person opened ends with their sign-in, as every request would.
+        bool admin = false;
+        if (!c->idp_sub.empty() && m_run.m_idp && !m_run.m_idp->holds(c->idp_sub, c->idp_signed_in_ms, c->idp_sid, admin))
+        {
+            m_http.close_conn(c);
+            continue;
+        }
+        if (c->unsent() == 0 && now_s - c->last_sent_s >= sse::keepalive_secs)
+        {
+            c->last_sent_s = now_s;
+            sse::comment(c->out);
+            m_http.flush(c);
+        }
+        pump_sse(c);
+    }
+}
+
+// ─── the webhook inbox ──────────────────────────────────────────────────────
+
+
+void web_front::inbox(const std::shared_ptr<wconn>& c, const web_request& rq, const std::string& topic)
+{
+    const topic_meta* t = m_run.m_topics.find(topic);
+    if (rq.method != "POST")
+        return respond(c, 405, R"({"error_code":405,"message":"a webhook is a POST"})");
+    if (!t || t->internal)
+        return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})");
+    const auto settings = [t](std::string_view k) {
+        auto it = t->configs.find(std::string(k));
+        return it == t->configs.end() ? std::string() : it->second;
+    };
+    std::string why;
+    if (!inbox_signature_ok(settings, rq, socketley::wall::now_sec(), why))
+    {
+        ++m_run.m_c.auth_failed;
+        return respond(c, settings("inbox").empty() ? 404 : 401, "{\"error_code\":401,\"message\":" + q(why) + "}");
+    }
+    to_produce r;
+    r.value = rq.body;
+    r.value_null = false;
+    std::string key = query_param(rq.query, "key");
+    if (const std::string kh = settings("inbox.key-header"); key.empty() && !kh.empty())
+        key = rq.header(kh);
+    r.key_null = key.empty();
+    r.key = std::move(key);
+    for (const char* h : {"content-type", "webhook-id", "x-github-event", "x-github-delivery", "x-shopify-topic"})
+        if (std::string v = rq.header(h); !v.empty() && v.find('\n') == std::string::npos)
+            r.headers.emplace_back(h, std::move(v));
+    // The inbox writes as the broker itself; its signature, not a principal, let it in.
+    c->principal = "Runtime:socketley";
+    std::vector<to_produce> one;
+    one.push_back(std::move(r));
+    produce(c, topic, std::move(one), [this](const std::shared_ptr<wconn>& cc, const std::vector<produced>& out) {
+        const auto& p = out[0];
+        if (p.error && p.error != 403)
+            respond(cc, p.error, "{\"error_code\":" + std::to_string(p.error) + ",\"message\":" + q(p.message) + "}");
+        else if (p.error)
+            respond(cc, 403, R"({"error_code":403,"message":"the ACL file lets Runtime:socketley not write the topic"})");
+        else
+            respond(cc, 200, "{\"partition\":" + std::to_string(p.partition) + ",\"offset\":" + std::to_string(p.offset) + "}");
+    });
+}
+
+}   // namespace socketley::stream

@@ -210,6 +210,8 @@ constexpr row rows[] = {
     {"--anonymous", "L", "switch", "Anonymous", "Any client that reaches the port produces and consumes, without signing in.", "Stream"},
     {"--idp", "L", "text", "Identity provider", "The idp runtime whose access tokens sign clients in by OAUTHBEARER, a person's or a service's (client credentials).", "Stream", {}, "auth"},
     {"--idp-audience", "L", "list", "Token clients", "The idp's clients whose access tokens it takes.", "Stream", {}, "kafka"},
+    {"--web", "L", "port", "Web port", "HTTP on 127.0.0.1 behind the entrance: Confluent's REST Proxy, /~sse/<topic> for browsers, /~in/<topic> for webhooks.", "Stream", {}, "8082"},
+    {"--origins", "L", "list", "Origins", "Pages of other sites that may call --web from a browser, or *.", "Stream", {}, "https://shop.example.com"},
     {"--acl", "L", "path", "Access rules", "Who may do what: allow|deny <principal> <operation> <resource> [host] a line, in Kafka's words; without it whoever signs in may do everything.", "Stream", {}, "/etc/socketley/stream.acl"},
     {"--dir", "L", "path", "Directory", "Where the logs are kept; <state>/stream/<name>/data unless given.", "Stream", {}, "/var/lib/socketley/stream/events"},
     {"--keep", "L", "duration", "Keep", "How long a topic that says nothing keeps its records, or forever; 7d unless given.", "Stream", {}, "30d"},

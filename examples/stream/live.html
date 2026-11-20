@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- A page that follows a stream's topic as it is written: served from a site --origins names, reading
+     https://events.example.com/~sse/orders through the entrance (socketley create stream events --web 8082
+     --domain events.example.com --origins https://shop.example.com ...). -->
+<meta charset="utf-8">
+<title>Orders as they come</title>
+<ul id="orders"></ul>
+<script>
+  // The browser resumes by itself after a break: it sends the last event's id, every partition's position.
+  const es = new EventSource("https://events.example.com/~sse/orders?from=latest", { withCredentials: true });
+  es.addEventListener("record", (e) => {
+    const r = JSON.parse(e.data);
+    const li = document.createElement("li");
+    li.textContent = `#${r.partition}/${r.offset} ${JSON.stringify(r.value)}`;
+    document.getElementById("orders").prepend(li);
+  });
+</script>

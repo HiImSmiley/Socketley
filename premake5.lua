@@ -1896,6 +1896,25 @@ project "fuzz_tunnel_mux"
 
     fuzz_target_settings()
 
+project "fuzz_stream_web"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_stream_web.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_web_parse.cpp",
+        "socketley/shared/util/base64.cpp"
+    }
+
+    links { "crypto" }
+
+    fuzz_target_settings()
+
 project "fuzz_stream_config"
     kind "ConsoleApp"
     language "C++"

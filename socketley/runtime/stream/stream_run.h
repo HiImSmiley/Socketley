@@ -27,6 +27,7 @@
 #include "stream_quota.h"
 #include "stream_scram.h"
 #include "stream_topics.h"
+#include "stream_web.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
 #include "../../shared/crypto/tls_context.h"
@@ -222,6 +223,8 @@ inline constexpr uint64_t kernel_tls_min = 64u << 10;
 
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
+    friend class web_front;
+
 public:
     stream_run(stream_instance& owner, event_loop& loop);
     ~stream_run() override;
@@ -441,11 +444,23 @@ private:
     void load_acl(bool first);
     // Whether the connection's principal may do `op` to the resource; everything when there is no --acl.
     bool may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const;
+    bool may_as(std::string_view principal, const sockaddr_storage& peer, acl_op op, acl_resource kind,
+                std::string_view name) const;
+    // A word of the channel asked of shard `s`, `done` called with its answer on a later turn; this shard's own
+    // asked under a local ticket, as the channel takes no word to the shard that sends it.
+    void ask(uint32_t s, std::string payload, sub_done done);
+    // A word's answer: over the channel, or to the ask() a local ticket is.
+    void complete(uint64_t ticket, std::string_view reply);
+    static constexpr uint64_t local_ticket = 1ull << 63;
+    std::unordered_map<uint64_t, sub_done> m_local_asks;
     // A record from another runtime appended here, or passed on to the shard that leads its partition.
     void publish(uint64_t ticket, std::string_view payload);
     // One record built and appended to a partition this shard leads, `ticket` answered once it is durable.
     void append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
                     std::string_view header_lines);
+    // The same, `done` called with "<partition> <offset>" or "error: ..." once the record is durable.
+    void append_one(partition& p, std::string_view key, bool key_null, std::string_view value,
+                    std::string_view header_lines, std::function<void(std::string)> done);
     void tick();
     // One compaction of a compacted topic's partition at a time, its files read and written on a thread.
     void compact_next(int64_t now_ms);
@@ -456,6 +471,8 @@ private:
     socketley::file_io m_io;
     seglog::ring_owner m_ring;
     socketley::http::conn_server m_boot;
+    // --web: the REST Proxy, server-sent events and the webhook inbox.
+    std::unique_ptr<web_front> m_web;
     std::unique_ptr<socketley::http::conn_server> m_own;
     topic_store m_topics;
     broker_defaults m_defaults;

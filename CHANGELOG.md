@@ -224,6 +224,14 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   and DescribeUserScramCredentials give SCRAM users beside the `--users` file's (`meta/scram`). Without `--acl` the
   quota and SCRAM APIs are for a client on this machine or an idp admin.
 
+- `--web <port>` and `--origins` on a stream: HTTP behind the entrance with Confluent's REST Proxy (v3 clusters,
+  topics, partitions and records, the streaming mode included; v2 topics, brokers and produce in json and binary),
+  `/~sse/<topic>` for browsers (resumable by `Last-Event-ID`, a key filter), and `/~in/<topic>`, a webhook inbox
+  checked as Standard Webhooks, GitHub, Stripe or Shopify sign, by topic settings `inbox`, `inbox.secret` (never
+  shown), `inbox.header`, `inbox.prefix`, `inbox.encoding`, `inbox.fields`, `inbox.tolerance`, `inbox.key-header`.
+- `shared/http/sse.h` and `shared/http/cors.h`: the db's feed, JMAP's push, the db's and mcp's CORS, and the stream's
+  `--web` write server-sent events and answer browsers' origins one way.
+
 A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
 

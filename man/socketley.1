@@ -21031,6 +21031,119 @@ the same principal, is let go. Beside
 .BR \-\-users ,
 both are offered.
 .TP
+.BI "\-\-web " port
+HTTP on 127.0.0.1 behind the entrance, which serves it under
+.B \-\-domain
+over TLS, HTTP/2 and HTTP/3 as it serves mail's webmail; every shard answers
+it. It speaks Confluent's REST Proxy: v3 (
+.BR /v3/clusters ,
+a cluster's topics made, read and deleted, their partitions, and
+.B POST .../topics/<t>/records
+with keys and values of type JSON, STRING or BINARY, headers, a
+.BR partition_id ,
+and several records one after another in one body, each answered by a line of
+its own) and v2 (
+.BR GET /topics ,
+.BR /topics/<t> ,
+.BR /brokers ,
+and
+.B POST /topics/<t>[/partitions/<p>]
+in
+.B application/vnd.kafka.json.v2+json
+or
+.BR binary.v2+json ).
+Formats with a schema (Avro, Protobuf, JSON Schema) need a schema registry and are
+refused; v2's consumer instances are not served, a Kafka client or
+.B /~sse/
+reads. A record goes to the shard that leads its partition, by its number, its
+key as a Java producer keys it, or in turn.
+.IP
+.BI /~sse/ topic
+follows a topic as server-sent events for a browser: an event a record, named
+.BR record ,
+its data
+.B {"topic","partition","offset","timestamp","key","value"}
+with a value that is JSON as JSON, text as a string and other bytes as
+.BR {"base64":...} ;
+from
+.B ?from=latest
+(the default),
+.BR earliest ,
+or a time in milliseconds, only the records of one key with
+.BI ?key= bytes ,
+and each event's id every partition's next position
+.RB ( 0\-17,1\-4 ),
+which
+.B Last\-Event\-ID
+resumes from. A comment every 15 seconds keeps a quiet stream open; an address
+holds 32 streams at once. Each partition is read where it is led, a read
+waiting there for records.
+.IP
+.BI /~in/ topic
+takes webhooks into a topic whose settings name the sender's signature:
+.B inbox=standard
+(Standard Webhooks:
+.BR webhook\-id ,
+.BR webhook\-timestamp ,
+.B webhook\-signature
+over
+.IR id . timestamp . body ,
+.B inbox.secret
+the
+.B whsec_
+key) or
+.B inbox=hmac
+with
+.B inbox.header
+(the signature's header),
+.B inbox.prefix
+(as GitHub's
+.BR sha256= ),
+.B inbox.encoding
+.RB ( hex ,
+or
+.B base64
+as Shopify's),
+.B inbox.fields
+(the time and signature fields of a header such as Stripe's
+.BR t,v1 ,
+signed as
+.IR t . body )
+and
+.BR inbox.secret ;
+a signed time is taken within
+.B inbox.tolerance
+seconds (300). The body is the record's value, its key
+.B ?key=
+or the header
+.B inbox.key\-header
+names, and the sender's content type and event headers its headers; no
+DescribeConfigs or
+.B topic show
+gives the secret. It writes as
+.BR Runtime:socketley ,
+which an
+.B \-\-acl
+file must let write the topic.
+.IP
+Everything but the inbox signs in: Basic with a
+.B \-\-users
+account, an
+.B \-\-idp
+token as Bearer or the idp's session cookie, or nothing with
+.BR \-\-anonymous ,
+and the ACL file decides what each may do; a stream a person opened ends with
+their sign-in.
+.TP
+.BI "\-\-origins " list
+The pages of other sites that may call
+.B \-\-web
+from a browser, comma-separated, each whole as a browser sends it, or
+.B *
+for any; one named is answered with the browser's credentials,
+.B *
+without them. Another is refused.
+.TP
 .BI "\-\-acl " file
 Who may do what, absolute, a rule a line in Kafka's words:
 .RS

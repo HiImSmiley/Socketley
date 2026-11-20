@@ -51,6 +51,8 @@ std::string stream_instance::config_refusal() const
         return "stream: --dir requires the absolute path of the directory the logs are kept in\n";
     if (m_fsync != "always" && m_fsync != "interval" && m_fsync != "never")
         return "stream: --fsync requires always, interval or never\n";
+    if (m_web != 0 && (m_web == port || (get_shards() > 1 && !m_no_cluster && m_web > port && m_web <= port + get_shards())))
+        return "stream: --web " + std::to_string(m_web) + " is a Kafka port of this stream; give it a port of its own\n";
     if (m_partitions < 1 || m_partitions > 10000)
         return "stream: --partitions requires a count from 1 to 10000\n";
     return {};

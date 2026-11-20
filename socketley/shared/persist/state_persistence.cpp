@@ -1010,6 +1010,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_anonymous = sm->get_anonymous();
             cfg.stream_users = std::string(sm->get_users());
             cfg.stream_acl = std::string(sm->get_acl());
+            cfg.stream_web = sm->get_web_port();
+            cfg.origins = std::string(sm->get_origins());
             cfg.idp = std::string(sm->get_idp());
             cfg.idp_audience = std::string(sm->get_idp_audience());
             cfg.stream_dir = std::string(sm->get_dir());
@@ -1618,6 +1620,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("users", cfg.stream_users);
             if (!cfg.stream_acl.empty())
                 append_str_field("acl", cfg.stream_acl);
+            if (cfg.stream_web != 0)
+                append_int_field("web", cfg.stream_web);
+            if (!cfg.origins.empty())
+                append_str_field("origins", cfg.origins);
             if (!cfg.idp.empty())
                 append_str_field("idp", cfg.idp);
             if (!cfg.idp_audience.empty())
@@ -2092,6 +2098,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.stream_anonymous = json_get_bool(d, "anonymous");
             cfg.stream_users = json_get_string(d, "users");
             cfg.stream_acl = json_get_string(d, "acl");
+            cfg.stream_web = json_get_uint16(d, "web");
+            cfg.origins = json_get_string(d, "origins");
             cfg.idp = json_get_string(d, "idp");
             cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.stream_dir = json_get_string(d, "dir");

@@ -311,6 +311,7 @@ fuzz_corpus_of() {
         fuzz_sieve_budget)   corpus=sievebudget ;;
         fuzz_tunnel_mux)     corpus=tunnelmux ;;
         fuzz_kafka_request)  corpus=kafka ;;
+        fuzz_stream_web)     corpus=streamweb ;;
         fuzz_decompress)     corpus=decompress ;;
         fuzz_protobuf_wire)  corpus=protobufwire ;;
         fuzz_ssh_cert)       corpus=sshcert ;;

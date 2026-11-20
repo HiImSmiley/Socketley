@@ -329,8 +329,7 @@ void stream_run::deliver(const std::shared_ptr<kconn>& c)
         done(true, c->out);
         return;
     }
-    if (auto* mgr = m_owner.get_runtime_manager())
-        mgr->requests().complete_deferred(c->ticket, request_status::ok, c->out);
+    complete(c->ticket, c->out);
 }
 
 uint32_t stream_run::owner_shard(std::string_view topic, int32_t index) const
@@ -1495,8 +1494,7 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
     uint8_t verb_byte = 0;
     uint32_t wait_ms = 0, n = 0;
     const auto refuse = [&] {
-        if (auto* mgr = m_owner.get_runtime_manager())
-            mgr->requests().complete_deferred(ticket, request_status::ok, {});
+        complete(ticket, {});
     };
     if (!r.marker(command_prefix) || !r.u8(verb_byte) || !r.u32(wait_ms) || !r.u32(n) || n > 100000)
         return refuse();
@@ -1559,8 +1557,7 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
         }
         if (only_if_any && !any)
             return false;
-        if (auto* mgr = m_owner.get_runtime_manager())
-            mgr->requests().complete_deferred(ticket, request_status::ok, w.take());
+        complete(ticket, w.take());
         return true;
     };
     if (answer(wait_ms > 0))
@@ -2645,6 +2642,12 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
             cr.name = key.name;
             cr.value = keep.emplace_back(config_value(tm ? *tm : probe, m_defaults, key));
             cr.config_source = (tm ? tm->configs : probe.configs).contains(key.name) ? 1 : 5;
+            if (config_is_secret(key.name))
+            {
+                cr.is_sensitive = true;
+                cr.value = {};
+                cr.value_null = true;
+            }
         }
     }
     respond(c, 19, v, corr, resp);
@@ -2832,6 +2835,12 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
                 cr.config_source = tm->configs.contains(key.name) ? 1 : 5;
                 cr.config_type = config_type_of(key);
                 cr.documentation_null = true;
+                if (config_is_secret(key.name))
+                {
+                    cr.is_sensitive = true;
+                    cr.value = {};
+                    cr.value_null = true;
+                }
             }
         }
         else if (res.resource_type == 4)
