@@ -3,7 +3,7 @@
 # and name=TLSA:<usage>:<selector>:<type>:<hex> give a name those records, and name=AD sets the AD bit on its answers,
 # as a validating resolver does for a name DNSSEC signed.  name=SERVFAIL answers SERVFAIL for it, and name=NXFOR:<s>
 # NXDOMAIN for <s> seconds from the first question about it.  <mode> is normal, truncate (every
-# answer cut short), silent (none) or servfail.  A test points the resolver on the loop at it with SOCKETLEY_RESOLV_CONF
+# answer cut short), silent (none) or servfail.  FAKEDNS_ADDR may be an IPv6 address.  A test points the resolver on the loop at it with SOCKETLEY_RESOLV_CONF
 # and `options port:<port>`, which the system's resolver passes over.
 import socket, struct, sys, threading, time
 port, delay, mode = int(sys.argv[1]), float(sys.argv[2]) / 1000, sys.argv[3]
@@ -14,9 +14,10 @@ for kv in sys.argv[4:]:
     table.setdefault(n.lower().rstrip("."), []).append(ip)
 def wire(name):
     return b"".join(bytes([len(l)]) + l.encode() for l in name.rstrip(".").split(".")) + b"\0"
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 import os
-s.bind((os.environ.get("FAKEDNS_ADDR", "127.0.0.1"), port))
+addr = os.environ.get("FAKEDNS_ADDR", "127.0.0.1")
+s = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((addr, port))
 def name_at(m, off):
     labels = []
     while m[off]:

@@ -12,12 +12,14 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <resolv.h>
+#include <unistd.h>
 
 #include "mail_arc.h"
 #include "mail_compose.h"
 #include "mail_dkim.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/crypto/mac.h"
+#include "../../shared/net/dns_client.h"
 #include "../../shared/net/idna.h"
 #include "../../shared/net/public_suffix.h"
 #include "../../shared/util/ascii.h"
@@ -537,8 +539,6 @@ private:
     {
         nx = false;
         thread_resolver& t = resolver_here();
-        if (!t.ok)
-            return false;
         const int64_t now = socketley::wall::now_ms();
         const std::string key = std::to_string(type) + " " + name;
         if (const auto it = t.answers.find(key); it != t.answers.end() && it->second.until_ms > now)
@@ -550,23 +550,51 @@ private:
         // A message's checks have a budget, past which a lookup is a temporary failure rather than a wait.
         if (now >= m_deadline_ms)
             return false;
-        uint8_t buf[8192];
         thread_resolver::cached c;
-        const int n = res_nquery(&t.st, name.c_str(), ns_c_in, type, buf, sizeof buf);
-        if (n < 0)
+        uint32_t ttl = 60;
+        // This helper thread's own loop resolver first (daemon.resolver's mailbox, or resolv.conf), waited for within
+        // the budget; what it cannot say -- an answer cut short, which wants TCP, or no nameserver -- the system's.
+        std::vector<dns_client::record> recs;
+        bool no_domain = false;
+        dns_client::state st;
+        while ((st = dns_client::here().ask_records(name.ends_with('.') ? name : name + ".", type, recs, no_domain)) ==
+               dns_client::state::pending)
         {
-            // No such name and no record of the type are answers; anything else is a failure to ask.
-            c.nx = t.st.res_h_errno == HOST_NOT_FOUND;
-            c.ok = t.st.res_h_errno == HOST_NOT_FOUND || t.st.res_h_errno == NO_DATA;
+            if (socketley::wall::now_ms() >= m_deadline_ms)
+                return false;
+            ::usleep(500);
         }
-        else
-            c.ok = parse(buf, n, type, c.out);
-        // An answer is kept a minute, a failure not at all.
-        if (c.ok)
+        if (st == dns_client::state::ready)
+        {
+            c.ok = true;
+            c.nx = no_domain;
+            for (dns_client::record& r : recs)
+            {
+                if ((type == dns::type::MX || type == dns::type::PTR) && r.text.ends_with('.'))
+                    r.text.pop_back();
+                ttl = std::min(ttl, r.ttl);
+                c.out.push_back(std::move(r.text));
+            }
+        }
+        else if (t.ok)
+        {
+            uint8_t buf[8192];
+            const int n = res_nquery(&t.st, name.c_str(), ns_c_in, type, buf, sizeof buf);
+            if (n < 0)
+            {
+                // No such name and no record of the type are answers; anything else is a failure to ask.
+                c.nx = t.st.res_h_errno == HOST_NOT_FOUND;
+                c.ok = t.st.res_h_errno == HOST_NOT_FOUND || t.st.res_h_errno == NO_DATA;
+            }
+            else
+                c.ok = parse(buf, n, type, c.out);
+        }
+        // An answer is kept as long as its records live, a minute at most, a failure not at all.
+        if (c.ok && ttl > 0)
         {
             if (t.answers.size() >= 8192)
                 t.answers.clear();
-            c.until_ms = now + 60000;
+            c.until_ms = now + int64_t(ttl) * 1000;
             t.answers[key] = c;
         }
         nx = c.nx;

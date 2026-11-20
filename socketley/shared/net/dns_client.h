@@ -51,8 +51,8 @@ public:
     // the shortest-lived record of the answer may be kept (a name from /etc/hosts or a literal says UINT32_MAX).
     state ask(const std::string& host, int family, std::vector<endpoint>& out, uint32_t* ttl = nullptr);
 
-    // A record set other than addresses, for an absolute name: MX with its preference and exchange, TXT with the
-    // strings of a record joined, TLSA with its record data as it came.  Ready with none for a name with none of the
+    // A record set, for an absolute name: MX with its preference and exchange, TXT with the strings of a record joined,
+    // TLSA with its record data as it came, PTR its target, A and AAAA the address as text (each the answer's TTL).  Ready with none for a name with none of the
     // type, and `no_domain` for one that does not exist; unsure for an answer cut short or no nameserver answering,
     // which the system's resolver then asks.  `secure`, when given, says the answer was validated by DNSSEC: the
     // nameserver set its AD bit and is on this machine, the only place its say-so is not an attacker's to forge.

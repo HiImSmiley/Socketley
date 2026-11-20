@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -500,6 +501,16 @@ dns_client::state dns_client::ask_records(const std::string& name, uint16_t type
     if (st == state::ready)
     {
         out = std::move(j.qs.front().records);
+        // An address is a record too, its text the address, so a caller asks every type the same way.
+        for (const endpoint& e : j.qs.front().addrs)
+        {
+            char buf[INET6_ADDRSTRLEN] = {};
+            const void* at = e.addr.ss_family == AF_INET
+                                 ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in*>(&e.addr)->sin_addr)
+                                 : static_cast<const void*>(&reinterpret_cast<const sockaddr_in6*>(&e.addr)->sin6_addr);
+            if (::inet_ntop(e.addr.ss_family, at, buf, sizeof buf))
+                out.push_back({0, buf, j.qs.front().ttl});
+        }
         no_domain = j.qs.front().nxdomain;
         if (secure)
         {

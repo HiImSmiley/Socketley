@@ -78,6 +78,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   resolver at once, where each name it could not answer had a thread of its own.
 - `socketley.http()` asks the loop's resolver, and `daemon.resolver`'s when the daemon names one, instead of
   getaddrinfo on a thread; an address is kept as long as its records live, `SOCKETLEY_DNS_CACHE_MS` the most.
+- A mail runtime's SPF, DKIM and DMARC lookups ask the loop's resolver, and `daemon.resolver`'s when the daemon names
+  one, waited for within the message's budget on their helper thread; the system's resolver only for an answer too
+  long for UDP. An answer is kept as long as its records live, a minute at most.
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.
