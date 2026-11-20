@@ -281,6 +281,14 @@ expect "and the ports shared there, none yet" "$(run '{"args":["tunnel","dedge",
 expect "and revokes it" "$(run '{"args":["tunnel","dedge","revoke","pi"]}' | j "d['code']")" 0
 has "the page has the edge's Agents dialog" "$(curl -s "$U/")" "function tunnelDlg("
 run '{"args":["remove","dedge"]}' >/dev/null
+# A resolver's verbs are the page's too: its Resolver dialog runs them as `verb <name> ...`.
+run "{\"args\":[\"create\",\"dns\",\"dres\",\"-p\",\"$((P+7))\",\"--bind\",\"127.0.0.1\",\"--forward\",\"127.0.0.1:9\",\"--no-logs\",\"-s\"]}" >/dev/null
+for _ in $(seq 1 30); do [ "$(run '{"args":["verb","dres","lists"]}' | j "d['code']")" = 0 ] && break; sleep 0.2; done
+expect "the page blocks a name through a resolver's verb" "$(run '{"args":["verb","dres","block","ads.example"]}' | j "d['code']")" 0
+expect "and lists the rule" "$(run '{"args":["verb","dres","block"]}' | j "'deny ads.example' in d['out']")" True
+expect "a resolver's refusal comes back with its words" "$(run '{"args":["verb","dres","frobnicate"]}' | j "d['code'] != 0 and 'no verb' in d['out']")" True
+has "the page has the Resolver dialog" "$(curl -s "$U/")" "async function resolverDlg("
+run '{"args":["remove","dres"]}' >/dev/null
 expect "a word with a tab is refused" "$(code -b "$T/jar" -H 'X-Socketley-Dashboard: 1' -d '{"args":["create","server","a\tb"]}' "$U/api/run")" 400
 # A space travels inside its word, so the daemon judges the one name and makes neither half of it.
 expect "a word with a space arrives as one" \

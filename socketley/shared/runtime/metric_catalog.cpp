@@ -328,6 +328,8 @@ constexpr family dns_validations{"socketley_dns_validations_total", kind::counte
                                  "Answers a resolver validated by DNSSEC, by the verdict."};
 constexpr family dns_upstream_by_transport{"socketley_dns_upstream_queries_by_transport_total", kind::counter,
                                            "Questions a resolver sent to encrypted forwarders, by transport."};
+constexpr family dns_ede{"socketley_dns_ede_total", kind::counter,
+                         "Answers a resolver gave with an extended DNS error (RFC 8914), by its code."};
 
 constexpr field dns_fields[] = {
     gauge("zones", "socketley_dns_zones", "Zones a dns runtime serves.", merge::first),
@@ -385,6 +387,42 @@ constexpr field dns_fields[] = {
     counter("dot_conns", "socketley_dns_dot_connections_total", "DNS over TLS connections a dns runtime took."),
     counter("dot_handshake_failed", "socketley_dns_dot_handshake_failed_total", "DoT handshakes that failed."),
     counter("doh_forbidden", "socketley_dns_doh_forbidden_total", "DoH requests from clients --recursion does not name."),
+    histogram("upstream_rtt", "socketley_dns_upstream_rtt_seconds",
+              "Upstream exchanges of a resolver from the question sent to its answer, in loop turns."),
+    histogram("resolve_latency", "socketley_dns_resolve_duration_seconds",
+              "Questions a resolver's cache did not hold, from the client's asking to its answer, in loop turns."),
+    member("ede_0", dns_ede, "code", "0"),
+    member("ede_1", dns_ede, "code", "1"),
+    member("ede_2", dns_ede, "code", "2"),
+    member("ede_3", dns_ede, "code", "3"),
+    member("ede_4", dns_ede, "code", "4"),
+    member("ede_5", dns_ede, "code", "5"),
+    member("ede_6", dns_ede, "code", "6"),
+    member("ede_7", dns_ede, "code", "7"),
+    member("ede_8", dns_ede, "code", "8"),
+    member("ede_9", dns_ede, "code", "9"),
+    member("ede_10", dns_ede, "code", "10"),
+    member("ede_11", dns_ede, "code", "11"),
+    member("ede_12", dns_ede, "code", "12"),
+    member("ede_13", dns_ede, "code", "13"),
+    member("ede_14", dns_ede, "code", "14"),
+    member("ede_15", dns_ede, "code", "15"),
+    member("ede_16", dns_ede, "code", "16"),
+    member("ede_17", dns_ede, "code", "17"),
+    member("ede_18", dns_ede, "code", "18"),
+    member("ede_19", dns_ede, "code", "19"),
+    member("ede_20", dns_ede, "code", "20"),
+    member("ede_21", dns_ede, "code", "21"),
+    member("ede_22", dns_ede, "code", "22"),
+    member("ede_23", dns_ede, "code", "23"),
+    member("ede_24", dns_ede, "code", "24"),
+    member("ede_25", dns_ede, "code", "25"),
+    member("ede_26", dns_ede, "code", "26"),
+    member("ede_27", dns_ede, "code", "27"),
+    member("ede_28", dns_ede, "code", "28"),
+    member("ede_29", dns_ede, "code", "29"),
+    member("ede_30", dns_ede, "code", "30"),
+    member("ede_other", dns_ede, "code", "other"),
 };
 
 // ── idp ─────────────────────────────────────────────────────────────────────

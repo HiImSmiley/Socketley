@@ -23,7 +23,9 @@ void lua_request_client::install_table(sol::state& lua, sol::table& sk, const ch
                                        std::span<const function> fns)
 {
     lua_State* L = lua.lua_state();
-    sol::table t = lua.create_table();
+    // Into a table another binding put there already, as socketley.dns's resolve, or a new one.
+    sol::object have = sk[field];
+    sol::table t = have.get_type() == sol::type::table ? have.as<sol::table>() : lua.create_table();
     t.push();
     for (const function& f : fns)
     {

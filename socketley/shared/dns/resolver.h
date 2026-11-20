@@ -124,8 +124,9 @@ public:
     resolver& operator=(const resolver&) = delete;
 
     // `qname` (lower case wire form) of `qtype` resolved, `done` called with the outcome, perhaps before this
-    // returns. The cache is not asked first: the caller has, with the client's own question.
-    void resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms);
+    // returns. The cache is not asked first: the caller has, with the client's own question. With `via`, asked of
+    // that forwarder alone, as a question of its own, and its answer kept out of the cache everyone is answered from.
+    void resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms, const server* via = nullptr);
 
     // What came back for `ticket`, and that nothing will.
     void answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t now_ms);
@@ -183,7 +184,8 @@ private:
                              uint32_t now_s);
     void lookup_ns(job& j, size_t server_index, int64_t now_ms);
     void ns_found(uint64_t parent, const std::string& ns_name, const resolution& r, int64_t now_ms);
-    uint64_t spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms);
+    uint64_t spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms,
+                   const server* via = nullptr);
     bool from_cache(job& j, int64_t now_ms);
     bool is_ancestor(uint64_t maybe, uint64_t of) const;
 

@@ -65,6 +65,7 @@ class lua_db_client;
 class lua_mqtt_client;
 class lua_stream_client;
 class lua_dns_client;
+class lua_dns_verbs;
 class lua_cache_client;
 class lua_password_client;
 class lua_mail_client;
@@ -555,6 +556,7 @@ private:
     std::unique_ptr<lua_mqtt_client> m_mqtt_client;
     std::unique_ptr<lua_stream_client> m_stream_client;
     std::unique_ptr<lua_dns_client> m_dns_client;
+    std::unique_ptr<lua_dns_verbs> m_dns_verbs;
     std::unique_ptr<lua_mail_client> m_mail_client;
     std::unique_ptr<lua_cache_client> m_cache_client;
     std::unique_ptr<lua_password_client> m_password_client;

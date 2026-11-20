@@ -514,6 +514,8 @@ function actions(r) {
       ? { icon: 'users', label: 'Agents', full: true, fn: () => tunnelDlg(r) } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'Topics', full: true, fn: () => streamDlg(r, 'topics') } : null,
     r.type === 'stream' && on ? { icon: 'users', label: 'Groups', full: true, fn: () => streamDlg(r, 'groups') } : null,
+    r.type === 'dns' && on && shown && shown.name === n && shown.conf && (shown.conf.recursion || shown.conf.forward)
+      ? { icon: 'dns', label: 'Resolver', full: true, fn: () => resolverDlg(r) } : null,
     { icon: 'edit', label: 'Edit', full: true, fn: () => editDlg(r) },
     { icon: 'trash', label: 'Remove', full: true, bad: true, fn: async () => {
       if (!await ask({ title: 'Remove ' + n + '?', text: 'It stops and is gone, with its configuration. Its data (a storage directory, a cache file) stays where it is.', ok: 'Remove', danger: true })) return;
@@ -963,6 +965,113 @@ async function streamDlg(r, what) {
     if (!rows.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: '4', text: x.code ? (x.out || 'The groups could not be read').trim() : 'No consumer group has joined or committed yet.' })));
   }
   body.append(T);
+}
+
+// ─── a resolver ─────────────────────────────────────────────────────────────
+// What its verbs say (socketley <dns> lookup, top, log, lists, block, allow, pause, group, client, record, device),
+// a tab each: the figures and the names asked most, the log as it comes with allow and block on every line, the
+// lists, the policy and the devices, every change a line of the policy, in force at once.
+async function resolverDlg(r) {
+  const n = r.name, V = (...w) => run('verb', n, ...w);
+  const body = el('div'), tabs = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px' });
+  let stopLog = null;
+  const L = modal('Resolver ' + n, [tabs, body], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => { if (stopLog) stopLog(); L.close(); })], true);
+  const pre = t => el('pre', { style: 'font-family:var(--mono);font-size:12px;white-space:pre-wrap;margin:0;line-height:1.15', text: t });
+  const said = async (words, ok) => { const x = await V(...words); if (x.code || (x.out || '').startsWith('error')) { toast((x.out || 'Failed').trim().split('\n')[0], 'bad', 8000); return null; } if (ok) toast(ok); return x.out || ''; };
+  const rows = t => (t || '').split('\n').filter(Boolean).map(l => l.split('\t'));
+  const table = (head, list, empty) => {
+    const T = el('table', { class: 'mtbl' });
+    T.append(el('tr', {}, ...head.map(h => el('th', { text: h }))));
+    for (const cells of list) T.append(el('tr', {}, ...cells.map(c => c instanceof Node ? el('td', {}, c) : el('td', { text: c }))));
+    if (!list.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: String(head.length), text: empty })));
+    return T;
+  };
+  const input = (ph, w) => { const i = el('input', { class: 'inp', placeholder: ph, spellcheck: 'false', autocomplete: 'off' }); i.style.width = w || '14em'; return i; };
+  const views = {
+    async Overview() {
+      const st = await run('stats', n), sum = k => (st.out || '').split('\n').filter(l => l.startsWith(k + ':')).reduce((a, l) => a + (+l.slice(k.length + 1) || 0), 0);
+      const q = sum('resolver_queries'), pct = (a, b) => b ? Math.round(1000 * a / b) / 10 + ' %' : '-';
+      const v = sum('validated_secure') + sum('validated_insecure') + sum('validated_bogus');
+      body.append(el('div', { style: 'display:flex;gap:18px;flex-wrap:wrap;margin-bottom:14px' },
+        ...[['Questions', String(q)], ['Blocked', pct(sum('blocked'), q)], ['From the cache', pct(sum('cache_hits'), sum('cache_hits') + sum('cache_misses'))],
+            ['Validated secure', pct(sum('validated_secure'), v)], ['Answered here', String(sum('local_answers'))]]
+          .map(([k, x]) => el('div', {}, el('div', { class: 'mut', text: k }), el('b', { style: 'font-size:20px', text: x })))));
+      const top = async (flag, title) => {
+        const t = rows(await said(['top', '--count', '10', ...(flag ? [flag] : [])]));
+        body.append(el('h4', { text: title }), table(['Count', flag === '--clients' ? 'Client' : 'Name'], t.map(([c, k]) => [c, k]), 'Nothing asked yet.'));
+      };
+      await top('', 'Asked most'); await top('--blocked', 'Blocked most'); await top('--clients', 'Clients');
+      body.append(el('div', { style: 'display:flex;gap:8px;margin-top:12px' },
+        btn('stop', 'Pause blocking 5 min', () => said(['pause', '--for', '5m'], 'Blocking paused for 5 minutes')),
+        btn('play', 'Block again', () => said(['pause', 'off'], 'Blocking again'))));
+    },
+    async Log() {
+      const name = input('name, a glob: *.example.com'), only = el('input', { type: 'checkbox' });
+      const T = el('table', { class: 'mtbl' });
+      T.append(el('tr', {}, ...['Time', 'Client', 'Name', 'Type', 'Answer', 'How', ''].map(h => el('th', { text: h }))));
+      body.append(el('div', { style: 'display:flex;gap:10px;align-items:center;margin-bottom:8px' }, name,
+        el('label', {}, only, el('span', { text: ' blocked alone' }))), T);
+      let after = Date.now() - 3600 * 1000, live = true;
+      const field = (l, k) => { const m = l.match(new RegExp('(?:^| )' + k + '=(\\S*)')); return m ? m[1] : ''; };
+      const one = async () => {
+        if (!live) return;
+        const w = ['log', '--after', String(after), '--limit', '200'];
+        if (name.value.trim()) w.push('--name', name.value.trim());
+        if (only.checked) w.push('--blocked');
+        const x = await V(...w);
+        for (const l of (x.out || '').split('\n').filter(Boolean)) {
+          if (l.startsWith('# ')) { after = +l.slice(2) || after; continue; }
+          const qn = field(l, 'q').replace(/\.$/, '');
+          T.insertBefore(el('tr', {}, el('td', { text: l.slice(11, 19) }), el('td', { text: field(l, 'client') }), el('td', { class: 'w', text: qn }),
+            el('td', { text: field(l, 't') }), el('td', { text: field(l, 'rc') }), el('td', { text: field(l, 'st') }),
+            el('td', {}, btn(null, 'Allow', () => said(['allow', qn], qn + ' allowed'), 'sm'), btn(null, 'Block', () => said(['block', qn], qn + ' blocked'), 'sm bad'))),
+            T.children[1] || null);
+          while (T.children.length > 301) T.lastChild.remove();
+        }
+        if (live) setTimeout(one, 2000);
+      };
+      name.onchange = only.onchange = () => { while (T.children.length > 1) T.lastChild.remove(); after = Date.now() - 3600 * 1000; };
+      stopLog = () => { live = false; };
+      one();
+    },
+    async Lists() {
+      const show = t => { body.replaceChildren(table(['List', 'Kind', 'Rules', 'Compiled', 'Fetched'], rows(t).map(c => [c[0], c[1], c[2] || '', (c[3] || '').replace('compiled ', ''), c[4] || '']), 'No --blocklist or --allowlist.'),
+        el('div', { style: 'margin-top:10px' }, btn('restart', 'Fetch and compile now', async () => { toast('Fetching and compiling'); const u = await said(['lists', '--update']); if (u != null) show(u); }))); };
+      show(await said(['lists']) || '');
+    },
+    async Policy() {
+      const rule = (kind) => async () => { const nm = await ask({ title: (kind === 'block' ? 'Block' : 'Allow') + ' a name', text: 'The name and every name below it, for every client.', input: true }); if (nm) { await said([kind, nm], nm + (kind === 'block' ? ' blocked' : ' allowed')); views.Policy(); } };
+      body.replaceChildren();
+      for (const [kind, title] of [['block', 'Blocked by the policy'], ['allow', 'Allowed by the policy']]) {
+        const t = rows(await said([kind]));
+        body.append(el('h4', { text: title }), table(['Line', 'Rule', ''], t.map(([ln, txt]) => { const nm = (txt || '').split(' ')[1]; const g = ((txt || '').match(/group=(\S+)/) || [])[1];
+          return [ln, txt, btn('trash', 'Remove', async () => { await said([kind, '--remove', nm, ...(g ? ['--group', g] : [])], nm + ' removed'); views.Policy(); }, 'sm')]; }), 'None.'),
+          btn(null, kind === 'block' ? 'Block a name' : 'Allow a name', rule(kind), 'sm'));
+      }
+      for (const [w, title] of [['group', 'Groups'], ['client', 'Clients'], ['record', 'Names of its own']])
+        body.append(el('h4', { text: title }), table(['Line', 'Says'], rows(await said([w, 'list'])), 'None.'));
+    },
+    async Devices() {
+      const nm = input('phone'), grp = input('group (default)', '10em');
+      const t = rows(await said(['device', 'list']));
+      body.append(table(['Device', 'Group', ''], t.map(([d, g]) => [d, g, el('span', {},
+        btn(null, 'Show', async () => { const o = await said(['device', 'show', d]); if (o) body.append(pre(o)); }, 'sm'),
+        btn('trash', 'Remove', async () => { if (await said(['device', 'del', d], d + ' removed')) { body.replaceChildren(); views.Devices(); } }, 'sm'))]), 'No device yet.'),
+        el('div', { style: 'display:flex;gap:8px;margin-top:10px' }, nm, grp, btn(null, 'Add device', async () => {
+          if (!nm.value.trim()) return;
+          const o = await said(['device', 'add', nm.value.trim(), ...(grp.value.trim() ? ['--group', grp.value.trim()] : [])], 'Device added');
+          if (o) { body.replaceChildren(); await views.Devices(); body.append(pre(o)); }
+        }, 'pri')));
+    }
+  };
+  const open = async k => {
+    if (stopLog) { stopLog(); stopLog = null; }
+    for (const b of tabs.children) b.classList.toggle('pri', b.dataset.k === k);
+    body.replaceChildren();
+    try { await views[k](); } catch (e) { fail(e); }
+  };
+  for (const k of Object.keys(views)) { const b = btn(null, k, () => open(k), 'sm'); b.dataset.k = k; tabs.append(b); }
+  open('Overview');
 }
 
 // ─── a tunnel edge's agents and shares ──────────────────────────────────────

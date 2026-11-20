@@ -1252,6 +1252,8 @@ void lua_context::cancel_timers()
         m_stream_client->cancel();
     if (m_dns_client)
         m_dns_client->cancel();
+    if (m_dns_verbs)
+        m_dns_verbs->cancel();
     if (m_mail_client)
         m_mail_client->cancel();
     if (m_cache_client)
@@ -3310,6 +3312,9 @@ void lua_context::register_bindings(runtime_instance* owner)
     sk.push();
     m_dns_client->install(m_lua.lua_state(), -1);
     lua_pop(m_lua.lua_state(), 1);
+    if (!m_dns_verbs)
+        m_dns_verbs = std::make_unique<lua_dns_verbs>(*this, *owner);
+    m_dns_verbs->install(m_lua, sk);
     if (!m_mail_client)
         m_mail_client = std::make_unique<lua_mail_client>(*this, *owner);
     m_mail_client->install(m_lua, sk);

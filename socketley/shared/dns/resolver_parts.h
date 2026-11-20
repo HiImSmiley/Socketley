@@ -1,5 +1,6 @@
 #pragma once
 // The resolver's own records of what it is doing, shared by the two files that implement it.
+#include <optional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -61,6 +62,8 @@ struct resolver::job
     std::string zone;
     bool recursive{false};
     std::vector<ns> servers;
+    // The forwarder a script sent this question to, which alone is asked.
+    std::optional<server> via;
     int depth{0};
     int cnames{0};
     int minimise_labels{1};

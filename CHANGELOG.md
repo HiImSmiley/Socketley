@@ -59,6 +59,11 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   later with their ETag.
 - `--doh unix` serves DoH on a socket beside the daemon's instead of a port of loopback, which the entrance routes
   `--domain` to.
+- A resolver's `on_query` may return `{ rewrite = "name" }` (answered as an alias of it) or `{ forward = "addr" }`
+  (asked of that server alone, its answer kept out of the cache), and any runtime's script reaches a resolver's verbs:
+  `socketley.dns.block`, `allow`, `record`, `flush`, `device` and `top`.
+- `/metrics` has a resolver's `socketley_dns_upstream_rtt_seconds` and `socketley_dns_resolve_duration_seconds`
+  histograms and `socketley_dns_ede_total{code}`.
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
   that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine. The
   daemon says at start when it names no dns runtime that resolves.

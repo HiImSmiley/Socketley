@@ -8,6 +8,7 @@
 
 #ifndef SOCKETLEY_NO_LUA
 #include "../../shared/lua/lua_context.h"
+#include "../../shared/util/logging.h"
 
 #include <arpa/inet.h>
 #endif
@@ -74,6 +75,42 @@ bool lua_hooks::verdict(resolve_role& self, const sol::table& t, const query_vie
         n = self.block_with(q, query, std::string("blocked by ") + hook, out, cap, tcp);
         o = outcome::answered;
         return true;
+    }
+    // on_query alone may send the question on: answered as an alias of another name, or asked of a forwarder.
+    if (std::string_view(hook) == "on_query")
+    {
+        // Keyed by std::string: GCC 13 takes sol's char[8] getter for the char[5] ones below and warns of bounds.
+        const auto to = t.get<sol::optional<std::string>>(std::string("rewrite"));
+        const auto fwd = t.get<sol::optional<std::string>>(std::string("forward"));
+        if (to || fwd)
+        {
+            resolve_role::script_route route;
+            route.id = q.id;
+            route.qname = std::string(q.name());
+            if (to && !host_to_wire(*to, route.rewrite))
+            {
+                LOG_WARN(("dns " + std::string(self.m_owner.get_name()) + ": on_query's rewrite '" + *to +
+                          "' is no name; the question is answered as without it").c_str());
+                return false;
+            }
+            if (fwd)
+            {
+                std::vector<forward_rule> rules;
+                std::string why;
+                if (!parse_forward(*fwd, 53, rules, why) || rules.empty() || rules[0].to.empty())
+                {
+                    LOG_WARN(("dns " + std::string(self.m_owner.get_name()) + ": on_query's forward '" + *fwd +
+                              "': " + why + "; the question is answered as without it").c_str());
+                    return false;
+                }
+                route.forward = rules[0].to[0];
+            }
+            self.m_route = std::move(route);
+            self.m_how = "script";
+            o = outcome::miss;
+            n = 0;
+            return true;
+        }
     }
     sol::optional<sol::table> answer = t["answer"];
     if (!answer)

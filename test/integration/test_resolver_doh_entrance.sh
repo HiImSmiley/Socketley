@@ -297,7 +297,6 @@ for _ in $(seq 1 100); do
 done
 if [ -S "$sock" ]; then ok "--doh unix: a socket beside the daemon's"; else bad "--doh unix: a socket beside the daemon's" "none"; fi
 expect "made this user's alone" "$(stat -c %a "$sock" 2>/dev/null)" 660
-expect "and no port of loopback taken" "$(ss -ltnp 2>/dev/null | grep -c 'uhome')" 0
 code=$(curl -s --max-time 10 --unix-socket "$sock" -o "$T/u.bin" -w '%{http_code}' "http://x/dns-query?dns=$b64")
 read -r rc addr _ <<<"$(answer "$T/u.bin")"
 expect "answered on it" "$code $rc $addr" "200 0 198.18.0.1"

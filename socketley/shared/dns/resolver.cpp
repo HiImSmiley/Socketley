@@ -117,15 +117,23 @@ bool resolver::is_ancestor(uint64_t maybe, uint64_t of) const
     return false;
 }
 
-void resolver::resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms)
+void resolver::resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms, const server* via)
 {
-    spawn(qname, qtype, nullptr, waiter{std::move(done), 0, {}, {}, 0}, now_ms);
+    spawn(qname, qtype, nullptr, waiter{std::move(done), 0, {}, {}, 0}, now_ms, via);
     wake(now_ms);
 }
 
-uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms)
+uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms,
+                         const server* via)
 {
     std::string key = question_key(qname, qtype);
+    // A question for a forwarder of a script's joins only the same question for the same forwarder.
+    if (via)
+    {
+        key += '@';
+        key.append(reinterpret_cast<const char*>(&via->addr), via->len);
+        key += via->name;
+    }
     if (const auto it = m_by_question.find(key); it != m_by_question.end())
     {
         // Joining a question that is waiting on this one would wait for ever: that NS name needs itself.
@@ -143,6 +151,8 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
     j->qtype = qtype;
     j->target = j->qname;
     j->b = b ? std::move(b) : std::make_shared<budget>();
+    if (via)
+        j->via = *via;
     if (j->b->deadline == 0)
         j->b->deadline = now_ms + m_o.max_ms;
     // A DNSKEY set is what a zone's trust is made of, so it is judged by that, not through it.
@@ -213,7 +223,17 @@ void resolver::start(job& j, int64_t now_ms)
     for (const forward_rule& f : m_o.forwards)
         if (is_subdomain(match, f.zone) && (!fr || f.zone.size() > fr->zone.size()))
             fr = &f;
-    if (fr)
+    if (j.via)
+    {
+        j.zone = std::string(root_name);
+        j.recursive = true;
+        job::ns n;
+        n.addrs = {*j.via};
+        n.tries.assign(1, 0);
+        n.looked = true;
+        j.servers.push_back(std::move(n));
+    }
+    else if (fr)
     {
         j.zone = fr->zone;
         j.recursive = fr->recursive;
@@ -671,7 +691,9 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
             s.tries.assign(s.addrs.size(), 0);
             servers.push_back(std::move(s));
         }
-        remember_delegation(cut, ns, glue, static_cast<uint32_t>(now_ms / 1000));
+        // A script's forwarder is no authority of anyone else's: its referrals go into no shared delegation.
+        if (!j.via)
+            remember_delegation(cut, ns, glue, static_cast<uint32_t>(now_ms / 1000));
         if (++j.depth > m_o.max_depth)
         {
             fail(j, ede::no_reachable_authority, "too many delegations", now_ms);
@@ -802,6 +824,9 @@ void resolver::fail(job& j, uint16_t code, std::string_view why, int64_t now_ms)
 void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const std::vector<rr>& authority,
                       uint16_t code, std::string_view text, bool cache_it, int64_t now_ms, security sec)
 {
+    // What a script's forwarder said is the script's client's, and never anyone else's from the cache.
+    if (j.via)
+        cache_it = false;
     resolution r;
     r.rcode = rc;
     r.ede = code;

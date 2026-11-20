@@ -44,7 +44,8 @@ protected:
     lua_request_client(lua_context& ctx, runtime_instance& owner, const char* name, const char* word);
     ~lua_request_client() override;
 
-    // Sets socketley.<field> to a table of `fns`, each a C function that yields, which sol has no form for.
+    // Sets socketley.<field> to a table of `fns`, each a C function that yields, which sol has no form for; a table
+    // already there keeps what it holds.
     void install_table(sol::state& lua, sol::table& sk, const char* field, std::span<const function> fns);
 
     // Reads a call's arguments and ends in send() or refuse().

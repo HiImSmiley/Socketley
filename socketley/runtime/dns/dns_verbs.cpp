@@ -41,6 +41,14 @@ namespace
 
 namespace wp = worker_proto;
 
+// Every flag a resolver's verbs take; which verb takes which is args::unknown()'s to say.
+bool known_flag(std::string_view f)
+{
+    return f == "--client" || f == "--trace" || f == "--clients" || f == "--blocked" || f == "--count" ||
+           f == "--since" || f == "--update" || f == "--name" || f == "--limit" || f == "--after" || f == "--for" ||
+           f == "--group" || f == "--remove" || f == "--ttl";
+}
+
 // The words of a verb after its name, the flags taken out by name as they are asked for.
 struct args
 {
@@ -79,7 +87,8 @@ struct args
     std::string unknown(std::initializer_list<std::string_view> known) const
     {
         for (const auto& [k, v] : flags)
-            if (std::find(known.begin(), known.end(), std::string_view(k)) == known.end() || v == "\x01")
+            if (!known_flag(k) || std::find(known.begin(), known.end(), std::string_view(k)) == known.end() ||
+                v == "\x01")
                 return k;
         return {};
     }

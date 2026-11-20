@@ -19,6 +19,7 @@
 #include "../../shared/util/text_list.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/util/hex.h"
+#include "../../shared/loop/turn_clock.h"
 #include "../../shared/crypto/jws.h"
 #include "../../shared/http/https_client.h"
 #include "../../shared/persist/paths.h"
@@ -288,6 +289,7 @@ bool parse_block_answer(std::string_view text, block_answer& out)
 struct resolve_role::exchange
 {
     uint64_t ticket{0};
+    uint64_t sent_ns{0};
     int fd{-1};
     bool tcp{false};
     bool cancelled{false};
@@ -1083,6 +1085,8 @@ size_t resolve_role::finish_answer(const query_view& q, uint8_t* out, size_t n, 
                                    uint16_t ede_code, std::string_view ede_text) const
 {
     const size_t limit = std::min(cap, tcp ? size_t(max_message) : q.edns ? std::min<size_t>(q.udp_size, udp_payload) : 512);
+    if (ede_code != ede::none)
+        ++m_ede[std::min<size_t>(ede_code, m_ede.size() - 1)];
     writer w(out, limit);
     w.resume(n);
     wr16(out + 10, 0);
@@ -1325,6 +1329,7 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
     m_how = "-";
     m_via = via;
     m_to = &peer;
+    m_route.reset();
     set_client(peer, device);
     outcome o = serve_now(query, len, peer, is_stream(via), out, cap, n, q);
 #ifndef SOCKETLEY_NO_LUA
@@ -1569,16 +1574,23 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
         return;
     // The question kept for the answer, and the client's view of it.
     std::string kept(reinterpret_cast<const char*>(query), q.question_end);
-    // A rewritten name is resolved as its target, for the answer made of both.
+    // A rewritten name is resolved as its target, for the answer made of both; the script's route before the policy's.
     set_client(peer, device);
+    std::optional<script_route> route;
+    if (m_route && m_route->id == q.id && m_route->qname == q.name())
+        route = std::move(m_route);
+    m_route.reset();
     const policy_rewrite* rw = m_policy.rules() ? m_policy.rewrite_for(q.name(), m_group) : nullptr;
-    std::string target = rw ? rw->target : std::string();
+    std::string target = route && !route->rewrite.empty() ? route->rewrite : rw ? rw->target : std::string();
+    const server* to = route && route->forward ? &*route->forward : nullptr;
     m_resolver->resolve(
         target.empty() ? q.name() : std::string_view(target), q.qtype,
         [this, q, kept = std::move(kept), peer, via, later = std::move(later), asked = now_ms(),
-         device = std::string(device), target](const resolution& r) {
+         asked_ns = turn_clock::now_ns(),
+         device = std::string(device), target, forwarded = to != nullptr](const resolution& r) {
             if (m_stopped)
                 return;
+            m_resolve_time.observe(asked_ns, turn_clock::now_ns());
             const bool tcp = is_stream(via);
             // The answer made here is for this client, by this transport, whatever was served in between.
             struct answering
@@ -1593,7 +1605,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 ~answering() { role.m_to = nullptr; }
             } answering_for{*this, via, &peer, device};
             // The line said once the answer goes, with how long it took.
-            const char* how = r.rcode == rcode::SERVFAIL ? "servfail" : "miss";
+            const char* how = r.rcode == rcode::SERVFAIL ? "servfail" : forwarded ? "forwarded" : "miss";
             struct logged
             {
                 resolve_role& role;
@@ -1658,7 +1670,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
             out_len = compose(q, qb, r, buf.data(), buf.size(), tcp);
             hand_on();
         },
-        now_ms());
+        now_ms(), to);
     arm_timer();
 }
 
@@ -1696,6 +1708,12 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
             m_up = std::make_unique<upstream_pool>(m_loop, m_handler, [this](uint64_t t, std::string_view msg) {
                 if (m_stopped)
                     return;
+                if (const auto it = m_tls_sent_ns.find(t); it != m_tls_sent_ns.end())
+                {
+                    if (!msg.empty())
+                        m_upstream_rtt.observe(it->second, turn_clock::now_ns());
+                    m_tls_sent_ns.erase(it);
+                }
                 if (msg.empty())
                 {
                     ++m_c.upstream_failed;
@@ -1707,6 +1725,7 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
             });
         if (!m_up->send(ticket, to, query, len))
             return false;
+        m_tls_sent_ns[ticket] = turn_clock::now_ns();
         ++m_c.upstream_sent;
         arm_timer();
         return true;
@@ -1724,6 +1743,7 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
         }
     auto x = std::make_unique_for_overwrite<exchange>();
     x->ticket = ticket;
+    x->sent_ns = turn_clock::now_ns();
     x->tcp = tcp;
     x->fd = ::socket(to.addr.ss_family, (tcp ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (x->fd < 0)
@@ -1777,6 +1797,7 @@ void resolve_role::cancel(uint64_t ticket)
 {
     if (m_up)
         m_up->cancel(ticket);
+    m_tls_sent_ns.erase(ticket);
     const auto it = m_exchanges.find(ticket);
     if (it == m_exchanges.end() || it->second->cancelled)
         return;
@@ -1795,9 +1816,12 @@ void resolve_role::finish_exchange(exchange& x, int res)
     std::string answer;
     if (!cancelled && res > 0)
         answer.assign(reinterpret_cast<const char*>(x.tcp ? x.in.data() + 2 : x.buf), static_cast<size_t>(res));
+    const uint64_t sent = x.sent_ns;
     m_exchanges.erase(ticket);
     if (cancelled || m_stopped)
         return;
+    if (!answer.empty())
+        m_upstream_rtt.observe(sent, turn_clock::now_ns());
     if (!answer.empty())
         m_resolver->answer(ticket, reinterpret_cast<const uint8_t*>(answer.data()), answer.size(), now_ms());
     else
@@ -1922,6 +1946,15 @@ std::string resolve_role::stats_lines() const
         << "snapshot_loaded:" << m_c.snapshot_loaded << "\n"
         << "list_compiles:" << m_c.list_compiles << "\n"
         << "lua_calls:" << m_c.lua_calls << "\n";
+    for (size_t c = 0; c < m_ede.size(); ++c)
+        if (m_ede[c])
+            out << (c + 1 < m_ede.size() ? "ede_" + std::to_string(c) : std::string("ede_other")) << ":" << m_ede[c] << "\n";
+    {
+        std::string h;
+        m_upstream_rtt.put(h, "upstream_rtt");
+        m_resolve_time.put(h, "resolve_latency");
+        out << h;
+    }
     const auto tops = [&](const char* label, const top_k& t) {
         for (const auto& e : t.top(10))
             out << label << ":" << to_text(e.item) << " " << e.count << "\n";

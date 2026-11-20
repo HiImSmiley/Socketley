@@ -4,10 +4,12 @@
 //
 // The runtime's own zones are answered before any of this, to anyone, and never from or into the cache; a client
 // outside --recursion is answered by the authoritative path alone, so a name outside the zones is REFUSED to it.
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -27,6 +29,7 @@
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/net/ip_block.h"
 #include "../../shared/net/rate_bucket.h"
+#include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/util/top_k.h"
 #include "dns_upstream.h"
 
@@ -243,6 +246,16 @@ private:
     std::string m_policy_path;
     list_stamp m_policy_stamp;
     void load_policy();
+    // Where on_query sent the question serve() just called a miss, for the resolve() that follows it: an alias to
+    // answer it as, or a forwarder to ask; matched by the question's ID and name, so it holds for that one alone.
+    struct script_route
+    {
+        uint16_t id{0};
+        std::string qname;
+        std::string rewrite;
+        std::optional<server> forward;
+    };
+    std::optional<script_route> m_route;
     // The group of the client whose answer is being made, for its block answer and its log line, and its device.
     size_t m_group{0};
     const policy_device* m_device{nullptr};
@@ -302,6 +315,14 @@ private:
     top_k m_top_names{256};
     top_k m_top_blocked{256};
     top_k m_top_clients{256};
+
+    // Each upstream exchange from the question sent to its answer, and each question the cache did not have from the
+    // client's asking to its answer, in loop turns; a hit is a few microseconds and is not timed. Every answer an
+    // extended error went out with, by its code (RFC 8914 has 0 to 30), and the codes past them together.
+    latency_histogram m_upstream_rtt;
+    latency_histogram m_resolve_time;
+    std::unordered_map<uint64_t, uint64_t> m_tls_sent_ns;
+    mutable std::array<uint64_t, 32> m_ede{};
 
     // A verb's work on a thread of its own (reading the logs, editing the policy), its answer given on the loop.
     struct verb_job

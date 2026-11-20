@@ -74,6 +74,21 @@ expect "the list's rules as a gauge" "$(val 'socketley_dns_list_rules{name="rs"}
 expect "three DoT questions under transport=dot" "$(val 'socketley_dns_queries_total{name="rs",transport="dot"}')" 3
 expect "and not under tcp as well" "$(val 'socketley_dns_queries_total{name="rs",transport="tcp"}')" 0
 expect "three udp" "$(val 'socketley_dns_queries_total{name="rs",transport="udp"}')" 3
+# The histograms: every upstream exchange and every question the cache did not hold, and no hit among them.
+has "# TYPE socketley_dns_upstream_rtt_seconds histogram" "$m" "# TYPE socketley_dns_upstream_rtt_seconds histogram"
+up=$(val 'socketley_dns_upstream_queries_total{name="rs"}')
+expect "an upstream round trip timed for each question sent upstream" \
+    "$(val 'socketley_dns_upstream_rtt_seconds_count{name="rs"}')" "$up"
+expect "the slowest bucket holds them all" "$(val 'socketley_dns_upstream_rtt_seconds_bucket{name="rs",le="+Inf"}')" "$up"
+has "# TYPE socketley_dns_resolve_duration_seconds histogram" "$m" "# TYPE socketley_dns_resolve_duration_seconds histogram"
+expect "a resolution timed for each miss (www, mail), none for the hits" \
+    "$(val 'socketley_dns_resolve_duration_seconds_count{name="rs"}')" 2
+sum=$(val 'socketley_dns_resolve_duration_seconds_sum{name="rs"}')
+if awk -v s="$sum" 'BEGIN{exit !(s > 0 && s < 10)}'; then ok "and their time summed ($sum s)"; else bad "and their time summed" "'$sum'"; fi
+# Extended errors by code: the block's 15.
+has "# TYPE socketley_dns_ede_total counter" "$m" "# TYPE socketley_dns_ede_total counter"
+expect "an answer with EDE 15 (Blocked) counted under its code" "$(val 'socketley_dns_ede_total{name="rs",code="15"}')" 1
+expect "and no code it was not given" "$(grep -c 'socketley_dns_ede_total{name="rs",code="3"}' <<<"$m")" 0
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

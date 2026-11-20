@@ -60,6 +60,9 @@ function on_query(q)
     if q.name == "deny.script.lab" then return { refuse = true } end
     if q.name == "drop.script.lab" then return { drop = true } end
     if q.name == "boom.script.lab" then error("raised on purpose") end
+    if q.name == "alias.script.lab" then return { rewrite = "www.example.lab" } end
+    if q.name == "fwd.example.lab" and q.proto == "udp" then return { forward = "127.0.0.50:5353" } end
+    if q.name == "badfwd.script.lab" then return { forward = "not an address" } end
     return nil
 end
 function on_answer(q, a)
@@ -70,7 +73,7 @@ function on_answer(q, a)
 end
 LUA
 # A forwarder that takes 800 ms over each answer, for a question that keeps socketley.dns.resolve waiting.
-FAKEDNS_ADDR=127.0.0.50 python3 "$HERE/lib_fake_dns.py" 5353 800 normal x.slow.lab=198.18.7.7 >/dev/null 2>&1 &
+FAKEDNS_ADDR=127.0.0.50 python3 "$HERE/lib_fake_dns.py" 5353 800 normal x.slow.lab=198.18.7.7 fwd.example.lab=198.18.9.9 >/dev/null 2>&1 &
 FAKE=$!
 "$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --forward slow.lab=127.0.0.50:5353 --lua "$T/rs.lua" -s \
     >/dev/null 2>&1
@@ -97,6 +100,15 @@ expect "nil: the question goes on as without it" "$(q +short www.example.lab A)"
 has "a callback that raises: answered as without it" "$(q boom.script.lab A)" "status: NXDOMAIN"
 has "and said in the log" "$(grep 'on_query' "$SOCKETLEY_DLOG")" "raised on purpose"
 
+# ── on_query: rewrite and forward ───────────────────────────────────────────
+out=$(q alias.script.lab A +noall +answer)
+has "rewrite: answered as an alias of the name it gives" "$out" "CNAME	www.example.lab."
+has "with that name's answer" "$out" "198.18.0.1"
+expect "forward: asked of the forwarder it names" "$(q +short fwd.example.lab A)" "198.18.9.9"
+has "and what it said kept from everyone else: over TCP the zone's own answer" "$(q +tcp fwd.example.lab A)" "status: NXDOMAIN"
+has "a forward that is no address: as without it, said in the log" "$(q badfwd.script.lab A; grep "on_query's forward" "$SOCKETLEY_DLOG")" \
+    "not an address"
+
 # ── on_answer ───────────────────────────────────────────────────────────────
 q +short mail.example.lab A >/dev/null
 expect "on_answer sees the rcode, the source, the records" "$(q +short seen.script.lab TXT)" '"NOERROR upstream 1 198.18.0.25"'
@@ -115,6 +127,27 @@ function on_message(msg)
     if kind == "wait" then
         local recs, code = socketley.dns.resolve(name, "A")
         self.broadcast("wait " .. code .. " " .. (recs[1] and recs[1].data or "-") .. "\n")
+    elseif kind == "block" or kind == "unblock" then
+        local ok, why = socketley.dns.block("rs", name, kind == "unblock" and { remove = true } or nil)
+        self.broadcast(kind .. " " .. tostring(ok) .. " " .. tostring(why) .. "\n")
+    elseif kind == "allow" then
+        local ok, why = socketley.dns.allow("rs", name, { group = "nobody" })
+        self.broadcast("allow " .. tostring(ok) .. " " .. tostring(why) .. "\n")
+    elseif kind == "rec" then
+        local ok, why = socketley.dns.record("rs", name, "A", "192.0.2.55", { ttl = 30 })
+        self.broadcast("rec " .. tostring(ok) .. " " .. tostring(why) .. "\n")
+    elseif kind == "flush" then
+        socketley.dns.flush("rs", name, function(ok) self.broadcast("flush " .. tostring(ok) .. "\n") end)
+        self.broadcast("asked\n")
+    elseif kind == "dev" then
+        local d, why = socketley.dns.device("rs", name)
+        self.broadcast("dev " .. (d and (#d.id .. " " .. d.dot) or ("nil " .. tostring(why))) .. "\n")
+    elseif kind == "dtop" then
+        local t = socketley.dns.top("rs", { count = 2 })
+        self.broadcast("dtop " .. #t .. " " .. (t[1] and (t[1].name .. " " .. t[1].count) or "-") .. "\n")
+    elseif kind == "other" then
+        local ok, why = socketley.dns.block(name, "x.lab")
+        self.broadcast("other " .. tostring(ok) .. " " .. tostring(why) .. "\n")
     elseif kind == "mx" then
         socketley.dns.resolve(name, "MX", function(recs, code)
             self.broadcast("mx " .. code .. " " .. (recs[1] and recs[1].data or "-") .. "\n")
@@ -132,7 +165,7 @@ out = []
 for m in sys.argv[1:]:
     s.sendall((m + "\n").encode())
 buf, end = b"", time.time() + 8
-want = len(sys.argv) - 1 + sum(1 for m in sys.argv[1:] if m.startswith("mx "))
+want = len(sys.argv) - 1 + sum(1 for m in sys.argv[1:] if m.startswith("mx ") or m.startswith("flush "))
 while buf.count(b"\n") < want and time.time() < end:
     try:
         d = s.recv(4096)
@@ -150,6 +183,21 @@ expect "what it asks goes through the resolver's on_query" "$(ask 'wait canary.e
 expect "with a function: returns at once, the function given the answer" "$(ask 'mx example.lab')" \
     "asked | mx NOERROR 10 mail.example.lab."
 expect "at the script's top level: answered there and then" "$(ask top)" "top NOERROR 2001:db8::1"
+# ── socketley.dns's verbs against the resolver, from the server's script ────
+expect "block: true" "$(ask 'block host1.example.lab')" "block true nil"
+expect "and the name blocked" "$(q +short host1.example.lab A)" "0.0.0.0"
+expect "block with remove=true" "$(ask 'unblock host1.example.lab')" "unblock true nil"
+expect "and answered again" "$(q +short host1.example.lab A)" "198.18.0.77"
+has "a group there is not: nil and why" "$(ask 'allow host1.example.lab')" "allow nil no group is called 'nobody'"
+expect "record: true" "$(ask 'rec own.home.arpa')" "rec true nil"
+expect "and answered" "$(q +short own.home.arpa A)" "192.0.2.55"
+q +short host2.example.lab A >/dev/null
+expect "flush with a callback" "$(ask 'flush host2.example.lab')" "asked | flush true"
+expect "device: its id and DoT name" "$(ask 'dev tablet' | awk '{print $1, $2}')" "dev 26"
+has "top: the names asked most" "$(ask 'dtop x')" "dtop 2 "
+has "a dns runtime that resolves nothing: nil and why" "$(ask 'other labex')" "other nil labex resolves for nobody"
+has "one there is not" "$(ask 'other nosuch')" "other nil "
+
 # One client's on_message waits 800 ms on a slow name; another's is answered meanwhile, the server not held by it.
 out=$(python3 - <<'PY'
 import socket, time

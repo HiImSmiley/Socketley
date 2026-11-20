@@ -11,6 +11,7 @@
 #include "lua_lane.h"
 #include "lua_suspend.h"
 #include "../dns/wire.h"
+#include "../ipc/worker_protocol.h"
 #include "../net/dns_client.h"
 #include "../runtime/runtime_instance.h"
 
@@ -224,6 +225,221 @@ int lua_dns_client::resolve(lua_State* L)
     m_lane->submit([out, name, type] { *out = ask(name, type, deadline_ms); },
                    [sp, id, seq, out] { sp->settle_with(id, [&](lua_State* th) { return push_answer(th, *out); }, seq); });
     return lua_yield(L, 0);
+}
+
+// ─── a resolver's verbs from another runtime ────────────────────────────────
+
+namespace
+{
+
+enum verb_tag : int { v_block, v_allow, v_record, v_flush, v_device, v_top };
+
+constexpr const char* verb_usage[] = {
+    "usage: socketley.dns.block(runtime, name [, {for=, group=, remove=}] [, callback])",
+    "usage: socketley.dns.allow(runtime, name [, {for=, group=, remove=}] [, callback])",
+    "usage: socketley.dns.record(runtime, name, type, value [, {ttl=, clients=}] [, callback])",
+    "usage: socketley.dns.flush(runtime [, name] [, callback])",
+    "usage: socketley.dns.device(runtime, name [, {group=}] [, callback])",
+    "usage: socketley.dns.top(runtime [, {blocked=, clients=, count=}] [, callback])"};
+
+// The string or number of option `name` of the table at `t`, false for one of another type.
+bool opt_text(lua_State* L, int t, const char* name, std::string& out)
+{
+    if (t == 0)
+        return true;
+    lua_getfield(L, t, name);
+    const int type = lua_type(L, -1);
+    const bool ok = type == LUA_TNIL || type == LUA_TSTRING || type == LUA_TNUMBER;
+    if (type == LUA_TSTRING || type == LUA_TNUMBER)
+    {
+        size_t n = 0;
+        const char* p = lua_tolstring(L, -1, &n);
+        out.assign(p, n);
+    }
+    lua_pop(L, 1);
+    return ok && out.find('\0') == std::string::npos;
+}
+
+bool opt_flag(lua_State* L, int t, const char* name)
+{
+    if (t == 0)
+        return false;
+    lua_getfield(L, t, name);
+    const bool on = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return on;
+}
+
+}   // namespace
+
+lua_dns_verbs::lua_dns_verbs(lua_context& ctx, runtime_instance& owner)
+    : lua_request_client(ctx, owner, "socketley.dns", "dns")
+{
+}
+
+void lua_dns_verbs::install(sol::state& lua, sol::table& sk)
+{
+    static constexpr function fns[] = {{"block", v_block},   {"allow", v_allow},   {"record", v_record},
+                                       {"flush", v_flush},   {"device", v_device}, {"top", v_top}};
+    install_table(lua, sk, "dns", fns);
+}
+
+lua_dns_verbs::mode lua_dns_verbs::begin(lua_State* L, int tag)
+{
+    const int nargs = lua_gettop(L);
+    const bool has_cb = nargs >= 1 && lua_type(L, nargs) == LUA_TFUNCTION;
+    int logical = has_cb ? nargs - 1 : nargs;
+    // A nil where the options go is no options, as `cond and {...} or nil` gives.
+    while (logical > 1 && lua_isnil(L, logical))
+        --logical;
+    const char* usage = verb_usage[tag];
+    if (logical < 1 || lua_type(L, 1) != LUA_TSTRING)
+        return refuse(usage);
+    const std::string target = lua_tostring(L, 1);
+    // The words a string argument at `i` adds, false for an argument of another type.
+    std::vector<std::string> words;
+    const auto word = [&](int i) {
+        if (i > logical || lua_type(L, i) != LUA_TSTRING)
+            return false;
+        size_t n = 0;
+        const char* p = lua_tolstring(L, i, &n);
+        words.emplace_back(p, n);
+        return words.back().find('\0') == std::string::npos && !words.back().empty();
+    };
+    const auto options_at = [&](int i) { return i <= logical && lua_type(L, i) == LUA_TTABLE ? i : 0; };
+    switch (tag)
+    {
+        case v_block:
+        case v_allow:
+        {
+            const int o = options_at(3);
+            if (logical > (o ? 3 : 2))
+                return refuse(usage);
+            std::string name, dur, group;
+            words.emplace_back(tag == v_block ? "block" : "allow");
+            if (!word(2) || !opt_text(L, o, "for", dur) || !opt_text(L, o, "group", group))
+                return refuse(usage);
+            name = words.back();
+            words.pop_back();
+            if (opt_flag(L, o, "remove"))
+                words.emplace_back("--remove");
+            words.push_back(name);
+            if (!dur.empty())
+                words.insert(words.end(), {"--for", dur});
+            if (!group.empty())
+                words.insert(words.end(), {"--group", group});
+            break;
+        }
+        case v_record:
+        {
+            const int o = options_at(5);
+            if (logical > (o ? 5 : 4))
+                return refuse(usage);
+            words = {"record", "add"};
+            std::string ttl, clients;
+            if (!word(2) || !word(3) || !word(4) || !opt_text(L, o, "ttl", ttl) || !opt_text(L, o, "clients", clients))
+                return refuse(usage);
+            if (!ttl.empty())
+                words.insert(words.end(), {"--ttl", ttl});
+            if (!clients.empty())
+                words.insert(words.end(), {"--clients", clients});
+            break;
+        }
+        case v_flush:
+            words = {"flush"};
+            if (logical > 2 || (logical == 2 && !word(2)))
+                return refuse(usage);
+            break;
+        case v_device:
+        {
+            const int o = options_at(3);
+            words = {"device", "add"};
+            std::string group;
+            if (logical > (o ? 3 : 2) || !word(2) || !opt_text(L, o, "group", group))
+                return refuse(usage);
+            if (!group.empty())
+                words.insert(words.end(), {"--group", group});
+            break;
+        }
+        default:
+        {
+            const int o = options_at(2);
+            words = {"top"};
+            std::string count;
+            if (logical > (o ? 2 : 1) || !opt_text(L, o, "count", count))
+                return refuse(usage);
+            if (opt_flag(L, o, "blocked"))
+                words.emplace_back("--blocked");
+            if (opt_flag(L, o, "clients"))
+                words.emplace_back("--clients");
+            if (!count.empty())
+                words.insert(words.end(), {"--count", count});
+            break;
+        }
+    }
+    worker_proto::verb_call call;
+    call.words = std::move(words);
+    return send(L, tag, target, worker_proto::encode_verb(call));
+}
+
+int lua_dns_verbs::push_values(lua_State* L, int tag, request_status st, std::string_view reply)
+{
+    if (st != request_status::ok)
+    {
+        lua_pushnil(L);
+        lua_pushstring(L, st == request_status::no_target ? "no runtime of that name answers socketley.dns"
+                                                         : request_status_text(st));
+        return 2;
+    }
+    if (reply.starts_with("error"))
+    {
+        reply.remove_prefix(reply.starts_with("error: ") ? 7 : 5);
+        // The usage line the CLI is given after a refusal is the CLI's.
+        reply = reply.substr(0, reply.find('\n'));
+        lua_pushnil(L);
+        lua_pushlstring(L, reply.data(), reply.size());
+        return 2;
+    }
+    // Lines of `key<TAB>value`, the key the first word.
+    const auto lines = [&](auto&& each) {
+        for (std::string_view rest = reply; !rest.empty();)
+        {
+            const size_t nl = rest.find('\n');
+            const std::string_view l = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+            const size_t tab = l.find('\t');
+            if (tab != std::string_view::npos)
+                each(l.substr(0, tab), l.substr(tab + 1));
+        }
+    };
+    if (tag == v_device)
+    {
+        lua_createtable(L, 0, 3);
+        lines([&](std::string_view k, std::string_view v) {
+            const char* key = k == "id" ? "id" : k == "DoT" ? "dot" : k == "DoH" ? "doh" : nullptr;
+            if (!key)
+                return;
+            lua_pushlstring(L, v.data(), v.size());
+            lua_setfield(L, -2, key);
+        });
+        return 1;
+    }
+    if (tag == v_top)
+    {
+        lua_newtable(L);
+        int i = 0;
+        lines([&](std::string_view count, std::string_view name) {
+            lua_createtable(L, 0, 2);
+            lua_pushlstring(L, name.data(), name.size());
+            lua_setfield(L, -2, "name");
+            lua_pushnumber(L, static_cast<lua_Number>(std::strtoull(std::string(count).c_str(), nullptr, 10)));
+            lua_setfield(L, -2, "count");
+            lua_rawseti(L, -2, ++i);
+        });
+        return 1;
+    }
+    lua_pushboolean(L, 1);
+    return 1;
 }
 
 #endif // SOCKETLEY_NO_LUA
