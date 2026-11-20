@@ -73,13 +73,15 @@ TEST_CASE("byte-range locks: exclusive over any, shared over another's exclusive
     // All or none.
     CHECK(t.lock(2, {{100, 1, true}, {5, 1, true}}, key) == fs_err::lock_conflict);
     CHECK(t.lock(1, {{100, 1, true}}, key) == fs_err::ok);
-    // A lock of no length meets one it lies strictly inside, and nothing at its edge.
+    // MS-FSA 2.1.4.10: a range of no length at X meets a lock holding bytes X - 1 and X, none past its end, and
+    // {0, 0} meets nothing.
     CHECK(t.lock(2, {{5, 0, true}}, key) == fs_err::lock_conflict);
     CHECK(t.lock(2, {{0, 0, true}}, key) == fs_err::ok);
+    CHECK(t.lock(2, {{30, 0, true}}, key) == fs_err::ok);
     CHECK(t.lock(99, {{0, 1, true}}, key) == fs_err::stale);
 
     const auto& held = t.ranges_of("b/k");
-    CHECK(held.size() == 5);
+    CHECK(held.size() == 6);
     // Reads: another's exclusive lock alone; writes: any lock but the writer's own exclusive one.
     CHECK(range_blocked(held, 2, 0, 1, false));
     CHECK_FALSE(range_blocked(held, 1, 0, 1, false));
@@ -87,6 +89,10 @@ TEST_CASE("byte-range locks: exclusive over any, shared over another's exclusive
     CHECK(range_blocked(held, 1, 0, 1, true));
     CHECK_FALSE(range_blocked(held, 2, 20, 5, true));
     CHECK_FALSE(range_blocked(held, 2, 0, 0, true));
+    CHECK_FALSE(range_blocked(held, 2, 5, 0, false));
+    // Another's lock of no length at 30 blocks an access holding bytes 29 and 30, not one of byte 30 alone.
+    CHECK(range_blocked(held, 1, 29, 2, false));
+    CHECK_FALSE(range_blocked(held, 1, 30, 1, false));
 
     // Unlocks name a range as it was locked; the ones before a refused one are given up.
     CHECK(t.unlock(1, {{100, 1, false}, {0, 3, false}}, key) == fs_err::not_locked);
@@ -100,7 +106,7 @@ TEST_CASE("byte-range locks: exclusive over any, shared over another's exclusive
     CHECK_FALSE(decode_ranges(encode_ranges("b/k", t.ranges_of("b/k")) + "x", k2, back));
     // A rename takes the open's locks along; the release of an open gives up every one of its locks.
     CHECK(t.rename(2, "b/new") == std::vector<std::string>{"b/k", "b/new"});
-    CHECK(t.ranges_of("b/new").size() == 3);
+    CHECK(t.ranges_of("b/new").size() == 4);
     CHECK(t.release(1) == std::vector<std::string>{"b/k"});
     CHECK(t.ranges_of("b/k").empty());
     CHECK(t.drop_shard(0, 1) == std::vector<std::string>{"b/new"});

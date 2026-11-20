@@ -21,8 +21,8 @@ inline constexpr uint32_t use_read = 1, use_write = 2, use_delete = 4, use_all =
 // The uses an SMB DesiredAccess asks for, `writable` saying what MAXIMUM_ALLOWED comes to.
 uint32_t uses_of_access(uint32_t desired_access, bool writable);
 
-// A byte-range lock an open holds, mandatory against every other open's reads and writes; a lock of no length
-// covers nothing.
+// A byte-range lock an open holds, mandatory against every other open's reads and writes; one of no length at X
+// meets a range holding bytes X - 1 and X, and {0, 0} meets nothing (MS-FSA 2.1.4.10).
 struct range_lock
 {
     uint64_t id{0};
@@ -39,7 +39,7 @@ struct range_req
 };
 
 // Whether a read (or a write) of `len` bytes at `off` by open `id` meets one of `held`: a read another open's
-// exclusive lock, a write any lock but the writer's own exclusive one.
+// exclusive lock, a write any lock but the writer's own exclusive one (MS-FSA 2.1.4.10).
 bool range_blocked(const std::vector<range_lock>& held, uint64_t id, uint64_t off, uint64_t len, bool write);
 
 // A key's locks as shard 0 tells every shard of them, and read back; false for bytes that are no such message.

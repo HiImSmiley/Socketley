@@ -18,20 +18,26 @@ constexpr uint32_t read_data = 0x00000001, write_data = 0x00000002, append_data 
 constexpr uint32_t max_ranges = 1u << 16;
 constexpr size_t max_key = 4096;
 
-uint64_t end_of(uint64_t off, uint64_t len)
+// The last byte of a range as MS-FSA 2.1.4.10 counts it, offset + length - 1 (the byte before it for a range of no
+// length), held at the end of the 64-bit space by a range an I/O would carry past it.
+uint64_t last_of(uint64_t off, uint64_t len)
 {
-    return off + len < off ? ~uint64_t{0} : off + len;
+    if (len == 0)
+        return off - 1;
+    return off + (len - 1) < off ? ~uint64_t{0} : off + (len - 1);
 }
 
-// As Samba's brl_overlap has it: two ranges meet where they share a byte, a lock of no length strictly inside
-// another meets it, and the same range always meets itself.
+// MS-FSA 2.1.4.10: the range {0, 0} meets no lock, and two ranges meet when each begins at or before the other's
+// last byte.
 bool overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
 {
-    if (alen != 0 && a == b && alen == blen)
-        return true;
-    return !(a >= end_of(b, blen) || b >= end_of(a, alen));
+    if ((a == 0 && alen == 0) || (b == 0 && blen == 0))
+        return false;
+    return a <= last_of(b, blen) && last_of(a, alen) >= b;
 }
 
+// MS-FSA 2.1.4.10 with lock intent: another open's exclusive lock refuses every lock, an exclusive one refuses even
+// its own open's exclusive request, and a shared one refuses any exclusive request.
 bool refuses(const range_lock& held, uint64_t id, const range_req& want)
 {
     if (!overlap(want.off, want.len, held.off, held.len))
@@ -45,11 +51,13 @@ const std::vector<range_lock> no_ranges;
 
 bool range_blocked(const std::vector<range_lock>& held, uint64_t id, uint64_t off, uint64_t len, bool write)
 {
+    // MS-FSA 2.1.4.10 without lock intent: exclusive locks block all access of other opens, shared ones every write;
+    // a read or a write of no bytes completes before locks are looked at (MS-FSA 2.1.5.2, 2.1.5.3).
     if (len == 0)
         return false;
     for (const range_lock& l : held)
     {
-        if (l.len == 0 || !overlap(off, len, l.off, l.len))
+        if (!overlap(off, len, l.off, l.len))
             continue;
         if (write ? !(l.exclusive && l.id == id) : (l.exclusive && l.id != id))
             return true;
