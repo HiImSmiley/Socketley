@@ -313,7 +313,8 @@ void group_coordinator::consumer_remove(group& g, const std::string& id)
 
 consumer_answer group_coordinator::consumer_heartbeat(int64_t now_ms, const consumer_beat& b,
                                                       const std::map<std::string, topic_meta>& topics,
-                                                      const std::function<bool(std::string_view)>& may_describe)
+                                                      const std::function<bool(std::string_view)>& may_describe,
+                                                      uint64_t topics_generation)
 {
     consumer_answer out;
     const auto refuse = [&](int16_t e, std::string why) {
@@ -400,10 +401,29 @@ consumer_answer group_coordinator::consumer_heartbeat(int64_t now_ms, const cons
             else
                 refused += (refused.empty() ? "" : ", ") + name;
         }
-    if (pattern)
+    // The regex is matched against the topics when it or they changed, not at every beat, and within a budget.
+    static const std::string no_text;
+    const std::string& pattern_text = b.regex ? *b.regex : known ? known->regex_text : no_text;
+    std::set<std::string> matched;
+    if (pattern && known && topics_generation && known->regex_matched_of == topics_generation &&
+        known->regex_matched_for == pattern_text)
+        matched = known->regex_matched;
+    else if (pattern)
+    {
+        uint64_t bytes = 0;
         for (const auto& [name, t] : topics)
-            if (!t.internal && pattern->matches(name) && may_describe(name))
-                resolved.insert(name);
+            bytes += name.size() + 1;
+        if (pattern->program_size() * bytes > regex_budget)
+            return refuse(err::invalid_regular_expression,
+                          "SubscribedTopicRegex costs more than " + std::to_string(regex_budget) +
+                              " (its program's size times the topics' names' bytes) to match; make it simpler");
+        for (const auto& [name, t] : topics)
+            if (!t.internal && pattern->matches(name))
+                matched.insert(name);
+    }
+    for (const auto& name : matched)
+        if (may_describe(name))
+            resolved.insert(name);
     if (!refused.empty())
         return refuse(err::topic_authorization_failed, "Topics " + refused + " are not authorized for this member.");
 
@@ -532,6 +552,9 @@ consumer_answer group_coordinator::consumer_heartbeat(int64_t now_ms, const cons
         m.assignor = *b.assignor;
         changed = true;
     }
+    m.regex_matched = std::move(matched);
+    m.regex_matched_of = topics_generation;
+    m.regex_matched_for = pattern_text;
     if (resolved != m.resolved)
     {
         m.resolved = std::move(resolved);

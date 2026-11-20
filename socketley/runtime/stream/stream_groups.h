@@ -112,6 +112,10 @@ struct consumer_member
     std::string assignor;
     // The topics its names and its regex reach now, those it may describe.
     std::set<std::string> resolved;
+    // What its regex matched, of which topic set and for which pattern: matched again only when either changes.
+    std::set<std::string> regex_matched;
+    uint64_t regex_matched_of{0};
+    std::string regex_matched_for;
     // What it holds, what it is to give up, and what it was last told it holds.
     tp_set assigned, revoking, sent;
     bool told{false};
@@ -202,9 +206,13 @@ public:
 
     void join(int64_t now_ms, const join_request& r, join_cb cb);
     // A KIP-848 heartbeat against the topics as they are, `may_describe` saying which a member may subscribe to.
+    // `topics_generation` names the topic set, so a regex is matched only when it or the set changed (0: every time).
     consumer_answer consumer_heartbeat(int64_t now_ms, const consumer_beat& b,
                                        const std::map<std::string, topic_meta>& topics,
-                                       const std::function<bool(std::string_view)>& may_describe);
+                                       const std::function<bool(std::string_view)>& may_describe,
+                                       uint64_t topics_generation = 0);
+    // What a regex may cost to match against the topics: its program's size times their names' bytes.
+    static constexpr uint64_t regex_budget = 100'000'000;
     void sync(int64_t now_ms, std::string_view group_id, int32_t generation, std::string_view member_id,
               std::string_view protocol_type, std::string_view protocol_name,
               const std::vector<std::pair<std::string, std::string>>& assignments, sync_cb cb);

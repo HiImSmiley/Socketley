@@ -701,6 +701,13 @@ TEST_CASE("the topics file keeps names, ids, owners and settings, escaped, acros
     CHECK(r->owners == t.owners);
     CHECK(r->configs == t.configs);
     CHECK(back.find(t.id) == r);
+    // A store loaded afresh and moved over the live one, as a shard does when another made a topic, never carries a
+    // generation the live one had: a member's regex is matched again against the new set (R12-S15).
+    const uint64_t before = back.generation();
+    st::topic_store fresh;
+    REQUIRE(fresh.load(dir + "/topics", why));
+    back = std::move(fresh);
+    CHECK(back.generation() > before);
     std::filesystem::remove_all(dir);
 
     CHECK(st::topic_store::name_refusal("a/b") != "");

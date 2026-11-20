@@ -21106,7 +21106,10 @@ leader assigning) or KIP-848's, which librdkafka 2.4 and later speak with
 and the Java client with
 .BR group.protocol=consumer :
 the coordinator resolves each member's topics, a regex among them (RE2's
-syntax, matched against the whole name, never an internal topic), and assigns
+syntax, matched against the whole name, never an internal topic, and again only
+when the regex or the set of topics changed; one whose program's size times the
+topics' names' bytes passes 100 million is refused INVALID_REGULAR_EXPRESSION),
+and assigns
 the partitions itself with
 .B uniform
 (the default: the members' counts differ by at most one, each partition kept by

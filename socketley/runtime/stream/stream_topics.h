@@ -2,6 +2,7 @@
 // What a stream knows of its topics, shared by every shard: each topic's id, its partitions and the shard that leads
 // each, and the settings given it, kept in <state>/stream/<name>/meta/topics, which shard 0 writes and the others
 // read again when it tells them it changed.
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -81,8 +82,26 @@ public:
     const topic_meta* find(const socketley::kafka::uuid& id) const;
     topic_meta* find_mut(std::string_view name);
     const std::map<std::string, topic_meta>& all() const { return m_topics; }
-    void put(topic_meta t) { std::string n = t.name; m_topics[n] = std::move(t); }
-    bool erase(std::string_view name) { return m_topics.erase(std::string(name)) > 0; }
+    void put(topic_meta t)
+    {
+        std::string n = t.name;
+        m_topics[n] = std::move(t);
+        m_generation = next_generation();
+    }
+    bool erase(std::string_view name)
+    {
+        m_generation = next_generation();
+        return m_topics.erase(std::string(name)) > 0;
+    }
+    // Moves whenever the set of topics may have changed, so what was resolved against them is resolved again. Drawn
+    // from one count for the process, so a store loaded afresh and moved in (topics_changed) never repeats a value
+    // an earlier set had.
+    uint64_t generation() const { return m_generation; }
+    static uint64_t next_generation()
+    {
+        static std::atomic<uint64_t> count{0};
+        return count.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
 
     // Why `name` is no topic name Kafka takes, empty when it is.
     static std::string name_refusal(std::string_view name);
@@ -94,6 +113,7 @@ public:
 private:
     std::string m_path;
     std::map<std::string, topic_meta> m_topics;
+    uint64_t m_generation{next_generation()};
 };
 
 // The record Kafka keeps a committed offset in (__consumer_offsets key v1, value v3), so the file reads as Kafka's.

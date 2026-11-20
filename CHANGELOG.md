@@ -440,6 +440,9 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   auto-creation, `--web`) nor writes one; the operator makes them with `topic create`.
 - A Produce request's compressed batches open to at most 256 times the bytes of records it sent (at least 1 MiB, at
   most 64 MiB) together; past that the partition's data is refused with CORRUPT_MESSAGE.
+- A KIP-848 member's `SubscribedTopicRegex` is matched against the topics when it or they change, not at every
+  heartbeat, and refused with INVALID_REGULAR_EXPRESSION when matching it would cost more than 100,000,000 (its
+  program's size times the bytes of the topics' names).
 
 A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.

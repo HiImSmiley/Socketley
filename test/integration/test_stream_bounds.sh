@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
 # What a client's request may cost the shard's loop: a Produce request's compressed batches open to at most 256 times the
-# bytes of records it sent, at least 1 MiB and at most 64 MiB, together (R12-S8).
+# bytes of records it sent, at least 1 MiB and at most 64 MiB, together (R12-S8); a KIP-848 regex is matched within a
+# budget of its program's size times the topics' names, and not again at every heartbeat (R12-S15).
 #
 # What each part would catch:
 #   * a few KiB of gzip opening to megabytes on the loop, or a request of many batches opening past 64 MiB together
 #   * a batch of data that compresses well (padded records, about 60x) refused, as a cap on each batch's ratio would
+#   * a regex near the program cap matched against thousands of long topic names at a heartbeat
+#   * a cheap regex refused, or not matched
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -50,6 +53,23 @@ check("a batch opening to about 60 times its size is taken", e == 0, e)
 blobs = b"".join(k.batch([(None, ratio(15 << 20, 16 * 1024), [])], codec=1) for _ in range(5))
 _, e, _ = k.produce(c, "big", 0, blobs, v=7)
 check("a request whose batches open past 64 MiB together is refused", e == 2, e)
+# R12-S15: 2000 topics of 200-byte names, and a regex of a few hundred instructions.
+names = ["t%04d-" % i + "x" * 194 for i in range(2000)]
+for i in range(0, len(names), 100):
+    w = k.W(False); w.i32(len(names[i:i + 100]))
+    for n in names[i:i + 100]:
+        w.string(n).i32(1).i16(1).i32(0).i32(0)
+    w.i32(10000); w.i8(0)
+    c.call(19, 4, w.b)
+err, msg, mid, ep, _, _ = k.consumer_heartbeat(c, "g-heavy", "heavy-1", 0, regex="(ab|cd){150}.*", owned=[])
+check("a regex costing more than the budget against the topics is refused", err == 128, (err, msg))
+start = time.time()
+err, msg, mid, ep, _, _ = k.consumer_heartbeat(c, "g-light", "light-1", 0, regex="t000[0-4]-.*", owned=[])
+check("a cheap regex is taken", err == 0, (err, msg))
+for _ in range(200):
+    err, msg, mid, ep, _, a = k.consumer_heartbeat(c, "g-light", mid, ep)
+check("two hundred heartbeats of a member with a regex, the topics unchanged, take under a second",
+      err == 0 and time.time() - start < 1.0, (err, time.time() - start))
 PY
 )
 

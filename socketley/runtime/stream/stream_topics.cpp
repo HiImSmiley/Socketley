@@ -297,6 +297,7 @@ bool topic_store::load(const std::string& path, std::string& why)
 {
     m_path = path;
     m_topics.clear();
+    m_generation = next_generation();
     std::string text;
     if (!socketley::read_file(path, text))
     {

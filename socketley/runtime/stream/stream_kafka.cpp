@@ -2424,7 +2424,7 @@ bool stream_run::consumer_group_heartbeat(const std::shared_ptr<kconn>& c, int16
         }
         a = m_groups.consumer_heartbeat(now_ms(), b, m_topics.all(), [&](std::string_view topic) {
             return may(*c, acl_op::describe, acl_resource::topic, topic);
-        });
+        }, m_topics.generation());
     }
     k::ConsumerGroupHeartbeatResponse resp;
     resp.error_code = a.error;
