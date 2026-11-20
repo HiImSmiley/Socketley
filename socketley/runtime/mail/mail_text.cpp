@@ -15,7 +15,8 @@ namespace socketley::mail
 namespace
 {
 
-// The ranges of `msg` that are searched as written: all of it but the bodies of parts that are not text.
+// The ranges of `msg` that are searched as written: all of it but the bodies of parts that are not text or are
+// attachments.
 std::vector<std::pair<size_t, size_t>> written_ranges(std::string_view msg, const mime::part* root)
 {
     std::vector<std::pair<size_t, size_t>> skip;
@@ -24,7 +25,7 @@ std::vector<std::pair<size_t, size_t>> written_ranges(std::string_view msg, cons
             return;
         for (const auto& c : p.children)
             self(self, c, depth + 1);
-        if (p.children.empty() && p.type != "text" && !p.multipart() && !p.message() &&
+        if (p.children.empty() && (p.type != "text" || mime::is_attachment(p)) && !p.multipart() && !p.message() &&
             p.body_off + p.body_len <= msg.size())
             skip.emplace_back(p.body_off, p.body_off + p.body_len);
     };
@@ -44,7 +45,7 @@ std::vector<std::pair<size_t, size_t>> written_ranges(std::string_view msg, cons
     return out;
 }
 
-// Each text part's text with its transfer encoding and charset undone, given to `take`.
+// Each text part's text that is no attachment, its transfer encoding and charset undone, given to `take`.
 template <typename F>
 void decoded_texts(std::string_view msg, const mime::part& p, F&& take, int depth = 0)
 {
@@ -52,7 +53,7 @@ void decoded_texts(std::string_view msg, const mime::part& p, F&& take, int dept
         return;
     for (const auto& c : p.children)
         decoded_texts(msg, c, take, depth + 1);
-    if (!p.children.empty() || p.type != "text" || p.body_off + p.body_len > msg.size())
+    if (!p.children.empty() || p.type != "text" || mime::is_attachment(p) || p.body_off + p.body_len > msg.size())
         return;
     std::string charset;
     for (const auto& [k, v] : p.params)
@@ -212,7 +213,7 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
             return;
         for (const auto& c : p.children)
             self(self, c, depth + 1);
-        if (!p.children.empty() || p.type != "text" || p.body_off + p.body_len > msg.size())
+        if (!p.children.empty() || p.type != "text" || mime::is_attachment(p) || p.body_off + p.body_len > msg.size())
             return;
         std::string charset;
         for (const auto& [k, v] : p.params)

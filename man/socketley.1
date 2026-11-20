@@ -18839,6 +18839,8 @@ last looked.
 .PP
 SEARCH, SORT and THREAD, like JMAP's text, body and header filters, read a
 message's header and its text parts, but not its attachments.
+A part sent as Content\-Disposition: attachment is one, whatever its type, a
+text/csv or text/calendar file among them.
 They read the header both as written and with its encoded words decoded.
 They read the text parts both as written and with their transfer encoding and
 charset undone.

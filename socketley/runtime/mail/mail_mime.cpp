@@ -1277,10 +1277,15 @@ const part* first_of(const part& p, std::string_view subtype, int depth)
                 return got;
         return nullptr;
     }
-    return p.type == "text" && p.subtype == subtype && p.disposition != "attachment" ? &p : nullptr;
+    return p.type == "text" && p.subtype == subtype && !is_attachment(p) ? &p : nullptr;
 }
 
 }   // namespace
+
+bool is_attachment(const part& p)
+{
+    return p.disposition == "attachment";
+}
 
 const part* preview_part(const part& root)
 {

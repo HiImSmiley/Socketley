@@ -213,6 +213,10 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Fixed
 
+- IMAP SEARCH and JMAP's text and body filters found a word that only an attachment of text held, a
+  `text/csv` or `text/calendar` file sent as `Content-Disposition: attachment`, though the manual says they read no
+  attachment; the preview already passed them over. Search, the trigram filters and the spam filter now take one
+  decision for what is an attachment.
 - An HTTP/3 client that let the server open fewer streams than the server let it open aborted the worker of the
   storage runtime or entrance it spoke to (an assertion in nghttp3), taking down what else that worker served until it
   was started again; any client could do it. The server now hears only of the client's own limit.

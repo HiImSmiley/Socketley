@@ -7,7 +7,8 @@
 #
 #   * a search that a filter answers differently from one that reads every message, NOT and OR included
 #   * a word split by a quoted-printable soft break, or in a base64 text part, not found
-#   * what only an attachment holds found as if it were text, decoded or as written
+#   * what only an attachment holds found as if it were text, decoded or as written, a text/csv attachment too
+#   * a text part that is no attachment, a text/csv one among them, not found
 #   * no filter file kept for the next search, or one a restart or a damaged record makes a search answer wrongly
 #   * the kept filters not found by the messages they are for after a restart, so a search reads every message again
 #   * a message delivered or APPENDed without its filter, so the first search reads it to make one
@@ -65,12 +66,18 @@ send("latin", sys.argv[2] + "\r\n", "Content-Type: text/plain; charset=iso-8859-
 send("attached", "--b\r\nContent-Type: text/plain\r\n\r\nsee the file\r\n--b\r\nContent-Type: application/octet-stream\r\n"
      "Content-Transfer-Encoding: base64\r\n\r\nc2VjcmV0aW5zaWRldGhlYXR0YWNobWVudA==\r\n--b--\r\n",
      "Content-Type: multipart/mixed; boundary=b\r\n")
+send("csvattached", "--b\r\nContent-Type: text/plain\r\n\r\nthe figures are attached\r\n--b\r\nContent-Type: text/csv\r\n"
+     "Content-Disposition: attachment; filename=ledger.csv\r\n\r\nquarter,quarterlyledger\r\n1,2\r\n--b--\r\n",
+     "Content-Type: multipart/mixed; boundary=b\r\n")
+send("csvinline", "--b\r\nContent-Type: text/plain\r\n\r\nthe figures are below\r\n--b\r\nContent-Type: text/csv\r\n"
+     "Content-Disposition: inline\r\n\r\nquarter,inlineledger\r\n1,2\r\n--b--\r\n",
+     "Content-Type: multipart/mixed; boundary=b\r\n")
 send("plain", "a needle in a haystack\r\n")
 for i in range(40):
     s.sendmail("dave@else.test", ["alice@example.test"],
         "From: dave@else.test\r\nTo: alice@example.test\r\nSubject: filler %d\r\n\r\nnothing much in number %d\r\n" % (i, i))
 PY
-for _ in $(seq 1 100); do [ "$(curl -s "http://127.0.0.1:$PS/mail?list-type=2&prefix=alice/INBOX/" | grep -c '<Key>')" -ge 44 ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do [ "$(curl -s "http://127.0.0.1:$PS/mail?list-type=2&prefix=alice/INBOX/" | grep -c '<Key>')" -ge 46 ] && break; sleep 0.1; done
 
 cat > "$T/search.py" <<'PY'
 import base64, http.client, imaplib, json, sys
@@ -89,9 +96,12 @@ say("BODY finds a word a soft break splits", subjects("BODY", "extraordinarily")
 say("BODY finds a word in a base64 Latin-1 part", subjects("BODY", "zebrafish") == ["latin"], subjects("BODY", "zebrafish"))
 say("TEXT does not find what only an attachment holds", subjects("TEXT", "secretinside") == [], subjects("TEXT", "secretinside"))
 say("TEXT does not find an attachment's base64 as written", subjects("TEXT", "c2VjcmV0aW5z") == [], subjects("TEXT", "c2VjcmV0aW5z"))
+say("TEXT does not find what only a text/csv attachment holds", subjects("TEXT", "quarterlyledger") == [], subjects("TEXT", "quarterlyledger"))
+say("BODY does not find what only a text/csv attachment holds", subjects("BODY", "quarterlyledger") == [], subjects("BODY", "quarterlyledger"))
+say("TEXT finds an inline text/csv part", subjects("TEXT", "inlineledger") == ["csvinline"], subjects("TEXT", "inlineledger"))
 say("BODY finds plain text", subjects("BODY", "haystack") == ["plain"], subjects("BODY", "haystack"))
-say("TEXT finds a header's text", len(subjects("TEXT", "carol@else")) == 4, subjects("TEXT", "carol@else"))
-say("NOT BODY leaves the rest", len(subjects("NOT", "BODY", "zebrafish")) == 43, len(subjects("NOT", "BODY", "zebrafish")))
+say("TEXT finds a header's text", len(subjects("TEXT", "carol@else")) == 6, subjects("TEXT", "carol@else"))
+say("NOT BODY leaves the rest", len(subjects("NOT", "BODY", "zebrafish")) == 45, len(subjects("NOT", "BODY", "zebrafish")))
 say("OR finds either", subjects("OR", "BODY", "zebrafish", "BODY", "haystack") == ["latin", "plain"],
     subjects("OR", "BODY", "zebrafish", "BODY", "haystack"))
 say("a word nowhere is found nowhere", subjects("BODY", "xylophonic") == [], subjects("BODY", "xylophonic"))
@@ -111,7 +121,9 @@ def jsubjects(flt):
 say("JMAP text finds a word a soft break splits", jsubjects({"text": "extraordinarily"}) == ["quoted"], jsubjects({"text": "extraordinarily"}))
 say("JMAP body finds a word in a base64 Latin-1 part", jsubjects({"body": "zebrafish"}) == ["latin"], jsubjects({"body": "zebrafish"}))
 say("JMAP text does not find what only an attachment holds", jsubjects({"text": "secretinside"}) == [], jsubjects({"text": "secretinside"}))
-say("JMAP's NOT leaves the rest, the five notes too", len(jsubjects({"operator": "NOT", "conditions": [{"body": "zebrafish"}]})) == 48,
+say("JMAP text does not find what only a text/csv attachment holds", jsubjects({"text": "quarterlyledger"}) == [], jsubjects({"text": "quarterlyledger"}))
+say("JMAP body finds an inline text/csv part", jsubjects({"body": "inlineledger"}) == ["csvinline"], jsubjects({"body": "inlineledger"}))
+say("JMAP's NOT leaves the rest, the five notes too", len(jsubjects({"operator": "NOT", "conditions": [{"body": "zebrafish"}]})) == 50,
     len(jsubjects({"operator": "NOT", "conditions": [{"body": "zebrafish"}]})))
 PY
 
@@ -177,4 +189,4 @@ for p in "$IM" "$JM"; do ready_tcp 127.0.0.1 "$p" || bad "port $p listens again"
 tally < <(python3 "$T/search.py" "$IM" "$JM" "past a damaged file" 2>&1)
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 55 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 75 ] || exit 1

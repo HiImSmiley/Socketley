@@ -174,7 +174,7 @@ std::vector<uint32_t> spam_tokens(std::string_view message)
     const mime::part root = mime::parse(message);
     size_t taken = 0;
     each_text(message, root, [&](const std::string& text, const mime::part& p) {
-        if (taken >= max_text || socketley::ascii::iequals(p.disposition, "attachment"))
+        if (taken >= max_text)
             return;
         const std::string body = socketley::ascii::iequals(p.subtype, "html") ? html_text(text) : text;
         const std::string_view part = std::string_view(body).substr(0, max_text - taken);
