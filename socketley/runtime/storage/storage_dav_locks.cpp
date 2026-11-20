@@ -497,7 +497,9 @@ bool storage_run::dav_if_holds(const std::shared_ptr<conn>& c, const std::string
                 }
             }
             else
-                yes = m_locks.covers(cond.value, b, k, now);
+                // A token holds for what its lock covers, and for a name in a folder its lock covers: making or
+                // removing that name changes the folder (RFC 4918 7.4), whose token the client gives untagged.
+                yes = m_locks.covers(cond.value, b, k, now) || m_locks.covers(cond.value, b, fs::parent_folder(k), now);
             all = all && yes != cond.negated;
         }
         if (all)
