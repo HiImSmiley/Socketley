@@ -171,7 +171,7 @@ public:
     void follow_layout();
     bool following() const { return m_following; }
     // How often the writer's set of segments changed, which a reader of its log follows.
-    uint64_t layout() const { return m_log.layout(); }
+    uint64_t layout() const { return m_log.changes(); }
     void close();
 
     // The schema the next calls are judged and indexed by; false, and the one before kept, when a unique index it

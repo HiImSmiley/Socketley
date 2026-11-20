@@ -1,4 +1,4 @@
-#include "db_log.h"
+#include "segment_log_files.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -10,20 +10,20 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#include "../../shared/loop/blocking_write.h"
-#include "../../shared/persist/record_frames.h"
-#include "../../shared/persist/mutation_journal.h"
+#include "mutation_journal.h"
+#include "record_frames.h"
+#include "../loop/blocking_write.h"
 
-namespace socketley::db
+namespace socketley::persist
 {
 
 namespace
 {
 
-std::string head_of()
+std::string head_of(const segment_layout& l)
 {
-    std::string h(seglog::magic, sizeof seglog::magic);
-    h.append(seglog::header_bytes - sizeof seglog::magic, '\0');
+    std::string h(l.magic, sizeof l.magic);
+    h.append(segment_files::header_bytes - sizeof l.magic, '\0');
     return h;
 }
 
@@ -63,14 +63,15 @@ bool pread_all(int fd, char* buf, size_t n, uint64_t off)
 
 }   // namespace
 
-std::string seglog::path_of(uint32_t seg) const
+std::string segment_files::path_of(uint32_t seg) const
 {
     char name[32];
     std::snprintf(name, sizeof name, "/seg-%08u.log", seg);
     return m_dir + name;
 }
 
-bool seglog::scan_file(const std::string& path, const visitor& each, bool cut_torn_tail, std::string& why)
+bool segment_files::scan_file(const segment_layout& layout, const std::string& path, const visitor& each,
+                              bool cut_torn_tail, std::string& why)
 {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
@@ -87,10 +88,10 @@ bool seglog::scan_file(const std::string& path, const visitor& each, bool cut_to
     }
     const uint64_t size = static_cast<uint64_t>(st.st_size);
     char head[header_bytes];
-    if (size < header_bytes || !pread_all(fd, head, header_bytes, 0) || std::memcmp(head, magic, sizeof magic) != 0)
+    if (size < header_bytes || !pread_all(fd, head, header_bytes, 0) || std::memcmp(head, layout.magic, sizeof layout.magic) != 0)
     {
         ::close(fd);
-        why = path + " is not a segment of a db runtime";
+        why = path + " is not a segment of " + std::string(layout.what);
         return false;
     }
     // Read a window at a time, so a segment is never held whole.
@@ -123,7 +124,7 @@ bool seglog::scan_file(const std::string& path, const visitor& each, bool cut_to
         uint32_t len = 0, crc = 0;
         persist::frame_header(h, len, crc);
         // No record is empty, so a length of 0 is the room past the last one.
-        if (len == 0 || len > max_record || at + record_head + len > size)
+        if (len == 0 || len > layout.max_record || at + record_head + len > size)
             break;
         if (at + record_head + len > base + buf.size())
         {
@@ -171,7 +172,7 @@ bool seglog::scan_file(const std::string& path, const visitor& each, bool cut_to
     return true;
 }
 
-bool seglog::open(const std::string& dir, const visitor& each, std::string& why)
+bool segment_files::open(const std::string& dir, const visitor& each, std::string& why)
 {
     close();
     m_dir = dir;
@@ -202,7 +203,7 @@ bool seglog::open(const std::string& dir, const visitor& each, std::string& why)
     {
         const uint32_t seg = found[i];
         const bool last = i + 1 == found.size();
-        if (!scan_file(path_of(seg), [&](uint32_t, uint64_t off, std::string_view p) { return each(seg, off, p); }, last,
+        if (!scan_file(m_layout, path_of(seg), [&](uint32_t, uint64_t off, std::string_view p) { return each(seg, off, p); }, last,
                        why))
             return false;
         struct stat st{};
@@ -227,7 +228,7 @@ bool seglog::open(const std::string& dir, const visitor& each, std::string& why)
     return true;
 }
 
-bool seglog::begin(uint32_t seg, std::string& why)
+bool segment_files::begin(uint32_t seg, std::string& why)
 {
     end_room();
     end_seal();
@@ -236,7 +237,7 @@ bool seglog::begin(uint32_t seg, std::string& why)
     // Made under a name no start reads, so a crash before the header is down leaves no segment too short to open.
     const std::string tmp = path + ".tmp";
     const int fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    const std::string head = head_of();
+    const std::string head = head_of(m_layout);
     if (fd < 0 || !write_all(fd, head.data(), head.size()) || ::fdatasync(fd) != 0 ||
         ::rename(tmp.c_str(), path.c_str()) != 0 || !sync_dir(m_dir))
     {
@@ -254,14 +255,14 @@ bool seglog::begin(uint32_t seg, std::string& why)
     m_active = seg;
     m_highest = std::max(m_highest, seg);
     m_segs[seg].size = header_bytes;
-    ++m_layout;
+    ++m_changes;
     m_written = m_alloc = header_bytes;
     m_room_failed = false;
     m_pending.clear();
     return true;
 }
 
-void seglog::close()
+void segment_files::close()
 {
     end_seal();
     end_next();
@@ -282,15 +283,15 @@ void seglog::close()
     m_failed = m_room_failed = m_follow = false;
 }
 
-location seglog::append(std::string_view payload)
+segment_location segment_files::append(std::string_view payload)
 {
     const uint64_t off = m_written + m_pending.size() + record_head;
     persist::append_frame(m_pending, persist::frame_crc::crc32, payload);
     m_segs[m_active].size = m_written + m_pending.size();
-    return location{m_active, off, static_cast<uint32_t>(payload.size())};
+    return segment_location{m_active, off, static_cast<uint32_t>(payload.size())};
 }
 
-bool seglog::flush()
+bool segment_files::flush()
 {
     if (m_failed)
         return false;
@@ -301,7 +302,7 @@ bool seglog::flush()
     {
         const uint64_t end = m_written + m_pending.size();
         if (m_room->done.load(std::memory_order_acquire) ||
-            (end > m_room->from && m_room->zeroed.load(std::memory_order_acquire) < std::min(end, m_room->to)))
+            records_reach_room(end, m_room->from, m_room->zeroed.load(std::memory_order_acquire), m_room->to))
             end_room();
     }
     // At the end the bytes before it name, so a write cut short and tried again cannot land twice.
@@ -322,18 +323,18 @@ bool seglog::flush()
     m_written += m_pending.size();
     m_pending.clear();
     plan_room();
-    if (!m_next && !m_seal && m_written + next_lead >= segment_bytes)
+    if (!m_next && !m_seal && m_written + next_lead >= m_layout.segment_bytes)
         start_next();
     return true;
 }
 
-void seglog::plan_room()
+void segment_files::plan_room()
 {
-    if (m_room || m_room_failed || m_fd < 0 || m_alloc >= segment_bytes || m_alloc >= m_written + room_bytes / 2)
+    if (m_room || m_room_failed || m_fd < 0 || m_alloc >= m_layout.segment_bytes || m_alloc >= m_written + m_layout.room_bytes / 2)
         return;
     auto job = std::make_unique<room_job>();
     job->from = std::max(m_alloc, (m_written + room_lead + 4095) / 4096 * 4096);
-    job->to = job->from + room_bytes;
+    job->to = job->from + m_layout.room_bytes;
     job->zeroed.store(job->from, std::memory_order_relaxed);
     // A descriptor of its own, so a seal or a close of the segment's never pulls it from under the thread.
     job->fd = ::dup(m_fd);
@@ -367,7 +368,7 @@ void seglog::plan_room()
     m_room = std::move(job);
 }
 
-void seglog::end_room()
+void segment_files::end_room()
 {
     if (!m_room)
         return;
@@ -379,21 +380,20 @@ void seglog::end_room()
     m_room.reset();
 }
 
-void seglog::start_next()
+void segment_files::start_next()
 {
     auto job = std::make_unique<next_job>();
     next_job* j = job.get();
     const std::string path = m_dir + "/" + next_name;
-    j->th = std::thread([j, path] {
+    j->th = std::thread([j, path, head = head_of(m_layout)] {
         j->fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        const std::string head = head_of();
         j->ok = j->fd >= 0 && write_all(j->fd, head.data(), head.size()) && ::fdatasync(j->fd) == 0;
         j->done.store(true, std::memory_order_release);
     });
     m_next = std::move(job);
 }
 
-void seglog::end_next()
+void segment_files::end_next()
 {
     if (!m_next)
         return;
@@ -405,7 +405,7 @@ void seglog::end_next()
     m_next.reset();
 }
 
-void seglog::end_seal()
+void segment_files::end_seal()
 {
     if (!m_seal)
         return;
@@ -414,7 +414,7 @@ void seglog::end_seal()
     m_seal.reset();
 }
 
-bool seglog::sealing()
+bool segment_files::sealing()
 {
     if (!m_seal)
         return false;
@@ -424,13 +424,13 @@ bool seglog::sealing()
     return false;
 }
 
-bool seglog::sync()
+bool segment_files::sync()
 {
     end_seal();
     return flush() && m_fd >= 0 && ::fdatasync(m_fd) == 0;
 }
 
-int seglog::fd_of(uint32_t seg)
+int segment_files::fd_of(uint32_t seg)
 {
     if (seg == m_active)
         return m_fd;
@@ -452,7 +452,7 @@ int seglog::fd_of(uint32_t seg)
     return it->second.fd;
 }
 
-bool seglog::read(const location& at, std::string& out)
+bool segment_files::read(const segment_location& at, std::string& out)
 {
     out.resize(at.len);
     if (at.seg == m_active && at.off >= m_written)
@@ -467,7 +467,7 @@ bool seglog::read(const location& at, std::string& out)
     return fd >= 0 && pread_all(fd, out.data(), at.len, at.off);
 }
 
-int seglog::read_cached(const location& at, std::string& out)
+int segment_files::read_cached(const segment_location& at, std::string& out)
 {
     if (at.seg == m_active && at.off >= m_written)
         return read(at, out) ? 1 : -1;
@@ -495,7 +495,7 @@ int seglog::read_cached(const location& at, std::string& out)
     return 1;
 }
 
-int seglog::dup_fd_of(const location& at)
+int segment_files::dup_fd_of(const segment_location& at)
 {
     if (at.seg == m_active && at.off >= m_written)
         return -1;
@@ -503,9 +503,9 @@ int seglog::dup_fd_of(const location& at)
     return fd < 0 ? -1 : ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
 }
 
-bool seglog::roll_if_full(std::string& why)
+bool segment_files::roll_if_full(std::string& why)
 {
-    if (m_segs[m_active].size < segment_bytes)
+    if (m_segs[m_active].size < m_layout.segment_bytes)
         return true;
     // A seal still running, or a next segment still being made, lets this one grow past its size a little longer.
     if (sealing() || (m_next && !m_next->done.load(std::memory_order_acquire)))
@@ -549,13 +549,13 @@ bool seglog::roll_if_full(std::string& why)
     m_next.reset();
     m_active = seg;
     m_segs[seg].size = header_bytes;
-    ++m_layout;
+    ++m_changes;
     m_written = m_alloc = header_bytes;
     m_room_failed = false;
     return true;
 }
 
-bool seglog::roll_here(std::string& why)
+bool segment_files::roll_here(std::string& why)
 {
     end_next();
     // The sealed segment's records, and its end at the last of them, are on the disk before a newer one seals it.
@@ -580,7 +580,7 @@ bool seglog::roll_here(std::string& why)
     return true;
 }
 
-std::vector<uint32_t> seglog::sealed() const
+std::vector<uint32_t> segment_files::sealed() const
 {
     std::vector<uint32_t> out;
     for (const auto& [n, s] : m_segs)
@@ -589,13 +589,13 @@ std::vector<uint32_t> seglog::sealed() const
     return out;
 }
 
-uint64_t seglog::size_of(uint32_t seg) const
+uint64_t segment_files::size_of(uint32_t seg) const
 {
     const auto it = m_segs.find(seg);
     return it == m_segs.end() ? 0 : it->second.size;
 }
 
-uint64_t seglog::total_bytes() const
+uint64_t segment_files::total_bytes() const
 {
     uint64_t t = 0;
     for (const auto& [n, s] : m_segs)
@@ -603,7 +603,7 @@ uint64_t seglog::total_bytes() const
     return t;
 }
 
-bool seglog::adopt(uint32_t seg, std::string& why)
+bool segment_files::adopt(uint32_t seg, std::string& why)
 {
     struct stat st{};
     if (::stat(path_of(seg).c_str(), &st) != 0)
@@ -613,11 +613,11 @@ bool seglog::adopt(uint32_t seg, std::string& why)
     }
     m_segs[seg].size = static_cast<uint64_t>(st.st_size);
     m_highest = std::max(m_highest, seg);
-    ++m_layout;
+    ++m_changes;
     return true;
 }
 
-void seglog::remove(uint32_t seg)
+void segment_files::remove(uint32_t seg)
 {
     if (m_seal && m_seal->seg == seg)
         end_seal();
@@ -628,10 +628,10 @@ void seglog::remove(uint32_t seg)
         ::close(it->second.fd);
     ::unlink(path_of(seg).c_str());
     m_segs.erase(it);
-    ++m_layout;
+    ++m_changes;
 }
 
-bool seglog::clear(std::string& why)
+bool segment_files::clear(std::string& why)
 {
     const std::vector<uint32_t> all = [&] {
         std::vector<uint32_t> v;
@@ -648,7 +648,7 @@ bool seglog::clear(std::string& why)
     return true;
 }
 
-bool seglog::follow_open(const std::string& dir, std::string& why)
+bool segment_files::follow_open(const std::string& dir, std::string& why)
 {
     close();
     m_dir = dir;
@@ -657,11 +657,11 @@ bool seglog::follow_open(const std::string& dir, std::string& why)
     {
         const int fd = ::open(path_of(n).c_str(), O_RDONLY | O_CLOEXEC);
         char head[header_bytes];
-        if (fd < 0 || !pread_all(fd, head, header_bytes, 0) || std::memcmp(head, magic, sizeof magic) != 0)
+        if (fd < 0 || !pread_all(fd, head, header_bytes, 0) || std::memcmp(head, m_layout.magic, sizeof m_layout.magic) != 0)
         {
             if (fd >= 0)
                 ::close(fd);
-            why = path_of(n) + " is not a segment of a db runtime";
+            why = path_of(n) + " is not a segment of " + std::string(m_layout.what);
             return false;
         }
         m_segs[n].fd = fd;
@@ -670,7 +670,7 @@ bool seglog::follow_open(const std::string& dir, std::string& why)
     return true;
 }
 
-std::vector<uint32_t> seglog::listed() const
+std::vector<uint32_t> segment_files::listed() const
 {
     std::vector<uint32_t> out;
     std::error_code ec;
@@ -685,7 +685,7 @@ std::vector<uint32_t> seglog::listed() const
     return out;
 }
 
-uint64_t seglog::read_records(uint32_t seg, uint64_t off,
+uint64_t segment_files::read_records(uint32_t seg, uint64_t off,
                               const std::function<bool(uint64_t payload_off, std::string_view payload)>& each)
 {
     const int fd = fd_of(seg);
@@ -717,7 +717,7 @@ uint64_t seglog::read_records(uint32_t seg, uint64_t off,
         const char* h = buf.data() + (off - base);
         uint32_t len = 0, crc = 0;
         persist::frame_header(h, len, crc);
-        if (len == 0 || len > max_record || off + record_head + len > size)
+        if (len == 0 || len > m_layout.max_record || off + record_head + len > size)
             break;
         if (off + record_head + len > base + buf.size())
         {
@@ -737,7 +737,7 @@ uint64_t seglog::read_records(uint32_t seg, uint64_t off,
     return off;
 }
 
-void seglog::forget(uint32_t seg)
+void segment_files::forget(uint32_t seg)
 {
     const auto it = m_segs.find(seg);
     if (it == m_segs.end())
@@ -747,8 +747,8 @@ void seglog::forget(uint32_t seg)
     m_segs.erase(it);
 }
 
-bool seglog::write_file(const std::string& path, const std::vector<std::string>& payloads, std::vector<uint64_t>& offs,
-                        std::string& why)
+bool segment_files::write_file(const segment_layout& layout, const std::string& path,
+                               const std::vector<std::string>& payloads, std::vector<uint64_t>& offs, std::string& why)
 {
     const std::string tmp = path + ".tmp";
     // A backup goes where the operator names, which others may write in: what lies at the name beforehand, a link
@@ -760,7 +760,7 @@ bool seglog::write_file(const std::string& path, const std::vector<std::string>&
         why = tmp + " cannot be written";
         return false;
     }
-    std::string buf = head_of();
+    std::string buf = head_of(layout);
     uint64_t at = 0;
     bool ok = true;
     offs.clear();
@@ -788,4 +788,4 @@ bool seglog::write_file(const std::string& path, const std::vector<std::string>&
     return true;
 }
 
-}   // namespace socketley::db
+}   // namespace socketley::persist

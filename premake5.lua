@@ -2026,7 +2026,7 @@ project "fuzz_db"
         "socketley/runtime/db/db_doc.cpp",
         "socketley/runtime/db/db_schema.cpp",
         "socketley/runtime/db/db_store.cpp",
-        "socketley/runtime/db/db_log.cpp",
+        "socketley/shared/persist/segment_log_files.cpp",
         "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp"
     }
 
@@ -4801,7 +4801,7 @@ project "test_db"
     links { "crypto", "dl" }
 
     files { "socketley/shared/util/crc.cpp", "test/unit/test_db.cpp", "socketley/runtime/db/db_doc.cpp", "socketley/runtime/db/db_schema.cpp",
-            "socketley/runtime/db/db_store.cpp", "socketley/runtime/db/db_log.cpp", "socketley/runtime/db/db_shard.cpp",
+            "socketley/runtime/db/db_store.cpp", "socketley/shared/persist/segment_log_files.cpp", "socketley/runtime/db/db_shard.cpp",
             "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp" }
 
     filter "configurations:Debug"
