@@ -68,6 +68,11 @@ out=$(S web frobnicate 2>&1); rc=$?
 expect "a verb of no type is refused" "$rc" 1
 has "and says where they are listed" "$out" 'is no verb of a server runtime; socketley web help'
 has "a name nobody has is said so" "$(S nobody get x 2>&1)" 'nobody'
+# A runtime's own verbs reach its worker as words; one it does not take is refused there, by its worker.
+out=$(S verb shop frobnicate 2>&1); rc=$?
+expect "a verb its worker does not take is refused" "$rc" 1
+has "by the worker, naming the runtime" "$out" 'frobnicate is no verb of shop'
+has "verb of a name nobody has" "$(S verb nobody x 2>&1)" 'no runtime named nobody'
 
 # ── a topic's own command ───────────────────────────────────────────────────
 printf 'pw\n' | S mqtt passwd "$T/users" alice >/dev/null 2>&1

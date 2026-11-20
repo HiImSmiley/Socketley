@@ -3429,6 +3429,14 @@ An older form, as above.
 The same as
 \fIdns\fB dnssec\fR.
 .TP
+.BI "verb " "name verb" " \fR[\fParguments\fR]"
+What a runtime's own verbs run as:
+\fIname\fB verb\fR ... carries the words to the runtime's worker as they are,
+to every shard, and with more than one shard back to shard 0 with every shard's
+answer, which it joins into the one printed. An answer that begins with
+.B error
+exits 1. A dns runtime's verbs (see A resolver's verbs) are of this kind.
+.TP
 .BI "tunnel " edge " invite"
 This form, with
 .BR set ", " list ", " shares " or " revoke ,

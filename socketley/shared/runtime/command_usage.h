@@ -80,6 +80,7 @@ inline constexpr std::string_view for_verb(std::string_view verb)
                "[--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json] | groups | "
                "group show <group> | lag [group]";
     if (verb == "stream-check") return "stream-check <stream>";
+    if (verb == "verb")         return "verb <name> <verb> [arguments]";
     if (verb == "cluster")
         return "cluster [ls|ps|group <name>|stats|watch|show <daemon>|raft-status|placement|"
                "create <type> <name> [flags] [--replicas <n>]|scale <name> <n>|remove <name>]";

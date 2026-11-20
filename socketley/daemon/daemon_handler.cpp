@@ -1639,6 +1639,7 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("dnssec"):        return cmd_dnssec(conn, pa);
         case fnv1a("tunnel"):        return cmd_tunnel(conn, pa);
         case fnv1a("stream"):        return cmd_stream(conn, pa);
+        case fnv1a("verb"):          return cmd_verb(conn, pa);
         case fnv1a("metrics"):       return cmd_metrics(conn, pa);
         case fnv1a("startup"):       return cmd_startup(conn, pa);
         default:
@@ -3278,6 +3279,65 @@ int daemon_handler::cmd_dnssec(ipc_connection* conn, const parsed_args& pa)
     }
     conn->write_buf = records;
     return 0;
+}
+
+// The words go to every shard as they are, and with more than one shard, every shard's answer to shard 0 to join, so a
+// runtime says what its verbs are and how its shards' answers make one.
+int daemon_handler::cmd_verb(ipc_connection* conn, const parsed_args& pa)
+{
+    if (pa.count < 3)
+    {
+        conn->write_buf = command_usage::line("verb");
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    auto* instance = m_manager.get(name);
+    if (!instance)
+    {
+        conn->write_buf = "no runtime named " + std::string(name) + "\n";
+        return 1;
+    }
+    if (instance->get_state() != runtime_running)
+    {
+        conn->write_buf = std::string(name) + " is not running\n";
+        return 1;
+    }
+    const auto it = m_proxy_workers.find(std::string(name));
+    const size_t shards = it == m_proxy_workers.end() ? 0 : it->second.size();
+    if (shards == 0)
+    {
+        conn->write_buf = "could not reach the worker holding " + std::string(name) + "\n";
+        return 2;
+    }
+    namespace wp = worker_proto;
+    wp::verb_call call;
+    call.pass = shards == 1 ? wp::verb_pass::whole : wp::verb_pass::part;
+    for (size_t i = 2; i < pa.count; ++i)
+        call.words.emplace_back(pa.args[i]);
+    // Longer than a resolution's own budget, the longest any verb waits for on the loop.
+    constexpr auto bound = std::chrono::seconds(15);
+    const std::string asked = wp::encode_verb(call);
+    std::string reply;
+    std::vector<std::string> parts;
+    for (size_t s = 0; s < shards; ++s)
+    {
+        if (!ask_worker(conn, name, asked, reply, bound, s))
+            return 2;
+        // A refusal is the same on every shard, and said by the first.
+        if (call.pass == wp::verb_pass::whole || reply.starts_with("error"))
+            break;
+        parts.push_back(std::move(reply));
+        reply.clear();
+    }
+    if (call.pass == wp::verb_pass::part && !reply.starts_with("error"))
+    {
+        call.pass = wp::verb_pass::join;
+        call.parts = std::move(parts);
+        if (!ask_worker(conn, name, wp::encode_verb(call), reply, bound, 0))
+            return 2;
+    }
+    conn->write_buf = reply.empty() || reply.ends_with('\n') ? reply : reply + "\n";
+    return reply.starts_with("error") ? 1 : 0;
 }
 
 // A mail runtime's commands: a message to send goes to one shard, which queues it; the queue, a flush and a drop ask

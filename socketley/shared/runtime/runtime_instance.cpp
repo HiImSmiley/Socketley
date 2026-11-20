@@ -1094,6 +1094,12 @@ const std::shared_ptr<const route_table>& runtime_instance::worker_routes() cons
 void runtime_instance::set_runtime_manager(runtime_manager* mgr) { m_runtime_manager = mgr; }
 void runtime_instance::set_event_loop(event_loop* loop) { m_event_loop = loop; }
 runtime_manager* runtime_instance::get_runtime_manager() const { return m_runtime_manager; }
+
+void runtime_instance::answer_verb(uint64_t ticket, std::string_view text)
+{
+    if (m_runtime_manager)
+        m_runtime_manager->requests().complete_deferred(ticket, request_status::ok, text);
+}
 event_loop* runtime_instance::get_event_loop() const { return m_event_loop; }
 
 bool runtime_instance::invoke_on_client_message(int client_id, std::string_view msg)

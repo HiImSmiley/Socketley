@@ -1553,6 +1553,9 @@ private:
         auto* self = static_cast<worker*>(ctx);
         if (!self || !self->m_rt)
             return mesh_verdict::refused;
+        if (worker_proto::is_verb(payload))
+            return self->take_verb(ticket, from->serial(), payload) == request_status::ok ? mesh_verdict::deferred
+                                                                                           : mesh_verdict::overloaded;
         auto* sink = self->m_rt->as_request_sink();
         if (!sink)
             return mesh_verdict::refused;
@@ -1593,6 +1596,26 @@ private:
         if (st == request_status::overloaded)
             ch.note_overloaded(overload_bound::way);
         return st;
+    }
+
+    // A verb of the runtime's own, ahead of any sink so no runtime's protocol ever reads one, parked like a deferred
+    // request so its answer leaves through on_request_reply() the way it came.
+    request_status take_verb(uint64_t wire_ticket, uint64_t link_serial, std::string_view payload)
+    {
+        auto& ch = m_manager.requests();
+        const uint64_t cookie = m_next_deferred++;
+        const uint64_t ticket = ch.park(this, cookie, nullptr, request_class::client);
+        if (ticket == 0)
+            return request_status::overloaded;
+        m_deferred.emplace(cookie, deferred_reply{wire_ticket, link_serial});
+        worker_proto::verb_call call;
+        if (!worker_proto::decode_verb(payload, call))
+            ch.complete_deferred(ticket, request_status::ok, "error: the verb did not arrive whole");
+        else if (!m_rt->run_verb(ticket, call))
+            ch.complete_deferred(ticket, request_status::ok,
+                                 "error: " + call.words[0] + " is no verb of " + std::string(m_rt->get_name()) +
+                                     "; socketley " + std::string(m_rt->get_name()) + " help lists them");
+        return request_status::ok;
     }
 
     // The runtime is done with a request that came in from outside, and the
@@ -2130,7 +2153,14 @@ private:
         // this worker built its runtime.
         uint8_t     st = 1;   // no_target
         std::string reply;
-        if (m_rt)
+        if (m_rt && worker_proto::is_verb(q.payload))
+        {
+            const request_status took = take_verb(q.ticket, 0, q.payload);
+            if (took == request_status::ok)
+                return;
+            st = static_cast<uint8_t>(took);
+        }
+        else if (m_rt)
         {
             if (auto* sink = m_rt->as_request_sink())
             {

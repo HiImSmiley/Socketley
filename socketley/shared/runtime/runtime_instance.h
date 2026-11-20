@@ -36,6 +36,7 @@ class runtime_manager;
 class endpoint_table;
 class request_sink;
 class server_instance;
+namespace worker_proto { struct verb_call; }
 
 class runtime_instance : public io_handler
 {
@@ -332,6 +333,12 @@ public:
     std::string stats_prefix() const;
     std::string stats_ring() const;
     virtual std::string stats_lines() const { return {}; }
+
+    // A verb of this runtime's own (`socketley <name> <verb> ...`, worker_proto::verb_call), taken in its worker and
+    // answered now or on a later turn by answer_verb(ticket, ...); false when it has no such verb.
+    virtual bool run_verb(uint64_t /*ticket*/, const worker_proto::verb_call& /*call*/) { return false; }
+    // The answer to the verb run_verb() took under `ticket`, said once; text that opens with "error" is a refusal.
+    void answer_verb(uint64_t ticket, std::string_view text);
 
     // The daemon's order to a cluster cache replica about its part, which no other runtime takes.
     virtual void on_replica_order(std::string_view /*payload*/) {}

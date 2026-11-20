@@ -1334,6 +1334,69 @@ inline bool decode_chan_reply(std::string_view payload, chan_reply_view& p)
     return r.ok;
 }
 
+// ── A runtime's own verb ────────────────────────────────────────────────────
+// `socketley <name> <verb> ...` for what a runtime holds in its worker, carried as a chan_req whose payload opens with
+// verb_prefix, so the daemon knows no runtime's verbs. Every shard is asked once; with more than one, shard 0 is asked
+// again with every shard's answer to say the one the CLI prints.
+inline constexpr std::string_view verb_prefix = "\x02skl-verb\n";
+
+enum class verb_pass : uint8_t
+{
+    whole = 0,   // the only shard: its answer is the one printed
+    part  = 1,   // one shard of several: its share of the answer
+    join  = 2,   // shard 0 again, with every shard's share in `parts`
+};
+
+struct verb_call
+{
+    verb_pass pass{verb_pass::whole};
+    std::vector<std::string> words;   // the verb and its arguments
+    std::vector<std::string> parts;   // join only, in shard order
+};
+
+inline bool is_verb(std::string_view payload) { return payload.starts_with(verb_prefix); }
+
+inline std::string encode_verb(const verb_call& c)
+{
+    std::string out(verb_prefix);
+    out.push_back(static_cast<char>(c.pass));
+    put_u16(out, static_cast<uint16_t>(c.words.size()));
+    for (const auto& w : c.words)
+        put_str(out, w);
+    put_u16(out, static_cast<uint16_t>(c.parts.size()));
+    for (const auto& p : c.parts)
+        put_str(out, p);
+    return out;
+}
+
+inline bool decode_verb(std::string_view payload, verb_call& c)
+{
+    if (!is_verb(payload))
+        return false;
+    payload.remove_prefix(verb_prefix.size());
+    reader r(payload.data(), payload.size());
+    const uint8_t pass = r.u8();
+    if (!r.ok || pass > static_cast<uint8_t>(verb_pass::join))
+        return false;
+    c.pass = static_cast<verb_pass>(pass);
+    c.words.clear();
+    c.parts.clear();
+    for (uint16_t n = r.u16(); r.ok && n > 0; --n)
+        c.words.emplace_back(r.str());
+    for (uint16_t n = r.u16(); r.ok && n > 0; --n)
+        c.parts.emplace_back(r.str());
+    return r.ok && !c.words.empty() && r.done();
+}
+
+// The shares joined as they came, which a verb without an answer of its own to make of them is answered with.
+inline std::string join_parts(const verb_call& c)
+{
+    std::string out;
+    for (const auto& p : c.parts)
+        out += p;
+    return out;
+}
+
 // ── The series feed ─────────────────────────────────────────────────────────
 // A metrics runtime's view of this daemon's own series, the ones /metrics writes, asked for at each of its ticks and
 // answered by difference: a family and a label set are sent once under an id, then only the values that changed and
