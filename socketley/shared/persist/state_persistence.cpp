@@ -971,8 +971,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.tunnel_join = std::string(tn->get_join());
             cfg.tunnel_offers = std::string(tn->get_offers());
             cfg.tunnel_forward = std::string(tn->get_forward());
-            cfg.tunnel_idp = std::string(tn->get_idp());
-            cfg.tunnel_idp_audience = std::string(tn->get_idp_audience());
+            cfg.idp = std::string(tn->get_idp());
+            cfg.idp_audience = std::string(tn->get_idp_audience());
             break;
         }
         case runtime_db:
@@ -980,8 +980,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             auto* db = static_cast<const db_instance*>(instance);
             cfg.db_schema = std::string(db->get_schema_path());
             cfg.db_keys = std::string(db->get_keys_path());
-            cfg.db_idp = std::string(db->get_idp());
-            cfg.db_idp_audience = std::string(db->get_idp_audience());
+            cfg.idp = std::string(db->get_idp());
+            cfg.idp_audience = std::string(db->get_idp_audience());
             cfg.db_origins = std::string(db->get_origins());
             cfg.db_max_bytes = db->get_max_bytes();
             cfg.db_cache = db->get_cache_bytes();
@@ -1000,8 +1000,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mcp_origins = std::string(mc->get_origins());
             cfg.mcp_tools = std::string(mc->get_tools());
             cfg.mcp_instructions = std::string(mc->get_instructions());
-            cfg.mcp_idp = std::string(mc->get_idp());
-            cfg.mcp_idp_audience = std::string(mc->get_idp_audience());
+            cfg.idp = std::string(mc->get_idp());
+            cfg.idp_audience = std::string(mc->get_idp_audience());
             break;
         }
         case runtime_stream:
@@ -1038,8 +1038,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
         {
             auto* mt = static_cast<const metrics_instance*>(instance);
             cfg.metrics_keys = std::string(mt->get_keys_path());
-            cfg.metrics_idp = std::string(mt->get_idp());
-            cfg.metrics_idp_audience = std::string(mt->get_idp_audience());
+            cfg.idp = std::string(mt->get_idp());
+            cfg.idp_audience = std::string(mt->get_idp_audience());
             cfg.metrics_no_local = !mt->get_local();
             cfg.metrics_scrape = std::string(mt->get_scrape_path());
             cfg.metrics_archive = std::string(mt->get_archive());
@@ -1061,8 +1061,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
         {
             auto* mq = static_cast<const mqtt_instance*>(instance);
             cfg.mqtt_users = std::string(mq->get_users());
-            cfg.mqtt_idp = std::string(mq->get_idp());
-            cfg.mqtt_idp_audience = std::string(mq->get_idp_audience());
+            cfg.idp = std::string(mq->get_idp());
+            cfg.idp_audience = std::string(mq->get_idp_audience());
             cfg.mqtt_acl = std::string(mq->get_acl());
             cfg.mqtt_routes = std::string(mq->get_routes());
             cfg.mqtt_anonymous = mq->get_anonymous();
@@ -1112,8 +1112,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mail_domains = std::string(ml->get_mail_domains());
             cfg.mail_hostname = std::string(ml->get_hostname());
             cfg.mail_no_reply = ml->get_no_reply();
-            cfg.mail_idp = std::string(ml->get_idp());
-            cfg.mail_idp_audience = std::string(ml->get_idp_audience());
+            cfg.idp = std::string(ml->get_idp());
+            cfg.idp_audience = std::string(ml->get_idp_audience());
             cfg.mail_storage = std::string(ml->get_storage());
             cfg.mail_users = std::string(ml->get_users());
             cfg.mail_relay = std::string(ml->get_relay());
@@ -1131,7 +1131,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             auto* stg = static_cast<const storage_instance*>(instance);
             cfg.storage_dir = std::string(stg->get_dir());
             cfg.storage_anonymous = stg->get_anonymous();
-            cfg.storage_idp = std::string(stg->get_idp());
+            cfg.idp = std::string(stg->get_idp());
             cfg.storage_acls = stg->get_acls();
             cfg.storage_max_bytes = stg->get_max_bytes();
             cfg.storage_access_key = std::string(stg->get_access_key());
@@ -1444,8 +1444,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             break;
         case runtime_storage:
             append_str_field("dir", cfg.storage_dir);
-            if (!cfg.storage_idp.empty())
-                append_str_field("idp", cfg.storage_idp);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
             if (cfg.storage_anonymous)
                 append_bool_field("anonymous", true);
             if (cfg.storage_acls)
@@ -1567,20 +1567,20 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("offer", cfg.tunnel_offers);
             if (!cfg.tunnel_forward.empty())
                 append_str_field("forward", cfg.tunnel_forward);
-            if (!cfg.tunnel_idp.empty())
-                append_str_field("idp", cfg.tunnel_idp);
-            if (!cfg.tunnel_idp_audience.empty())
-                append_str_field("idp_audience", cfg.tunnel_idp_audience);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
             break;
         case runtime_db:
             if (!cfg.db_schema.empty())
                 append_str_field("schema", cfg.db_schema);
             if (!cfg.db_keys.empty())
                 append_str_field("keys", cfg.db_keys);
-            if (!cfg.db_idp.empty())
-                append_str_field("idp", cfg.db_idp);
-            if (!cfg.db_idp_audience.empty())
-                append_str_field("idp_audience", cfg.db_idp_audience);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
             if (!cfg.db_origins.empty())
                 append_str_field("origins", cfg.db_origins);
             if (cfg.db_max_bytes > 0)
@@ -1604,10 +1604,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             append_str_field("tools", cfg.mcp_tools);
             if (!cfg.mcp_instructions.empty())
                 append_str_field("instructions", cfg.mcp_instructions);
-            if (!cfg.mcp_idp.empty())
-                append_str_field("idp", cfg.mcp_idp);
-            if (!cfg.mcp_idp_audience.empty())
-                append_str_field("idp_audience", cfg.mcp_idp_audience);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
             break;
         case runtime_stream:
             if (cfg.stream_anonymous)
@@ -1654,10 +1654,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         case runtime_metrics:
             if (!cfg.metrics_keys.empty())
                 append_str_field("keys", cfg.metrics_keys);
-            if (!cfg.metrics_idp.empty())
-                append_str_field("idp", cfg.metrics_idp);
-            if (!cfg.metrics_idp_audience.empty())
-                append_str_field("idp_audience", cfg.metrics_idp_audience);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
             append_bool_field("no_local", cfg.metrics_no_local);
             if (!cfg.metrics_scrape.empty())
                 append_str_field("scrape", cfg.metrics_scrape);
@@ -1682,10 +1682,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         case runtime_mqtt:
             if (!cfg.mqtt_users.empty())
                 append_str_field("users", cfg.mqtt_users);
-            if (!cfg.mqtt_idp.empty())
-                append_str_field("idp", cfg.mqtt_idp);
-            if (!cfg.mqtt_idp_audience.empty())
-                append_str_field("idp_audience", cfg.mqtt_idp_audience);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
             if (!cfg.mqtt_acl.empty())
                 append_str_field("acl", cfg.mqtt_acl);
             if (!cfg.mqtt_routes.empty())
@@ -1768,10 +1768,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("hostname", cfg.mail_hostname);
             if (cfg.mail_no_reply)
                 append_bool_field("no_reply", true);
-            if (!cfg.mail_idp.empty())
-                append_str_field("idp", cfg.mail_idp);
-            if (!cfg.mail_idp_audience.empty())
-                append_str_field("idp_audience", cfg.mail_idp_audience);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
             if (!cfg.mail_storage.empty())
                 append_str_field("storage", cfg.mail_storage);
             if (!cfg.mail_users.empty())
@@ -1981,7 +1981,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
         case runtime_storage:
             cfg.storage_dir = json_get_string(d, "dir");
             cfg.storage_anonymous = json_get_bool(d, "anonymous");
-            cfg.storage_idp = json_get_string(d, "idp");
+            cfg.idp = json_get_string(d, "idp");
             cfg.storage_acls = json_get_bool(d, "acls");
             cfg.storage_max_bytes = json_get_size(d, "max_bytes");
             cfg.storage_access_key = json_get_string(d, "access_key");
@@ -2054,14 +2054,14 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.tunnel_join = json_get_string(d, "join");
             cfg.tunnel_offers = json_get_string(d, "offer");
             cfg.tunnel_forward = json_get_string(d, "forward");
-            cfg.tunnel_idp = json_get_string(d, "idp");
-            cfg.tunnel_idp_audience = json_get_string(d, "idp_audience");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
             break;
         case runtime_db:
             cfg.db_schema = json_get_string(d, "schema");
             cfg.db_keys = json_get_string(d, "keys");
-            cfg.db_idp = json_get_string(d, "idp");
-            cfg.db_idp_audience = json_get_string(d, "idp_audience");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.db_origins = json_get_string(d, "origins");
             cfg.db_max_bytes = json_get_size(d, "max_bytes");
             cfg.db_cache = json_get_size(d, "cache", 64ull << 20);
@@ -2079,8 +2079,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             if (cfg.mcp_tools.empty())
                 cfg.mcp_tools = "none";
             cfg.mcp_instructions = json_get_string(d, "instructions");
-            cfg.mcp_idp = json_get_string(d, "idp");
-            cfg.mcp_idp_audience = json_get_string(d, "idp_audience");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");
@@ -2111,8 +2111,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             break;
         case runtime_metrics:
             cfg.metrics_keys = json_get_string(d, "keys");
-            cfg.metrics_idp = json_get_string(d, "idp");
-            cfg.metrics_idp_audience = json_get_string(d, "idp_audience");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.metrics_no_local = json_get_bool(d, "no_local");
             cfg.metrics_scrape = json_get_string(d, "scrape");
             cfg.metrics_archive = json_get_string(d, "archive");
@@ -2133,8 +2133,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             break;
         case runtime_mqtt:
             cfg.mqtt_users = json_get_string(d, "users");
-            cfg.mqtt_idp = json_get_string(d, "idp");
-            cfg.mqtt_idp_audience = json_get_string(d, "idp_audience");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.mqtt_acl = json_get_string(d, "acl");
             cfg.mqtt_routes = json_get_string(d, "routes");
             cfg.mqtt_anonymous = json_get_bool(d, "anonymous");
@@ -2184,8 +2184,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mail_domains = json_get_string(d, "mail_domain");
             cfg.mail_hostname = json_get_string(d, "hostname");
             cfg.mail_no_reply = json_get_bool(d, "no_reply");
-            cfg.mail_idp = json_get_string(d, "idp");
-            cfg.mail_idp_audience = json_get_string(d, "idp_audience");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.mail_storage = json_get_string(d, "storage");
             cfg.mail_users = json_get_string(d, "users");
             cfg.mail_relay = json_get_string(d, "relay");

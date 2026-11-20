@@ -1009,9 +1009,8 @@ static std::vector<std::string> naming_settings(const runtime_config& cfg, std::
     for (std::string_view auth = cfg.proxy_auth; !auth.empty();)
         if (const std::string_view m = socketley::take_item(auth, '+'); m == "idp:" + std::string(name))
             out.emplace_back("--auth");
-    for (const std::string* idp : {&cfg.storage_idp, &cfg.tunnel_idp, &cfg.db_idp, &cfg.mqtt_idp, &cfg.mail_idp})
-        if (*idp == name)
-            out.emplace_back("--idp");
+    if (cfg.idp == name)
+        out.emplace_back("--idp");
     if (cfg.dns_proxy == name)
         out.emplace_back("--proxy");
     if (names(cfg.sync_storage) || names(cfg.mail_storage))

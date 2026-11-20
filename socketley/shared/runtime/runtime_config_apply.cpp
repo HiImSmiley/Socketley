@@ -221,10 +221,10 @@ void apply_tunnel_config(tunnel_instance& tn, const runtime_config& cfg, bool by
         tn.set_offers(cfg.tunnel_offers);
     if (asked("forward", !cfg.tunnel_forward.empty()))
         tn.set_forward(cfg.tunnel_forward);
-    if (asked("idp", !cfg.tunnel_idp.empty()))
-        tn.set_idp(cfg.tunnel_idp);
-    if (asked("idp_audience", !cfg.tunnel_idp_audience.empty()))
-        tn.set_idp_audience(cfg.tunnel_idp_audience);
+    if (asked("idp", !cfg.idp.empty()))
+        tn.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        tn.set_idp_audience(cfg.idp_audience);
 }
 
 void apply_metrics_config(metrics_instance& mt, const runtime_config& cfg, bool by_presence)
@@ -234,10 +234,10 @@ void apply_metrics_config(metrics_instance& mt, const runtime_config& cfg, bool 
     };
     if (asked("keys", !cfg.metrics_keys.empty()))
         mt.set_keys_path(cfg.metrics_keys);
-    if (asked("idp", !cfg.metrics_idp.empty()))
-        mt.set_idp(cfg.metrics_idp);
-    if (asked("idp_audience", !cfg.metrics_idp_audience.empty()))
-        mt.set_idp_audience(cfg.metrics_idp_audience);
+    if (asked("idp", !cfg.idp.empty()))
+        mt.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        mt.set_idp_audience(cfg.idp_audience);
     if (asked("no_local", true))
         mt.set_local(!cfg.metrics_no_local);
     if (asked("scrape", !cfg.metrics_scrape.empty()))
@@ -285,10 +285,10 @@ void apply_mcp_config(mcp_instance& mc, const runtime_config& cfg, bool by_prese
         mc.set_tools(cfg.mcp_tools);
     if (asked("instructions", !cfg.mcp_instructions.empty()))
         mc.set_instructions(cfg.mcp_instructions);
-    if (asked("idp", !cfg.mcp_idp.empty()))
-        mc.set_idp(cfg.mcp_idp);
-    if (asked("idp_audience", !cfg.mcp_idp_audience.empty()))
-        mc.set_idp_audience(cfg.mcp_idp_audience);
+    if (asked("idp", !cfg.idp.empty()))
+        mc.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        mc.set_idp_audience(cfg.idp_audience);
 }
 
 void apply_web_config(web_instance& wb, const runtime_config& cfg, bool by_presence)
@@ -350,10 +350,10 @@ void apply_db_config(db_instance& db, const runtime_config& cfg, bool by_presenc
         db.set_schema_path(cfg.db_schema);
     if (asked("keys", !cfg.db_keys.empty()))
         db.set_keys_path(cfg.db_keys);
-    if (asked("idp", !cfg.db_idp.empty()))
-        db.set_idp(cfg.db_idp);
-    if (asked("idp_audience", !cfg.db_idp_audience.empty()))
-        db.set_idp_audience(cfg.db_idp_audience);
+    if (asked("idp", !cfg.idp.empty()))
+        db.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        db.set_idp_audience(cfg.idp_audience);
     if (asked("origins", !cfg.db_origins.empty()))
         db.set_origins(cfg.db_origins);
     if (asked("max_bytes", cfg.db_max_bytes > 0))
@@ -440,10 +440,10 @@ void apply_mail_config(mail_instance& ml, const runtime_config& cfg, bool by_pre
         ml.set_hostname(cfg.mail_hostname);
     if (asked("no_reply", cfg.mail_no_reply))
         ml.set_no_reply(cfg.mail_no_reply);
-    if (asked("idp", !cfg.mail_idp.empty()))
-        ml.set_idp(cfg.mail_idp);
-    if (asked("idp_audience", !cfg.mail_idp_audience.empty()))
-        ml.set_idp_audience(cfg.mail_idp_audience);
+    if (asked("idp", !cfg.idp.empty()))
+        ml.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        ml.set_idp_audience(cfg.idp_audience);
     if (asked("storage", !cfg.mail_storage.empty()))
         ml.set_storage(cfg.mail_storage);
     if (asked("users", !cfg.mail_users.empty()))
@@ -474,10 +474,10 @@ void apply_mqtt_config(mqtt_instance& mq, const runtime_config& cfg, bool by_pre
     static const runtime_config defaults;
     if (asked("users", !cfg.mqtt_users.empty()))
         mq.set_users(cfg.mqtt_users);
-    if (asked("idp", !cfg.mqtt_idp.empty()))
-        mq.set_idp(cfg.mqtt_idp);
-    if (asked("idp_audience", !cfg.mqtt_idp_audience.empty()))
-        mq.set_idp_audience(cfg.mqtt_idp_audience);
+    if (asked("idp", !cfg.idp.empty()))
+        mq.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        mq.set_idp_audience(cfg.idp_audience);
     if (asked("acl", !cfg.mqtt_acl.empty()))
         mq.set_acl(cfg.mqtt_acl);
     if (asked("routes", !cfg.mqtt_routes.empty()))
@@ -515,8 +515,8 @@ void apply_storage_config(storage_instance& stg, const runtime_config& cfg, bool
         stg.set_dir(cfg.storage_dir);
     if (asked("anonymous", cfg.storage_anonymous))
         stg.set_anonymous(cfg.storage_anonymous);
-    if (asked("idp", !cfg.storage_idp.empty()))
-        stg.set_idp(cfg.storage_idp);
+    if (asked("idp", !cfg.idp.empty()))
+        stg.set_idp(cfg.idp);
     if (asked("acls", cfg.storage_acls))
         stg.set_acls(cfg.storage_acls);
     if (asked("max_bytes", cfg.storage_max_bytes > 0))

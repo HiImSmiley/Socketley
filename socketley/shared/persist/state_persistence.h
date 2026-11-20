@@ -17,6 +17,9 @@
 
 struct runtime_config
 {
+    // The idp runtime whose sign-ins a runtime takes, and the clients whose access tokens it takes.
+    std::string idp;
+    std::string idp_audience;
     std::string name;
     std::string id;
     runtime_type type = runtime_server;
@@ -174,7 +177,6 @@ struct runtime_config
     // Storage
     std::string storage_dir;
     bool storage_anonymous = false;
-    std::string storage_idp;
     bool storage_acls = false;
     uint64_t storage_max_bytes = 0;
     std::string storage_access_key;
@@ -244,14 +246,10 @@ struct runtime_config
     std::string tunnel_join;
     std::string tunnel_offers;
     std::string tunnel_forward;
-    std::string tunnel_idp;
-    std::string tunnel_idp_audience;
 
     // Db
     std::string db_schema;
     std::string db_keys;
-    std::string db_idp;
-    std::string db_idp_audience;
     std::string db_origins;
     uint64_t db_max_bytes = 0;
     uint64_t db_cache = 64ull << 20;
@@ -267,8 +265,6 @@ struct runtime_config
     std::string mcp_origins;
     std::string mcp_tools = "none";
     std::string mcp_instructions;
-    std::string mcp_idp;
-    std::string mcp_idp_audience;
 
     // Web
     std::string web_root;
@@ -292,8 +288,6 @@ struct runtime_config
 
     // Metrics
     std::string metrics_keys;
-    std::string metrics_idp;
-    std::string metrics_idp_audience;
     bool metrics_no_local = false;
     std::string metrics_scrape;
     std::string metrics_archive;
@@ -312,8 +306,6 @@ struct runtime_config
 
     // Mqtt; its snapshot is persistent_path and persistent_interval, as a cache's file is.
     std::string mqtt_users;
-    std::string mqtt_idp;
-    std::string mqtt_idp_audience;
     std::string mqtt_acl;
     std::string mqtt_routes;
     bool mqtt_anonymous = false;
@@ -358,8 +350,6 @@ struct runtime_config
     std::string mail_domains;
     std::string mail_hostname;
     bool mail_no_reply = false;
-    std::string mail_idp;
-    std::string mail_idp_audience;
     std::string mail_storage;
     std::string mail_users;
     std::string mail_relay;

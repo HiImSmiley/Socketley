@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <type_traits>
 #include <sys/un.h>
 #include <arpa/inet.h>
 #include "../shared/runtime/runtime_manager.h"
@@ -2086,9 +2087,46 @@ int parse_idp_flags(idp_instance* ip, const parsed_args& pa, size_t& i, std::str
     }
 }
 
+// --idp and --idp-audience, the same pair on every runtime that takes an idp's sign-ins: 0 taken, 1 refused, -1
+// for any other flag.
+template <class Idp, class Audience>
+int take_idp_pair(const parsed_args& pa, size_t& i, Idp set_idp, Audience set_audience)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    switch (pa.hashes[i])
+    {
+        case fnv1a("--idp"):
+            if (next.empty() || next.starts_with("--") || next.find_first_of("/ ") != std::string_view::npos)
+            {
+                flag_out() << "--idp requires the name of an idp runtime of this daemon\n";
+                return 1;
+            }
+            set_idp(pa.args[++i]);
+            return 0;
+        // The clients of the idp whose access tokens it takes, as a token is the application's it was given to.
+        case fnv1a("--idp-audience"):
+            if constexpr (std::is_null_pointer_v<Audience>)
+                return -1;
+            if (next.empty() || next.starts_with("--") || next.find_first_of(" ;/") != std::string_view::npos)
+            {
+                flag_out() << "--idp-audience requires the ids of the idp's clients whose tokens are taken, comma-separated\n";
+                return 1;
+            }
+            if constexpr (!std::is_null_pointer_v<Audience>)
+                set_audience(pa.args[++i]);
+            return 0;
+        default:
+            return -1;
+    }
+}
+
 int parse_db_flags(db_instance* db, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { db->set_idp(v); }, [&](std::string_view v) { db->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // The collections, their access and their indexes, a line each.
@@ -2109,24 +2147,6 @@ int parse_db_flags(db_instance* db, const parsed_args& pa, size_t& i, std::strin
                 return 1;
             }
             db->set_keys_path(pa.args[++i]);
-            return 0;
-        // The idp runtime whose accounts own documents.
-        case fnv1a("--idp"):
-            if (next.empty() || next.find_first_of("/ ") != std::string_view::npos)
-            {
-                flag_out() << "--idp requires the name of an idp runtime of this daemon\n";
-                return 1;
-            }
-            db->set_idp(pa.args[++i]);
-            return 0;
-        // The clients of the idp whose access tokens it takes, as a token is the application's it was given to.
-        case fnv1a("--idp-audience"):
-            if (next.empty() || next.find_first_of(" ;/") != std::string_view::npos)
-            {
-                flag_out() << "--idp-audience requires the ids of the idp's clients whose tokens are taken, comma-separated\n";
-                return 1;
-            }
-            db->set_idp_audience(pa.args[++i]);
             return 0;
         // The web origins a browser may call it from.
         case fnv1a("--origins"):
@@ -2225,6 +2245,10 @@ int parse_tunnel_flags(tunnel_instance* tn, const parsed_args& pa, size_t& i, st
         ++i;
         return 0;
     };
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { tn->set_idp(v); }, [&](std::string_view v) { tn->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // An edge that agents dial out to, or an agent that dials one.
@@ -2255,12 +2279,6 @@ int parse_tunnel_flags(tunnel_instance* tn, const parsed_args& pa, size_t& i, st
         case fnv1a("--forward"):
             return text("--forward", "<host>:<port>, a comma between each, where signed-in people may be carried",
                         [&](std::string_view v) { tn->set_forward(v); });
-        case fnv1a("--idp"):
-            return text("--idp", "the idp runtime whose signed-in people may use --forward",
-                        [&](std::string_view v) { tn->set_idp(v); });
-        case fnv1a("--idp-audience"):
-            return text("--idp-audience", "the clients, a comma between each, whose access tokens are taken",
-                        [&](std::string_view v) { tn->set_idp_audience(v); });
         default:
             return -1;
     }
@@ -2269,6 +2287,10 @@ int parse_tunnel_flags(tunnel_instance* tn, const parsed_args& pa, size_t& i, st
 int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { mc->set_idp(v); }, [&](std::string_view v) { mc->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // The keys that may ask, `name secret [admin]` a line.
@@ -2308,23 +2330,6 @@ int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::str
                 return 1;
             }
             mc->set_instructions(pa.args[++i]);
-            return 0;
-        // The idp runtime whose people sign in, by an access token given for this server.
-        case fnv1a("--idp"):
-            if (next.empty() || next.find_first_of("/ ") != std::string_view::npos)
-            {
-                flag_out() << "--idp requires the name of an idp runtime of this daemon\n";
-                return 1;
-            }
-            mc->set_idp(pa.args[++i]);
-            return 0;
-        case fnv1a("--idp-audience"):
-            if (next.empty() || next.find_first_of(" ;/") != std::string_view::npos)
-            {
-                flag_out() << "--idp-audience requires the ids of the idp's clients whose tokens are taken, comma-separated\n";
-                return 1;
-            }
-            mc->set_idp_audience(pa.args[++i]);
             return 0;
         default:
             return -1;
@@ -2545,30 +2550,16 @@ int parse_metrics_flags(metrics_instance* mt, const parsed_args& pa, size_t& i, 
         ++i;
         return 0;
     };
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { mt->set_idp(v); }, [&](std::string_view v) { mt->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // The service keys, `name secret` a line, as a db's.
         case fnv1a("--keys"):
             return path("--keys", "a file with one key a line: name secret",
                         [&](std::string_view v) { mt->set_keys_path(v); });
-        case fnv1a("--idp"):
-            if (next.empty() || next.find_first_of("/ ") != std::string_view::npos)
-            {
-                flag_out() << "--idp requires the name of an idp runtime of this daemon\n";
-                return 1;
-            }
-            mt->set_idp(next);
-            ++i;
-            return 0;
-        case fnv1a("--idp-audience"):
-            if (next.empty() || next.find_first_of(" ;/") != std::string_view::npos)
-            {
-                flag_out() << "--idp-audience requires the ids of the idp's clients whose tokens are taken, comma-separated\n";
-                return 1;
-            }
-            mt->set_idp_audience(next);
-            ++i;
-            return 0;
         case fnv1a("--local"):
             mt->set_local(true);
             return 0;
@@ -2700,6 +2691,10 @@ int parse_mail_flags(mail_instance* ml, const parsed_args& pa, size_t& i, std::s
         (ml->*set)(pa.args[++i]);
         return 0;
     };
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { ml->set_idp(v); }, [&](std::string_view v) { ml->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // Mail from users who sign in, with STARTTLS (587) and over TLS from the first byte (465).
@@ -2904,17 +2899,6 @@ int parse_mail_flags(mail_instance* ml, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--no-reply"):
             ml->set_no_reply(true);
             return 0;
-        case fnv1a("--idp"):
-            return runtime("--idp requires the name of an idp runtime of this daemon\n", &mail_instance::set_idp, false);
-        // The clients of the idp whose access tokens it takes, as a token is the application's it was given to.
-        case fnv1a("--idp-audience"):
-            if (next.empty() || next.find_first_of(" ;/") != std::string_view::npos)
-            {
-                flag_out() << "--idp-audience requires the ids of the idp's clients whose tokens are taken, comma-separated\n";
-                return 1;
-            }
-            ml->set_idp_audience(pa.args[++i]);
-            return 0;
         // The storage runtime and bucket the mailboxes are kept in.
         case fnv1a("--storage"):
             return runtime("--storage requires a storage runtime of this daemon, as name or name/bucket\n",
@@ -3016,6 +3000,10 @@ int parse_mqtt_flags(mqtt_instance* mq, const parsed_args& pa, size_t& i, std::s
         (mq->*set)(pa.args[++i]);
         return 0;
     };
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { mq->set_idp(v); }, [&](std::string_view v) { mq->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // Accounts with a password, `user:hash` a line.
@@ -3030,24 +3018,6 @@ int parse_mqtt_flags(mqtt_instance* mq, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--routes"):
             return file("--routes requires the absolute path of a file of topic rules, `filter -> target` a line\n",
                         &mqtt_instance::set_routes);
-        // The idp runtime whose access tokens sign clients in.
-        case fnv1a("--idp"):
-            if (next.empty() || next.find_first_of("/ ") != std::string_view::npos)
-            {
-                flag_out() << "--idp requires the name of an idp runtime of this daemon\n";
-                return 1;
-            }
-            mq->set_idp(pa.args[++i]);
-            return 0;
-        // The clients of the idp whose access tokens it takes, as a token is the application's it was given to.
-        case fnv1a("--idp-audience"):
-            if (next.empty() || next.find_first_of(" ;/") != std::string_view::npos)
-            {
-                flag_out() << "--idp-audience requires the ids of the idp's clients whose tokens are taken, comma-separated\n";
-                return 1;
-            }
-            mq->set_idp_audience(pa.args[++i]);
-            return 0;
         case fnv1a("--anonymous"):
             mq->set_anonymous(true);
             return 0;
@@ -3155,6 +3125,9 @@ int parse_mqtt_flags(mqtt_instance* mq, const parsed_args& pa, size_t& i, std::s
 int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
                         std::string_view /*name*/)
 {
+    // The idp runtime whose sign-in the web interface takes; it takes sessions alone, no access tokens.
+    if (const int taken = take_idp_pair(pa, i, [&](std::string_view v) { stg->set_idp(v); }, nullptr); taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // Where the buckets live.  Made absolute by the CLI against the
@@ -3179,17 +3152,6 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         case fnv1a("--anonymous"):
             stg->set_anonymous(true);
             return 0;
-        // The idp runtime whose sign-in the web interface takes.
-        case fnv1a("--idp"):
-        {
-            if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].find_first_of("/ ") != std::string_view::npos)
-            {
-                flag_out() << "--idp requires the name of an idp runtime of this daemon\n";
-                return 1;
-            }
-            stg->set_idp(pa.args[++i]);
-            return 0;
-        }
         // Off by default, as S3 has ACLs: a bucket given no ownership controls takes them.
         case fnv1a("--acls"):
             stg->set_acls(true);
