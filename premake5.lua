@@ -4877,7 +4877,9 @@ project "test_mail"
             "socketley/shared/net/public_suffix.cpp", "socketley/shared/net/idna.cpp",
             "socketley/runtime/mail/mail_sieve_store.cpp",
             "socketley/runtime/mail/managesieve_session.cpp", "socketley/runtime/mail/imap_order.cpp",
-            "socketley/shared/util/deflate.cpp", "socketley/shared/util/inflate.cpp" }
+            "socketley/shared/util/deflate.cpp", "socketley/shared/util/inflate.cpp",
+            -- mail_verify asks dns_client; Release's LTO drops the unreferenced call, a Sanitize link does not.
+            "socketley/shared/net/dns_client.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"
