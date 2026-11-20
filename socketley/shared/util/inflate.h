@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace socketley
@@ -29,6 +30,8 @@ public:
     result run(std::string& out, size_t max_out);
 
     uint64_t produced() const { return m_produced; }
+    // After done: what was fed past the stream's end, from the byte after its last, which a gzip trailer begins.
+    std::string_view rest() const;
 
     struct huffman
     {

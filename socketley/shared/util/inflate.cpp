@@ -67,6 +67,12 @@ void inflater::feed(const uint8_t* p, size_t n)
     m_in.append(reinterpret_cast<const char*>(p), n);
 }
 
+std::string_view inflater::rest() const
+{
+    const size_t at = static_cast<size_t>((m_bit + 7) >> 3);
+    return at >= m_in.size() ? std::string_view() : std::string_view(m_in).substr(at);
+}
+
 void inflater::compact()
 {
     const size_t used = static_cast<size_t>(m_bit >> 3);

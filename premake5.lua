@@ -1497,6 +1497,7 @@ project "fuzz_decoders"
         "socketley/shared/net/public_suffix.cpp",
         "socketley/shared/util/base64.cpp",
         "socketley/shared/persist/tar_archive.cpp",
+        "socketley/shared/util/gzip.cpp",
         "socketley/shared/util/inflate.cpp",
         "socketley/shared/util/deflate.cpp",
         "socketley/shared/util/crc.cpp",
@@ -3481,7 +3482,7 @@ project "test_persist"
     links { "dl", "crypto" }
 
     files { "test/unit/test_persist.cpp", "socketley/shared/persist/tar_archive.cpp", "socketley/shared/util/deflate.cpp",
-            "socketley/shared/util/inflate.cpp", "socketley/shared/util/crc.cpp",
+            "socketley/shared/util/inflate.cpp", "socketley/shared/util/gzip.cpp", "socketley/shared/util/crc.cpp",
             "socketley/shared/crypto/key_file.cpp" }
 
     filter "configurations:Debug"

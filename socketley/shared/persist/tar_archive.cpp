@@ -20,6 +20,7 @@
 
 #include "../util/crc.h"
 #include "../util/deflate.h"
+#include "../util/gzip.h"
 #include "../util/inflate.h"
 
 namespace socketley
@@ -454,43 +455,36 @@ bool tar_reader::open(const std::string& path, std::string& why)
         why = path + " could not be read: " + std::strerror(errno);
         return false;
     }
-    char head[10];
-    const ssize_t n = ::read(m_fd, head, sizeof head);
-    if (n == 10 && head[0] == '\x1f' && head[1] == '\x8b')
+    // The first bytes say whether it is gzip; its header, read as shared/util/gzip has it, may run past them.
+    std::string head;
+    gzip::header_status st = gzip::header_status::incomplete;
+    size_t head_len = 0;
+    for (;;)
     {
-        if (head[2] != 8)
+        char buf[4096];
+        const ssize_t r = ::read(m_fd, buf, sizeof buf);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r > 0)
+            head.append(buf, static_cast<size_t>(r));
+        st = gzip::header_length(head, head_len);
+        if (st != gzip::header_status::incomplete || r <= 0 || head.size() > (1u << 20))
+            break;
+    }
+    if (head.size() >= 2 && head[0] == '\x1f' && head[1] == '\x8b')
+    {
+        if (st != gzip::header_status::ok)
         {
-            why = path + " is gzip of a method other than DEFLATE";
+            why = path + (st == gzip::header_status::bad ? " has a gzip header that is not one DEFLATE is read by"
+                                                          : " ends inside its gzip header");
             return false;
         }
         m_gzip = true;
         m_z = std::make_unique<inflater>();
-        // What follows the fixed part as its flags say: extra field, name, comment, header CRC.
-        const uint8_t flags = static_cast<uint8_t>(head[3]);
-        const auto skip = [&](size_t len) {
-            std::string tmp(len, '\0');
-            return len == 0 || ::read(m_fd, tmp.data(), len) == static_cast<ssize_t>(len);
-        };
-        bool whole = true;
-        if (flags & 4)
-        {
-            unsigned char x[2];
-            whole = ::read(m_fd, x, 2) == 2 && skip(static_cast<size_t>(x[0]) | static_cast<size_t>(x[1]) << 8);
-        }
-        for (const uint8_t f : {uint8_t(8), uint8_t(16)})
-            if (whole && (flags & f))
-                for (char c = 1; whole && c != 0;)
-                    whole = ::read(m_fd, &c, 1) == 1;
-        if (whole && (flags & 2))
-            whole = skip(2);
-        if (!whole)
-        {
-            why = path + " ends inside its gzip header";
-            return false;
-        }
+        m_z->feed(reinterpret_cast<const uint8_t*>(head.data() + head_len), head.size() - head_len);
+        return true;
     }
-    else if (n > 0)
-        m_raw.assign(head, static_cast<size_t>(n));
+    m_raw = std::move(head);
     return true;
 }
 
