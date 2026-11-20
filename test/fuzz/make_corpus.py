@@ -3710,6 +3710,29 @@ def decoders_seeds():
         "tar_gzip_header_flags": b"\6" + b"\x1f\x8b\x08\x1c\0\0\0\0\0\xff" + b"\x05\x00extra" + b"name\0comment\0",
     }
 
+
+# ─── fuzz_doq ───────────────────────────────────────────────────────────────
+# A client's stream events, [stream id][flags: 1 end, 2 unidirectional, 4 reset][length/16][bytes]; the target takes
+# data[2] * 16 + 1 bytes, so each piece below is padded to that.
+def _doq_event(sid, flags, piece):
+    n = max(0, (len(piece) - 1 + 15) // 16)
+    return bytes([sid, flags, n]) + piece + b"\0" * (n * 16 + 1 - len(piece))
+
+
+def doq_seeds():
+    m = struct.pack("!HHHHHH", 0, 0x0100, 1, 0, 0, 0) + _dns_name("www.example.lab") + struct.pack("!HH", 1, 1)
+    framed = struct.pack("!H", len(m)) + m
+    bad_id = struct.pack("!H", len(m)) + b"\x12\x34" + m[2:]
+    return {
+        "whole": bytes([0, 1, (len(framed) - 1) // 16]) + framed + b"\0" * (((len(framed) - 1) // 16) * 16 + 1 - len(framed)) if (len(framed) - 1) % 16 == 0 else _doq_event(0, 1, framed),
+        "split": bytes([0, 0, 0]) + framed[:1] + bytes([0, 1, 2]) + framed[1:34].ljust(33, b"\0"),
+        "two_streams": _doq_event(0, 0, framed[:10]) + _doq_event(1, 0, framed[:10]) + _doq_event(0, 1, framed[10:]) + _doq_event(1, 1, framed[10:]),
+        "bad_id": _doq_event(0, 1, bad_id),
+        "uni": _doq_event(0, 3, framed),
+        "reset": _doq_event(0, 0, framed[:5]) + bytes([0, 4, 0, 0]),
+        "too_long": _doq_event(0, 0, framed + b"extra"),
+    }
+
 def main(argv):
     root = argv[1] if len(argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus")
     total = 0
@@ -3725,6 +3748,7 @@ def main(argv):
                         ("bucketpolicy", bucketpolicy_seeds()),
                         ("dns", dns_seeds()),
                         ("dnsresolver", dnsresolver_seeds()),
+                        ("doq", doq_seeds()),
                         ("mqtt", mqtt_seeds()),
                         ("mail", mail_seeds()),
                         ("tunnelmux", tunnelmux_seeds()),

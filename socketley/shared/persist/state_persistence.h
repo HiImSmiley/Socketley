@@ -216,6 +216,7 @@ struct runtime_config
     uint64_t dns_logs_keep = 7ull * 86400;
     uint16_t dns_dot = 0;
     uint16_t dns_doh = 0;
+    uint16_t dns_doq = 0;
     bool dns_doh_unix = false;
     std::string dns_policy;
 

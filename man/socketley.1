@@ -15951,6 +15951,25 @@ to a multiple of 468 bytes (RFC 8467); one that offers keepalive (RFC 7828) is
 told the idle time, over DoT and TCP and never over UDP. On every transport a
 client cookie (RFC 7873) is answered with a server cookie of RFC 9018's form.
 .TP
+.BI \-\-doq " port"
+DNS over QUIC (RFC 9250) on this UDP port, usually 853: ALPN
+.BR doq ,
+a question a stream with its ID 0, on every shard, over IPv4 and IPv6 (or on
+.BR \-\-bind 's
+address), under
+.B \-\-tls
+as
+.B \-\-dot
+is and waiting for the entrance's certificate as it does. A client
+.B \-\-recursion
+admits, or one naming a device's id as the first label of its SNI, is given
+the resolver's answer, and everyone else the zones'. A stream of another kind,
+a query past its length or an ID other than 0 ends the connection with
+DOQ_PROTOCOL_ERROR. Counted as
+.B doq_conns
+and
+.BR doq_queries .
+.TP
 .BI \-\-doh " port\fR|\fPunix"
 DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port, or
 with

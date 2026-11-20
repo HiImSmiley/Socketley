@@ -156,6 +156,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_logs_keep(cfg.dns_logs_keep);
     if (asked("dot", cfg.dns_dot != 0))
         dns.set_dot_port(cfg.dns_dot);
+    if (asked("doq", cfg.dns_doq != 0))
+        dns.set_doq_port(cfg.dns_doq);
     if (asked("doh", cfg.dns_doh != 0))
         dns.set_doh_port(cfg.dns_doh);
     if (asked("doh_unix", cfg.dns_doh_unix))

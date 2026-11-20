@@ -157,6 +157,7 @@ constexpr row rows[] = {
     {"--allowlist", "D", "list", "Allow lists", "Files of names never blocked, whatever a block list says.", "Resolver", {}, "/etc/socketley/lists/ok.txt"},
     {"--policy", "D", "path", "Policy", "Its groups, clients and the names it answers itself (default: in its state).", "Resolver", {}, "/etc/socketley/home.policy"},
     {"--dot", "D", "int", "DNS over TLS", "A port where it answers over TLS (RFC 7858), under --tls's certificate.", "Resolver", {}, "853"},
+    {"--doq", "D", "int", "DNS over QUIC", "A UDP port where it answers over QUIC (RFC 9250), under --tls's certificate.", "Resolver", {}, "853"},
     {"--doh", "D", "int", "DNS over HTTPS", "A port on 127.0.0.1 for /dns-query (RFC 8484), reached through the entrance by --domain.", "Resolver", {}, "8053"},
     {"--block-answer", "D", "choice", "Block answer", "What a blocked name is answered with: null (0.0.0.0 and ::), nxdomain, nodata, refused, or an address.", "Resolver", "null,nxdomain,nodata,refused"},
 
@@ -439,6 +440,7 @@ constexpr state_key_row state_keys[] = {
     {"--allowlist", "allowlist"},
     {"--block-answer", "block_answer"},
     {"--dot", "dot"},
+    {"--doq", "doq"},
     {"--policy", "policy"},
     {"--doh", "doh"},
     {"--clients", "clients"},

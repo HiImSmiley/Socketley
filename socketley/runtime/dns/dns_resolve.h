@@ -46,10 +46,11 @@ enum class transport : uint8_t
     tcp,
     dot,       // TCP under TLS (RFC 7858)
     doh,       // HTTP (RFC 8484)
+    doq,       // QUIC (RFC 9250)
     mailbox,   // the unix datagram socket of daemon.resolver
 };
 inline bool is_stream(transport t) { return t != transport::udp; }
-inline bool is_encrypted(transport t) { return t == transport::dot || t == transport::doh; }
+inline bool is_encrypted(transport t) { return t == transport::dot || t == transport::doh || t == transport::doq; }
 const char* transport_name(transport t);
 
 // Who may ask a dns runtime to resolve (--recursion): this machine, its local networks, blocks of addresses.

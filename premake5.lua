@@ -1702,6 +1702,24 @@ project "fuzz_h2_session"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: DNS over QUIC's reading of a client's streams ───
+
+project "fuzz_doq"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_doq.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    links { "ngtcp2" }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the Sieve interpreter's step budget, over scripts and messages made to cost ───
 
 project "fuzz_h2_client"

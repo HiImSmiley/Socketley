@@ -2,6 +2,7 @@
 #include "dns_answer.h"
 #include "dns_resolve.h"
 #include "dns_doh.h"
+#include "../../shared/dns/doq.h"
 #include "dns_sign.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
@@ -300,10 +301,13 @@ public:
     std::shared_ptr<const zone_set> zones() const { return m_zones; }
     const resolve_role* role() const { return m_role.get(); }
     const doh_server* doh() const { return m_doh.get(); }
+    const doq_server* doq() const { return m_doq.get(); }
     void on_loop_turn()
     {
         if (m_doh)
             m_doh->on_loop_turn();
+        if (m_doq)
+            m_doq->flush();
         if (m_role)
             m_role->finish_jobs();
     }
@@ -470,6 +474,10 @@ private:
     std::unique_ptr<tls_context> m_tls;
     // --doh's HTTP listener, the resolver's.
     std::unique_ptr<doh_server> m_doh;
+    // --doq's endpoint on every shard's UDP port, kept until the run goes so its completions find it.
+    std::unique_ptr<doq_server> m_doq;
+    bool open_doq(std::string& why);
+    void doq_ask(const doq_server::question& q, doq_server::answer_fn answer);
     // --dot with a certificate the entrance has not written yet: its listeners open when it is there.
     bool m_cert_wait{false};
     std::unordered_map<uint64_t, std::shared_ptr<tcp_conn>> m_conns;
@@ -636,6 +644,8 @@ bool dns_run::start(std::string& why)
         else if (!open_dot(why))
             return false;
     }
+    if (m_owner.get_doq_port() && !m_cert_wait && !open_doq(why))
+        return false;
     if (m_role)
         m_role->set_idle(tcp_idle_secs, m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : dot_idle_secs);
     // A unix socket is one listener, so shard 0 alone serves it; a port is every shard's.
@@ -738,6 +748,62 @@ bool dns_run::certificate_to_come() const
     return false;
 }
 
+bool dns_run::open_doq(std::string& why)
+{
+    m_doq = std::make_unique<doq_server>(
+        [this](const doq_server::question& q, doq_server::answer_fn answer) { doq_ask(q, std::move(answer)); });
+    socketley::quic::options o;
+    o.owner = this;
+    o.port = m_owner.get_doq_port();
+    o.shard = m_owner.get_shard_index();
+    o.shards = std::max<uint32_t>(m_owner.get_shards(), 1);
+    o.cert = std::string(m_owner.get_cert_path());
+    o.key = std::string(m_owner.get_key_path());
+    o.bind = std::string(m_owner.get_bind_address());
+    o.who = "dns " + std::string(m_owner.get_name());
+    o.what = "DNS over QUIC";
+    o.max_uni_streams = 0;
+    o.inbox_tag = "socketley-doq";
+    if (!m_doq->open(o, m_loop, why))
+    {
+        why = "--doq: " + (why.empty() ? std::string("UDP port ") + std::to_string(o.port) + " could not be opened" : why);
+        m_doq.reset();
+        return false;
+    }
+    return true;
+}
+
+// A DoQ question as a DoT one is answered: the resolver's for a client it admits, the zones' for everyone.
+void dns_run::doq_ask(const doq_server::question& q, doq_server::answer_fn answer)
+{
+    runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
+    const sockaddr_storage peer = *q.peer;
+    if (m_role && q.len >= header_len && !(q.msg[2] & 0x80) && !own_name(q.msg, q.len) && m_role->admits(peer, q.device))
+    {
+        std::vector<uint8_t> out(max_message);
+        size_t n = 0;
+        const auto o = m_role->serve(q.msg, q.len, peer, transport::doq, out.data(), out.size(), n, q.device);
+        if (o == resolve_role::outcome::miss)
+        {
+            m_role->resolve(
+                q.msg, q.len, peer, transport::doq,
+                [answer](const uint8_t* m, size_t len) { answer(m, len); }, q.device);
+            return;
+        }
+        answer(out.data(), o == resolve_role::outcome::answered ? n : 0);
+        return;
+    }
+    std::vector<uint8_t> out(max_message);
+    answer_meta meta;
+    // No transfer over DoQ: --transfer's are TCP's.
+    const size_t n = m_zones ? socketley::dns::answer(*m_zones, q.msg, q.len, out.data(), max_message, /*tcp=*/true,
+                                                      false, meta)
+                             : 0;
+    if (n)
+        count(meta);
+    answer(out.data(), meta.xfr ? 0 : n);
+}
+
 bool dns_run::open_dot(std::string& why)
 {
     auto tls = std::make_unique<tls_context>();
@@ -808,6 +874,8 @@ void dns_run::stop()
     m_stopped = true;
     if (m_doh)
         m_doh->stop();
+    if (m_doq)
+        m_doq->stop();
     if (m_role)
         m_role->stop();
     for (auto& ep : m_udp)
@@ -1657,7 +1725,7 @@ void dns_run::tick()
     if (m_cert_wait && !certificate_to_come())
     {
         std::string why;
-        if (open_dot(why))
+        if (open_dot(why) && (!m_owner.get_doq_port() || open_doq(why)))
         {
             m_cert_wait = false;
             for (auto& l : m_tcp)
@@ -2052,6 +2120,11 @@ void dns_run::on_cqe(struct io_uring_cqe* cqe)
             accept_done(*l, cqe);
             return;
         }
+    if (m_doq && m_doq->owns(req))
+    {
+        m_doq->completion(req, cqe->res);
+        return;
+    }
     // The runtime's own requests first, as conn_server asks: it takes a poll for one of its connections and reads
     // the request's buffer as one, and the wake's poll above has none.
     if (m_role && m_role->on_cqe(req, cqe))
@@ -2227,6 +2300,8 @@ void dns_instance::listen_addresses(std::vector<std::string>& out) const
 {
     out.push_back("udp:" + std::to_string(effective_port()));
     out.push_back("tcp:" + std::to_string(effective_port()));
+    if (m_doq_port)
+        out.push_back("udp:" + std::to_string(m_doq_port));
 }
 
 size_t dns_instance::get_connection_count() const
@@ -2243,8 +2318,12 @@ std::string dns_instance::config_refusal() const
     if (!get_listen_path().empty())
         return "dns: --listen unix: is not served; DNS is asked over UDP and TCP\n";
     // TLS is DoT's, on a port of its own; port 53 never speaks it.
-    if (get_tls() && !m_dot_port)
+    if (get_tls() && !m_dot_port && !m_doq_port)
         return "dns: --tls secures --dot, DNS over TLS on a port of its own such as 853; port 53 never speaks TLS\n";
+    if (m_doq_port && !get_tls())
+        return "dns: --doq requires --tls, with --cert and --key or the certificate of its entrance (--proxy)\n";
+    if (m_doq_port && (m_doq_port == m_doh_port))
+        return "dns: --doq needs a port of its own; " + std::to_string(m_doq_port) + " is --doh's\n";
     if (m_dot_port && !get_tls())
         return "dns: --dot requires --tls, with --cert and --key or the certificate of its entrance (--proxy)\n";
     if (serves_doh() && !resolves())
@@ -2395,6 +2474,9 @@ std::string dns_instance::stats_lines() const
         << "dot_conns:" << c.dot_conns << "\n"
         << "dot_queries:" << c.dot_queries << "\n"
         << "dot_handshake_failed:" << c.dot_handshake_failed << "\n"
+        << "doq_conns:" << (m_run->doq() ? m_run->doq()->counted().conns : 0) << "\n"
+        << "doq_queries:" << (m_run->doq() ? m_run->doq()->counted().queries : 0) << "\n"
+        << "doq_protocol_errors:" << (m_run->doq() ? m_run->doq()->counted().protocol_errors : 0) << "\n"
         << "transfers:" << c.transfers << "\n"
         << "transfers_refused:" << c.transfers_refused << "\n"
         << "notify_sent:" << c.notify_sent << "\n"

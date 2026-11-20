@@ -57,6 +57,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   `/dns-query/<id>`, is that device and in its group whatever its address.
 - `--blocklist` and `--allowlist` take `http://` and `https://` URLs, fetched by shard 0 and asked for again a day
   later with their ETag.
+- `--doq <port>` serves DNS over QUIC (RFC 9250, ALPN `doq`) on every shard, over IPv4 and IPv6, under `--tls`, the
+  second application on the QUIC endpoint HTTP/3 runs on.
 - `--doh unix` serves DoH on a socket beside the daemon's instead of a port of loopback, which the entrance routes
   `--domain` to.
 - A resolver's `on_query` may return `{ rewrite = "name" }` (answered as an alias of it) or `{ forward = "addr" }`

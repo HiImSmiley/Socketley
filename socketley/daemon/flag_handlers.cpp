@@ -1855,6 +1855,19 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_dot_port(static_cast<uint16_t>(port));
             return 0;
         }
+        // DNS over QUIC, on a UDP port of its own, under --tls's certificate.
+        case fnv1a("--doq"):
+        {
+            uint32_t port = 0;
+            if (i + 1 >= pa.count || !socketley::parse_whole(pa.args[i + 1], port) || port == 0 || port > 65535)
+            {
+                flag_out() << "--doq requires a port from 1 to 65535, such as 853\n";
+                return 1;
+            }
+            ++i;
+            dns->set_doq_port(static_cast<uint16_t>(port));
+            return 0;
+        }
         // DNS over HTTPS behind the entrance: its HTTP/1.1 listener on loopback.
         case fnv1a("--doh"):
         {

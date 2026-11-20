@@ -105,6 +105,7 @@ const char* transport_name(transport t)
         case transport::tcp: return "tcp";
         case transport::dot: return "dot";
         case transport::doh: return "doh";
+        case transport::doq: return "doq";
         case transport::mailbox: return "unix";
     }
     return "-";

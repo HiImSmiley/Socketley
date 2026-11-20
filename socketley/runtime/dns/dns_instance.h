@@ -152,6 +152,9 @@ public:
     }
     void set_dot_port(uint16_t port) { m_dot_port = port; }
     uint16_t get_dot_port() const { return m_dot_port; }
+    // DNS over QUIC (RFC 9250) on this UDP port, under --tls's certificate as --dot; 0 for none.
+    void set_doq_port(uint16_t port) { m_doq_port = port; }
+    uint16_t get_doq_port() const { return m_doq_port; }
     // DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port, which the entrance reaches by
     // --domain; 0 for none.
     void set_doh_port(uint16_t port) { m_doh_port = port; }
@@ -198,6 +201,7 @@ private:
     bool        m_logs{true};
     uint64_t    m_logs_keep{7ull * 86400};
     uint16_t    m_dot_port{0};
+    uint16_t    m_doq_port{0};
     std::string m_policy;
     uint16_t    m_doh_port{0};
     bool        m_doh_unix{false};
