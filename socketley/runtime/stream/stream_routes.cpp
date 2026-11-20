@@ -179,6 +179,32 @@ std::string bytes_json(std::string_view bytes)
     return out + "}";
 }
 
+namespace
+{
+
+// A header's name as a JSON key: each byte that is not UTF-8 a U+FFFD, as a browser's decoder reads it.
+std::string utf8_or_replaced(std::string_view s)
+{
+    if (socketley::utf8::valid(s))
+        return std::string(s);
+    std::string out;
+    for (size_t i = 0; i < s.size();)
+    {
+        size_t n = 0;
+        for (size_t len = 1; len <= 4 && i + len <= s.size() && !n; ++len)
+            if (socketley::utf8::valid(s.substr(i, len)))
+                n = len;
+        if (n)
+            out.append(s.substr(i, n));
+        else
+            out += "\xEF\xBF\xBD";
+        i += n ? n : 1;
+    }
+    return out;
+}
+
+}   // namespace
+
 std::string record_json(const route_record& rec)
 {
     std::string o = "{\"topic\":";
@@ -192,7 +218,7 @@ std::string record_json(const route_record& rec)
         if (!first)
             o += ',';
         first = false;
-        json::quote_into(o, k);
+        json::quote_into(o, utf8_or_replaced(k));
         o += ':' + bytes_json(v);
     }
     return o + "}}";
