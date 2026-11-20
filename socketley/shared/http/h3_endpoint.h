@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "http_framing.h"
+#include "../net/quic_endpoint.h"
 #include "mux_head.h"
 
 struct sockaddr_storage;
@@ -201,6 +202,8 @@ std::string peer_text_of(const stream& st);
 ssl_st* tls_of(const stream& st);
 
 size_t open_conns(const endpoint& e);
+// The QUIC endpoint's socketley_quic_* figures.
+quic::counters quic_counted(const endpoint& e);
 // The Alt-Svc value every answer over TCP carries, or empty when no endpoint is open.
 std::string alt_svc(const endpoint& e);
 void stop(endpoint& e);

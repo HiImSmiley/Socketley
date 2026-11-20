@@ -877,6 +877,7 @@ void flush(endpoint& e)
         quic::flush(*e.qe);
 }
 size_t open_conns(const endpoint& e) { return e.qe ? quic::open_conns(*e.qe) : 0; }
+quic::counters quic_counted(const endpoint& e) { return e.qe ? quic::counted(*e.qe) : quic::counters{}; }
 std::string alt_svc(const endpoint& e) { return e.alt; }
 void release(stream& st) { st.user = 0; }
 
@@ -902,6 +903,7 @@ void endpoint_free::operator()(endpoint*) const {}
 ssl_st* tls_of(const stream&) { return nullptr; }
 bool owns_retired(const io_request*) { return false; }
 void completion_retired(io_request*, int) {}
+quic::counters quic_counted(const endpoint&) { return {}; }
 
 }   // namespace socketley::h3
 

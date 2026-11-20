@@ -126,6 +126,8 @@ public:
     // Once a second, from the runtime's tick.
     void tick();
     std::string stats_lines() const;
+    // The socketley_quic_* figures of the client endpoints quic:// and h3:// forwarders are dialled from.
+    socketley::quic::counters quic_counted() const;
 
     // resolver_transport
     bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) override;

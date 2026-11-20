@@ -98,6 +98,7 @@ void storage_run::h3_cqe(io_request* req, int res)
 }
 void storage_run::h3_flush_dirty() { if (m_h3) h3::flush(*m_h3); }
 size_t storage_run::h3_open_conns() const { return m_h3 ? h3::open_conns(*m_h3) : 0; }
+quic::counters storage_run::h3_quic_counted() const { return m_h3 ? h3::quic_counted(*m_h3) : quic::counters{}; }
 void storage_run::h3_stop() { if (m_h3) h3::stop(*m_h3); }
 uint32_t storage_run::h3_shards() const { return std::max<uint32_t>(m_owner.get_shards(), 1); }
 
@@ -276,6 +277,7 @@ bool storage_run::h3_stream_drained(const conn&) const { return true; }
 void storage_run::h3_flush_dirty() {}
 void storage_run::h3_stop() {}
 size_t storage_run::h3_open_conns() const { return 0; }
+quic::counters storage_run::h3_quic_counted() const { return {}; }
 
 }   // namespace socketley::storage
 

@@ -1980,6 +1980,16 @@ bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
     return true;
 }
 
+quic::counters resolve_role::quic_counted() const
+{
+    quic::counters q;
+    if (m_doq_up)
+        q.add(m_doq_up->quic_counted());
+    if (m_h3_up)
+        q.add(m_h3_up->quic_counted());
+    return q;
+}
+
 std::string resolve_role::stats_lines() const
 {
     std::ostringstream out;

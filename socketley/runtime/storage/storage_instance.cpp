@@ -631,6 +631,7 @@ std::string storage_instance::stats_lines() const
         << "h3_streams:" << c.h3_streams << "\n"
         << "h3_retries:" << c.h3_retries << "\n"
         << "h3_forwarded:" << c.h3_forwarded << "\n"
+        << [&] { std::string q; if (m_run->h3_enabled()) socketley::quic::put_stats(q, m_run->h3_quic_counted()); return q; }()
         << "recv_fallbacks:" << c.recv_fallbacks << "\n"
         << "recv_cancels:" << c.recv_cancels << "\n"
         << "recv_direct_bytes:" << c.recv_direct_bytes << "\n"

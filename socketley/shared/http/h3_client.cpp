@@ -443,6 +443,7 @@ void client::stop()
 }
 
 const client::counters& client::counted() const { return m->c; }
+quic::counters client::quic_counted() const { return m->ep ? quic::counted(*m->ep) : quic::counters{}; }
 
 }   // namespace socketley::h3
 
@@ -469,6 +470,7 @@ void client::flush() {}
 void client::tick(int64_t) {}
 void client::stop() {}
 const client::counters& client::counted() const { return m->c; }
+quic::counters client::quic_counted() const { return {}; }
 
 }   // namespace socketley::h3
 

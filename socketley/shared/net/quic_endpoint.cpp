@@ -163,6 +163,8 @@ struct endpoint
     // another. The shard is the first byte of every connection ID this side gives, and a packet for another shard's
     // is handed to it through that shard's inbox, a datagram socket of its own, which answers it from the same port.
     uint32_t    shard{0}, shards{1};
+    // The socketley_quic_* figures of the connections ended, and those counted as they happen.
+    counters    totals;
     int         inbox{-1};
     io_request  in_rd{};
     bool        in_pending{false};
@@ -801,6 +803,7 @@ void endpoint::retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& local, soc
     if (n > 0)
     {
         send(local, local_len, remote, remote_len, out, static_cast<size_t>(n), 0);
+        ++totals.retries;
         a->retry_sent();
     }
 }
@@ -914,6 +917,7 @@ static ngtcp2_callbacks callbacks(bool client)
         c.handshake_completed = [](ngtcp2_conn*, void* ud) -> int
         {
             auto* hc = static_cast<conn*>(ud);
+            ++hc->ep->totals.handshakes;
             return hc->ep->a->ready(*hc) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
         };
     // The client's Finished came, so it read this side's handshake: its address is its own.
@@ -921,6 +925,7 @@ static ngtcp2_callbacks callbacks(bool client)
         c.handshake_completed = [](ngtcp2_conn*, void* ud) -> int
         {
             auto* hc = static_cast<conn*>(ud);
+            ++hc->ep->totals.handshakes;
             return hc->ep->proven(*hc) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
         };
     return c;
@@ -1012,6 +1017,7 @@ std::shared_ptr<conn> endpoint::new_conn(const ngtcp2_pkt_hd& hd, const ngtcp2_c
         by_cid[k] = hc;
     }
     conns.push_back(hc);
+    ++totals.connections;
     hc->addr = address_key(remote);
     // A Retry's token proves the address now; any other connection is counted when its handshake finishes.
     if (odcid)
@@ -1321,6 +1327,17 @@ void endpoint::drop(const std::shared_ptr<conn>& hc)
     if (hc->dead)
         return;
     hc->dead = true;
+    // What the connection carried, kept in the endpoint's figures past it.
+    if (hc->q)
+    {
+        ngtcp2_conn_info ci;
+        ngtcp2_conn_get_conn_info(hc->q, &ci);
+        totals.packets_lost += ci.pkt_lost;
+        totals.bytes_received += ci.bytes_recv;
+        totals.bytes_sent += ci.bytes_sent;
+        if (ngtcp2_conn_get_handshake_completed(hc->q))
+            totals.rtt.observe_ns(ci.smoothed_rtt);
+    }
     // The application lets go of the connection's streams first; what it does may ask for the connection again.
     a->gone(*hc);
     // A dialled connection's socket: its read taken back, and the socket closed when the ring answers it.
@@ -1558,6 +1575,7 @@ std::shared_ptr<conn> endpoint::dial(const sockaddr_storage& to, socklen_t to_le
     sock& kr = *k;
     csocks.push_back(std::move(k));
     conns.push_back(hc);
+    ++totals.connections;
     arm_read(kr);
     a->opened();
     // Its Initial goes at the end of the turn, as any connection's packets do.
@@ -1609,6 +1627,21 @@ bool owns(const endpoint& e, const io_request* req)
 void completion(endpoint& e, io_request* req, int res) { e.cqe(req, res); }
 void flush(endpoint& e) { e.flush_dirty(); }
 size_t open_conns(const endpoint& e) { return e.open_conns(); }
+
+counters counted(const endpoint& e)
+{
+    counters c = e.totals;
+    for (const auto& hc : e.conns)
+        if (hc && hc->q && !hc->dead)
+        {
+            ngtcp2_conn_info ci;
+            ngtcp2_conn_get_conn_info(hc->q, &ci);
+            c.packets_lost += ci.pkt_lost;
+            c.bytes_received += ci.bytes_recv;
+            c.bytes_sent += ci.bytes_sent;
+        }
+    return c;
+}
 uint16_t port_of(const endpoint& e) { return e.port; }
 void stop(endpoint& e) { e.stop(); }
 

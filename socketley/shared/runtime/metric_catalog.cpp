@@ -52,6 +52,26 @@ constexpr field unnamed(std::string_view key, merge how)
     return field{key, family{}, {}, {}, how};
 }
 
+// ── QUIC, of every runtime that has an endpoint: storage's and a proxy's HTTP/3, a dns runtime's --doq and the
+// forwarders it dials. One family a figure for all three types, which /metrics writes under one head.
+constexpr family quic_connections{"socketley_quic_connections_total", kind::counter,
+                                  "QUIC connections a runtime's endpoints accepted or dialled."};
+constexpr family quic_handshakes{"socketley_quic_handshakes_total", kind::counter,
+                                 "QUIC handshakes a runtime's endpoints finished."};
+constexpr family quic_retries{"socketley_quic_retries_total", kind::counter,
+                              "Retries a runtime's QUIC endpoints sent a client to prove its address."};
+constexpr family quic_lost{"socketley_quic_lost_packets_total", kind::counter,
+                           "QUIC packets a runtime's connections found lost."};
+constexpr family quic_received{"socketley_quic_received_bytes_total", kind::counter,
+                               "Bytes a runtime's QUIC connections received."};
+constexpr family quic_sent{"socketley_quic_sent_bytes_total", kind::counter, "Bytes a runtime's QUIC connections sent."};
+constexpr family quic_rtt{"socketley_quic_rtt_seconds", kind::histogram,
+                          "The smoothed round trip of each QUIC connection a runtime's endpoints ended."};
+#define SOCKETLEY_QUIC_FIELDS \
+    field{"quic_connections", quic_connections}, field{"quic_handshakes", quic_handshakes}, \
+    field{"quic_retries", quic_retries}, field{"quic_packets_lost", quic_lost}, \
+    field{"quic_bytes_received", quic_received}, field{"quic_bytes_sent", quic_sent}, field{"quic_rtt", quic_rtt}
+
 // ── storage ─────────────────────────────────────────────────────────────────
 
 constexpr family storage_requests{"socketley_storage_requests_total", kind::counter,
@@ -60,6 +80,7 @@ constexpr family storage_errors{"socketley_storage_errors_total", kind::counter,
                                 "S3 errors a storage runtime answered, by code."};
 
 constexpr field storage_fields[] = {
+    SOCKETLEY_QUIC_FIELDS,
     gauge("buckets", "socketley_storage_buckets", "Buckets a storage runtime holds.", merge::first),
     gauge("objects", "socketley_storage_objects", "Objects a storage runtime holds."),
     gauge("bytes", "socketley_storage_bytes_stored", "Object bytes a storage runtime holds."),
@@ -217,6 +238,7 @@ constexpr field client_fields[] = {
 // ── proxy ───────────────────────────────────────────────────────────────────
 
 constexpr field proxy_fields[] = {
+    SOCKETLEY_QUIC_FIELDS,
     gauge("backend_connections", "socketley_proxy_backend_connections", "Connections a proxy holds to its backends now."),
     gauge("backends", "socketley_proxy_backends", "Backends a proxy was given.", merge::first),
     gauge("declared_routes", "socketley_proxy_declared_routes", "Routes a proxy enforces out of what its backends declared.",
@@ -332,6 +354,7 @@ constexpr family dns_ede{"socketley_dns_ede_total", kind::counter,
                          "Answers a resolver gave with an extended DNS error (RFC 8914), by its code."};
 
 constexpr field dns_fields[] = {
+    SOCKETLEY_QUIC_FIELDS,
     gauge("zones", "socketley_dns_zones", "Zones a dns runtime serves.", merge::first),
     gauge("records", "socketley_dns_records", "Records in the zones a dns runtime serves.", merge::first),
     member("udp_queries", dns_queries, "transport", "udp"),

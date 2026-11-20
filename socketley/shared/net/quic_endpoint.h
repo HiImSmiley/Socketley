@@ -10,8 +10,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <sys/socket.h>
+
+#include "../runtime/latency_histogram.h"
 
 struct io_request;
 class io_handler;
@@ -81,6 +84,38 @@ std::shared_ptr<conn> dial(endpoint& e, const sockaddr_storage& to, socklen_t to
 // Once per turn of the loop, after the completions: every connection whose state moved writes its packets.
 void flush(endpoint& e);
 size_t open_conns(const endpoint& e);
+
+// What an endpoint counted, for the socketley_quic_* series: connections it accepted or dialled, handshakes finished,
+// Retries sent, and of every connection ended and every one held now the packets ngtcp2 found lost and the bytes each
+// way; `rtt`, each ended connection's smoothed round trip.
+struct counters
+{
+    uint64_t connections{0}, handshakes{0}, retries{0}, packets_lost{0}, bytes_received{0}, bytes_sent{0};
+    latency_histogram rtt;
+    void add(const counters& o)
+    {
+        connections += o.connections;
+        handshakes += o.handshakes;
+        retries += o.retries;
+        packets_lost += o.packets_lost;
+        bytes_received += o.bytes_received;
+        bytes_sent += o.bytes_sent;
+        rtt.merge(o.rtt);
+    }
+};
+counters counted(const endpoint& e);
+// `c` as a runtime's stats lines: quic_connections, quic_handshakes, quic_retries, quic_packets_lost,
+// quic_bytes_received, quic_bytes_sent and the histogram quic_rtt.
+inline void put_stats(std::string& out, const counters& c)
+{
+    const std::pair<const char*, uint64_t> rows[] = {
+        {"quic_connections", c.connections}, {"quic_handshakes", c.handshakes}, {"quic_retries", c.retries},
+        {"quic_packets_lost", c.packets_lost}, {"quic_bytes_received", c.bytes_received},
+        {"quic_bytes_sent", c.bytes_sent}};
+    for (const auto& [name, v] : rows)
+        out.append(name).append(":").append(std::to_string(v)).append("\n");
+    c.rtt.put(out, "quic_rtt");
+}
 uint16_t port_of(const endpoint& e);
 // Every connection told it ends, the socket closed.
 void stop(endpoint& e);

@@ -2477,6 +2477,18 @@ std::string dns_instance::stats_lines() const
         << "doq_conns:" << (m_run->doq() ? m_run->doq()->counted().conns : 0) << "\n"
         << "doq_queries:" << (m_run->doq() ? m_run->doq()->counted().queries : 0) << "\n"
         << "doq_protocol_errors:" << (m_run->doq() ? m_run->doq()->counted().protocol_errors : 0) << "\n"
+        // Every QUIC endpoint of the runtime's, its --doq and the forwarders it dials, as one runtime's figures.
+        << [&] {
+               socketley::quic::counters q;
+               if (m_run->doq())
+                   q.add(m_run->doq()->quic_counted());
+               if (const auto* role = m_run->role())
+                   q.add(role->quic_counted());
+               std::string s;
+               if (m_run->doq() || q.connections)
+                   socketley::quic::put_stats(s, q);
+               return s;
+           }()
         << "transfers:" << c.transfers << "\n"
         << "transfers_refused:" << c.transfers_refused << "\n"
         << "notify_sent:" << c.notify_sent << "\n"

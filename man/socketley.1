@@ -28377,6 +28377,26 @@ records) with
 .B socketley_dns_denial_records
 (what is kept of them)
 .IP \(bu 2
+.BR socketley_quic_ *,
+of every runtime with a QUIC endpoint \(em a storage runtime's and an
+entrance's HTTP/3, a dns runtime's
+.B \-\-doq
+and the
+.B quic://
+and
+.B h3://
+forwarders it dials \(em each family for all of them:
+.BR _connections_total ,
+.BR _handshakes_total ,
+.BR _retries_total ,
+.BR _lost_packets_total ,
+.B _received_bytes_total
+and
+.BR _sent_bytes_total ,
+and the histogram
+.B socketley_quic_rtt_seconds
+(each connection's smoothed round trip, once it ended)
+.IP \(bu 2
 .BR socketley_idp_ *,
 among them
 .B _sign_ins_barred_total

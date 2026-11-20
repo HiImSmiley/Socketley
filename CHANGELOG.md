@@ -100,6 +100,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `SOCKETLEY_QUIC_CC` and `SOCKETLEY_QUIC_RETRY_AFTER` set every QUIC endpoint (HTTP/3, `--doq`, `quic://` and `h3://`
   forwarders); `SOCKETLEY_STORAGE_HTTP3_CC` and `_RETRY_AFTER` are still read when they are not set. A QUIC endpoint's
   messages name the runtime (`storage <name>:`, `proxy <name>:`).
+- `/metrics` has the `socketley_quic_*` series of every runtime with a QUIC endpoint (HTTP/3, `--doq`, `quic://` and
+  `h3://` forwarders): connections, handshakes, Retries, lost packets, bytes each way, and `socketley_quic_rtt_seconds`.
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.
@@ -165,6 +167,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Fixed
 
+- `/metrics` writes a family's HELP and TYPE once, with every series of it under them, where a family two runtime types
+  share would have had a head for each and Prometheus refused the scrape.
 - A resolver validates a wildcard's expansion in an NSEC3 zone by the span over the next closer name, as RFC 5155
   7.2.6 gives it; it looked for a record matching the closest encloser, which such an answer does not carry, and
   answered most names under an NSEC3 zone's wildcard SERVFAIL.

@@ -291,6 +291,7 @@ void doq_server::stop()
 }
 const doq_server::counters& doq_server::counted() const { return m->c; }
 size_t doq_server::open_conns() const { return m->ep ? quic::open_conns(*m->ep) : 0; }
+quic::counters doq_server::quic_counted() const { return m->ep ? quic::counted(*m->ep) : quic::counters{}; }
 
 
 // ─── The client ─────────────────────────────────────────────────────────────
@@ -618,6 +619,7 @@ void doq_client::stop()
 }
 
 const doq_client::counters& doq_client::counted() const { return m->c; }
+quic::counters doq_client::quic_counted() const { return m->ep ? quic::counted(*m->ep) : quic::counters{}; }
 
 }   // namespace socketley::dns
 
@@ -644,6 +646,7 @@ void doq_server::flush() {}
 void doq_server::stop() {}
 const doq_server::counters& doq_server::counted() const { return m->c; }
 size_t doq_server::open_conns() const { return 0; }
+quic::counters doq_server::quic_counted() const { return {}; }
 
 
 struct doq_client::impl
@@ -663,6 +666,7 @@ void doq_client::flush() {}
 void doq_client::tick(int64_t) {}
 void doq_client::stop() {}
 const doq_client::counters& doq_client::counted() const { return m->c; }
+quic::counters doq_client::quic_counted() const { return {}; }
 
 }   // namespace socketley::dns
 

@@ -11065,6 +11065,8 @@ std::string proxy_instance::stats_lines() const
         for (const auto& [name, value] : rows)
             st::put(out, name, value);
     }
+    if (m_h3)
+        socketley::quic::put_stats(out, socketley::h3::quic_counted(*m_h3));
 
     // Pool stats
     size_t pool_total = 0;

@@ -57,6 +57,8 @@ public:
     };
     const counters& counted() const;
     size_t open_conns() const;
+    // The endpoint's socketley_quic_* figures.
+    quic::counters quic_counted() const;
 
     // The application on the endpoint, which fuzz_doq drives without a socket.
     struct impl;
@@ -94,6 +96,7 @@ public:
         uint64_t sent{0}, connects{0}, failed{0};
     };
     const counters& counted() const;
+    quic::counters quic_counted() const;
 
     struct impl;
     std::unique_ptr<impl> m;

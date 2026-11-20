@@ -11,6 +11,8 @@
 
 #include <sys/socket.h>
 
+#include "../net/quic_endpoint.h"
+
 struct io_request;
 class event_loop;
 class io_handler;
@@ -48,6 +50,8 @@ public:
         uint64_t sent{0}, connects{0}, failed{0};
     };
     const counters& counted() const;
+    // The endpoint's socketley_quic_* figures.
+    quic::counters quic_counted() const;
 
     struct impl;
     std::unique_ptr<impl> m;

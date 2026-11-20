@@ -671,6 +671,8 @@ public:
     bool h3_enabled() const { return m_h3 != nullptr; }
     // QUIC connections open now, their handshakes done or not.
     size_t h3_open_conns() const;
+    // The HTTP/3 endpoint's socketley_quic_* figures.
+    socketley::quic::counters h3_quic_counted() const;
     // The domains a Host of `<bucket>.<domain>` addresses a bucket under; none serves path style only.
     void set_website_domains(std::vector<std::string> d) { m_website_domains = std::move(d); }
     void set_domains(std::vector<std::string> d) { m_domains = std::move(d); }
