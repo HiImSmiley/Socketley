@@ -19,6 +19,13 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Security
 
+- **One key no longer hides an SMB folder**: a key with an empty name (`a//b`) or a
+  backslash, which S3 and WebDAV took, made the whole folder's SMB listing fail for
+  every client. Such keys are now listed as Services for Macintosh writes them
+  (U+F001..U+F029) and open by that name, or left out when no name can stand for
+  them; WebDAV builds its keys as SMB does and refuses `..`, empty names and NUL with
+  400; and a named stream (`file:Zone.Identifier`) is refused instead of being stored
+  as a key, `file::$DATA` being the file.
 - **`--max-bytes` holds for SMB**: a file written over SMB was committed without
   the check S3 and WebDAV PUTs pass, so a runtime of one shard with `--max-bytes 1M`
   stored 15 MB, and a file being written was held whole in `tmp/` before any check.

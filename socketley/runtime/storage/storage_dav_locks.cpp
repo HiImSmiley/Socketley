@@ -1099,8 +1099,7 @@ bool if_resource(const fs::if_list& l, const std::string& bucket, const std::str
     std::string decoded;
     if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
         return false;
-    split_dav(decoded, b, k);
-    return true;
+    return split_dav(decoded, b, k);
 }
 
 }   // namespace
@@ -1117,7 +1116,9 @@ bool storage_run::dav_if_fetch(const std::shared_ptr<conn>& c, std::function<voi
     if (!h.ok)
         return true;
     std::string bucket, path;
-    split_dav(c->req.key, bucket, path);
+    // A name no file may have is refused by the request itself, after this.
+    if (!split_dav(c->req.key, bucket, path))
+        return true;
     std::vector<std::pair<std::string, std::string>> want;
     for (const fs::if_list& l : h.lists)
     {

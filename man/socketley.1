@@ -14801,6 +14801,20 @@ that sealed every session it could was the default until this release. A request
 a listing as ListBucket of its folder, a read as GetObject with the object's own
 grants, a write as PutObject and a removal as DeleteObject.
 .PP
+A name is a key's under the same rules over SMB and
+.BR /~dav/ :
+its names are made NFC, and an empty one, \(lq.\(rq, \(lq..\(rq, NUL and other
+control characters are refused (SMB's OBJECT_NAME_INVALID, WebDAV's 400). A
+character no Windows name holds, which an S3 key may (\e : * ? \(dq < > | and a
+last space or period), is listed to an SMB client as Services for Macintosh writes
+it, in U+F001 to U+F029, as macOS and the Linux client's
+.B mapposix
+show it, and that name opens the key; a key no Windows name can stand for, such as
+one with an empty name (\(lqa//b\(rq), is left out of the listing. A file's
+.B ::$DATA
+stream is the file itself; any other stream, such as the Zone.Identifier Windows
+writes beside a download, is refused, so no stream becomes a key.
+.PP
 A file is written at any offset into a file of the bucket's
 .IR tmp/ ,
 laid out as its object is, and that file becomes the object, renamed into place

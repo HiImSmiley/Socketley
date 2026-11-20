@@ -78,3 +78,59 @@ TEST_CASE("FILETIME and milliseconds since 1970")
     CHECK(ms_of_filetime(filetime_of_ms(1'700'000'000'123)) == 1'700'000'000'123);
     CHECK(ms_of_filetime(5) == 0);
 }
+
+TEST_CASE("a Windows path's streams and SFM characters, and a key's name as a Windows client is given it")
+{
+    std::string out;
+    // The unnamed $DATA stream is the file itself, in any case; any other stream is no key.
+    CHECK(windows_path("dir\\a.txt::$DATA", out) == fs_err::ok);
+    CHECK(out == "dir/a.txt");
+    CHECK(windows_path("a.txt::$data", out) == fs_err::ok);
+    CHECK(out == "a.txt");
+    CHECK(windows_path("a.zip:Zone.Identifier:$DATA", out) == fs_err::name_invalid);
+    CHECK(windows_path("a.zip:Zone.Identifier", out) == fs_err::name_invalid);
+    CHECK(windows_path("a:b", out) == fs_err::name_invalid);
+    CHECK(windows_path("dir::$DATA\\a", out) == fs_err::name_invalid);
+    CHECK(windows_path("a.txt:", out) == fs_err::name_invalid);
+    // SFM's private-use characters are the ones they stand for: a Mac's "a:b" and "x." and a key's backslash.
+    CHECK(windows_path("a\xEF\x80\xA2" "b\\x\xEF\x80\xA9", out) == fs_err::ok);
+    CHECK(out == "a:b/x.");
+    CHECK(windows_path("k\xEF\x80\xA6" "v", out) == fs_err::ok);
+    CHECK(out == "k\\v");
+    CHECK(windows_path("", out) == fs_err::ok);
+    CHECK(out.empty());
+    CHECK(windows_path("dir\\", out) == fs_err::ok);
+    CHECK(out == "dir/");
+    // A '/' is in no Windows name.
+    CHECK(windows_path("a/b", out) == fs_err::name_invalid);
+    // A control character SFM stands for is refused when the path is made a key.
+    std::string key;
+    CHECK(windows_path("a\xEF\x80\x81", out) == fs_err::ok);
+    CHECK(path_to_key(out, '/', "", false, key) == fs_err::name_invalid);
+    // A backslash SFM stands for is a name's, not a separator.
+    CHECK(windows_path("d\\k\xEF\x80\xA6v", out) == fs_err::ok);
+    CHECK(path_to_key(out, '/', "", false, key) == fs_err::ok);
+    CHECK(key == "d/k\\v");
+
+    // Back: what no Windows name holds is written as SFM writes it, a last space or period too.
+    CHECK(windows_name("plain.txt") == "plain.txt");
+    CHECK(windows_name("a\\b") == "a\xEF\x80\xA6" "b");
+    CHECK(windows_name("q:x*?\"<>|") ==
+          "q\xEF\x80\xA2" "x\xEF\x80\xA1\xEF\x80\xA5\xEF\x80\xA0\xEF\x80\xA3\xEF\x80\xA4\xEF\x80\xA7");
+    CHECK(windows_name("end. ") == "end.\xEF\x80\xA8");
+    CHECK(windows_name("end.") == "end\xEF\x80\xA9");
+    CHECK(windows_name("a b.c") == "a b.c");
+    // What cannot be given at all: an empty name, ".", "..", NUL, a control character, one holding SFM's own range.
+    CHECK(windows_name("").empty());
+    CHECK(windows_name(".").empty());
+    CHECK(windows_name("..").empty());
+    CHECK(windows_name(std::string("a\0b", 3)).empty());
+    CHECK(windows_name("a\x01" "b").empty());
+    CHECK(windows_name("a\xEF\x80\xA2" "b").empty());
+    // Every name given goes back to the key's.
+    for (const std::string n : {"a\\b", "q:x*?\"<>|", "end. ", "end.", "trail ", "x"})
+    {
+        REQUIRE(windows_path(windows_name(n), out) == fs_err::ok);
+        CHECK(out == n);
+    }
+}

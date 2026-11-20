@@ -145,7 +145,7 @@ file_basics connection::basics_of(const fs::node& n) const
 info_entry connection::entry_of(const open& o) const
 {
     info_entry e;
-    e.name      = std::string(fs::leaf(o.key));
+    e.name      = fs::windows_name(fs::leaf(o.key));
     e.basics    = basics_of(o.n);
     if (!o.directory && (o.staging || (o.handle && o.handle->staged_size(e.basics.end_of_file))))
     {
@@ -1187,8 +1187,9 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         return;
     }
     const bool want_dir = q.options & opt_directory;
-    std::string key;
-    if (const fs::fs_err e = fs::path_to_key(q.name, '\\', t.share.prefix, false, key); e != fs::fs_err::ok)
+    std::string key, path;
+    if (fs::fs_err e = fs::windows_path(q.name, path);
+        e != fs::fs_err::ok || (e = fs::path_to_key(path, '/', t.share.prefix, false, key)) != fs::fs_err::ok)
     {
         r(status_of(e), {});
         return;
@@ -2067,7 +2068,20 @@ void connection::notified(uint64_t vid, const fs::key_change& c)
             rest.pop_back();
         if (rest.empty() || (!o->watch_tree && rest.find('/') != std::string::npos))
             return {};
-        return rest;
+        // Each name as a listing gives it, and none a listing leaves out.
+        std::string out;
+        for (size_t at = 0; at <= rest.size();)
+        {
+            const size_t end = std::min(rest.find('/', at), rest.size());
+            const std::string name = fs::windows_name(std::string_view(rest).substr(at, end - at));
+            if (name.empty())
+                return {};
+            out += name;
+            if (end < rest.size())
+                out += '/';
+            at = end + 1;
+        }
+        return out;
     };
     bool dir = false, old_dir = false;
     const std::string name = seen(c.key, dir);
@@ -2492,8 +2506,11 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         }
         p->listed.erase(p->listed.begin(), p->listed.begin() + static_cast<std::ptrdiff_t>(p->listed_at));
         p->listed_at = 0;
+        // A key's name no Windows name can stand for (an empty one of "a//b", ".", a NUL) is left out, or one key
+        // would break the whole folder's listing (audit R12-H6); the rest are written as SFM writes them.
         for (fs::entry& x : page)
-            p->listed.push_back(std::move(x));
+            if (x.name = fs::windows_name(x.name); !x.name.empty())
+                p->listed.push_back(std::move(x));
         p->listing_more = !next.empty();
         p->list_after = std::move(next);
         fill_listing(vid, q, std::move(out), last, first, r);
@@ -2701,8 +2718,9 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 r(status::file_closed, {});
                 return;
             }
-            std::string to;
-            if (const fs::fs_err e = fs::path_to_key(name, '\\', sh->prefix, o->directory, to); e != fs::fs_err::ok)
+            std::string to, path;
+            if (fs::fs_err e = fs::windows_path(name, path);
+                e != fs::fs_err::ok || (e = fs::path_to_key(path, '/', sh->prefix, o->directory, to)) != fs::fs_err::ok)
             {
                 r(status_of(e), {});
                 return;

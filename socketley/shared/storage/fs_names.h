@@ -23,6 +23,16 @@ fs_err check_name(std::string_view name);
 // path is the share's root, the prefix itself. `too_long` when the key would pass the store's 1024 bytes.
 fs_err path_to_key(std::string_view path, char sep, std::string_view prefix, bool folder, std::string& key);
 
+// A Windows client's path as path_to_key takes it, '/' between its names: "name::$DATA" is the file itself, a named
+// stream (a ':' in a name) or a '/' is name_invalid, since streams are no keys (share_P76 9.4), and each character
+// Services for Macintosh writes in U+F001..U+F029 is the one it stands for (" * : < > ? \ | and a last space or period).
+fs_err windows_path(std::string_view path, std::string& out);
+
+// A key's name as a Windows client is given it, each character no Windows name holds written as SFM writes it; empty
+// when the name cannot be given at all: one check_name refuses, or one holding U+F001..U+F029 itself, which would
+// open another key.
+std::string windows_name(std::string_view name);
+
 // The last name of a key, a folder's without its slash.
 std::string_view leaf(std::string_view key);
 

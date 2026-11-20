@@ -12,6 +12,7 @@
 #include "s3_names.h"
 #include "s3_xml.h"
 #include "sse.h"
+#include "../../shared/storage/fs_names.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/persist/state_persistence.h"
 #include "../../shared/json/json_escape.h"
@@ -110,11 +111,14 @@ std::string dav_href(std::string_view bucket, std::string_view key)
     return h;
 }
 
-void split_dav(std::string_view rest, std::string& bucket, std::string& key)
+// The bucket and the key a path under /~dav/ names, the names checked and made NFC as every file protocol's are
+// (fs::path_to_key, audit R12-H7); false for a name no file may have: "..", ".", an empty one, NUL, a control character.
+bool split_dav(std::string_view rest, std::string& bucket, std::string& key)
 {
     const size_t slash = rest.find('/');
     bucket.assign(rest.substr(0, slash));
-    key.assign(slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1));
+    return fs::path_to_key(slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1), '/', {},
+                           false, key) == fs::fs_err::ok;
 }
 
 // ─── The applications ───────────────────────────────────────────────────────
@@ -463,7 +467,11 @@ void storage_run::op_dav(const std::shared_ptr<conn>& c)
     if (!app_login(c, "socketley"))
         return;
     std::string bucket, key;
-    split_dav(r.key, bucket, key);
+    if (!split_dav(r.key, bucket, key))
+    {
+        app_reply(c, 400, "That is no name a file or a folder may have.\n");
+        return;
+    }
     // A file's upload in parts, S3's multipart under the drive's sign-in, so a browser sends a large file's parts
     // side by side: POST ?uploads begins it, PUT ?partNumber&uploadId streams a part, POST ?uploadId completes it
     // and DELETE ?uploadId abandons it, each judged by the policies as the S3 operation it is; GET ?uploadId lists the
@@ -597,7 +605,11 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         return;
     s3_request& r = c->req;
     std::string bucket, key;
-    split_dav(r.key, bucket, key);
+    if (!split_dav(r.key, bucket, key))
+    {
+        app_reply(c, 400, "That is no name a file or a folder may have.\n");
+        return;
+    }
     const std::string_view m = r.method;
     const bool folder_path = key.empty() || key.back() == '/';
 
@@ -761,7 +773,11 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                         app_reply(cc, 400, "A Destination under /~dav/ is needed.\n");
                         return;
                     }
-                    split_dav(decoded, dst_b, dst_k);
+                    if (!split_dav(decoded, dst_b, dst_k))
+                    {
+                        app_reply(cc, 400, "That Destination is no name a file or a folder may have.\n");
+                        return;
+                    }
                     if (dst_b.empty())
                     {
                         app_reply(cc, 403, "A folder is copied into a bucket.\n");
@@ -869,7 +885,11 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 app_reply(cc, 400, "A Destination under /~dav/ is needed.\n");
                 return;
             }
-            split_dav(decoded, dst_b, dst_k);
+            if (!split_dav(decoded, dst_b, dst_k))
+            {
+                app_reply(cc, 400, "That Destination is no name a file or a folder may have.\n");
+                return;
+            }
             // A Destination with a slash names the resource all the same, a file once this lands there.
             while (!dst_k.empty() && dst_k.back() == '/')
                 dst_k.pop_back();

@@ -132,6 +132,52 @@ fs_err path_to_key(std::string_view path, char sep, std::string_view prefix, boo
     return key.size() > key_max ? fs_err::too_long : fs_err::ok;
 }
 
+fs_err windows_path(std::string_view path, std::string& out)
+{
+    out.clear();
+    out.reserve(path.size());
+    for (size_t at = 0; at <= path.size();)
+    {
+        const size_t end = std::min(path.find('\\', at), path.size());
+        std::string_view name = path.substr(at, end - at);
+        if (const size_t colon = name.find(':'); colon != std::string_view::npos)
+        {
+            // MS-FSCC 2.1.5.1: name:stream:type, where only the unnamed $DATA stream, the file's own bytes, is had.
+            std::string type;
+            if (end < path.size() || !unicode::fold(name.substr(colon), type) || type != "::$data")
+                return fs_err::name_invalid;
+            name = name.substr(0, colon);
+        }
+        for (size_t i = 0; i < name.size();)
+        {
+            const uint32_t cp = unicode::decode(name, i);
+            if (cp == unicode::invalid || cp == '/')
+                return fs_err::name_invalid;
+            unicode::append(out, unicode::sfm_to_native(cp));
+        }
+        if (end < path.size())
+            out += '/';
+        at = end + 1;
+    }
+    return fs_err::ok;
+}
+
+std::string windows_name(std::string_view name)
+{
+    if (check_name(name) != fs_err::ok)
+        return {};
+    std::string out;
+    out.reserve(name.size() + 8);
+    for (size_t i = 0; i < name.size();)
+    {
+        const uint32_t cp = unicode::decode(name, i);
+        if (cp >= 0xf001 && cp <= 0xf029)
+            return {};
+        unicode::append(out, unicode::sfm_from_native(cp, i == name.size()));
+    }
+    return out;
+}
+
 std::string_view leaf(std::string_view key)
 {
     if (!key.empty() && key.back() == '/')
