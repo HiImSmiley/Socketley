@@ -521,6 +521,9 @@ public:
                 tls_context::report_inbound_failures();
                 // Session ticket keys past their two periods, wiped although no handshake came to do it.
                 ticket_keys::tick();
+                // What the runtime's own turn queued for the daemon or a sibling goes now, not after the 20 ms fallback.
+                m_writer.flush();
+                for_each_link([](shard_link& link) { link.pump(); });
             }
 
             // A state the runtime reached on its own, reported as soon as it

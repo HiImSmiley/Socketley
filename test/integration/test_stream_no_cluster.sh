@@ -6,6 +6,7 @@
 #
 # What each part would catch:
 #   * a metadata that names a broker per shard, or a per-shard port bound, under --no-cluster
+#   * a produce passed on to the leading shard answered a turn's wait (20 ms) later than one led where it came in
 #   * a produce, fetch, ListOffsets or DeleteRecords on one connection refused NOT_LEADER for a partition another
 #     shard leads, or a group's request refused NOT_COORDINATOR, so a client loops for ever
 #   * a fetch waiting at the end of another shard's partition answered at its deadline though a record came
@@ -79,6 +80,24 @@ check("broker 0 leads every partition", sorted(leaders.items()) == [(p, 0) for p
 # One connection lands on one shard, so most of the eight partitions are led by another.
 got = [k.produce(c, "spread", p, k.batch([(None, b"p%d" % p, [])]))[1:] for p in range(8)]
 check("one connection produces to every partition", got == [(0, 0)] * 8, got)
+# A produce another shard leads costs about what one this shard leads does: its answer leaves with the turn that has it.
+k.create_topics(c, "lat", 8)
+for _ in range(50):
+    _, topics = k.metadata(c, ["lat"], 1)
+    if topics.get("lat", (3, []))[0] == 0 and len(topics["lat"][1]) == 8:
+        break
+    time.sleep(0.1)
+med = {}
+for p in range(8):
+    ts = []
+    for i in range(20):
+        t0 = time.time()
+        k.produce(c, "lat", p, k.batch([(None, b"t%d" % i, [])]))
+        ts.append(time.time() - t0)
+    med[p] = sorted(ts)[len(ts) // 2]
+spread_ms = (max(med.values()) - min(med.values())) * 1000
+check("a produce passed on to another shard is answered within 5 ms of one this shard leads",
+      spread_ms < 5, {p: round(v * 1000, 2) for p, v in med.items()})
 reads = []
 for p in range(8):
     err, part = k.fetch(c, "spread", p, 0)
