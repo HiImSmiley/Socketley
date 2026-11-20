@@ -79,6 +79,12 @@ int cli_stream_dump(int argc, char** argv)
     const char* bad_open = nullptr;
     while (at < data.size())
     {
+        // The zeros a running stream writes ahead of its active segment's batches end what it has written.
+        if (data.find_first_not_of('\0', at) == std::string::npos)
+        {
+            std::cout << "at position " << at << ": " << data.size() - at << " bytes of room, zeros written ahead\n";
+            break;
+        }
         sl::batch_view b;
         const char* reason = nullptr;
         if (!sl::batch_view::parse(data.data() + at, data.size() - at, b, reason))

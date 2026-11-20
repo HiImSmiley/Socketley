@@ -1,6 +1,7 @@
 #include "segment_log.h"
 
 #include "segment_log_codec.h"
+#include "segment_log_files.h"
 #include "../util/nh_hash.h"
 
 #include <algorithm>
@@ -118,10 +119,42 @@ bool ring_owner::drained() const
 
 // ─── open and recovery ──────────────────────────────────────────────────────
 
+// Zeros written over [from, to) of a segment by the shard's room thread, through a descriptor of its own.
+struct log::room
+{
+    int64_t base{0};
+    int fd{-1};
+    uint64_t from{0}, to{0};
+    // Batches below `zeroed` go on while the rest is written, since no zero is written there again.
+    std::atomic<uint64_t> zeroed{0};
+    std::atomic<bool> stop{false};
+    bool ok{false};
+    bool failed{false};
+};
+
+namespace
+{
+// A batch header of zeros where a batch would begin: the room past a segment's batches, never a batch, whose length is
+// at least its header's.
+bool zero_prefix(int fd, uint64_t pos)
+{
+    char h[batch_prefix];
+    if (::pread(fd, h, sizeof h, static_cast<off_t>(pos)) != static_cast<ssize_t>(sizeof h))
+        return false;
+    for (const char c : h)
+        if (c)
+            return false;
+    return true;
+}
+}   // namespace
+
 log::log(ring_owner& ring, std::string dir, const options& o) : m_ring(ring), m_dir(std::move(dir)), m_opt(o) {}
 
 log::~log()
 {
+    *m_alive = false;
+    if (m_room)
+        m_room->stop.store(true, std::memory_order_relaxed);
     for (auto& s : m_segs)
         if (s.fd >= 0)
             ::close(s.fd);
@@ -350,10 +383,16 @@ bool log::scan_active(segment& s, recovered& out, const header_fn& headers, std:
             m_recent_from_base = false;
         }
     }
+    // Zeros where the next batch would begin are the room a stop did not cut, cut now and nothing torn.
+    if (reason && zero_prefix(s.fd, pos))
+        reason = "";
     if (reason)
     {
-        out.torn_bytes += s.size - pos;
-        out.note = std::string(reason) + " at " + std::to_string(pos) + " of " + path_of(s.base, ".log");
+        if (*reason)
+        {
+            out.torn_bytes += s.size - pos;
+            out.note = std::string(reason) + " at " + std::to_string(pos) + " of " + path_of(s.base, ".log");
+        }
         if (::ftruncate(s.fd, static_cast<off_t>(pos)) != 0)
         {
             why = path_of(s.base, ".log") + ": the torn end could not be cut off: " + std::strerror(errno);
@@ -390,7 +429,21 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
         {
             s.max_ts = s.tindex.empty() ? -1 : s.tindex.back().first;
             m_end = std::max(m_end, s.base);
-            return true;
+            // The batches after the last indexed one walked to the end, which a room's zeros a crash left may follow.
+            uint64_t pos = s.index.back().second;
+            char h[batch_header];
+            while (pos + batch_header <= s.size &&
+                   ::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) == static_cast<ssize_t>(batch_header))
+            {
+                batch_view b;
+                if (!batch_view::parse_header(h, b) || pos + b.size() > s.size)
+                    break;
+                pos += b.size();
+            }
+            if (pos < s.size && zero_prefix(s.fd, pos) && ::ftruncate(s.fd, static_cast<off_t>(pos)) == 0)
+                s.size = pos;
+            if (pos == s.size)
+                return true;
         }
         s.index.clear();
         s.tindex.clear();
@@ -403,13 +456,15 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
             return false;
         batch_view b;
         if (!batch_view::parse_header(h, b) || pos + b.size() > s.size)
-            return false;
+            break;
         index_batch(s, b, static_cast<uint32_t>(pos));
         if (headers)
             headers(b);
         pos += b.size();
         m_end = std::max(m_end, b.last_offset() + 1);
     }
+    if (pos < s.size && zero_prefix(s.fd, pos) && ::ftruncate(s.fd, static_cast<off_t>(pos)) == 0)
+        s.size = pos;
     return pos == s.size;
 }
 
@@ -432,12 +487,15 @@ bool log::open_segment(int64_t base, std::string& why)
     m_segs.push_back(std::move(s));
     m_recent.clear();
     m_recent_from_base = true;
+    m_alloc = 0;
+    m_room_failed = false;
     return true;
 }
 
 void log::seal(segment& s)
 {
     s.sealed = true;
+    cut_room(s);
     std::string idx, tidx;
     idx.reserve(s.index.size() * 8);
     char b[12];
@@ -563,9 +621,18 @@ void log::end_of_turn(int64_t now_ms)
     const bool sync_due = m_opt.sync == sync_policy::interval && m_written > m_synced && now_ms - m_last_sync_ms >= m_opt.flush_ms;
     if (m_queued.empty() && !sync_due)
         return;
+    const size_t n = std::min(m_queued.size(), chain_max);
+    if (m_room && !m_queued.empty())
+    {
+        uint64_t end = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (m_queued[i].fd == m_segs.back().fd)
+                end = std::max(end, m_queued[i].pos + m_queued[i].len);
+        if (waits_for_room(end))
+            return;
+    }
     auto f = std::make_unique<flight>();
     f->owner = this;
-    const size_t n = std::min(m_queued.size(), chain_max);
     f->writes.reserve(n);
     for (size_t i = 0; i < n; ++i)
         f->writes.push_back(std::move(m_queued[i]));
@@ -677,7 +744,125 @@ void log::flight_done(flight* f)
         destroy();
         return;
     }
+    plan_room();
     answer_waiters();
+}
+
+// ─── the room of zeros ──────────────────────────────────────────────────────
+
+// Far enough past the end that batches arriving while it is made land before it.
+static constexpr uint64_t room_lead = 256u << 10;
+// What the thread writes at a time, and so how long a stop waits for it at most.
+static constexpr size_t room_chunk = 256u << 10;
+
+uint64_t log::room_ahead() const
+{
+    if (m_segs.empty())
+        return 0;
+    const uint64_t zeroed = m_room ? std::max(m_alloc, m_room->zeroed.load(std::memory_order_relaxed)) : m_alloc;
+    return zeroed > m_segs.back().size ? zeroed - m_segs.back().size : 0;
+}
+
+void log::plan_room()
+{
+    if (m_room || m_room_failed || !m_ring.room_runner || m_opt.room_bytes == 0 || m_opt.sync != sync_policy::always ||
+        m_segs.empty() || m_offline || m_destroyed)
+        return;
+    segment& s = m_segs.back();
+    if (s.sealed || s.size < m_opt.room_after || m_alloc >= m_opt.segment_bytes ||
+        m_alloc >= s.size + m_opt.room_bytes / 2)
+        return;
+    auto r = std::make_shared<room>();
+    r->base = s.base;
+    r->from = std::max(m_alloc, (s.size + room_lead + 4095) / 4096 * 4096);
+    r->to = std::min(r->from + m_opt.room_bytes, std::max(m_opt.segment_bytes, r->from));
+    if (r->to <= r->from)
+        return;
+    r->zeroed.store(r->from, std::memory_order_relaxed);
+    r->fd = ::dup(s.fd);
+    if (r->fd < 0)
+    {
+        m_room_failed = true;
+        return;
+    }
+    m_room = r;
+    ++m_ring.rooms;
+    std::weak_ptr<bool> alive = m_alive;
+    m_ring.room_runner(
+        [r] {
+            static const std::string zeros(room_chunk, '\0');
+            bool wrote = true;
+            uint64_t at = r->from;
+            while (wrote && at < r->to && !r->stop.load(std::memory_order_relaxed))
+            {
+                const ssize_t n = ::pwrite(r->fd, zeros.data(), static_cast<size_t>(std::min<uint64_t>(room_chunk, r->to - at)),
+                                           static_cast<off_t>(at));
+                if (n < 0 && errno == EINTR)
+                    continue;
+                wrote = n > 0;
+                if (wrote)
+                {
+                    at += static_cast<uint64_t>(n);
+                    r->zeroed.store(at, std::memory_order_release);
+                }
+            }
+            r->ok = wrote && at == r->to && ::fdatasync(r->fd) == 0;
+            r->failed = !wrote || (at == r->to && !r->ok);
+            ::close(r->fd);
+            r->fd = -1;
+        },
+        [this, r, alive] {
+            if (const auto a = alive.lock(); a && *a)
+                room_done(r);
+        });
+}
+
+void log::room_done(const std::shared_ptr<room>& r)
+{
+    if (m_room == r)
+        m_room.reset();
+    // A destroyed log's descriptors are closed, and their numbers may be another file's by now.
+    if (m_destroyed)
+        return;
+    for (auto& s : m_segs)
+        if (s.base == r->base)
+        {
+            if (!s.sealed && &s == &m_segs.back())
+            {
+                // Zeros a stopped room wrote are file it made, synced or not.
+                m_alloc = std::max(m_alloc, r->ok ? r->to : r->zeroed.load(std::memory_order_relaxed));
+                m_room_failed = r->failed;
+            }
+            else
+                cut_room(s);
+            break;
+        }
+    plan_room();
+}
+
+bool log::waits_for_room(uint64_t end)
+{
+    if (!m_room || m_room->base != m_segs.back().base ||
+        !persist::records_reach_room(end, m_room->from, m_room->zeroed.load(std::memory_order_acquire), m_room->to))
+        return false;
+    // Batches never land where zeros are still to be written: the room stops, and they go once it has.
+    m_room->stop.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+void log::cut_room(segment& s)
+{
+    // A room still writing into it is stopped, and the cut made when it is done.
+    if (m_room && m_room->base == s.base)
+    {
+        m_room->stop.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (s.fd < 0)
+        return;
+    struct stat st{};
+    if (::fstat(s.fd, &st) == 0 && static_cast<uint64_t>(st.st_size) > s.size)
+        if (::ftruncate(s.fd, static_cast<off_t>(s.size)) != 0) {}
 }
 
 void log::answer_waiters()
@@ -1268,6 +1453,8 @@ bool log::delete_before(int64_t offset)
 void log::destroy()
 {
     m_destroyed = true;
+    if (m_room)
+        m_room->stop.store(true, std::memory_order_relaxed);
     m_queued.clear();
     // The descriptors a chain still writes through are closed once it has answered.
     if (in_flight())

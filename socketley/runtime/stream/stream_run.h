@@ -462,6 +462,8 @@ private:
     std::string m_stand_in_secret;
     socketley::hash_pool m_pool{1};
     socketley::hash_pool m_cleaner{1};
+    // The thread that writes the logs' rooms of zeros, one shard's logs one after another.
+    socketley::hash_pool m_rooms{1};
     bool m_compacting{false};
     size_t m_compact_cursor{0};
     uint64_t m_compactions{0}, m_compacted_bytes{0};

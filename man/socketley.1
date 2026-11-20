@@ -20994,6 +20994,20 @@ nothing it answered under any of them; a machine that loses power can, under
 .B interval
 and
 .BR never .
+Under
+.BR always ,
+a partition written busily (1 MiB into its segment) is given a room of zeros
+ahead of its records, 8 MiB at a time, written and synced by one thread per
+shard, so syncing a batch changes neither the file's size nor its blocks and
+ext4 commits no journal transaction for it: an append and fdatasync measured
+14.9 ms against 6.4 ms into written space. A batch never goes where the zeros
+are still being written. The room is cut when the segment rolls and at a clean
+stop; after a crash the start cuts it, and does not count it as torn.
+.B stats
+gives
+.B log_room_bytes
+and
+.BR log_rooms .
 A write or sync that fails takes that partition's log offline until a restart
 (clients are answered KAFKA_STORAGE_ERROR), since after a failed sync what the
 page cache holds is unknown.

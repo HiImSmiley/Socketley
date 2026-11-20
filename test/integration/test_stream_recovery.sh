@@ -9,6 +9,8 @@
 #   * offsets reused after a restart, so two acknowledged records claim one offset
 #   * a batch the kill caught half written read back in part: every batch in the log is one send's five records,
 #     whole, and the offsets run without a gap
+#   * the room of zeros written ahead of a busy log read at the restart as a torn end, kept in the file, or appended
+#     behind, so what comes after the restart is not read
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -135,6 +137,65 @@ check("every batch in the log is one send's five records, whole", not halves, ha
 check("the offsets run from 0 without a gap", not gaps, gaps[:3])
 print("  %d acknowledged, %d in the log, %d there whole though never acknowledged" %
       (len(acked), len(have), len([kv for kv in have if kv not in acked])))
+PY
+)
+
+# A log busy enough to have a room of zeros ahead of its batches when the kill comes.
+"$BIN" rec topic create roomy --partitions 1 >/dev/null 2>&1 && ok || bad "the topic for the room is made" ""
+room_of() { "$BIN" stats rec 2>/dev/null | awk -F: '$1 ~ /log_room_bytes$/ {s += $2} END {print s + 0}'; }
+timeout 90 python3 - "$P" "$HERE" "$T/acked.room" <<'PY' &
+import sys
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+out = open(sys.argv[3], "a")
+pad = b"z" * 8000
+n = 0
+try:
+    c = k.Conn(port, timeout=5)
+    while True:
+        vals = [b"room-%d-" % (n + i) + pad for i in range(4)]
+        _, e, base = k.produce(c, "roomy", 0, k.batch([(None, v, []) for v in vals]))
+        if e == 0:
+            for i in range(4):
+                out.write("%d room-%d\n" % (base + i, n + i))
+            out.flush()
+        n += 4
+except Exception:
+    pass
+PY
+writer=$!
+for _ in $(seq 1 600); do [ "$(room_of)" -gt 0 ] && break; sleep 0.1; done
+[ "$(room_of)" -gt 0 ] && ok || bad "a log under always is given a room of zeros once it is busy" "$("$BIN" stats rec 2>&1 | grep -i room)"
+sleep 0.5
+kill_worker && ok || bad "the worker is killed with its room on the disk" ""
+wait "$writer" 2>/dev/null
+wait_up || { "$BIN" start rec >/dev/null 2>&1; wait_up; } || bad "the stream comes back after the room's kill" "$(tail -3 "$SOCKETLEY_DLOG")"
+tally < <(timeout 120 python3 - "$P" "$HERE" "$T" 2>&1 <<'PY'
+import sys
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
+acked = {}
+for line in open(sys.argv[3] + "/acked.room"):
+    off, v = line.split()
+    acked[int(off)] = v
+c = k.Conn(port)
+_, e, base = k.produce(c, "roomy", 0, k.batch([(None, b"after-the-kill", [])]))
+check("the restarted log takes a batch", e == 0, e)
+have, off = {}, 0
+while True:
+    err, part = k.fetch(c, "roomy", 0, off)
+    batches = k.read_batches(part[4]) if part[1] == 0 else []
+    if not batches:
+        break
+    for b in batches:
+        for r in b[2]:
+            have[r[0]] = r[2].split(b"-z")[0].decode() if r[2] != b"after-the-kill" else "after"
+        off = b[1] + 1
+lost = [kv for kv in acked.items() if not have.get(kv[0], "").startswith(kv[1])]
+check("every record acknowledged before the kill is there, at its offset", acked and not lost, (len(acked), lost[:3]))
+check("the batch after the restart reads, right behind them", have.get(base) == "after" and base == max(have), (base, max(have) if have else None))
 PY
 )
 

@@ -3,11 +3,16 @@
 // it: offsets assigned by the log, a sparse offset and time index, retention by time and size, a torn end cut off at
 // start, durability chosen per log, and reads handed out as spans of a file that go to a socket by sendfile.
 //
+// Under `always`, a log that is being written has a room of zeros made ahead of its end, written and synced off the
+// loop, so a sync of batches into it changes neither the file's size nor its blocks, which on ext4 spares the sync a
+// journal commit (an append and fdatasync 14.9 ms, a write into written space 6.4 ms, measured with fio).
+//
 // Writes and syncs go over the ring: one chain per log per loop turn, its writes linked ahead of one fdatasync, and at
 // most one chain in flight per log, so a sync covers every write before it. A failed write or sync takes the log
 // offline until a restart, since after a failed fsync what the page cache holds is unknown.
 #include <cstdint>
 #include <deque>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -35,6 +40,9 @@ struct options
     int64_t retention_ms = 7ll * 86400 * 1000;
     int64_t retention_bytes = -1;
     int64_t delete_delay_ms = 60000;
+    // The room of zeros made ahead at a time, once the segment holds room_after bytes; 0 makes none.
+    uint64_t room_bytes = 8u << 20;
+    uint64_t room_after = 1u << 20;
 };
 
 // Where bytes of the log lie: `len` bytes of `fd` at `pos`, the descriptor valid until the log's next retain() after
@@ -66,7 +74,11 @@ public:
     void reap();
     bool drained() const;
 
+    // Where a log's room of zeros is written: `work` run off the loop, `done` back on it; unset, no log makes one.
+    std::function<void(std::function<void()> work, std::function<void()> done)> room_runner;
+
     uint64_t fsyncs{0};
+    uint64_t rooms{0};
     uint64_t write_errors{0};
 
 private:
@@ -200,6 +212,8 @@ public:
 
     // Bytes read through blocking pread because the page cache did not have them.
     uint64_t cold_reads() const { return m_cold_reads; }
+    // Zeros on the disk past the active segment's batches, which a sync of the next ones needs no journal commit for.
+    uint64_t room_ahead() const;
 
 private:
     struct pending
@@ -245,6 +259,14 @@ private:
     bool read_at(int fd, char* buf, size_t n, uint64_t pos);
     std::string path_of(int64_t base, const char* ext) const;
     bool in_flight() const { return m_flight != nullptr; }
+    // A room asked for when the active segment's end nears what is zeroed, and one that is done taken in.
+    struct room;
+    void plan_room();
+    void room_done(const std::shared_ptr<room>& r);
+    // Whether a write chain ending at `end` of the active segment would land where the room still writes zeros.
+    bool waits_for_room(uint64_t end);
+    // A segment past its batches cut to them, once no room writes zeros into it.
+    void cut_room(segment& s);
 
     ring_owner& m_ring;
     std::string m_dir;
@@ -275,6 +297,11 @@ private:
     std::string m_offline_why;
     uint64_t m_cold_reads{0};
     bool m_destroyed{false};
+    // The room being written, and below m_alloc the active segment's file is batches or synced zeros.
+    std::shared_ptr<room> m_room;
+    uint64_t m_alloc{0};
+    bool m_room_failed{false};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 
 }   // namespace socketley::seglog

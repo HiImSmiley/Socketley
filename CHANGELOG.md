@@ -146,6 +146,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `socketley.stream.subscribe`, `unsubscribe`, `commit` and `lag` in scripts: a subscription reads every partition of
   a topic, waits at each end for what comes next, gives its function the records a batch at a time, and with
   `group=` commits what the function took, so a restarted runtime or a reloaded script goes on from there.
+- A stream under `--fsync always` writes a room of zeros ahead of a busy partition's records, so a sync of the next
+  batches commits no ext4 journal transaction; `stats` gives `log_room_bytes`. The zeros are cut at a roll, a clean
+  stop, and at the start after a crash.
 - `--no-cluster` on a stream of several shards: one broker on one port, for a network that opens one. Every shard
   answers as broker 0 and passes on what another shard leads or coordinates; a fetch sends the leading shard's file
   by sendfile all the same. `stats` counts `relayed_requests` and `relayed_bytes`.

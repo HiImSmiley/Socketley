@@ -180,6 +180,13 @@ bool stream_run::start(std::string& why)
     m_cleaner.name("stream-clean");
     if (!m_cleaner.attach(m_io))
         m_cleaner.stop();
+    m_rooms.name("stream-room");
+    if (m_rooms.attach(m_io))
+        m_ring.room_runner = [this](std::function<void()> work, std::function<void()> done) {
+            m_rooms.submit(0, std::move(work), std::move(done));
+        };
+    else
+        m_rooms.stop();
     m_loop.register_owner(this);
     if (!m_boot.listen_tcp(m_owner.get_bind_address(), m_port, m_shards > 1, false, why))
         return false;
@@ -214,6 +221,8 @@ void stream_run::stop()
     *m_alive = false;
     m_pool.retire(m_loop);
     m_cleaner.retire(m_loop);
+    m_ring.room_runner = nullptr;
+    m_rooms.retire(m_loop);
     m_boot.stop();
     if (m_own)
         m_own->stop();
@@ -1700,7 +1709,7 @@ std::string stream_run::stats() const
     namespace st = socketley::stats_text;
     std::string out;
     size_t parts = 0, segments = 0, offline = 0;
-    uint64_t log_bytes = 0, cold = 0;
+    uint64_t log_bytes = 0, cold = 0, room = 0;
     for (const auto& [name, ps] : m_parts)
         for (const auto& p : ps)
             if (p && p->log)
@@ -1709,6 +1718,7 @@ std::string stream_run::stats() const
                 segments += p->log->segment_count();
                 log_bytes += p->log->bytes();
                 cold += p->log->cold_reads();
+                room += p->log->room_ahead();
                 offline += p->log->offline() ? 1 : 0;
             }
     st::put(out, "topics", m_topics.all().size());
@@ -1716,6 +1726,8 @@ std::string stream_run::stats() const
     st::put(out, "partitions_offline", offline);
     st::put(out, "log_segments", segments);
     st::put(out, "log_bytes", log_bytes);
+    st::put(out, "log_room_bytes", room);
+    st::put(out, "log_rooms", m_ring.rooms);
     st::put(out, "groups", m_groups.all().size());
     st::put(out, "requests", m_c.requests);
     st::put(out, "records_in", m_c.records_in);

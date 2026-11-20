@@ -2,6 +2,10 @@
 #include "doctest.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <thread>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +14,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "shared/loop/event_loop.h"
@@ -294,4 +299,216 @@ TEST_CASE("a compaction keeps the newest record of each key at its own offset")
         CHECK(std::find(vals.begin(), vals.end(), v) != vals.end());
     CHECK(vals.size() < 30);
     CHECK(l->end() == 30);
+}
+
+namespace
+{
+
+// The shard's room thread as a test runs it: each room on a thread of its own, held until released, its completion
+// called when the test says.
+struct room_runner
+{
+    std::vector<std::pair<std::thread, std::function<void()>>> jobs;
+    std::atomic<bool> hold{false};
+    void attach(sl::ring_owner& ring)
+    {
+        ring.room_runner = [this](std::function<void()> work, std::function<void()> done) {
+            jobs.emplace_back(std::thread([this, work = std::move(work)] {
+                                  while (hold.load())
+                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                  work();
+                              }),
+                              std::move(done));
+        };
+    }
+    void finish()
+    {
+        auto now = std::move(jobs);
+        jobs.clear();
+        for (auto& [t, done] : now)
+        {
+            t.join();
+            done();
+        }
+    }
+    ~room_runner()
+    {
+        hold = false;
+        for (auto& [t, done] : jobs)
+            t.join();
+    }
+};
+
+sl::options room_options()
+{
+    sl::options o;
+    o.room_bytes = 1u << 20;
+    o.room_after = 64u << 10;
+    return o;
+}
+
+uint64_t file_size(const std::string& path)
+{
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
+}
+
+std::string value_of(int i) { return "v" + std::to_string(i) + "-" + std::string(2000, 'a' + i % 26); }
+
+void write_values(harness& h, room_runner& rooms, sl::log& l, int from, int to)
+{
+    for (int i = from; i < to; ++i)
+    {
+        sl::log::appended out;
+        REQUIRE(l.append_copy(batch_of({value_of(i)}), 0, out));
+        h.settle(l);
+        rooms.finish();
+    }
+}
+
+}   // namespace
+
+TEST_CASE("a log written under always is given a room of zeros, and batches synced into it do not grow the file")
+{
+    tmpdir d;
+    harness h;
+    room_runner rooms;
+    rooms.attach(*h.ring);
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", room_options(), rec, why);
+    REQUIRE(l);
+    const std::string file = d.path + "/p0/00000000000000000000.log";
+    write_values(h, rooms, *l, 0, 40);
+    CHECK(h.ring->rooms >= 1);
+    const uint64_t ahead = l->room_ahead();
+    CHECK(ahead > 0);
+    const uint64_t before = file_size(file);
+    CHECK(before > l->bytes());
+    write_values(h, rooms, *l, 40, 60);
+    CHECK(file_size(file) == before);
+    const auto vals = read_values(*l, 0);
+    REQUIRE(vals.size() == 60);
+    for (int i = 0; i < 60; ++i)
+        CHECK(vals[static_cast<size_t>(i)] == value_of(i));
+    // A clean stop cuts the zeros, so the file is its batches.
+    l->close_clean();
+    CHECK(file_size(file) == l->bytes());
+}
+
+TEST_CASE("a start after a crash cuts the room's zeros, counts nothing torn, and appends right behind the batches")
+{
+    tmpdir d;
+    const std::string file = d.path + "/p0/00000000000000000000.log";
+    uint64_t bytes = 0;
+    {
+        harness h;
+        room_runner rooms;
+        rooms.attach(*h.ring);
+        sl::log::recovered rec;
+        std::string why;
+        auto l = sl::log::open(*h.ring, d.path + "/p0", room_options(), rec, why);
+        REQUIRE(l);
+        write_values(h, rooms, *l, 0, 50);
+        REQUIRE(l->room_ahead() > 0);
+        bytes = l->bytes();
+        REQUIRE(file_size(file) > bytes);
+        // No close_clean: the process dies with its room on the disk.
+    }
+    harness h;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
+    REQUIRE(l);
+    CHECK(rec.torn_bytes == 0);
+    CHECK(rec.note.empty());
+    CHECK(l->end() == 50);
+    CHECK(file_size(file) == bytes);
+    sl::log::appended out;
+    REQUIRE(l->append_copy(batch_of({"after"}), 0, out));
+    CHECK(out.base == 50);
+    h.settle(*l);
+    const auto vals = read_values(*l, 0);
+    REQUIRE(vals.size() == 51);
+    CHECK(vals.back() == "after");
+}
+
+TEST_CASE("a sealed segment a crash left with its room keeps every later segment")
+{
+    tmpdir d;
+    sl::options o = room_options();
+    o.segment_bytes = 200u << 10;
+    {
+        harness h;
+        room_runner rooms;
+        rooms.attach(*h.ring);
+        sl::log::recovered rec;
+        std::string why;
+        auto l = sl::log::open(*h.ring, d.path + "/p0", o, rec, why);
+        REQUIRE(l);
+        write_values(h, rooms, *l, 0, 150);
+        REQUIRE(l->segment_count() >= 2);
+    }
+    // The first segment as a crash before its room was cut leaves it: zeros after its batches.
+    const std::string first = d.path + "/p0/00000000000000000000.log";
+    const uint64_t size = file_size(first);
+    REQUIRE(::truncate(first.c_str(), static_cast<off_t>(size + (64u << 10))) == 0);
+    harness h;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", o, rec, why);
+    REQUIRE(l);
+    CHECK(l->end() == 150);
+    CHECK(file_size(first) == size);
+    const auto vals = read_values(*l, 0);
+    REQUIRE(vals.size() == 150);
+    CHECK(vals.back() == value_of(149));
+}
+
+TEST_CASE("batches wait for a room still being written rather than land where its zeros go")
+{
+    tmpdir d;
+    harness h;
+    room_runner rooms;
+    rooms.attach(*h.ring);
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", room_options(), rec, why);
+    REQUIRE(l);
+    // The first room made and taken in; the next one, asked for as the batches near its end, is held.
+    write_values(h, rooms, *l, 0, 40);
+    REQUIRE(h.ring->rooms == 1);
+    rooms.hold = true;
+    int i = 40;
+    for (; i < 2000 && rooms.jobs.empty(); ++i)
+    {
+        sl::log::appended out;
+        REQUIRE(l->append_copy(batch_of({value_of(i)}), 0, out));
+        h.settle(*l);
+    }
+    REQUIRE(rooms.jobs.size() == 1);
+    // Past where the held room begins: those batches wait, the ones before it went.
+    for (int k = 0; k < 600; ++k, ++i)
+    {
+        sl::log::appended out;
+        REQUIRE(l->append_copy(batch_of({value_of(i)}), 0, out));
+        l->end_of_turn(1700000000000);
+        h.loop.poll_completions(0);
+    }
+    // Time for the ring to write every chain it may, so a batch that went past the room is on the file before its zeros.
+    for (int k = 0; k < 300; ++k)
+    {
+        l->end_of_turn(1700000000000);
+        h.loop.poll_completions(0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(l->high_watermark() < l->end());
+    rooms.hold = false;
+    rooms.finish();
+    h.settle(*l);
+    rooms.finish();
+    const auto vals = read_values(*l, 0);
+    REQUIRE(vals.size() == static_cast<size_t>(i));
+    for (int k = 0; k < i; ++k)
+        CHECK(vals[static_cast<size_t>(k)] == value_of(k));
 }
