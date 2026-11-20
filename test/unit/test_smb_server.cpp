@@ -46,6 +46,8 @@ struct client
     std::vector<std::string> sent;
     std::unique_ptr<connection> conn;
     uint64_t mid{0}, session{0};
+    // The CreditCharge each request is sent with.
+    uint16_t charge{0};
     uint32_t tree{0};
     uint16_t dialect{0};
     std::string preauth = preauth_start();
@@ -73,8 +75,9 @@ struct client
     {
         header h;
         h.command    = static_cast<uint16_t>(c);
-        h.message_id = mid++;
-        h.credits    = 32;
+        h.message_id    = mid++;
+        h.credit_charge = charge;
+        h.credits       = 32;
         h.session_id = sid;
         h.tree_id    = tid;
         std::string m;
@@ -709,6 +712,8 @@ TEST_CASE("an old client's SMB1 NEGOTIATE is answered with SMB2's wildcard, and 
     REQUIRE(parse_header(c.sent[0].substr(4), h));
     CHECK(g16(c.sent[0], 4 + 64 + 4) == dialect_wildcard);
     CHECK(c.conn->dialect() == 0);
+    // The SMB1 NEGOTIATE was message 0, so the SMB2 one is message 1.
+    c.mid = 1;
     c.negotiate({dialect_202, dialect_210});
     CHECK(c.dialect == dialect_210);
     // A malformed frame is no conversation at all.
@@ -887,6 +892,52 @@ TEST_CASE("CANCEL has no answer, MAXIMUM_ALLOWED reads a read-only share, and a 
     REQUIRE(c.close(f) == status::success);
     CHECK(c.store.objects["after.txt"] == "again");
     CHECK_FALSE(c.store.objects.contains("before.txt"));
+}
+
+TEST_CASE("each message id is taken once and only from the credits granted, and a large READ pays for its size")
+{
+    client c;
+    c.store.objects["big.bin"] = std::string(200000, 'b');
+    c.negotiate({dialect_202, dialect_210});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    // An id skipped within the window is taken later, out of order.
+    const uint64_t skipped = c.mid;
+    c.mid += 3;
+    file_id f;
+    REQUIRE(c.create("big.bin", disp_open, 0, f) == status::success);
+    const uint64_t fresh = c.mid;
+    c.mid = skipped;
+    std::string got;
+    CHECK(c.read(f, 0, 100, got) == status::success);
+    c.mid = fresh;
+    // 128 KiB asked for with one credit is refused; with the two it costs, read (MS-SMB2 3.3.5.2.5).
+    CHECK(c.read(f, 0, 131072, got) == status::invalid_parameter);
+    c.charge = 2;
+    CHECK(c.read(f, 0, 131072, got) == status::success);
+    CHECK(got.size() == 131072);
+    ++c.mid;
+    c.charge = 0;
+    // The same signed request again ends the connection, and nothing is taken after it.
+    c.sent.clear();
+    c.conn->take(c.last_request);
+    REQUIRE(c.sent.size() == 1);
+    CHECK(c.sent[0].empty());
+    c.sent.clear();
+    c.conn->take(c.request(cmd::echo, std::string("\x04\0\0\0", 4), c.session, 0));
+    CHECK(c.sent.empty());
+
+    // A message id far past every credit granted ends the connection too.
+    client d;
+    d.negotiate({dialect_210});
+    REQUIRE(d.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    d.mid = 1000000000000000ull;
+    std::string far = d.request(cmd::echo, std::string("\x04\0\0\0", 4), d.session, 0);
+    ::socketley::storage::smb::sign(d.dialect, d.signing, d.keys.signing, far);
+    d.sent.clear();
+    d.conn->take(far);
+    REQUIRE(d.sent.size() == 1);
+    CHECK(d.sent[0].empty());
 }
 
 TEST_CASE("a sign-in that offered Kerberos first is closed with a mechListMIC, and a wrong one of the client's refused")

@@ -122,6 +122,10 @@ void write_frame_length(std::string& out, size_t len);
 // The messages of a compound, each running to the next one's NextCommand, which must be 8-byte aligned and inside.
 bool split_compound(std::string_view frame, std::vector<std::string_view>& out);
 
+// The bytes a request carries or asks to be answered with, whichever is the more, which its CreditCharge pays for in
+// 64 KiB units (MS-SMB2 3.3.5.2.5); 0 for a command whose size is not charged.
+uint64_t charged_payload(std::string_view msg);
+
 // An old client's SMB1 NEGOTIATE that offers "SMB 2.002" or "SMB 2.???", which is answered with an SMB2 NEGOTIATE.
 enum class smb1_offer : uint8_t { none, smb2_002, smb2_any };
 smb1_offer smb1_negotiate(std::string_view msg);

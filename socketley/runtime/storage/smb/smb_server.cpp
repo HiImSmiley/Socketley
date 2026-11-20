@@ -195,11 +195,51 @@ connection::open* connection::find_open(const std::shared_ptr<work>& w, const fi
 
 void connection::deliver(std::string frame)
 {
+    if (m_ended)
+        return;
     (m_in_take || !m_push ? m_send : m_push)(std::move(frame));
+}
+
+void connection::end()
+{
+    if (m_ended)
+        return;
+    deliver({});
+    m_ended = true;
+}
+
+bool connection::consume(uint64_t mid, uint16_t charge)
+{
+    const uint64_t n = std::max<uint16_t>(charge, 1);
+    if (mid < m_seq_low || mid >= m_seq_high || n > m_seq_high - mid)
+        return false;
+    const size_t at = static_cast<size_t>(mid - m_seq_low);
+    for (size_t i = 0; i < n; ++i)
+        if (m_seq_used[at + i])
+            return false;
+    for (size_t i = 0; i < n; ++i)
+        m_seq_used[at + i] = true;
+    while (!m_seq_used.empty() && m_seq_used.front())
+    {
+        m_seq_used.pop_front();
+        ++m_seq_low;
+    }
+    return true;
+}
+
+uint16_t connection::grant(uint16_t asked)
+{
+    const uint64_t room = credits_window - (m_seq_high - m_seq_low);
+    const auto g = static_cast<uint16_t>(std::min<uint64_t>({std::max<uint16_t>(asked, 1), credits_max, room}));
+    m_seq_high += g;
+    m_seq_used.resize(static_cast<size_t>(m_seq_high - m_seq_low), false);
+    return g;
 }
 
 void connection::take(std::string frame, size_t off)
 {
+    if (m_ended)
+        return;
     m_in_take = true;
     struct leave
     {
@@ -230,6 +270,12 @@ void connection::take(std::string frame, size_t off)
     }
     if (const smb1_offer o = smb1_negotiate(w->frame); o != smb1_offer::none && !m_negotiated)
     {
+        // It is message 0, as an SMB2 NEGOTIATE would be (MS-SMB2 3.3.5.3.1).
+        if (!consume(0, 1))
+        {
+            end();
+            return;
+        }
         ++m_inflight;
         w->barrier = true;
         m_barrier = true;
@@ -296,6 +342,23 @@ void connection::next(const std::shared_ptr<work>& w)
     }
     w->last_session = h.session_id;
     w->last_tree    = h.tree_id;
+    // Each message id is taken once and only from those granted, so a recorded request cannot be played again
+    // (MS-SMB2 3.3.5.2.3); a CANCEL takes none.
+    if (m_ended || (h.command != static_cast<uint16_t>(cmd::cancel) && !consume(h.message_id, h.credit_charge)))
+    {
+        end();
+        finish(w);
+        return;
+    }
+    // A multi-credit request pays for its size in 64 KiB units (MS-SMB2 3.3.5.2.5).
+    if (const uint64_t size = charged_payload(msg);
+        size > 65536 && (m_dialect == dialect_202 || uint64_t{std::max<uint16_t>(h.credit_charge, 1)} < 1 + (size - 1) / 65536))
+    {
+        answer(w, h, status::invalid_parameter, {});
+        ++w->at;
+        next(w);
+        return;
+    }
     auto alive = m_alive;
     dispatch(w, h, msg, [this, alive, w, h](uint32_t status, answer_body body)
     {
@@ -341,7 +404,7 @@ void connection::answer(const std::shared_ptr<work>& w, const header& req, uint3
     h.tree_id       = req.tree_id;
     h.session_id    = req.session_id;
     h.credit_charge = req.credit_charge;
-    h.credits       = static_cast<uint16_t>(std::clamp<uint16_t>(req.credits, 1, credits_max));
+    h.credits       = grant(req.credits);
     if (w->made_session)
     {
         h.session_id = w->last_session = w->made_session;
@@ -525,6 +588,8 @@ void connection::complete(uint64_t aid, uint32_t st, std::string body)
     }
     const waiting p = std::move(it->second);
     m_pending.erase(it);
+    if (m_ended)
+        return;
     header h;
     h.command       = p.req.command;
     h.status        = st;
@@ -845,7 +910,7 @@ void connection::do_smb1_negotiate(bool any, reply r)
     header h;
     h.command = static_cast<uint16_t>(cmd::negotiate);
     h.flags   = flag_response;
-    h.credits = 1;
+    h.credits = grant(1);
     std::string msg;
     write_header(msg, h);
     msg += build_negotiate(a);
@@ -1635,7 +1700,7 @@ uint8_t connection::oplock_of_cached(uint32_t cached)
 void connection::send_break(uint64_t vid, const fs::lease_break& b)
 {
     open* o = open_of(vid);
-    if (!o || (!o->leased && !o->oplock))
+    if (m_ended || !o || (!o->leased && !o->oplock))
         return;
     if (b.ack)
     {

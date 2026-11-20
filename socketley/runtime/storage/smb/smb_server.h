@@ -74,6 +74,8 @@ public:
     static constexpr size_t   max_signing_in   = 4;
     static constexpr size_t   max_signin_bytes = 1024;
     static constexpr uint64_t signin_ms        = 10000;
+    // The most message ids a client may hold unused at once (share_P76 9.3).
+    static constexpr uint64_t credits_window   = 8192;
 
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
@@ -310,6 +312,17 @@ private:
     void start(const std::shared_ptr<work>& w);
     // The frame's answer, or the end of the connection, through `send` within take() and `push` after it.
     void deliver(std::string frame);
+    // The connection is over at once: nothing more is taken or answered (MS-SMB2's "terminate the connection").
+    void end();
+    bool                 m_ended{false};
+    // MS-SMB2 3.3.1.1's command sequence window: the message ids the client may still use, [m_seq_low, m_seq_high),
+    // and which of them it already has; each id is taken once, a request outside it or reused ends the connection.
+    bool consume(uint64_t mid, uint16_t charge);
+    // The credits an answer grants, as many as asked up to what keeps the window within credits_window.
+    uint16_t grant(uint16_t asked);
+    uint64_t             m_seq_low{0};
+    uint64_t             m_seq_high{1};
+    std::deque<bool>     m_seq_used{false};
     std::map<uint64_t, waiting> m_pending;
     // A lease's break as this connection told it (MS-SMB2's Lease.Breaking is the lease's, not an open's): which
     // the next acknowledgment answers, whichever open of the lease the break went through and whether it is still

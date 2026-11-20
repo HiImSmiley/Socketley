@@ -212,6 +212,28 @@ bool split_compound(std::string_view frame, std::vector<std::string_view>& out)
     return true;
 }
 
+uint64_t charged_payload(std::string_view msg)
+{
+    if (msg.size() < header_size + 8)
+        return 0;
+    const std::string_view b = msg.substr(header_size);
+    const auto at = [&b](size_t off) -> uint64_t { return off + 4 <= b.size() ? le32(b, off) : 0; };
+    switch (static_cast<cmd>(le16(msg, 12)))
+    {
+        // Length, what READ asks for and WRITE carries, behind StructureSize and two bytes.
+        case cmd::read:
+        case cmd::write:           return at(4);
+        // InputCount, MaxInputResponse and MaxOutputResponse.
+        case cmd::ioctl:           return std::max({at(28), at(32), at(44)});
+        case cmd::query_directory: return at(28);
+        case cmd::change_notify:   return at(4);
+        // OutputBufferLength and InputBufferLength.
+        case cmd::query_info:      return std::max(at(4), at(12));
+        case cmd::set_info:        return at(4);
+        default:                   return 0;
+    }
+}
+
 smb1_offer smb1_negotiate(std::string_view msg)
 {
     // A 32-byte header with command 0x72, a word count of 0, a byte count, and the dialects, each 0x02 and a name.
