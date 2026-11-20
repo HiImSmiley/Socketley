@@ -1,4 +1,6 @@
 #include "jmap_session.h"
+
+#include "../../shared/http/sse.h"
 #include "../../shared/http/encoding.h"
 #include "dav.h"
 #include "mail_setup.h"
@@ -1129,8 +1131,7 @@ void jmap_session::eventsource(const request& rq)
     m_stream = true;
     m_stream_state = email_state(m_store, m_user) + mailbox_state(m_store, m_user);
     m_last_sent_ms = wall::now_ms_coarse();
-    m_hooks.reply(std::string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n") +
-                  (m_from_page ? "" : "Access-Control-Allow-Origin: *\r\n") + "\r\n");
+    m_hooks.reply(socketley::http::sse::head(m_from_page ? "" : "Access-Control-Allow-Origin: *\r\n", "no-cache"));
     m_busy = false;
 }
 
@@ -1152,7 +1153,9 @@ void jmap_session::poll()
         data += ",\"Mailbox\":";
         json::quote_into(data, ms);
         data += "}}}";
-        m_hooks.reply("event: state\ndata: " + data + "\n\n");
+        std::string ev;
+        socketley::http::sse::event(ev, {}, "state", data);
+        m_hooks.reply(ev);
         m_last_sent_ms = now;
         if (m_close_after_state)
         {
@@ -1163,7 +1166,9 @@ void jmap_session::poll()
     }
     if (m_ping_s && now - m_last_sent_ms >= m_ping_s * 1000)
     {
-        m_hooks.reply("event: ping\ndata: {\"interval\":" + std::to_string(m_ping_s) + "}\n\n");
+        std::string ev;
+        socketley::http::sse::event(ev, {}, "ping", "{\"interval\":" + std::to_string(m_ping_s) + "}");
+        m_hooks.reply(ev);
         m_last_sent_ms = now;
     }
 }

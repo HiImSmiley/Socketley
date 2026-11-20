@@ -1,4 +1,6 @@
 #include "db_run.h"
+
+#include "../../shared/http/sse.h"
 #include "../../shared/loop/turn_clock.h"
 
 #include <algorithm>
@@ -41,10 +43,9 @@ constexpr size_t  max_head  = 16 * 1024;
 constexpr size_t  max_body  = 4u << 20;
 constexpr size_t  max_conns = 4096;
 // What a stream holds unsent before it takes further changes from the history as it drains, not into memory.
-constexpr size_t  feed_window = 256u << 10;
-// Streams one address holds open at once, unless a key asks: each holds a window and a connection for as long as it
-// likes, so one client cannot take the runtime's connections and their memory.
-constexpr size_t  max_feeds_per_client = 32;
+constexpr size_t  feed_window = socketley::http::sse::window;
+// Streams one address holds open at once, unless a key asks, so one client cannot take the runtime's connections.
+constexpr size_t  max_feeds_per_client = socketley::http::sse::max_per_client;
 // The changes kept for a stream that resumes: while one is open on any shard or closed within resume_secs (a replica
 // takes up to a minute to call a silent stream dead, then two seconds to dial again), and else only a few.
 constexpr size_t  history_bytes      = 32u << 20;
@@ -518,9 +519,7 @@ void db_run::open_feed_at(const std::shared_ptr<conn>& c, const request& rq, std
     c->replica = replica;
     c->coll = std::move(coll);
     c->keep_alive = false;
-    c->out += "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
-              "X-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n" +
-              cors(rq) + "Connection: close\r\n\r\n";
+    c->out += socketley::http::sse::head(cors(rq));
     // A count the database never reached is a copy of another past: it is told everything again.
     const bool kept = named && since <= m_durable && since + 1 >= m_history_from;
     if (!named || since == m_durable || kept)
@@ -533,7 +532,7 @@ void db_run::open_feed_at(const std::shared_ptr<conn>& c, const request& rq, std
     }
     c->at_seq = m_durable;
     c->at_skip = whole_change;
-    c->out += "id: " + std::to_string(m_durable) + "\nevent: reset\ndata: {}\n\n";
+    socketley::http::sse::event(c->out, std::to_string(m_durable), "reset", "{}");
     if (!replica)
     {
         // A page told to read again what it shows, and then the changes after it.
@@ -557,13 +556,13 @@ void db_run::pump_dump(const std::shared_ptr<conn>& c)
     {
         if (c->dump_at == c->dump.size())
         {
-            c->out += "id: " + std::to_string(c->dump_seq) + "\nevent: synced\ndata: {}\n\n";
+            socketley::http::sse::event(c->out, std::to_string(c->dump_seq), "synced", "{}");
             c->dump.clear();
             m_store.unpin();
             // The changes made while the copy went, from the history; a gap there starts the copy again.
             if (c->dump_seq + 1 < m_history_from && c->dump_seq < m_durable)
             {
-                c->out += "id: " + std::to_string(m_durable) + "\nevent: reset\ndata: {}\n\n";
+                socketley::http::sse::event(c->out, std::to_string(m_durable), "reset", "{}");
                 c->dump = m_store.everything();
                 c->dump_at = 0;
                 c->dump_seq = m_store.seq();
@@ -611,7 +610,7 @@ void db_run::pump_history(const std::shared_ptr<conn>& c)
     {
         c->at_seq = m_durable;
         c->at_skip = whole_change;
-        c->out += "id: " + std::to_string(m_durable) + "\nevent: reset\ndata: {}\n\n";
+        socketley::http::sse::event(c->out, std::to_string(m_durable), "reset", "{}");
         if (c->replica)
         {
             c->dump = m_store.everything();
@@ -817,40 +816,28 @@ void db_run::replica_main()
                 std::vector<event> got;
                 bool reset = false;
                 uint64_t mark = 0;
-                size_t end;
-                while ((end = buf.find("\n\n")) != std::string::npos)
-                {
-                    const std::string block = buf.substr(0, end);
-                    buf.erase(0, end + 2);
-                    std::string name, payload;
+                socketley::http::sse::read(buf, [&](const socketley::http::sse::received& ev) {
+                    const std::string& name = ev.name;
+                    const std::string& payload = ev.data;
                     uint64_t id = 0;
-                    for (std::string_view rest = block; !rest.empty();)
-                    {
-                        const std::string_view line = take_item(rest, '\n');
-                        if (line.starts_with("id: "))
-                            std::from_chars(line.data() + 4, line.data() + line.size(), id);
-                        else if (line.starts_with("event: "))
-                            name = std::string(line.substr(7));
-                        else if (line.starts_with("data: "))
-                            payload = std::string(line.substr(6));
-                    }
+                    std::from_chars(ev.id.data(), ev.id.data() + ev.id.size(), id);
                     if (name == "reset")
                     {
                         reset = true;
                         got.clear();
                         mark = 0;
-                        continue;
+                        return;
                     }
                     if (name == "synced")
                     {
                         mark = id;
-                        continue;
+                        return;
                     }
                     if (name != "put" && name != "delete")
-                        continue;
+                        return;
                     jvalue v;
                     if (!json_reader(payload).document(v))
-                        continue;
+                        return;
                     event e;
                     e.seq = id;
                     e.del = name == "delete";
@@ -860,7 +847,7 @@ void db_run::replica_main()
                     const jvalue* ver = member(v, "version");
                     const jvalue* d = member(v, "doc");
                     if (!c || !i || (!e.del && (!d || !ver)))
-                        continue;
+                        return;
                     e.coll = c->s;
                     e.id = i->s;
                     e.owner = o ? o->s : std::string();
@@ -870,7 +857,7 @@ void db_run::replica_main()
                         json::write_into(e.json, *d);
                     }
                     got.push_back(std::move(e));
-                }
+                });
                 if (!got.empty() || reset || mark)
                 {
                     std::lock_guard lk(m_replica_mu);
@@ -1230,10 +1217,10 @@ void db_run::tick()
     for (size_t i = 0; i < m_feeds.size(); ++i)
     {
         const std::shared_ptr<conn> c = m_feeds[i];
-        if (!c->dead && c->unsent() == 0 && now - c->last >= 15)
+        if (!c->dead && c->unsent() == 0 && now - c->last >= socketley::http::sse::keepalive_secs)
         {
             c->last = now;
-            c->out += ": ping\n\n";
+            socketley::http::sse::comment(c->out);
             m_http.flush(c);
         }
     }
