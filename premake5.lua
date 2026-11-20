@@ -198,7 +198,9 @@ workspace "Socketley"
             "-Wl,--as-needed",
             -- The C++ runtime linked in, because every CLI call and every worker otherwise loads and relocates it at exec.
             "-static-libstdc++",
-            "-static-libgcc"
+            "-static-libgcc",
+            -- GCC 15's LTO dies in record_argument_state inlining an IPA-SRA clone of std::map's recursive _M_erase.
+            "$(shell $(CXX) -v 2>&1 | grep -Eq '^gcc version (1[5-9]|[2-9][0-9])[.]' && echo -fno-ipa-sra)"
         }
     filter {}
     -- The floor per architecture: x86-64-v2 as above, and armv8-a, which is every 64-bit ARM CPU.

@@ -135,7 +135,9 @@ inline char* store_uvarint(char* at, uint64_t v)
 inline void append_uvarint(std::string& out, uint64_t v)
 {
     char b[10];
-    out.append(b, static_cast<size_t>(store_uvarint(b, v) - b));
+    // Bounded where GCC 15 can see it, which cannot follow the loop to its at most ten bytes (-Wstringop-overread).
+    const size_t n = static_cast<size_t>(store_uvarint(b, v) - b);
+    out.append(b, n < sizeof b ? n : sizeof b);
 }
 
 // A signed value as zigzag maps it, so small negatives stay short.
