@@ -12,6 +12,8 @@
 #include "mcp_instance.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/crypto/mac.h"
+#include "../../shared/crypto/service_keys.h"
+#include "../../shared/persist/read_file.h"
 #include "../../shared/http/status.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/json/json_escape.h"
@@ -163,32 +165,21 @@ bool mcp_run::reload_keys(std::string& why)
     const int64_t mtime = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
     if (mtime == m_keys_mtime)
         return true;
-    std::ifstream f(path);
-    if (!f)
+    std::string text;
+    if (!socketley::read_whole_file(path, text))
     {
         why = "the keys file " + path + " cannot be read";
         return false;
     }
-    std::unordered_map<std::string, key, string_hash, string_equal> keys;
-    std::string line;
-    size_t n = 0;
-    while (std::getline(f, line))
+    std::vector<socketley::service_key> parsed;
+    if (!socketley::parse_service_keys(text, min_secret, parsed, why))
     {
-        ++n;
-        if (const size_t hash = line.find('#'); hash != std::string::npos)
-            line.erase(hash);
-        std::istringstream words(line);
-        std::string name, secret, role;
-        if (!(words >> name))
-            continue;
-        if (!(words >> secret) || secret.size() < min_secret || ((words >> role) && role != "admin"))
-        {
-            why = path + " line " + std::to_string(n) + " is no `name secret [admin]` with a secret of " +
-                  std::to_string(min_secret) + " characters or more";
-            return false;
-        }
-        keys[secret] = key{name, role == "admin"};
+        why = path + " " + why;
+        return false;
     }
+    std::unordered_map<std::string, key, string_hash, string_equal> keys;
+    for (auto& k : parsed)
+        keys[k.secret] = key{std::move(k.name), k.admin};
     m_keys = std::move(keys);
     m_keys_mtime = mtime;
     return true;

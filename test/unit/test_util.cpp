@@ -523,6 +523,7 @@ TEST_CASE("a varint is the shortest LEB128, and one that runs out or overflows i
 }
 
 #include "shared/util/nh_hash.h"
+#include "shared/crypto/service_keys.h"
 
 TEST_CASE("nh_hash128 is two independent keyed halves, the first of them nh_hash")
 {
@@ -540,4 +541,21 @@ TEST_CASE("nh_hash128 is two independent keyed halves, the first of them nh_hash
     CHECK_FALSE(socketley::nh_hash128(long_a) == socketley::nh_hash128(long_b));
     CHECK_FALSE(socketley::nh_hash128("ab") == socketley::nh_hash128("ba"));
     CHECK(&socketley::process_nh_key() != &socketley::process_nh_key2());
+}
+
+TEST_CASE("service_keys: a --keys file's lines, name secret [admin], and the line refused named")
+{
+    std::vector<socketley::service_key> k;
+    std::string why;
+    REQUIRE(socketley::parse_service_keys("# keys\nbackend  0123456789abcdef\n\nops 0123456789abcdef admin  # the operator\n",
+                                          16, k, why));
+    REQUIRE(k.size() == 2);
+    CHECK((k[0].name == "backend" && k[0].secret == "0123456789abcdef" && !k[0].admin));
+    CHECK((k[1].name == "ops" && k[1].admin));
+    CHECK(!socketley::parse_service_keys("a 0123456789abcdef\nshort tooshort\n", 16, k, why));
+    CHECK(why.starts_with("line 2 "));
+    CHECK(!socketley::parse_service_keys("x 0123456789abcdef root\n", 16, k, why));
+    CHECK(!socketley::parse_service_keys("x 0123456789abcdef admin extra\n", 16, k, why));
+    CHECK(socketley::parse_service_keys("", 16, k, why));
+    CHECK(k.empty());
 }

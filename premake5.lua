@@ -4474,7 +4474,7 @@ project "test_util"
 
     links { "dl" }
 
-    files { "test/unit/test_util.cpp" }
+    files { "test/unit/test_util.cpp", "socketley/shared/crypto/service_keys.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
