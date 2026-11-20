@@ -1514,9 +1514,9 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
                 commit_refuse(c, cv);
                 return;
             }
-        // The landing shard judged the quota from its own bytes, which is only a
-        // sample of the owner's, so the owner judges it again for the key it holds.
-        if (m_opts.nshards > 1 && m_opts.max_bytes && !rq.moved)
+        // --max-bytes is judged here for every write but another node's, whichever path it came by: a landing shard
+        // judged it from a sample of the owner's bytes, and a drive's file skipped begin_put (audit R12-H3).
+        if (m_opts.max_bytes && !rq.moved && !cluster)
         {
             const auto old = bp->objects.find(rq.key);
             const uint64_t held = old == bp->objects.end() || versioned(*bp, rq.key) ? 0 : old->second.size;

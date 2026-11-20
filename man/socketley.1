@@ -14808,7 +14808,11 @@ with nothing copied, when the client closes it, flushes it, or leaves it a secon
 without writing; a crash leaves the old object or the new one, and what it takes
 before the commit is lost, as on any file server without persistent handles.
 A file is at most as large as an object, 5 TiB: a write or a size past that is
-refused with STATUS_FILE_TOO_LARGE.
+refused with STATUS_FILE_TOO_LARGE. The bytes a file being written holds count
+against
+.B \-\-max\-bytes
+as they are written, and its commit is judged against it as a PUT is: past it, a
+write or a size is STATUS_DISK_FULL.
 .PP
 A write to a file that is already an object goes into a sparse file beside it,
 which records only the ranges written, and is answered without a copy. The

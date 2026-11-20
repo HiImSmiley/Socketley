@@ -19,6 +19,11 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Security
 
+- **`--max-bytes` holds for SMB**: a file written over SMB was committed without
+  the check S3 and WebDAV PUTs pass, so a runtime of one shard with `--max-bytes 1M`
+  stored 15 MB, and a file being written was held whole in `tmp/` before any check.
+  Now every commit is judged against it, and the bytes a file being written holds
+  count against it as they are written: past it, STATUS_DISK_FULL.
 - **SMB passwords can no longer be guessed without limit**: a client could try
   thousands of passwords a second, and SMB was answered to any address. Failed
   sign-ins are now counted by address together on every shard, past ten in a

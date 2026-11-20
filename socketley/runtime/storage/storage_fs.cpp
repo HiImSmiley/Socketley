@@ -119,6 +119,7 @@ public:
     ~storage_staging() override
     {
         *m_alive = false;
+        charge(0);
         if (m_fd >= 0)
             m_run.m_loop.close_fd(m_fd);
         if (m_under >= 0)
@@ -166,6 +167,11 @@ public:
         // its owner may close meanwhile.
         auto self = shared_from_this();
         const uint64_t end = off + data.size();
+        if (!charge(std::max(m_size, end)))
+        {
+            cb(fs::fs_err::no_space);
+            return;
+        }
         m_dirty = true;
         // A write that carries on where the digests are goes into them; any other leaves them to the commit's pass.
         if (m_under >= 0)
@@ -220,6 +226,11 @@ public:
                 m_size = n;
             m_held.push_back([this, n, cb = std::move(cb)]() mutable { truncate(n, cb); });
             renew_if_consumed();
+            return;
+        }
+        if (!charge(n))
+        {
+            cb(fs::fs_err::no_space);
             return;
         }
         // A metadata change of a file of the bucket's tmp/, which no client's bytes wait behind.
@@ -317,6 +328,13 @@ public:
     // a bucket that encrypts a put streamed from them, as a client's PUT of the same bytes would be stored.
     void commit(std::function<void(fs::fs_err)> cb) override
     {
+        // Committed, the bytes are the object's and counted with the store's; until then this file holds them.
+        cb = [alive = m_alive, this, cb = std::move(cb)](fs::fs_err e)
+        {
+            if (e == fs::fs_err::ok && *alive)
+                charge(0);
+            cb(e);
+        };
         // A commit asked for while one runs goes when it is over, with the bytes as they are then; one of a staging
         // that is the object already, with nothing written since, has nothing to do.
         if (m_pump || m_announcing || m_committing || m_renewing)
@@ -1354,6 +1372,19 @@ private:
     // written through it.
     int          m_under{-1};
     uint64_t     m_under_off{0}, m_under_size{0};
+    // What this file holds against --max-bytes: the bytes of a size `size` past those it reads from the object
+    // (audit R12-H3), reserved or given back to make it so; false, nothing changed, past the bound.
+    uint64_t     m_charged{0};
+    bool charge(uint64_t size)
+    {
+        const uint64_t want = size > m_under_size ? size - m_under_size : 0;
+        if (want > m_charged && !m_run.m_store.try_hold_bytes(want - m_charged))
+            return false;
+        if (want < m_charged)
+            m_run.m_store.release_bytes(m_charged - want);
+        m_charged = want;
+        return true;
+    }
     object_meta  m_under_meta;
     std::map<uint64_t, uint64_t> m_written;
     // The parts' digests of that version, once known, and what the last commit made, which a staging made anew is

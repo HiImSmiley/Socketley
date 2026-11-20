@@ -1093,6 +1093,14 @@ public:
     // Bytes something outside the object namespace holds on the disk, counted
     // against the quota until they are given back.
     void hold_bytes(uint64_t n) { m_reserved += n; }
+    // The same, refused (false, nothing held) when it would carry this shard past --max-bytes.
+    bool try_hold_bytes(uint64_t n)
+    {
+        if (m_opts.max_bytes && m_totals.bytes + m_reserved + n > quota())
+            return false;
+        m_reserved += n;
+        return true;
+    }
     void release_bytes(uint64_t n) { m_reserved -= std::min(m_reserved, n); }
 
 private:
