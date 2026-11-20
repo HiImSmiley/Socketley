@@ -170,6 +170,7 @@ want fuzz_smb_server && build fuzz_smb_server "$ROOT/test/fuzz/fuzz_smb_server.c
     "$ROOT/socketley/runtime/storage/smb/smb_rpc.cpp" \
     "$ROOT/socketley/shared/crypto/ntlm.cpp" "$ROOT/socketley/shared/crypto/spnego.cpp" \
     "$ROOT/socketley/shared/crypto/smb_kdf.cpp" "$ROOT/socketley/shared/storage/fs_names.cpp" \
+    "$ROOT/socketley/shared/storage/fs_handles.cpp" \
     "$ROOT/socketley/shared/util/der.cpp" "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
 want fuzz_h2_session && build fuzz_h2_session "$ROOT/test/fuzz/fuzz_h2_session.cpp" -std=c++23 \
     "$ROOT/socketley/shared/http/hpack.cpp" "$ROOT/socketley/shared/http/mux_head.cpp"
