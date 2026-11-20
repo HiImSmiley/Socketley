@@ -196,7 +196,13 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   member asking) and ListGroups v5 (`types`) come with it. A group is classic or KIP-848 while it has members, and
   goes from one to the other, its offsets kept, once it has none.
 
-A stream is refused without `--users` or `--anonymous`, and refuses `--listen` and `--lua`.
+- `--idp` and `--idp-audience` on a stream: Kafka clients sign in with OAUTHBEARER, a service with the token the
+  idp's client credentials grant gave it (librdkafka's `sasl.oauthbearer.method=oidc`, confluent-kafka's `oauth_cb`,
+  kafka-python's token provider) as `User:client:<id>`, a person with theirs as `User:<username>`; the session lasts
+  as long as the token, as SaslAuthenticate says (KIP-368).
+
+A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
+refuses `--listen` and `--lua`.
 
 ## [0.2.1] - 2026-11-17
 

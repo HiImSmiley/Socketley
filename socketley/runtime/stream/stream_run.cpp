@@ -135,6 +135,11 @@ bool stream_run::start(std::string& why)
     if (!open_partitions(why) || !open_offsets(why))
         return false;
 
+    if (!m_owner.get_idp().empty())
+    {
+        m_idp = std::make_unique<socketley::idp::session_verifier>();
+        m_idp->configure(m_owner.get_idp(), m_owner.get_idp_audience());
+    }
     if (!m_owner.get_users().empty())
     {
         load_users(true);
@@ -344,11 +349,15 @@ void stream_run::tick()
             load_users(false);
         if (!m_owner.get_acl().empty())
             load_acl(false);
-        // A client that has not signed in within ten seconds of connecting is let go.
+        // A client that has not signed in within ten seconds of connecting is let go, and one whose token expired
+        // without signing in again.
         std::vector<std::shared_ptr<socketley::http::server_conn>> late;
+        const int64_t wall_now = wall::now_ms();
         const auto pick = [&](const std::shared_ptr<socketley::http::server_conn>& sc) {
             const auto& kc = static_cast<const kconn&>(*sc);
-            if (!kc.authed && now - kc.opened_ms > 10000)
+            bool admin = false;
+            if ((!kc.authed && now - kc.opened_ms > 10000) || (kc.session_ends_ms && wall_now > kc.session_ends_ms) ||
+                (!kc.idp_sub.empty() && m_idp && !m_idp->holds(kc.idp_sub, kc.idp_signed_in_ms, kc.idp_sid, admin)))
                 late.push_back(sc);
         };
         m_boot.for_each(pick);

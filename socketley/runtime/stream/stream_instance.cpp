@@ -30,10 +30,15 @@ std::string stream_instance::config_refusal() const
         return "stream: --ca checks the certificates clients present, which needs --tls\n";
     if (!get_lua_script_path().empty())
         return "stream: --lua is refused: the stream runs no script of its own\n";
-    if (!m_anonymous && m_users.empty() && get_ca_path().empty())
-        return "stream: who may connect is not said: give --users with the accounts SASL signs in, --ca for clients "
-               "with a certificate it signed, or --anonymous, which lets any client that reaches the port produce and "
-               "consume\n";
+    if (!m_anonymous && m_users.empty() && get_ca_path().empty() && m_idp.empty())
+        return "stream: who may connect is not said: give --users with the accounts SASL signs in, --idp for the access "
+               "tokens of an idp, --ca for clients with a certificate it signed, or --anonymous, which lets any client "
+               "that reaches the port produce and consume\n";
+    if (!m_idp.empty() && m_idp_audience.empty())
+        return "stream: --idp signs clients in by their access tokens, so --idp-audience must name the idp's clients "
+               "whose tokens are taken\n";
+    if (m_idp.empty() && !m_idp_audience.empty())
+        return "stream: --idp-audience names whose tokens an --idp gives; give --idp as well\n";
     if (!m_acl.empty() && m_acl.front() != '/')
         return "stream: --acl requires the absolute path of a file of allow and deny rules\n";
     if (!m_users.empty() && m_users.front() != '/')

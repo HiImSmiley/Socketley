@@ -20954,6 +20954,30 @@ that fails ten times within five minutes is refused until they have passed.
 The file is read again within a second of a change; one that does not read
 keeps the accounts it had.
 .TP
+.BI "\-\-idp " idp ", \-\-idp\-audience " clients
+Sign clients in with OAUTHBEARER (KIP-255), the access token of an idp runtime
+of this daemon given to one of the comma-separated
+.IR clients :
+a service's, which the idp's client credentials grant gives a client marked
+.B service
+(librdkafka's
+.BR sasl.oauthbearer.method=oidc ,
+with
+.B sasl.oauthbearer.token.endpoint.url
+the idp's
+.BR /token ),
+signs in as
+.BI User:client: idR,
+and a person's as
+.BI User: usernameR.
+OAUTHBEARER is offered where PLAIN is, over TLS or to a client on this
+machine, since a token is as good as a password until it expires; the session
+lasts until the token does, which SaslAuthenticate tells the client (KIP-368),
+and a client that has not signed in again by then on the same connection, as
+the same principal, is let go. Beside
+.BR \-\-users ,
+both are offered.
+.TP
 .BI "\-\-acl " file
 Who may do what, absolute, a rule a line in Kafka's words:
 .RS

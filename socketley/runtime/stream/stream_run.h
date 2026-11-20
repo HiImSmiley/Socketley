@@ -36,6 +36,7 @@
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/persist/segment_log.h"
+#include "../idp/idp_session.h"
 
 class stream_instance;
 
@@ -121,13 +122,19 @@ struct kconn : socketley::http::server_conn
     bool pumping{false};
     // A request a sibling shard passed on, answered into `out` and not to a socket.
     bool forwarded{false};
-    // The SASL mechanism SaslHandshake agreed (0 none, 1 PLAIN, 2 SCRAM-SHA-256, 3 SCRAM-SHA-512), and its exchange.
+    // The SASL mechanism SaslHandshake agreed (0 none, 1 PLAIN, 2 SCRAM-SHA-256, 3 SCRAM-SHA-512, 4 OAUTHBEARER),
+    // and its exchange.
     uint8_t sasl{0};
     std::unique_ptr<socketley::sasl::scram_server> scram;
     // SaslHandshake v0 agreed a mechanism, so the frames that follow are bare SASL tokens until it is done.
     bool bare_sasl{false};
     // The peer is this machine, where PLAIN on a port without TLS gives the password to nobody else.
     bool loopback{false};
+    // When the access token it signed in with expires, after which it must sign in again (KIP-368); 0 for never.
+    int64_t session_ends_ms{0};
+    // A person's sign-in by token, which ends the connection when the account no longer stands.
+    std::string idp_sub, idp_sid;
+    int64_t idp_signed_in_ms{0};
     // A forwarded request's ticket on the channel, or with `on_done` the shard's own sub-request it answers.
     uint64_t ticket{0};
     std::function<void(bool, std::string_view)> on_done;
@@ -455,6 +462,8 @@ private:
     tls_context m_tls;
     bool m_mtls{false};
     socketley::user_table m_users;
+    // --idp: the access tokens OAUTHBEARER takes, a person's or a service's.
+    std::unique_ptr<socketley::idp::session_verifier> m_idp;
     acl_table m_acl;
     std::string m_acl_stamp;
     uint64_t m_acl_denied{0};

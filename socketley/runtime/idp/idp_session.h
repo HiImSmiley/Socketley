@@ -47,9 +47,9 @@ public:
         int64_t issued_ms{0};
         // The session or grant it is of, which a sign-out of that one alone ends; empty for none.
         std::string sid;
-        // The client credentials grant's: `sub` is client:<id>, no account stands behind it, and it holds until it
-        // expires, `expires` in seconds.
+        // The client credentials grant's: `sub` is client:<id> and no account stands behind it.
         bool service{false};
+        // When the token expires, in seconds.
         int64_t expires{0};
     };
 

@@ -33,6 +33,11 @@ public:
     // Who may do what to which topic, group or the cluster, a rule a line (--acl).
     void set_acl(std::string_view path) { m_acl = std::string(path); }
     std::string_view get_acl() const { return m_acl; }
+    // The idp runtime whose access tokens sign clients in by OAUTHBEARER, and the clients whose tokens are taken.
+    void set_idp(std::string_view n) { m_idp = std::string(n); }
+    std::string_view get_idp() const { return m_idp; }
+    void set_idp_audience(std::string_view a) { m_idp_audience = std::string(a); }
+    std::string_view get_idp_audience() const { return m_idp_audience; }
     void set_anonymous(bool on) { m_anonymous = on; }
     bool get_anonymous() const { return m_anonymous; }
     // The data directory, absolute; empty for <state>/stream/<name>/data.
@@ -83,6 +88,8 @@ private:
     bool m_anonymous{false};
     std::string m_users;
     std::string m_acl;
+    std::string m_idp;
+    std::string m_idp_audience;
     std::string m_dir;
     int64_t m_keep_ms{7ll * 86400 * 1000};
     std::string m_fsync{"always"};

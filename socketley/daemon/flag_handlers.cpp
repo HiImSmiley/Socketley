@@ -2339,6 +2339,10 @@ int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::str
 int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { sm->set_idp(v); }, [&](std::string_view v) { sm->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
         // Any client that reaches the port produces and consumes, as mqtt's and storage's --anonymous let it.

@@ -17,6 +17,7 @@
 #include "stream_instance.h"
 #include "kafka/kafka_errors.h"
 #include "../../shared/crypto/password_hash.h"
+#include "../../shared/crypto/sasl_bearer.h"
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/persist/segment_log_codec.h"
@@ -2994,6 +2995,8 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
     k::SaslHandshakeResponse resp;
     // SCRAM gives no password away and is offered on any port; PLAIN sends it, so only over TLS or from this machine.
     const bool accounts = !m_owner.get_users().empty();
+    // A bearer token is as good as a password for its hour, so it is taken where PLAIN is.
+    const bool tokens = m_idp && (c->loopback || c->ssl);
     if (accounts)
     {
         resp.mechanisms.push_back("SCRAM-SHA-256");
@@ -3001,6 +3004,8 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         if (c->loopback || c->ssl)
             resp.mechanisms.push_back("PLAIN");
     }
+    if (tokens)
+        resp.mechanisms.push_back("OAUTHBEARER");
     c->scram.reset();
     c->sasl = 0;
     if (accounts && q.mechanism == "SCRAM-SHA-256")
@@ -3009,6 +3014,8 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         c->sasl = 3;
     else if (accounts && q.mechanism == "PLAIN" && (c->loopback || c->ssl))
         c->sasl = 1;
+    else if (tokens && q.mechanism == "OAUTHBEARER")
+        c->sasl = 4;
     else
         resp.error_code = err::unsupported_sasl_mechanism;
     c->bare_sasl = v == 0 && c->sasl != 0;
@@ -3046,6 +3053,9 @@ bool stream_run::sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, i
         resp.error_message = why;
         resp.error_message_null = e == 0;
         resp.auth_bytes = bytes;
+        // KIP-368: a client told how long its session lasts signs in again before then, on the same connection.
+        if (!e && cc->session_ends_ms)
+            resp.session_lifetime_ms = std::max<int64_t>(1, cc->session_ends_ms - socketley::wall::now_ms());
         respond(cc, 36, v, corr, resp);
     });
 }
@@ -3072,6 +3082,37 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
         if (!from.empty())
             m_misses.missed(from, std::chrono::steady_clock::now());
     };
+    if (c->sasl == 4)
+    {
+        // RFC 7628: the gs2 header, then `auth=Bearer <token>` among the key-value pairs.
+        std::string user, token_text;
+        socketley::idp::session_verifier::who who;
+        if (!socketley::sasl::parse_bearer("OAUTHBEARER", token, user, token_text) ||
+            !m_idp->check_bearer(token_text, who, true))
+        {
+            missed();
+            return refuse(err::sasl_authentication_failed,
+                          "Authentication failed: the token is not one the idp gave a client of --idp-audience, or it expired");
+        }
+        // A person signs in as their username, a service as client:<id>; an authzid must name the same.
+        const std::string name = who.service || who.username.empty() ? who.sub : who.username;
+        if (!user.empty() && user != name && user != who.sub)
+        {
+            missed();
+            return refuse(err::sasl_authentication_failed, "Authentication failed: the authorization id is not the token's");
+        }
+        if (c->authed && c->principal != "User:" + name)
+            return refuse(err::sasl_authentication_failed,
+                          "Authentication failed: signing in again must keep the principal (KIP-368)");
+        sign_in(c, name);
+        c->session_ends_ms = who.expires > 0 ? who.expires * 1000 : 0;
+        // A person's account is asked again every second; a service has none, and its token ends it.
+        c->idp_sub = who.service ? std::string() : who.sub;
+        c->idp_sid = who.sid;
+        c->idp_signed_in_ms = who.issued_ms;
+        answer(c, err::none, std::string(), std::string());
+        return true;
+    }
     if (c->sasl == 1)
     {
         socketley::sasl::plain_message m;

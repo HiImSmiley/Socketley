@@ -150,8 +150,11 @@ bool session_verifier::verified(std::string_view token, bool bearer, int64_t now
         if (!s || !s->admits(issued_ms(c)) || s->ended_session(c["sid"]))
             return false;
         // An e-mail the provider does not vouch for is anyone's to claim, so it is not taken as the user's.
+        int64_t exp = 0;
+        const std::string e = c["exp"];
+        std::from_chars(e.data(), e.data() + e.size(), exp);
         out = who{c["sub"], c["preferred_username"], c["email_verified"] == "true" ? c["email"] : std::string(), s->admin,
-                  issued_ms(c), c["sid"]};
+                  issued_ms(c), c["sid"], false, exp};
         return true;
     }
     return false;
