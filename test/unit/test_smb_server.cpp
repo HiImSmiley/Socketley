@@ -1004,3 +1004,30 @@ TEST_CASE("byte-range locks between two connections: held against reads and writ
     CHECK(b.close(fb) == status::success);
     CHECK(a.store.handles->ranges_of("db.bin").empty());
 }
+
+TEST_CASE("two opens of one file read each other's writes before either is committed, and an overwrite empties both")
+{
+    client a;
+    a.negotiate({dialect_311});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(a.connect("files") == status::success);
+    a.store.objects["w.bin"] = "";
+    file_id x, y, z;
+    REQUIRE(a.create("w.bin", disp_open, 0, x) == status::success);
+    REQUIRE(a.create("w.bin", disp_open, 0, y) == status::success);
+    REQUIRE(a.write(x, 0, "written by x") == status::success);
+    std::string got;
+    REQUIRE(a.read(y, 0, 100, got) == status::success);
+    CHECK(got == "written by x");
+    CHECK(a.store.objects["w.bin"].empty());
+    REQUIRE(a.write(y, 8, "Y") == status::success);
+    REQUIRE(a.read(x, 0, 100, got) == status::success);
+    CHECK(got == "written Yy x");
+    // A third open that overwrites empties the file for the other two.
+    REQUIRE(a.create("w.bin", disp_overwrite, 0, z) == status::success);
+    CHECK(a.read(x, 0, 100, got) == status::end_of_file);
+    REQUIRE(a.write(z, 0, "z") == status::success);
+    for (const file_id& f : {x, y, z})
+        CHECK(a.close(f) == status::success);
+    CHECK(a.store.objects["w.bin"] == "z");
+}

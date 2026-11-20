@@ -57,6 +57,7 @@
 #include "../../shared/http/http_framing.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/util/transparent_string.h"
+#include "../../shared/storage/fs_backing.h"
 #include "../../shared/storage/fs_handles.h"
 #include "../../shared/storage/fs_locks.h"
 
@@ -1715,6 +1716,9 @@ private:
     // Every key's byte-range locks as shard 0 last told them, what wakes a lock that waits, and whether this shard
     // has taken in all of them since it started (the keys told meanwhile are newer than that dump).
     std::unordered_map<std::string, std::vector<fs::range_lock>> m_ranges;
+    // The staging the opens of each key on this shard write, while any open has it.
+    std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
+    std::shared_ptr<fs::staging> live_staging(const std::string& bucket, const std::string& key) const;
     std::vector<std::weak_ptr<std::function<void()>>> m_range_watchers;
     bool        m_range_wake_due{false};
     bool        m_ranges_synced{false};

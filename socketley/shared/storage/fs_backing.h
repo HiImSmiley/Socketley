@@ -79,6 +79,8 @@ public:
     virtual void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) = 0;
     // The open now names `key`, a rename it made, which its share modes and locks follow.
     virtual void renamed(std::string key) = 0;
+    // The size another open's writes on this shard have given the file, committed or not, when one is writing it.
+    virtual bool staged_size(uint64_t& size) const = 0;
     // Byte-range locks: every range of `ranges` locked or none (lock_conflict), or with `unlock` each given up in
     // order (not_locked at the first this open does not hold as it names it).
     virtual void lock(std::vector<range_req> ranges, bool unlock, std::function<void(fs_err)> cb) = 0;
@@ -107,7 +109,8 @@ public:
     // of it refuses this one or this one refuses it. Its bytes are pinned when it reads a file that is there.
     virtual void open(const who& w, const share& s, std::string key, uint32_t uses, uint32_t shares,
                       std::function<void(fs_err, std::shared_ptr<handle>)> cb) = 0;
-    // A staging of `key`, empty or holding the object's bytes as they are now (`keep`).
+    // A staging of `key`, empty or holding the object's bytes as they are now (`keep`); every open of the key gets
+    // the same one while any has it, and one that is not `keep` empties it for all.
     virtual void stage(const who& w, const share& s, std::string key, bool keep,
                        std::function<void(fs_err, std::shared_ptr<staging>)> cb) = 0;
     virtual void make_folder(const who& w, const share& s, std::string key, std::function<void(fs_err)> cb) = 0;

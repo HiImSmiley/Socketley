@@ -14,6 +14,10 @@
 #   * a write and close by one client that the other, open on the same file,
 #     does not read
 #   * a rename by one client that the other's open handle does not survive
+#   * two opens of one file on one connection, as a program and Explorer have
+#     it: a write through one that the other does not read before either
+#     closes, or the size it does not see; an overwrite that leaves the first's
+#     bytes to the other
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -120,6 +124,24 @@ except Exception as e:
     say("b_rename_open", repr(e))
 say("a_reads_renamed", bytes(oa.read(0, 100)).decode())
 oa.close()
+
+# Two opens of one file on one connection: each reads what the other wrote, neither closed.
+o1, st = opened(a, "together.txt", W | R, RD | WR | DL, CreateDisposition.FILE_OVERWRITE_IF)
+o2, st2 = opened(a, "together.txt", W | R, RD | WR | DL)
+say("together_open", st + "," + st2)
+o1.write(b"written through the first", 0)
+say("together_second_reads", bytes(o2.read(0, 100)).decode())
+o2.write(b"SECOND", 16)
+say("together_first_reads", bytes(o1.read(0, 100)).decode())
+o3, st = opened(a, "together.txt", W | R, RD | WR | DL, CreateDisposition.FILE_OVERWRITE)
+try:
+    o1.read(0, 10)
+    say("together_after_overwrite", "data")
+except SMBResponseException as e:
+    say("together_after_overwrite", "%08x" % e.status)
+o3.write(b"third", 0)
+for o in (o1, o2, o3):
+    o.close()
 PYTHON
 v() { sed -n "s/^$1=//p" "$T/py.out" | head -1; }
 grep -q '^a_reader=' "$T/py.out" || { echo "  FAIL [client]: the script did not get far: $(tail -5 "$T/py.out")"; exit 1; }
@@ -140,6 +162,11 @@ check "S3 has it no more" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/
 check "a rename under another client's open is let in" "$(v b_rename_open)" ok
 check "the other client's handle reads on" "$(v a_reads_renamed)" "to be renamed under a reader"
 check "S3 has the new name" "$(s3 "$ANN" "$U/fotos/moved.txt")" "to be renamed under a reader"
+check "two opens of one file on one connection" "$(v together_open)" "ok,ok"
+check "the second reads what the first wrote, neither closed" "$(v together_second_reads)" "written through the first"
+check "and the first what the second wrote over it" "$(v together_first_reads)" "written through SECONDrst"
+check "an overwrite by a third empties the file for the first" "$(v together_after_overwrite)" c0000011
+check "and S3 has the third's bytes once all close" "$(s3 "$ANN" "$U/fotos/together.txt")" third
 
 [ "$FAIL" -eq 0 ] || { echo "  the client said:"; sed 's/^/    /' "$T/py.out" | tail -20; }
 drive_done

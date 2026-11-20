@@ -134,10 +134,21 @@ public:
     };
     size_t commits{0};
 
+    // The staging every open of a key writes while any has it, as the storage keeps one a shard.
+    std::map<std::string, std::weak_ptr<mem_staging>> live;
     void stage(const who&, const share&, std::string key, bool keep,
                std::function<void(fs_err, std::shared_ptr<staging>)> cb) override
     {
+        if (const auto it = live.find(key); it != live.end())
+            if (const auto l = it->second.lock())
+            {
+                if (!keep)
+                    l->bytes.clear();
+                cb(fs_err::ok, l);
+                return;
+            }
         auto s = std::make_shared<mem_staging>();
+        live[key] = s;
         s->b = this;
         s->key = key;
         if (keep)
@@ -248,6 +259,11 @@ public:
         }
         void read(uint64_t off, uint32_t len, std::function<void(fs_err, std::string)> cb) override
         {
+            if (const auto l = live_of())
+            {
+                l->read(off, len, std::move(cb));
+                return;
+            }
             if (const auto it = objects->find(key); it != objects->end())
                 bytes = it->second;
             cb(fs_err::ok, off >= bytes.size() ? std::string{} : bytes.substr(off, len));
@@ -265,6 +281,20 @@ public:
             if ((e == fs_err::ok || unlock) && *alive)
                 owner->locks_changed();
             cb(e);
+        }
+        std::shared_ptr<mem_staging> live_of() const
+        {
+            if (!*alive)
+                return nullptr;
+            const auto it = owner->live.find(key);
+            return it == owner->live.end() ? nullptr : it->second.lock();
+        }
+        bool staged_size(uint64_t& size) const override
+        {
+            const auto l = live_of();
+            if (l)
+                size = l->bytes.size();
+            return l != nullptr;
         }
         bool blocked(uint64_t off, uint64_t len, bool write) const override
         {

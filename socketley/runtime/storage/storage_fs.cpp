@@ -109,6 +109,9 @@ public:
         if (m_fd >= 0)
             m_run.m_loop.close_fd(m_fd);
         m_run.m_store.drop_tmp(m_bucket, m_tmp);
+        if (const auto it = m_run.m_live_stagings.find(m_bucket + '\0' + m_key);
+            it != m_run.m_live_stagings.end() && it->second.expired())
+            m_run.m_live_stagings.erase(it);
     }
 
     uint64_t size() const override { return m_size; }
@@ -448,6 +451,12 @@ public:
 
     void read(uint64_t off, uint32_t len, std::function<void(fs::fs_err, std::string)> cb) override
     {
+        // Another open of the key on this shard is writing it: its bytes are the file's, committed or not.
+        if (const auto live = m_run.live_staging(m_bucket, m_key))
+        {
+            live->read(off, len, std::move(cb));
+            return;
+        }
         auto alive = m_alive;
         m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, cb](st r, const object_meta& m)
         {
@@ -501,6 +510,14 @@ public:
             if (*alive)
                 cb(e);
         });
+    }
+
+    bool staged_size(uint64_t& size) const override
+    {
+        const auto live = m_run.live_staging(m_bucket, m_key);
+        if (live)
+            size = live->size();
+        return live != nullptr;
     }
 
     bool blocked(uint64_t off, uint64_t len, bool write) const override
@@ -798,6 +815,12 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
     });
 }
 
+std::shared_ptr<fs::staging> storage_run::live_staging(const std::string& bucket, const std::string& key) const
+{
+    const auto it = m_live_stagings.find(bucket + '\0' + key);
+    return it == m_live_stagings.end() ? nullptr : it->second.lock();
+}
+
 void storage_backing::watch_locks(std::weak_ptr<std::function<void()>> fn)
 {
     m_run.m_range_watchers.push_back(std::move(fn));
@@ -812,7 +835,24 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         cb(fs::fs_err::access, nullptr);
         return;
     }
-    m_run.m_store.open_tmp(s.bucket, [this, c, s, key, keep, cb](int fd, std::string name)
+    // Every open of a key on this shard writes one staging, so each reads what the others wrote before it is
+    // committed, as opens of one file on a disk do; one that empties the file empties it for all of them.
+    const auto shared = [this, s, key, keep, cb](const std::shared_ptr<fs::staging>& live)
+    {
+        if (keep)
+        {
+            cb(fs::fs_err::ok, live);
+            return;
+        }
+        live->truncate(0, [live, cb](fs::fs_err e) { cb(e, e == fs::fs_err::ok ? live : nullptr); });
+    };
+    if (const auto live = m_run.live_staging(s.bucket, key))
+    {
+        shared(live);
+        return;
+    }
+    std::weak_ptr<bool> alive = m_run.m_store.alive_token();
+    m_run.m_store.open_tmp(s.bucket, [this, alive, c, s, key, keep, cb, shared](int fd, std::string name)
     {
         if (fd < 0)
         {
@@ -820,21 +860,34 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
             return;
         }
         auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name));
+        // One made meanwhile by another open is the one, and this one goes unused.
+        const auto made = [this, s, key, stg, cb, shared]()
+        {
+            if (const auto live = m_run.live_staging(s.bucket, key))
+            {
+                shared(live);
+                return;
+            }
+            m_run.m_live_stagings[s.bucket + '\0' + key] = stg;
+            cb(fs::fs_err::ok, stg);
+        };
         if (!keep)
         {
-            cb(fs::fs_err::ok, stg);
+            made();
             return;
         }
         const auto may_read = [this, c, s, key](const object_meta& m)
         {
             return m_run.app_allowed(c, "GET", s.bucket, key, {}, &m);
         };
-        stg->fill(may_read, [stg, cb](fs::fs_err e)
+        stg->fill(may_read, [alive, stg, cb, made](fs::fs_err e)
         {
+            if (alive.expired() || !*alive.lock())
+                return;
             if (e != fs::fs_err::ok)
                 cb(e, nullptr);
             else
-                cb(fs::fs_err::ok, stg);
+                made();
         });
     });
 }

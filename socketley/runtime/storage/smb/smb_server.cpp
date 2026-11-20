@@ -142,9 +142,10 @@ info_entry connection::entry_of(const open& o) const
     info_entry e;
     e.name      = std::string(fs::leaf(o.key));
     e.basics    = basics_of(o.n);
-    if (o.staging && !o.directory)
+    if (!o.directory && (o.staging || (o.handle && o.handle->staged_size(e.basics.end_of_file))))
     {
-        e.basics.end_of_file = o.staging->size();
+        if (o.staging)
+            e.basics.end_of_file = o.staging->size();
         e.basics.allocation  = (e.basics.end_of_file + 4095) & ~uint64_t{4095};
     }
     e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id | 1;
@@ -1422,7 +1423,9 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
         r(status::file_lock_conflict, {});
         return;
     }
-    const uint64_t size = o->staging ? o->staging->size() : o->n.size;
+    uint64_t size = o->staging ? o->staging->size() : o->n.size;
+    if (!o->staging && o->handle)
+        o->handle->staged_size(size);
     if (q.offset >= size && (q.length > 0 || q.offset > size))
     {
         r(status::end_of_file, {});

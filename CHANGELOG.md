@@ -67,6 +67,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - **SMB byte-range locks**, shared and exclusive, held against every other
   client's reads, writes and locks on every shard, waited for (PENDING, then
   granted, cancelled or ended by a close), and let go with a client that goes.
+- **Two opens of one SMB file read each other's writes** at once, where each
+  read the last committed bytes until the other closed.
 
 ### Changed
 
