@@ -108,6 +108,8 @@ public:
     // The port of --smb, 0 for none, and its address in network order, 0 for every one of --bind's.
     uint16_t smb_port() const;
     uint32_t smb_address() const;
+    // `--smb ...,seal`: every session is sealed, and one that cannot seal is refused.
+    bool smb_seal() const;
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.
     void set_tiers_file(std::string_view f) { m_tiers_file = std::string(f); }
     std::string_view get_tiers_file() const { return m_tiers_file; }

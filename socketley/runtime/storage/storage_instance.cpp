@@ -73,7 +73,7 @@ void storage_instance::listen_addresses(std::vector<std::string>& out) const
 
 uint16_t storage_instance::smb_port() const
 {
-    const std::string_view v = m_smb;
+    const std::string_view v = std::string_view(m_smb).substr(0, m_smb.find(','));
     const size_t colon = v.rfind(':');
     const std::string_view p = colon == std::string_view::npos ? v : v.substr(colon + 1);
     uint32_t n = 0;
@@ -88,11 +88,18 @@ uint16_t storage_instance::smb_port() const
 
 uint32_t storage_instance::smb_address() const
 {
-    const size_t colon = m_smb.rfind(':');
+    const std::string where = m_smb.substr(0, m_smb.find(','));
+    const size_t colon = where.rfind(':');
     if (colon == std::string::npos)
         return 0;
     in_addr a{};
-    return ::inet_pton(AF_INET, m_smb.substr(0, colon).c_str(), &a) == 1 ? a.s_addr : 0;
+    return ::inet_pton(AF_INET, where.substr(0, colon).c_str(), &a) == 1 ? a.s_addr : 0;
+}
+
+bool storage_instance::smb_seal() const
+{
+    const size_t comma = m_smb.find(',');
+    return comma != std::string::npos && std::string_view(m_smb).substr(comma + 1) == "seal";
 }
 
 std::string storage_instance::config_refusal() const

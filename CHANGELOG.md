@@ -162,6 +162,13 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Changed
 
+- **SMB sessions are signed, and sealed only when asked**: a 3.1.1 session of a
+  client that could seal was always sealed, which costs a pass of AES over every
+  byte read and written. Now, as Windows Server and Samba do, a session is
+  sealed when its client asks (cifs `seal`, smbclient `client smb encrypt =
+  required`), and every session is with `--smb 445,seal`, which also refuses a
+  client that cannot seal.
+
 - HTTP/3 (a storage runtime's, an entrance's) listens over IPv6 as well as IPv4, each on a socket of its own, and on the
   address `--bind` gives instead of every IPv4 address; a client is counted against the per-address bound by its /64.
 - mcp, idp, db and stream runtimes and a tunnel edge's TCP services listen over IPv6 as well as IPv4 when no `--bind`

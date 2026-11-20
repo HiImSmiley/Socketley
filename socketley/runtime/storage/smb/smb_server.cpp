@@ -221,6 +221,8 @@ void connection::take(std::string frame, size_t off)
         w->sealed = true;
         w->sealed_session = sid;
         w->frame.remove_prefix(transform_size);
+        // A client that seals what it sends is sent what the server begins (a lease's break) sealed too.
+        s->second.client_seals = true;
     }
     if (const smb1_offer o = smb1_negotiate(w->frame); o != smb1_offer::none && !m_negotiated)
     {
@@ -990,7 +992,9 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     else
     {
         s.keys = derive_keys(m_dialect, s.key, s.preauth, m_cipher);
-        s.encrypt = m_cfg.encrypt && m_cipher != 0 && m_dialect >= dialect_300;
+        // Sealed when the drive says every session is; a client may seal its own requests either way, and is answered
+        // sealed then (MS-SMB2 3.3.4.1.4), as Windows and Samba do.
+        s.encrypt = m_cfg.encrypt_required && m_cipher != 0 && m_dialect >= dialect_300;
         if (s.encrypt)
             session_flags |= session_encrypt;
     }
@@ -1606,7 +1610,7 @@ void connection::send_break(uint64_t vid, const fs::lease_break& b)
                                          b.from, b.to);
     // A session that seals has everything to its client sealed (MS-SMB2 3.3.4.1.4), with its own key here.
     const auto s = m_sessions.find(o->session);
-    if (s != m_sessions.end() && s->second.valid && s->second.encrypt)
+    if (s != m_sessions.end() && s->second.valid && (s->second.encrypt || s->second.client_seals))
         msg = seal_message(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
                            o->session, msg);
     std::string out;

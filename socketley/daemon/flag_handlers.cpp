@@ -3308,19 +3308,23 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
             stg->set_replication_targets(pa.args[++i]);
             return 0;
         }
-        // SMB 2 and 3 for network drives: a port, or an IPv4 address and a port.
+        // SMB 2 and 3 for network drives: a port, or an IPv4 address and a port, and `,seal` for every session sealed.
         case fnv1a("--smb"):
         {
-            const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            const std::string_view whole = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            const size_t comma = whole.find(',');
+            const std::string_view v = whole.substr(0, comma);
+            const bool sealing_ok = comma == std::string_view::npos || whole.substr(comma + 1) == "seal";
             const size_t colon = v.rfind(':');
             const std::string_view p = colon == std::string_view::npos ? v : v.substr(colon + 1);
             uint64_t n = 0;
             const auto r = std::from_chars(p.data(), p.data() + p.size(), n);
             in_addr a{};
-            if (p.empty() || r.ec != std::errc() || r.ptr != p.data() + p.size() || n < 1 || n > 65535 ||
+            if (!sealing_ok || p.empty() || r.ec != std::errc() || r.ptr != p.data() + p.size() || n < 1 || n > 65535 ||
                 (colon != std::string_view::npos && ::inet_pton(AF_INET, std::string(v.substr(0, colon)).c_str(), &a) != 1))
             {
-                flag_out() << "--smb requires a port from 1 to 65535 or an address:port, such as 445\n";
+                flag_out() << "--smb requires a port from 1 to 65535 or an address:port, such as 445, and takes ,seal "
+                              "after it to seal every session\n";
                 return 1;
             }
             stg->set_smb(pa.args[++i]);

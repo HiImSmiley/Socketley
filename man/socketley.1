@@ -9795,7 +9795,7 @@ The file also names the users those identities sign as.
 It is read at every start. See
 .BR "Federated identities" .
 .TP
-.BI \-\-smb " port" "\fR|\fP" address:port
+.BI \-\-smb " port" "\fR|\fP" address:port "\fR[\fP" ,seal "\fR]\fP"
 Serves the buckets as network drives over SMB 2.0.2 to 3.1.1 on this port of every
 address of
 .BR \-\-bind ,
@@ -9808,8 +9808,18 @@ Each bucket the user may list is a share of its name, and
 is answered. A user signs in with NTLMv2: the access key is the user name and its
 secret the password, as for
 .BR /~dav/ .
-Every request of a session is signed, and sealed with AES-GCM or AES-CCM when the
-client can seal. Port 445 needs root or CAP_NET_BIND_SERVICE, which the package's
+Every request of a session is signed. A session is sealed with AES-GCM or
+AES-CCM when its client asks for it (the cifs mount option
+.BR seal ,
+smbclient's
+.BR "client smb encrypt = required" ),
+and every session is when the value ends in
+.BR ,seal ,
+such as
+.BR 445,seal ,
+which then refuses a client that cannot seal (SMB 2.x). Before this release every
+session of a client that could seal was sealed; sealing costs a pass of AES over
+everything read and written, which most LANs do not need. Port 445 needs root or CAP_NET_BIND_SERVICE, which the package's
 unit gives. SMB belongs on a LAN or a mesh, never open to the Internet. Each shard
 listens with SO_REUSEPORT.
 .B edit
@@ -14773,9 +14783,13 @@ refused. With
 a client that signs in with no name is a guest, which reads what an anonymous S3
 request may read and writes nothing.
 Every request of a session must be signed (HMAC-SHA256 for 2.x, AES-CMAC for 3.0,
-AES-GMAC or AES-CMAC for 3.1.1), and a 3.x session of a client that can seal is
-sealed with AES-128-GCM, AES-256-GCM or AES-CCM, so nothing it says or reads goes
-over the wire in the clear. A request is judged as the S3 request it stands for:
+AES-GMAC or AES-CMAC for 3.1.1), so nothing it says is changed on the wire. A 3.x
+session is sealed with AES-128-GCM, AES-256-GCM or AES-CCM, so nothing it says or
+reads goes over the wire in the clear, when its client asks for it, and every
+session is with
+.BR "\-\-smb ...,seal" ,
+as Windows Server and Samba seal only a share or a client that asks; a server
+that sealed every session it could was the default until this release. A request is judged as the S3 request it stands for:
 a listing as ListBucket of its folder, a read as GetObject with the object's own
 grants, a write as PutObject and a removal as DeleteObject.
 .PP

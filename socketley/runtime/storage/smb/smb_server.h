@@ -35,7 +35,8 @@ struct server_config
     std::array<uint8_t, 16> guid{};
     // A sign-in with no name and no proof is a guest's, which only a share that takes guests lets in.
     bool guests{false};
-    // Sealed whenever the client can seal; a session that cannot is refused when `encrypt_required`.
+    // Ciphers offered, so a client may seal what it sends and is answered sealed; with `encrypt_required` every session
+    // is sealed, and one that cannot seal is refused.
     bool encrypt{true};
     bool encrypt_required{false};
     uint64_t start_time{0};
@@ -86,7 +87,10 @@ private:
         uint64_t   id{0};
         bool       valid{false};
         bool       guest{false};
+        // Every request taken sealed and every answer given so (the drive's --smb ...,seal), or a client that has
+        // sealed one of its own.
         bool       encrypt{false};
+        bool       client_seals{false};
         fs::who    who;
         std::string preauth;
         std::string server_challenge;
