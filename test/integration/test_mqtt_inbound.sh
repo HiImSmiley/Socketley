@@ -34,7 +34,7 @@ daemon_start "$BIN"
 for line in "x mqtt://core" "x mqtt://core/a/+/b" "x mqtt:///t" "x mqtt://core/\$SYS/x"; do
     echo "$line" > "$T/bad"
     out=$("$BIN" create storage nrx -p "$PT" --dir "$T/x" --anonymous --notify-targets "$T/bad" 2>&1); rc=$?
-    case "$out" in *"a broker target is mqtt://"*) [ "$rc" -ne 0 ] && ok || bad "a malformed broker target is refused: $line" "rc $rc" ;;
+    case "$out" in *"an mqtt target "*) [ "$rc" -ne 0 ] && ok || bad "a malformed broker target is refused: $line" "rc $rc" ;;
         *) bad "a malformed broker target is refused: $line" "rc $rc: $out" ;; esac
     "$BIN" remove nrx >/dev/null 2>&1
 done

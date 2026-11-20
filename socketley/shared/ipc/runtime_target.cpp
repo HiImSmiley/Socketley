@@ -140,7 +140,8 @@ bool parse_runtime_target(std::string_view url, const target_rules& rules, runti
     std::string_view path = url.substr(scheme_end + 3);
     const std::string_view runtime = take_item(path, '/');
     if (runtime.empty())
-        return refuse(form("a " + std::string(scheme) + " target begins with the name of a runtime"));
+        return refuse(form(std::string(scheme == "mqtt" ? "an " : "a ") + std::string(scheme) +
+                           " target begins with the name of a runtime"));
     if (!valid_runtime_name(runtime))
         return refuse("`" + std::string(runtime) + "` is not a runtime name");
     out.runtime = std::string(runtime);
