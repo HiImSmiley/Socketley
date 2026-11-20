@@ -13785,6 +13785,9 @@ and
 .B h3://
 forwarders): a client that offers v2 is moved to it without a round trip more
 (RFC 9368), and a forwarder begins in v1 and offers v2 first.
+Every endpoint reads the ECN bits of each datagram and marks its own while
+the path keeps them (RFC 9000 13.4), so a congested router that marks rather
+than drops slows a connection without a loss.
 This requires a build with HTTP/3, which
 .B stats
 shows as \fBh3:1\fR.

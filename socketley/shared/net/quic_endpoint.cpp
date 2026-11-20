@@ -34,6 +34,36 @@ namespace
 {
 
 constexpr size_t   scid_len        = 18;
+// The ECN bits of a datagram read, from the TOS byte IP_RECVTOS gives or the traffic class IPV6_RECVTCLASS gives.
+uint8_t ecn_of(msghdr& m)
+{
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&m); cm; cm = CMSG_NXTHDR(&m, cm))
+    {
+        if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_TOS && cm->cmsg_len >= CMSG_LEN(1))
+            return *CMSG_DATA(cm) & 0x3;
+        if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_TCLASS && cm->cmsg_len >= CMSG_LEN(sizeof(int)))
+        {
+            int tc = 0;
+            std::memcpy(&tc, CMSG_DATA(cm), sizeof tc);
+            return static_cast<uint8_t>(tc & 0x3);
+        }
+    }
+    return 0;
+}
+
+// The ECN bits a datagram is sent with, as a control message: IP_TOS or IPV6_TCLASS, an int either way.
+size_t put_ecn(cmsghdr* cm, bool v6, uint8_t ecn)
+{
+    if (!cm)
+        return 0;
+    cm->cmsg_level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
+    cm->cmsg_type = v6 ? IPV6_TCLASS : IP_TOS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    const int v = ecn & 0x3;
+    std::memcpy(CMSG_DATA(cm), &v, sizeof v);
+    return CMSG_SPACE(sizeof(int));
+}
+
 // The versions this side speaks, in its order of preference: QUIC v2 (RFC 9369), then v1.
 constexpr uint32_t versions_spoken[] = {NGTCP2_PROTO_VER_V2, NGTCP2_PROTO_VER_V1};
 // What a stream and the connection may be sent before this side gives the window back; ngtcp2 grows them toward the
@@ -191,10 +221,11 @@ struct endpoint
     void datagram(sock& k, size_t res);
     // A datagram for `hc`, read into its QUIC connection.
     void read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage& local, socklen_t local_len,
-                   const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len);
+                   const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len,
+                   uint8_t ecn = 0);
     std::shared_ptr<conn> dial(const sockaddr_storage& to, socklen_t to_len, const std::string& name, std::string& why);
     void packet(const sockaddr_storage& local, socklen_t local_len, const sockaddr_storage& remote,
-                            socklen_t remote_len, const uint8_t* data, size_t len, bool forwarded);
+                            socklen_t remote_len, const uint8_t* data, size_t len, bool forwarded, uint8_t ecn = 0);
     void retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& local, socklen_t local_len,
                           const sockaddr_storage& remote, socklen_t remote_len);
     std::shared_ptr<conn> new_conn(const ngtcp2_pkt_hd& hd, const ngtcp2_cid* odcid,
@@ -205,7 +236,7 @@ struct endpoint
     void dirty_raw(conn& hc);
     void flush_dirty();
     void send(const sockaddr_storage& local, socklen_t, const sockaddr_storage& remote, socklen_t remote_len,
-                          const uint8_t* data, size_t len, size_t gso, const conn* via = nullptr);
+                          const uint8_t* data, size_t len, size_t gso, const conn* via = nullptr, uint8_t ecn = 0);
     void write(const std::shared_ptr<conn>& hc);
     void arm_timer(uint64_t soonest);
     void expire();
@@ -424,9 +455,15 @@ bool endpoint::open_socket(sock& k, int family, const sockaddr_storage& at, sock
     {
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
         setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one);
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, sizeof one);
     }
     else
+    {
         setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof one);
+        // The ECN bits of each datagram, which ngtcp2 counts for the peer and validates the path's marking by (RFC 9000
+        // 13.4).
+        setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof one);
+    }
     setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
     socket_tuning::datagram_buffers(fd, 4 << 20, 4 << 20);
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&at), at_len) < 0)
@@ -616,9 +653,10 @@ void endpoint::datagram(sock& k, size_t res)
                 if (g > 0)
                     seg = static_cast<size_t>(g);
             }
+        const uint8_t ecn = ecn_of(k.msg);
         for (size_t off = 0; off < res && !hc->dead; off += seg)
             read_into(hc, hc->local, hc->local_len, hc->remote, hc->remote_len, k.rbuf.data() + off,
-                      std::min(seg, res - off));
+                      std::min(seg, res - off), ecn);
         return;
     }
     sockaddr_storage local{};
@@ -659,14 +697,15 @@ void endpoint::datagram(sock& k, size_t res)
                 seg = static_cast<size_t>(g);
         }
     }
+    const uint8_t ecn = ecn_of(k.msg);
     for (size_t off = 0; off < res; off += seg)
-        packet(local, local_len, k.src, k.msg.msg_namelen, k.rbuf.data() + off, std::min(seg, res - off), false);
+        packet(local, local_len, k.src, k.msg.msg_namelen, k.rbuf.data() + off, std::min(seg, res - off), false, ecn);
 }
 
 // ─── A datagram in ──────────────────────────────────────────────────────────
 
 void endpoint::packet(const sockaddr_storage& local, socklen_t local_len, const sockaddr_storage& remote,
-                            socklen_t remote_len, const uint8_t* data, size_t len, bool forwarded)
+                            socklen_t remote_len, const uint8_t* data, size_t len, bool forwarded, uint8_t ecn)
 {
     ngtcp2_version_cid vc{};
     const int rv = ngtcp2_pkt_decode_version_cid(&vc, data, len, scid_len);
@@ -743,11 +782,12 @@ void endpoint::packet(const sockaddr_storage& local, socklen_t local_len, const 
         if (!hc)
             return;
     }
-    read_into(hc, local, local_len, remote, remote_len, data, len);
+    read_into(hc, local, local_len, remote, remote_len, data, len, ecn);
 }
 
 void endpoint::read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage& local, socklen_t local_len,
-                         const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len)
+                         const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len,
+                         uint8_t ecn)
 {
     if (hc->dead)
         return;
@@ -757,6 +797,7 @@ void endpoint::read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage
     path.remote.addr = reinterpret_cast<sockaddr*>(const_cast<sockaddr_storage*>(&remote));
     path.remote.addrlen = remote_len;
     ngtcp2_pkt_info pi{};
+    pi.ecn = ecn;
     ++reading;
     const int r = ngtcp2_conn_read_pkt(hc->q, &path, &pi, data, len, now_ns());
     --reading;
@@ -1097,7 +1138,7 @@ void endpoint::flush_dirty()
 }
 
 void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_storage& remote, socklen_t remote_len,
-                          const uint8_t* data, size_t len, size_t gso, const conn* via)
+                          const uint8_t* data, size_t len, size_t gso, const conn* via, uint8_t ecn)
 {
     // A client connection's socket is connected: no address, no source of its own to name.
     if (via && via->fd >= 0)
@@ -1106,18 +1147,26 @@ void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_sto
         msghdr cm{};
         cm.msg_iov = &ci;
         cm.msg_iovlen = 1;
-        alignas(cmsghdr) char gbuf[CMSG_SPACE(sizeof(uint16_t))]{};
+        alignas(cmsghdr) char gbuf[CMSG_SPACE(sizeof(uint16_t)) + CMSG_SPACE(sizeof(int))]{};
+        cm.msg_control = gbuf;
+        cm.msg_controllen = sizeof gbuf;
+        size_t used = 0;
+        cmsghdr* g = CMSG_FIRSTHDR(&cm);
         if (gso && len > gso)
         {
-            cm.msg_control = gbuf;
-            cm.msg_controllen = sizeof gbuf;
-            cmsghdr* g = CMSG_FIRSTHDR(&cm);
             g->cmsg_level = IPPROTO_UDP;
             g->cmsg_type = UDP_SEGMENT;
             g->cmsg_len = CMSG_LEN(sizeof(uint16_t));
             const uint16_t gs = static_cast<uint16_t>(gso);
             std::memcpy(CMSG_DATA(g), &gs, sizeof gs);
+            used += CMSG_SPACE(sizeof(uint16_t));
+            g = CMSG_NXTHDR(&cm, g);
         }
+        if (ecn)
+            used += put_ecn(g, via->remote.ss_family == AF_INET6, ecn);
+        cm.msg_controllen = used;
+        if (!used)
+            cm.msg_control = nullptr;
         if (const ssize_t n = ::sendmsg(via->fd, &cm, MSG_DONTWAIT); n > 0)
             a->sent(static_cast<size_t>(n));
         return;
@@ -1132,7 +1181,7 @@ void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_sto
     const int fd = socks[v6 ? 1 : 0].fd;
     if (fd < 0)
         return;
-    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(uint16_t))]{};
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(uint16_t)) + CMSG_SPACE(sizeof(int))]{};
     msg.msg_control = cbuf;
     msg.msg_controllen = sizeof cbuf;
     cmsghdr* cm = CMSG_FIRSTHDR(&msg);
@@ -1166,6 +1215,11 @@ void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_sto
         const uint16_t g = static_cast<uint16_t>(gso);
         std::memcpy(CMSG_DATA(cm), &g, sizeof g);
         used += CMSG_SPACE(sizeof(uint16_t));
+    }
+    if (ecn)
+    {
+        msg.msg_controllen = used + CMSG_SPACE(sizeof(int));
+        used += put_ecn(CMSG_NXTHDR(&msg, cm), v6, ecn);
     }
     msg.msg_controllen = used;
     // A datagram that does not fit the socket's buffer is lost, as one is on the way; QUIC sends it again.
@@ -1258,7 +1312,7 @@ void endpoint::write(const std::shared_ptr<conn>& hc)
         socklen_t to_len = 0, from_len = 0;
         path_addr(ps.path.remote, to, to_len);
         path_addr(ps.path.local, from, from_len);
-        send(from, from_len, to, to_len, txbuf.data(), static_cast<size_t>(n), gso, hc.get());
+        send(from, from_len, to, to_len, txbuf.data(), static_cast<size_t>(n), gso, hc.get(), pi.ecn);
     }
     if (!hc->dead)
         a->written(*hc);
@@ -1328,7 +1382,7 @@ void endpoint::close(const std::shared_ptr<conn>& hc)
             socklen_t to_len = 0, from_len = 0;
             path_addr(ps.path.remote, to, to_len);
             path_addr(ps.path.local, from, from_len);
-            send(from, from_len, to, to_len, buf, static_cast<size_t>(n), 0, hc.get());
+            send(from, from_len, to, to_len, buf, static_cast<size_t>(n), 0, hc.get(), pi.ecn);
         }
     }
     drop(hc);
@@ -1500,6 +1554,10 @@ std::shared_ptr<conn> endpoint::dial(const sockaddr_storage& to, socklen_t to_le
     }
     int one = 1;
     setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
+    if (to.ss_family == AF_INET6)
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, sizeof one);
+    else
+        setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &one, sizeof one);
     socket_tuning::datagram_buffers(fd, 1 << 20, 1 << 20);
     auto hc = std::make_shared<conn>();
     hc->ep = this;
