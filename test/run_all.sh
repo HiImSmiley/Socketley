@@ -270,11 +270,9 @@ echo "  ($fuzz_expected fuzz targets defined in premake5.lua, all present)"
 echo ""
 fuzz_found=0
 FUZZ_JOBS=$(mktemp); FUZZ_DIR=$(mktemp -d)
-for f in "$BIN_DIR"/fuzz_*; do
-    [ -f "$f" ] && [ -x "$f" ] || continue
-    fname=$(basename "$f")
-    suite_in_shard "$fname" || continue
-    case "$fname" in
+# The corpus a fuzz target replays, set in `corpus`; empty for a target this list does not name.
+fuzz_corpus_of() {
+    case "$1" in
         fuzz_resp)           corpus=resp ;;
         fuzz_fastcgi)        corpus=fastcgi ;;
         fuzz_ws_frame)       corpus=ws ;;
@@ -317,11 +315,36 @@ for f in "$BIN_DIR"/fuzz_*; do
         fuzz_protobuf_wire)  corpus=protobufwire ;;
         fuzz_ssh_cert)       corpus=sshcert ;;
         fuzz_decoders)       corpus=decoders ;;
-        *)
-            echo "ERROR: $fname has no corpus mapping in run_all.sh."
-            echo "       A target nothing replays is a target that does not run."
-            exit 1 ;;
+        fuzz_doq)            corpus=doq ;;
+        fuzz_quic_endpoint)  corpus=quic ;;
+        fuzz_smb2)           corpus=smb2 ;;
+        fuzz_smb_server)     corpus=smbserver ;;
+        fuzz_ntlmssp)        corpus=ntlmssp ;;
+        fuzz_spnego)         corpus=spnego ;;
+        fuzz_ndr_srvsvc)     corpus=ndrsrvsvc ;;
+        *)                   corpus= ;;
     esac
+}
+# Every target named before any replays, each unmapped one with the directory that looks like its corpus, so a new
+# fuzzer is told in one run what to add rather than found one at a time.
+unmapped=0
+for t in $FUZZ_TARGETS; do
+    fuzz_corpus_of "$t"
+    [ -n "$corpus" ] && continue
+    guess=$(n=${t#fuzz_}; for d in "$n" "${n//_/}" "${n%%_*}"; do [ -d "$FUZZ_CORPUS_DIR/$d" ] && { echo "$d"; break; }; done)
+    echo "ERROR: $t has no corpus mapping in run_all.sh${guess:+; test/fuzz/corpus/$guess looks like its corpus:}"
+    [ -n "$guess" ] && printf '         %-20s corpus=%s ;;\n' "$t)" "$guess"
+    unmapped=$((unmapped + 1))
+done
+if [ "$unmapped" -gt 0 ]; then
+    echo "       A target nothing replays is a target that does not run."
+    exit 1
+fi
+for f in "$BIN_DIR"/fuzz_*; do
+    [ -f "$f" ] && [ -x "$f" ] || continue
+    fname=$(basename "$f")
+    suite_in_shard "$fname" || continue
+    fuzz_corpus_of "$fname"
     if [ ! -d "$FUZZ_CORPUS_DIR/$corpus" ]; then
         echo "ERROR: $fname maps to corpus '$corpus', which is not in $FUZZ_CORPUS_DIR"
         exit 1
