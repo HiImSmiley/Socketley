@@ -83,10 +83,11 @@ if grep -q "getaddrinfo(" <<<"$BODY"; then
          "a resolver call here blocks the thread that serves every runtime."
 else pass; fi
 
-# And the sweep still does it somewhere, or a hostname backend never comes up.
-if grep -q "getaddrinfo(" "$SRC"; then pass
+# And the sweep still does it somewhere, or a hostname backend never comes up: through the loop's resolver
+# (async_resolver), which test_proxy_backend_name_before_serving.sh shows bringing one up.
+if grep -q "m_resolver.lookup(" "$SRC"; then pass
 else fail "the proxy still resolves somewhere" \
-          "no getaddrinfo left in the file — a hostname backend can never come up"; fi
+          "no m_resolver.lookup left in the file — a hostname backend can never come up"; fi
 
 # ─── Behaviour: an unresolvable backend answers rather than hanging ──────────
 daemon_start "$BIN"

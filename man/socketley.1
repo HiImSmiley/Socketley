@@ -29051,16 +29051,19 @@ which is what glibc turns an
 into.
 .IP \(bu 2
 .BR getaddrinfo (3)
-on a client's first dial and in a proxy's setup.
-Both happen before the runtime serves anything, so a start against a resolver
+on a client's first dial.
+It happens before the runtime serves anything, so a start against a resolver
 that is not answering takes as long as the resolver does.
+A proxy's setup asks its backends' names of the resolver below and waits at
+most two seconds for the first answers before it serves; a name not answered
+by then is asked again by the idle sweep.
 Other lookups ask the nameservers of
 .I /etc/resolv.conf
 from the loop itself, after checking
 .IR /etc/hosts .
 These are a client's reconnect, a server's upstream, a cache's
 .BR \-\-replicate ,
-a proxy's later lookups, and every webhook, replication target and tier named
+a proxy's backends and an entrance's routes by name, and every webhook, replication target and tier named
 by a host. They use UDP on a socket that never waits, and take the answer the
 next time they look. No call there takes longer than a tenth of a millisecond,
 even when a nameserver does not answer; that nameserver is passed over for the

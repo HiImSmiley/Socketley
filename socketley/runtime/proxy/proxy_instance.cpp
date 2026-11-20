@@ -1673,24 +1673,18 @@ bool proxy_instance::resolve_backend(backend_info& b)
         }
         else
         {
-            // Hostname — resolve via getaddrinfo at setup time to avoid blocking on hot path
-            char port_str[8];
-            *std::to_chars(port_str, port_str + sizeof(port_str), b.resolved_port).ptr = '\0';
-
-            struct addrinfo hints{};
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-
-            struct addrinfo* result = nullptr;
-            if (getaddrinfo(b.resolved_host.c_str(), port_str, &hints, &result) == 0 && result)
+            // A host name is asked of the loop's resolver and never waited for here, since an entrance's routes
+            // reach this while the proxy serves; setup() waits for the first answers before it does.
+            std::vector<socketley::async_resolver::address> found;
+            if (m_resolver.lookup(b.resolved_host, AF_INET, found) == socketley::async_resolver::state::ready &&
+                !found.empty() && found.front().len == sizeof(struct sockaddr_in))
             {
-                if (result->ai_family == AF_INET && result->ai_addrlen == sizeof(struct sockaddr_in))
-                {
-                    std::memcpy(&b.cached_addr, result->ai_addr, sizeof(struct sockaddr_in));
-                    b.has_cached_addr = true;
-                }
-                freeaddrinfo(result);
+                std::memcpy(&b.cached_addr, &found.front().addr, sizeof(struct sockaddr_in));
+                b.cached_addr.sin_port = htons(b.resolved_port);
+                b.has_cached_addr = true;
             }
+            else
+                arm_resolve_poll();
             // A name that does not resolve now is retried by the idle sweep,
             // once a tick, and not by the request path -- which does no DNS at
             // all, because a getaddrinfo on the event-loop thread froze the
@@ -2082,6 +2076,31 @@ bool proxy_instance::setup(event_loop& loop)
         if (!resolve_backend(b))
             return false;
         any_backend_tls = any_backend_tls || b.tls;
+    }
+    // The first answer for each backend's name waited for before the proxy serves, two seconds at most (what a
+    // getaddrinfo here took at worst under the workers' RES_OPTIONS); a name still out then is the sweep's.
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);;)
+    {
+        bool waiting = false;
+        for (auto& b : m_backends)
+        {
+            if (b.has_cached_addr || b.resolved_host.empty() || b.resolved_port == 0)
+                continue;
+            std::vector<socketley::async_resolver::address> found;
+            const auto st = m_resolver.lookup(b.resolved_host, AF_INET, found);
+            if (st == socketley::async_resolver::state::pending)
+                waiting = true;
+            else if (st == socketley::async_resolver::state::ready && !found.empty() &&
+                     found.front().len == sizeof(struct sockaddr_in))
+            {
+                std::memcpy(&b.cached_addr, &found.front().addr, sizeof(struct sockaddr_in));
+                b.cached_addr.sin_port = htons(b.resolved_port);
+                b.has_cached_addr = true;
+            }
+        }
+        if (!waiting || std::chrono::steady_clock::now() >= until)
+            break;
+        ::usleep(1000);
     }
     m_backends_resolved = true;
     mark_runtime_backends();
