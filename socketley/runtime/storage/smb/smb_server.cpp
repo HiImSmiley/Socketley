@@ -189,10 +189,20 @@ connection::open* connection::find_open(const std::shared_ptr<work>& w, const fi
 
 // ─── Frames ─────────────────────────────────────────────────────────────────
 
+void connection::deliver(std::string frame)
+{
+    (m_in_take || !m_push ? m_send : m_push)(std::move(frame));
+}
+
 void connection::take(std::string frame)
 {
+    m_in_take = true;
+    struct leave
+    {
+        bool& flag;
+        ~leave() { flag = false; }
+    } left{m_in_take};
     auto w = std::make_shared<work>();
-    m_busy = true;
     // A sealed frame is opened with the key of the session it names, and its answer is sealed for it.
     uint64_t sid = 0;
     if (transform_session(frame, sid))
@@ -203,8 +213,7 @@ void connection::take(std::string frame)
                                                                          s->second.keys.decrypt, frame, plain))
         {
             // A frame that cannot be opened cannot be answered; the connection is over.
-            m_busy = false;
-            m_send({});
+            deliver({});
             return;
         }
         w->sealed = true;
@@ -215,6 +224,9 @@ void connection::take(std::string frame)
         w->frame = std::move(frame);
     if (const smb1_offer o = smb1_negotiate(w->frame); o != smb1_offer::none && !m_negotiated)
     {
+        ++m_inflight;
+        w->barrier = true;
+        m_barrier = true;
         do_smb1_negotiate(o == smb1_offer::smb2_any, [this, w](uint32_t, std::string msg)
         {
             w->answers.push_back(std::move(msg));
@@ -224,10 +236,33 @@ void connection::take(std::string frame)
     }
     if (!split_compound(w->frame, w->parts) || w->parts.empty())
     {
-        m_busy = false;
-        m_send({});
+        deliver({});
         return;
     }
+    for (const std::string_view part : w->parts)
+    {
+        header h;
+        if (!parse_header(part, h))
+            continue;
+        const auto c = static_cast<cmd>(h.command);
+        w->barrier = w->barrier || c == cmd::negotiate || c == cmd::session_setup || c == cmd::logoff ||
+                     c == cmd::tree_connect || c == cmd::tree_disconnect;
+    }
+    // One that changes the connection waits for the frames before it, taking no more meanwhile.
+    if (w->barrier && m_inflight > 0)
+    {
+        m_barrier = true;
+        m_barrier_next = w;
+        return;
+    }
+    start(w);
+}
+
+void connection::start(const std::shared_ptr<work>& w)
+{
+    ++m_inflight;
+    if (w->barrier)
+        m_barrier = true;
     next(w);
 }
 
@@ -336,12 +371,25 @@ void connection::finish(const std::shared_ptr<work>& w)
         frame += m;
     }
     w->answers.clear();
+    --m_inflight;
+    if (w->barrier)
+        m_barrier = false;
+    // A frame that waited for the rest begins once they are done.
+    const auto go_on = [this]()
+    {
+        if (m_barrier_next && m_inflight == 0)
+        {
+            auto next_w = std::move(m_barrier_next);
+            m_barrier_next.reset();
+            start(next_w);
+        }
+        if (m_idle && !busy())
+            m_idle();
+    };
     // A frame of nothing but CANCELs is answered with nothing at all; a frame of no length would break the stream.
     if (frame.empty())
     {
-        m_busy = false;
-        if (m_idle)
-            m_idle();
+        go_on();
         return;
     }
     if (w->sealed)
@@ -354,8 +402,7 @@ void connection::finish(const std::shared_ptr<work>& w)
     std::string out;
     write_frame_length(out, frame.size());
     out += frame;
-    m_busy = false;
-    m_send(std::move(out));
+    deliver(std::move(out));
     // What went asynchronous in this frame may be answered now its interim answer has gone, and some already were.
     for (const uint64_t aid : w->went_async)
         if (const auto it = m_pending.find(aid); it != m_pending.end())
@@ -364,8 +411,7 @@ void connection::finish(const std::shared_ptr<work>& w)
             if (it->second.done)
                 complete(aid, it->second.done_status, std::move(it->second.done_body));
         }
-    if (m_idle)
-        m_idle();
+    go_on();
 }
 
 void connection::complete(uint64_t aid, uint32_t st, std::string body)
@@ -1761,10 +1807,12 @@ void connection::do_read(uint64_t vid, std::string_view msg, reply r)
         o->staging->read(q.offset, q.length, give);
         return;
     }
-    // Through the handle, which reads the file as it was opened when its key is gone or renamed by another client.
+    // Through the handle, which reads the file as it was opened when its key is gone or renamed by another client;
+    // held by the read, which another frame's CLOSE may come before.
     if (o->handle)
     {
-        o->handle->read(q.offset, q.length, give);
+        auto hd = o->handle;
+        hd->read(q.offset, q.length, [hd, give](fs::fs_err e, std::string data) { give(e, std::move(data)); });
         return;
     }
     const fs::share* sh = share_of(*o);

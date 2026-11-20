@@ -93,6 +93,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   granted, cancelled or ended by a close), and let go with a client that goes.
 - **Two opens of one SMB file read each other's writes** at once, where each
   read the last committed bytes until the other closed.
+- **An SMB connection answers its requests side by side**: many clients on one
+  mount no longer wait for each other's syncs (16 writers under --fsync always:
+  15 creates/s and 58 removes/s before, about 500 and 1600 now on a laptop).
 - **An SMB file is committed without a copy**: the file it is written into is
   laid out as its object and renamed into place, where its whole size was copied
   into a new object at each close or flush (1 GiB: 2 GiB written, now 1 GiB).

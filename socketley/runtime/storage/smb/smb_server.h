@@ -4,8 +4,10 @@
 // asks it, sealed. It owns no socket: frames come in by take() and go out through `send`, so a unit test drives it
 // with bytes and the storage worker with its connections.
 //
-// A frame is answered whole before the next is taken (busy()), and a compound's messages in order, a related one
-// taking the file, session and tree its predecessor named.
+// Frames are answered as each is done, many at once, so one client's wait on the disk is no other's; a compound's
+// messages in order, a related one taking the file, session and tree its predecessor named. A frame that changes the
+// connection or a session (NEGOTIATE, SESSION_SETUP, LOGOFF, TREE_CONNECT, TREE_DISCONNECT) waits for every frame
+// before it and holds every frame after it until it is answered.
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -52,7 +54,10 @@ public:
 
     // A frame's bytes behind its 4-byte length; its answer goes out through `send`, perhaps before this returns.
     void take(std::string frame);
-    bool busy() const { return m_busy; }
+    // Whether it takes no more frames for now: as many as it answers at once are under way, or one that waits for
+    // them all is.
+    bool busy() const { return m_barrier || m_inflight >= max_inflight; }
+    static constexpr size_t max_inflight = 64;
     // Called when the answer a busy frame waited on has gone, so the caller may take the next.
     void set_idle_listener(std::function<void()> fn) { m_idle = std::move(fn); }
     // Where an asynchronous answer goes, a frame of its own sent whenever it is made (`send` when unset).
@@ -154,6 +159,8 @@ private:
         // The message being answered went asynchronous under this id, and every one of the frame that did.
         uint64_t async_id{0};
         std::vector<uint64_t> went_async;
+        // It changes the connection or a session, so nothing else runs beside it.
+        bool barrier{false};
     };
     // A request answered STATUS_PENDING whose answer comes later: a lock that waits for the ranges it wants, or a
     // CREATE for another client's lease to be broken (`retry`, called with the async id).
@@ -233,7 +240,15 @@ private:
     std::function<uint64_t()> m_now;
     std::function<void()> m_idle;
     send_fn              m_push;
-    bool                 m_busy{false};
+    // The frames under way, whether one of them holds the rest, and a frame that waits for them to be done; whether
+    // take() is on the stack, so an answer made in it goes out with the rest of what the caller reads.
+    size_t               m_inflight{0};
+    bool                 m_barrier{false};
+    std::shared_ptr<work> m_barrier_next;
+    bool                 m_in_take{false};
+    void start(const std::shared_ptr<work>& w);
+    // The frame's answer, or the end of the connection, through `send` within take() and `push` after it.
+    void deliver(std::string frame);
     std::map<uint64_t, waiting> m_pending;
     uint64_t             m_next_async{1};
     // What the store calls when any key's locks change, while this connection lives.
