@@ -1,6 +1,7 @@
 #include "s3_federation.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/crypto/tls_context.h"
+#include "../../shared/net/endpoint.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -347,21 +348,18 @@ public:
 
     bool connect(const federation_ldap& cfg, std::string& why)
     {
-        struct addrinfo hints{};
-        hints.ai_family   = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags    = AI_NUMERICSERV;
-        struct addrinfo* res = nullptr;
         const std::string port = std::to_string(cfg.port);
-        if (const int rc = ::getaddrinfo(cfg.host.c_str(), port.c_str(), &hints, &res); rc != 0)
+        const std::vector<socketley::endpoint> res =
+            socketley::resolve_now(cfg.host, port.c_str(), AF_UNSPEC, std::chrono::seconds(5));
+        if (res.empty())
         {
-            why = "cannot resolve the LDAP host " + cfg.host + ": " + ::gai_strerror(rc);
+            why = "cannot resolve the LDAP host " + cfg.host;
             return false;
         }
         why = "the LDAP host " + cfg.host + " has no address";
-        for (struct addrinfo* ai = res; ai && m_fd < 0; ai = ai->ai_next)
+        for (auto ai = res.begin(); ai != res.end() && m_fd < 0; ++ai)
         {
-            const int fd = ::socket(ai->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            const int fd = ::socket(ai->addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             if (fd < 0)
             {
                 why = std::string("cannot open a socket: ") + std::strerror(errno);
@@ -369,7 +367,7 @@ public:
             }
             m_fd = fd;
             int err = 0;
-            if (::connect(fd, ai->ai_addr, ai->ai_addrlen) != 0)
+            if (::connect(fd, reinterpret_cast<const sockaddr*>(&ai->addr), ai->len) != 0)
             {
                 err = errno;
                 if (err == EINPROGRESS)
@@ -392,7 +390,6 @@ public:
                 m_fd = -1;
             }
         }
-        ::freeaddrinfo(res);
         if (m_fd < 0)
             return false;
         why.clear();

@@ -2347,7 +2347,9 @@ void delivery::conn_connect(out_conn& c)
                 c.deadline_ms = wall::now_ms_coarse() + 60000;
                 auto got = std::make_shared<std::vector<endpoint>>();
                 const uint64_t id = c.id, gen = c.gen;
-                m_run.pool().submit(0, [host = c.host, got] { *got = socketley::resolve_all(host, nullptr, AF_UNSPEC); },
+                m_run.pool().submit(0, [host = c.host, got] {
+                                        *got = socketley::resolve_now(host, nullptr, AF_UNSPEC, std::chrono::seconds(20));
+                                    },
                                     [this, id, gen, got, alive = m_alive] {
                                         if (!*alive)
                                             return;

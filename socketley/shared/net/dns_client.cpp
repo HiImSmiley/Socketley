@@ -2,11 +2,18 @@
 #include "peer_address.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <system_error>
+#include <thread>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -601,6 +608,81 @@ void dns_client::close_all(job& j)
             ::close(q.fd);
             q.fd = -1;
         }
+}
+
+
+std::vector<endpoint> resolve_now(const std::string& host, const char* service, int family,
+                                  std::chrono::milliseconds within)
+{
+    uint16_t port = 0;
+    if (service && *service)
+    {
+        char* end = nullptr;
+        const long v = std::strtol(service, &end, 10);
+        if (*end != '\0' || v < 0 || v > 65535)
+            return {};
+        port = static_cast<uint16_t>(v);
+    }
+    const auto set_port = [port](endpoint& e) {
+        if (e.addr.ss_family == AF_INET)
+            reinterpret_cast<sockaddr_in*>(&e.addr)->sin_port = htons(port);
+        else if (e.addr.ss_family == AF_INET6)
+            reinterpret_cast<sockaddr_in6*>(&e.addr)->sin6_port = htons(port);
+    };
+    const auto until = std::chrono::steady_clock::now() + within;
+    std::vector<endpoint> got;
+    dns_client::state st;
+    while ((st = dns_client::here().ask(host, family, got)) == dns_client::state::pending &&
+           std::chrono::steady_clock::now() < until)
+        ::usleep(500);
+    if (st == dns_client::state::ready)
+    {
+        for (endpoint& e : got)
+            set_port(e);
+        return got;
+    }
+    if (st == dns_client::state::pending)
+        return {};
+    // What the loop's resolver cannot say, the system's, on a thread left to finish on its own when it is given up
+    // on; eight at most wait at once in a process.
+    struct answer
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done{false};
+        std::vector<endpoint> addrs;
+    };
+    static std::atomic<int> waiting{0};
+    if (waiting.fetch_add(1, std::memory_order_relaxed) >= 8)
+    {
+        waiting.fetch_sub(1, std::memory_order_relaxed);
+        return {};
+    }
+    auto a = std::make_shared<answer>();
+    try
+    {
+        std::thread([a, host, svc = std::string(service ? service : ""), family] {
+            std::vector<endpoint> r = resolve_all(host, svc.empty() ? nullptr : svc.c_str(), family);
+            {
+                std::lock_guard<std::mutex> lk(a->mu);
+                a->addrs = std::move(r);
+                a->done = true;
+            }
+            a->cv.notify_one();
+            waiting.fetch_sub(1, std::memory_order_relaxed);
+        }).detach();
+    }
+    catch (const std::system_error&)
+    {
+        waiting.fetch_sub(1, std::memory_order_relaxed);
+        return {};
+    }
+    std::unique_lock<std::mutex> lk(a->mu);
+    if (!a->cv.wait_until(lk, until, [&] { return a->done; }))
+        return {};
+    for (endpoint& e : a->addrs)
+        set_port(e);
+    return a->addrs;
 }
 
 }  // namespace socketley

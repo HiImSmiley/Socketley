@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "http_framing.h"
+#include "../net/endpoint.h"
 #include "../net/peer_address.h"
 #include "../crypto/tls_context.h"
 
@@ -166,35 +167,35 @@ int client::dial(const std::string& url, std::string& path, std::string& hostpor
         dial_host = m_connect.substr(0, colon);
         dial_port = m_connect.substr(colon + 1);
     }
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(dial_host.c_str(), dial_port.c_str(), &hints, &res) != 0 || !res)
+    const std::vector<socketley::endpoint> res =
+        socketley::resolve_now(dial_host, dial_port.c_str(), AF_UNSPEC, std::chrono::seconds(timeout_s));
+    if (res.empty())
     {
         err = "cannot resolve " + host;
         return -1;
     }
     int fd = -1;
     bool refused = false;
-    for (addrinfo* a = res; a && fd < 0; a = a->ai_next)
+    for (auto it = res.begin(); it != res.end() && fd < 0; ++it)
     {
-        if (m_public_only && m_connect.empty() && !socketley::is_public_address(a->ai_addr))
+        const auto* sa = reinterpret_cast<const sockaddr*>(&it->addr);
+        if (m_public_only && m_connect.empty() && !socketley::is_public_address(sa))
         {
             refused = true;
             continue;
         }
-        fd = ::socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+        fd = ::socket(it->addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0)
             continue;
         timeval tv{timeout_s, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        if (::connect(fd, a->ai_addr, a->ai_addrlen) != 0)
+        if (::connect(fd, sa, it->len) != 0)
         {
             ::close(fd);
             fd = -1;
         }
     }
-    freeaddrinfo(res);
     if (fd < 0)
     {
         err = refused ? host + " names no public address" : "cannot connect to " + hostport;

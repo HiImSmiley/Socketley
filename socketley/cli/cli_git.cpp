@@ -49,6 +49,7 @@
 #include "../shared/util/base64.h"
 #include "../shared/crypto/tls_context.h"
 #include "../shared/util/settings.h"
+#include "../shared/net/endpoint.h"
 
 extern char** environ;
 
@@ -242,16 +243,16 @@ private:
     bool connected() const { return m_fd >= 0; }
     bool connect()
     {
-        addrinfo hints{}, *ai = nullptr;
-        hints.ai_socktype = SOCK_STREAM;
-        if (::getaddrinfo(m_host.c_str(), m_port.c_str(), &hints, &ai) != 0 || !ai)
+        const std::vector<socketley::endpoint> ai =
+            socketley::resolve_now(m_host, m_port.c_str(), AF_UNSPEC, std::chrono::seconds(5));
+        if (ai.empty())
         {
             m_error = "the runtime at " + m_host + ":" + m_port + " is no address";
             return false;
         }
-        m_fd = ::socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        const bool ok = m_fd >= 0 && ::connect(m_fd, ai->ai_addr, ai->ai_addrlen) == 0;
-        ::freeaddrinfo(ai);
+        m_fd = ::socket(ai.front().addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        const bool ok =
+            m_fd >= 0 && ::connect(m_fd, reinterpret_cast<const sockaddr*>(&ai.front().addr), ai.front().len) == 0;
         if (!ok)
         {
             m_error = "the runtime at " + m_host + ":" + m_port + " does not answer";
@@ -505,23 +506,24 @@ bool public_fetch(const std::string& url, std::vector<std::string>& pre, std::st
         port = host.substr(colon + 1);
         host = host.substr(0, colon);
     }
-    addrinfo hints{}, *ai = nullptr;
-    hints.ai_socktype = SOCK_STREAM;
-    if (host.empty() || ::getaddrinfo(host.c_str(), port.c_str(), &hints, &ai) != 0 || !ai)
+    const std::vector<socketley::endpoint> ai = host.empty()
+        ? std::vector<socketley::endpoint>{}
+        : socketley::resolve_now(host, port.c_str(), AF_UNSPEC, std::chrono::seconds(5));
+    if (ai.empty())
     {
         why = host + " is no host that is found";
         return false;
     }
     bool all_public = true;
-    for (const addrinfo* a = ai; a; a = a->ai_next)
-        all_public = all_public && socketley::is_public_address(a->ai_addr);
+    for (const socketley::endpoint& a : ai)
+        all_public = all_public && socketley::is_public_address(reinterpret_cast<const sockaddr*>(&a.addr));
     char text[INET6_ADDRSTRLEN] = {};
-    const void* raw = ai->ai_family == AF_INET6
-                          ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in6*>(ai->ai_addr)->sin6_addr)
-                          : static_cast<const void*>(&reinterpret_cast<const sockaddr_in*>(ai->ai_addr)->sin_addr);
-    const bool named = ::inet_ntop(ai->ai_family, raw, text, sizeof text) != nullptr;
-    const bool v6 = ai->ai_family == AF_INET6;
-    ::freeaddrinfo(ai);
+    const sockaddr_storage& first = ai.front().addr;
+    const void* raw = first.ss_family == AF_INET6
+                          ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in6*>(&first)->sin6_addr)
+                          : static_cast<const void*>(&reinterpret_cast<const sockaddr_in*>(&first)->sin_addr);
+    const bool named = ::inet_ntop(first.ss_family, raw, text, sizeof text) != nullptr;
+    const bool v6 = first.ss_family == AF_INET6;
     if (!all_public || !named)
     {
         why = host + " is on this machine or a private network, which a repository kept for a user is not fetched "

@@ -38,6 +38,7 @@
 #include "../shared/net/public_suffix.h"
 #include "../shared/net/tunnel_mux.h"
 #include "../runtime/idp/idp_logic.h"
+#include "../shared/net/endpoint.h"
 
 namespace
 {
@@ -97,23 +98,22 @@ struct conn
 
 bool dial(conn& c, const std::string& host, const std::string& port, bool tls, std::string& err)
 {
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_socktype = SOCK_STREAM;
-    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res)
+    const std::vector<socketley::endpoint> res =
+        socketley::resolve_now(host, port.c_str(), AF_UNSPEC, std::chrono::seconds(5));
+    if (res.empty())
     {
         err = host + " does not resolve";
         return false;
     }
-    for (addrinfo* a = res; a; a = a->ai_next)
+    for (const socketley::endpoint& a : res)
     {
-        c.fd = ::socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (c.fd >= 0 && ::connect(c.fd, a->ai_addr, a->ai_addrlen) == 0)
+        c.fd = ::socket(a.addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (c.fd >= 0 && ::connect(c.fd, reinterpret_cast<const sockaddr*>(&a.addr), a.len) == 0)
             break;
         if (c.fd >= 0)
             ::close(c.fd);
         c.fd = -1;
     }
-    ::freeaddrinfo(res);
     if (c.fd < 0)
     {
         err = host + ":" + port + " could not be reached: " + std::strerror(errno);

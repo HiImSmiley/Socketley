@@ -174,7 +174,7 @@ std::vector<http_endpoint> resolve_http_host(const std::string& host, uint16_t p
         if (!out.empty())
             return out;
     }
-    return socketley::resolve_all(host, std::to_string(port).c_str(), AF_UNSPEC);
+    return socketley::resolve_now(host, std::to_string(port).c_str(), AF_UNSPEC, std::chrono::seconds(5));
 }
 
 std::string_view http_answer::header(std::string_view lower) const

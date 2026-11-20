@@ -90,6 +90,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   longer holds the proxy's loop while it resolves.
 - A client's first dial to a name asks the loop's resolver (and `daemon.resolver`'s) instead of getaddrinfo, waiting
   two seconds at most.
+- The lookups made on a thread that waits for them -- the CLI's stream check, git fetch, tunnel and ACME checks, an
+  HTTPS client's, a storage runtime's LDAP link, a mail runtime's content scanner and its last way to an exchanger --
+  ask the same resolver first and getaddrinfo behind it, each within a deadline (five seconds; twenty for mail).
 - **Storage objects up to 5 TiB.** An object of parts may be 5 TiB; a single put,
   a part and a CopyObject stay at 5 GiB, as in S3, and a larger CopyObject is
   `400 InvalidRequest`.

@@ -21,6 +21,7 @@
 #include "../shared/persist/read_file.h"
 #include "../shared/persist/segment_log_codec.h"
 #include "../shared/runtime/command_usage.h"
+#include "../shared/net/endpoint.h"
 
 namespace
 {
@@ -155,21 +156,20 @@ int cli_stream_check(int argc, char** argv)
                          : false;
     int failed = 0;
     const auto probe = [&](const std::string& what, int64_t p) {
-        addrinfo hints{};
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* res = nullptr;
-        if (::getaddrinfo(host.c_str(), std::to_string(p).c_str(), &hints, &res) != 0 || !res)
+        const std::vector<socketley::endpoint> res =
+            socketley::resolve_now(host, std::to_string(p).c_str(), AF_UNSPEC, std::chrono::seconds(5));
+        if (res.empty())
         {
             std::cout << what << " at " << host << ":" << p << ": the name does not resolve here\n";
             ++failed;
             return;
         }
-        const int fd = ::socket(res->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        const int fd = ::socket(res.front().addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
         timeval tv{3, 0};
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        const bool connected = fd >= 0 && ::connect(fd, res->ai_addr, res->ai_addrlen) == 0;
-        ::freeaddrinfo(res);
+        const bool connected =
+            fd >= 0 && ::connect(fd, reinterpret_cast<const sockaddr*>(&res.front().addr), res.front().len) == 0;
         if (!connected)
         {
             std::cout << what << " at " << host << ":" << p << ": " << std::strerror(errno)

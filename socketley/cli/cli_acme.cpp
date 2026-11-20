@@ -47,6 +47,7 @@
 #include "../shared/util/text_list.h"
 #include "../shared/dns/wire.h"
 #include "../shared/util/settings.h"
+#include "../shared/net/endpoint.h"
 
 namespace
 {
@@ -343,16 +344,12 @@ bool zone_delegated(const std::string& zone, std::string& why)
         why = "the world's DNS does not ask this daemon about it yet";
     for (const std::string& ns : ok ? dns_ns_names(dns_ask(host, port, zone, 2, true)) : std::vector<std::string>{})
     {
-        addrinfo hints{}, *ai = nullptr;
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_DGRAM;
         // A server whose address cannot be found here is one the CA could not find either.
-        if (::getaddrinfo(ns.c_str(), "53", &hints, &ai) != 0)
-            continue;
-        for (addrinfo* a = ai; a && ok; a = a->ai_next)
+        const std::vector<socketley::endpoint> ai = socketley::resolve_now(ns, "53", AF_INET, std::chrono::seconds(5));
+        for (auto a = ai.begin(); a != ai.end() && ok; ++a)
         {
             char ip[INET_ADDRSTRLEN];
-            if (!::inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(a->ai_addr)->sin_addr, ip, sizeof ip))
+            if (!::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(&a->addr)->sin_addr, ip, sizeof ip))
                 continue;
             if (dns_ask(ip, "53", qname, 16, false).find(value) == std::string::npos)
             {
@@ -361,7 +358,6 @@ bool zone_delegated(const std::string& zone, std::string& why)
                       " s (SOCKETLEY_ACME_DNS_WAIT)";
             }
         }
-        ::freeaddrinfo(ai);
     }
     dns_feed::remove_challenge(path);
     return ok;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -42,6 +43,13 @@ inline bool literal_endpoint(const std::string& host, uint16_t port, endpoint& o
     }
     return false;
 }
+
+// Every address of `host` for `family`, with `service` (a port number) as the port, waited for on the calling thread
+// until `within` has passed: the thread's own loop resolver first (dns_client: daemon.resolver's mailbox, /etc/hosts,
+// resolv.conf), and a name it cannot say getaddrinfo on a thread of its own; none when neither answered in time.
+// Defined in dns_client.cpp.
+std::vector<endpoint> resolve_now(const std::string& host, const char* service, int family,
+                                  std::chrono::milliseconds within);
 
 // Every stream address getaddrinfo gives for `host`, with `service` as the port, or none when it is null; this blocks.
 inline std::vector<endpoint> resolve_all(const std::string& host, const char* service, int family)

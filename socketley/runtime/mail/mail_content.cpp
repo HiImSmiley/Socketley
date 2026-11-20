@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "mail_mime.h"
+#include "../../shared/net/endpoint.h"
 #include "../../shared/util/ascii.h"
 
 namespace socketley::mail
@@ -100,29 +101,28 @@ int clamd_connect(const std::string& where, int timeout_s, std::string& why)
         std::string host = where.substr(0, colon);
         if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
             host = host.substr(1, host.size() - 2);
-        addrinfo hints{}, *res = nullptr;
-        hints.ai_socktype = SOCK_STREAM;
-        if (::getaddrinfo(host.c_str(), where.substr(colon + 1).c_str(), &hints, &res) != 0 || !res)
+        const std::vector<socketley::endpoint> res = socketley::resolve_now(
+            host, where.substr(colon + 1).c_str(), AF_UNSPEC, std::chrono::seconds(5));
+        if (res.empty())
         {
             why = "its address does not resolve";
             return -1;
         }
-        for (const addrinfo* ai = res; ai; ai = ai->ai_next)
+        for (const socketley::endpoint& ai : res)
         {
-            fd = ::socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            fd = ::socket(ai.addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
             if (fd < 0)
             {
                 why = std::string("its socket cannot be created: ") + std::strerror(errno);
                 continue;
             }
             timed(fd);
-            if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+            if (::connect(fd, reinterpret_cast<const sockaddr*>(&ai.addr), ai.len) == 0)
                 break;
             why = std::string("it cannot be reached: ") + std::strerror(errno);
             ::close(fd);
             fd = -1;
         }
-        ::freeaddrinfo(res);
         if (fd < 0)
             return -1;
     }
