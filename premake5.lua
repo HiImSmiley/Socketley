@@ -49,6 +49,10 @@ workspace "Socketley"
     filter {}
     location "make"
 
+    -- sol2 takes thirdparty's LuaJIT through <lua.h>; let it look for a <lua.hpp> and on a system with another
+    -- Lua's headers (Arch's 5.5 in /usr/include) it finds that one's, which includes that Lua's lua.h.
+    defines { "SOL_NO_LUA_HPP=1" }
+
     -- Every project, since the SDK and the tests use event_loop.h too and a system without liburing has none.
     externalincludedirs { "thirdparty/liburing" }
     libdirs { "thirdparty/liburing" }
