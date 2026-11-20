@@ -330,8 +330,8 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
                 return 0;
             uint8_t* t = out + question_end + at;
             const uint32_t orig = rd32(t);
-            // A stale answer is good for 30 seconds at most (RFC 8767 4).
-            wr32(t, fresh ? (orig > elapsed ? orig - elapsed : 0) : std::min<uint32_t>(orig, 30));
+            // A stale answer is given 30 seconds, whatever its records said (RFC 8767 4).
+            wr32(t, fresh ? (orig > elapsed ? orig - elapsed : 0) : 30);
         }
         wr16(out + 6, e->an);
         wr16(out + 8, e->ns);

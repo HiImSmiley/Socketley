@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   so a webhook or notify target could reach 127.0.0.1, 10/8 or 169.254.169.254 through a NAT64 gateway. It now
   judges the IPv4 address inside, and documentation, benchmarking and site-local blocks are not public.
 - The DNS client on the loop no longer sends a question under a clock-derived ID when the kernel's randomness fails.
+- A stale answer (RFC 8767) is given TTL 30 as the RFC and the man page say; one whose records had a TTL below 30
+  was given that.
+
 - **stream**, a durable event log that speaks the Kafka protocol, so kcat, librdkafka, the Java client, franz-go
   and kafka-python work unchanged: topics and partitions in Kafka's own segment files, consumer groups, idempotent
   producers, the admin APIs, SASL SCRAM-SHA-256/512 (and PLAIN from this machine) with the users file mqtt and mail
