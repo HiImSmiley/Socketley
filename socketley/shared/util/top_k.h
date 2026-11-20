@@ -27,6 +27,24 @@ public:
     };
 
     explicit top_k(size_t k) : m_k(k ? k : 1) { m_heap.reserve(m_k); }
+    // A copy indexes its own entries: the slots point into the table they were made for.
+    top_k(const top_k& o) : m_k(o.m_k), m_total(o.m_total)
+    {
+        m_heap.reserve(m_k);
+        for (const entry& e : o.m_heap)
+            push(e);
+    }
+    top_k& operator=(const top_k& o)
+    {
+        if (this != &o)
+        {
+            top_k t(o);
+            *this = std::move(t);
+        }
+        return *this;
+    }
+    top_k(top_k&&) noexcept = default;
+    top_k& operator=(top_k&&) noexcept = default;
 
     // One more of `item`, or `n` more.
     void add(std::string_view item, uint64_t n = 1)
@@ -40,18 +58,19 @@ public:
         }
         if (m_heap.size() < m_k)
         {
-            m_heap.push_back({std::string(item), n, 0});
-            m_at.emplace(m_heap.back().item, m_heap.size() - 1);
-            up(m_heap.size() - 1);
+            push({std::string(item), n, 0});
             return;
         }
-        // The least counted gives its counter up; what it had stays as the newcomer's error.
+        // The least counted gives its counter up; what it had stays as the newcomer's error. Its node in the index is
+        // renamed rather than freed and made again, so a newcomer allocates nothing.
         entry& least = m_heap.front();
-        m_at.erase(least.item);
+        auto node = m_at.extract(least.item);
         least.error = least.count;
         least.count += n;
         least.item.assign(item);
-        m_at.emplace(least.item, 0);
+        node.key().assign(item);
+        node.mapped() = 0;
+        m_slot[0] = &m_at.insert(std::move(node)).position->second;
         down(0);
     }
 
@@ -99,13 +118,10 @@ public:
             v.resize(m_k);
         m_total += other.m_total;
         m_heap.clear();
+        m_slot.clear();
         m_at.clear();
         for (entry& e : v)
-        {
-            m_heap.push_back(std::move(e));
-            m_at.emplace(m_heap.back().item, m_heap.size() - 1);
-            up(m_heap.size() - 1);
-        }
+            push(std::move(e));
     }
 
     uint64_t total() const { return m_total; }
@@ -115,6 +131,7 @@ public:
     void clear()
     {
         m_heap.clear();
+        m_slot.clear();
         m_at.clear();
         m_total = 0;
     }
@@ -122,11 +139,19 @@ public:
 private:
     uint64_t floor() const { return m_heap.size() < m_k || m_heap.empty() ? 0 : m_heap.front().count; }
 
+    void push(entry e)
+    {
+        m_heap.push_back(std::move(e));
+        m_slot.push_back(&m_at.emplace(m_heap.back().item, m_heap.size() - 1).first->second);
+        up(m_heap.size() - 1);
+    }
+    // A move in the heap tells the index through the slot each entry keeps, without hashing its name again.
     void swap_at(size_t a, size_t b)
     {
         std::swap(m_heap[a], m_heap[b]);
-        m_at.find(m_heap[a].item)->second = a;
-        m_at.find(m_heap[b].item)->second = b;
+        std::swap(m_slot[a], m_slot[b]);
+        *m_slot[a] = a;
+        *m_slot[b] = b;
     }
     void up(size_t i)
     {
@@ -156,6 +181,8 @@ private:
     size_t m_k;
     uint64_t m_total{0};
     std::vector<entry> m_heap;
+    // Where each heap entry's place is written in m_at, beside it; a node's value stays put when the table grows.
+    std::vector<size_t*> m_slot;
     std::unordered_map<std::string, size_t, string_hash, string_equal> m_at;
 };
 

@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <algorithm>
 #include <map>
 #include <random>
 #include <string>
@@ -95,4 +96,29 @@ TEST_CASE("top_k tables of two shards merge into one that bounds what both saw")
     CHECK(m[1].item == "r");
     CHECK(m[1].count == 8);
     CHECK(m[1].error == 2);
+}
+
+TEST_CASE("top_k finds every counted item again after a stream of far more items than counters, and so does a copy")
+{
+    // A thousand names over 32 counters: nearly every add takes a counter over and sifts the heap.
+    top_k t(32);
+    for (int round = 0; round < 3; ++round)
+        for (int i = 0; i < 1000; ++i)
+            t.add("u" + std::to_string(i) + ".example");
+    const auto check_index = [](top_k& x) {
+        for (const auto& e : x.top())
+        {
+            CAPTURE(e.item);
+            x.add(e.item, 1000000);
+            const auto after = x.top();
+            const auto it = std::find_if(after.begin(), after.end(), [&](const top_k::entry& a) { return a.item == e.item; });
+            REQUIRE(it != after.end());
+            CHECK(it->count == e.count + 1000000);
+            CHECK(it->error == e.error);
+        }
+    };
+    top_k copy(t);
+    check_index(t);
+    check_index(copy);
+    CHECK(copy.size() == 32);
 }
