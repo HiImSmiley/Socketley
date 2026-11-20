@@ -21192,7 +21192,8 @@ after it for a key that administers the stream, the form mcp's
 reads. PLAIN is taken where it is for
 .BR \-\-users ;
 the file is read again within a second, and a connection whose key changes or
-goes is ended.
+goes is ended. The same key signs in on
+.BR \-\-web .
 .TP
 .BI "\-\-idp " idp ", \-\-idp\-audience " clients
 Sign clients in with OAUTHBEARER (KIP-255), the access token of an idp runtime
@@ -21319,12 +21320,22 @@ file must let write the topic.
 .IP
 Everything but the inbox signs in: Basic with a
 .B \-\-users
-account, an
+account, a
+.B \-\-keys
+key as Bearer or as Basic
+.IR name : secret ,
+an
 .B \-\-idp
 token as Bearer or the idp's session cookie, or nothing with
 .BR \-\-anonymous ,
 and the ACL file decides what each may do; a stream a person opened ends with
-their sign-in.
+their sign-in. Ten wrong passwords, keys or tokens from one client within
+fifteen minutes bar it (429) until they have passed, as a db's and mcp's
+.B \-\-keys
+do; behind the entrance the client, and the address an ACL rule names, is the
+one the entrance names. Without
+.BR \-\-acl ,
+deleting a topic is an admin account's, as over Kafka.
 .TP
 .BI "\-\-routes " file
 Where a topic's records go besides their consumers, absolute, a rule a line:

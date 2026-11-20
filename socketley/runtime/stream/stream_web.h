@@ -15,6 +15,7 @@
 
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/cors.h"
+#include "../../shared/http/key_bar.h"
 #include "stream_web_parse.h"
 
 namespace socketley::stream
@@ -37,6 +38,10 @@ struct wconn : socketley::http::server_conn
     bool key_given{false};
     int64_t last_sent_s{0};
     std::string client;
+    // The address ACL rules are judged by: the peer, or behind the entrance the client it names.
+    sockaddr_storage acl_peer{};
+    // Signed in by an admin account (a --users or --keys line's admin, an idp admin).
+    bool admin{false};
     // A sign-in by the idp's cookie or a person's token, which the stream ends with.
     std::string idp_sub, idp_sid;
     int64_t idp_signed_in_ms{0};
@@ -67,6 +72,8 @@ private:
     std::unordered_map<std::string, int64_t> m_delivered;
     std::deque<std::pair<int64_t, std::string>> m_delivered_order;
     static constexpr size_t max_delivered = 100000;
+    // Failed sign-ins per client, the bar db, mcp and metrics keep.
+    socketley::http::key_bar m_bar;
     void handle(const std::shared_ptr<wconn>& c, web_request rq);
     void route(const std::shared_ptr<wconn>& c, const web_request& rq);
     void respond(const std::shared_ptr<wconn>& c, int status, std::string_view body,

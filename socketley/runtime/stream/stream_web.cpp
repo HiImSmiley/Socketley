@@ -2,6 +2,7 @@
 #include "stream_web_parse.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <charconv>
 #include <ctime>
 
@@ -12,6 +13,7 @@
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/http/cookie.h"
 #include "../../shared/http/http_framing.h"
+#include "../../shared/net/peer_address.h"
 #include "../../shared/http/key_bar.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/http/sse.h"
@@ -236,16 +238,56 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
     const std::string auth = rq.header("authorization");
     std::string_view cred;
     c->idp_sub.clear();
-    if (m_run.m_idp && http_auth_credentials(auth, "bearer", cred))
+    // Wrong passwords, keys and tokens are counted per client, as every other sign-in's: ten in fifteen minutes bar it.
+    c->client = socketley::http::key_bar::client(c->peer, rq.header("x-forwarded-for"));
+    c->acl_peer = c->peer;
+    c->admin = false;
+    if (socketley::is_entrance_hop(c->peer))
+    {
+        // Behind the entrance the client is the hop it names last, which an ACL rule naming an address means.
+        const std::string hop(http_last_forwarded_hop(rq.header("x-forwarded-for")));
+        sockaddr_storage named{};
+        if (::inet_pton(AF_INET, hop.c_str(), &reinterpret_cast<sockaddr_in*>(&named)->sin_addr) == 1)
+            named.ss_family = AF_INET;
+        else if (::inet_pton(AF_INET6, hop.c_str(), &reinterpret_cast<sockaddr_in6*>(&named)->sin6_addr) == 1)
+            named.ss_family = AF_INET6;
+        if (named.ss_family)
+            c->acl_peer = named;
+    }
+    if (!auth.empty())
+        if (const int64_t wait = m_bar.barred_for(c->client); wait > 0)
+        {
+            respond(c, 429, R"({"error_code":429,"message":"too many failed sign-ins from this address; wait"})",
+                    "application/json", "Retry-After: " + std::to_string(wait) + "\r\n");
+            return;
+        }
+    // A --keys key, as Bearer or as Basic name:secret, compared in constant time.
+    const auto key_of = [this](std::string_view name, std::string_view secret) -> const socketley::service_key* {
+        for (const auto& [n, k] : m_run.m_keys)
+            if ((name.empty() || n == name) && socketley::crypto::secure_equal(k.secret, secret))
+                return &k;
+        return nullptr;
+    };
+    if (http_auth_credentials(auth, "bearer", cred) && !m_run.m_keys.empty())
+        if (const socketley::service_key* k = key_of({}, cred))
+        {
+            c->principal = "User:" + k->name;
+            c->admin = k->admin;
+            return route(c, rq);
+        }
+    if (http_auth_credentials(auth, "bearer", cred) && (m_run.m_idp || !m_run.m_keys.empty()))
     {
         socketley::idp::session_verifier::who who;
-        if (!m_run.m_idp->check_bearer(cred, who, true))
+        if (!m_run.m_idp || !m_run.m_idp->check_bearer(cred, who, true))
         {
-            respond(c, 401, R"({"error_code":401,"message":"the token is not one the idp gave a client of --idp-audience"})",
+            m_bar.missed(c->client);
+            ++m_run.m_c.auth_failed;
+            respond(c, 401, R"({"error_code":401,"message":"the token is not a key of --keys or one the idp gave a client of --idp-audience"})",
                     "application/json", "WWW-Authenticate: Bearer\r\n");
             return;
         }
         c->principal = "User:" + (who.service || who.username.empty() ? who.sub : who.username);
+        c->admin = !who.service && who.admin;
         if (!who.service)
         {
             c->idp_sub = who.sub;
@@ -254,12 +296,28 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
         }
         return route(c, rq);
     }
-    if (http_auth_credentials(auth, "basic", cred) && !m_run.m_owner.get_users().empty())
+    if (http_auth_credentials(auth, "basic", cred) && (!m_run.m_owner.get_users().empty() || !m_run.m_keys.empty()))
     {
         std::string decoded;
         const size_t colon = socketley::base64::decode(cred, decoded) ? decoded.find(':') : std::string::npos;
-        if (colon == std::string::npos || !m_run.m_pool.enabled())
+        if (colon != std::string::npos && m_run.m_keys.contains(decoded.substr(0, colon)))
         {
+            if (const socketley::service_key* k = key_of(decoded.substr(0, colon), std::string_view(decoded).substr(colon + 1)))
+            {
+                c->principal = "User:" + k->name;
+                c->admin = k->admin;
+                return route(c, rq);
+            }
+            m_bar.missed(c->client);
+            ++m_run.m_c.auth_failed;
+            respond(c, 401, R"({"error_code":401,"message":"the user or the password is not right"})", "application/json",
+                    "WWW-Authenticate: Basic realm=\"stream\"\r\n");
+            return;
+        }
+        if (colon == std::string::npos || !m_run.m_pool.enabled() || m_run.m_owner.get_users().empty())
+        {
+            m_bar.missed(c->client);
+            ++m_run.m_c.auth_failed;
             respond(c, 401, R"({"error_code":401,"message":"Basic credentials are user:password"})", "application/json",
                     "WWW-Authenticate: Basic realm=\"stream\"\r\n");
             return;
@@ -286,10 +344,12 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
                                     if (*matched && known)
                                     {
                                         cc->principal = "User:" + user;
+                                        cc->admin = m_run.m_users.is_admin(user);
                                         route(cc, rq);
                                     }
                                     else
                                     {
+                                        m_bar.missed(cc->client);
                                         ++m_run.m_c.auth_failed;
                                         respond(cc, 401, R"({"error_code":401,"message":"the user or the password is not right"})",
                                                 "application/json", "WWW-Authenticate: Basic realm=\"stream\"\r\n");
@@ -306,6 +366,7 @@ void web_front::handle(const std::shared_ptr<wconn>& c, web_request rq)
         if (const std::string cookies = rq.header("cookie"); !cookies.empty() && m_run.m_idp->check(cookies, who))
         {
             c->principal = "User:" + (who.username.empty() ? who.sub : who.username);
+            c->admin = who.admin;
             c->idp_sub = who.sub;
             c->idp_sid = who.sid;
             c->idp_signed_in_ms = who.issued_ms;
@@ -379,7 +440,7 @@ void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::
         respond(c, 404, "{\"error_code\":404,\"message\":" + q(msg) + "}");
     };
     const auto may = [&](acl_op op, acl_resource kind, std::string_view name) {
-        return m_run.may_as(c->principal, c->peer, op, kind, name);
+        return m_run.may_as(c->principal, c->acl_peer, op, kind, name);
     };
     if (rest == "/clusters" || rest == "/clusters/")
     {
@@ -475,7 +536,8 @@ void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::
             return respond(c, 200, v3_topic(topic));
         if (rq.method != "DELETE")
             return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})");
-        if (!may(acl_op::del, acl_resource::topic, topic))
+        // Deleting is an administrator's, as over Kafka: the ACL file's say, or without one an admin account's.
+        if (m_run.m_owner.get_acl().empty() ? !c->admin : !may(acl_op::del, acl_resource::topic, topic))
             return respond(c, 403, R"({"error_code":40301,"message":"not authorized to delete the topic"})");
         socketley::bytes::writer w(command_prefix);
         w.u8(static_cast<uint8_t>(verb::topic_delete));
@@ -568,7 +630,7 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
 {
     const std::string type = "application/vnd.kafka.v2+json";
     const auto may = [&](acl_op op, acl_resource kind, std::string_view name) {
-        return m_run.may_as(c->principal, c->peer, op, kind, name);
+        return m_run.may_as(c->principal, c->acl_peer, op, kind, name);
     };
     if (rest.empty() || rest == "/")
     {
@@ -696,7 +758,7 @@ void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topi
             finish(cc);
     };
     const topic_meta* t = m_run.m_topics.find(topic);
-    const bool allowed = m_run.may_as(c->principal, c->peer, acl_op::write, acl_resource::topic, topic);
+    const bool allowed = m_run.may_as(c->principal, c->acl_peer, acl_op::write, acl_resource::topic, topic);
     c->waiting = true;
     for (size_t i = 0; i < records.size(); ++i)
     {
@@ -793,7 +855,7 @@ void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topi
 void web_front::open_sse(const std::shared_ptr<wconn>& c, const web_request& rq, const std::string& topic)
 {
     const topic_meta* t = m_run.m_topics.find(topic);
-    if (!t || t->internal || !m_run.may_as(c->principal, c->peer, acl_op::read, acl_resource::topic, topic))
+    if (!t || t->internal || !m_run.may_as(c->principal, c->acl_peer, acl_op::read, acl_resource::topic, topic))
         return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})");
     // One address holds a few streams at once, as the db's feed has it.
     c->client = socketley::http::key_bar::client(c->peer, rq.header("x-forwarded-for"));

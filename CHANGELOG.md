@@ -430,6 +430,8 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   administration (deleting topics and records, partitions, settings, quotas, ACLs, SCRAM) is an admin account's: a
   `--users` or `--keys` line ending in `admin`, or an idp admin, never a client because of the address it connects
   from. A connection whose account's line changes or goes (a new password, a key taken out) is ended within a second.
+  `--web` takes the same keys (Bearer or Basic), bars a client after ten failed sign-ins, and judges an ACL rule's
+  address by the client the entrance names.
 
 A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
