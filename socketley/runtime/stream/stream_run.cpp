@@ -235,6 +235,10 @@ void stream_run::stop()
     *m_alive = false;
     if (m_routes_dirty)
         save_route_cursors();
+    for (auto& [name, ct] : m_cdc)
+        if (ct.dirty)
+            save_cdc(name, ct);
+    m_cdc.clear();
     m_route_peers.clear();
     m_resolver.retire(m_loop);
     m_pool.retire(m_loop);
@@ -357,6 +361,8 @@ void stream_run::tick()
     if (m_web)
         m_web->tick(now);
     pump_routes(now);
+    if (m_shard == 0)
+        pump_cdc(now);
     expire_consumes(now);
     std::erase_if(m_parked, [](const std::shared_ptr<fetch_wait>& w) { return w->done; });
     for (auto& [name, parts] : m_parts)
@@ -1636,10 +1642,13 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(key, 1u << 20) || !r.flag(key_null) ||
                 !r.bytes(value, m_owner.get_max_packet()) || !r.bytes(headers, 1u << 20))
                 return answer("error: the command is cut off");
+            bool value_null = false;
+            if (r.left() > 0)
+                r.flag(value_null);
             partition* p = local(name, static_cast<int32_t>(part));
             if (!p)
                 return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
-            return append_one(ticket, *p, key, key_null, value, headers);
+            return append_one(ticket, *p, key, key_null, value, headers, value_null);
         }
         case verb::publish:
             return publish(ticket, payload);
@@ -1849,13 +1858,14 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
 }
 
 void stream_run::append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
-                            std::string_view header_lines)
+                            std::string_view header_lines, bool value_null)
 {
-    append_one(p, key, key_null, value, header_lines, [this, ticket](std::string reply) { complete(ticket, reply); });
+    append_one(p, key, key_null, value, header_lines, [this, ticket](std::string reply) { complete(ticket, reply); },
+               value_null);
 }
 
 void stream_run::append_one(partition& p, std::string_view key, bool key_null, std::string_view value,
-                            std::string_view header_lines, std::function<void(std::string)> answer)
+                            std::string_view header_lines, std::function<void(std::string)> answer, bool value_null)
 {
     std::vector<std::pair<std::string, std::string>> owned;
     for (size_t at = 0; at < header_lines.size();)
@@ -1873,7 +1883,7 @@ void stream_run::append_one(partition& p, std::string_view key, bool key_null, s
     std::vector<std::pair<std::string_view, std::string_view>> hv(owned.begin(), owned.end());
     const int64_t now = wall::now_ms();
     seglog::batch_builder bb(now);
-    bb.add(now, key, key_null, value, false, hv);
+    bb.add(now, key, key_null, value, value_null, hv);
     seglog::log::appended a;
     if (!p.log->append_copy(bb.finish(), now, a))
     {
@@ -1906,6 +1916,9 @@ void stream_run::publish(uint64_t ticket, std::string_view payload)
     if (!r.marker(command_prefix) || !r.u8(v) || !r.bytes(topic, 255) || !r.bytes(key, 1u << 20) || !r.flag(key_null) ||
         !r.bytes(value, m_owner.get_max_packet()) || !r.bytes(headers, 1u << 20))
         return answer("error: the record is cut off");
+    bool value_null = false;
+    if (r.left() > 0)
+        r.flag(value_null);
     const auto relay = [&](uint32_t shard, std::string body) {
         const uint64_t cookie = m_next_cookie++;
         m_relays[cookie] = ticket;
@@ -1946,12 +1959,14 @@ void stream_run::publish(uint64_t ticket, std::string_view payload)
         w.flag(key_null);
         w.bytes(value);
         w.bytes(headers);
+        if (value_null)
+            w.flag(true);
         return relay(owner, w.take());
     }
     partition* p = local(topic, static_cast<int32_t>(part));
     if (!p)
         return answer("error: partition " + std::to_string(part) + " of " + topic + " is not open here");
-    append_one(ticket, *p, key, key_null, value, headers);
+    append_one(ticket, *p, key, key_null, value, headers, value_null);
 }
 
 // ─── stats ──────────────────────────────────────────────────────────────────
@@ -2001,6 +2016,8 @@ std::string stream_run::stats() const
         dead += n.dead;
     }
     st::put(out, "routes", m_routes.size());
+    st::put(out, "cdc_topics", m_cdc.size());
+    st::put(out, "cdc_records", m_cdc_records);
     st::put(out, "route_delivered", delivered);
     st::put(out, "route_retried", retried);
     st::put(out, "route_dead_letters", dead);

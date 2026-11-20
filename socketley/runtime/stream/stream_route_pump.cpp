@@ -382,3 +382,123 @@ void stream_run::save_route_cursors()
 }
 
 }   // namespace socketley::stream
+
+// ─── db CDC ─────────────────────────────────────────────────────────────────
+
+namespace socketley::stream
+{
+
+void stream_run::pump_cdc(int64_t now_ms)
+{
+    // A topic follows its db while its settings name one, and stops when they no longer do.
+    for (const auto& [name, t] : m_topics.all())
+    {
+        const auto get = [&](const char* k) {
+            auto it = t.configs.find(k);
+            return it == t.configs.end() ? std::string() : it->second;
+        };
+        const std::string url = get("source"), coll = get("source.collection"), key = get("source.key");
+        auto it = m_cdc.find(name);
+        if (url.empty() || coll.empty() || key.empty())
+        {
+            if (it != m_cdc.end())
+                m_cdc.erase(it);
+            continue;
+        }
+        if (it != m_cdc.end() && (it->second.url != url || it->second.collection != coll || it->second.key_file != key))
+        {
+            m_cdc.erase(it);
+            it = m_cdc.end();
+        }
+        if (it == m_cdc.end())
+        {
+            cdc_topic ct;
+            ct.url = url;
+            ct.collection = coll;
+            ct.key_file = key;
+            // No cursor yet: the topic begins with a snapshot of the collection.
+            std::string saved;
+            std::optional<uint64_t> since;
+            if (socketley::read_file(m_state_dir + "/meta/cdc-" + name, saved))
+            {
+                std::from_chars(saved.data(), saved.data() + saved.size(), ct.written);
+                since = ct.written;
+            }
+            ct.follower = std::make_unique<db_follower>(url, coll, key, since);
+            it = m_cdc.emplace(name, std::move(ct)).first;
+        }
+    }
+    std::erase_if(m_cdc, [&](const auto& e) { return !m_topics.find(e.first); });
+    for (auto& [name, ct] : m_cdc)
+    {
+        if (ct.pending.size() < 1000)
+            for (auto& c : ct.follower->take(1000 - ct.pending.size()))
+                ct.pending.push_back(std::move(c));
+        if (!ct.inflight && !ct.pending.empty())
+            cdc_next(name);
+        if (ct.dirty && now_ms - m_cdc_saved_ms >= 1000)
+            save_cdc(name, ct);
+    }
+    if (now_ms - m_cdc_saved_ms >= 1000)
+        m_cdc_saved_ms = now_ms;
+}
+
+void stream_run::cdc_next(const std::string& topic)
+{
+    auto it = m_cdc.find(topic);
+    if (it == m_cdc.end() || it->second.pending.empty())
+        return;
+    cdc_topic& ct = it->second;
+    // The snapshot's end is where the topic stands, though nothing is written for it.
+    while (!ct.pending.empty() && ct.pending.front().synced)
+    {
+        ct.written = std::max(ct.written, ct.pending.front().seq);
+        ct.pending.pop_front();
+        ct.dirty = true;
+    }
+    if (ct.pending.empty())
+        return;
+    const db_change& c = ct.pending.front();
+    std::string key, value;
+    // The db is named by its address in the envelope's source, as Debezium names a server.
+    debezium_record(c, ct.url, ct.collection, wall::now_ms(), key, value);
+    const std::string lines = "socketley-db-seq=" + std::to_string(c.seq) + "\n";
+    const bool tombstone = ct.tombstone_due;
+    std::string record = tombstone ? publish_request(topic, key, false, {}, lines, true)
+                                   : publish_request(topic, key, false, value, lines);
+    ct.inflight = true;
+    ask(m_shard, std::move(record), [this, topic, tombstone](bool ok, std::string_view reply) {
+        auto it2 = m_cdc.find(topic);
+        if (it2 == m_cdc.end())
+            return;
+        cdc_topic& t = it2->second;
+        t.inflight = false;
+        if (!ok || reply.starts_with("error: ") || t.pending.empty())
+            return;
+        // After a delete's envelope, its tombstone, so a compacted topic lets the key go.
+        if (!tombstone && t.pending.front().del)
+        {
+            t.tombstone_due = true;
+            cdc_next(topic);
+            return;
+        }
+        t.tombstone_due = false;
+        if (!t.pending.front().snapshot)
+            t.written = std::max(t.written, t.pending.front().seq);
+        t.pending.pop_front();
+        t.dirty = true;
+        ++m_cdc_records;
+        if (!t.pending.empty())
+            cdc_next(topic);
+    });
+}
+
+void stream_run::save_cdc(const std::string& topic, cdc_topic& t)
+{
+    std::string why;
+    if (socketley::replace_file(m_state_dir + "/meta/cdc-" + topic, std::to_string(t.written) + "\n",
+                                socketley::durability::data, &why))
+        t.dirty = false;
+}
+
+}   // namespace socketley::stream

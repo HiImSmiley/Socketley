@@ -27,6 +27,7 @@
 #include "stream_groups.h"
 #include "stream_quota.h"
 #include "stream_routes.h"
+#include "stream_cdc.h"
 #include "../../shared/http/outbound_http.h"
 #include "../../shared/net/reconnect_policy.h"
 #include "stream_scram.h"
@@ -313,6 +314,24 @@ private:
                     std::string why);
     void route_dead(size_t i, const std::string& topic, int32_t part, route_record rec, std::string why);
     void save_route_cursors();
+
+    // Topics written from a db's changes, followed by shard 0: the follower, what it brought, where it stands.
+    struct cdc_topic
+    {
+        std::string url, collection, key_file;
+        std::unique_ptr<db_follower> follower;
+        std::deque<db_change> pending;
+        bool inflight{false};
+        bool tombstone_due{false};
+        uint64_t written{0};
+        bool dirty{false};
+    };
+    void pump_cdc(int64_t now_ms);
+    void cdc_next(const std::string& topic);
+    void save_cdc(const std::string& topic, cdc_topic& t);
+    std::map<std::string, cdc_topic> m_cdc;
+    int64_t m_cdc_saved_ms{0};
+    uint64_t m_cdc_records{0};
     // The ACLs and SCRAM credentials the admin APIs gave, from shard 0's meta files, read again when they changed.
     void load_meta();
     // What the cluster's administration asks (quotas, SCRAM): the ACL file's say with --acl, and without it a client on
@@ -489,10 +508,10 @@ private:
     void publish(uint64_t ticket, std::string_view payload);
     // One record built and appended to a partition this shard leads, `ticket` answered once it is durable.
     void append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
-                    std::string_view header_lines);
+                    std::string_view header_lines, bool value_null = false);
     // The same, `done` called with "<partition> <offset>" or "error: ..." once the record is durable.
     void append_one(partition& p, std::string_view key, bool key_null, std::string_view value,
-                    std::string_view header_lines, std::function<void(std::string)> done);
+                    std::string_view header_lines, std::function<void(std::string)> done, bool value_null = false);
     void tick();
     // One compaction of a compacted topic's partition at a time, its files read and written on a thread.
     void compact_next(int64_t now_ms);

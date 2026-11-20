@@ -21503,6 +21503,44 @@ and
 .B \-\-compact
 is
 .BR cleanup.policy=compact .
+.IP
+A topic written from a db's changes (CDC) names it with
+.B source
+(the db's address,
+.B http://
+or
+.BR https:// ),
+.B source.collection
+and
+.B source.key
+(an absolute file holding a key of the db's
+.BR \-\-keys ,
+or its whole line). Shard 0 follows the db's
+.B /_replicate
+as a replica does and writes each change of the collection as Debezium writes
+one: the key
+.BR {"id":...} ,
+the value
+.B {"before":null,"after":...,"source":{...},"op":...,"ts_ms":...}
+with
+.B op
+.B r
+for the snapshot a new topic begins with,
+.B c
+for a document's first version,
+.B u
+for a later one and
+.B d
+for a delete, which a tombstone follows so a compacted topic lets the key go.
+Where it stands is the db's change number, kept in
+.B <state>/stream/<name>/meta/cdc\-<topic>
+over a restart; a db that no longer holds the changes after it sends its whole
+copy again, as a snapshot.
+.B stats
+counts
+.B cdc_topics
+and
+.BR cdc_records .
 .TP
 .BI "socketley " stream " topic show|delete " topic
 .TP

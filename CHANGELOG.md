@@ -271,6 +271,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `--routes` on a stream: a topic's records handed to a cache, a db, an mqtt broker, another stream, a server or a
   webhook signed as Standard Webhooks, in each partition's order, from where each rule stood over a restart; what a
   target refuses or never takes goes to `<topic>.dlq` with why, and a loop ends after eight rules.
+- A topic written from a db's changes (CDC): settings `source`, `source.collection` and `source.key` have shard 0
+  follow the db's `/_replicate` and write each change as Debezium's envelope (op `r` for the snapshot a new topic
+  begins with, `c`, `u`, `d` and a tombstone after it), going on from the db's change number over a restart.
 
 A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.

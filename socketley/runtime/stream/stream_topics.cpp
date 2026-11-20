@@ -57,6 +57,10 @@ const std::vector<config_key>& topic_config_keys()
         {"inbox.prefix", "", config_key::text},
         {"inbox.secret", "", config_key::text},
         {"inbox.tolerance", "300", config_key::number},
+        // A topic written from a db's changes: the db's address, the collection and a file with one of its keys.
+        {"source", "", config_key::text},
+        {"source.collection", "", config_key::text},
+        {"source.key", "", config_key::text},
     };
     return keys;
 }
@@ -156,6 +160,11 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
                 return "compression.type is producer, uncompressed, gzip, snappy, lz4 or zstd";
             if (std::string_view(k.name) == "inbox" && !value.empty() && value != "standard" && value != "hmac")
                 return "inbox is standard (Standard Webhooks) or hmac";
+            if (std::string_view(k.name) == "source" && !value.empty() && !value.starts_with("http://") &&
+                !value.starts_with("https://"))
+                return "source is the db's address, http:// or https://";
+            if (std::string_view(k.name) == "source.key" && !value.empty() && value.front() != '/')
+                return "source.key is the absolute path of a file holding a key of the db";
             if (std::string_view(k.name) == "inbox.encoding" && value != "hex" && value != "base64")
                 return "inbox.encoding is hex or base64";
             return {};

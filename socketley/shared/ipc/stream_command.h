@@ -19,13 +19,13 @@ enum class verb : uint8_t
     topic_delete = 3,    // name
     topic_show = 4,      // name -> its partitions and settings
     where = 5,           // topic, partition (or all ones for "pick by key"), key -> "<partition> <shard>"
-    produce = 6,         // topic, partition, key, key null, value, "k=v" header lines -> "<partition> <offset>"
+    produce = 6,         // topic, partition, key, key null, value, "k=v" header lines [, value null] -> "<partition> <offset>"
     consume = 7,         // topic, partition, from (as text), count [, wait ms [, hold ms]] -> records
     groups = 8,          // -> a line per group
     group_show = 9,      // name -> members and offsets with lag
     topics_changed = 10, // shard 0 to a sibling: read the topics file again
     kafka = 11,          // a sibling to shard 0: a Kafka request only it answers, as bytes -> the answer's bytes
-    publish = 12,        // another runtime's record: topic, key, key null, value, "k=v" header lines -> "<p> <offset>"
+    publish = 12,        // another runtime's record: topic, key, key null, value, "k=v" header lines [, value null] -> "<p> <offset>"
     lag = 13,            // group or "" -> "group\ttopic\tpartition\tcommitted\tend" lines, end -1 when led elsewhere
     end = 14,            // topic, partition -> "<high watermark>"
     commit = 15,         // group, topic, partition, offset, metadata -> "ok" or "error: ...", at the group's shard
@@ -44,8 +44,9 @@ inline std::string command(verb v)
 // A record another runtime hands a stream (an mqtt route, a notification, the daemon's events): the stream picks the
 // partition by the key, as the Java client would, and the shard that leads it appends it. A topic named socketley.*
 // is made on first use.
+// A null value, a compacted topic's tombstone, says so after the headers.
 inline std::string publish_request(std::string_view topic, std::string_view key, bool key_null, std::string_view value,
-                                   std::string_view header_lines = {})
+                                   std::string_view header_lines = {}, bool value_null = false)
 {
     socketley::bytes::writer w(command_prefix);
     w.u8(static_cast<uint8_t>(verb::publish));
@@ -54,6 +55,8 @@ inline std::string publish_request(std::string_view topic, std::string_view key,
     w.flag(key_null);
     w.bytes(value);
     w.bytes(header_lines);
+    if (value_null)
+        w.flag(true);
     return w.take();
 }
 
