@@ -1,10 +1,12 @@
-#include "lz4_block.h"
+#include "lz4.h"
 
+#include <algorithm>
 #include <cstring>
 
-#include "../../shared/util/thread_buffer.h"
+#include "thread_buffer.h"
+#include "xxhash.h"
 
-namespace socketley::storage
+namespace socketley::lz4
 {
 
 namespace
@@ -62,7 +64,7 @@ struct match_table_site;
 
 }   // namespace
 
-size_t lz4_compress(const uint8_t* in, size_t n, uint8_t* out)
+size_t compress(const uint8_t* in, size_t n, uint8_t* out)
 {
     uint8_t* op = out;
     const uint8_t* anchor = in;
@@ -108,7 +110,7 @@ size_t lz4_compress(const uint8_t* in, size_t n, uint8_t* out)
     return static_cast<size_t>(put_sequence(op, anchor, static_cast<size_t>(in + n - anchor), 0, 0, true) - out);
 }
 
-long lz4_decompress(const uint8_t* in, size_t n, uint8_t* out, size_t cap)
+long decompress(const uint8_t* in, size_t n, uint8_t* out, size_t cap, size_t history)
 {
     const uint8_t* ip = in;
     const uint8_t* const iend = in + n;
@@ -146,7 +148,7 @@ long lz4_decompress(const uint8_t* in, size_t n, uint8_t* out, size_t cap)
         const size_t offset = static_cast<size_t>(ip[0]) | static_cast<size_t>(ip[1]) << 8;
         ip += 2;
         const long ml = length(token & 15);
-        if (ml < 0 || offset == 0 || static_cast<size_t>(op - out) < offset)
+        if (ml < 0 || offset == 0 || static_cast<size_t>(op - out) + history < offset)
             return -1;
         const size_t match = static_cast<size_t>(ml) + min_match;
         if (static_cast<size_t>(oend - op) < match)
@@ -163,4 +165,115 @@ long lz4_decompress(const uint8_t* in, size_t n, uint8_t* out, size_t cap)
     return static_cast<long>(op - out);
 }
 
-}   // namespace socketley::storage
+namespace
+{
+
+uint32_t le32(const char* p)
+{
+    return xxhash::detail::le32(reinterpret_cast<const unsigned char*>(p));
+}
+
+}   // namespace
+
+bool decompress_frame(std::string_view in, std::string& out, size_t limit, std::string_view& rest)
+{
+    const size_t start = out.size();
+    // Magic, FLG, BD, then the content size and dictionary id where FLG says, and the descriptor's checksum.
+    if (in.size() < 7 || le32(in.data()) != frame_magic)
+        return false;
+    const auto flg = static_cast<uint8_t>(in[4]), bd = static_cast<uint8_t>(in[5]);
+    if ((flg >> 6) != 1 || (flg & 0x02) || (bd & 0x8f))
+        return false;
+    const bool independent = flg & 0x20, block_sum = flg & 0x10, has_size = flg & 0x08, content_sum = flg & 0x04;
+    // A dictionary is something no Kafka client sends, and this cannot open without it.
+    if (flg & 0x01)
+        return false;
+    const unsigned size_id = (bd >> 4) & 7;
+    if (size_id < 4)
+        return false;
+    const size_t block_max = size_t{1} << (8 + 2 * size_id);
+    size_t at = 6;
+    uint64_t content_size = 0;
+    if (has_size)
+    {
+        if (in.size() < at + 9)
+            return false;
+        content_size = uint64_t(le32(in.data() + at)) | uint64_t(le32(in.data() + at + 4)) << 32;
+        at += 8;
+    }
+    if (in.size() < at + 1 || static_cast<uint8_t>(in[at]) != ((xxhash::xxh32(in.data() + 4, at - 4) >> 8) & 0xff))
+        return false;
+    ++at;
+    for (;;)
+    {
+        if (in.size() - at < 4)
+            return false;
+        const uint32_t word = le32(in.data() + at);
+        at += 4;
+        if (word == 0)
+            break;
+        const bool raw = word & 0x80000000u;
+        const size_t len = word & 0x7fffffffu;
+        if (len > block_max || len > in.size() - at || (block_sum && in.size() - at - len < 4))
+            return false;
+        const char* block = in.data() + at;
+        if (block_sum && xxhash::xxh32(block, len) != le32(block + len))
+            return false;
+        const size_t made = out.size() - start;
+        if (made > limit)
+            return false;
+        const size_t room = std::min(block_max, limit - made);
+        const size_t here = out.size();
+        if (raw)
+        {
+            if (len > room)
+                return false;
+            out.append(block, len);
+        }
+        else
+        {
+            out.resize(here + room);
+            const long n = decompress(reinterpret_cast<const uint8_t*>(block), len,
+                                      reinterpret_cast<uint8_t*>(out.data() + here), room,
+                                      independent ? 0 : here - start);
+            if (n < 0)
+                return false;
+            out.resize(here + static_cast<size_t>(n));
+        }
+        at += len + (block_sum ? 4 : 0);
+    }
+    if (content_sum)
+    {
+        if (in.size() - at < 4 || xxhash::xxh32(out.data() + start, out.size() - start) != le32(in.data() + at))
+            return false;
+        at += 4;
+    }
+    if (has_size && content_size != out.size() - start)
+        return false;
+    rest = in.substr(at);
+    return true;
+}
+
+bool decompress_frames(std::string_view in, std::string& out, size_t limit)
+{
+    const size_t start = out.size();
+    while (!in.empty())
+    {
+        // A skippable frame (magic 0x184D2A50 to 0x184D2A5F) is its length and that many bytes no one reads.
+        if (in.size() >= 8 && (le32(in.data()) & 0xfffffff0u) == 0x184d2a50u)
+        {
+            const uint32_t n = le32(in.data() + 4);
+            if (n > in.size() - 8)
+                return false;
+            in.remove_prefix(8 + n);
+            continue;
+        }
+        std::string_view rest;
+        if (out.size() - start > limit || !decompress_frame(in, out, limit - (out.size() - start), rest))
+            return false;
+        in = rest;
+    }
+    return true;
+}
+
+}   // namespace socketley::lz4
