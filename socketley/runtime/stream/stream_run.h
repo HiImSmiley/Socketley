@@ -24,6 +24,7 @@
 
 #include "stream_acl.h"
 #include "stream_groups.h"
+#include "stream_quota.h"
 #include "stream_topics.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
@@ -135,6 +136,10 @@ struct kconn : socketley::http::server_conn
     // A person's sign-in by token, which ends the connection when the account no longer stands.
     std::string idp_sub, idp_sid;
     int64_t idp_signed_in_ms{0};
+    // The throttle its next answer carries, and until when no request of it is read after (KIP-219).
+    int64_t throttle_ms{0};
+    int64_t muted_until_ms{0};
+    bool muted{false};
     // A forwarded request's ticket on the channel, or with `on_done` the shard's own sub-request it answers.
     uint64_t ticket{0};
     std::function<void(bool, std::string_view)> on_done;
@@ -247,9 +252,29 @@ private:
     {
         socketley::kafka::writer w;
         body.encode(w, version);
+        if constexpr (requires { body.throttle_time_ms; })
+            if (!c->forwarded && !m_quota.all().empty())
+            {
+                // A fetch is metered by the bytes it answers; any answer carries what the client is to wait.
+                const int64_t t = std::max(c->throttle_ms, api == 1 ? quota_record(*c, quota_kind::fetch, w.size()) : 0);
+                c->throttle_ms = 0;
+                if (t > 0)
+                {
+                    M again = body;
+                    again.throttle_time_ms = static_cast<int32_t>(std::max<int64_t>(again.throttle_time_ms, t));
+                    w = socketley::kafka::writer();
+                    again.encode(w, version);
+                    mute(*c, t);
+                }
+            }
         const bool flexible = api != 18 && M::first_flexible >= 0 && version >= M::first_flexible;
         send_frame(c, api, version, correlation, w, flexible);
     }
+    // Quotas: `amount` of `kind` metered against the bound that applies to the connection, and the throttle it asks.
+    int64_t quota_record(const kconn& c, quota_kind kind, double amount);
+    // No request of the connection is read for `ms` once its answer has gone (KIP-219).
+    void mute(kconn& c, int64_t ms);
+    void load_quotas();
     // A request that does not decode ends its connection, as Kafka ends one.
     bool bad_request(const std::shared_ptr<kconn>& c);
     void send_frame(const std::shared_ptr<kconn>& c, int16_t api, int16_t version, int32_t correlation,
@@ -294,6 +319,8 @@ private:
     bool describe_producers(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_topic_partitions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool alter_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_token(const std::shared_ptr<kconn>& c, std::string_view frame);
@@ -461,6 +488,10 @@ private:
     // The certificate every port presents with --tls, and with --ca the clients' it checks.
     tls_context m_tls;
     bool m_mtls{false};
+    // Client quotas, kept by shard 0 in <state>/stream/<name>/meta/quotas and metered by each shard on its own.
+    quota_table m_quota;
+    quota_meter m_meter;
+    std::string m_quota_stamp;
     socketley::user_table m_users;
     // --idp: the access tokens OAUTHBEARER takes, a person's or a service's.
     std::unique_ptr<socketley::idp::session_verifier> m_idp;
@@ -495,6 +526,8 @@ private:
         // Under --no-cluster: client requests that needed another shard, and the record bytes that went across or
         // were sent here from another shard's files.
         uint64_t relayed_requests{0}, relayed_bytes{0};
+        // Answers that asked a client to wait for a quota, and the milliseconds asked in all.
+        uint64_t throttled{0}, throttle_ms{0};
     } m_c;
 };
 

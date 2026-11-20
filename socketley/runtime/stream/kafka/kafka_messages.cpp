@@ -7,6 +7,349 @@
 namespace socketley::kafka
 {
 
+bool AlterClientQuotasRequest::EntityData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        entity_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        entity_name_null = is_null;
+        entity_name = s;
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterClientQuotasRequest::EntityData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(entity_type, false) : w.string(entity_type, false);
+    (v >= 1) ? w.compact_string(entity_name, entity_name_null) : w.string(entity_name, entity_name_null);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterClientQuotasRequest::OpData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        key = s;
+    }
+    value = r.f64();
+    remove = r.i8() != 0;
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterClientQuotasRequest::OpData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(key, false) : w.string(key, false);
+    w.f64(value);
+    w.i8(remove ? 1 : 0);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterClientQuotasRequest::EntryData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        entity.clear();
+        if (n > 0)
+        {
+            entity.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!entity.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        ops.clear();
+        if (n > 0)
+        {
+            ops.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!ops.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterClientQuotasRequest::EntryData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(entity.size())) : w.count(static_cast<int32_t>(entity.size()));
+        for (const auto& e : entity)
+            e.encode(w, v);
+    }
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(ops.size())) : w.count(static_cast<int32_t>(ops.size()));
+        for (const auto& e : ops)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterClientQuotasRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        entries.clear();
+        if (n > 0)
+        {
+            entries.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!entries.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    validate_only = r.i8() != 0;
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterClientQuotasRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(entries.size())) : w.count(static_cast<int32_t>(entries.size()));
+        for (const auto& e : entries)
+            e.encode(w, v);
+    }
+    w.i8(validate_only ? 1 : 0);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterClientQuotasResponse::EntityData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        entity_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        entity_name_null = is_null;
+        entity_name = s;
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterClientQuotasResponse::EntityData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(entity_type, false) : w.string(entity_type, false);
+    (v >= 1) ? w.compact_string(entity_name, entity_name_null) : w.string(entity_name, entity_name_null);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterClientQuotasResponse::EntryData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        entity.clear();
+        if (n > 0)
+        {
+            entity.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!entity.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterClientQuotasResponse::EntryData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (v >= 1) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(entity.size())) : w.count(static_cast<int32_t>(entity.size()));
+        for (const auto& e : entity)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterClientQuotasResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        entries.clear();
+        if (n > 0)
+        {
+            entries.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!entries.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterClientQuotasResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(entries.size())) : w.count(static_cast<int32_t>(entries.size()));
+        for (const auto& e : entries)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool AlterConfigsRequest::AlterableConfig::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -2976,6 +3319,307 @@ void DescribeAclsResponse::encode(writer& w, int16_t v) const
             e.encode(w, v);
     }
     if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeClientQuotasRequest::ComponentData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        entity_type = s;
+    }
+    match_type = r.i8();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        match_null = is_null;
+        match = s;
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeClientQuotasRequest::ComponentData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(entity_type, false) : w.string(entity_type, false);
+    w.i8(match_type);
+    (v >= 1) ? w.compact_string(match, match_null) : w.string(match, match_null);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeClientQuotasRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        components.clear();
+        if (n > 0)
+        {
+            components.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!components.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    strict = r.i8() != 0;
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeClientQuotasRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(components.size())) : w.count(static_cast<int32_t>(components.size()));
+        for (const auto& e : components)
+            e.encode(w, v);
+    }
+    w.i8(strict ? 1 : 0);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeClientQuotasResponse::EntityData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        entity_type = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        entity_name_null = is_null;
+        entity_name = s;
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeClientQuotasResponse::EntityData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(entity_type, false) : w.string(entity_type, false);
+    (v >= 1) ? w.compact_string(entity_name, entity_name_null) : w.string(entity_name, entity_name_null);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeClientQuotasResponse::ValueData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        key = s;
+    }
+    value = r.f64();
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeClientQuotasResponse::ValueData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 1) ? w.compact_string(key, false) : w.string(key, false);
+    w.f64(value);
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeClientQuotasResponse::EntryData::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        entity.clear();
+        if (n > 0)
+        {
+            entity.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!entity.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        values.clear();
+        if (n > 0)
+        {
+            values.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!values.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeClientQuotasResponse::EntryData::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(entity.size())) : w.count(static_cast<int32_t>(entity.size()));
+        for (const auto& e : entity)
+            e.encode(w, v);
+    }
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(values.size())) : w.count(static_cast<int32_t>(values.size()));
+        for (const auto& e : values)
+            e.encode(w, v);
+    }
+    if (v >= 1)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeClientQuotasResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 1) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (v >= 1) ? r.compact_count() : r.count();
+        entries_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        entries.clear();
+        if (n > 0)
+        {
+            entries.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!entries.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 1)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeClientQuotasResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (v >= 1) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (entries_null)
+        (v >= 1) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (v >= 1) ? w.compact_count(static_cast<int32_t>(entries.size())) : w.count(static_cast<int32_t>(entries.size()));
+        for (const auto& e : entries)
+            e.encode(w, v);
+    }
+    if (v >= 1)
     {
         w.uvarint(0);
     }

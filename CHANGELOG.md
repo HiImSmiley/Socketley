@@ -201,6 +201,11 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   kafka-python's token provider) as `User:client:<id>`, a person with theirs as `User:<username>`; the session lasts
   as long as the token, as SaslAuthenticate says (KIP-368).
 
+- Client quotas on a stream: `producer_byte_rate`, `consumer_byte_rate` and `request_percentage` for users, client ids
+  and their defaults by DescribeClientQuotas and AlterClientQuotas, kept by shard 0, metered by each shard over eleven
+  seconds; an answer over the bound carries `throttle_time_ms` and the connection is read again only after it
+  (KIP-219). `stats` counts `throttled` and `throttle_ms`.
+
 A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
 

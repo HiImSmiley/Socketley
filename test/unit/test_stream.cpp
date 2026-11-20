@@ -13,6 +13,7 @@
 #include "runtime/stream/kafka/kafka_messages.h"
 #include "runtime/stream/stream_groups.h"
 #include "runtime/stream/stream_partitioner.h"
+#include "runtime/stream/stream_quota.h"
 #include "runtime/stream/stream_topics.h"
 #include "shared/persist/segment_log_batch.h"
 
@@ -584,6 +585,71 @@ TEST_CASE("KIP-848: a classic group with members is not taken over, an empty one
     f.g.join(6, member("g", ""), [&](const st::join_reply& r) { ok = r; });
     CHECK(ok.error == 0);
     CHECK(f.g.find("g")->kind == st::group_kind::classic);
+}
+
+// ─── quotas ─────────────────────────────────────────────────────────────────
+
+TEST_CASE("a quota is taken by Kafka's precedence, and a default meters each user or client on its own")
+{
+    st::quota_table q;
+    std::string why;
+    REQUIRE(q.load("# quotas\n"
+                   "user=alice client-id=app producer_byte_rate=100\n"
+                   "user=alice client-id=<default> producer_byte_rate=200\n"
+                   "user=alice producer_byte_rate=300 consumer_byte_rate=301\n"
+                   "user=<default> client-id=app producer_byte_rate=400\n"
+                   "user=<default> producer_byte_rate=600 request_percentage=50\n"
+                   "client-id=app producer_byte_rate=700\n"
+                   "client-id=<default> producer_byte_rate=800\n",
+                   why));
+    const auto bound = [&](std::string_view u, std::string_view c, st::quota_kind k) {
+        auto b = q.resolve(u, c, k);
+        return b ? b->value : -1.0;
+    };
+    using qk = st::quota_kind;
+    CHECK(bound("alice", "app", qk::produce) == 100);
+    CHECK(bound("alice", "other", qk::produce) == 200);
+    // The user's own consumer quota though a client entity sets only produce.
+    CHECK(bound("alice", "app", qk::fetch) == 301);
+    CHECK(bound("bob", "app", qk::produce) == 400);
+    CHECK(bound("bob", "other", qk::produce) == 600);
+    CHECK(bound("bob", "other", qk::request) == 50);
+    CHECK(bound("bob", "other", qk::fetch) == -1);
+    // A default user's bound is each user's: alice's and bob's under user=<default> are metered apart.
+    CHECK(q.resolve("bob", "x", qk::request)->bucket != q.resolve("carol", "x", qk::request)->bucket);
+    // user=alice without a client is one bucket whatever client she uses.
+    CHECK(q.resolve("alice", "a1", qk::fetch)->bucket == q.resolve("alice", "a2", qk::fetch)->bucket);
+
+    st::quota_table again;
+    REQUIRE(again.load(q.save(), why));
+    CHECK(again.all() == q.all());
+    CHECK_FALSE(again.load("user=alice\n", why));
+    CHECK_FALSE(again.load("user=alice producer_byte_rate=-1\n", why));
+    CHECK_FALSE(again.load("user=alice fetch_rate=1\n", why));
+    CHECK_FALSE(again.load("host=x producer_byte_rate=1\n", why));
+    CHECK(why.find("line 1") != std::string::npos);
+    // A name with a space, an equals sign or a percent is kept whole.
+    st::quota_entity odd{std::optional<std::string>{"a b=c%"}, std::nullopt};
+    st::quota_entity back;
+    REQUIRE(st::quota_entity::parse(odd.text(), back));
+    CHECK(back == odd);
+}
+
+TEST_CASE("the throttle is the rate's excess over the bound times the windows it spans, eleven seconds at most")
+{
+    st::quota_meter m;
+    // Five thousand bytes in the first second against a thousand a second: four seconds' wait.
+    CHECK(m.record("b", 5000, 1000, 10'000) == 4000);
+    // Within the bound nothing is asked.
+    CHECK(m.record("c", 500, 1000, 10'000) == 0);
+    // A second later the six thousand span two seconds: (3000 - 1000) / 1000 * 2 s.
+    CHECK(m.record("b", 1000, 1000, 11'000) == 4000);
+    // Far over, the wait is held to the eleven seconds the windows cover.
+    CHECK(m.record("d", 1e9, 1, 10'000) == 11000);
+    // Past the windows the old bytes no longer count.
+    CHECK(m.record("b", 10, 1000, 30'000) == 0);
+    m.sweep(200'000);
+    CHECK(m.size() == 0);
 }
 
 // ─── topics and offsets ─────────────────────────────────────────────────────

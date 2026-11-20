@@ -10,6 +10,70 @@
 namespace socketley::kafka
 {
 
+struct AlterClientQuotasRequest
+{
+    static constexpr int16_t api_key = 49;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 1;
+    struct EntityData
+    {
+        std::string_view entity_type{};
+        std::string_view entity_name{};
+        bool entity_name_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct OpData
+    {
+        std::string_view key{};
+        double value{0};
+        bool remove{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct EntryData
+    {
+        std::vector<EntityData> entity{};
+        std::vector<OpData> ops{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<EntryData> entries{};
+    bool validate_only{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AlterClientQuotasResponse
+{
+    static constexpr int16_t api_key = 49;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 1;
+    struct EntityData
+    {
+        std::string_view entity_type{};
+        std::string_view entity_name{};
+        bool entity_name_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct EntryData
+    {
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        std::vector<EntityData> entity{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<EntryData> entries{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct AlterConfigsRequest
 {
     static constexpr int16_t api_key = 33;
@@ -557,6 +621,65 @@ struct DescribeAclsResponse
     std::string_view error_message{};
     bool error_message_null{false};
     std::vector<DescribeAclsResource> resources{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeClientQuotasRequest
+{
+    static constexpr int16_t api_key = 48;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 1;
+    struct ComponentData
+    {
+        std::string_view entity_type{};
+        int8_t match_type{0};
+        std::string_view match{};
+        bool match_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<ComponentData> components{};
+    bool strict{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeClientQuotasResponse
+{
+    static constexpr int16_t api_key = 48;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 1;
+    struct EntityData
+    {
+        std::string_view entity_type{};
+        std::string_view entity_name{};
+        bool entity_name_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ValueData
+    {
+        std::string_view key{};
+        double value{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct EntryData
+    {
+        std::vector<EntityData> entity{};
+        std::vector<ValueData> values{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{false};
+    std::vector<EntryData> entries{};
+    bool entries_null{false};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -1996,6 +2119,8 @@ inline constexpr api_spec api_specs[] = {
     {42, "DeleteGroups", 0, 3, 2},
     {44, "IncrementalAlterConfigs", 0, 1, 1},
     {47, "OffsetDelete", 0, 0, -1},
+    {48, "DescribeClientQuotas", 0, 1, 1},
+    {49, "AlterClientQuotas", 0, 1, 1},
     {60, "DescribeCluster", 0, 2, 0},
     {61, "DescribeProducers", 0, 0, 0},
     {68, "ConsumerGroupHeartbeat", 0, 1, 0},

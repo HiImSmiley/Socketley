@@ -135,6 +135,7 @@ bool stream_run::start(std::string& why)
     if (!open_partitions(why) || !open_offsets(why))
         return false;
 
+    load_quotas();
     if (!m_owner.get_idp().empty())
     {
         m_idp = std::make_unique<socketley::idp::session_verifier>();
@@ -349,6 +350,8 @@ void stream_run::tick()
             load_users(false);
         if (!m_owner.get_acl().empty())
             load_acl(false);
+        load_quotas();
+        m_meter.sweep(now);
         // A client that has not signed in within ten seconds of connecting is let go, and one whose token expired
         // without signing in again.
         std::vector<std::shared_ptr<socketley::http::server_conn>> late;
@@ -445,6 +448,29 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
     size_t pos = 0;
     while (!c->dead && !c->waiting && c->unsent() <= socketley::http::conn_server::out_max)
     {
+        // A throttled client's next request waits out its throttle, which its answer told it (KIP-219).
+        if (c->muted_until_ms > wall::now_ms())
+        {
+            const int64_t ms = c->muted_until_ms - wall::now_ms();
+            c->waiting = true;
+            c->muted = true;
+            std::weak_ptr<kconn> weak = c;
+            if (!m_io.after(std::chrono::milliseconds(ms), [this, weak](int64_t) {
+                    auto cc = weak.lock();
+                    if (!cc || cc->dead || !cc->muted)
+                        return;
+                    cc->muted = false;
+                    cc->waiting = false;
+                    server_of(cc)->resume(cc);
+                }))
+            {
+                c->muted = false;
+                c->waiting = false;
+                c->muted_until_ms = 0;
+                continue;
+            }
+            break;
+        }
         if (c->in.size() - pos < 4)
             break;
         const int32_t n = seglog::load_be32(c->in.data() + pos);
@@ -465,7 +491,17 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         const std::string_view frame(c->in.data() + pos + 4, static_cast<size_t>(n));
         c->held_frame = static_cast<uint32_t>(pos + 4 + static_cast<size_t>(n));
         ++m_c.requests;
+        const auto began = std::chrono::steady_clock::now();
         const bool now = handle(c, frame);
+        // request_percentage: the milliseconds of the loop's time a request took, against a percentage of each second.
+        if (!c->dead && c->authed && !m_quota.all().empty())
+            if (const int64_t t = quota_record(*c, quota_kind::request,
+                                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+                t > 0)
+            {
+                c->throttle_ms = std::max(c->throttle_ms, t);
+                mute(*c, t);
+            }
         if (c->dead)
             return;
         if (!now)
@@ -739,8 +775,56 @@ bool stream_run::open_partitions(std::string& why)
     return true;
 }
 
+void stream_run::load_quotas()
+{
+    const std::string path = m_state_dir + "/meta/quotas";
+    struct stat st{};
+    const std::string stamp = ::stat(path.c_str(), &st) == 0
+                                  ? std::to_string(st.st_ino) + ":" + std::to_string(st.st_mtim.tv_sec) + "." +
+                                        std::to_string(st.st_mtim.tv_nsec) + ":" + std::to_string(st.st_size)
+                                  : std::string("none");
+    if (stamp == m_quota_stamp)
+        return;
+    std::string text, why;
+    quota_table fresh;
+    if (stamp != "none" && (!socketley::read_file(path, text) || !fresh.load(text, why)))
+    {
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + path + " does not read (" + why +
+                  "); the quotas before stay").c_str());
+        m_quota_stamp = stamp;
+        return;
+    }
+    m_quota = std::move(fresh);
+    m_quota_stamp = stamp;
+}
+
+int64_t stream_run::quota_record(const kconn& c, quota_kind kind, double amount)
+{
+    if (c.forwarded || m_quota.all().empty())
+        return 0;
+    const std::string_view user = std::string_view(c.principal).starts_with("User:")
+                                      ? std::string_view(c.principal).substr(5)
+                                      : std::string_view(c.principal);
+    const auto b = m_quota.resolve(user, c.client_id, kind);
+    if (!b)
+        return 0;
+    // request_percentage is of one thread's second: 100 is a thousand milliseconds of it.
+    const double bound = kind == quota_kind::request ? b->value * 10.0 : b->value;
+    const int64_t t = m_meter.record(b->bucket, amount, bound, wall::now_ms());
+    if (t > 0)
+        ++m_c.throttled;
+    return t;
+}
+
+void stream_run::mute(kconn& c, int64_t ms)
+{
+    c.muted_until_ms = std::max(c.muted_until_ms, wall::now_ms() + ms);
+    m_c.throttle_ms += static_cast<uint64_t>(ms);
+}
+
 void stream_run::topics_changed()
 {
+    load_quotas();
     std::string why;
     topic_store fresh;
     if (!fresh.load(m_topics.path(), why))
@@ -1773,6 +1857,8 @@ std::string stream_run::stats() const
         st::put(out, "relayed_requests", m_c.relayed_requests);
         st::put(out, "relayed_bytes", m_c.relayed_bytes);
     }
+    st::put(out, "throttled", m_c.throttled);
+    st::put(out, "throttle_ms", m_c.throttle_ms);
     st::put(out, "copied_bytes", m_c.copied_bytes);
     st::put(out, "cold_reads", cold);
     st::put(out, "fsyncs", m_ring.fsyncs);

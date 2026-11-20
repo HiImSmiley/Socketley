@@ -1,0 +1,3 @@
+allow User:shop write topic:orders
+deny User:* delete topic:audit
+allow User:client:svc all topic:svc.*

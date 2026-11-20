@@ -2,6 +2,7 @@
 #include "stream_run.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <tuple>
@@ -20,6 +21,7 @@
 #include "../../shared/crypto/sasl_bearer.h"
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/net/address_key.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/logging.h"
@@ -70,6 +72,8 @@ constexpr api_range served[] = {
     {44, 0, 1},   // IncrementalAlterConfigs
     {47, 0, 0},   // OffsetDelete
     {60, 0, 1},   // DescribeCluster
+    {48, 0, 1},   // DescribeClientQuotas
+    {49, 0, 1},   // AlterClientQuotas
     {61, 0, 0},   // DescribeProducers
     {68, 0, 1},   // ConsumerGroupHeartbeat (KIP-848)
     {69, 0, 1},   // ConsumerGroupDescribe
@@ -186,6 +190,9 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     if (c->client_id.empty() && !client_null)
         c->client_id = std::string(client.substr(0, 256));
     m_frame = frame;
+    // producer_byte_rate is metered by the bytes a produce brings, here where the connection is.
+    if (api == 0 && !c->forwarded && !m_quota.all().empty())
+        c->throttle_ms = std::max(c->throttle_ms, quota_record(*c, quota_kind::produce, static_cast<double>(frame.size())));
     if (m_one_broker && !c->forwarded)
         if (const int routed = route(c, api, v, corr, r); routed >= 0)
             return routed != 0;
@@ -221,6 +228,8 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 44: return alter_configs(c, v, corr, r, true);
         case 47: return offset_delete(c, v, corr, r);
         case 60: return describe_cluster(c, v, corr, r);
+        case 48: return describe_client_quotas(c, v, corr, r);
+        case 49: return alter_client_quotas(c, v, corr, r);
         case 61: return describe_producers(c, v, corr, r);
         case 68: return consumer_group_heartbeat(c, v, corr, r);
         case 69: return consumer_group_describe(c, v, corr, r);
@@ -2185,6 +2194,168 @@ bool stream_run::list_groups(const std::shared_ptr<kconn>& c, int16_t v, int32_t
         lg.group_type = type;
     }
     respond(c, 16, v, corr, resp);
+    return true;
+}
+
+// ─── quotas ─────────────────────────────────────────────────────────────────
+
+bool stream_run::describe_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeClientQuotasRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeClientQuotasResponse resp;
+    if (!may(*c, acl_op::describe_configs, acl_resource::cluster, "kafka-cluster"))
+    {
+        resp.error_code = err::cluster_authorization_failed;
+        resp.entries_null = true;
+        respond(c, 48, v, corr, resp);
+        return true;
+    }
+    resp.error_message_null = true;
+    std::deque<std::string> keep;
+    for (const auto& [e, keys] : m_quota.all())
+    {
+        // Every component matches, and with strict the entity names no type the components leave out.
+        bool match = true;
+        size_t named = 0;
+        for (const auto& comp : q.components)
+        {
+            const std::optional<std::optional<std::string>>* field =
+                comp.entity_type == "user" ? &e.user : comp.entity_type == "client-id" ? &e.client : nullptr;
+            if (!field || !*field)
+            {
+                match = false;
+                break;
+            }
+            ++named;
+            const bool is_default = !**field;
+            if ((comp.match_type == 0 && (is_default || comp.match_null || ***field != comp.match)) ||
+                (comp.match_type == 1 && !is_default) || (comp.match_type == 2 && is_default) || comp.match_type > 2)
+            {
+                match = false;
+                break;
+            }
+        }
+        const size_t types = (e.user ? 1 : 0) + (e.client ? 1 : 0);
+        if (!match || (q.strict && named != types))
+            continue;
+        auto& entry = resp.entries.emplace_back();
+        const auto put = [&](std::string_view type, const std::optional<std::optional<std::string>>& f) {
+            if (!f)
+                return;
+            auto& ed = entry.entity.emplace_back();
+            ed.entity_type = type;
+            ed.entity_name_null = !*f;
+            if (*f)
+                ed.entity_name = **f;
+        };
+        put("user", e.user);
+        put("client-id", e.client);
+        for (const auto& [kind, value] : keys)
+            entry.values.push_back({quota_keys[static_cast<size_t>(kind)], value});
+    }
+    respond(c, 48, v, corr, resp);
+    return true;
+}
+
+bool stream_run::alter_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    // Shard 0 keeps the quotas file, as it keeps the topics.
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::AlterClientQuotasRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::AlterClientQuotasResponse resp;
+    const bool allowed = may(*c, acl_op::alter_configs, acl_resource::cluster, "kafka-cluster");
+    quota_table next = m_quota;
+    std::deque<std::string> why;
+    bool changed = false;
+    for (const auto& entry : q.entries)
+    {
+        auto& out = resp.entries.emplace_back();
+        out.error_message_null = true;
+        for (const auto& ed : entry.entity)
+            out.entity.push_back({ed.entity_type, ed.entity_name, ed.entity_name_null});
+        const auto fail = [&](int16_t e, std::string msg) {
+            out.error_code = e;
+            out.error_message = why.emplace_back(std::move(msg));
+            out.error_message_null = false;
+        };
+        if (!allowed)
+        {
+            fail(err::cluster_authorization_failed, "altering quotas needs alter-configs on the cluster");
+            continue;
+        }
+        quota_entity e;
+        bool ok = !entry.entity.empty();
+        for (const auto& ed : entry.entity)
+        {
+            auto& f = ed.entity_type == "user" ? e.user : e.client;
+            if ((ed.entity_type != "user" && ed.entity_type != "client-id") || f)
+            {
+                ok = false;
+                break;
+            }
+            f = ed.entity_name_null ? std::optional<std::string>{} : std::optional<std::string>{std::string(ed.entity_name)};
+        }
+        if (!ok)
+        {
+            fail(err::invalid_request, "a quota is set for a user, a client-id or both, each once; ip quotas are not served");
+            continue;
+        }
+        std::vector<std::pair<quota_kind, std::optional<double>>> ops;
+        for (const auto& op : entry.ops)
+        {
+            const auto kind = quota_key(op.key);
+            if (!kind)
+            {
+                ok = false;
+                fail(err::invalid_request, "the quota " + std::string(op.key) +
+                                               " is not served; producer_byte_rate, consumer_byte_rate and "
+                                               "request_percentage are");
+                break;
+            }
+            if (!op.remove && !(op.value > 0 && std::isfinite(op.value)))
+            {
+                ok = false;
+                fail(err::invalid_request, "a quota of " + std::string(op.key) + " is a positive number");
+                break;
+            }
+            ops.emplace_back(*kind, op.remove ? std::nullopt : std::optional<double>(op.value));
+        }
+        if (!ok)
+            continue;
+        for (const auto& [kind, value] : ops)
+        {
+            if (value)
+                next.set(e, kind, *value);
+            else
+                next.remove(e, kind);
+            changed = true;
+        }
+    }
+    if (changed && !q.validate_only)
+    {
+        std::string failed;
+        if (!socketley::replace_file(m_state_dir + "/meta/quotas", next.save(), socketley::durability::data_and_dir, &failed))
+        {
+            for (auto& out : resp.entries)
+                if (!out.error_code)
+                {
+                    out.error_code = err::kafka_storage_error;
+                    out.error_message = why.emplace_back(failed);
+                    out.error_message_null = false;
+                }
+        }
+        else
+        {
+            load_quotas();
+            tell_siblings();
+        }
+    }
+    respond(c, 49, v, corr, resp);
     return true;
 }
 

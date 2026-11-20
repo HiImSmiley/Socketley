@@ -1896,6 +1896,23 @@ project "fuzz_tunnel_mux"
 
     fuzz_target_settings()
 
+project "fuzz_stream_config"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_stream_config.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_quota.cpp",
+        "socketley/runtime/stream/stream_acl.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_kafka_request"
     kind "ConsoleApp"
     language "C++"
@@ -4244,7 +4261,7 @@ project "test_stream"
     files { "test/unit/test_stream.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp",
             "socketley/runtime/stream/stream_groups.cpp", "socketley/runtime/stream/stream_consumer_groups.cpp",
             "socketley/runtime/stream/stream_topics.cpp",
-            "socketley/runtime/stream/stream_acl.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/util/unicode.cpp",
+            "socketley/runtime/stream/stream_acl.cpp", "socketley/runtime/stream/stream_quota.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/util/unicode.cpp",
             "socketley/shared/util/crc.cpp", "socketley/shared/util/base64.cpp" }
 
     filter "configurations:Debug"

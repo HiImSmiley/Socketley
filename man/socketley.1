@@ -20875,6 +20875,30 @@ keeps its committed offsets in a log of its own,
 .BR <dir>/__consumer_offsets\-<shard> ,
 in the records Kafka keeps them in.
 .PP
+Client quotas are Kafka's:
+.B producer_byte_rate
+and
+.B consumer_byte_rate
+(bytes a second a produce brings and a fetch answers) and
+.B request_percentage
+(the share of one thread's second its requests take, 100 for all of it), set
+with AlterClientQuotas
+.RB ( kafka\-configs.sh " \-\-alter \-\-entity\-type users|clients" )
+for a user, a client id, both, or their defaults, and taken in Kafka's order,
+the most specific first; a default applies to each user or client id on its own.
+Shard 0 keeps them in
+.BR <state>/stream/<name>/meta/quotas .
+Each shard is a broker and meters the connections it holds against the bound, a
+rate over the last eleven seconds; an answer over it carries the milliseconds
+the client is to wait in
+.BR throttle_time_ms ,
+at most eleven seconds, and the connection's next request is read only once
+they have passed (KIP-219). Under
+.B \-\-no\-cluster
+too, each shard meters its own connections. ip quotas, connection rates and
+.B controller_mutation_rate
+are refused as not served.
+.PP
 A group speaks the classic protocol (JoinGroup and SyncGroup, the client's
 leader assigning) or KIP-848's, which librdkafka 2.4 and later speak with
 .B group.protocol=consumer
@@ -20920,7 +20944,8 @@ LeaveGroup, ConsumerGroupHeartbeat, ConsumerGroupDescribe, OffsetCommit,
 OffsetFetch, OffsetDelete, DescribeGroups, ListGroups, DeleteGroups,
 InitProducerId, CreateTopics, DeleteTopics,
 CreatePartitions, DeleteRecords, DescribeConfigs, AlterConfigs,
-IncrementalAlterConfigs, DescribeCluster, DescribeLogDirs, DescribeProducers
+IncrementalAlterConfigs, DescribeClientQuotas, AlterClientQuotas,
+DescribeCluster, DescribeLogDirs, DescribeProducers
 and DescribeTopicPartitions, each from Kafka's lowest version to the highest
 whose fields it fills in, which ApiVersions tells a client. Every topic setting
 of Kafka is taken and described;
