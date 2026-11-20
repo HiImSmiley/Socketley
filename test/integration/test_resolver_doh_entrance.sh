@@ -13,7 +13,8 @@
 #              certificate against the test's CA
 #   streams    on one HTTP/2 connection, as many streams as the entrance allows at once, one held by a slow forwarder,
 #              each answered with its own answer
-#   client     the address the entrance forwards is the client: one --recursion does not name is refused 403
+#   client     the address the entrance forwards is the client: one --recursion does not name is refused 403; the
+#              field is believed from 127.0.0.1 alone, not from the rest of 127/8 a tunnel's visitors come from
 #   options    a padded query is answered padded to 468 bytes over DoH; DoH questions logged as proto=doh and counted
 #
 # Everything is asked of the lab of lib_lab_dns.sh: nothing goes to the internet.
@@ -259,6 +260,8 @@ expect "the slow one with its own answer" "$slowaddr" "198.18.7.7"
 expect "and every other with its own" "$fastok" 1
 
 # ── the client the entrance forwards ────────────────────────────────────────
+expect "X-Forwarded-For from the rest of 127/8, as a tunnel's visitors come, is not believed" \
+    "$(curl -s --max-time 10 --interface 127.0.0.2 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.9.0.1' "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 200
 expect "a forwarded client --recursion does not name is refused 403" \
     "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.9.0.1' "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 403
 

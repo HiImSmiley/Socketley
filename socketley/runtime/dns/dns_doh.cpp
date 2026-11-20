@@ -26,12 +26,7 @@ constexpr int64_t idle_secs = 30;
 // The address the entrance last put in X-Forwarded-For, the one it saw the client connect from.
 bool forwarded_client(std::string_view xff, sockaddr_storage& out)
 {
-    const size_t comma = xff.rfind(',');
-    std::string_view last = comma == std::string_view::npos ? xff : xff.substr(comma + 1);
-    while (!last.empty() && (last.front() == ' ' || last.front() == '\t'))
-        last.remove_prefix(1);
-    while (!last.empty() && (last.back() == ' ' || last.back() == '\t'))
-        last.remove_suffix(1);
+    const std::string_view last = http_last_forwarded_hop(xff);
     if (last.empty() || last.size() >= INET6_ADDRSTRLEN)
         return false;
     const std::string s(last);
@@ -174,9 +169,10 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
             continue;
         }
         (method == "GET" ? m_c.get : m_c.post) += 1;
-        // The client is the one the entrance saw, when it is the entrance (on this machine) that asks.
+        // The client is the one the entrance saw, when it is the entrance that asks: 127.0.0.1 or ::1, and not the
+        // rest of 127/8, from which a tunnel hands its visitors on.
         sockaddr_storage client = c->peer;
-        if (!xff.empty() && scope_of(reinterpret_cast<const sockaddr*>(&c->peer)) == address_scope::host)
+        if (!xff.empty() && is_entrance_hop(c->peer))
             if (sockaddr_storage f; forwarded_client(xff, f))
                 client = f;
         if (!m_role.admits(client))
