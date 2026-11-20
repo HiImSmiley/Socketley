@@ -1758,6 +1758,29 @@ project "fuzz_kafka_request"
 
     fuzz_target_settings()
 
+project "fuzz_decompress"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_decompress.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/persist/segment_log_codec.cpp",
+        "socketley/shared/util/gzip.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/util/snappy.cpp",
+        "socketley/shared/util/zstd.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_ssh_cert"
     kind "ConsoleApp"
     language "C++"
@@ -2721,6 +2744,42 @@ project "test_storage_policy"
         symbols "On"
         buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
         linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_compression"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley",
+        "test/unit"
+    }
+
+    files {
+        "test/unit/test_compression.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/shared/persist/segment_log_codec.cpp",
+        "socketley/shared/util/gzip.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/util/snappy.cpp",
+        "socketley/shared/util/zstd.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
     filter {}
 
 project "test_sasl"

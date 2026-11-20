@@ -2435,6 +2435,7 @@ KEPT_BUDGET = {
     "sievebudget": 76,   # 71 kept, 69 of them lf-
     "decoders": 24,      # 18 kept, all lf-
     "kafka": 8,          # 0 kept
+    "decompress": 8,     # 0 kept
 }
 
 
@@ -2991,6 +2992,30 @@ def _kb(b, flex):
 
 def _kn(n, flex):
     return _kafka_uv(n + 1) if flex else struct.pack(">i", n)
+
+# fuzz_decompress: byte 0 the decoder (0 gzip, 1 snappy, 2 lz4, 3 zstd, 4 the writers' round trip, 5 a batch with
+# the codec in byte 1). The decoders' seeds are the real encoders' vectors of test/unit/compression_cases.inc.
+
+def decompress_seeds():
+    import base64, re
+    inc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "unit", "compression_cases.inc")
+    text = open(inc).read()
+    which = {"gzip": 0, "snappy": 1, "lz4": 2, "zstd": 3}
+    out = {}
+    for m in re.finditer(r'\{"(\w+)", "\w+", (\d+), "(\w+)", "([^"]+)",\n "([^"]*)"\}', text):
+        name, n, codec, variant, b64 = m.group(1), int(m.group(2)), m.group(3), m.group(4), m.group(5)
+        blob = base64.b64decode(b64)
+        if len(blob) > 8192:
+            continue
+        out["%s_%s_%s" % (codec, name, variant.replace(" ", "_"))] = bytes([which[codec]]) + blob
+    out["roundtrip_text"] = b"\x04" + b'{"order":1,"status":"paid"}\n' * 20
+    out["roundtrip_empty"] = b"\x04"
+    for codec, k in (("gzip", 1), ("snappy", 2)):
+        for m in re.finditer(r'\{"text", "\w+", \d+, "%s", "[^"]+",\n "([^"]*)"\}' % codec, text):
+            out["batch_%s" % codec] = b"\x05" + bytes([k | (1 << 3)]) + base64.b64decode(m.group(1))
+            break
+    return out
+
 
 def kafka_seeds():
     t = lambda f: b"\x00" if f else b""
@@ -3630,7 +3655,8 @@ def main(argv):
                         ("respdispatch", respdispatch_seeds()),
                         ("sievebudget", sievebudget_seeds()),
                         ("decoders", decoders_seeds()),
-                        ("kafka", kafka_seeds())):
+                        ("kafka", kafka_seeds()),
+                        ("decompress", decompress_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count
         print("%-8s %3d seeds -> %s (%d new/changed)" % (name, count, d, written))
