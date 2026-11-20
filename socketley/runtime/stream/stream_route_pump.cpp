@@ -10,6 +10,10 @@
 #include "../../shared/crypto/mac.h"
 #include "../../shared/ipc/route_relay.h"
 #include "../../shared/ipc/stream_command.h"
+#include "../../shared/lua/db_call.h"
+#include "../../shared/ipc/runtime_target.h"
+#include "../../shared/json/json_doc.h"
+#include "../../shared/json/json_escape.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/persist/segment_log_batch.h"
@@ -397,9 +401,21 @@ void stream_run::pump_cdc(int64_t now_ms)
             auto it = t.configs.find(k);
             return it == t.configs.end() ? std::string() : it->second;
         };
-        const std::string url = get("source"), coll = get("source.collection"), key = get("source.key");
+        const std::string url = get("source"), key = get("source.key");
+        std::string coll = get("source.collection"), runtime;
+        // db://<runtime>/<collection>: the db is named, its collection in the address, and no key is asked.
+        if (url.starts_with("db://"))
+        {
+            socketley::runtime_target target;
+            std::string why;
+            if (socketley::parse_runtime_target(url, {socketley::kind_bit(socketley::target_kind::db), false, 0}, target, why))
+            {
+                runtime = target.runtime;
+                coll = target.name;
+            }
+        }
         auto it = m_cdc.find(name);
-        if (url.empty() || coll.empty() || key.empty())
+        if (url.empty() || coll.empty() || (runtime.empty() && key.empty()))
         {
             if (it != m_cdc.end())
                 m_cdc.erase(it);
@@ -416,6 +432,7 @@ void stream_run::pump_cdc(int64_t now_ms)
             ct.url = url;
             ct.collection = coll;
             ct.key_file = key;
+            ct.runtime = runtime;
             // No cursor yet: the topic begins with a snapshot of the collection.
             std::string saved;
             std::optional<uint64_t> since;
@@ -424,16 +441,21 @@ void stream_run::pump_cdc(int64_t now_ms)
                 std::from_chars(saved.data(), saved.data() + saved.size(), ct.written);
                 since = ct.written;
             }
-            ct.follower = std::make_unique<db_follower>(url, coll, key, since);
+            if (runtime.empty())
+                ct.follower = std::make_unique<db_follower>(url, coll, key, since);
+            else
+                ct.reader = std::make_unique<cdc_reader>(coll, since);
             it = m_cdc.emplace(name, std::move(ct)).first;
         }
     }
     std::erase_if(m_cdc, [&](const auto& e) { return !m_topics.find(e.first); });
     for (auto& [name, ct] : m_cdc)
     {
-        if (ct.pending.size() < 1000)
+        if (ct.follower && ct.pending.size() < 1000)
             for (auto& c : ct.follower->take(1000 - ct.pending.size()))
                 ct.pending.push_back(std::move(c));
+        if (ct.reader && !ct.asking && ct.pending.size() < 1000 && now_ms >= ct.ask_at_ms)
+            ask_cdc(name, ct);
         if (!ct.inflight && !ct.pending.empty())
             cdc_next(name);
         if (ct.dirty && now_ms - m_cdc_saved_ms >= 1000)
@@ -441,6 +463,90 @@ void stream_run::pump_cdc(int64_t now_ms)
     }
     if (now_ms - m_cdc_saved_ms >= 1000)
         m_cdc_saved_ms = now_ms;
+}
+
+void stream_run::ask_cdc(const std::string& topic, cdc_topic& t)
+{
+    // The db's own call, as a script of this daemon makes one: no key, and the db found by its name wherever it runs.
+    std::string q = std::string(socketley::db::call_marker) + "{\"cdc\":{\"collection\":";
+    socketley::json::quote_into(q, t.collection);
+    if (!t.after.empty())
+    {
+        q += ",\"after\":";
+        socketley::json::quote_into(q, t.after);
+        q += ",\"at\":" + std::to_string(t.at);
+    }
+    else
+        q += ",\"since\":\"" + t.reader->since_query() + "\"";
+    q += ",\"limit\":500}}";
+    auto* mgr = m_owner.get_runtime_manager();
+    const uint64_t cookie = m_next_cookie++;
+    if (!mgr || !mgr->requests().post(this, cookie, t.runtime, std::move(q), request_class::background))
+    {
+        t.state = "no runtime called " + t.runtime + " answers";
+        t.ask_at_ms = wall::now_ms() + 1000;
+        return;
+    }
+    t.asking = true;
+    m_cdc_asks.emplace(cookie, topic);
+}
+
+void stream_run::took_cdc(const std::string& topic, request_status st, std::string_view reply)
+{
+    auto it = m_cdc.find(topic);
+    if (it == m_cdc.end() || !it->second.reader)
+        return;
+    cdc_topic& t = it->second;
+    t.asking = false;
+    const int64_t now = wall::now_ms();
+    t.ask_at_ms = now + 1000;
+    if (st != request_status::ok)
+    {
+        t.state = st == request_status::no_target ? "no runtime called " + t.runtime + " is running"
+                                                  : "the db " + t.runtime + " did not answer: " + request_status_text(st);
+        return;
+    }
+    socketley::json::jvalue v;
+    const socketley::json::jvalue* body = nullptr;
+    if (!socketley::json::json_reader(reply).document(v) || !(body = socketley::json::member(v, "body")))
+    {
+        t.state = t.runtime + " is not a db";
+        return;
+    }
+    if (socketley::json::int_of(v, "status") != 200)
+    {
+        const std::string_view msg = socketley::json::string_of(*body, "message");
+        t.state = t.runtime + " refused: " + (msg.empty() ? std::string("status ") + std::to_string(socketley::json::int_of(v, "status")) : std::string(msg));
+        return;
+    }
+    const socketley::json::jvalue* events = socketley::json::member(*body, "events");
+    const socketley::json::jvalue* next = socketley::json::member(*body, "next");
+    size_t changes = 0;
+    if (events && events->k == socketley::json::jvalue::kind::array)
+        for (const auto& e : events->items)
+        {
+            socketley::http::sse::received ev;
+            ev.id = std::string(socketley::json::string_of(e, "id"));
+            ev.name = std::string(socketley::json::string_of(e, "event"));
+            if (const socketley::json::jvalue* d = socketley::json::member(e, "data"))
+                socketley::json::write_into(ev.data, *d);
+            std::vector<db_change> got;
+            t.reader->take(ev, got);
+            for (auto& c : got)
+            {
+                changes += c.synced ? 0 : 1;
+                t.pending.push_back(std::move(c));
+            }
+        }
+    t.after = next ? std::string(socketley::json::string_of(*next, "after")) : std::string();
+    t.at = next ? static_cast<uint64_t>(socketley::json::int_of(*next, "at")) : 0;
+    t.state = t.reader->in_snapshot() ? "copying " + t.runtime + "/" + t.collection : "following " + t.runtime + "/" + t.collection;
+    // More to read is asked for at once; a quiet db a quarter of a second later.
+    const socketley::json::jvalue* more = next ? socketley::json::member(*next, "more") : nullptr;
+    if (changes || !t.after.empty() || (more && more->k == socketley::json::jvalue::kind::boolean && more->b))
+        t.ask_at_ms = now;
+    else
+        t.ask_at_ms = now + 250;
 }
 
 void stream_run::cdc_next(const std::string& topic)

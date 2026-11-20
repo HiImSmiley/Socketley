@@ -17378,6 +17378,13 @@ and should read again what it shows.
 .B stats
 gives each shard's
 .BR history_bytes .
+A stream's topic following the database by name
+.RB ( source=db:// \fIname\fB/\fIcollection\fR)
+asks shard 0 and counts as a stream open there;
+.B cdc_calls
+counts its calls and
+.B cdc_scanned
+the changes they read.
 A comment every fifteen seconds keeps a
 quiet stream from looking dead.
 .PP
@@ -21504,9 +21511,13 @@ and
 is
 .BR cleanup.policy=compact .
 .IP
-A topic written from a db's changes (CDC) names it with
+A topic written from a db's changes (CDC) names a db of this daemon with
+.BI source=db:// runtime / collection\fR,
+as every runtime names another: shard 0 asks it over the daemon's request
+channel, with no key, wherever the db runs and on whatever port, a quarter of a
+second after an answer with nothing new. A db elsewhere is named by
 .B source
-(the db's address,
+(its address,
 .B http://
 or
 .BR https:// ),
@@ -21515,10 +21526,10 @@ and
 .B source.key
 (an absolute file holding a key of the db's
 .BR \-\-keys ,
-or its whole line). Shard 0 follows the db's
+or its whole line), and followed by its
 .B /_replicate
-as a replica does and writes each change of the collection as Debezium writes
-one: the key
+as a replica follows it. Each change of the collection is written as Debezium
+writes one: the key
 .BR {"id":...} ,
 the value
 .B {"before":null,"after":...,"source":{...},"op":...,"ts_ms":...}
@@ -21536,6 +21547,12 @@ Where it stands is the db's change number, kept in
 .B <state>/stream/<name>/meta/cdc\-<topic>
 over a restart; a db that no longer holds the changes after it sends its whole
 copy again, as a snapshot.
+.B topic show
+gives where it stands
+.RB ( "source state: following shop/orders" ,
+or why not, such as
+.BR "no runtime called shop is running" ),
+and
 .B stats
 counts
 .B cdc_topics

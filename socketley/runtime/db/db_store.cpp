@@ -1431,6 +1431,18 @@ const doc* store::get(std::string_view coll, std::string_view id) const
     return it == c->docs.end() || expired(it->second) ? nullptr : &it->second;
 }
 
+std::vector<std::string> store::ids_after(std::string_view coll, std::string_view after, size_t n) const
+{
+    std::vector<std::string> out;
+    const coll_state* c = coll_of(coll);
+    if (!c)
+        return out;
+    for (auto it = after.empty() ? c->by_id.begin() : c->by_id.upper_bound(after); it != c->by_id.end() && out.size() < n;
+         ++it)
+        out.push_back(*it);
+    return out;
+}
+
 bool store::read(const principal& who, std::string_view coll, std::string_view id, std::string& out, error& err,
                  uint64_t& depends, uint64_t* version)
 {

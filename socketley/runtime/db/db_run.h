@@ -58,6 +58,9 @@ public:
     // A call through the request channel, `{"method":...}` from socketley.db or `{"backup":...}` from the daemon,
     // answered under `ticket` as {"status":..,"body":..}.
     void call(uint64_t ticket, std::string_view json);
+    // A stream's CDC topic following one collection by this runtime's name: its changes after a number, or a copy of it
+    // in pages, as {"events":[...],"next":{...}}.
+    void cdc_call(uint64_t ticket, const socketley::json::jvalue& q);
     // Another shard's write, taken by shard 0 and answered under `ticket` once it is on the disk.
     void cross_call(uint64_t ticket, std::string_view payload);
     // Shard 0's word that more of its log is on the disk, which a reading shard takes in.
@@ -332,7 +335,7 @@ private:
     {
         uint64_t reads{0}, writes{0}, queries{0}, syncs{0}, refused{0}, conflicts{0}, calls{0}, expired{0}, events{0},
             backups{0}, backup_failures{0}, replicated{0}, resets{0}, crossed{0}, crossings_served{0},
-            caught_up{0}, reopened{0}, fetched{0}, nudges{0};
+            caught_up{0}, reopened{0}, fetched{0}, nudges{0}, cdc_calls{0}, cdc_scanned{0};
     } m_c;
     // A request taken to its answer put out, a wait for the disk or for shard 0 included, in loop turns.
     socketley::latency_histogram m_lat;

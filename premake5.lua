@@ -4351,7 +4351,8 @@ project "test_stream"
             "socketley/runtime/stream/stream_groups.cpp", "socketley/runtime/stream/stream_consumer_groups.cpp",
             "socketley/runtime/stream/stream_topics.cpp",
             "socketley/runtime/stream/stream_acl.cpp", "socketley/runtime/stream/stream_quota.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/util/unicode.cpp",
-            "socketley/shared/util/crc.cpp", "socketley/shared/util/base64.cpp" }
+            "socketley/shared/util/crc.cpp", "socketley/shared/util/base64.cpp", "socketley/shared/ipc/runtime_target.cpp",
+            "socketley/shared/http/http_url.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

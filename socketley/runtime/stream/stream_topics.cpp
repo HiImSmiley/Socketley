@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../../shared/ipc/runtime_target.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/base64.h"
@@ -162,7 +163,18 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
                 return "inbox is standard (Standard Webhooks) or hmac";
             if (std::string_view(k.name) == "source" && !value.empty() && !value.starts_with("http://") &&
                 !value.starts_with("https://"))
-                return "source is the db's address, http:// or https://";
+            {
+                // A db of this daemon by name, as every runtime names another: db://<runtime>/<collection>.
+                socketley::runtime_target t;
+                std::string why;
+                if (!value.starts_with("db://"))
+                    return "source is db://<runtime>/<collection>, or a db's address, http:// or https://";
+                if (!socketley::parse_runtime_target(value, {socketley::kind_bit(socketley::target_kind::db), false, 0}, t,
+                                                     why))
+                    return "source: " + why;
+                if (!t.detail.empty())
+                    return "source names a collection, not a document: db://<runtime>/<collection>";
+            }
             if (std::string_view(k.name) == "source.key" && !value.empty() && value.front() != '/')
                 return "source.key is the absolute path of a file holding a key of the db";
             if (std::string_view(k.name) == "inbox.encoding" && value != "hex" && value != "base64")

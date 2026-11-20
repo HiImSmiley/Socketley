@@ -274,6 +274,8 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - A topic written from a db's changes (CDC): settings `source`, `source.collection` and `source.key` have shard 0
   follow the db's `/_replicate` and write each change as Debezium's envelope (op `r` for the snapshot a new topic
   begins with, `c`, `u`, `d` and a tombstone after it), going on from the db's change number over a restart.
+  `source=db://<runtime>/<collection>` follows a db of this daemon by name over the request channel, with no key,
+  wherever it runs; `topic show` gives where a fed topic stands.
 
 A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.

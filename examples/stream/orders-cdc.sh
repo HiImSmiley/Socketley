@@ -5,23 +5,24 @@
 set -euo pipefail
 
 KEYS=/etc/socketley/shop.keys
-KEY=/etc/socketley/shop-cdc.key
 
-# The db: a backend key the stream signs in with, kept in a file of its own for the topic to name.
+# The db, with a key for the shop's own backend; the stream needs none, as it names the db.
 printf 'orders private\n' > /etc/socketley/shop.schema
-secret=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
-printf 'cdc %s\n' "$secret" > "$KEYS"
-printf '%s\n' "$secret" > "$KEY"
-chmod 600 "$KEYS" "$KEY"
+printf 'backend %s\n' "$(head -c 24 /dev/urandom | base64 | tr -d '/+=')" > "$KEYS"
+chmod 600 "$KEYS"
 socketley create db shop -p 8100 --schema /etc/socketley/shop.schema --keys "$KEYS" -s
 
-# The stream, and a topic following the db's orders: a snapshot of what is there, then every change.
+# The stream, and a topic following the db's orders by its name: a snapshot of what is there, then every change.
 socketley create stream events -p 9092 --anonymous -s
-socketley events topic create shop.orders --partitions 3 --compact \
-    --config source=http://127.0.0.1:8100 --config source.collection=orders --config source.key="$KEY"
+socketley events topic create shop.orders --partitions 3 --compact --config source=db://shop/orders
+
+# A db on another host is followed by its address and one of its keys instead:
+#   --config source=https://db.example.com --config source.collection=orders --config source.key=/etc/socketley/db.key
 
 cat <<'TELL'
 Each change of an order, keyed {"id":"<order>"}, op r, c, u or d, a tombstone after a delete:
   kcat -b localhost:9092 -t shop.orders -C -f '%k %s\n'
+Where the topic stands:
+  socketley events topic show shop.orders
 The topic compacts, so it keeps each order's newest envelope and lets a deleted order go.
 TELL

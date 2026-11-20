@@ -13,6 +13,10 @@
 #   * a snapshot that never ends where the db has nothing to copy, so every change after it reads as op r
 #   * a source setting Kafka does not know refused, a wrong one taken
 #   * kcat, kafka-python and confluent-kafka unable to read the envelopes
+#   * a db of this daemon named (db://<runtime>/<collection>) not followed over the request channel, lost when it
+#     restarts on another port, or a missing one not said so in `topic show`
+#   * a page of changes that ends inside a write of several documents, which loses the rest of the write
+#   * a follower whose place does not move past another collection's changes, so each call reads them again
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -38,6 +42,7 @@ T=$SOCKETLEY_TMPD
 P=$((SL_PORT_BASE + 1830))
 PD=$((SL_PORT_BASE + 1838))
 PE=$((SL_PORT_BASE + 1839))
+PD2=$((SL_PORT_BASE + 1837))
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
@@ -79,8 +84,8 @@ PY
 db PUT /c/orders/o2 '{"total":20}' >/dev/null
 db PUT /c/notes/n1 '{"text":"not an order"}' >/dev/null
 
-out=$("$BIN" ev topic create orders.cdc --partitions 3 --config source=db://shop 2>&1)
-grep -q 'http:// or https://' <<<"$out" && ok || bad "a source that is no address is refused" "$out"
+out=$("$BIN" ev topic create orders.cdc --partitions 3 --config source=ftp://shop 2>&1)
+grep -q 'http:// or https://' <<<"$out" && ok || bad "a source that is no address and no db is refused" "$out"
 "$BIN" ev topic create orders.cdc --partitions 3 --config "source=http://127.0.0.1:$PD" --config source.collection=orders \
     --config "source.key=$T/dbkey" >/dev/null 2>&1 && ok || bad "a topic following the db's orders is made" ""
 # The snapshot is in before the changes after it are made, so each is in one or the other.
@@ -187,6 +192,86 @@ sys.exit(0 if [r[3]["op"] for r in recs] == ["c"] else 1)' "$got" && ok \
 stream_settled ev
 c=$("$BIN" stats ev 2>/dev/null | awk -F: '$1 ~ /cdc_topics$/ {s += $2} END {print s + 0}')
 [ "$c" = 3 ] && ok || bad "stats count the three topics followed" "$("$BIN" stats ev 2>&1 | grep cdc)"
+# A db of this daemon by name: no address and no key, its collection in the source, asked over the request channel.
+for bad in "db://shop" "db://shop/orders/o1"; do
+    out=$("$BIN" ev topic create bad.cdc --config "source=$bad" 2>&1)
+    grep -q 'db://<runtime>/<collection>' <<<"$out" && ok || bad "a source $bad is refused, naming the form" "$out"
+done
+"$BIN" ev topic create named.cdc --config source=db://shop/orders >/dev/null 2>&1 && ok || bad "a topic following db://shop/orders is made" ""
+got=$(read_all 3 named.cdc)
+python3 -c '
+import json, sys
+recs = json.loads(sys.argv[1])
+sys.exit(0 if sorted((r[2], r[3]["op"]) for r in recs if r[3]) == [("{\"id\":\"o1\"}", "r"), ("{\"id\":\"o3\"}", "r"), ("{\"id\":\"o4\"}", "r")] else 1)' "$got" \
+    && ok || bad "the named db's orders come as its snapshot, o1, o3 and o4" "$got"
+db PUT /c/orders/o5 '{"total":50}' >/dev/null
+got=$(read_all 4 named.cdc)
+python3 -c '
+import json, sys
+recs = json.loads(sys.argv[1])
+sys.exit(0 if [r[3]["op"] for r in recs if r[2] == "{\"id\":\"o5\"}"] == ["c"] and len(recs) == 4 else 1)' "$got" \
+    && ok || bad "a change of the named db comes after its snapshot, once" "$got"
+grep -q 'source state: following shop/orders' <<<"$("$BIN" ev topic show named.cdc 2>&1)" && ok \
+    || bad "topic show says the named db is followed" "$("$BIN" ev topic show named.cdc 2>&1)"
+# The db stopped, moved to another port and started: its name is what the topic follows, so it goes on.
+"$BIN" stop shop >/dev/null 2>&1
+st=""; for _ in $(seq 1 50); do st=$("$BIN" ev topic show named.cdc 2>&1); grep -q 'no runtime called shop' <<<"$st" && break; sleep 0.2; done
+grep -q 'source state: no runtime called shop' <<<"$st" && ok || bad "topic show says the stopped db is not there" "$st"
+"$BIN" edit shop -p "$PD2" >/dev/null 2>&1 || bad "the db is moved to another port" ""
+"$BIN" start shop >/dev/null 2>&1
+for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$PD2 " && break; sleep 0.1; done
+DBPORT=$PD2 db PUT /c/orders/o6 '{"total":60}' >/dev/null
+got=$(read_all 5 named.cdc)
+python3 -c '
+import json, sys
+recs = json.loads(sys.argv[1])
+keys = [r[2] for r in recs]
+sys.exit(0 if len(recs) == 5 and keys.count("{\"id\":\"o6\"}") == 1 and keys.count("{\"id\":\"o1\"}") == 1 else 1)' "$got" \
+    && ok || bad "after the db moved, its next change comes once and its snapshot not again" "$got"
+# Writes of seven documents each, 90 of them: 630 changes, so every page of 500 meets a write it must not cut.
+txs() { python3 - "$PD2" "$1" "$2" "$3" <<'PY'
+import json, sys, urllib.request
+port, coll, n, size = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+for t in range(n):
+    ops = [{"op": "put", "c": coll, "id": "%s%d-%d" % (coll[0], t, j), "doc": {"t": t, "j": j}} for j in range(size)]
+    rq = urllib.request.Request("http://127.0.0.1:%d/tx" % port, json.dumps({"ops": ops}).encode(), method="POST",
+                                headers={"Authorization": "Bearer dbbackendsecret0123456789", "Content-Type": "application/json"})
+    urllib.request.urlopen(rq).read()
+PY
+}
+txs orders 90 7
+got=$(read_all 635 named.cdc)
+# On stdin: 635 records are more than one argument may hold.
+python3 -c '
+import json, sys, collections
+recs = [r for r in json.loads(sys.stdin.read()) if r[3] and r[3]["after"] and "t" in r[3]["after"]]
+by_seq = collections.defaultdict(set)
+for r in recs:
+    by_seq[r[3]["source"]["seq"]].add(json.loads(r[2])["id"])
+whole = len(by_seq) == 90 and all(len(ids) == 7 and len({i.split("-")[0] for i in ids}) == 1 for ids in by_seq.values())
+sys.exit(0 if len(recs) == 630 and whole else 1)' <<<"$got" && ok \
+    || bad "every write of seven documents comes whole, across pages of 500" "$(python3 -c '
+import json, sys, collections
+recs = json.loads(sys.stdin.read())
+w = [r for r in recs if r[3] and r[3]["after"] and "t" in r[3]["after"]]
+sizes = collections.Counter(collections.Counter(r[3]["source"]["seq"] for r in w).values())
+print(len(recs), "records,", len(w), "of the writes, writes by size", dict(sizes))' <<<"$got")"
+
+# Thousands of another collection's changes around a few of the followed one: each is read once, not at every call.
+DBPORT=$PD2 db PUT /c/orders/o7 '{"total":70}' >/dev/null
+txs notes 30 100
+got=$(read_all 636 named.cdc)
+scanned() { "$BIN" stats shop 2>/dev/null | awk -F: '$1 == "cdc_scanned" {print $2 + 0}'; }
+for _ in $(seq 1 50); do [ "$(scanned)" -ge 3000 ] 2>/dev/null && break; sleep 0.1; done
+sleep 1; s0=$(scanned); sleep 2; s1=$(scanned)
+[ "${s0:-0}" -ge 3000 ] && [ $((s1 - s0)) -lt 100 ] && ok \
+    || bad "a quiet follower reads no change twice" "cdc_scanned $s0, two seconds later $s1"
+
+# A name no runtime has: the topic says so, and the stream goes on.
+"$BIN" ev topic create nobody.cdc --config source=db://nosuchdb/orders >/dev/null 2>&1 || bad "a topic naming a missing db is made" ""
+st=""; for _ in $(seq 1 50); do st=$("$BIN" ev topic show nobody.cdc 2>&1); grep -q 'no runtime called nosuchdb' <<<"$st" && break; sleep 0.2; done
+grep -q 'source state: no runtime called nosuchdb is running' <<<"$st" && ok || bad "topic show says no runtime has the name" "$st"
+
 echo "  SKIP: no Kafka Connect arm (Debezium's ExtractNewRecordState reading the topic); the envelope is checked against Debezium's fields above"
 
 echo

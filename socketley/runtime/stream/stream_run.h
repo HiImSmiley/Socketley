@@ -319,7 +319,16 @@ private:
     struct cdc_topic
     {
         std::string url, collection, key_file;
+        // An http(s) source: followed on a thread of its own.
         std::unique_ptr<db_follower> follower;
+        // A db of this daemon by name: asked over the request channel, its answers read as the thread's are.
+        std::string runtime;
+        std::unique_ptr<cdc_reader> reader;
+        bool asking{false};
+        int64_t ask_at_ms{0};
+        std::string after;
+        uint64_t at{0};
+        std::string state{"starting"};
         std::deque<db_change> pending;
         bool inflight{false};
         bool tombstone_due{false};
@@ -329,6 +338,10 @@ private:
     void pump_cdc(int64_t now_ms);
     void cdc_next(const std::string& topic);
     void save_cdc(const std::string& topic, cdc_topic& t);
+    // The next page of a db of this daemon's changes, asked by its name.
+    void ask_cdc(const std::string& topic, cdc_topic& t);
+    void took_cdc(const std::string& topic, request_status st, std::string_view reply);
+    std::unordered_map<uint64_t, std::string> m_cdc_asks;
     std::map<std::string, cdc_topic> m_cdc;
     int64_t m_cdc_saved_ms{0};
     uint64_t m_cdc_records{0};

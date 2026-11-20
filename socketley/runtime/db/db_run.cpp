@@ -977,6 +977,7 @@ std::string db_run::stats() const
            "\nhistory_bytes:" + std::to_string(m_history_bytes) +
            "\nevents_sent:" + std::to_string(m_c.events) + "\nbackups:" + std::to_string(m_c.backups) +
            "\nbackup_failures:" + std::to_string(m_c.backup_failures) + "\nscript_calls:" + std::to_string(m_c.calls) +
+           "\ncdc_calls:" + std::to_string(m_c.cdc_calls) + "\ncdc_scanned:" + std::to_string(m_c.cdc_scanned) +
            (m_shards > 1 ? "\nshard:" + std::to_string(m_shard) + "/" + std::to_string(m_shards) +
                                (m_reader ? std::string("\nrole:reader") + (m_ready ? "" : " (starting)") +
                                                "\ncaught_up:" + std::to_string(m_c.caught_up) +
@@ -1941,6 +1942,8 @@ void db_run::call(uint64_t ticket, std::string_view json)
         mgr->requests().complete_deferred(ticket, request_status::ok, body);
         return;
     }
+    if (const jvalue* q = parsed ? member(req, "cdc") : nullptr)
+        return cdc_call(ticket, *q);
     if (!parsed || !(method = string_member(req, "method")) || !(path = string_member(req, "path")))
         a = refused(400, "bad_call", "a call is {\"method\":..,\"path\":..[,\"body\":..]}");
     else
@@ -1957,6 +1960,110 @@ void db_run::call(uint64_t ticket, std::string_view json)
     std::string reply = "{\"status\":" + std::to_string(a.status) + ",\"body\":" + (a.body.empty() ? "null" : a.body) + "}";
     if (a.needs > m_durable)
         hold(waiter{a.needs, nullptr, std::move(reply), ticket, true});
+    else
+        mgr->requests().complete_deferred(ticket, request_status::ok, reply);
+}
+
+void db_run::cdc_call(uint64_t ticket, const jvalue& q)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return;
+    ++m_c.cdc_calls;
+    // A follower is a stream of this runtime's, so the history is kept as long as for one.
+    feeds_here(wall::now_sec_coarse());
+    const std::string coll(json::string_of(q, "collection"));
+    const jvalue* since_v = string_member(q, "since");
+    const jvalue* after = string_member(q, "after");
+    const int64_t want = json::int_of(q, "limit", 500);
+    const size_t limit = static_cast<size_t>(std::clamp<int64_t>(want, 1, 5000));
+    uint64_t since = 0;
+    const bool has_since = since_v && std::from_chars(since_v->s.data(), since_v->s.data() + since_v->s.size(), since).ec == std::errc();
+    std::string events = "[";
+    const auto add = [&](uint64_t id, std::string_view name, std::string_view data) {
+        if (events.size() > 1)
+            events += ',';
+        events += "{\"id\":\"" + std::to_string(id) + "\",\"event\":\"";
+        events += name;
+        events += "\",\"data\":";
+        events += data;
+        events += '}';
+    };
+    const auto change = [&](std::string_view id, std::string_view owner, uint64_t v, bool del, std::string_view body) {
+        std::string d = "{\"collection\":";
+        json::quote_into(d, coll);
+        d += ",\"id\":";
+        json::quote_into(d, id);
+        if (!owner.empty())
+        {
+            d += ",\"owner\":";
+            json::quote_into(d, owner);
+        }
+        if (del)
+            d += ",\"deleted\":true}";
+        else
+            d += ",\"version\":" + std::to_string(v) + ",\"doc\":" + std::string(body) + "}";
+        return d;
+    };
+    std::string next;
+    uint64_t needs = 0;
+    // The changes after `since`, when the history still holds the one after it; else a copy, page by page.
+    if (!after && has_since && since <= m_durable && since + 1 >= m_history_from)
+    {
+        uint64_t last = since;
+        size_t n = 0, looked = 0;
+        // Changes of other collections are read past too, at most this many a call, so a call holds the loop briefly.
+        constexpr size_t max_looked = 50000;
+        auto it = std::partition_point(m_history.begin(), m_history.end(), [&](const event& e) { return e.seq <= since; });
+        // A write's changes share its number, so a page ends between writes.
+        for (; it != m_history.end() && ((n < limit && looked < max_looked) || it->seq == last); ++it)
+        {
+            ++m_c.cdc_scanned;
+            ++looked;
+            last = it->seq;
+            if (it->coll == coll)
+            {
+                add(it->seq, it->del ? "delete" : "put", change(it->id, it->owner, it->v, it->del, it->json));
+                ++n;
+            }
+        }
+        // Where the follower stands, past the changes of other collections as well.
+        if (last > since)
+            add(last, "synced", "{}");
+        next = "{\"since\":\"" + std::to_string(last) + "\"" + (it != m_history.end() ? ",\"more\":true" : "") + "}";
+    }
+    else
+    {
+        const uint64_t at = after ? static_cast<uint64_t>(json::int_of(q, "at")) : m_durable;
+        if (!after)
+            add(at, "reset", "{}");
+        const std::vector<std::string> ids = m_store.ids_after(coll, after ? std::string_view(after->s) : std::string_view{}, limit);
+        std::string body;
+        for (const std::string& id : ids)
+        {
+            const doc* d = m_store.get(coll, id);
+            if (!d || !m_store.body_at(d->at, body))
+                continue;
+            needs = std::max(needs, d->seq);
+            // Every document of the copy carries the copy's number, so none reads as a change after it.
+            add(at, "put", change(id, d->owner, d->v, false, body));
+        }
+        if (ids.size() < limit)
+        {
+            add(at, "synced", "{}");
+            next = "{\"since\":\"" + std::to_string(at) + "\"}";
+        }
+        else
+        {
+            next = "{\"after\":";
+            json::quote_into(next, ids.back());
+            next += ",\"at\":" + std::to_string(at) + "}";
+        }
+    }
+    std::string reply = "{\"status\":200,\"body\":{\"events\":" + events + "],\"next\":" + next + "}}";
+    // A document of the copy not yet on the disk is answered once it is, as a read is.
+    if (needs > m_durable)
+        hold(waiter{needs, nullptr, std::move(reply), ticket, true});
     else
         mgr->requests().complete_deferred(ticket, request_status::ok, reply);
 }

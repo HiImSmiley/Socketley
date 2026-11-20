@@ -186,6 +186,8 @@ public:
 
     // A document's place and figures, null when there is none, it went, or whoever asks may not see it.
     const doc* get(std::string_view coll, std::string_view id) const;
+    // At most `n` ids of `coll` after `after` in their order, the pages a copy of the collection is read in.
+    std::vector<std::string> ids_after(std::string_view coll, std::string_view after, size_t n) const;
     // A document as JSON, with _id, _v and _owner; false with `err` when it is absent or not the principal's to read.
     // `depends` is the sequence number the answer rests on, which the caller waits to be on the disk, and `version`
     // the document's.

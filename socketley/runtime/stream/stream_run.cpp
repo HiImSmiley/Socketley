@@ -1495,6 +1495,13 @@ void stream_run::on_request_reply(uint64_t cookie, request_status st, std::strin
             took_spans(g, s, st == request_status::ok ? reply : std::string_view());
         return;
     }
+    if (auto a = m_cdc_asks.find(cookie); a != m_cdc_asks.end())
+    {
+        const std::string topic = std::move(a->second);
+        m_cdc_asks.erase(a);
+        took_cdc(topic, st, reply);
+        return;
+    }
     if (auto a = m_route_asks.find(cookie); a != m_route_asks.end())
     {
         const route_ask ask = a->second;
@@ -1613,6 +1620,9 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             for (const auto& key : topic_config_keys())
                 if (t->configs.contains(key.name))
                     out += "  " + std::string(key.name) + "=" + (config_is_secret(key.name) ? std::string("(set)") : t->configs.at(key.name)) + "\n";
+            // Where a topic fed by a db stands, on shard 0, which follows it.
+            if (auto c = m_cdc.find(name); c != m_cdc.end())
+                out += "  source state: " + (c->second.follower ? c->second.follower->state() : c->second.state) + "\n";
             for (size_t i = 0; i < t->owners.size(); ++i)
                 out += "  partition " + std::to_string(i) + " leader " + std::to_string(t->owners[i]) + "\n";
             return answer(out);
