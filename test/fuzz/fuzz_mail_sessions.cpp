@@ -473,7 +473,7 @@ void imap_store::head(const std::string& key, uint64_t, std::function<void(std::
 
 imap_store::cached& imap_store::touch(const std::string& key)
 {
-    return m_cache[key];
+    return *m_cache.use(key).first;
 }
 
 std::shared_ptr<const mime::part> imap_store::structure(const std::string& key,
@@ -492,11 +492,11 @@ std::shared_ptr<const mime::part> imap_store::structure(const std::string& key,
 bool imap_store::parsed(const std::string& key, std::shared_ptr<const std::string>& bytes,
                         std::shared_ptr<const mime::part>& part)
 {
-    const auto it = m_cache.find(key);
-    if (it == m_cache.end() || !it->second.bytes || !it->second.part)
+    const cached* c = m_cache.find(key);
+    if (!c || !c->bytes || !c->part)
         return false;
-    bytes = it->second.bytes;
-    part = it->second.part;
+    bytes = c->bytes;
+    part = c->part;
     return true;
 }
 

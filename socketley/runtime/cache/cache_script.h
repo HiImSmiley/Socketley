@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <sol/sol.hpp>
+#include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
 
 namespace socketley {
@@ -137,9 +138,8 @@ private:
     bool compile(std::string_view body, std::string& err);
     // Drops the least recently run of EVAL's scripts past eval_kept, never while a script runs.
     void trim_eval();
-    std::list<std::string> m_eval_lru;
-    std::unordered_map<std::string, std::list<std::string>::iterator,
-                       string_hash, string_equal> m_eval_at;
+    // The bodies EVAL alone made known, the least recently run first out.
+    socketley::util::lru_index<char> m_eval;
     int m_depth{0};
 
     // Built once and refilled per call.  Two fresh Lua tables per EVAL is two

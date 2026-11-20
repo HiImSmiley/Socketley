@@ -61,27 +61,22 @@ std::string cache_script_engine::load(std::string_view body, std::string& err)
         return {};
     std::string sha = remember(body);
     // Loaded by name, it is kept until SCRIPT FLUSH, whether or not EVAL had made it known first.
-    if (const auto at = m_eval_at.find(body); at != m_eval_at.end())
-    {
-        m_eval_lru.erase(at->second);
-        m_eval_at.erase(at);
-    }
+    m_eval.erase(body);
     return sha;
 }
 
 void cache_script_engine::trim_eval()
 {
-    while (m_depth == 0 && m_eval_lru.size() > eval_kept)
+    while (m_depth == 0 && m_eval.size() > eval_kept)
     {
-        const std::string& body = m_eval_lru.back();
+        const std::string& body = *m_eval.coldest().first;
         if (const auto s = m_sha_of.find(body); s != m_sha_of.end())
         {
             m_scripts.erase(s->second);
             m_sha_of.erase(s);
         }
         m_compiled.erase(body);
-        m_eval_at.erase(body);
-        m_eval_lru.pop_back();
+        m_eval.pop_coldest();
     }
 }
 
@@ -126,8 +121,7 @@ void cache_script_engine::flush()
     // And the compiled forms, or SCRIPT FLUSH would leave the memory it was
     // asked to release.
     m_compiled.clear();
-    m_eval_lru.clear();
-    m_eval_at.clear();
+    m_eval.clear();
 }
 
 // ─── The reply, read back ───────────────────────────────────────────────────
@@ -652,9 +646,8 @@ bool cache_script_engine::eval(std::string_view body,
         ~depth_guard() { if (--d == 0) e->trim_eval(); }
     } dg{ ++m_depth, this };
     // A script already at the front, the one a client runs over and over, skips the hash a move to the front would cost.
-    if (m_eval_lru.empty() || m_eval_lru.front() != body)
-        if (const auto at = m_eval_at.find(body); at != m_eval_at.end())
-            m_eval_lru.splice(m_eval_lru.begin(), m_eval_lru, at->second);
+    if (const std::string* front = m_eval.hottest().first; !front || *front != body)
+        m_eval.touch(body);
 
     auto cached = m_compiled.find(body);
     if (cached == m_compiled.end())
@@ -668,13 +661,10 @@ bool cache_script_engine::eval(std::string_view body,
         // first and fall back once.  Here and not per call: SCRIPT FLUSH empties
         // both maps, so a body compiled is a body loaded.
         // Made known by EVAL alone it is one of the scripts kept only while they are run often enough.
-        const bool pinned = m_sha_of.find(body) != m_sha_of.end() && m_eval_at.find(body) == m_eval_at.end();
+        const bool pinned = m_sha_of.find(body) != m_sha_of.end() && !m_eval.contains(body);
         remember(body);
-        if (!pinned && m_eval_at.find(body) == m_eval_at.end())
-        {
-            m_eval_lru.emplace_front(body);
-            m_eval_at.emplace(std::string(body), m_eval_lru.begin());
-        }
+        if (!pinned && !m_eval.contains(body))
+            m_eval.use(std::string(body));
     }
 
     // Armed for this call, and NOT hoisted out of it: this is what stops a

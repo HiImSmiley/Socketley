@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "mail_mime.h"
+#include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
 
 namespace socketley::mail
@@ -183,8 +184,8 @@ public:
     // Whether body() or, given `head`, head() would answer at once.
     bool holds(const std::string& key, bool head) const
     {
-        const auto it = m_cache.find(key);
-        return (it != m_cache.end() && it->second.bytes) || (head && m_heads.count(key));
+        const cached* c = m_cache.find(key);
+        return (c && c->bytes) || (head && m_heads.count(key));
     }
     // Its structure, parsed once.
     std::shared_ptr<const mime::part> structure(const std::string& key, const std::shared_ptr<const std::string>& bytes);
@@ -423,14 +424,12 @@ private:
     {
         std::shared_ptr<const std::string> bytes;
         std::shared_ptr<const mime::part> part;
-        std::list<std::string>::iterator lru;
         // The bytes counted for it in m_cached, its parsed structure among them.
         size_t counted{0};
     };
     // Counts `c` again after its bytes or structure changed.
     void recount(cached& c);
-    std::unordered_map<std::string, cached, string_hash, string_equal> m_cache;
-    std::list<std::string> m_lru;
+    socketley::util::lru_index<cached> m_cache;
     size_t m_cached{0};
     // A key's entry made or read now, ahead of the others in leaving.
     cached& touch(const std::string& key);

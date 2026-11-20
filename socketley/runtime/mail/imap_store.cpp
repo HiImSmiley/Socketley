@@ -2258,15 +2258,7 @@ void imap_store::sync(const std::string& name, const std::shared_ptr<imap_folder
 
 imap_store::cached& imap_store::touch(const std::string& key)
 {
-    const auto [it, made] = m_cache.try_emplace(key);
-    if (made)
-    {
-        m_lru.push_front(key);
-        it->second.lru = m_lru.begin();
-    }
-    else
-        m_lru.splice(m_lru.begin(), m_lru, it->second.lru);
-    return it->second;
+    return *m_cache.use(key).first;
 }
 
 void imap_store::evict()
@@ -2274,20 +2266,15 @@ void imap_store::evict()
     // The least recently read go first while the cache holds too much, each in O(1).
     while (m_cached > cache_max && m_cache.size() > 1)
     {
-        const auto it = m_cache.find(m_lru.back());
-        if (it != m_cache.end())
-        {
-            m_cached -= std::min(m_cached, it->second.counted);
-            m_cache.erase(it);
-        }
-        m_lru.pop_back();
+        m_cached -= std::min(m_cached, m_cache.coldest().second->counted);
+        m_cache.pop_coldest();
     }
 }
 
 void imap_store::body(const std::string& key, uint64_t size, std::function<void(std::shared_ptr<const std::string>)> done,
                       bool keep)
 {
-    if (const auto it = m_cache.find(key); it != m_cache.end() && it->second.bytes)
+    if (const cached* c = m_cache.find(key); c && c->bytes)
     {
         ++m_hits;
         done(touch(key).bytes);
@@ -2350,7 +2337,7 @@ void imap_store::body(const std::string& key, uint64_t size, std::function<void(
 void imap_store::head(const std::string& key, uint64_t size, std::function<void(std::shared_ptr<const std::string>)> done)
 {
     // A message whose bytes are here already gives its header from them.
-    if (const auto it = m_cache.find(key); it != m_cache.end() && it->second.bytes)
+    if (const cached* c = m_cache.find(key); c && c->bytes)
     {
         ++m_hits;
         const auto b = touch(key).bytes;
@@ -2441,13 +2428,13 @@ std::shared_ptr<const mime::part> imap_store::structure(const std::string& key,
 bool imap_store::parsed(const std::string& key, std::shared_ptr<const std::string>& bytes,
                         std::shared_ptr<const mime::part>& part)
 {
-    const auto it = m_cache.find(key);
-    if (it == m_cache.end() || !it->second.bytes || !it->second.part)
+    cached* c = m_cache.find(key);
+    if (!c || !c->bytes || !c->part)
         return false;
     ++m_hits;
-    m_lru.splice(m_lru.begin(), m_lru, it->second.lru);
-    bytes = it->second.bytes;
-    part = it->second.part;
+    m_cache.touch(key);
+    bytes = c->bytes;
+    part = c->part;
     return true;
 }
 
@@ -2455,8 +2442,8 @@ void imap_store::section(const std::string& key, const std::shared_ptr<const std
                          std::function<void(std::shared_ptr<const std::string>)> done)
 {
     std::shared_ptr<const mime::part> part;
-    if (const auto it = m_cache.find(key); it != m_cache.end())
-        part = it->second.part;
+    if (const cached* c = m_cache.find(key))
+        part = c->part;
     if (bytes->size() <= (1u << 20))
     {
         if (!part)
@@ -2498,7 +2485,7 @@ bool imap_store::parse_later(const std::string& key, const std::shared_ptr<const
     // Measured at 3 to 13 ms for 25 MiB, which is the loop's to spend on nothing else.
     if (bytes->size() <= (1u << 20))
         return false;
-    if (const auto it = m_cache.find(key); it != m_cache.end() && it->second.part)
+    if (const cached* c = m_cache.find(key); c && c->part)
         return false;
     auto part = std::make_shared<std::shared_ptr<const mime::part>>();
     m_run.pool().submit(
@@ -2544,11 +2531,10 @@ void imap_store::delete_object(const std::string& key, std::function<void(bool)>
         rpc::reply r;
         done(st == request_status::ok && rpc::decode(bytes, rpc::op::del, r) && r.ok);
     });
-    if (const auto it = m_cache.find(key); it != m_cache.end())
+    if (const cached* c = m_cache.find(key))
     {
-        m_cached -= std::min(m_cached, it->second.counted);
-        m_lru.erase(it->second.lru);
-        m_cache.erase(it);
+        m_cached -= std::min(m_cached, c->counted);
+        m_cache.erase(key);
     }
 }
 
