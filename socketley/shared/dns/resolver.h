@@ -188,6 +188,9 @@ private:
                    const server* via = nullptr);
     bool from_cache(job& j, int64_t now_ms);
     bool is_ancestor(uint64_t maybe, uint64_t of) const;
+    // Whether `name` was answered without a referral when asked minimised, so no zone is cut there.
+    bool known_no_cut(std::string_view name, int64_t now_ms) const;
+    void remember_no_cut(std::string_view name, uint32_t ttl, int64_t now_ms);
 
     resolver_transport& m_io;
     cache* m_cache;
@@ -200,6 +203,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> m_by_ticket;
     std::unordered_map<std::string, std::unique_ptr<trust>, string_hash, string_equal> m_trust;
     std::vector<uint64_t> m_woken;
+    // Lower-case names that are no cut, each until when (ms); a minimised question starts below them (RFC 9156 3).
+    std::unordered_map<std::string, int64_t, string_hash, string_equal> m_no_cut;
 };
 
 }   // namespace socketley::dns

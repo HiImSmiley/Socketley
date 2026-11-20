@@ -7,6 +7,7 @@
 #
 #   * a second question that goes upstream again (upstream_queries moves) or comes back with the full TTL
 #   * a negative answer not kept at all, or kept past the lesser of its SOA's TTL and minimum (5 s here)
+#   * a name between that is no cut asked minimised again for every name below it: two questions upstream, not one
 #   * a cache that grows past --maxmemory: the first of 30,000 names still a hit after the rest
 #   * an edit that restarts the run and drops the cache: the next question goes upstream
 #   * shards that answer one name differently
@@ -78,6 +79,13 @@ sleep 6
 has "past its minimum it is asked again" "$(q nope.example.lab A)" "status: NXDOMAIN"
 if [ "$(stat_of rs upstream_queries)" -gt "$up" ]; then ok "and goes upstream"; else
     bad "and goes upstream" "upstream_queries stayed at $up"; fi
+
+# ── a name between that is no cut ──────────────────────────────────────────
+# many.example.lab holds only a wildcard below it: asked minimised once, it is known to be no cut after that.
+has "a name below an empty one is answered" "$(q +short m1.many.example.lab A)" "198.18.2.1"
+up=$(stat_of rs upstream_queries)
+has "and the next one below it" "$(q +short m2.many.example.lab A)" "198.18.2.1"
+expect "which asks one question upstream, not the empty name again" "$(stat_of rs upstream_queries)" "$((up + 1))"
 
 # ── --maxmemory ─────────────────────────────────────────────────────────────
 "$BIN" create dns small -p 53 --bind 127.0.0.2 --recursion local --maxmemory 1M --no-logs -s >/dev/null 2>&1

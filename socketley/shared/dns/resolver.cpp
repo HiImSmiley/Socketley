@@ -17,6 +17,8 @@ namespace
 constexpr std::string_view root_name{"\0", 1};
 // How many times a minimised name is revealed one label further before it is asked whole.
 constexpr int max_minimise = 10;
+// How many names known to be no cut are kept; the table starts over when it is full.
+constexpr size_t no_cut_max = 16384;
 constexpr size_t answer_cap = max_message;
 
 std::string question_key(std::string_view qname, uint16_t qtype)
@@ -95,6 +97,40 @@ resolver::~resolver()
 {
     for (auto& [ticket, id] : m_by_ticket)
         m_io.cancel(ticket);
+}
+
+namespace
+{
+// A wire name in lower case into `buf`, whose 255 bytes hold any name; its length, 0 for one that is longer.
+size_t lower_name(std::string_view name, char (&buf)[max_name])
+{
+    if (name.size() > sizeof buf)
+        return 0;
+    for (size_t i = 0; i < name.size(); ++i)
+        buf[i] = static_cast<char>(name[i] >= 'A' && name[i] <= 'Z' ? name[i] - 'A' + 'a' : name[i]);
+    return name.size();
+}
+}   // namespace
+
+bool resolver::known_no_cut(std::string_view name, int64_t now_ms) const
+{
+    if (m_no_cut.empty())
+        return false;
+    char buf[max_name];
+    const size_t n = lower_name(name, buf);
+    const auto it = n ? m_no_cut.find(std::string_view(buf, n)) : m_no_cut.end();
+    return it != m_no_cut.end() && it->second > now_ms;
+}
+
+void resolver::remember_no_cut(std::string_view name, uint32_t ttl, int64_t now_ms)
+{
+    char buf[max_name];
+    const size_t n = lower_name(name, buf);
+    if (n == 0 || ttl == 0)
+        return;
+    if (m_no_cut.size() >= no_cut_max)
+        m_no_cut.clear();
+    m_no_cut.insert_or_assign(std::string(buf, n), now_ms + static_cast<int64_t>(ttl) * 1000);
 }
 
 resolver::job* resolver::find(uint64_t id)
@@ -484,7 +520,14 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     if (!j.recursive && m_o.minimise && !j.no_minimise)
     {
         const int tl = label_count(j.target), zl = label_count(j.zone);
-        if (tl > zl + j.minimise_labels)
+        // A name answered before without a referral is no cut, so its question would only be asked again.
+        while (tl > zl + j.minimise_labels && known_no_cut(last_labels(j.target, zl + j.minimise_labels), now_ms))
+            if (++j.minimise_labels > max_minimise)
+            {
+                j.no_minimise = true;
+                break;
+            }
+        if (!j.no_minimise && tl > zl + j.minimise_labels)
         {
             ask = last_labels(j.target, zl + j.minimise_labels);
             ask_type = type::A;
@@ -712,6 +755,13 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
         {
             follow_referral();
             return;
+        }
+        if (rc == rcode::NOERROR)
+        {
+            // Kept as long as what the answer says lasts: its SOA's for a NODATA, else its first record's.
+            const std::vector<rr> soa = soa_of(au);
+            const uint32_t ttl = !soa.empty() ? soa.front().ttl : !an.empty() ? an.front().ttl : 0;
+            remember_no_cut(j.sent_name, std::min(ttl, m_o.max_negative_ttl), now_ms);
         }
         // An empty name between that a server calls missing is asked about whole (RFC 9156 relaxed).
         if (rc == rcode::NXDOMAIN || ++j.minimise_labels > max_minimise)
