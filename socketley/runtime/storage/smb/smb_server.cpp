@@ -92,6 +92,7 @@ connection::connection(const server_config& cfg, fs::backing& store, std::string
                        std::function<uint64_t()> now)
     : m_cfg(cfg), m_store(store), m_peer(std::move(peer)), m_send(std::move(send)), m_now(std::move(now))
 {
+    m_born_ms = m_now() / 10000;
     m_lock_watch = std::make_shared<std::function<void()>>([this]() { retry_locks(); });
     m_store.watch_locks(m_lock_watch);
 }
@@ -929,8 +930,27 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     uint32_t flags = 0;
     if (ntlm::parse_negotiate(ntlm_msg, flags))
     {
+        // What is kept of it is bounded: a NEGOTIATE and a mechanism list are a few dozen bytes from any client.
+        if (ntlm_msg.size() > max_signin_bytes || tok.mech_types.size() > max_signin_bytes)
+        {
+            r(status::logon_failure, {});
+            return;
+        }
+        // A few sign-ins may be under way on one connection; one more ends the oldest.
+        size_t begun = 0;
+        uint64_t oldest = 0;
+        for (const auto& [id, se] : m_sessions)
+            if (!se.valid)
+            {
+                ++begun;
+                if (!oldest || id < oldest)
+                    oldest = id;
+            }
+        if (begun >= max_signing_in)
+            m_sessions.erase(oldest);
         // A new session, which the CHALLENGE answers.
         session s;
+        s.began_ms = m_now() / 10000;
         s.id = m_next_session++;
         s.preauth = m_preauth;
         if (m_dialect == dialect_311)
@@ -1550,6 +1570,13 @@ void connection::tick()
             due.push_back(vid);
     for (const uint64_t vid : due)
         commit(vid, [](uint32_t) {});
+    // A sign-in not finished in its time is given up, and a connection that has not negotiated in it is ended.
+    std::erase_if(m_sessions, [now](const auto& p) { return !p.second.valid && now >= p.second.began_ms + signin_ms; });
+    if (!m_negotiated && now >= m_born_ms + signin_ms)
+    {
+        deliver({});
+        return;
+    }
     // A wake that was lost (a shard that went while it told a change) costs a waiting lock a second, not forever.
     retry_locks();
 }

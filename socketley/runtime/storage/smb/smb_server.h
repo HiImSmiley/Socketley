@@ -69,6 +69,11 @@ public:
     void closing();
     // Once a second or so: the files written and quiet since are committed.
     void tick();
+    // What a sign-in may hold before it is done (audit R12-H1): sessions begun and not finished on a connection, the
+    // client's NTLM NEGOTIATE and SPNEGO mechanism list kept for the MIC, and the time to finish it or to negotiate.
+    static constexpr size_t   max_signing_in   = 4;
+    static constexpr size_t   max_signin_bytes = 1024;
+    static constexpr uint64_t signin_ms        = 10000;
 
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
@@ -100,6 +105,8 @@ private:
         // NTLM was not its first choice (RFC 4178 5), as Windows, offering Kerberos first, checks.
         std::string mech_types;
         bool       mic_due{false};
+        // When its sign-in began, which it has a bound to finish in.
+        uint64_t   began_ms{0};
         std::string key;
         session_keys keys;
         uint64_t   nonce{0};
@@ -320,6 +327,8 @@ private:
     uint16_t             m_cipher{0};
     uint16_t             m_signing{sign_aes_cmac};
     bool                 m_negotiated{false};
+    // When the connection was taken, which it has a bound to negotiate in.
+    uint64_t             m_born_ms{0};
     // 3.1.1's hash over NEGOTIATE, which each session's starts from.
     std::string          m_preauth;
     // What a 3.0 client's VALIDATE_NEGOTIATE_INFO is checked against.

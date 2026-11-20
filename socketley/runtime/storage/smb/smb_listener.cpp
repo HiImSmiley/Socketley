@@ -73,11 +73,12 @@ void listener::stop()
 void listener::sweep(int64_t now, int64_t idle_secs)
 {
     m_server.sweep(now, idle_secs);
-    m_server.for_each([](const std::shared_ptr<http::server_conn>& c)
-    {
-        if (auto* s = static_cast<conn*>(c.get()); s->smb)
+    // Taken first: a tick may end its connection, which leaves the server's set of them.
+    std::vector<std::shared_ptr<http::server_conn>> all;
+    m_server.for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
+    for (const auto& c : all)
+        if (auto* s = static_cast<conn*>(c.get()); s->smb && !c->dead)
             s->smb->tick();
-    });
 }
 
 size_t listener::sessions() const
@@ -136,7 +137,11 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         auto cc = weak.lock();
         if (!cc || cc->dead)
             return;
-        send_out(*cc, std::move(frame));
+        // An empty frame ends the connection once what was answered has gone, here as within a read.
+        if (frame.empty())
+            cc->keep_alive = false;
+        else
+            send_out(*cc, std::move(frame));
         m_server.flush(cc);
     });
     c->smb->set_idle_listener([this, weak]()

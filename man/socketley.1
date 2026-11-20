@@ -14781,7 +14781,11 @@ sudo mount \-t cifs //nas/fotos /mnt/fotos \-o username=AKIA...,vers=3.1.1
 .PP
 A user signs in with NTLMv2 inside SPNEGO: the access key is the user name and
 its secret, of at least 20 characters, is the password; NTLMv1 and LM are
-refused. With
+refused. A connection that has not negotiated within 10 seconds is closed; at
+most four sign-ins may be under way on one connection, the oldest given up for
+a fifth, each finished within 10 seconds, and an NTLM NEGOTIATE or SPNEGO
+mechanism list of more than 1 KiB is refused, so a client that has not signed
+in holds next to nothing. With
 .BR \-\-anonymous ,
 a client that signs in with no name is a guest, which reads what an anonymous S3
 request may read and writes nothing.

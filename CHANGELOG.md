@@ -14,6 +14,15 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - the web interface, `?zip`, a drive's folder COPY and the media pages refuse an
   object that only its own ACL would let a user read, unless they can read that ACL.
 
+### Security
+
+- **SMB sign-ins are bounded before they are made**: every NTLM NEGOTIATE in a
+  SESSION_SETUP made a session that was never freed, with up to 64 KiB of the
+  client's blob, so one connection that had not signed in could grow the storage
+  worker by hundreds of MB. Now at most four sign-ins are under way on one
+  connection, each finished within 10 s, a NEGOTIATE or mechanism list over 1 KiB
+  is refused, and a connection that has not negotiated in 10 s is closed.
+
 ### Added
 
 - **SMB change notifications**: a client that watches a folder (Explorer, the
