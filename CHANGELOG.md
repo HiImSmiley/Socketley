@@ -339,6 +339,10 @@ what they refuse needs a change:
   without CMS and the SIV modes.
 - `socketley update` takes a package name that is only a file name, and
   follows no redirect off https.
+- **Resolver.** An RRSIG's signer is believed only when it holds the name it
+  signs (an ancestor, a proper one for a DS): an on-path forger naming an
+  unsigned zone as signer had a forged record, a forged NXDOMAIN or a forged
+  DS in a signed zone taken as insecure, and served, where it is bogus.
 
 ### Fixed
 

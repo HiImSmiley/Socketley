@@ -31,6 +31,22 @@ std::string signer_of(const std::string& rrsig)
     return parse_rrsig(rrsig, f) ? f.signer : std::string();
 }
 
+// The signer of the first of `sigs` that holds `name`: the name or an ancestor of it, a proper ancestor when `proper`
+// (a DS, which its parent signs). Empty when none does, since a signer is the answerer's to write and one that names
+// another zone, an unsigned one say, would have that zone's trust asked in place of the one the name lies in.
+std::string signer_holding(const std::vector<std::string>& sigs, const std::string& name, bool proper)
+{
+    for (const std::string& sig : sigs)
+    {
+        std::string signer = signer_of(sig);
+        for (char& c : signer)
+            c = static_cast<char>(lower(static_cast<uint8_t>(c)));
+        if (!signer.empty() && is_subdomain(name, signer) && !(proper && signer == name))
+            return signer;
+    }
+    return {};
+}
+
 std::string hex_to_bytes(std::string_view hex)
 {
     std::string out;
@@ -179,7 +195,7 @@ void resolver::trust_step(const std::string& zone, uint8_t stage, uint8_t rc, co
             for (const rr& r : authority)
             {
                 if (r.type == type::RRSIG && signer.empty())
-                    signer = signer_of(r.rdata);
+                    signer = signer_holding({r.rdata}, zone, true);
                 if (r.type == type::NSEC && r.owner == zone)
                 {
                     const size_t end = r.rdata.size();
@@ -285,12 +301,15 @@ void resolver::evaluate(job& j, int64_t now_ms)
             for (set& s : sets)
                 if (s.owner == r.owner && s.type == covered_of(r.rdata))
                     s.sigs.push_back(r.rdata);
-    // The zone that must vouch for each set: its signer, or for an unsigned one the zone that gave it, or for one
-    // a forwarder gave, the name itself (whose trust is found from its DS, or the proof it has none).
+    // The zone that must vouch for each set: its signer, or for an unsigned one -- or one whose every signer names a
+    // zone that does not hold it -- the zone that gave it, or for one a forwarder gave, the name itself (whose trust is
+    // found from its DS, or the proof it has none) and for a DS its parent.
     const auto zone_of = [](const set& s) {
-        if (!s.sigs.empty())
-            return signer_of(s.sigs.front());
-        return s.zone.empty() ? s.owner : s.zone;
+        if (std::string signer = signer_holding(s.sigs, s.owner, s.type == type::DS); !signer.empty())
+            return signer;
+        if (!s.zone.empty())
+            return s.zone;
+        return s.type == type::DS && s.owner.size() > 1 ? std::string(parent(s.owner)) : s.owner;
     };
     const bool positive = std::any_of(sets.begin(), sets.end(), [&](const set& s) {
         return s.owner == j.target && (s.type == j.qtype || j.qtype == type::CNAME);
@@ -298,16 +317,15 @@ void resolver::evaluate(job& j, int64_t now_ms)
     std::string negative_zone;
     if (!positive)
     {
+        // A DS's absence is its parent's to prove, never the child's own.
         for (const rr& r : j.final_auth)
-            if (r.type == type::SOA)
+            if (r.type == type::SOA && !(j.qtype == type::DS && r.owner == j.target))
                 negative_zone = r.owner;
         if (negative_zone.empty())
             for (const rr& r : j.final_auth)
                 if (r.type == type::RRSIG)
-                {
-                    negative_zone = signer_of(r.rdata);
-                    break;
-                }
+                    if (negative_zone = signer_holding({r.rdata}, j.target, j.qtype == type::DS); !negative_zone.empty())
+                        break;
         if (negative_zone.empty())
             negative_zone = j.zone.empty() || j.recursive ? j.target : j.zone;
     }
