@@ -51,6 +51,8 @@ struct conn : std::enable_shared_from_this<conn>
     // counted as it came let a forger fill a victim's share with handshakes he never meant to finish.
     std::string    addr;
     bool           counted{false};
+    // A connection this side dialled: its own socket, connected to the server.
+    int            fd{-1};
     // The application's state of this connection, made when its keys are in (app::ready).
     std::unique_ptr<app_conn> app;
 
@@ -115,6 +117,8 @@ void touch(conn& c);
 int fail(conn& c, uint64_t code);
 // The endpoint's application.
 app& app_of(const conn& c);
+// The connection ended with the application's `code`, its peer told.
+void close(conn& c, uint64_t code);
 // The bound of a request head this endpoint was opened with (options::max_head).
 size_t max_head_of(const conn& c);
 // The longest an application asks for a monotonic time ngtcp2 and nghttp3 take, in nanoseconds.

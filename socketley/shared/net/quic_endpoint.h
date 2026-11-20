@@ -11,6 +11,8 @@
 #include <memory>
 #include <string>
 
+#include <sys/socket.h>
+
 struct io_request;
 class io_handler;
 class event_loop;
@@ -19,6 +21,7 @@ namespace socketley::quic
 {
 
 struct endpoint;
+struct conn;
 class app;
 
 // How an endpoint is opened. `cert`/`key` are the files its context watches, `ca` a client CA or empty.
@@ -67,6 +70,13 @@ void completion(endpoint& e, io_request* req, int res);
 // answered, and the host hands those completions here.
 bool owns_retired(const io_request* req);
 void completion_retired(io_request* req, int res);
+
+// The client role: an endpoint that listens nowhere and dials, checking servers against `o.ca` (the system's roots
+// when empty), and a connection dialled to `to`, its certificate checked against `name`, which SNI also says. The
+// application hears of it as of a server's connection, but ready() once its handshake is done, gone() when it ends.
+endpoint_ptr open_client(const options& o, app& a, event_loop& loop, std::string& err);
+std::shared_ptr<conn> dial(endpoint& e, const sockaddr_storage& to, socklen_t to_len, const std::string& name,
+                           std::string& why);
 
 // Once per turn of the loop, after the completions: every connection whose state moved writes its packets.
 void flush(endpoint& e);

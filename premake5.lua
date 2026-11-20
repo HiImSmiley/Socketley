@@ -1702,6 +1702,24 @@ project "fuzz_h2_session"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the QUIC endpoint's reading of strangers' datagrams ───
+
+project "fuzz_quic_endpoint"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_quic_endpoint.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    links { "ngtcp2_crypto_ossl", "ngtcp2", "ssl", "crypto" }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: DNS over QUIC's reading of a client's streams ───
 
 project "fuzz_doq"

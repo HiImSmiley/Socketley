@@ -104,6 +104,11 @@ struct endpoint
     bool        stopped{false};
     options     o{};
 
+    ~endpoint()
+    {
+        if (cctx)
+            SSL_CTX_free(cctx);
+    }
     // A socket a family, IPv4's and IPv6's, each read on its own.
     struct sock
     {
@@ -116,8 +121,13 @@ struct endpoint
         sockaddr_storage src{};
         alignas(cmsghdr) char cbuf[256]{};
         std::vector<uint8_t> rbuf = std::vector<uint8_t>(rx_buf);
+        // A client connection's own socket, connected to its server: the connection it reads for.
+        std::weak_ptr<conn> who;
     };
     sock        socks[2];
+    // The client role's: its TLS context, and a socket a connection dialled, kept until its last read is answered.
+    SSL_CTX*    cctx{nullptr};
+    std::vector<std::unique_ptr<sock>> csocks;
     uint16_t    port{0};
     // The certificate's context, watched for a renewed one and asking for a client's when --ca says so, as TCP's;
     // `ctx` is its OpenSSL context, set up for QUIC.
@@ -173,6 +183,10 @@ struct endpoint
     bool owns(io_request* req) const;
     void cqe(io_request* req, int res);
     void datagram(sock& k, size_t res);
+    // A datagram for `hc`, read into its QUIC connection.
+    void read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage& local, socklen_t local_len,
+                   const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len);
+    std::shared_ptr<conn> dial(const sockaddr_storage& to, socklen_t to_len, const std::string& name, std::string& why);
     void packet(const sockaddr_storage& local, socklen_t local_len, const sockaddr_storage& remote,
                             socklen_t remote_len, const uint8_t* data, size_t len, bool forwarded);
     void retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& local, socklen_t local_len,
@@ -185,7 +199,7 @@ struct endpoint
     void dirty_raw(conn& hc);
     void flush_dirty();
     void send(const sockaddr_storage& local, socklen_t, const sockaddr_storage& remote, socklen_t remote_len,
-                          const uint8_t* data, size_t len, size_t gso);
+                          const uint8_t* data, size_t len, size_t gso, const conn* via = nullptr);
     void write(const std::shared_ptr<conn>& hc);
     void arm_timer(uint64_t soonest);
     void expire();
@@ -467,7 +481,12 @@ void endpoint::arm_read(sock& k)
 
 bool endpoint::owns(io_request* req) const
 {
-    return req == &socks[0].rd || req == &socks[1].rd || req == &tm || req == &in_rd;
+    if (req == &socks[0].rd || req == &socks[1].rd || req == &tm || req == &in_rd)
+        return true;
+    for (const auto& k : csocks)
+        if (req == &k->rd)
+            return true;
+    return false;
 }
 
 void endpoint::cqe(io_request* req, int res)
@@ -519,6 +538,26 @@ void endpoint::cqe(io_request* req, int res)
             expire();
         return;
     }
+    for (size_t i = 0; i < csocks.size(); ++i)
+        if (req == &csocks[i]->rd)
+        {
+            sock& k = *csocks[i];
+            k.rd_pending = false;
+            const auto hc = k.who.lock();
+            if (res > 0 && hc && !hc->dead && !stopped)
+                datagram(k, static_cast<size_t>(res));
+            if (hc && !hc->dead && !stopped && k.fd >= 0)
+            {
+                flush_dirty();
+                arm_read(k);
+                return;
+            }
+            // Its connection went: the socket goes with the read the ring owed it.
+            if (k.fd >= 0)
+                loop->close_fd(k.fd);
+            csocks.erase(csocks.begin() + static_cast<long>(i));
+            return;
+        }
     sock& k = req == &socks[1].rd ? socks[1] : socks[0];
     k.rd_pending = false;
     if (stopped)
@@ -548,6 +587,23 @@ void endpoint::cqe(io_request* req, int res)
 // each packet was when GRO joined several.
 void endpoint::datagram(sock& k, size_t res)
 {
+    // A connected client socket's datagrams are its connection's, from its server, to the address it was given.
+    if (const auto hc = k.who.lock())
+    {
+        size_t seg = res;
+        for (cmsghdr* cm = CMSG_FIRSTHDR(&k.msg); cm; cm = CMSG_NXTHDR(&k.msg, cm))
+            if (cm->cmsg_level == IPPROTO_UDP && cm->cmsg_type == UDP_GRO)
+            {
+                int g = 0;
+                std::memcpy(&g, CMSG_DATA(cm), sizeof g);
+                if (g > 0)
+                    seg = static_cast<size_t>(g);
+            }
+        for (size_t off = 0; off < res && !hc->dead; off += seg)
+            read_into(hc, hc->local, hc->local_len, hc->remote, hc->remote_len, k.rbuf.data() + off,
+                      std::min(seg, res - off));
+        return;
+    }
     sockaddr_storage local{};
     socklen_t local_len = sizeof(sockaddr_in);
     if (k.family == AF_INET6)
@@ -670,6 +726,12 @@ void endpoint::packet(const sockaddr_storage& local, socklen_t local_len, const 
         if (!hc)
             return;
     }
+    read_into(hc, local, local_len, remote, remote_len, data, len);
+}
+
+void endpoint::read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage& local, socklen_t local_len,
+                         const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len)
+{
     if (hc->dead)
         return;
     ngtcp2_path path{};
@@ -730,6 +792,127 @@ void endpoint::retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& local, soc
     }
 }
 
+// What ngtcp2 calls back into, the same for both roles but for how a handshake begins and ends.
+static ngtcp2_callbacks callbacks(bool client)
+{
+    ngtcp2_callbacks c{};
+    if (client)
+    {
+        c.client_initial = ngtcp2_crypto_client_initial_cb;
+        c.recv_retry = ngtcp2_crypto_recv_retry_cb;
+    }
+    else
+        c.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+    c.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    c.encrypt = ngtcp2_crypto_encrypt_cb;
+    c.decrypt = ngtcp2_crypto_decrypt_cb;
+    c.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    c.update_key = ngtcp2_crypto_update_key_cb;
+    c.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    c.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    c.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+    c.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+    c.rand = rand_cb;
+    c.recv_stream_data = [](ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t, const uint8_t* data, size_t len,
+                            void* ud, void*) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        const int64_t n = hc->ep->a->data(*hc, sid, data, len, flags & NGTCP2_STREAM_DATA_FLAG_FIN);
+        if (n < 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        ngtcp2_conn_extend_max_stream_offset(hc->q, sid, static_cast<uint64_t>(n));
+        ngtcp2_conn_extend_max_offset(hc->q, static_cast<uint64_t>(n));
+        return 0;
+    };
+    c.acked_stream_data_offset = [](ngtcp2_conn*, int64_t sid, uint64_t, uint64_t len, void* ud, void*) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        return hc->ep->a->acked(*hc, sid, len);
+    };
+    c.stream_close2 = [](ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud, void*) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        return hc->ep->a->closed(*hc, sid, flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET, rx,
+                                 flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET, tx);
+    };
+    c.stream_reset = [](ngtcp2_conn*, int64_t sid, uint64_t, uint64_t, void* ud, void*) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        return hc->ep->a->stopped(*hc, sid);
+    };
+    c.stream_stop_sending = [](ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        return hc->ep->a->stopped(*hc, sid);
+    };
+    c.extend_max_remote_streams_bidi = [](ngtcp2_conn*, uint64_t max, void* ud) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        hc->ep->a->more_streams(*hc, max);
+        return 0;
+    };
+    // A client may open more streams of its own.
+    c.extend_max_local_streams_bidi = [](ngtcp2_conn*, uint64_t max, void* ud) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        hc->ep->a->more_streams(*hc, max);
+        return 0;
+    };
+    c.extend_max_stream_data = [](ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        return hc->ep->a->unblocked(*hc, sid);
+    };
+    c.get_new_connection_id2 = [](ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token, size_t cidlen,
+                                  void* ud) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        random(cid->data, cidlen);
+        cid->datalen = cidlen;
+        endpoint& ep = *hc->ep;
+        if (cidlen > 0)
+            cid->data[0] = static_cast<uint8_t>(ep.shard);
+        if (ngtcp2_crypto_generate_stateless_reset_token(token->data, ep.secret, sizeof ep.secret, cid) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        const std::string k = cid_key(cid->data, cid->datalen);
+        hc->cids.push_back(k);
+        ep.by_cid[k] = hc->shared_from_this();
+        return 0;
+    };
+    c.remove_connection_id = [](ngtcp2_conn*, const ngtcp2_cid* cid, void* ud) -> int
+    {
+        auto* hc = static_cast<conn*>(ud);
+        const std::string k = cid_key(cid->data, cid->datalen);
+        hc->ep->by_cid.erase(k);
+        std::erase(hc->cids, k);
+        return 0;
+    };
+    // A server's application is ready with its 1-RTT keys; a client's once the handshake is done, since only then are
+    // the server's transport parameters, and so the streams it may open, known.
+    if (!client)
+        c.recv_tx_key = [](ngtcp2_conn*, ngtcp2_encryption_level level, void* ud) -> int
+        {
+            if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT)
+                return 0;
+            auto* hc = static_cast<conn*>(ud);
+            return hc->ep->a->ready(*hc) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        };
+    else
+        c.handshake_completed = [](ngtcp2_conn*, void* ud) -> int
+        {
+            auto* hc = static_cast<conn*>(ud);
+            return hc->ep->a->ready(*hc) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        };
+    // The client's Finished came, so it read this side's handshake: its address is its own.
+    if (!client)
+        c.handshake_completed = [](ngtcp2_conn*, void* ud) -> int
+        {
+            auto* hc = static_cast<conn*>(ud);
+            return hc->ep->proven(*hc) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        };
+    return c;
+}
+
 std::shared_ptr<conn> endpoint::new_conn(const ngtcp2_pkt_hd& hd, const ngtcp2_cid* odcid,
                                                   const sockaddr_storage& local, socklen_t local_len,
                                                   const sockaddr_storage& remote, socklen_t remote_len)
@@ -749,102 +932,7 @@ std::shared_ptr<conn> endpoint::new_conn(const ngtcp2_pkt_hd& hd, const ngtcp2_c
     random(scid.data, scid.datalen);
     scid.data[0] = static_cast<uint8_t>(shard);
 
-    static const ngtcp2_callbacks cb = []
-    {
-        ngtcp2_callbacks c{};
-        c.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
-        c.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-        c.encrypt = ngtcp2_crypto_encrypt_cb;
-        c.decrypt = ngtcp2_crypto_decrypt_cb;
-        c.hp_mask = ngtcp2_crypto_hp_mask_cb;
-        c.update_key = ngtcp2_crypto_update_key_cb;
-        c.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-        c.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-        c.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-        c.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-        c.rand = rand_cb;
-        c.recv_stream_data = [](ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t, const uint8_t* data, size_t len,
-                                void* ud, void*) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            const int64_t n = hc->ep->a->data(*hc, sid, data, len, flags & NGTCP2_STREAM_DATA_FLAG_FIN);
-            if (n < 0)
-                return NGTCP2_ERR_CALLBACK_FAILURE;
-            ngtcp2_conn_extend_max_stream_offset(hc->q, sid, static_cast<uint64_t>(n));
-            ngtcp2_conn_extend_max_offset(hc->q, static_cast<uint64_t>(n));
-            return 0;
-        };
-        c.acked_stream_data_offset = [](ngtcp2_conn*, int64_t sid, uint64_t, uint64_t len, void* ud, void*) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            return hc->ep->a->acked(*hc, sid, len);
-        };
-        c.stream_close2 = [](ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud, void*) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            return hc->ep->a->closed(*hc, sid, flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET, rx,
-                                     flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET, tx);
-        };
-        c.stream_reset = [](ngtcp2_conn*, int64_t sid, uint64_t, uint64_t, void* ud, void*) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            return hc->ep->a->stopped(*hc, sid);
-        };
-        c.stream_stop_sending = [](ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            return hc->ep->a->stopped(*hc, sid);
-        };
-        c.extend_max_remote_streams_bidi = [](ngtcp2_conn*, uint64_t max, void* ud) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            hc->ep->a->more_streams(*hc, max);
-            return 0;
-        };
-        c.extend_max_stream_data = [](ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            return hc->ep->a->unblocked(*hc, sid);
-        };
-        c.get_new_connection_id2 = [](ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token, size_t cidlen,
-                                      void* ud) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            random(cid->data, cidlen);
-            cid->datalen = cidlen;
-            endpoint& ep = *hc->ep;
-            if (cidlen > 0)
-                cid->data[0] = static_cast<uint8_t>(ep.shard);
-            if (ngtcp2_crypto_generate_stateless_reset_token(token->data, ep.secret, sizeof ep.secret, cid) != 0)
-                return NGTCP2_ERR_CALLBACK_FAILURE;
-            const std::string k = cid_key(cid->data, cid->datalen);
-            hc->cids.push_back(k);
-            ep.by_cid[k] = hc->shared_from_this();
-            return 0;
-        };
-        c.remove_connection_id = [](ngtcp2_conn*, const ngtcp2_cid* cid, void* ud) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            const std::string k = cid_key(cid->data, cid->datalen);
-            hc->ep->by_cid.erase(k);
-            std::erase(hc->cids, k);
-            return 0;
-        };
-        c.recv_tx_key = [](ngtcp2_conn*, ngtcp2_encryption_level level, void* ud) -> int
-        {
-            if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT)
-                return 0;
-            auto* hc = static_cast<conn*>(ud);
-            return hc->ep->a->ready(*hc) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
-        };
-        // The client's Finished came, so it read this side's handshake: its address is its own.
-        c.handshake_completed = [](ngtcp2_conn*, void* ud) -> int
-        {
-            auto* hc = static_cast<conn*>(ud);
-            return hc->ep->proven(*hc) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
-        };
-        return c;
-    }();
+    static const ngtcp2_callbacks cb = callbacks(false);
 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
@@ -978,8 +1066,31 @@ void endpoint::flush_dirty()
 }
 
 void endpoint::send(const sockaddr_storage& local, socklen_t, const sockaddr_storage& remote, socklen_t remote_len,
-                          const uint8_t* data, size_t len, size_t gso)
+                          const uint8_t* data, size_t len, size_t gso, const conn* via)
 {
+    // A client connection's socket is connected: no address, no source of its own to name.
+    if (via && via->fd >= 0)
+    {
+        iovec ci{const_cast<uint8_t*>(data), len};
+        msghdr cm{};
+        cm.msg_iov = &ci;
+        cm.msg_iovlen = 1;
+        alignas(cmsghdr) char gbuf[CMSG_SPACE(sizeof(uint16_t))]{};
+        if (gso && len > gso)
+        {
+            cm.msg_control = gbuf;
+            cm.msg_controllen = sizeof gbuf;
+            cmsghdr* g = CMSG_FIRSTHDR(&cm);
+            g->cmsg_level = IPPROTO_UDP;
+            g->cmsg_type = UDP_SEGMENT;
+            g->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+            const uint16_t gs = static_cast<uint16_t>(gso);
+            std::memcpy(CMSG_DATA(g), &gs, sizeof gs);
+        }
+        if (const ssize_t n = ::sendmsg(via->fd, &cm, MSG_DONTWAIT); n > 0)
+            a->sent(static_cast<size_t>(n));
+        return;
+    }
     iovec iov{const_cast<uint8_t*>(data), len};
     msghdr msg{};
     msg.msg_name = const_cast<sockaddr_storage*>(&remote);
@@ -1116,7 +1227,7 @@ void endpoint::write(const std::shared_ptr<conn>& hc)
         socklen_t to_len = 0, from_len = 0;
         path_addr(ps.path.remote, to, to_len);
         path_addr(ps.path.local, from, from_len);
-        send(from, from_len, to, to_len, txbuf.data(), static_cast<size_t>(n), gso);
+        send(from, from_len, to, to_len, txbuf.data(), static_cast<size_t>(n), gso, hc.get());
     }
     if (!hc->dead)
         a->written(*hc);
@@ -1124,7 +1235,8 @@ void endpoint::write(const std::shared_ptr<conn>& hc)
 
 void endpoint::arm_timer(uint64_t soonest)
 {
-    if (soonest == UINT64_MAX)
+    // An endpoint with no ring (fuzz_quic_endpoint's) times nothing.
+    if (soonest == UINT64_MAX || !loop)
         return;
     if (tm_armed && tm_deadline <= soonest)
         return;
@@ -1185,7 +1297,7 @@ void endpoint::close(const std::shared_ptr<conn>& hc)
             socklen_t to_len = 0, from_len = 0;
             path_addr(ps.path.remote, to, to_len);
             path_addr(ps.path.local, from, from_len);
-            send(from, from_len, to, to_len, buf, static_cast<size_t>(n), 0);
+            send(from, from_len, to, to_len, buf, static_cast<size_t>(n), 0, hc.get());
         }
     }
     drop(hc);
@@ -1198,6 +1310,10 @@ void endpoint::drop(const std::shared_ptr<conn>& hc)
     hc->dead = true;
     // The application lets go of the connection's streams first; what it does may ask for the connection again.
     a->gone(*hc);
+    // A dialled connection's socket: its read taken back, and the socket closed when the ring answers it.
+    if (hc->fd >= 0)
+        for (auto& k : csocks)
+            if (k->fd == hc->fd && k->rd_pending && !loop->submit_cancel_request(&k->rd)) {}
     for (const std::string& k : hc->cids)
         if (auto it = by_cid.find(k); it != by_cid.end() && it->second == hc)
             by_cid.erase(it);
@@ -1260,7 +1376,11 @@ struct retired_list
     }
 };
 thread_local retired_list retired;
-bool busy(const endpoint& e) { return e.socks[0].rd_pending || e.socks[1].rd_pending || e.in_pending || e.tm_armed; }
+bool busy(const endpoint& e)
+{
+    return e.socks[0].rd_pending || e.socks[1].rd_pending || e.in_pending || e.tm_armed ||
+           std::any_of(e.csocks.begin(), e.csocks.end(), [](const auto& k) { return k->rd_pending; });
+}
 }
 
 void endpoint_free::operator()(endpoint* e) const
@@ -1319,9 +1439,157 @@ endpoint_ptr open(const options& o, app& a, event_loop& loop, std::string& err)
     return e;
 }
 
+// ─── The client role ────────────────────────────────────────────────────────
+
+std::shared_ptr<conn> endpoint::dial(const sockaddr_storage& to, socklen_t to_len, const std::string& name,
+                                     std::string& why)
+{
+    if (!cctx || stopped)
+    {
+        why = "no client endpoint";
+        return nullptr;
+    }
+    // A socket of its own, connected, so what comes back is this server's and the kernel names the source.
+    const int fd = ::socket(to.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+    {
+        why = std::string("no socket: ") + std::strerror(errno);
+        return nullptr;
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
+    socket_tuning::datagram_buffers(fd, 1 << 20, 1 << 20);
+    auto hc = std::make_shared<conn>();
+    hc->ep = this;
+    hc->fd = fd;
+    hc->remote = to;
+    hc->remote_len = to_len;
+    hc->local_len = sizeof hc->local;
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&to), to_len) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&hc->local), &hc->local_len) != 0)
+    {
+        why = std::string("no route: ") + std::strerror(errno);
+        ::close(fd);
+        hc->fd = -1;
+        return nullptr;
+    }
+    hc->ref.get_conn = get_conn;
+    hc->ref.user_data = hc.get();
+    hc->peer = peer_text(to);
+    static const ngtcp2_callbacks cb = callbacks(true);
+    ngtcp2_cid dcid{}, scid{};
+    dcid.datalen = scid_len;
+    random(dcid.data, dcid.datalen);
+    scid.datalen = scid_len;
+    random(scid.data, scid.datalen);
+    ngtcp2_settings settings;
+    ngtcp2_settings_default(&settings);
+    settings.initial_ts = now_ns();
+    settings.max_window = conn_window_max;
+    settings.max_stream_window = stream_window_max;
+    settings.cc_algo = cc;
+    settings.handshake_timeout = handshake_timeout_ns;
+    ngtcp2_transport_params params;
+    ngtcp2_transport_params_default(&params);
+    params.initial_max_stream_data_bidi_local = stream_window;
+    params.initial_max_stream_data_bidi_remote = stream_window;
+    params.initial_max_stream_data_uni = stream_window;
+    params.initial_max_data = conn_window;
+    params.initial_max_streams_bidi = o.max_streams;
+    params.initial_max_streams_uni = o.max_uni_streams;
+    params.max_idle_timeout = idle_timeout_ns;
+    params.active_connection_id_limit = 7;
+    ngtcp2_path path{};
+    path.local.addr = reinterpret_cast<sockaddr*>(&hc->local);
+    path.local.addrlen = hc->local_len;
+    path.remote.addr = reinterpret_cast<sockaddr*>(&hc->remote);
+    path.remote.addrlen = hc->remote_len;
+    if (ngtcp2_conn_client_new(&hc->q, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb, &settings, &params, nullptr,
+                               hc.get()) != 0)
+    {
+        why = "the QUIC connection could not be made";
+        ::close(fd);
+        hc->fd = -1;
+        return nullptr;
+    }
+    hc->ssl = SSL_new(cctx);
+    if (!hc->ssl || ngtcp2_crypto_ossl_ctx_new(&hc->octx, nullptr) != 0)
+    {
+        why = "no TLS session";
+        ::close(fd);
+        hc->fd = -1;
+        return nullptr;
+    }
+    ngtcp2_crypto_ossl_ctx_set_ssl(hc->octx, hc->ssl);
+    if (ngtcp2_crypto_ossl_configure_client_session(hc->ssl) != 0)
+    {
+        why = "no TLS session";
+        ::close(fd);
+        hc->fd = -1;
+        return nullptr;
+    }
+    SSL_set_app_data(hc->ssl, &hc->ref);
+    SSL_set_connect_state(hc->ssl);
+    // The server's certificate is checked against the name the target gives, which is also what SNI says.
+    SSL_set_tlsext_host_name(hc->ssl, name.c_str());
+    SSL_set1_host(hc->ssl, name.c_str());
+    const std::string_view proto = a->alpn();
+    std::string wire(1, static_cast<char>(proto.size()));
+    wire += proto;
+    SSL_set_alpn_protos(hc->ssl, reinterpret_cast<const unsigned char*>(wire.data()), static_cast<unsigned>(wire.size()));
+    ngtcp2_conn_set_tls_native_handle(hc->q, hc->octx);
+    auto k = std::make_unique<sock>();
+    k->fd = fd;
+    k->family = to.ss_family;
+    k->who = hc;
+    sock& kr = *k;
+    csocks.push_back(std::move(k));
+    conns.push_back(hc);
+    arm_read(kr);
+    a->opened();
+    // Its Initial goes at the end of the turn, as any connection's packets do.
+    mark_dirty(hc);
+    return hc;
+}
+
+endpoint_ptr open_client(const options& o, app& a, event_loop& loop, std::string& err)
+{
+    auto e = endpoint_ptr(new endpoint);
+    e->a = &a;
+    e->loop = &loop;
+    e->owner = o.owner;
+    e->o = o;
+    e->tm.owner = o.owner;
+    if (o.cc == "reno")
+        e->cc = NGTCP2_CC_ALGO_RENO;
+    else if (o.cc == "cubic")
+        e->cc = NGTCP2_CC_ALGO_CUBIC;
+    if (ngtcp2_crypto_ossl_init() != 0 || !(e->cctx = SSL_CTX_new(TLS_client_method())))
+    {
+        err = "no TLS context for QUIC";
+        return {};
+    }
+    SSL_CTX_set_min_proto_version(e->cctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(e->cctx, TLS1_3_VERSION);
+    SSL_CTX_set_verify(e->cctx, SSL_VERIFY_PEER, nullptr);
+    if (o.ca.empty() ? SSL_CTX_set_default_verify_paths(e->cctx) != 1
+                     : SSL_CTX_load_verify_locations(e->cctx, o.ca.c_str(), nullptr) != 1)
+    {
+        err = "the CA " + (o.ca.empty() ? std::string("of the system") : o.ca) + " could not be loaded";
+        return {};
+    }
+    return e;
+}
+
+std::shared_ptr<conn> dial(endpoint& e, const sockaddr_storage& to, socklen_t to_len, const std::string& name,
+                           std::string& why)
+{
+    return e.dial(to, to_len, name, why);
+}
+
 bool owns(const endpoint& e, const io_request* req)
 {
-    return req == &e.socks[0].rd || req == &e.socks[1].rd || req == &e.tm || req == &e.in_rd;
+    return e.owns(const_cast<io_request*>(req));
 }
 
 void completion(endpoint& e, io_request* req, int res) { e.cqe(req, res); }
@@ -1344,6 +1612,14 @@ int fail(conn& c, uint64_t code)
 }
 
 app& app_of(const conn& c) { return *c.ep->a; }
+
+void close(conn& c, uint64_t code)
+{
+    if (c.dead || !c.ep)
+        return;
+    ngtcp2_ccerr_set_application_error(&c.err, code, nullptr, 0);
+    c.ep->close(c.shared_from_this());
+}
 size_t max_head_of(const conn& c) { return c.ep->o.max_head; }
 
 }   // namespace socketley::quic
