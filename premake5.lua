@@ -1908,8 +1908,13 @@ project "fuzz_stream_config"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/runtime/stream/stream_quota.cpp",
-        "socketley/runtime/stream/stream_acl.cpp"
+        "socketley/runtime/stream/stream_acl.cpp",
+        "socketley/runtime/stream/stream_scram.cpp",
+        "socketley/shared/crypto/sasl.cpp",
+        "socketley/shared/util/base64.cpp"
     }
+
+    links { "crypto" }
 
     fuzz_target_settings()
 
@@ -3448,6 +3453,7 @@ project "test_sasl"
     files {
         "test/unit/test_sasl.cpp",
         "socketley/shared/crypto/sasl.cpp",
+        "socketley/runtime/stream/stream_scram.cpp",
         "socketley/shared/crypto/password_file.cpp",
         "socketley/shared/util/base64.cpp"
     }

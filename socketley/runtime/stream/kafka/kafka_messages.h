@@ -124,6 +124,56 @@ struct AlterConfigsResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct AlterUserScramCredentialsRequest
+{
+    static constexpr int16_t api_key = 51;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct ScramCredentialDeletion
+    {
+        std::string_view name{};
+        int8_t mechanism{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ScramCredentialUpsertion
+    {
+        std::string_view name{};
+        int8_t mechanism{0};
+        int32_t iterations{0};
+        std::string_view salt{};
+        std::string_view salted_password{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<ScramCredentialDeletion> deletions{};
+    std::vector<ScramCredentialUpsertion> upsertions{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AlterUserScramCredentialsResponse
+{
+    static constexpr int16_t api_key = 51;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct AlterUserScramCredentialsResult
+    {
+        std::string_view user{};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<AlterUserScramCredentialsResult> results{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct ApiVersionsRequest
 {
     static constexpr int16_t api_key = 18;
@@ -318,6 +368,49 @@ struct ConsumerGroupHeartbeatResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct CreateAclsRequest
+{
+    static constexpr int16_t api_key = 30;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    struct AclCreation
+    {
+        int8_t resource_type{0};
+        std::string_view resource_name{};
+        int8_t resource_pattern_type{3};
+        std::string_view principal{};
+        std::string_view host{};
+        int8_t operation{0};
+        int8_t permission_type{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<AclCreation> creations{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct CreateAclsResponse
+{
+    static constexpr int16_t api_key = 30;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    struct AclCreationResult
+    {
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<AclCreationResult> results{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct CreatePartitionsRequest
 {
     static constexpr int16_t api_key = 37;
@@ -439,6 +532,68 @@ struct CreateTopicsResponse
     };
     int32_t throttle_time_ms{0};
     std::vector<CreatableTopicResult> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DeleteAclsRequest
+{
+    static constexpr int16_t api_key = 31;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    struct DeleteAclsFilter
+    {
+        int8_t resource_type_filter{0};
+        std::string_view resource_name_filter{};
+        bool resource_name_filter_null{false};
+        int8_t pattern_type_filter{3};
+        std::string_view principal_filter{};
+        bool principal_filter_null{false};
+        std::string_view host_filter{};
+        bool host_filter_null{false};
+        int8_t operation{0};
+        int8_t permission_type{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<DeleteAclsFilter> filters{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DeleteAclsResponse
+{
+    static constexpr int16_t api_key = 31;
+    static constexpr int16_t min_version = 1;
+    static constexpr int16_t max_version = 3;
+    static constexpr int16_t first_flexible = 2;
+    struct DeleteAclsMatchingAcl
+    {
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        int8_t resource_type{0};
+        std::string_view resource_name{};
+        int8_t pattern_type{3};
+        std::string_view principal{};
+        std::string_view host{};
+        int8_t operation{0};
+        int8_t permission_type{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DeleteAclsFilterResult
+    {
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        std::vector<DeleteAclsMatchingAcl> matching_acls{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    std::vector<DeleteAclsFilterResult> filter_results{};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -1035,6 +1190,56 @@ struct DescribeTopicPartitionsResponse
     std::vector<DescribeTopicPartitionsResponseTopic> topics{};
     Cursor next_cursor{};
     bool next_cursor_null{true};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeUserScramCredentialsRequest
+{
+    static constexpr int16_t api_key = 50;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct UserName
+    {
+        std::string_view name{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    std::vector<UserName> users{};
+    bool users_null{false};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct DescribeUserScramCredentialsResponse
+{
+    static constexpr int16_t api_key = 50;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct CredentialInfo
+    {
+        int8_t mechanism{0};
+        int32_t iterations{0};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct DescribeUserScramCredentialsResult
+    {
+        std::string_view user{};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        std::vector<CredentialInfo> credential_infos{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{false};
+    std::vector<DescribeUserScramCredentialsResult> results{};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -2111,6 +2316,8 @@ inline constexpr api_spec api_specs[] = {
     {22, "InitProducerId", 0, 6, 2},
     {23, "OffsetForLeaderEpoch", 2, 4, 4},
     {29, "DescribeAcls", 1, 3, 2},
+    {30, "CreateAcls", 1, 3, 2},
+    {31, "DeleteAcls", 1, 3, 2},
     {32, "DescribeConfigs", 1, 4, 4},
     {33, "AlterConfigs", 0, 2, 2},
     {35, "DescribeLogDirs", 1, 5, 2},
@@ -2121,6 +2328,8 @@ inline constexpr api_spec api_specs[] = {
     {47, "OffsetDelete", 0, 0, -1},
     {48, "DescribeClientQuotas", 0, 1, 1},
     {49, "AlterClientQuotas", 0, 1, 1},
+    {50, "DescribeUserScramCredentials", 0, 0, 0},
+    {51, "AlterUserScramCredentials", 0, 0, 0},
     {60, "DescribeCluster", 0, 2, 0},
     {61, "DescribeProducers", 0, 0, 0},
     {68, "ConsumerGroupHeartbeat", 0, 1, 0},

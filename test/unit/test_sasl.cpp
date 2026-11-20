@@ -7,6 +7,7 @@
 #include "shared/crypto/password_file.h"
 #include "shared/crypto/sasl.h"
 #include "shared/util/base64.h"
+#include "runtime/stream/stream_scram.h"
 
 namespace sa = socketley::sasl;
 
@@ -147,4 +148,31 @@ TEST_CASE("a users line takes SCRAM fields after its hash, and a reader that wan
     CHECK(*t.hash_of("bob") == "$scrypt$ln=14,r=8,p=1$c2FsdA$aGFzaA");
     CHECK_FALSE(t.parse("carol:$scrypt$x frobnicate=1\n", why));
     CHECK(why.find("frobnicate") != std::string::npos);
+}
+
+TEST_CASE("a credential from a salted password is the one the password makes, and the API's file keeps it whole")
+{
+    namespace sa = socketley::sasl;
+    const std::string salt = "0123456789abcdef";
+    const sa::scram_credential made = sa::scram_make(sa::scram_hash::sha512, "pencil", salt, 4096);
+    const std::string salted = socketley::crypto::pbkdf2(EVP_sha512(), "pencil", salt, 4096, 64);
+    const sa::scram_credential from = sa::scram_from_salted(sa::scram_hash::sha512, salted, salt, 4096);
+    CHECK(from.stored_key == made.stored_key);
+    CHECK(from.server_key == made.server_key);
+
+    socketley::stream::scram_store s;
+    s.set("bob smith", true, sa::scram_text(from));
+    s.set("alice", false, sa::scram_text(sa::scram_make(sa::scram_hash::sha256, "x", salt, 8192)));
+    socketley::stream::scram_store back;
+    std::string why;
+    REQUIRE(back.load(s.save(), why));
+    REQUIRE(back.of("bob smith", true));
+    CHECK(*back.of("bob smith", true) == sa::scram_text(from));
+    CHECK_FALSE(back.of("bob smith", false));
+    CHECK(back.erase("bob smith", true));
+    CHECK_FALSE(back.erase("bob smith", true));
+    CHECK(back.all().size() == 1);
+    CHECK_FALSE(back.load("alice scram-sha-256=nonsense\n", why));
+    CHECK_FALSE(back.load("alice\n", why));
+    CHECK(why.find("line 1") != std::string::npos);
 }

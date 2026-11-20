@@ -30,6 +30,11 @@ enum class acl_resource : uint8_t { topic, group, cluster, transactional_id, del
 
 struct acl_rule
 {
+    bool operator==(const acl_rule& o) const
+    {
+        return allow == o.allow && principal == o.principal && op == o.op && resource == o.resource && name == o.name &&
+               prefixed == o.prefixed && any_host == o.any_host && host_text == o.host_text;
+    }
     bool allow{true};
     std::string principal;
     acl_op op{acl_op::all};
@@ -50,10 +55,17 @@ public:
     bool allows(std::string_view principal, acl_op op, acl_resource kind, std::string_view name, const sockaddr* peer) const;
     const std::vector<acl_rule>& rules() const { return m_rules; }
     bool empty() const { return m_rules.empty(); }
+    void assign(std::vector<acl_rule> rules) { m_rules = std::move(rules); }
+    // The rules as the file has them, a line each, which parse() reads back to the same rules.
+    std::string text() const;
+    static std::string line(const acl_rule& r);
 
     // Kafka's numbers for these, as DescribeAcls carries them.
     static int8_t kafka_op(acl_op op);
     static int8_t kafka_resource(acl_resource r);
+    // And back; false for a number that names no operation or resource a rule can name.
+    static bool from_kafka_op(int8_t code, acl_op& out);
+    static bool from_kafka_resource(int8_t code, acl_resource& out);
 
 private:
     std::vector<acl_rule> m_rules;

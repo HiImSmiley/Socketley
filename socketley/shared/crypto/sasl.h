@@ -33,6 +33,8 @@ struct scram_credential
 
 // The credential of `password` with `salt`; empty keys when it could not be made.
 scram_credential scram_make(scram_hash h, std::string_view password, std::string_view salt, int iterations = 4096);
+// The credential from a password already salted and hashed, as Kafka's AlterUserScramCredentials brings it.
+scram_credential scram_from_salted(scram_hash h, std::string_view salted, std::string_view salt, int iterations);
 // As Kafka's kafka-configs.sh prints it: salt=<b64>,stored_key=<b64>,server_key=<b64>,iterations=<n>.
 std::string scram_text(const scram_credential& c);
 bool scram_parse(std::string_view text, scram_credential& out);

@@ -21041,15 +21041,42 @@ alter\-configs implies describe\-configs, as in Kafka. A client is shown in
 Metadata only the topics it may describe, a group's join and commit need read
 on the group, and creating a topic needs create on it or on the cluster. The
 file is read again within a second of a change, and DescribeAcls lists it.
+CreateAcls and DeleteAcls
+.RB ( kafka\-acls.sh ,
+an admin client's
+.BR create_acls )
+keep rules of their own beside the file's, which shard 0 writes in the file's
+form to
+.BR <state>/stream/<name>/meta/acl ;
+both are in force together and DescribeAcls lists both. A rule of the file is
+not removed by DeleteAcls, whose answer says so for each, and either needs
+alter on the cluster.
 Without
 .BR \-\-acl ,
-whoever signs in may do everything, a group of another client's included.
+whoever signs in may do everything, a group of another client's included, and
+CreateAcls is SECURITY_DISABLED.
+.PP
+AlterUserScramCredentials
+.RB ( kafka\-configs.sh " \-\-alter \-\-entity\-type users \-\-add\-config SCRAM\-SHA\-512=..." )
+gives users of SCRAM-SHA-256 and -512 beside the
+.B \-\-users
+file's, 4096 to 16384 iterations, kept by shard 0 in
+.B <state>/stream/<name>/meta/scram
+in the file's field form; they sign in with SCRAM, not with PLAIN, which needs
+the file's hash. A user of the file is changed in the file, not by the API, and
+a user's alterations are made all or none. DescribeUserScramCredentials names
+the API's users, and a file's user when asked for. These and the quota APIs need
+alter (describe) on the cluster with
+.BR \-\-acl ,
+and without it a client on this machine or an idp admin.
 .RE
 .TP
 .B \-\-anonymous
 Any client that reaches the port produces, consumes and administers, without
 signing in. One of
-.B \-\-users
+.BR \-\-users ,
+.BR \-\-idp ,
+.B \-\-ca
 and
 .B \-\-anonymous
 is required: a stream is never open by accident.

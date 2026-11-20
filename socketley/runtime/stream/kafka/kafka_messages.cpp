@@ -592,6 +592,255 @@ void AlterConfigsResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool AlterUserScramCredentialsRequest::ScramCredentialDeletion::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    mechanism = r.i8();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterUserScramCredentialsRequest::ScramCredentialDeletion::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    w.i8(mechanism);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterUserScramCredentialsRequest::ScramCredentialUpsertion::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    mechanism = r.i8();
+    iterations = r.i32();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(false))
+            return false;
+        salt = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_bytes(is_null) : r.bytes(is_null);
+        if (is_null && !(false))
+            return false;
+        salted_password = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterUserScramCredentialsRequest::ScramCredentialUpsertion::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    w.i8(mechanism);
+    w.i32(iterations);
+    (true) ? w.compact_bytes(salt, false) : w.bytes(salt, false);
+    (true) ? w.compact_bytes(salted_password, false) : w.bytes(salted_password, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterUserScramCredentialsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        deletions.clear();
+        if (n > 0)
+        {
+            deletions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!deletions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        upsertions.clear();
+        if (n > 0)
+        {
+            upsertions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!upsertions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterUserScramCredentialsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(deletions.size())) : w.count(static_cast<int32_t>(deletions.size()));
+        for (const auto& e : deletions)
+            e.encode(w, v);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(upsertions.size())) : w.count(static_cast<int32_t>(upsertions.size()));
+        for (const auto& e : upsertions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterUserScramCredentialsResponse::AlterUserScramCredentialsResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        user = s;
+    }
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterUserScramCredentialsResponse::AlterUserScramCredentialsResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(user, false) : w.string(user, false);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterUserScramCredentialsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        results.clear();
+        if (n > 0)
+        {
+            results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!results.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterUserScramCredentialsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(results.size())) : w.count(static_cast<int32_t>(results.size()));
+        for (const auto& e : results)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool ApiVersionsRequest::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -1707,6 +1956,201 @@ void ConsumerGroupHeartbeatResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool CreateAclsRequest::AclCreation::decode(reader& r, int16_t v)
+{
+    (void)v;
+    resource_type = r.i8();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        resource_name = s;
+    }
+    if (v >= 1)
+    {
+        resource_pattern_type = r.i8();
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        host = s;
+    }
+    operation = r.i8();
+    permission_type = r.i8();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void CreateAclsRequest::AclCreation::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i8(resource_type);
+    (v >= 2) ? w.compact_string(resource_name, false) : w.string(resource_name, false);
+    if (v >= 1)
+    {
+        w.i8(resource_pattern_type);
+    }
+    (v >= 2) ? w.compact_string(principal, false) : w.string(principal, false);
+    (v >= 2) ? w.compact_string(host, false) : w.string(host, false);
+    w.i8(operation);
+    w.i8(permission_type);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool CreateAclsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        creations.clear();
+        if (n > 0)
+        {
+            creations.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!creations.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void CreateAclsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(creations.size())) : w.count(static_cast<int32_t>(creations.size()));
+        for (const auto& e : creations)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool CreateAclsResponse::AclCreationResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void CreateAclsResponse::AclCreationResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (v >= 2) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool CreateAclsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        results.clear();
+        if (n > 0)
+        {
+            results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!results.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void CreateAclsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(results.size())) : w.count(static_cast<int32_t>(results.size()));
+        for (const auto& e : results)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool CreatePartitionsRequest::CreatePartitionsAssignment::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -2431,6 +2875,299 @@ void CreateTopicsResponse::encode(writer& w, int16_t v) const
             e.encode(w, v);
     }
     if (v >= 5)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteAclsRequest::DeleteAclsFilter::decode(reader& r, int16_t v)
+{
+    (void)v;
+    resource_type_filter = r.i8();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        resource_name_filter_null = is_null;
+        resource_name_filter = s;
+    }
+    if (v >= 1)
+    {
+        pattern_type_filter = r.i8();
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        principal_filter_null = is_null;
+        principal_filter = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        host_filter_null = is_null;
+        host_filter = s;
+    }
+    operation = r.i8();
+    permission_type = r.i8();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteAclsRequest::DeleteAclsFilter::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i8(resource_type_filter);
+    (v >= 2) ? w.compact_string(resource_name_filter, resource_name_filter_null) : w.string(resource_name_filter, resource_name_filter_null);
+    if (v >= 1)
+    {
+        w.i8(pattern_type_filter);
+    }
+    (v >= 2) ? w.compact_string(principal_filter, principal_filter_null) : w.string(principal_filter, principal_filter_null);
+    (v >= 2) ? w.compact_string(host_filter, host_filter_null) : w.string(host_filter, host_filter_null);
+    w.i8(operation);
+    w.i8(permission_type);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteAclsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        filters.clear();
+        if (n > 0)
+        {
+            filters.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!filters.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteAclsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(filters.size())) : w.count(static_cast<int32_t>(filters.size()));
+        for (const auto& e : filters)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteAclsResponse::DeleteAclsMatchingAcl::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    resource_type = r.i8();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        resource_name = s;
+    }
+    if (v >= 1)
+    {
+        pattern_type = r.i8();
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        principal = s;
+    }
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        host = s;
+    }
+    operation = r.i8();
+    permission_type = r.i8();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteAclsResponse::DeleteAclsMatchingAcl::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (v >= 2) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    w.i8(resource_type);
+    (v >= 2) ? w.compact_string(resource_name, false) : w.string(resource_name, false);
+    if (v >= 1)
+    {
+        w.i8(pattern_type);
+    }
+    (v >= 2) ? w.compact_string(principal, false) : w.string(principal, false);
+    (v >= 2) ? w.compact_string(host, false) : w.string(host, false);
+    w.i8(operation);
+    w.i8(permission_type);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteAclsResponse::DeleteAclsFilterResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        matching_acls.clear();
+        if (n > 0)
+        {
+            matching_acls.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!matching_acls.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteAclsResponse::DeleteAclsFilterResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i16(error_code);
+    (v >= 2) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(matching_acls.size())) : w.count(static_cast<int32_t>(matching_acls.size()));
+        for (const auto& e : matching_acls)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DeleteAclsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        filter_results.clear();
+        if (n > 0)
+        {
+            filter_results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!filter_results.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DeleteAclsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(filter_results.size())) : w.count(static_cast<int32_t>(filter_results.size()));
+        for (const auto& e : filter_results)
+            e.encode(w, v);
+    }
+    if (v >= 2)
     {
         w.uvarint(0);
     }
@@ -5549,6 +6286,244 @@ void DescribeTopicPartitionsResponse::encode(writer& w, int16_t v) const
         if (true)
             w.i8(1);
         next_cursor.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeUserScramCredentialsRequest::UserName::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeUserScramCredentialsRequest::UserName::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeUserScramCredentialsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        users_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        users.clear();
+        if (n > 0)
+        {
+            users.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!users.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeUserScramCredentialsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (users_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(users.size())) : w.count(static_cast<int32_t>(users.size()));
+        for (const auto& e : users)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeUserScramCredentialsResponse::CredentialInfo::decode(reader& r, int16_t v)
+{
+    (void)v;
+    mechanism = r.i8();
+    iterations = r.i32();
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeUserScramCredentialsResponse::CredentialInfo::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i8(mechanism);
+    w.i32(iterations);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeUserScramCredentialsResponse::DescribeUserScramCredentialsResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        user = s;
+    }
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        credential_infos.clear();
+        if (n > 0)
+        {
+            credential_infos.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!credential_infos.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeUserScramCredentialsResponse::DescribeUserScramCredentialsResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(user, false) : w.string(user, false);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(credential_infos.size())) : w.count(static_cast<int32_t>(credential_infos.size()));
+        for (const auto& e : credential_infos)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool DescribeUserScramCredentialsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        results.clear();
+        if (n > 0)
+        {
+            results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!results.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void DescribeUserScramCredentialsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(results.size())) : w.count(static_cast<int32_t>(results.size()));
+        for (const auto& e : results)
+            e.encode(w, v);
     }
     if (true)
     {

@@ -94,7 +94,9 @@ want fuzz_tunnel_mux && build fuzz_tunnel_mux "$ROOT/test/fuzz/fuzz_tunnel_mux.c
 want fuzz_kafka_request && build fuzz_kafka_request "$ROOT/test/fuzz/fuzz_kafka_request.cpp" \
     "$ROOT/socketley/runtime/stream/kafka/kafka_messages.cpp" "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_stream_config && build fuzz_stream_config "$ROOT/test/fuzz/fuzz_stream_config.cpp" \
-    "$ROOT/socketley/runtime/stream/stream_quota.cpp" "$ROOT/socketley/runtime/stream/stream_acl.cpp"
+    "$ROOT/socketley/runtime/stream/stream_quota.cpp" "$ROOT/socketley/runtime/stream/stream_acl.cpp" \
+    "$ROOT/socketley/runtime/stream/stream_scram.cpp" "$ROOT/socketley/shared/crypto/sasl.cpp" \
+    "$ROOT/socketley/shared/util/base64.cpp" -lcrypto
 want fuzz_protobuf_wire && build fuzz_protobuf_wire "$ROOT/test/fuzz/fuzz_protobuf_wire.cpp"
 want fuzz_decompress && build fuzz_decompress "$ROOT/test/fuzz/fuzz_decompress.cpp" \
     "$ROOT/socketley/shared/persist/segment_log_codec.cpp" "$ROOT/socketley/shared/util/gzip.cpp" \

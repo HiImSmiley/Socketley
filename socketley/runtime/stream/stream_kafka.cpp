@@ -63,6 +63,8 @@ constexpr api_range served[] = {
     {22, 0, 4},   // InitProducerId
     {23, 2, 4},   // OffsetForLeaderEpoch
     {29, 1, 3},   // DescribeAcls
+    {30, 1, 3},   // CreateAcls
+    {31, 1, 3},   // DeleteAcls
     {32, 1, 4},   // DescribeConfigs
     {33, 0, 2},   // AlterConfigs
     {35, 1, 4},   // DescribeLogDirs
@@ -74,6 +76,8 @@ constexpr api_range served[] = {
     {60, 0, 1},   // DescribeCluster
     {48, 0, 1},   // DescribeClientQuotas
     {49, 0, 1},   // AlterClientQuotas
+    {50, 0, 0},   // DescribeUserScramCredentials
+    {51, 0, 0},   // AlterUserScramCredentials
     {61, 0, 0},   // DescribeProducers
     {68, 0, 1},   // ConsumerGroupHeartbeat (KIP-848)
     {69, 0, 1},   // ConsumerGroupDescribe
@@ -219,6 +223,8 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 22: return init_producer_id(c, v, corr, r);
         case 23: return offset_for_leader_epoch(c, v, corr, r);
         case 29: return describe_acls(c, v, corr, r);
+        case 30: return create_acls(c, v, corr, r);
+        case 31: return delete_acls(c, v, corr, r);
         case 32: return describe_configs(c, v, corr, r);
         case 33: return alter_configs(c, v, corr, r, false);
         case 35: return describe_log_dirs(c, v, corr, r);
@@ -230,6 +236,8 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 60: return describe_cluster(c, v, corr, r);
         case 48: return describe_client_quotas(c, v, corr, r);
         case 49: return alter_client_quotas(c, v, corr, r);
+        case 50: return describe_scram(c, v, corr, r);
+        case 51: return alter_scram(c, v, corr, r);
         case 61: return describe_producers(c, v, corr, r);
         case 68: return consumer_group_heartbeat(c, v, corr, r);
         case 69: return consumer_group_describe(c, v, corr, r);
@@ -3122,6 +3130,48 @@ bool stream_run::describe_topic_partitions(const std::shared_ptr<kconn>& c, int1
     return true;
 }
 
+namespace
+{
+// A rule in Kafka's terms: its resource type, name, pattern (3 literal, 4 prefixed), principal, host, operation and
+// permission (3 allow, 2 deny).
+struct kafka_acl
+{
+    int8_t type, pattern, op, perm;
+    std::string_view name, principal, host;
+};
+
+kafka_acl kafka_view(const acl_rule& r)
+{
+    return {acl_table::kafka_resource(r.resource), static_cast<int8_t>(r.prefixed ? 4 : 3), acl_table::kafka_op(r.op),
+            static_cast<int8_t>(r.allow ? 3 : 2), r.name, r.principal,
+            r.any_host ? std::string_view("*") : std::string_view(r.host_text)};
+}
+
+// Kafka's AclBindingFilter: 1 is ANY for the numbers, a null string any; pattern 2 (MATCH) takes the literal name,
+// the wildcard and every prefix of it.
+bool filter_matches(const kafka_acl& a, int8_t type, bool name_null, std::string_view name, int8_t pattern,
+                    bool principal_null, std::string_view principal, bool host_null, std::string_view host, int8_t op,
+                    int8_t perm)
+{
+    if (type != 1 && type != a.type)
+        return false;
+    if (pattern == 2)
+    {
+        if (!name_null && !(a.name == name || (a.pattern == 3 && a.name == "*") || (a.pattern == 4 && name.starts_with(a.name))))
+            return false;
+    }
+    else
+    {
+        if (pattern != 1 && pattern != a.pattern)
+            return false;
+        if (!name_null && a.name != name)
+            return false;
+    }
+    return (principal_null || a.principal == principal) && (host_null || a.host == host) && (op == 1 || op == a.op) &&
+           (perm == 1 || perm == a.perm);
+}
+}   // namespace
+
 bool stream_run::describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
 {
     k::DescribeAclsRequest q;
@@ -3138,23 +3188,377 @@ bool stream_run::describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32
     else if (!may(*c, acl_op::describe, acl_resource::cluster, "kafka-cluster"))
         resp.error_code = err::cluster_authorization_failed;
     else
-        // The rules of the file, a resource each, as kafka-acls.sh --list prints them; the filter's type alone is applied.
-        for (const auto& rule : m_acl.rules())
+        // The file's rules and the API's, a resource each, as kafka-acls.sh --list prints them.
+        for (const auto& rule : m_acl_all.rules())
         {
-            const int8_t type = acl_table::kafka_resource(rule.resource);
-            if (q.resource_type_filter != 1 && q.resource_type_filter != type)
+            const kafka_acl a = kafka_view(rule);
+            if (!filter_matches(a, q.resource_type_filter, q.resource_name_filter_null, q.resource_name_filter,
+                                v >= 1 ? q.pattern_type_filter : 3, q.principal_filter_null, q.principal_filter,
+                                q.host_filter_null, q.host_filter, q.operation, q.permission_type))
                 continue;
             auto& res = resp.resources.emplace_back();
-            res.resource_type = type;
-            res.resource_name = rule.prefixed && rule.name.empty() ? std::string_view("*") : std::string_view(rule.name);
-            res.pattern_type = rule.prefixed ? 4 : 3;
-            auto& a = res.acls.emplace_back();
-            a.principal = rule.principal;
-            a.host = rule.any_host ? std::string_view("*") : std::string_view(rule.host_text);
-            a.operation = acl_table::kafka_op(rule.op);
-            a.permission_type = rule.allow ? 3 : 2;
+            res.resource_type = a.type;
+            res.resource_name = a.name;
+            res.pattern_type = a.pattern;
+            auto& x = res.acls.emplace_back();
+            x.principal = a.principal;
+            x.host = a.host;
+            x.operation = a.op;
+            x.permission_type = a.perm;
         }
     respond(c, 29, v, corr, resp);
+    return true;
+}
+
+bool stream_run::create_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    // Shard 0 keeps the API's rules, as it keeps the topics.
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::CreateAclsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::CreateAclsResponse resp;
+    std::deque<std::string> why;
+    std::vector<acl_rule> rules = m_acl_api.rules();
+    bool changed = false;
+    for (const auto& cr : q.creations)
+    {
+        auto& out = resp.results.emplace_back();
+        out.error_message_null = true;
+        const auto fail = [&](int16_t e, std::string msg) {
+            out.error_code = e;
+            out.error_message = why.emplace_back(std::move(msg));
+            out.error_message_null = false;
+        };
+        if (m_owner.get_acl().empty())
+        {
+            fail(err::security_disabled, "this stream keeps no ACLs; give it --acl, whose rules the API's join");
+            continue;
+        }
+        if (!may(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster"))
+        {
+            fail(err::cluster_authorization_failed, "creating ACLs needs alter on the cluster");
+            continue;
+        }
+        acl_rule rule;
+        rule.allow = cr.permission_type == 3;
+        rule.principal = std::string(cr.principal);
+        const auto plain = [](std::string_view s) { return !s.empty() && s.find_first_of(" \t\r\n#") == std::string_view::npos; };
+        if ((cr.permission_type != 3 && cr.permission_type != 2) || !acl_table::from_kafka_op(cr.operation, rule.op) ||
+            !acl_table::from_kafka_resource(cr.resource_type, rule.resource) ||
+            (cr.resource_pattern_type != 3 && cr.resource_pattern_type != 4) || !plain(cr.principal) ||
+            rule.principal.find(':') == std::string::npos || !plain(cr.resource_name))
+        {
+            fail(err::invalid_request, "an ACL is ALLOW or DENY of an operation on a topic, group, transactional id, "
+                                       "user or the cluster, LITERAL or PREFIXED, for a principal Type:name; names "
+                                       "without spaces or #");
+            continue;
+        }
+        if (rule.resource == acl_resource::cluster)
+            rule.name = "kafka-cluster";
+        else if (cr.resource_pattern_type == 4)
+        {
+            rule.name = std::string(cr.resource_name);
+            rule.prefixed = true;
+        }
+        else if (cr.resource_name.size() > 1 && cr.resource_name.back() == '*')
+        {
+            fail(err::invalid_request, "a LITERAL name ending in * is read as a prefix here; ask for PREFIXED");
+            continue;
+        }
+        else
+            rule.name = std::string(cr.resource_name);
+        if (cr.host != "*" && !cr.host.empty())
+        {
+            if (!socketley::ip_block::parse(cr.host, rule.host))
+            {
+                fail(err::invalid_request, "the host " + std::string(cr.host) + " is no address or block of them");
+                continue;
+            }
+            rule.any_host = false;
+            rule.host_text = std::string(cr.host);
+        }
+        if (std::find(rules.begin(), rules.end(), rule) != rules.end())
+            continue;
+        rules.push_back(std::move(rule));
+        changed = true;
+    }
+    if (changed)
+    {
+        acl_table next;
+        next.assign(std::move(rules));
+        std::string failed;
+        if (!socketley::replace_file(m_state_dir + "/meta/acl", "# socketley stream ACLs: written by the broker from CreateAcls and DeleteAcls\n" + next.text(),
+                                     socketley::durability::data_and_dir, &failed))
+            for (auto& out : resp.results)
+            {
+                if (out.error_code)
+                    continue;
+                out.error_code = err::kafka_storage_error;
+                out.error_message = why.emplace_back(failed);
+                out.error_message_null = false;
+            }
+        else
+        {
+            load_meta();
+            tell_siblings();
+        }
+    }
+    respond(c, 30, v, corr, resp);
+    return true;
+}
+
+bool stream_run::delete_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::DeleteAclsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DeleteAclsResponse resp;
+    const bool security = !m_owner.get_acl().empty();
+    const bool allowed = security && may(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster");
+    std::vector<acl_rule> keep = m_acl_api.rules();
+    std::vector<bool> gone(keep.size(), false);
+    // The rules matched, the API's first in the order kept, those of the file reported as not removable.
+    std::deque<acl_rule> reported;
+    for (const auto& f : q.filters)
+    {
+        auto& fr = resp.filter_results.emplace_back();
+        fr.error_message_null = true;
+        if (!security)
+        {
+            fr.error_code = err::security_disabled;
+            fr.error_message = "this stream keeps no ACLs";
+            fr.error_message_null = false;
+            continue;
+        }
+        if (!allowed)
+        {
+            fr.error_code = err::cluster_authorization_failed;
+            continue;
+        }
+        const auto matches = [&](const acl_rule& rule) {
+            return filter_matches(kafka_view(rule), f.resource_type_filter, f.resource_name_filter_null,
+                                  f.resource_name_filter, f.pattern_type_filter, f.principal_filter_null,
+                                  f.principal_filter, f.host_filter_null, f.host_filter, f.operation, f.permission_type);
+        };
+        const auto report = [&](const acl_rule& rule, int16_t e) {
+            const kafka_acl a = kafka_view(reported.emplace_back(rule));
+            auto& m = fr.matching_acls.emplace_back();
+            m.error_code = e;
+            m.error_message_null = e == 0;
+            if (e)
+                m.error_message = "the rule is in the --acl file; it is removed there, not by the API";
+            m.resource_type = a.type;
+            m.resource_name = a.name;
+            m.pattern_type = a.pattern;
+            m.principal = a.principal;
+            m.host = a.host;
+            m.operation = a.op;
+            m.permission_type = a.perm;
+        };
+        for (size_t i = 0; i < keep.size(); ++i)
+            if (!gone[i] && matches(keep[i]))
+            {
+                gone[i] = true;
+                report(keep[i], err::none);
+            }
+        for (const auto& rule : m_acl.rules())
+            if (matches(rule))
+                report(rule, err::invalid_request);
+    }
+    if (std::find(gone.begin(), gone.end(), true) != gone.end())
+    {
+        std::vector<acl_rule> left;
+        for (size_t i = 0; i < keep.size(); ++i)
+            if (!gone[i])
+                left.push_back(keep[i]);
+        acl_table next;
+        next.assign(std::move(left));
+        std::string failed;
+        if (!socketley::replace_file(m_state_dir + "/meta/acl", "# socketley stream ACLs: written by the broker from CreateAcls and DeleteAcls\n" + next.text(),
+                                     socketley::durability::data_and_dir, &failed))
+        {
+            for (auto& fr : resp.filter_results)
+                for (auto& m : fr.matching_acls)
+                    if (!m.error_code)
+                    {
+                        m.error_code = err::kafka_storage_error;
+                        m.error_message = "the ACLs could not be written";
+                        m.error_message_null = false;
+                    }
+        }
+        else
+        {
+            load_meta();
+            tell_siblings();
+        }
+    }
+    respond(c, 31, v, corr, resp);
+    return true;
+}
+
+bool stream_run::describe_scram(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::DescribeUserScramCredentialsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::DescribeUserScramCredentialsResponse resp;
+    resp.error_message_null = true;
+    if (!admin_may(*c, acl_op::describe))
+    {
+        resp.error_code = err::cluster_authorization_failed;
+        respond(c, 50, v, corr, resp);
+        return true;
+    }
+    std::deque<std::string> names;
+    const auto credentials = [&](const std::string& user, auto& out) {
+        for (const bool sha512 : {false, true})
+        {
+            const std::string* text = m_users.scram_of(user, sha512);
+            if (!text && !m_users.hash_of(user))
+                text = m_scram.of(user, sha512);
+            socketley::sasl::scram_credential cred;
+            if (text && socketley::sasl::scram_parse(*text, cred))
+                out.credential_infos.push_back({static_cast<int8_t>(sha512 ? 2 : 1), cred.iterations});
+        }
+    };
+    if (q.users_null || q.users.empty())
+    {
+        // Every user the API gave; the --users file's are named only when asked for, as its file says them.
+        for (const auto& [user, e] : m_scram.all())
+        {
+            if (m_users.hash_of(user))
+                continue;
+            auto& res = resp.results.emplace_back();
+            res.user = names.emplace_back(user);
+            res.error_message_null = true;
+            credentials(user, res);
+        }
+    }
+    else
+        for (size_t i = 0; i < q.users.size(); ++i)
+        {
+            auto& res = resp.results.emplace_back();
+            res.user = q.users[i].name;
+            res.error_message_null = true;
+            const std::string user(q.users[i].name);
+            bool twice = false;
+            for (size_t j = 0; j < q.users.size(); ++j)
+                twice = twice || (j != i && q.users[j].name == q.users[i].name);
+            if (twice)
+            {
+                res.error_code = 92;
+                res.error_message = "the user is named twice";
+                res.error_message_null = false;
+                continue;
+            }
+            credentials(user, res);
+            if (res.credential_infos.empty())
+            {
+                res.error_code = 91;
+                res.error_message = "the user has no SCRAM credential";
+                res.error_message_null = false;
+            }
+        }
+    respond(c, 50, v, corr, resp);
+    return true;
+}
+
+bool stream_run::alter_scram(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::AlterUserScramCredentialsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::AlterUserScramCredentialsResponse resp;
+    scram_store next = m_scram;
+    std::deque<std::string> why;
+    // One result a user, its first error the one said.
+    std::map<std::string, size_t> at;
+    const auto result = [&](std::string_view user) -> k::AlterUserScramCredentialsResponse::AlterUserScramCredentialsResult& {
+        auto [it, made] = at.emplace(std::string(user), resp.results.size());
+        if (made)
+        {
+            auto& res = resp.results.emplace_back();
+            res.user = user;
+            res.error_message_null = true;
+        }
+        return resp.results[it->second];
+    };
+    const auto fail = [&](std::string_view user, int16_t e, std::string msg) {
+        auto& res = result(user);
+        if (res.error_code)
+            return;
+        res.error_code = e;
+        res.error_message = why.emplace_back(std::move(msg));
+        res.error_message_null = false;
+    };
+    const bool allowed = admin_may(*c, acl_op::alter);
+    // Every alteration of a user is checked first, and a user's are made all or none, as Kafka makes them.
+    for (const auto& d : q.deletions)
+    {
+        result(d.name);
+        if (!allowed)
+            fail(d.name, err::cluster_authorization_failed, "altering SCRAM credentials needs alter on the cluster");
+        else if (d.mechanism != 1 && d.mechanism != 2)
+            fail(d.name, err::unsupported_sasl_mechanism, "SCRAM-SHA-256 and SCRAM-SHA-512 are served");
+        else if (m_users.hash_of(d.name))
+            fail(d.name, err::invalid_request, "the user is in the --users file; it is changed there");
+        else if (!m_scram.of(d.name, d.mechanism == 2))
+            fail(d.name, 91, "the user has no such SCRAM credential");
+    }
+    for (const auto& u : q.upsertions)
+    {
+        result(u.name);
+        const size_t want = u.mechanism == 2 ? 64 : 32;
+        if (!allowed)
+            fail(u.name, err::cluster_authorization_failed, "altering SCRAM credentials needs alter on the cluster");
+        else if (u.mechanism != 1 && u.mechanism != 2)
+            fail(u.name, err::unsupported_sasl_mechanism, "SCRAM-SHA-256 and SCRAM-SHA-512 are served");
+        else if (u.name.empty() || u.name.size() > 255)
+            fail(u.name, 93, "a user is named, in at most 255 bytes");
+        else if (u.iterations < 4096 || u.iterations > 16384 || u.salt.empty() || u.salted_password.size() != want)
+            fail(u.name, 93, "a credential takes 4096 to 16384 iterations, a salt and the salted password of its hash");
+        else if (m_users.hash_of(u.name))
+            fail(u.name, err::invalid_request, "the user is in the --users file; it is changed there");
+    }
+    bool changed = false;
+    const auto clean = [&](std::string_view user) { return result(user).error_code == err::none; };
+    for (const auto& d : q.deletions)
+        if (clean(d.name))
+            changed = next.erase(std::string(d.name), d.mechanism == 2) || changed;
+    for (const auto& u : q.upsertions)
+        if (clean(u.name))
+        {
+            const auto cred = socketley::sasl::scram_from_salted(
+                u.mechanism == 2 ? socketley::sasl::scram_hash::sha512 : socketley::sasl::scram_hash::sha256,
+                u.salted_password, u.salt, u.iterations);
+            next.set(std::string(u.name), u.mechanism == 2, socketley::sasl::scram_text(cred));
+            changed = true;
+        }
+    if (changed)
+    {
+        std::string failed;
+        if (!socketley::replace_file(m_state_dir + "/meta/scram", next.save(), socketley::durability::data_and_dir, &failed))
+            for (auto& res : resp.results)
+            {
+                if (res.error_code)
+                    continue;
+                res.error_code = err::kafka_storage_error;
+                res.error_message = why.emplace_back(failed);
+                res.error_message_null = false;
+            }
+        else
+        {
+            load_meta();
+            tell_siblings();
+        }
+    }
+    respond(c, 51, v, corr, resp);
     return true;
 }
 
@@ -3165,7 +3569,8 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         return bad_request(c);
     k::SaslHandshakeResponse resp;
     // SCRAM gives no password away and is offered on any port; PLAIN sends it, so only over TLS or from this machine.
-    const bool accounts = !m_owner.get_users().empty();
+    // The --users file's accounts and those AlterUserScramCredentials gave.
+    const bool accounts = !m_owner.get_users().empty() || !m_scram.empty();
     // A bearer token is as good as a password for its hour, so it is taken where PLAIN is.
     const bool tokens = m_idp && (c->loopback || c->ssl);
     if (accounts)
@@ -3279,6 +3684,7 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
         c->session_ends_ms = who.expires > 0 ? who.expires * 1000 : 0;
         // A person's account is asked again every second; a service has none, and its token ends it.
         c->idp_sub = who.service ? std::string() : who.sub;
+        c->idp_admin = !who.service && who.admin;
         c->idp_sid = who.sid;
         c->idp_signed_in_ms = who.issued_ms;
         answer(c, err::none, std::string(), std::string());
@@ -3342,6 +3748,8 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
         }
         socketley::sasl::scram_credential cred;
         const std::string* text = m_users.scram_of(user, c->sasl == 3);
+        if (!text && !m_users.hash_of(user))
+            text = m_scram.of(user, c->sasl == 3);
         // A name nobody has, or one without the field, is given a stand-in, so the answer says nothing of who exists.
         if (!text || !socketley::sasl::scram_parse(*text, cred))
             cred = socketley::sasl::scram_server::stand_in(hash, m_stand_in_secret, user);

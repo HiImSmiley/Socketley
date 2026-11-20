@@ -135,7 +135,7 @@ bool stream_run::start(std::string& why)
     if (!open_partitions(why) || !open_offsets(why))
         return false;
 
-    load_quotas();
+    load_meta();
     if (!m_owner.get_idp().empty())
     {
         m_idp = std::make_unique<socketley::idp::session_verifier>();
@@ -350,7 +350,7 @@ void stream_run::tick()
             load_users(false);
         if (!m_owner.get_acl().empty())
             load_acl(false);
-        load_quotas();
+        load_meta();
         m_meter.sweep(now);
         // A client that has not signed in within ten seconds of connecting is let go, and one whose token expired
         // without signing in again.
@@ -775,6 +775,59 @@ bool stream_run::open_partitions(std::string& why)
     return true;
 }
 
+namespace
+{
+// A file's identity and age, so a reader knows when to read it again.
+std::string file_stamp_of(const std::string& path)
+{
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 ? std::to_string(st.st_ino) + ":" + std::to_string(st.st_mtim.tv_sec) + "." +
+                                                std::to_string(st.st_mtim.tv_nsec) + ":" + std::to_string(st.st_size)
+                                          : std::string("none");
+}
+}   // namespace
+
+void stream_run::load_meta()
+{
+    load_quotas();
+    const auto reread = [&](const std::string& path, std::string& stamp, auto&& apply) {
+        const std::string now = file_stamp_of(path);
+        if (now == stamp)
+            return;
+        stamp = now;
+        std::string text, why;
+        if (now != "none" && !socketley::read_file(path, text))
+            why = "unreadable";
+        else if (apply(text, why))
+            return;
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + path + ": " + why + "; what it held before stays").c_str());
+    };
+    reread(m_state_dir + "/meta/acl", m_acl_api_stamp, [&](const std::string& text, std::string& why) {
+        acl_table fresh;
+        if (!fresh.parse(text, why))
+            return false;
+        m_acl_api = std::move(fresh);
+        std::vector<acl_rule> all = m_acl.rules();
+        all.insert(all.end(), m_acl_api.rules().begin(), m_acl_api.rules().end());
+        m_acl_all.assign(std::move(all));
+        return true;
+    });
+    reread(m_state_dir + "/meta/scram", m_scram_stamp, [&](const std::string& text, std::string& why) {
+        scram_store fresh;
+        if (!fresh.load(text, why))
+            return false;
+        m_scram = std::move(fresh);
+        return true;
+    });
+}
+
+bool stream_run::admin_may(const kconn& c, acl_op op) const
+{
+    if (!m_owner.get_acl().empty())
+        return may(c, op, acl_resource::cluster, "kafka-cluster");
+    return c.loopback || c.idp_admin;
+}
+
 void stream_run::load_quotas()
 {
     const std::string path = m_state_dir + "/meta/quotas";
@@ -824,7 +877,7 @@ void stream_run::mute(kconn& c, int64_t ms)
 
 void stream_run::topics_changed()
 {
-    load_quotas();
+    load_meta();
     std::string why;
     topic_store fresh;
     if (!fresh.load(m_topics.path(), why))
@@ -1129,13 +1182,16 @@ void stream_run::load_acl(bool first)
         return;
     }
     m_acl_stamp = stamp;
+    std::vector<acl_rule> all = m_acl.rules();
+    all.insert(all.end(), m_acl_api.rules().begin(), m_acl_api.rules().end());
+    m_acl_all.assign(std::move(all));
 }
 
 bool stream_run::may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const
 {
     if (m_owner.get_acl().empty())
         return true;
-    return m_acl.allows(c.principal, op, kind, name, reinterpret_cast<const sockaddr*>(&c.peer));
+    return m_acl_all.allows(c.principal, op, kind, name, reinterpret_cast<const sockaddr*>(&c.peer));
 }
 
 void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user)

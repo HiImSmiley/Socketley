@@ -25,6 +25,7 @@
 #include "stream_acl.h"
 #include "stream_groups.h"
 #include "stream_quota.h"
+#include "stream_scram.h"
 #include "stream_topics.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
@@ -140,6 +141,8 @@ struct kconn : socketley::http::server_conn
     int64_t throttle_ms{0};
     int64_t muted_until_ms{0};
     bool muted{false};
+    // Signed in by an idp token of an admin account, which without --acl may do the cluster's administration.
+    bool idp_admin{false};
     // A forwarded request's ticket on the channel, or with `on_done` the shard's own sub-request it answers.
     uint64_t ticket{0};
     std::function<void(bool, std::string_view)> on_done;
@@ -275,6 +278,11 @@ private:
     // No request of the connection is read for `ms` once its answer has gone (KIP-219).
     void mute(kconn& c, int64_t ms);
     void load_quotas();
+    // The ACLs and SCRAM credentials the admin APIs gave, from shard 0's meta files, read again when they changed.
+    void load_meta();
+    // What the cluster's administration asks (quotas, SCRAM): the ACL file's say with --acl, and without it a client on
+    // this machine or an idp admin.
+    bool admin_may(const kconn& c, acl_op op) const;
     // A request that does not decode ends its connection, as Kafka ends one.
     bool bad_request(const std::shared_ptr<kconn>& c);
     void send_frame(const std::shared_ptr<kconn>& c, int16_t api, int16_t version, int32_t correlation,
@@ -321,6 +329,10 @@ private:
     bool describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool alter_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool create_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool delete_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_scram(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool alter_scram(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_authenticate(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool sasl_token(const std::shared_ptr<kconn>& c, std::string_view frame);
@@ -497,6 +509,11 @@ private:
     std::unique_ptr<socketley::idp::session_verifier> m_idp;
     acl_table m_acl;
     std::string m_acl_stamp;
+    // The rules CreateAcls gave, and those with the file's, which a request is checked against.
+    acl_table m_acl_api, m_acl_all;
+    std::string m_acl_api_stamp;
+    scram_store m_scram;
+    std::string m_scram_stamp;
     uint64_t m_acl_denied{0};
     std::string m_users_stamp;
     // A hash no password matches, checked for a name nobody has so it costs what a real one does.

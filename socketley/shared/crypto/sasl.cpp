@@ -102,6 +102,15 @@ scram_credential scram_make(scram_hash h, std::string_view password, std::string
     const std::string salted = crypto::pbkdf2(md, password, salt, iterations, size_of(h));
     if (salted.empty())
         return c;
+    return scram_from_salted(h, salted, salt, iterations);
+}
+
+scram_credential scram_from_salted(scram_hash h, std::string_view salted, std::string_view salt, int iterations)
+{
+    const EVP_MD* md = md_of(h);
+    scram_credential c;
+    c.salt = std::string(salt);
+    c.iterations = iterations;
     c.stored_key = crypto::digest(md, crypto::hmac(md, salted, "Client Key"));
     c.server_key = crypto::hmac(md, salted, "Server Key");
     return c;

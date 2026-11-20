@@ -206,4 +206,53 @@ int8_t acl_table::kafka_resource(acl_resource r)
     return 0;
 }
 
+bool acl_table::from_kafka_op(int8_t code, acl_op& out)
+{
+    for (const acl_op op : {acl_op::all, acl_op::read, acl_op::write, acl_op::create, acl_op::del, acl_op::alter,
+                            acl_op::describe, acl_op::cluster_action, acl_op::describe_configs, acl_op::alter_configs,
+                            acl_op::idempotent_write})
+        if (kafka_op(op) == code)
+        {
+            out = op;
+            return true;
+        }
+    return false;
+}
+
+bool acl_table::from_kafka_resource(int8_t code, acl_resource& out)
+{
+    for (const acl_resource r : {acl_resource::topic, acl_resource::group, acl_resource::cluster,
+                                 acl_resource::transactional_id, acl_resource::delegation_token, acl_resource::user})
+        if (kafka_resource(r) == code)
+        {
+            out = r;
+            return true;
+        }
+    return false;
+}
+
+std::string acl_table::line(const acl_rule& r)
+{
+    static constexpr std::string_view ops[] = {"read", "write", "create", "delete", "alter", "describe", "cluster-action",
+                                               "describe-configs", "alter-configs", "idempotent-write", "all"};
+    static constexpr std::string_view kinds[] = {"topic", "group", "cluster", "transactional-id", "delegation-token", "user"};
+    std::string out = r.allow ? "allow " : "deny ";
+    out.append(r.principal).append(" ").append(ops[static_cast<size_t>(r.op)]).append(" ");
+    if (r.resource == acl_resource::cluster)
+        out += "cluster";
+    else
+        out.append(kinds[static_cast<size_t>(r.resource)]).append(":").append(r.name).append(r.prefixed ? "*" : "");
+    if (!r.any_host)
+        out.append(" ").append(r.host_text);
+    return out;
+}
+
+std::string acl_table::text() const
+{
+    std::string out;
+    for (const auto& r : m_rules)
+        out += line(r) + "\n";
+    return out;
+}
+
 }   // namespace socketley::stream

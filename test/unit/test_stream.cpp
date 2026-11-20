@@ -787,6 +787,30 @@ TEST_CASE("an ACL allows what a rule grants and what it implies, and a deny beat
     CHECK(st::acl_table::kafka_resource(res::group) == 3);
 }
 
+TEST_CASE("the API's ACL rules are written in the file's form and read back the same, and Kafka's numbers map back")
+{
+    st::acl_table a;
+    std::string why;
+    REQUIRE(a.parse("allow User:shop write topic:orders\n"
+                    "deny User:* delete topic:audit 10.0.0.0/8\n"
+                    "allow User:client:svc all topic:svc.*\n"
+                    "allow User:ops describe-configs cluster\n"
+                    "allow User:x read group:*\n",
+                    why));
+    st::acl_table back;
+    REQUIRE(back.parse(a.text(), why));
+    CHECK(back.rules() == a.rules());
+    CHECK(a.text().find("allow User:client:svc all topic:svc.*\n") != std::string::npos);
+    st::acl_op op{};
+    st::acl_resource res{};
+    CHECK(st::acl_table::from_kafka_op(st::acl_table::kafka_op(st::acl_op::idempotent_write), op));
+    CHECK(op == st::acl_op::idempotent_write);
+    CHECK_FALSE(st::acl_table::from_kafka_op(1, op));
+    CHECK(st::acl_table::from_kafka_resource(4, res));
+    CHECK(res == st::acl_resource::cluster);
+    CHECK_FALSE(st::acl_table::from_kafka_resource(1, res));
+}
+
 TEST_CASE("a request may decode no more array elements in all than its budget, whatever bytes it brings")
 {
     // DeleteGroups v0: an array of group names, each two bytes of an empty string.

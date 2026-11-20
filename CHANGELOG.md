@@ -206,6 +206,11 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   seconds; an answer over the bound carries `throttle_time_ms` and the connection is read again only after it
   (KIP-219). `stats` counts `throttled` and `throttle_ms`.
 
+- The ACL and SCRAM admin APIs on a stream: CreateAcls and DeleteAcls keep rules beside the `--acl` file's, in its
+  form (`meta/acl`), DescribeAcls lists both with Kafka's filters, and a file's rule stays; AlterUserScramCredentials
+  and DescribeUserScramCredentials give SCRAM users beside the `--users` file's (`meta/scram`). Without `--acl` the
+  quota and SCRAM APIs are for a client on this machine or an idp admin.
+
 A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
 

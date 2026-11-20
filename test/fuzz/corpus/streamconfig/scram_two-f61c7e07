@@ -1,0 +1,2 @@
+alice scram-sha-256=salt=c2FsdA==,stored_key=c3RvcmVk,server_key=c2VydmVy,iterations=4096
+b%20ob scram-sha-512=salt=c2FsdA==,stored_key=c3RvcmVk,server_key=c2VydmVy,iterations=8192
