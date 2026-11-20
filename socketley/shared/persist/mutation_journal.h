@@ -20,6 +20,7 @@
 
 #include "../loop/blocking_write.h"
 #include "../util/crc.h"
+#include "record_frames.h"
 #include "../util/byte_codec.h"
 
 
@@ -238,11 +239,8 @@ public:
             m_pending.clear();
             return;
         }
-        char head[record_head];
-        socketley::bytes::store32(head,     static_cast<uint32_t>(record.size()));
-        socketley::bytes::store32(head + 4, socketley::crc::crc32(record));
-        m_pending.append(head, record_head);
-        m_pending.append(record.data(), record.size());
+        socketley::persist::append_frame(m_pending, socketley::persist::frame_crc::crc32,
+                                         std::string_view(record.data(), record.size()));
     }
 
     // One write of whatever accumulated and no fsync: the page cache is the
@@ -364,21 +362,13 @@ private:
                      const std::function<void(std::string_view)>* apply,
                      replay_stats& st)
     {
-        size_t p = off;
-        while (data.size() - p >= record_head)
-        {
-            const uint32_t len = socketley::bytes::load32(data.data() + p);
-            const uint32_t crc = socketley::bytes::load32(data.data() + p + 4);
-            if (data.size() - p - record_head < len)
-                break;
-            const std::string_view rec(data.data() + p + record_head, len);
-            if (socketley::crc::crc32(rec) != crc)
-                break;
-            if (apply)
-                (*apply)(rec);
-            ++st.records;
-            p += record_head + len;
-        }
+        const size_t p = socketley::persist::walk_frames(data, off, socketley::persist::frame_crc::crc32, {},
+                                                         [&](std::string_view rec, size_t) {
+                                                             if (apply)
+                                                                 (*apply)(rec);
+                                                             ++st.records;
+                                                             return true;
+                                                         });
         st.dropped_bytes = data.size() - p;
         st.torn          = st.dropped_bytes > 0;
     }

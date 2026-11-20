@@ -65,7 +65,8 @@ public:
 
 private:
     std::string path_of(int64_t day) const;
-    void read_file(const std::string& path, std::vector<std::pair<size_t, size_t>>& recs, std::string& data) const;
+    // The whole records of `path`, and the offset after the last, where a crash may have cut it.
+    size_t read_file(const std::string& path, std::vector<std::pair<size_t, size_t>>& recs, std::string& data) const;
 
     std::string m_dir;
     int64_t m_keep_ms{0};

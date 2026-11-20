@@ -10,6 +10,7 @@
 #include "../../shared/loop/file_io.h"
 #include "../../shared/persist/mutation_journal.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/persist/record_frames.h"
 
 namespace socketley::sync
 {
@@ -18,12 +19,10 @@ namespace
 {
 
 constexpr std::string_view magic = "SKLSYNC2";
-constexpr size_t record_head = 8;
 // No body is near this; a larger length is rubbish, not a record.
 constexpr size_t max_body = 1 + 2 + 65535 + 2 + sync_index::max_path + 8 + 8 + 1 + 255;
 
 void put_u16(std::string& o, uint16_t v) { o.append(reinterpret_cast<const char*>(&v), 2); }
-void put_u32(std::string& o, uint32_t v) { o.append(reinterpret_cast<const char*>(&v), 4); }
 void put_u64(std::string& o, uint64_t v) { o.append(reinterpret_cast<const char*>(&v), 8); }
 
 // Reads `n` bytes at `at` of `s` into `out`, false when the record runs past the end.
@@ -64,9 +63,7 @@ std::string body_of(char kind, std::string_view target, std::string_view path, c
 std::string framed(std::string_view body)
 {
     std::string out;
-    put_u32(out, static_cast<uint32_t>(body.size()));
-    put_u32(out, crc::crc32(body));
-    out.append(body);
+    persist::append_frame(out, persist::frame_crc::crc32, body);
     return out;
 }
 
@@ -192,18 +189,15 @@ bool sync_index::open(std::string path, std::string_view scope, std::string& why
         // A record cut short, or one its checksum disowns, is where the file ends; what came before it still counts.
         const size_t start = at;
         uint32_t len = 0, crc = 0;
-        if (!take(text, at, &len, 4) || !take(text, at, &crc, 4) || len > max_body || at + len > text.size())
-        {
-            at = start;
+        if (text.size() - at < persist::frame_head)
             break;
-        }
-        const std::string_view body(text.data() + at, len);
-        if (crc::crc32(body) != crc)
-        {
-            at = start;
+        persist::frame_header(text.data() + at, len, crc);
+        if (len > max_body || text.size() - at - persist::frame_head < len)
             break;
-        }
-        at += len;
+        const std::string_view body(text.data() + at + persist::frame_head, len);
+        if (persist::frame_sum(persist::frame_crc::crc32, body) != crc)
+            break;
+        at += persist::frame_head + len;
 
         size_t b = 0;
         char kind = 0;

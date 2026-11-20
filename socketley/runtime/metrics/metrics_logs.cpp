@@ -14,6 +14,7 @@
 #include "../../shared/loop/blocking_write.h"
 #include "../../shared/persist/private_dir.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/persist/record_frames.h"
 #include "../../shared/util/crc.h"
 #include "../../shared/util/logging.h"
 
@@ -39,13 +40,6 @@ uint8_t level_code(std::string_view l)
 int64_t day_of(int64_t t)
 {
     return (t >= 0 ? t / a_day : (t - a_day + 1) / a_day) * a_day;
-}
-
-uint32_t get32(const char* p)
-{
-    uint32_t v = 0;
-    std::memcpy(&v, p, 4);
-    return v;
 }
 
 // The files of `dir` as (day, name), ascending.
@@ -104,26 +98,21 @@ bool log_store::open(const std::string& dir, int64_t keep_ms, std::string& why)
     return true;
 }
 
-void log_store::read_file(const std::string& path, std::vector<std::pair<size_t, size_t>>& recs, std::string& data) const
+size_t log_store::read_file(const std::string& path, std::vector<std::pair<size_t, size_t>>& recs, std::string& data) const
 {
     recs.clear();
     if (!socketley::read_file(path, data))
-        return;
-    size_t at = 0;
-    while (at + record_head <= data.size())
-    {
-        const uint32_t len = get32(data.data() + at);
-        const uint32_t crc = get32(data.data() + at + 4);
-        // A record that does not fit or does not check is where a crash cut the file.
-        if (len < 11 || len > max_text + 512 || at + record_head + len > data.size() ||
-            socketley::crc::crc32c(data.data() + at + record_head, static_cast<size_t>(len)) != crc)
-        {
-            ++m_st.torn;
-            break;
-        }
-        recs.emplace_back(at + record_head, len);
-        at += record_head + len;
-    }
+        return 0;
+    // A record that does not fit or does not check is where a crash cut the file.
+    const size_t end = socketley::persist::walk_frames(data, 0, socketley::persist::frame_crc::crc32c,
+                                                       {11, static_cast<uint32_t>(max_text + 512)},
+                                                       [&](std::string_view rec, size_t at) {
+                                                           recs.emplace_back(at, rec.size());
+                                                           return true;
+                                                       });
+    if (end < data.size())
+        ++m_st.torn;
+    return end;
 }
 
 void log_store::append(int64_t t, std::string_view level, std::string_view runtime, std::string_view text)
@@ -150,14 +139,14 @@ void log_store::append(int64_t t, std::string_view level, std::string_view runti
     const size_t at = m_buf.size();
     m_buf.resize(at + record_head + 11);
     char* p = m_buf.data() + at;
-    std::memcpy(p, &len, 4);
+    socketley::bytes::store32(p, len);
     std::memcpy(p + record_head, &t, 8);
     p[record_head + 8] = static_cast<char>(level_code(level));
     std::memcpy(p + record_head + 9, &rl, 2);
     m_buf += runtime;
     m_buf += text;
     const uint32_t crc = socketley::crc::crc32c(m_buf.data() + at + record_head, static_cast<size_t>(len));
-    std::memcpy(m_buf.data() + at + 4, &crc, 4);
+    socketley::bytes::store32(m_buf.data() + at + 4, crc);
     m_last_t = std::max(m_last_t, t);
     ++m_st.lines;
 }

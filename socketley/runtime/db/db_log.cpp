@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "../../shared/loop/blocking_write.h"
+#include "../../shared/persist/record_frames.h"
 #include "../../shared/persist/mutation_journal.h"
 
 namespace socketley::db
@@ -119,8 +120,8 @@ bool seglog::scan_file(const std::string& path, const visitor& each, bool cut_to
             }
         }
         const char* h = buf.data() + (at - base);
-        const uint32_t len = socketley::bytes::load32(h);
-        const uint32_t crc = socketley::bytes::load32(h + 4);
+        uint32_t len = 0, crc = 0;
+        persist::frame_header(h, len, crc);
         // No record is empty, so a length of 0 is the room past the last one.
         if (len == 0 || len > max_record || at + record_head + len > size)
             break;
@@ -137,7 +138,7 @@ bool seglog::scan_file(const std::string& path, const visitor& each, bool cut_to
             }
         }
         const std::string_view payload(buf.data() + (at - base) + record_head, len);
-        if (crc::crc32(payload) != crc)
+        if (persist::frame_sum(persist::frame_crc::crc32, payload) != crc)
             break;
         if (!each(0, at + record_head, payload))
         {
@@ -283,12 +284,8 @@ void seglog::close()
 
 location seglog::append(std::string_view payload)
 {
-    char head[record_head];
-    socketley::bytes::store32(head, static_cast<uint32_t>(payload.size()));
-    socketley::bytes::store32(head + 4, crc::crc32(payload));
-    m_pending.append(head, record_head);
-    const uint64_t off = m_written + m_pending.size();
-    m_pending.append(payload);
+    const uint64_t off = m_written + m_pending.size() + record_head;
+    persist::append_frame(m_pending, persist::frame_crc::crc32, payload);
     m_segs[m_active].size = m_written + m_pending.size();
     return location{m_active, off, static_cast<uint32_t>(payload.size())};
 }
@@ -718,8 +715,8 @@ uint64_t seglog::read_records(uint32_t seg, uint64_t off,
             }
         }
         const char* h = buf.data() + (off - base);
-        const uint32_t len = socketley::bytes::load32(h);
-        const uint32_t crc = socketley::bytes::load32(h + 4);
+        uint32_t len = 0, crc = 0;
+        persist::frame_header(h, len, crc);
         if (len == 0 || len > max_record || off + record_head + len > size)
             break;
         if (off + record_head + len > base + buf.size())
@@ -732,7 +729,7 @@ uint64_t seglog::read_records(uint32_t seg, uint64_t off,
                 break;
         }
         const std::string_view payload(buf.data() + (off - base) + record_head, len);
-        if (crc::crc32(payload) != crc || !each(off + record_head, payload))
+        if (persist::frame_sum(persist::frame_crc::crc32, payload) != crc || !each(off + record_head, payload))
             break;
         off += record_head + len;
     }
@@ -770,12 +767,8 @@ bool seglog::write_file(const std::string& path, const std::vector<std::string>&
     offs.reserve(payloads.size());
     for (const auto& p : payloads)
     {
-        char head[record_head];
-        socketley::bytes::store32(head, static_cast<uint32_t>(p.size()));
-        socketley::bytes::store32(head + 4, crc::crc32(p));
-        buf.append(head, record_head);
-        offs.push_back(at + buf.size());
-        buf.append(p);
+        offs.push_back(at + buf.size() + record_head);
+        persist::append_frame(buf, persist::frame_crc::crc32, p);
         if (buf.size() >= (1u << 20))
         {
             ok = ok && write_all(fd, buf.data(), buf.size());
