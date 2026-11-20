@@ -63,10 +63,9 @@ inline uint32_t crc32_register(uint32_t reg, const void* p, size_t n)
 }
 
 // `crc` is the result over the bytes before these, 0 to begin.
-inline uint32_t crc32(const void* p, size_t n, uint32_t crc = 0)
-{
-    return ~crc32_register(~crc, p, n);
-}
+// CRC-32 as zlib and gzip have it; `crc` is the result over the bytes before these, 0 to begin. Folded with PCLMUL
+// where the CPU has it, by table otherwise.
+uint32_t crc32(const void* p, size_t n, uint32_t crc = 0);
 
 inline uint32_t crc32(std::string_view s, uint32_t crc = 0)
 {
@@ -80,5 +79,14 @@ inline uint32_t crc32c(std::string_view s, uint32_t crc = 0)
 {
     return crc32c(s.data(), s.size(), crc);
 }
+
+// CRC-64/NVME, as S3's x-amz-checksum-crc64nvme has it, folded like crc32.
+uint64_t crc64nvme(const void* p, size_t n, uint64_t crc = 0);
+
+// The CRC of A then B from the CRC of A, that of B and B's length, as zlib's crc32_combine; parts checked apart,
+// a whole object's checksum from its parts', a batch's from its pieces'.
+uint32_t crc32_combine(uint32_t a, uint32_t b, uint64_t len_b);
+uint32_t crc32c_combine(uint32_t a, uint32_t b, uint64_t len_b);
+uint64_t crc64nvme_combine(uint64_t a, uint64_t b, uint64_t len_b);
 
 } // namespace socketley::crc

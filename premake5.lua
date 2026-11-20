@@ -1879,7 +1879,7 @@ project "fuzz_db"
     includedirs { "socketley", "test/fuzz" }
     links { "crypto" }
 
-    files {
+    files { "socketley/shared/util/crc.cpp",
         "test/fuzz/fuzz_db.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
@@ -3380,7 +3380,7 @@ project "test_sync_index"
     -- The index syncs through the loop's file_io, which the ring cases drive themselves.
     links { "dl", "uring:static" }
 
-    files { "test/unit/test_sync_index.cpp", "socketley/runtime/sync/sync_index.cpp",
+    files { "socketley/shared/util/crc.cpp", "test/unit/test_sync_index.cpp", "socketley/runtime/sync/sync_index.cpp",
             "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp",
             "socketley/shared/loop/file_io.cpp" }
 
@@ -3415,7 +3415,7 @@ project "test_mutation_journal"
 
     links { "dl" }
 
-    files { "test/unit/test_mutation_journal.cpp" }
+    files { "socketley/shared/util/crc.cpp", "test/unit/test_mutation_journal.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -3911,7 +3911,7 @@ project "test_idp"
     -- The account store syncs through the loop's file_io, which the test never opens a ring for.
     links { "crypto", "dl", "uring:static" }
 
-    files { "test/unit/test_idp.cpp", "socketley/runtime/idp/idp_logic.cpp", "socketley/runtime/idp/idp_accounts.cpp",
+    files { "socketley/shared/util/crc.cpp", "test/unit/test_idp.cpp", "socketley/runtime/idp/idp_logic.cpp", "socketley/runtime/idp/idp_accounts.cpp",
             "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp",
             "socketley/runtime/idp/idp_shard.cpp", "socketley/runtime/idp/idp_ssh_certs.cpp", "socketley/shared/crypto/jws.cpp",
             "socketley/shared/crypto/key_file.cpp", "socketley/shared/crypto/ssh_cert.cpp", "socketley/shared/crypto/ed25519.cpp",
@@ -4117,7 +4117,7 @@ project "test_mail"
         "socketley"
     }
 
-    files { "test/unit/test_mail.cpp", "socketley/runtime/mail/smtp_session.cpp", "socketley/runtime/mail/mail_compose.cpp",
+    files { "socketley/shared/util/crc.cpp", "test/unit/test_mail.cpp", "socketley/runtime/mail/smtp_session.cpp", "socketley/runtime/mail/mail_compose.cpp",
             "socketley/runtime/mail/mail_dkim.cpp", "socketley/runtime/mail/mail_aliases.cpp",
             "socketley/runtime/mail/mail_verify.cpp", "socketley/runtime/mail/mail_arc.cpp",
             "socketley/shared/dns/wire.cpp", "socketley/runtime/mail/mail_mime.cpp",
@@ -4161,7 +4161,7 @@ project "test_db"
 
     links { "crypto", "dl" }
 
-    files { "test/unit/test_db.cpp", "socketley/runtime/db/db_doc.cpp", "socketley/runtime/db/db_schema.cpp",
+    files { "socketley/shared/util/crc.cpp", "test/unit/test_db.cpp", "socketley/runtime/db/db_doc.cpp", "socketley/runtime/db/db_schema.cpp",
             "socketley/runtime/db/db_store.cpp", "socketley/runtime/db/db_log.cpp", "socketley/runtime/db/db_shard.cpp",
             "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp" }
 
