@@ -31,6 +31,7 @@ void completion(endpoint&, io_request*, int) {}
 void flush(endpoint&) {}
 void stop(endpoint&) {}
 size_t open_conns(const endpoint&) { return 0; }
+counters counted(const endpoint&) { return {}; }
 void endpoint_free::operator()(endpoint*) const {}
 endpoint_ptr open_client(const options&, app&, event_loop&, std::string&) { return {}; }
 std::shared_ptr<conn> dial(endpoint&, const sockaddr_storage&, socklen_t, const std::string&, std::string&) { return {}; }
