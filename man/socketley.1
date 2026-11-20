@@ -21192,6 +21192,61 @@ token as Bearer or the idp's session cookie, or nothing with
 and the ACL file decides what each may do; a stream a person opened ends with
 their sign-in.
 .TP
+.BI "\-\-routes " file
+Where a topic's records go besides their consumers, absolute, a rule a line:
+.RS
+.PP
+.nf
+# topic    target                              options
+orders     https://erp.example.com/hook        secret=whsec_...
+orders     db://shop/orders/%k
+sensors.*  cache://live/stream/%t              from=earliest
+alerts     mqtt://broker/alerts/%k
+audit      stream://archive/audit
+chat       server://chat                       attempts=3
+.fi
+.PP
+A topic is a name, a prefix ending in
+.BR * ,
+or
+.B *
+for every topic but the broker's own;
+.BR %k ,
+.B %t
+and
+.B %p
+are the record's key, topic and partition. A webhook is sent a record a POST as
+JSON (its value and key as JSON, text or base64, its headers), signed as Standard
+Webhooks with
+.BR secret= ;
+a db rule writes the value when it is a JSON object, else the record; a stream
+rule carries the key and headers. Each rule reads each partition the shard
+leads one record at a time, from its end, or its start with
+.BR from=earliest ,
+so a partition's order holds, and where it stands is kept in
+.B <state>/stream/<name>/meta/routes\-<shard>
+over a restart: a record may come twice after a crash, never not at all. A
+record not taken is tried again after 0.25 s doubling to 8 s; after
+.B attempts=
+tries (10), or at once when the target refuses it for good, it goes to
+.IB topic .dlq
+(made on first use) with the headers
+.BR socketley\-dlq\-reason ,
+.BR socketley\-origin ,
+.B socketley\-attempts
+and
+.BR socketley\-route ,
+and the rule goes on. A record that has passed eight stream or mqtt rules is a
+loop and goes to the dead letters too. A file that does not read stops the
+start; one changed while the runtime runs is read again within a second.
+.B stats
+counts
+.BR route_delivered ,
+.B route_retried
+and
+.BR route_dead_letters .
+.RE
+.TP
 .BI "\-\-origins " list
 The pages of other sites that may call
 .B \-\-web

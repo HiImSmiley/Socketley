@@ -136,6 +136,8 @@ bool stream_run::start(std::string& why)
         return false;
 
     load_meta();
+    if (!load_routes(true, &why))
+        return false;
     if (!m_owner.get_idp().empty())
     {
         m_idp = std::make_unique<socketley::idp::session_verifier>();
@@ -231,6 +233,10 @@ void stream_run::stop()
         return;
     m_stopped = true;
     *m_alive = false;
+    if (m_routes_dirty)
+        save_route_cursors();
+    m_route_peers.clear();
+    m_resolver.retire(m_loop);
     m_pool.retire(m_loop);
     m_cleaner.retire(m_loop);
     m_ring.room_runner = nullptr;
@@ -350,6 +356,7 @@ void stream_run::tick()
     m_groups.tick(now);
     if (m_web)
         m_web->tick(now);
+    pump_routes(now);
     expire_consumes(now);
     std::erase_if(m_parked, [](const std::shared_ptr<fetch_wait>& w) { return w->done; });
     for (auto& [name, parts] : m_parts)
@@ -368,6 +375,7 @@ void stream_run::tick()
             load_acl(false);
         load_meta();
         m_meter.sweep(now);
+        load_routes(false);
         // A client that has not signed in within ten seconds of connecting is let go, and one whose token expired
         // without signing in again.
         std::vector<std::shared_ptr<socketley::http::server_conn>> late;
@@ -1481,6 +1489,19 @@ void stream_run::on_request_reply(uint64_t cookie, request_status st, std::strin
             took_spans(g, s, st == request_status::ok ? reply : std::string_view());
         return;
     }
+    if (auto a = m_route_asks.find(cookie); a != m_route_asks.end())
+    {
+        const route_ask ask = a->second;
+        m_route_asks.erase(a);
+        std::string why;
+        const auto v = st != request_status::ok ? socketley::reply_verdict::retry
+                       : ask.rule < m_routes.size() ? socketley::judge_reply(m_routes[ask.rule].target.kind, reply, why)
+                                                    : socketley::reply_verdict::refused;
+        if (st != request_status::ok)
+            why = "the runtime did not answer";
+        route_done(ask.rule, ask.topic, ask.part, ask.offset, v, why);
+        return;
+    }
     auto it = m_subs.find(cookie);
     if (it == m_subs.end())
         return;
@@ -1972,6 +1993,17 @@ std::string stream_run::stats() const
         st::put(out, "relayed_requests", m_c.relayed_requests);
         st::put(out, "relayed_bytes", m_c.relayed_bytes);
     }
+    uint64_t delivered = 0, retried = 0, dead = 0;
+    for (const auto& n : m_route_counts)
+    {
+        delivered += n.delivered;
+        retried += n.retried;
+        dead += n.dead;
+    }
+    st::put(out, "routes", m_routes.size());
+    st::put(out, "route_delivered", delivered);
+    st::put(out, "route_retried", retried);
+    st::put(out, "route_dead_letters", dead);
     st::put(out, "throttled", m_c.throttled);
     st::put(out, "throttle_ms", m_c.throttle_ms);
     st::put(out, "copied_bytes", m_c.copied_bytes);

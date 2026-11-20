@@ -1,0 +1,384 @@
+// A stream's --routes: each rule reads the partitions this shard leads, one record a partition at a time, and hands it
+// to its target, keeping where it stands over a restart and writing a record it cannot deliver to <topic>.dlq.
+#include "stream_run.h"
+
+#include <charconv>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "stream_instance.h"
+#include "../../shared/crypto/mac.h"
+#include "../../shared/ipc/route_relay.h"
+#include "../../shared/ipc/stream_command.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
+#include "../../shared/persist/segment_log_batch.h"
+#include "../../shared/persist/segment_log_codec.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/util/base64.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::stream
+{
+
+namespace
+{
+std::string escape_tab(std::string_view s)
+{
+    std::string out;
+    for (const char ch : s)
+        out += ch == '\t' ? ' ' : ch == '\n' ? ' ' : ch;
+    return out;
+}
+}   // namespace
+
+bool stream_run::load_routes(bool first, std::string* refusal)
+{
+    const std::string path(m_owner.get_routes());
+    if (path.empty())
+        return true;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+    {
+        if (refusal)
+            *refusal = "--routes " + path + " could not be read";
+        return !first;
+    }
+    const std::string stamp = std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+                              std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+    if (stamp == m_routes_stamp)
+        return true;
+    std::string text, why;
+    std::vector<stream_route> fresh;
+    if (!socketley::read_file(path, text) || !parse_routes(text, fresh, why))
+    {
+        if (refusal)
+            *refusal = "--routes " + path + ": " + (why.empty() ? std::string("unreadable") : why);
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": --routes " + path + ": " +
+                  (why.empty() ? std::string("unreadable") : why) + "; the rules it had are kept").c_str());
+        if (!first)
+            m_routes_stamp = stamp;
+        return false;
+    }
+    m_routes_stamp = stamp;
+    // Where each rule stood, by its text, so an edit that keeps a rule keeps its place.
+    std::map<std::tuple<std::string, std::string, int32_t>, int64_t> kept;
+    for (const auto& [k, c] : m_route_cursors)
+        if (std::get<0>(k) < m_routes.size() && c.next >= 0)
+            kept[{m_routes[std::get<0>(k)].text, std::get<1>(k), std::get<2>(k)}] = c.next;
+    if (first)
+    {
+        std::string saved;
+        if (socketley::read_file(m_state_dir + "/meta/routes-" + std::to_string(m_shard), saved))
+            for (std::string_view rest = saved; !rest.empty();)
+            {
+                const size_t nl = rest.find('\n');
+                const std::string_view line = rest.substr(0, nl);
+                rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+                const size_t a = line.find('\t'), b = a == std::string_view::npos ? a : line.find('\t', a + 1),
+                             c = b == std::string_view::npos ? b : line.find('\t', b + 1);
+                if (c == std::string_view::npos)
+                    continue;
+                int32_t part = 0;
+                int64_t next = -1;
+                std::from_chars(line.data() + b + 1, line.data() + c, part);
+                std::from_chars(line.data() + c + 1, line.data() + line.size(), next);
+                kept[{std::string(line.substr(0, a)), std::string(line.substr(a + 1, b - a - 1)), part}] = next;
+            }
+    }
+    m_routes = std::move(fresh);
+    m_route_cursors.clear();
+    m_route_counts.assign(m_routes.size(), {});
+    m_route_peers.clear();
+    m_route_peers.resize(m_routes.size());
+    for (const auto& [k, next] : kept)
+        for (size_t i = 0; i < m_routes.size(); ++i)
+            if (escape_tab(m_routes[i].text) == escape_tab(std::get<0>(k)))
+                m_route_cursors[{i, std::get<1>(k), std::get<2>(k)}].next = next;
+    for (size_t i = 0; i < m_routes.size(); ++i)
+        if (m_routes[i].target.kind == socketley::target_kind::webhook)
+        {
+            if (!m_resolver.enabled() && !m_resolver.attach(m_io))
+                m_resolver.stop();
+            m_route_peers[i] = std::make_unique<socketley::http_peer>(
+                m_loop, m_io, m_resolver, m_routes[i].target.http, std::string{},
+                "stream " + std::string(m_owner.get_name()) + ": the webhook of " + m_routes[i].text);
+            m_route_peers[i]->prime();
+        }
+    m_routes_dirty = true;
+    return true;
+}
+
+bool stream_run::route_read(partition& p, int64_t from, route_record& out)
+{
+    seglog::span s;
+    if (p.log->read(from, 1u << 20, s) != seglog::read_status::ok || s.len == 0)
+        return false;
+    std::string buf(s.len, '\0');
+    if (::pread(s.fd, buf.data(), s.len, static_cast<off_t>(s.pos)) != static_cast<ssize_t>(s.len))
+        return false;
+    std::string opened;
+    size_t at = 0;
+    while (at + seglog::batch_prefix <= buf.size())
+    {
+        seglog::batch_view b;
+        const char* bad = nullptr;
+        if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad))
+            return false;
+        bool found = false;
+        const char* bad_open = nullptr;
+        seglog::for_each_record_opened(buf.data() + at, b, opened, [&](const seglog::record_view& rec) {
+            if (found || rec.offset < from)
+                return;
+            found = true;
+            out.topic = p.topic;
+            out.partition = p.index;
+            out.offset = rec.offset;
+            out.timestamp = rec.timestamp;
+            out.key_null = rec.key_null;
+            out.key = std::string(rec.key);
+            out.value = std::string(rec.value);
+            out.headers.clear();
+            for (const auto& h : rec.headers)
+                out.headers.emplace_back(std::string(h.key), std::string(h.value));
+        }, bad_open);
+        if (found)
+            return true;
+        at += b.size();
+    }
+    return false;
+}
+
+void stream_run::pump_routes(int64_t now_ms)
+{
+    if (m_routes.empty() || m_stopped)
+        return;
+    for (size_t i = 0; i < m_routes.size(); ++i)
+        for (auto& [name, parts] : m_parts)
+        {
+            if (!m_routes[i].matches(name) || name.ends_with(".dlq"))
+                continue;
+            for (auto& pp : parts)
+            {
+                if (!pp || !pp->log)
+                    continue;
+                partition& p = *pp;
+                route_cursor& c = m_route_cursors[{i, name, p.index}];
+                if (c.next < 0)
+                {
+                    // A partition the rule has not read: from its end, or its start with from=earliest.
+                    c.next = m_routes[i].from_earliest ? p.log->start() : p.log->high_watermark();
+                    m_routes_dirty = true;
+                }
+                if (c.busy || now_ms < c.retry_at_ms || c.next >= p.log->high_watermark())
+                    continue;
+                c.next = std::max(c.next, p.log->start());
+                route_record rec;
+                if (!route_read(p, c.next, rec))
+                    continue;
+                if (c.to_dlq)
+                {
+                    c.busy = true;
+                    route_dead(i, name, p.index, std::move(rec), c.why);
+                    continue;
+                }
+                route_send(i, p, c, std::move(rec));
+            }
+        }
+    if (m_routes_dirty && now_ms - m_routes_saved_ms >= 1000)
+        save_route_cursors();
+}
+
+void stream_run::route_send(size_t i, partition& p, route_cursor& c, route_record rec)
+{
+    const stream_route& r = m_routes[i];
+    const auto kind = r.target.kind;
+    // A record that has gone round eight stream or mqtt rules is a loop, and goes no further.
+    if (kind == socketley::target_kind::stream || kind == socketley::target_kind::mqtt)
+        for (const auto& [k, v] : rec.headers)
+        {
+            int hops = 0;
+            if (k == hops_header && std::from_chars(v.data(), v.data() + v.size(), hops).ec == std::errc() &&
+                hops >= route_max_hops)
+            {
+                c.busy = true;
+                route_dead(i, p.topic, p.index, std::move(rec), "it has passed " + std::to_string(hops) + " rules, a loop");
+                return;
+            }
+        }
+    c.busy = true;
+    const std::string topic = p.topic;
+    const int32_t part = p.index;
+    const int64_t offset = rec.offset;
+    std::string body = route_request(r, rec);
+    if (kind == socketley::target_kind::webhook)
+    {
+        socketley::http_peer* peer = m_route_peers[i].get();
+        if (!peer || peer->busy())
+        {
+            c.busy = false;
+            return;
+        }
+        const socketley::http_target& t = peer->target();
+        socketley::http_request rq;
+        std::string signature;
+        if (!r.secret.empty())
+        {
+            // Standard Webhooks: the id names the record, the time is now, both signed with the body.
+            std::string key;
+            socketley::base64::decode(std::string_view(r.secret).substr(6), key);
+            const std::string id = topic + "-" + std::to_string(part) + "-" + std::to_string(offset);
+            const std::string ts = std::to_string(socketley::wall::now_sec());
+            signature = "webhook-id: " + id + "\r\nwebhook-timestamp: " + ts + "\r\nwebhook-signature: v1," +
+                        socketley::base64::encode(socketley::crypto::hmac_sha256(key, id + "." + ts + "." + body)) + "\r\n";
+        }
+        rq.head = "POST " + (t.path.empty() ? std::string("/") : t.path) + " HTTP/1.1\r\nHost: " + t.authority() +
+                  "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" + signature +
+                  "Connection: keep-alive\r\nUser-Agent: socketley-stream\r\n\r\n";
+        rq.body = std::move(body);
+        peer->exchange(std::move(rq), [this, alive = m_alive, i, topic, part, offset](socketley::http_answer a) {
+            if (!*alive)
+                return;
+            socketley::reply_verdict v = socketley::reply_verdict::delivered;
+            std::string why;
+            if (!a.failure.empty() || a.status == 0)
+            {
+                v = socketley::reply_verdict::retry;
+                why = a.failure.empty() ? "no answer" : a.failure;
+            }
+            else if (a.status >= 300)
+            {
+                why = "the webhook answered " + std::to_string(a.status);
+                v = a.status >= 500 || a.status == 408 || a.status == 429 ? socketley::reply_verdict::retry
+                                                                           : socketley::reply_verdict::refused;
+            }
+            later([this, i, topic, part, offset, v, why] { route_done(i, topic, part, offset, v, why); });
+        });
+        return;
+    }
+    auto* mgr = m_owner.get_runtime_manager();
+    if (kind == socketley::target_kind::server)
+    {
+        const bool sent = mgr && route_relay::broadcast(mgr, r.target.runtime, m_owner.get_name(), body);
+        later([this, i, topic, part, offset, sent, rt = r.target.runtime] {
+            route_done(i, topic, part, offset, sent ? socketley::reply_verdict::delivered : socketley::reply_verdict::retry,
+                       sent ? std::string() : "no server called " + rt + " is running");
+        });
+        return;
+    }
+    const uint64_t cookie = m_next_cookie++;
+    if (!mgr || !mgr->requests().post(this, cookie, r.target.runtime, std::move(body), request_class::background))
+    {
+        later([this, i, topic, part, offset, rt = r.target.runtime] {
+            route_done(i, topic, part, offset, socketley::reply_verdict::retry, rt + " could not be asked");
+        });
+        return;
+    }
+    m_route_asks.emplace(cookie, route_ask{i, topic, part, offset});
+}
+
+void stream_run::route_done(size_t i, const std::string& topic, int32_t part, int64_t offset,
+                            socketley::reply_verdict v, std::string why)
+{
+    if (i >= m_routes.size())
+        return;
+    auto it = m_route_cursors.find({i, topic, part});
+    if (it == m_route_cursors.end())
+        return;
+    route_cursor& c = it->second;
+    c.busy = false;
+    route_count& n = m_route_counts[i];
+    if (v == socketley::reply_verdict::delivered)
+    {
+        c.next = offset + 1;
+        c.tries = 0;
+        c.pause.reset();
+        ++n.delivered;
+        m_routes_dirty = true;
+        later([this] { pump_routes(wall::now_ms_coarse()); });
+        return;
+    }
+    n.last_error = why;
+    ++c.tries;
+    // Refused for good, or out of tries: the record goes to the dead letters, and the rule goes on.
+    if (v == socketley::reply_verdict::refused || c.tries >= m_routes[i].attempts)
+    {
+        c.to_dlq = true;
+        c.why = why + " (after " + std::to_string(c.tries) + (c.tries == 1 ? " try)" : " tries)");
+        later([this] { pump_routes(wall::now_ms_coarse()); });
+        return;
+    }
+    ++n.retried;
+    c.retry_at_ms = wall::now_ms_coarse() + c.pause.next();
+}
+
+void stream_run::route_dead(size_t i, const std::string& topic, int32_t part, route_record rec, std::string why)
+{
+    const std::string dlq = topic + ".dlq";
+    std::string lines;
+    for (const auto& [k, v] : rec.headers)
+        if (k.find_first_of("=\n") == std::string::npos && v.find('\n') == std::string::npos)
+            lines += k + "=" + v + "\n";
+    const auto c = m_route_cursors.find({i, topic, part});
+    lines += "socketley-dlq-reason=" + escape_tab(why) + "\n";
+    lines += "socketley-origin=" + topic + "/" + std::to_string(part) + "/" + std::to_string(rec.offset) + "\n";
+    lines += "socketley-attempts=" + std::to_string(c == m_route_cursors.end() ? 0 : c->second.tries) + "\n";
+    lines += "socketley-route=" + escape_tab(m_routes[i].text) + "\n";
+    const int64_t offset = rec.offset;
+    std::string record = publish_request(dlq, rec.key, rec.key_null, rec.value, lines);
+    const auto written = [this, i, topic, part, offset](bool ok, std::string_view reply) {
+        auto it = m_route_cursors.find({i, topic, part});
+        if (it == m_route_cursors.end())
+            return;
+        route_cursor& cc = it->second;
+        cc.busy = false;
+        if (!ok || reply.starts_with("error: "))
+        {
+            if (i < m_route_counts.size())
+                m_route_counts[i].last_error = "the dead letter could not be written: " + std::string(reply);
+            cc.retry_at_ms = wall::now_ms_coarse() + cc.pause.next();
+            return;
+        }
+        cc.next = offset + 1;
+        cc.tries = 0;
+        cc.to_dlq = false;
+        cc.pause.reset();
+        if (i < m_route_counts.size())
+            ++m_route_counts[i].dead;
+        m_routes_dirty = true;
+        later([this] { pump_routes(wall::now_ms_coarse()); });
+    };
+    // The dead-letter topic is made on first use, one partition, by shard 0; then the record goes to it.
+    if (m_topics.find(dlq))
+    {
+        ask(m_shard, std::move(record), written);
+        return;
+    }
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::topic_create));
+    w.bytes(dlq);
+    w.u32(1);
+    w.bytes(std::string());
+    ask(0, w.take(), [this, record = std::move(record), written](bool, std::string_view) mutable {
+        topics_changed();
+        ask(m_shard, std::move(record), written);
+    });
+}
+
+void stream_run::save_route_cursors()
+{
+    std::string out;
+    for (const auto& [k, c] : m_route_cursors)
+        if (std::get<0>(k) < m_routes.size() && c.next >= 0)
+            out += escape_tab(m_routes[std::get<0>(k)].text) + "\t" + std::get<1>(k) + "\t" + std::to_string(std::get<2>(k)) +
+                   "\t" + std::to_string(c.next) + "\n";
+    std::string why;
+    if (socketley::replace_file(m_state_dir + "/meta/routes-" + std::to_string(m_shard), out, socketley::durability::data, &why))
+    {
+        m_routes_dirty = false;
+        m_routes_saved_ms = wall::now_ms_coarse();
+    }
+}
+
+}   // namespace socketley::stream

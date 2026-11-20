@@ -39,6 +39,8 @@ std::string stream_instance::config_refusal() const
                "whose tokens are taken\n";
     if (m_idp.empty() && !m_idp_audience.empty())
         return "stream: --idp-audience names whose tokens an --idp gives; give --idp as well\n";
+    if (!m_routes.empty() && m_routes.front() != '/')
+        return "stream: --routes requires the absolute path of a file of topic rules, `filter -> target` a line\n";
     if (!m_acl.empty() && m_acl.front() != '/')
         return "stream: --acl requires the absolute path of a file of allow and deny rules\n";
     if (!m_users.empty() && m_users.front() != '/')

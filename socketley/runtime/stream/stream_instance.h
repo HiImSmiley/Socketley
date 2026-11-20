@@ -33,6 +33,9 @@ public:
     // Who may do what to which topic, group or the cluster, a rule a line (--acl).
     void set_acl(std::string_view path) { m_acl = std::string(path); }
     std::string_view get_acl() const { return m_acl; }
+    // Where a topic's records go besides their consumers, a rule a line (--routes).
+    void set_routes(std::string_view path) { m_routes = std::string(path); }
+    std::string_view get_routes() const { return m_routes; }
     // The idp runtime whose access tokens sign clients in by OAUTHBEARER, and the clients whose tokens are taken.
     void set_idp(std::string_view n) { m_idp = std::string(n); }
     std::string_view get_idp() const { return m_idp; }
@@ -95,6 +98,7 @@ private:
     bool m_anonymous{false};
     std::string m_users;
     std::string m_acl;
+    std::string m_routes;
     std::string m_idp;
     std::string m_idp_audience;
     uint16_t m_web{0};

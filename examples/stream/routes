@@ -1,0 +1,7 @@
+# /etc/socketley/stream.routes: where a topic's records go besides their consumers (socketley create stream ... --routes).
+# topic        target                                   options
+orders         https://erp.example.com/hooks/orders     secret=whsec_c2lnbmluZy1rZXk=   attempts=20
+orders         db://shop/orders/%k
+payments       stream://archive/payments
+sensors.*      cache://live/stream/%t                   from=earliest
+alerts         mqtt://broker/alerts/%k

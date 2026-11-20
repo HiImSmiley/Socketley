@@ -1092,6 +1092,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --idp idp --idp-audience clients (OAUTHBEARER)          ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --web port (REST Proxy, /~sse/topic, /~in/topic),       ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --origins list (pages that may call --web)              ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --routes file (records to cache, db, mqtt, stream, a    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        webhook; <topic>.dlq for what cannot be delivered)      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Verbs: topics, topic create|show|delete, produce, consume,     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        groups, group show                                      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Groups: classic and KIP-848 (group.protocol=consumer), the     ${CYAN}│${NC}"

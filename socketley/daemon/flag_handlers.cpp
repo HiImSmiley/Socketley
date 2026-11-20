@@ -2389,6 +2389,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             }
             sm->set_acl(pa.args[++i]);
             return 0;
+        // Where a topic's records go besides their consumers, the rule grammar mqtt's --routes has.
+        case fnv1a("--routes"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--routes requires the absolute path of a file of topic rules, `filter -> target` a line\n";
+                return 1;
+            }
+            sm->set_routes(pa.args[++i]);
+            return 0;
         // Where the logs are kept, as storage keeps its buckets under --dir.
         case fnv1a("--dir"):
             if (next.empty() || next.front() != '/')

@@ -268,6 +268,10 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `shared/http/sse.h` and `shared/http/cors.h`: the db's feed, JMAP's push, the db's and mcp's CORS, and the stream's
   `--web` write server-sent events and answer browsers' origins one way.
 
+- `--routes` on a stream: a topic's records handed to a cache, a db, an mqtt broker, another stream, a server or a
+  webhook signed as Standard Webhooks, in each partition's order, from where each rule stood over a restart; what a
+  target refuses or never takes goes to `<topic>.dlq` with why, and a loop ends after eight rules.
+
 A stream is refused without `--users`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
 

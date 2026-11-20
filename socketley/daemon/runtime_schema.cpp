@@ -212,6 +212,7 @@ constexpr row rows[] = {
     {"--idp-audience", "L", "list", "Token clients", "The idp's clients whose access tokens it takes.", "Stream", {}, "kafka"},
     {"--web", "L", "int", "Web port", "HTTP on 127.0.0.1 behind the entrance: Confluent's REST Proxy, /~sse/<topic> for browsers, /~in/<topic> for webhooks.", "Stream", {}, "8082"},
     {"--origins", "L", "list", "Origins", "Pages of other sites that may call --web from a browser, or *.", "Stream", {}, "https://shop.example.com"},
+    {"--routes", "L", "path", "Routes", "Where a topic's records go besides their consumers: <topic> <target> a line, cache, db, server, mqtt, stream or a webhook, with <topic>.dlq for what cannot be delivered.", "Stream", {}, "/etc/socketley/stream.routes"},
     {"--acl", "L", "path", "Access rules", "Who may do what: allow|deny <principal> <operation> <resource> [host] a line, in Kafka's words; without it whoever signs in may do everything.", "Stream", {}, "/etc/socketley/stream.acl"},
     {"--dir", "L", "path", "Directory", "Where the logs are kept; <state>/stream/<name>/data unless given.", "Stream", {}, "/var/lib/socketley/stream/events"},
     {"--keep", "L", "duration", "Keep", "How long a topic that says nothing keeps its records, or forever; 7d unless given.", "Stream", {}, "30d"},

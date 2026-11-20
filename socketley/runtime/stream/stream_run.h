@@ -17,6 +17,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,9 @@
 #include "stream_acl.h"
 #include "stream_groups.h"
 #include "stream_quota.h"
+#include "stream_routes.h"
+#include "../../shared/http/outbound_http.h"
+#include "../../shared/net/reconnect_policy.h"
 #include "stream_scram.h"
 #include "stream_topics.h"
 #include "stream_web.h"
@@ -281,6 +285,34 @@ private:
     // No request of the connection is read for `ms` once its answer has gone (KIP-219).
     void mute(kconn& c, int64_t ms);
     void load_quotas();
+
+    // --routes: each rule reads the partitions this shard leads from where it stood and hands each record on.
+    struct route_cursor
+    {
+        int64_t next{-1};
+        bool busy{false};
+        bool to_dlq{false};
+        int tries{0};
+        int64_t retry_at_ms{0};
+        std::string why;
+        socketley::reconnect_policy pause{250, 8000};
+    };
+    struct route_count
+    {
+        uint64_t delivered{0}, retried{0}, dead{0};
+        std::string last_error;
+    };
+    // The --routes file read again when it changed; at the start, one that does not read stops it with `why`.
+    bool load_routes(bool first, std::string* why = nullptr);
+    void pump_routes(int64_t now_ms);
+    // The record at or after `from` of a partition, with its headers; false when there is none yet.
+    bool route_read(partition& p, int64_t from, route_record& out);
+    void route_send(size_t i, partition& p, route_cursor& c, route_record rec);
+    // The outcome of one delivery: taken, worth another try, or refused for good.
+    void route_done(size_t i, const std::string& topic, int32_t part, int64_t offset, socketley::reply_verdict v,
+                    std::string why);
+    void route_dead(size_t i, const std::string& topic, int32_t part, route_record rec, std::string why);
+    void save_route_cursors();
     // The ACLs and SCRAM credentials the admin APIs gave, from shard 0's meta files, read again when they changed.
     void load_meta();
     // What the cluster's administration asks (quotas, SCRAM): the ACL file's say with --acl, and without it a client on
@@ -521,6 +553,23 @@ private:
     quota_table m_quota;
     quota_meter m_meter;
     std::string m_quota_stamp;
+    std::vector<stream_route> m_routes;
+    std::string m_routes_stamp;
+    std::map<std::tuple<size_t, std::string, int32_t>, route_cursor> m_route_cursors;
+    std::vector<route_count> m_route_counts;
+    std::vector<std::unique_ptr<socketley::http_peer>> m_route_peers;
+    // A delivery asked of another runtime, by cookie: its rule, partition and record.
+    struct route_ask
+    {
+        size_t rule;
+        std::string topic;
+        int32_t part;
+        int64_t offset;
+    };
+    std::unordered_map<uint64_t, route_ask> m_route_asks;
+    bool m_routes_dirty{false};
+    int64_t m_routes_saved_ms{0};
+    socketley::hash_pool m_resolver{1};
     socketley::user_table m_users;
     // --idp: the access tokens OAUTHBEARER takes, a person's or a service's.
     std::unique_ptr<socketley::idp::session_verifier> m_idp;
