@@ -668,6 +668,33 @@ TEST_CASE("an object of parts may outgrow what one put takes, up to the bound of
           "EntityTooLarge");
 }
 
+TEST_CASE("the store's own bounds: a put of 5 GiB is taken and one byte more refused, an object of 5 TiB likewise")
+{
+    tmpdir d;
+    rig r(d.path);
+    r.bucket("bkt");
+    constexpr uint64_t gib = 1ull << 30, tib = 1ull << 40;
+    CHECK(r.store->options().max_put_bytes == 5 * gib);
+    CHECK(r.store->options().max_object_bytes == 5 * tib);
+    // Sizes declared, not sent: begin_put judges them before a byte is read, and each op taken is aborted.
+    const auto put = [&](uint64_t size, bool whole)
+    {
+        st why = st::ok;
+        auto op = r.store->begin_put("bkt", "k", {}, size, true, why, false, nullptr, whole);
+        if (op)
+            op->abort();
+        return op ? st::ok : why;
+    };
+    CHECK(put(5 * gib - 1, false) == st::ok);
+    CHECK(put(5 * gib, false) == st::ok);
+    CHECK(put(5 * gib + 1, false) == st::too_large);
+    // An object of parts, or a copy of one, is bounded by the object's 5 TiB instead.
+    CHECK(put(5 * gib + 1, true) == st::ok);
+    CHECK(put(5 * tib - 1, true) == st::ok);
+    CHECK(put(5 * tib, true) == st::ok);
+    CHECK(put(5 * tib + 1, true) == st::too_large);
+}
+
 TEST_CASE("completion is refused for the parts it cannot use, and leaves the upload open")
 {
     tmpdir d;
