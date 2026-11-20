@@ -14770,11 +14770,14 @@ over the wire in the clear. A request is judged as the S3 request it stands for:
 a listing as ListBucket of its folder, a read as GetObject with the object's own
 grants, a write as PutObject and a removal as DeleteObject.
 .PP
-A file is written at any offset into a copy of its object in the bucket's
+A file is written at any offset into a file of the bucket's
 .IR tmp/ ,
-and becomes the object, as one put does, when the client closes it, flushes it,
-or leaves it a second without writing; what a crash takes before that is lost, as
-on any file server without persistent handles. A file a client creates is there,
+laid out as its object is, and that file becomes the object, renamed into place
+with nothing copied, when the client closes it, flushes it, or leaves it a second
+without writing; a crash leaves the old object or the new one, and what it takes
+before the commit is lost, as on any file server without persistent handles. A
+bucket that encrypts or keeps versions has its object written anew from those
+bytes instead. A file a client creates is there,
 empty, at once. A rename within a share is the store's rename, which copies
 nothing, a folder's too, key by key. A folder is made as its marker, and removed
 only empty.
