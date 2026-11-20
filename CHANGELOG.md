@@ -149,6 +149,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 
 ### Fixed
 
+- A resolver validates a wildcard's expansion in an NSEC3 zone by the span over the next closer name, as RFC 5155
+  7.2.6 gives it; it looked for a record matching the closest encloser, which such an answer does not carry, and
+  answered most names under an NSEC3 zone's wildcard SERVFAIL.
 - A mail runtime's checks asked no nameserver that `SOCKETLEY_RESOLV_CONF` gave as an IPv6 address, so with only
   such ones they found no record and a sender's DMARC `p=reject` was not enforced; every one is asked now.
 - `is_public_address` judged an IPv6 address that carries an IPv4 one (NAT64 64:ff9b::/96, 6to4, Teredo) as public,

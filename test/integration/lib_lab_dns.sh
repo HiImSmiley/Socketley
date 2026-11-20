@@ -8,7 +8,8 @@
 #   lab_enter "$@"        first thing in a file: run the rest of it again inside the namespaces (SKIP without them)
 #   lab_resolv_conf       /etc/resolv.conf of the namespace names 127.0.0.1
 #   lab_zones <dir>       the zone files; $LAB_EXAMPLE_EXTRA and $LAB_OTHER_EXTRA, when set, are added to
-#                         example.lab's and other.lab's (other.lab is never signed, a signed lab's insecure child)
+#                         example.lab's and other.lab's (other.lab is never signed, a signed lab's insecure child),
+#                         and $LAB_TLD_EXTRA to lab.'s, for a delegation of a test's own
 #   lab_up <dir> [signed] the lab's runtimes created and started; signed: with --dnssec, each parent holding its
 #                         child's DS and <dir>/anchor the root's, for SOCKETLEY_DNS_TRUST_ANCHOR
 #   lab_wait <addr> <port> [udp|tcp]   until something listens there
@@ -147,6 +148,7 @@ lab_up() {
         printf 'ns IN A 127.0.0.41\na.root IN A 127.0.0.40\n'
         printf 'example IN NS ns1.example\nns1.example IN A 127.0.0.42\n%s\n' "$ex_ds"
         printf 'other IN NS ns.other\nns.other IN A 127.0.0.43\n'
+        if [ -n "${LAB_TLD_EXTRA:-}" ]; then printf '%s\n' "$LAB_TLD_EXTRA"; fi
     } > "$d/lab.zone"
     "$BIN" create dns labtld -p 53 --bind 127.0.0.41 --zone "$d/lab.zone" $sec --proxy none --rrl 0 -s >/dev/null 2>&1
     lab_wait 127.0.0.41 53 || return 1

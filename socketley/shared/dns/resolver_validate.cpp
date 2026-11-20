@@ -339,6 +339,9 @@ void resolver::evaluate(job& j, int64_t now_ms)
     };
     const uint32_t now_s = wall_now();
     bool wildcard = false;
+    // The set a wildcard was expanded into, and the labels the wildcard had, which its proof starts from.
+    const set* expanded = nullptr;
+    uint8_t expanded_labels = 0;
     for (const set& s : sets)
     {
         const trust* t = want_trust(zone_of(s), 0, now_ms);
@@ -361,7 +364,14 @@ void resolver::evaluate(job& j, int64_t now_ms)
                                          now_s, j.b->checks);
         worse(v.state, v.ede);
         if (v.wildcard && s.owner == j.target)
+        {
             wildcard = true;
+            if (v.state == security::secure)
+            {
+                expanded = &s;
+                expanded_labels = v.wildcard_labels;
+            }
+        }
     }
 
     // The proof of a negative answer, or of a wildcard's expansion: no closer name exists.
@@ -499,7 +509,12 @@ void resolver::evaluate(job& j, int64_t now_ms)
                             if (const nsec3_fields* f = matches(name))
                                 proven = !bitmap_has(f->bitmap, j.qtype) && !bitmap_has(f->bitmap, type::CNAME);
                         }
-                        if (!proven)
+                        // A wildcard's expansion: the closest encloser is what the RRSIG's labels say, and only the
+                        // next closer name below it need be covered (RFC 5155 7.2.6, 8.8); no record of the
+                        // encloser comes with it.
+                        if (!proven && positive && expanded && expanded_labels < label_count(name))
+                            proven = covers(tail(name, expanded_labels + 1)) != nullptr;
+                        if (!proven && !positive)
                         {
                             for (int l = label_count(name) - 1; l >= 0 && !proven; --l)
                             {
@@ -511,7 +526,7 @@ void resolver::evaluate(job& j, int64_t now_ms)
                                     break;
                                 opt_out = nc->opt_out();
                                 const std::string wild = std::string("\x01*", 2) + std::string(encloser);
-                                proven = positive || covers(wild) != nullptr || (j.final_rc == rcode::NOERROR && opt_out);
+                                proven = covers(wild) != nullptr || (j.final_rc == rcode::NOERROR && opt_out);
                             }
                         }
                     }
