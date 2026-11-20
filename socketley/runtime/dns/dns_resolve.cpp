@@ -454,7 +454,16 @@ bool resolve_role::start(std::string& why)
         if (!m_log->open(dir, m_owner.get_name(), static_cast<int64_t>(m_owner.get_logs_keep()), why))
             return false;
     }
-    load_lists();
+    m_lists_image = (socketley_paths::resolve().state_dir / "dns" / (std::string(m_owner.get_name()) + ".resolver") /
+                     "lists.image")
+                        .string();
+    std::error_code lists_ec;
+    std::filesystem::create_directories(std::filesystem::path(m_lists_image).parent_path(), lists_ec);
+    m_lists_leader = std::max<uint32_t>(m_owner.get_shards(), 1) == 1 || m_owner.get_shard_index() == 0;
+    if (m_lists_leader)
+        load_lists();
+    else
+        follow_lists();
     return open_mailbox(why);
 }
 
@@ -571,15 +580,6 @@ void resolve_role::mailbox_done(int res)
 
 void resolve_role::stop()
 {
-    m_stopped = true;
-    if (m_up)
-        m_up->stop();
-    if (m_box_fd >= 0)
-    {
-        if (m_box_armed && !m_loop.submit_cancel_request(&m_box_req)) {}
-        m_loop.close_fd(m_box_fd);
-        m_box_fd = -1;
-        ::unlink(m_box_path.c_str());
     if (!m_stopped && m_cache.attached() && !m_snap_path.empty())
     {
         // Taken on the loop, which is the walk of the index, and written away from it.
@@ -591,6 +591,15 @@ void resolve_role::stop()
                 LOG_WARN(("dns: the cache's snapshot " + path + " could not be written").c_str());
         });
     }
+    m_stopped = true;
+    if (m_up)
+        m_up->stop();
+    if (m_box_fd >= 0)
+    {
+        if (m_box_armed && !m_loop.submit_cancel_request(&m_box_req)) {}
+        m_loop.close_fd(m_box_fd);
+        m_box_fd = -1;
+        ::unlink(m_box_path.c_str());
     }
     for (auto& [ticket, x] : m_exchanges)
         if (!x->cancelled)
@@ -624,6 +633,94 @@ bool resolve_role::lists_changed() const
     return false;
 }
 
+namespace
+{
+
+constexpr char lists_magic[8] = {'S', 'K', 'L', 'I', 'S', 'T', 'S', '1'};
+
+// The image file: the magic, the flags the lists came from, their names, then the image itself.
+std::string lists_file(std::string_view flags, const std::vector<std::string>& names, std::string_view image)
+{
+    std::string f(lists_magic, sizeof lists_magic);
+    bytes::append_be32(f, static_cast<uint32_t>(flags.size()));
+    f += flags;
+    bytes::append_be32(f, static_cast<uint32_t>(names.size()));
+    for (const auto& n : names)
+    {
+        bytes::append_be32(f, static_cast<uint32_t>(n.size()));
+        f += n;
+    }
+    f += image;
+    return f;
+}
+
+bool read_lists_file(std::string_view f, std::string& flags, std::vector<std::string>& names, std::string_view& image)
+{
+    const auto take = [&](std::string& out) {
+        if (f.size() < 4)
+            return false;
+        const uint32_t n = rd32(reinterpret_cast<const uint8_t*>(f.data()));
+        if (f.size() - 4 < n)
+            return false;
+        out.assign(f.substr(4, n));
+        f.remove_prefix(4 + n);
+        return true;
+    };
+    if (f.size() < sizeof lists_magic || f.substr(0, sizeof lists_magic) != std::string_view(lists_magic, sizeof lists_magic))
+        return false;
+    f.remove_prefix(sizeof lists_magic);
+    if (!take(flags) || f.size() < 4)
+        return false;
+    const uint32_t count = rd32(reinterpret_cast<const uint8_t*>(f.data()));
+    f.remove_prefix(4);
+    names.clear();
+    for (uint32_t i = 0; i < count && i < 4096; ++i)
+        if (std::string n; take(n))
+            names.push_back(std::move(n));
+        else
+            return false;
+    image = f;
+    return true;
+}
+
+}   // namespace
+
+void resolve_role::follow_lists()
+{
+    // The flags are this shard's too, so lists taken away clear it at once.
+    const std::string flags = lists_flags();
+    if (m_owner.get_blocklist().empty() && m_owner.get_allowlist().empty())
+    {
+        if (m_filter.attached())
+        {
+            m_filter = filter_view{};
+            m_image.clear();
+            m_list_names.clear();
+        }
+        return;
+    }
+    const list_stamp st = stamp_of(m_lists_image);
+    if (st == m_image_stamp)
+        return;
+    m_image_stamp = st;
+    std::string file;
+    if (!socketley::read_file(m_lists_image, file, socketley::read_options{true, size_t(1) << 30, true}) || file.empty())
+        return;
+    std::string from;
+    std::vector<std::string> names;
+    std::string_view image;
+    // An image of other flags is a run before this one's, and waits for shard 0 to write the one of these.
+    if (!read_lists_file(file, from, names, image) || from != flags)
+        return;
+    std::string bytes_kept(image);
+    filter_view fresh;
+    if (!fresh.attach(bytes_kept))
+        return;
+    m_image = std::move(bytes_kept);
+    if (!m_filter.attach(m_image)) {}
+    m_list_names = std::move(names);
+}
+
 void resolve_role::load_lists()
 {
     const std::string blocks(m_owner.get_blocklist()), allows(m_owner.get_allowlist());
@@ -636,6 +733,8 @@ void resolve_role::load_lists()
         m_filter = filter_view{};
         m_image.clear();
         m_list_names.clear();
+        if (!m_lists_image.empty())
+            ::unlink(m_lists_image.c_str());
         return;
     }
     std::vector<std::pair<std::string, bool>> sources;
@@ -653,6 +752,9 @@ void resolve_role::load_lists()
     m_build = std::make_unique<list_build>();
     list_build* b = m_build.get();
     b->names = m_list_sources;
+    b->flags = m_lists_from;
+    if (std::max<uint32_t>(m_owner.get_shards(), 1) > 1)
+        b->file = m_lists_image;
     // Read and compiled off the loop: a million rules take a second, which no query should wait for.
     b->th = std::thread([b, sources] {
         filter_builder fb;
@@ -670,6 +772,10 @@ void resolve_role::load_lists()
         }
         b->image = fb.build();
         b->rules = fb.size();
+        // For the other shards, once it reads back: they take it as it is, and never compile.
+        if (filter_view check; !b->file.empty() && check.attach(b->image) &&
+            !socketley::replace_file(b->file, lists_file(b->flags, b->names, b->image), socketley::durability::none))
+            b->why += b->file + " could not be written for the other shards; ";
         b->done.store(true, std::memory_order_release);
     });
 }
@@ -691,6 +797,7 @@ void resolve_role::tick()
             m_image = std::move(m_build->image);
             if (!m_filter.attach(m_image)) {}   // the same bytes that just read back
             m_list_names = std::move(m_build->names);
+            ++m_c.list_compiles;
             LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(m_filter.rules()) +
                       " rules from " + std::to_string(m_list_names.size()) + " lists").c_str());
         }
@@ -698,8 +805,10 @@ void resolve_role::tick()
             LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the lists' image did not read back").c_str());
         m_build.reset();
     }
-    else if (!m_build && lists_changed())
+    else if (m_lists_leader && !m_build && lists_changed())
         load_lists();
+    if (!m_lists_leader)
+        follow_lists();
 }
 
 // ─── Answers made here ──────────────────────────────────────────────────────

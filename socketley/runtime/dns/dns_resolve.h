@@ -186,6 +186,9 @@ private:
         std::string why;
         uint64_t rules{0};
         std::vector<std::string> names;
+        // The image file written for the other shards, empty for none.
+        std::string file;
+        std::string flags;
     };
     std::unique_ptr<list_build> m_build;
     // The files of the image in force, by the index a verdict names.
@@ -201,6 +204,12 @@ private:
         bool operator==(const list_stamp&) const = default;
     };
     std::string m_lists_from;
+    // With --shards, shard 0 compiles the lists and writes their image here (lists.image, headed by the flags it came
+    // from and the lists' names); the others read it when it changes, and never compile.
+    std::string m_lists_image;
+    bool m_lists_leader{true};
+    list_stamp m_image_stamp;
+    void follow_lists();
     std::vector<std::string> m_list_sources;
     std::vector<list_stamp> m_list_stamps;
     static list_stamp stamp_of(const std::string& path);

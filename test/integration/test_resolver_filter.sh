@@ -11,6 +11,7 @@
 #   answers      every --block-answer: null (0.0.0.0, ::, no records for another type), nxdomain, nodata, refused,
 #                an address (its own type) -- each with EDE 15 naming the list and line
 #   reload       a list edited while the runtime runs is in force within seconds, the old one until then
+#   shards       with --shards 4 every shard blocks alike, the lists compiled once by shard 0 and read by the rest
 #   canary       use-application-dns.net NXDOMAIN while a list is in place
 set -uo pipefail
 
@@ -32,7 +33,7 @@ command -v dig >/dev/null 2>&1 || { echo "  SKIP: dig is not installed (dnsutils
 
 daemon_isolate resolver_filter
 T="$SOCKETLEY_TMPD"
-RS="rs bnx bnd brf baddr"
+RS="rs bnx bnd brf baddr sh"
 cleanup() {
     for r in $RS $(lab_runtimes); do "$BIN" stop "$r" >/dev/null 2>&1; done
     for r in $RS $(lab_runtimes); do "$BIN" remove "$r" >/dev/null 2>&1; done
@@ -104,6 +105,24 @@ got=""
 for _ in $(seq 1 50); do got=$(a host2.example.lab); [ "$got" = "0.0.0.0" ] && break; sleep 0.2; done
 expect "within seconds of the edit it is blocked" "$got" "0.0.0.0"
 expect "and what was blocked before still is" "$(a plain.example.lab)" "0.0.0.0"
+
+# ── shards ──────────────────────────────────────────────────────────────────
+# Four shards: shard 0 compiles the lists and the others read its image, so every shard blocks alike and the lists
+# are compiled once for all of them.
+"$BIN" create dns sh -p 53 --bind 127.0.0.6 --shards 4 --recursion local --blocklist "$LISTS" -s >/dev/null 2>&1
+lab_wait 127.0.0.6 53 || { echo "  FATAL: sh never bound"; exit 2; }
+sum_of() { "$BIN" stats sh 2>/dev/null | awk -F: -v k="$1" '$1==k {s+=$2} END {print s+0}'; }
+blocked_all() { local n=0 i; for i in $(seq 1 24); do [ "$(AT=127.0.0.6 a "$1")" = 0.0.0.0 ] && n=$((n+1)); done; echo $n; }
+for _ in $(seq 1 40); do [ "$(blocked_all ads.example.lab)" = 24 ] && break; sleep 0.25; done
+expect "four shards: a listed name blocked by every one of them (24 questions)" "$(blocked_all ads.example.lab)" 24
+for _ in $(seq 1 20); do [ "$(sum_of list_compiles)" -ge 1 ] && break; sleep 0.25; done
+expect "the lists compiled once for all four" "$(sum_of list_compiles)" 1
+printf 'tracker.example.lab\n*.wild.example.lab\nnotads.example.lab\n' > "$T/domains.txt.new" && mv "$T/domains.txt.new" "$T/domains.txt"
+got=0
+for _ in $(seq 1 40); do got=$(blocked_all notads.example.lab); [ "$got" = 24 ] && break; sleep 0.25; done
+expect "a list edited: every shard blocks the new name within seconds" "$got" 24
+for _ in $(seq 1 20); do [ "$(sum_of list_compiles)" -ge 2 ] && break; sleep 0.25; done
+expect "compiled once more, not once a shard" "$(sum_of list_compiles)" 2
 
 # ── the canary ──────────────────────────────────────────────────────────────
 has "use-application-dns.net says this network filters" "$(q use-application-dns.net A)" "status: NXDOMAIN"

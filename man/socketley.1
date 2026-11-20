@@ -15697,7 +15697,11 @@ comments. Lines with modifiers
 regular expressions and element hiding are skipped and counted. The lists are
 read and compiled away from the queries when the runtime starts, and again
 once a second finds a file edited, replaced or removed; until the first are in
-place nothing is blocked, and the old lists answer until the new ones are. A name an answer's CNAME chain leads through is
+place nothing is blocked, and the old lists answer until the new ones are.
+With
+.BR \-\-shards ,
+shard 0 compiles them and the other shards read what it made, so a list is
+compiled once however many shards there are. A name an answer's CNAME chain leads through is
 checked too, so a tracker behind an alias is blocked as itself. While a list is
 in place,
 .B use\-application\-dns.net
