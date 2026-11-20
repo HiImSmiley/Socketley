@@ -1085,8 +1085,17 @@ size_t resolve_role::from_cache(const query_view& q, const uint8_t* query, uint8
     std::memcpy(out, query, q.question_end);
     cache::hit_info info;
     // A client with DO is given the signatures and proofs, which it may check itself.
-    const size_t n = m_cache.lookup(cache::key{q.name(), q.qtype, rclass::IN, q.do_bit ? cache::key_do : uint8_t(0)},
-                                    out, q.question_end, cap, cache::now(), info, stale);
+    size_t n = m_cache.lookup(cache::key{q.name(), q.qtype, rclass::IN, q.do_bit ? cache::key_do : uint8_t(0)}, out,
+                              q.question_end, cap, cache::now(), info, stale);
+    // The resolver keeps no DO copy of an answer that has none to add, so a DO client is given the plain one, unless
+    // it was validated and its own copy, the signatures with it, is what went.
+    if (n == 0 && q.do_bit)
+    {
+        n = m_cache.lookup(cache::key{q.name(), q.qtype, rclass::IN, 0}, out, q.question_end, cap, cache::now(), info,
+                           stale);
+        if (n && info.status == static_cast<uint8_t>(security::secure))
+            n = 0;
+    }
     if (n == 0)
         return 0;
     finish_header(q, out, info.rcode, info.ad);

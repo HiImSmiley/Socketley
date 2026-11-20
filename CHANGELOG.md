@@ -83,6 +83,9 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
   so a webhook or notify target could reach 127.0.0.1, 10/8 or 169.254.169.254 through a NAT64 gateway. It now
   judges the IPv4 address inside, and documentation, benchmarking and site-local blocks are not public.
 - The DNS client on the loop no longer sends a question under a clock-derived ID when the kernel's randomness fails.
+- A resolver answers a DO client of an unsigned zone from its cache. It kept no DO copy of an answer that had nothing
+  to add for one, and looked for none other, so every such question was resolved again: systemd-resolved and every
+  validating forwarder set DO.
 - A stale answer (RFC 8767) is given TTL 30 as the RFC and the man page say; one whose records had a TTL below 30
   was given that.
 - A user allowed to list a library saw in `/~ui/` search, `?zip` and a drive

@@ -61,6 +61,13 @@ expect "it is a cache hit" "$(stat_of rs cache_hits)" "$((hits + 1))"
 if [ -n "$second" ] && [ "$second" -lt 300 ] && [ "$second" -ge 296 ]; then ok "its TTL is counted down"; else
     bad "its TTL is counted down" "ttl '$second'"; fi
 
+# ── DO ──────────────────────────────────────────────────────────────────────
+# The lab is not signed, so the answer a DO client is given is the plain one, from the cache like anyone's.
+hits=$(stat_of rs cache_hits)
+q www.example.lab A +dnssec >/dev/null
+q www.example.lab A +dnssec >/dev/null
+expect "a DO client of an unsigned zone: both from the cache" "$(stat_of rs cache_hits)" "$((hits + 2))"
+
 # ── a negative answer ───────────────────────────────────────────────────────
 neg=$(q nope.example.lab A +noall +authority | awk '$4=="SOA"{print $2; exit}')
 expect "an NXDOMAIN lives as long as its SOA's minimum" "$neg" 5
