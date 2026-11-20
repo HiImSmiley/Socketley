@@ -9820,7 +9820,8 @@ such as
 which then refuses a client that cannot seal (SMB 2.x). Before this release every
 session of a client that could seal was sealed; sealing costs a pass of AES over
 everything read and written, which most LANs do not need. Port 445 needs root or CAP_NET_BIND_SERVICE, which the package's
-unit gives. SMB belongs on a LAN or a mesh, never open to the Internet. Each shard
+unit gives. A client on an address of the Internet is refused, whatever it listens
+on; SMB belongs on a LAN or a mesh. Each shard
 listens with SO_REUSEPORT.
 .B edit
 does not change it;
@@ -14901,10 +14902,21 @@ only, and the free space a client sees is the disk's under
 .BR \-\-dir .
 .PP
 SMB on port 445 does not belong on the Internet: bots scan it without pause, and
-many providers block it. Listen on a LAN address or a mesh's, as
+many providers block it, and whoever records an NTLM sign-in may guess its
+password offline. So a connection from an address on the Internet is closed
+before it negotiates, whatever it listens on: SMB is served to this machine,
+private networks (RFC 1918, unique-local and link-local), and carrier or mesh
+addresses (100.64.0.0/10), and the log says so at the first refusal. Listen on a
+LAN address or a mesh's, as
 .B \-\-smb 192.168.1.10:445
 does, and reach it from outside through the mesh or over
 .BR /~dav/ .
+Failed sign-ins are counted by the client's address, an IPv6 one by its /64,
+together on every shard and with
+.BR /~dav/ 's
+on the first: past ten within a quarter hour, a sign-in from there is answered
+STATUS_ACCOUNT_LOCKED_OUT without its password being checked, until the quarter
+hour ends.
 .SS Git repositories
 The page's Sync section keeps git repositories in a library.
 Each repository is pulled when it is added, whenever its user asks, and on its own

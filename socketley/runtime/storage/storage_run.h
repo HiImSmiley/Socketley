@@ -1077,7 +1077,8 @@ public:
     void lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
     // An open's share modes, byte-range locks and lease, decided in shard 0's table: H admits one, G gives one up, N
     // follows a rename, Z drops every open of a shard that started again, B locks or unlocks ranges, k takes a
-    // break's acknowledgment, Y breaks the leases a write or a removal makes stale.
+    // break's acknowledgment, Y breaks the leases a write or a removal makes stale; I asks whether an address may try
+    // a password and counts the try, J takes it back when it held.
     void handle_op(std::string body, std::function<void(fs::fs_err)> cb);
     // The same, for an answer that carries more than its status.
     void handle_call(std::string body, std::function<void(fs::fs_err, std::string_view)> cb);
@@ -1127,9 +1128,11 @@ public:
     // answering 401.
     bool app_login(const std::shared_ptr<conn>& c, std::string_view realm);
     // Failed sign-ins counted by the client's address, an IPv6 one by its /64, in this shard's memory: past
-    // ten within a quarter hour a sign-in from there is refused until the quarter hour ends.
+    // ten within a quarter hour a sign-in from there is refused until the quarter hour ends. Shard 0's also counts
+    // every shard's SMB sign-ins (I and J of lock_decide).
     socketley::failure_bar m_misses{10, std::chrono::minutes(15)};
     std::string miss_key(conn& c);
+    static std::string miss_key_of(const client_ip& ip);
     // Answers 429 and is true while the client's address may not sign in.
     bool login_barred(const std::shared_ptr<conn>& c);
     void login_missed(conn& c);

@@ -601,6 +601,31 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             state_told({key}, [answer, s]() { answer(err_reply(s)); });
             return;
         }
+        // A password about to be checked on some shard, counted as failed before it is, so tries made side by side
+        // on many shards are no more than the bar lets through; J takes the count back when it held.
+        case 'I':
+        case 'J':
+        {
+            std::string who;
+            bool held = false;
+            if (!r.bytes(who, 64) || (kind == 'J' && !r.flag(held)))
+                break;
+            if (kind == 'J')
+            {
+                if (held)
+                    m_misses.forgive(who);
+                answer(err_reply(fs::fs_err::ok));
+                return;
+            }
+            const auto t = failure_bar::clock::now();
+            const int64_t wait = m_misses.barred_for(who, t);
+            if (!wait)
+                m_misses.missed(who, t);
+            bytes::writer w;
+            w.u64(static_cast<uint64_t>(wait));
+            answer(err_reply(fs::fs_err::ok) + w.take());
+            return;
+        }
         // A shard that starts: every key's locks, which it then checks its reads and writes against.
         case 'Q':
         {

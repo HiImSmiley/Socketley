@@ -7,14 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Two refusals are new, and a setup that relied on what they refuse needs a change:
+Three refusals are new, and a setup that relied on what they refuse needs a change:
 
 - the storage drive's WebDAV locks are enforced: a client that writes what another
   client locked is answered `423 Locked`, where the lock was granted and ignored;
 - the web interface, `?zip`, a drive's folder COPY and the media pages refuse an
-  object that only its own ACL would let a user read, unless they can read that ACL.
+  object that only its own ACL would let a user read, unless they can read that ACL;
+- a storage runtime's SMB port closes a connection from an address on the Internet
+  before it negotiates; only this machine, private networks and carrier or mesh
+  addresses (100.64.0.0/10) are served.
 
 ### Security
+
+- **SMB passwords can no longer be guessed without limit**: a client could try
+  thousands of passwords a second, and SMB was answered to any address. Failed
+  sign-ins are now counted by address together on every shard, past ten in a
+  quarter hour answered STATUS_ACCOUNT_LOCKED_OUT, and a peer on the Internet is
+  closed before it negotiates.
 
 - **An SMB write or file size past 5 TiB is refused**: a write at an offset near
   2^64 wrapped the commit's count of 8 MiB parts to zero, and the commit wrote

@@ -984,30 +984,58 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     session& s = it->second;
     if (m_dialect == dialect_311)
         s.preauth = preauth_next(s.preauth, msg);
-    bool ok = false;
+    const uint64_t sid = s.id;
     if (a.anonymous())
     {
-        ok      = m_cfg.guests;
         s.guest = true;
+        signed_in(sid, m_cfg.guests, {}, a.flags, !tok.mic.empty(), wrapped, std::move(r));
+        return;
     }
-    else
+    // The address's failures on every shard are counted before the password is checked (audit R12-H5).
+    s.who.user = a.user;
+    auto alive = m_alive;
+    m_store.may_sign_in(s.who, [this, alive, sid, a, tok, wrapped, ntlm_msg, r = std::move(r)](int64_t barred) mutable
     {
+        if (!*alive)
+            return;
+        const auto it = m_sessions.find(sid);
+        if (it == m_sessions.end() || it->second.valid)
+        {
+            r(status::logon_failure, {});
+            return;
+        }
+        session& s = it->second;
+        if (barred != 0)
+        {
+            m_sessions.erase(it);
+            r(barred > 0 ? status::account_locked_out : status::insufficient_resources, {});
+            return;
+        }
         const std::string nt = m_store.nt_hash(a.user);
         std::string key;
-        ok = !nt.empty() && ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), s.server_challenge, key) &&
-             ntlm::mic_holds(a, key, s.ntlm_negotiate, s.ntlm_challenge, ntlm_msg);
+        bool ok = !nt.empty() && ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), s.server_challenge, key) &&
+                  ntlm::mic_holds(a, key, s.ntlm_negotiate, s.ntlm_challenge, ntlm_msg);
         // A client's mechListMIC holds over the mechanisms it offered, or someone between took one away.
         if (ok && wrapped && !tok.mic.empty())
             ok = crypto::secure_equal(tok.mic, ntlm::sign(key, a.flags, false, 0, s.mech_types));
-        s.key = key;
-        s.who.user = a.user;
-    }
-    if (!ok)
+        m_store.signed_in(s.who, ok);
+        signed_in(sid, ok, std::move(key), a.flags, !tok.mic.empty(), wrapped, std::move(r));
+    });
+}
+
+void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm_flags, bool client_mic, bool wrapped,
+                           reply r)
+{
+    const auto it = m_sessions.find(sid);
+    if (!ok || it == m_sessions.end())
     {
-        m_sessions.erase(it);
+        if (it != m_sessions.end())
+            m_sessions.erase(it);
         r(status::logon_failure, {});
         return;
     }
+    session& s = it->second;
+    s.key = std::move(key);
     s.valid = true;
     s.who.guest = s.guest;
     uint16_t session_flags = 0;
@@ -1029,9 +1057,11 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         return;
     }
     std::string mic;
-    if (wrapped && !s.guest && !s.mech_types.empty() && (s.mic_due || !tok.mic.empty()))
-        mic = ntlm::sign(s.key, a.flags, true, 0, s.mech_types);
-    r(status::success, build_session_setup(session_flags, wrap(spnego::neg_state::accept_completed, {}, {}, mic)));
+    if (wrapped && !s.guest && !s.mech_types.empty() && (s.mic_due || client_mic))
+        mic = ntlm::sign(s.key, ntlm_flags, true, 0, s.mech_types);
+    const std::string token = wrapped ? spnego::server_resp(spnego::neg_state::accept_completed, {}, {}, mic)
+                                      : std::string();
+    r(status::success, build_session_setup(session_flags, token));
 }
 
 // ─── Trees and opens ────────────────────────────────────────────────────────

@@ -82,6 +82,7 @@ inline constexpr uint32_t file_closed             = 0xC0000128;
 inline constexpr uint32_t invalid_device_state    = 0xC0000184;
 inline constexpr uint32_t fs_driver_required      = 0xC000019C;
 inline constexpr uint32_t invalid_lock_range      = 0xC00001A1;
+inline constexpr uint32_t account_locked_out      = 0xC0000234;
 inline constexpr uint32_t user_session_deleted    = 0xC0000203;
 inline constexpr uint32_t network_session_expired = 0xC000035C;
 }   // namespace status

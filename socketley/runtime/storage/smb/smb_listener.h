@@ -31,6 +31,10 @@ public:
     void sweep(int64_t now, int64_t idle_secs);
     size_t connections() const { return m_server.size(); }
     size_t sessions() const;
+    // Connections closed unanswered because their peer is on the internet.
+    uint64_t refused() const { return m_refused; }
+    // Whether a peer at `peer` is served: this machine, a private network, a carrier's or a mesh's.
+    static bool admits(const sockaddr_storage& peer);
     bool drained() const { return m_server.empty(); }
 
     std::shared_ptr<http::server_conn> make_conn() override;
@@ -42,6 +46,7 @@ private:
     struct conn : http::server_conn
     {
         std::unique_ptr<smb::connection> smb;
+        bool refused{false};
     };
 
     event_loop&       m_loop;
@@ -49,6 +54,7 @@ private:
     server_config     m_cfg;
     std::function<void()> m_on_accept;
     http::conn_server m_server;
+    uint64_t          m_refused{0};
 };
 
 }   // namespace socketley::storage::smb

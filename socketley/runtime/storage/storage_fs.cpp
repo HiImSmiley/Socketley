@@ -1712,6 +1712,37 @@ std::string storage_backing::nt_hash(std::string_view user)
     return secret.empty() ? std::string{} : ntlm::nt_hash(secret);
 }
 
+namespace
+{
+
+// The one count of an address's failed sign-ins, the WebDAV drive's on shard 0 and every shard's SMB ones.
+std::string signin_body(char kind, const fs::who& w)
+{
+    client_ip ip;
+    bytes::writer b;
+    b.bytes(ip_of(w.address, ip) ? storage_run::miss_key_of(ip) : w.address.substr(0, 64));
+    return std::string(1, kind) + b.take();
+}
+
+}   // namespace
+
+void storage_backing::may_sign_in(const fs::who& w, std::function<void(int64_t)> cb)
+{
+    m_run.handle_call(signin_body('I', w), [cb](fs::fs_err e, std::string_view answer)
+    {
+        bytes::reader r(answer);
+        uint64_t wait = 0;
+        cb(e == fs::fs_err::ok && r.u64(wait) ? static_cast<int64_t>(std::min<uint64_t>(wait, INT64_MAX)) : -1);
+    });
+}
+
+void storage_backing::signed_in(const fs::who& w, bool held)
+{
+    std::string body = signin_body('J', w);
+    body += held ? '\1' : '\0';
+    m_run.handle_call(std::move(body), [](fs::fs_err, std::string_view) {});
+}
+
 void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb)
 {
     if (!key.empty() && key.back() == '/')

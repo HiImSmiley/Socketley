@@ -52,6 +52,14 @@ public:
         ++m.count;
     }
 
+    // One failure counted ahead of a check that then held is taken back.
+    void forgive(const std::string& key)
+    {
+        const auto it = m_misses.find(key);
+        if (it != m_misses.end() && it->second.count > 0 && --it->second.count == 0)
+            m_misses.erase(it);
+    }
+
     void clear() { m_misses.clear(); }
 
 private:

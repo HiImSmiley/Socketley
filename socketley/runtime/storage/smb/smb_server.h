@@ -243,6 +243,8 @@ private:
     void do_negotiate(std::string_view msg, reply r);
     void do_smb1_negotiate(bool any, reply r);
     void do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
+    // The sign-in of session `sid` ended, held or not, and answered.
+    void signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm_flags, bool client_mic, bool wrapped, reply r);
     void do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, std::string_view msg, reply r);
     void do_create(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, std::string_view msg,
                    reply r);

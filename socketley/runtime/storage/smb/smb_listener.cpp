@@ -4,6 +4,9 @@
 #include <netinet/in.h>
 #include <time.h>
 
+#include "../../../shared/net/peer_address.h"
+#include "../../../shared/util/logging.h"
+
 namespace socketley::storage::smb
 {
 
@@ -112,11 +115,27 @@ std::shared_ptr<http::server_conn> listener::make_conn()
     return std::make_shared<conn>();
 }
 
+bool listener::admits(const sockaddr_storage& peer)
+{
+    return !is_public_address(reinterpret_cast<const sockaddr*>(&peer));
+}
+
 void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
 {
     if (m_on_accept)
         m_on_accept();
     auto* c = static_cast<conn*>(sc.get());
+    // NTLM's exchange can be cracked offline by whoever records it, so a peer on the internet is closed before it
+    // negotiates (share_P76 9.1).
+    if (!admits(c->peer))
+    {
+        if (m_refused++ == 0)
+            LOG_WARN(("storage: SMB refused a connection from " + peer_text(c->peer) +
+                      ", an address on the internet; SMB is served to this machine and private networks only").c_str());
+        c->refused = true;
+        m_server.close_conn(sc);
+        return;
+    }
     std::weak_ptr<http::server_conn> weak = sc;
     c->smb = std::make_unique<smb::connection>(m_cfg, m_store, peer_text(c->peer),
         [weak](std::string frame)
@@ -156,8 +175,12 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
 void listener::serve(const std::shared_ptr<http::server_conn>& sc)
 {
     auto* c = static_cast<conn*>(sc.get());
+    if (c->refused || c->dead)
+        return;
     if (!c->smb)
         accepted(sc);
+    if (!c->smb)
+        return;
     while (http::conn_server::takes_more(*c) && !c->smb->busy())
     {
         size_t len = 0;

@@ -136,6 +136,14 @@ public:
     // The shares `w` may see, and the NT hash a user signs in to SMB with (empty when none may be had).
     virtual std::vector<share> shares(const who& w) = 0;
     virtual std::string nt_hash(std::string_view user) = 0;
+    // Whether a password from `w.address` may be checked now: 0 yes, counted as a failure until signed_in says it
+    // held; the seconds the address is barred for after failing too often on any shard; -1 when it cannot be told.
+    virtual void may_sign_in(const who& w, std::function<void(int64_t barred)> cb)
+    {
+        (void)w;
+        cb(0);
+    }
+    virtual void signed_in(const who& w, bool held) { (void)w, (void)held; }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
     // A folder's names from `cursor` on (empty for the first page), at most `max`, in the store's order; `next` the

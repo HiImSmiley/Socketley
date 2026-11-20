@@ -20,6 +20,8 @@ public:
 
     std::vector<fs::share> shares(const fs::who& w) override;
     std::string nt_hash(std::string_view user) override;
+    void may_sign_in(const fs::who& w, std::function<void(int64_t)> cb) override;
+    void signed_in(const fs::who& w, bool held) override;
     void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
     void list(const fs::who& w, const fs::share& s, std::string folder, std::string cursor, size_t max,
               std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb) override;
