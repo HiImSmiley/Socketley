@@ -1426,6 +1426,29 @@ TEST_CASE("the wire forms round-trip and refuse what is not theirs")
     // And who asked for it, which the event the owner sends names.
     CHECK(back.who.principal == "alice");
     CHECK(back.who.source_ip == "192.0.2.7");
+    CHECK_FALSE(back.in_place);
+    // A commit in place carries the version and the file it is applied over.
+    {
+        commit_request ip = req;
+        ip.in_place = true;
+        ip.base = req.meta;
+        ip.base.size = 99;
+        ip.base_ino = 0x1122334455667788ull;
+        ip.base_dev = 2049;
+        commit_request ipb;
+        REQUIRE(wire::decode_commit(wire::encode_commit(ip), ipb));
+        CHECK(ipb.in_place);
+        CHECK(ipb.base == ip.base);
+        CHECK(ipb.base_ino == ip.base_ino);
+        CHECK(ipb.base_dev == ip.base_dev);
+        CHECK(ipb.meta == ip.meta);
+        const std::string ie = wire::encode_commit(ip);
+        for (size_t cut = 0; cut < ie.size(); ++cut)
+        {
+            commit_request junk;
+            CHECK_FALSE(wire::decode_commit(std::string_view(ie).substr(0, cut), junk));
+        }
+    }
     commit_request bad = req;
     bad.cause = static_cast<change_cause>(static_cast<uint8_t>(change_cause::lifecycle) + 1);
     commit_request junk_cause;
@@ -1454,8 +1477,8 @@ TEST_CASE("the wire forms round-trip and refuse what is not theirs")
     CHECK_FALSE(wire::request_op("*1\r\n$4\r\nPING\r\n", o));
     CHECK_FALSE(wire::request_op("", o));
     std::string flipped = enc;
-    // A byte of the record, which ends before the cause and the origin: four strings and two flags.
-    const size_t tail = 1 + 16 + 2 + req.who.principal.size() + req.who.source_ip.size() +
+    // A byte of the record, which ends before the cause and the origin: four strings and three flags.
+    const size_t tail = 1 + 16 + 3 + req.who.principal.size() + req.who.source_ip.size() +
                         req.who.source_version.size() + req.who.stamp.size();
     flipped[flipped.size() - tail - 5] ^= 0x10;
     commit_request junk;

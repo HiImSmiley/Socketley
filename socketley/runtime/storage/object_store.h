@@ -11,7 +11,9 @@
 //   <dir>/<bucket>/cors               the bucket's CORSConfiguration, when it has one, written by shard 0
 //   <dir>/<bucket>/encryption         its ServerSideEncryptionConfiguration, likewise
 //   <dir>/<bucket>/index.<shard>      the journal of puts and deletes
-//   <dir>/<bucket>/tmp/<random>       a body on its way in
+//   <dir>/<bucket>/tmp/<random>       a body on its way in; <owner>.apply-<random> a network drive's commit in
+//                                     place, which a start applies again (drive_parts.h)
+//   <dir>/<bucket>/parts/<hash>       the parts' digests of an object a network drive wrote
 //   <dir>/<bucket>/lifecycle          its LifecycleConfiguration, likewise
 //   <dir>/<bucket>/notification       its NotificationConfiguration, likewise
 //   <dir>/<bucket>/object-lock        its ObjectLockConfiguration, likewise, which is never removed
@@ -315,6 +317,8 @@ struct recovery_report
     uint64_t corrupt_files{0};
     // Answered puts whose rename a crash took, moved into place from their pool file.
     uint64_t rolled_forward{0};
+    // Commits in place a crash cut short, applied from their journals.
+    uint64_t applied{0};
     // Noncurrent versions and delete markers read from the files, and copies a crash left of a version kept elsewhere.
     uint64_t versions{0};
     uint64_t version_duplicates{0};
@@ -478,6 +482,13 @@ struct commit_request
     int         body_fd{-1};
     // A rename's: the bytes are an object already, counted in the quotas and stamped by whoever wrote them.
     bool        moved{false};
+    // A commit in place (drive_parts.h): `tmp_name` is its synced apply journal, applied to the key's file only while
+    // the key is still `base` in that file (`base_ino`, `base_dev`) and no other descriptor has it open; otherwise
+    // the answer is not_supported, nothing was written, and the caller commits a whole file instead.
+    bool        in_place{false};
+    object_meta base;
+    uint64_t    base_ino{0};
+    uint64_t    base_dev{0};
 };
 
 // A body being written, from the first byte to the commit.
@@ -968,6 +979,14 @@ public:
     // put in place.
     void open_tmp(std::string_view bucket, std::function<void(int fd, std::string name)> cb);
     void drop_tmp(std::string_view bucket, const std::string& name);
+    // The same for the apply journal of a commit in place of `key`, named for the key's owner, whose start applies it
+    // again if it is still there.
+    void open_apply_journal(std::string_view bucket, std::string_view key,
+                            std::function<void(int fd, std::string name)> cb);
+    // The bucket's own directory and its tmp/, for what a drive keeps beside its objects and the names it makes
+    // there; -1 when there is no such bucket.
+    int bucket_dir_fd(std::string_view bucket) const;
+    int tmp_dir_fd(std::string_view bucket) const;
     // Puts the synced temporary file `tmp`, a version's bytes stored another way under the header `now`, in place
     // of the version `version_id` (empty for the latest) while the index still has it as `was`; `cb` is told
     // precondition_failed when it no longer does, and the file is gone whatever it is told.
@@ -1231,6 +1250,13 @@ private:
     void commit_refuse(const commit_ptr& c, st s);
     // The rest of a pooled commit once its rename is done: the answer, then the syncs.
     void commit_pooled(bucket& b, const commit_ptr& c, int leaf);
+    // A commit in place, under the key's lane: the file taken under a lease while it is still the base, the journal
+    // applied and synced, then indexed as a put.
+    void commit_apply(const commit_ptr& c);
+    void open_tmp_named(std::string_view bucket, std::string name, std::function<void(int fd, std::string name)> cb);
+    void commit_applied(const commit_ptr& c, int64_t r);
+    // The apply journals a crash left in the bucket's tmp/, of keys this shard owns, applied again before it serves.
+    uint64_t replay_apply_journals(bucket& b, const std::string& tmp_path);
     // `versioned` keeps the version a pool file replaces, as a versioned commit would have.
     uint64_t roll_forward_pooled(bucket& b, std::unordered_set<std::string, string_hash, string_equal>& keep, bool versioned);
     void compact_step(std::shared_ptr<bool> alive, const std::string& name);
@@ -1369,6 +1395,8 @@ private:
     // A test hook: a commit of a key with this prefix kills the process after
     // its rename and before its journal record.
     std::string m_kill_after_rename;
+    // A test's: the worker dies after the first range of a commit in place of a key under this prefix is written.
+    std::string m_kill_mid_apply;
     // Test hooks for a change of a key with these prefixes: killed once its events are durable, and never confirmed.
     std::string m_kill_after_event;
     std::string m_hold_confirm;

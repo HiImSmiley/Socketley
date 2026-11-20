@@ -43,6 +43,21 @@ smb() {
     smbclient "//127.0.0.1/$share" -p "$PS" -U "${who%%:*}%${who#*:}" -m "$proto" -c "$cmds" "$@" 2>&1
 }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+# The ETag a drive gives the file's bytes: the multipart one over its 8 MiB parts, md5(md5(part 1)..md5(part N))-N.
+drive_etag() {
+    python3 - "$1" <<'PYTHON'
+import hashlib, sys
+d, n = b"", 0
+with open(sys.argv[1], "rb") as f:
+    while True:
+        b = f.read(8 << 20)
+        if not b:
+            break
+        d += hashlib.md5(b).digest()
+        n += 1
+print(hashlib.md5(d).hexdigest() + "-" + str(n) if n else hashlib.md5(b"").hexdigest())
+PYTHON
+}
 
 # A Python that imports smbprotocol: $SMB_PYTHON when it does, else python3 when it does, else nothing.
 drive_python() {

@@ -14776,14 +14776,40 @@ laid out as its object is, and that file becomes the object, renamed into place
 with nothing copied, when the client closes it, flushes it, or leaves it a second
 without writing; a crash leaves the old object or the new one, and what it takes
 before the commit is lost, as on any file server without persistent handles.
-A write to a file that is already an object goes into a new sparse file beside it,
-which only records the ranges written, and is answered without a copy; the
-commit fills the ranges not written from the object with copy_file_range(2).
-On xfs and btrfs that shares the object's blocks (a reflink), so a commit costs
-what changed; on ext4 and other filesystems without reflinks the kernel copies
-the unchanged bytes once per commit, not once per write. A
-bucket that encrypts or keeps versions has its object written anew from those
-bytes instead. A file a client creates is there,
+.PP
+A write to a file that is already an object goes into a sparse file beside it,
+which records only the ranges written, and is answered without a copy. The
+commit writes those ranges into the object's own file, in place: first into an
+apply journal in
+.IR tmp/ ,
+synced with its name, then into the file, synced, and the journal is removed. A
+start applies a journal that a crash left, so a crash still leaves the old object
+or the new one. A commit in place costs what changed: a 4 KiB change to a 1 GiB
+file commits in about 80 to 180 ms on a laptop's ext4 (three syncs), where
+copying the file took seconds. While a commit writes the file, an S3 or WebDAV
+read of the object waits for it, since the file is held under a lease
+(fcntl(2) F_SETLEASE) that holds every open of it until the commit is done. A
+read already under way is never written under: when the file is open anywhere
+else (a GET in flight, another shard's open of it), the commit makes a whole
+file instead. It copies the ranges not written in from the object with
+copy_file_range(2) and renames the file into place, leaving the old file to
+whoever reads it. So does a commit after the file was cut shorter, and every
+commit in a bucket that keeps versions, whose old version keeps bytes of its
+own. On xfs and btrfs, copy_file_range(2) shares the object's blocks (a reflink),
+so even such a commit costs what changed; on ext4 and other filesystems without
+reflinks, the kernel copies the unchanged bytes, once per commit. A bucket that
+encrypts has its object written anew from the bytes.
+.PP
+An object a drive writes has a multipart ETag over parts of 8 MiB, doubled for a
+file of more than 10,000 such parts (S3's bound):
+md5(md5(part 1) \(.. md5(part N))-N, which S3 clients take for what it is and
+not for the MD5 of the body. Its CRC64NVME (x-amz-checksum-crc64nvme, of type
+FULL_OBJECT) is of the whole bytes, and GET ?partNumber reads its parts. The
+parts' digests are kept in the bucket's
+.I parts/
+directory beside the objects, so a commit hashes again only the parts it
+touched. A key put whole over S3 keeps its plain MD5 ETag; its first change over
+a drive hashes it once. A file a client creates is there,
 empty, at once. A rename within a share is the store's rename, which copies
 nothing, a folder's too, key by key. A folder is made as its marker, and removed
 only empty.
@@ -26829,6 +26855,14 @@ When a commit's key begins with this string, the worker is killed with
 after it renames the body into place and before it writes the journal record.
 A test can thus put a crash at the one step that leaves a file the journal does
 not name. Unset by default.
+.TP
+.B SOCKETLEY_STORAGE_KILL_MID_APPLY
+A test hook that kills a storage worker in the middle of a network drive's
+commit in place. When the key begins with this string, the worker is killed with
+.B SIGKILL
+after the first changed range is written into the object's file and before its
+header, so the next start must apply the commit's journal again. Unset by
+default.
 .TP
 .B SOCKETLEY_STORAGE_KILL_AFTER_EVENT
 A test hook that kills a storage worker after it records an event and before it

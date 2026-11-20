@@ -748,6 +748,20 @@ void storage_run::repin(const std::string& key, std::function<void()> then)
         });
 }
 
+void storage_run::unpin(const std::string& key)
+{
+    for (auto [it, end] = m_unpin_sinks.equal_range(key); it != end;)
+    {
+        if (auto s = it->second.lock())
+        {
+            (*s)();
+            ++it;
+        }
+        else
+            it = m_unpin_sinks.erase(it);
+    }
+}
+
 void storage_run::flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then)
 {
     if (opens.empty())

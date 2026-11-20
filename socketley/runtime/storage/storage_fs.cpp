@@ -10,9 +10,11 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include "drive_parts.h"
 #include "storage_instance.h"
 #include "storage_run.h"
 #include "smb/smb_listener.h"
@@ -20,6 +22,7 @@
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/storage/fs_locks.h"
 #include "../../shared/util/byte_codec.h"
+#include "../../shared/util/crc.h"
 #include "../../shared/util/logging.h"
 
 namespace socketley::storage
@@ -100,12 +103,14 @@ class storage_staging final : public fs::staging, public std::enable_shared_from
 {
 public:
     // `hdr` the room an object header takes at the file's front, the bytes behind it, so the commit makes this file
-    // the object; 0 for a bucket that encrypts, whose object is written anew from these bytes.
+    // the object; 0 for a bucket that encrypts, whose object is written anew from these bytes. `versioned` a bucket
+    // whose old version keeps bytes of its own, so no commit writes over them.
     storage_staging(storage_run& run, std::string bucket, std::string key, int fd, std::string tmp, uint64_t hdr,
-                    object_meta base)
+                    object_meta base, bool versioned)
         : m_run(run), m_bucket(std::move(bucket)), m_key(std::move(key)), m_fd(fd), m_tmp(std::move(tmp)), m_hdr(hdr),
           m_base(std::move(base)), m_lane(run.m_hash.next_lane())
     {
+        m_versioned = versioned;
         if (m_hdr && ::ftruncate(m_fd, static_cast<off_t>(m_hdr)) < 0)
             m_hash_ok = false;
     }
@@ -146,6 +151,7 @@ public:
         // its owner may close meanwhile.
         auto self = shared_from_this();
         const uint64_t end = off + data.size();
+        m_dirty = true;
         // A write that carries on where the digests are goes into them; any other leaves them to the commit's pass.
         if (m_under >= 0)
             m_hash_ok = false;
@@ -205,6 +211,10 @@ public:
         if (n != m_hashed)
             m_hash_ok = false;
         m_size = n;
+        m_dirty = true;
+        // Bytes of the object cut off are not the file's again: only a whole file it is written into can say so.
+        if (m_under >= 0 && n < m_under_size)
+            m_shrunk = true;
         // What lies past the new end is no longer the object's to give, nor what was written there.
         m_under_size = std::min(m_under_size, n);
         for (auto it = m_written.lower_bound(n); it != m_written.end();)
@@ -216,6 +226,12 @@ public:
 
     void read(uint64_t off, uint32_t len, std::function<void(fs::fs_err, std::string)> cb) override
     {
+        // The object's file is the owner's alone while a commit writes into it: a read waits for it, and then reads it.
+        if (m_lent)
+        {
+            m_reads_held.push_back([this, off, len, cb = std::move(cb)]() mutable { read(off, len, std::move(cb)); });
+            return;
+        }
         if (off >= m_size)
         {
             cb(fs::fs_err::ok, {});
@@ -223,75 +239,42 @@ public:
         }
         auto buf = std::make_shared<std::string>(static_cast<size_t>(std::min<uint64_t>(len, m_size - off)), '\0');
         auto self = shared_from_this();
-        if (m_under < 0)
-        {
-            if (!m_run.m_io.pread(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), m_hdr + off,
-                [self, buf, cb](int64_t r)
-                {
-                    if (!*self->m_alive)
-                        return;
-                    if (r < 0)
-                    {
-                        cb(fs::fs_err::io, {});
-                        return;
-                    }
-                    buf->resize(static_cast<size_t>(r));
-                    cb(fs::fs_err::ok, std::move(*buf));
-                }))
-                cb(fs::fs_err::io, {});
-            return;
-        }
-        // Over the object it was made from: what was written comes from this file, the rest from the object, and
-        // past both, zeros. The pieces do not overlap, so they land in the buffer in any order.
-        const uint64_t end = off + buf->size();
-        struct piece { int fd; uint64_t at; uint64_t from; uint64_t len; };
+        // What was written comes from this file, the rest from the object below it, and past both, zeros. The pieces
+        // do not overlap, so they land in the buffer in any order.
         std::vector<piece> pieces;
-        uint64_t at = off;
-        for (auto it = m_written.upper_bound(off); at < end;)
-        {
-            if (it != m_written.begin() && std::prev(it)->second > at)
-            {
-                const uint64_t to = std::min(end, std::prev(it)->second);
-                pieces.push_back({m_fd, at, m_hdr + at, to - at});
-                at = to;
-                continue;
-            }
-            const uint64_t next = it == m_written.end() ? end : std::min(end, it->first);
-            if (at < m_under_size)
-            {
-                const uint64_t to = std::min(next, m_under_size);
-                pieces.push_back({m_under, at, m_under_off + at, to - at});
-            }
-            at = next;
-            if (it != m_written.end() && at == it->first)
-                ++it;
-        }
+        for (const piece& pc : pieces_of(off, off + buf->size()))
+            if (pc.fd >= 0)
+                pieces.push_back(pc);
         if (pieces.empty())
         {
             cb(fs::fs_err::ok, std::move(*buf));
             return;
         }
+        ++m_reads_out;
         auto left = std::make_shared<size_t>(pieces.size());
         auto failed = std::make_shared<bool>(false);
+        const auto one = [this, self, buf, cb, left, failed]()
+        {
+            if (--*left != 0)
+                return;
+            read_done();
+            if (*failed)
+                cb(fs::fs_err::io, {});
+            else
+                cb(fs::fs_err::ok, std::move(*buf));
+        };
         for (const piece& pc : pieces)
             if (!m_run.m_io.pread(pc.fd, buf->data() + (pc.at - off), static_cast<uint32_t>(pc.len), pc.from,
-                [self, buf, cb, left, failed](int64_t r)
+                [self, failed, one](int64_t r)
                 {
                     if (!*self->m_alive)
                         return;
                     *failed = *failed || r < 0;
-                    if (--*left == 0)
-                    {
-                        if (*failed)
-                            cb(fs::fs_err::io, {});
-                        else
-                            cb(fs::fs_err::ok, std::move(*buf));
-                    }
+                    one();
                 }))
             {
                 *failed = true;
-                if (--*left == 0)
-                    cb(fs::fs_err::io, {});
+                one();
             }
     }
 
@@ -306,7 +289,7 @@ public:
             m_queued.push_back(std::move(cb));
             return;
         }
-        if (m_consumed)
+        if (m_consumed || (m_under >= 0 && !m_dirty))
         {
             cb(fs::fs_err::ok);
             return;
@@ -411,6 +394,8 @@ public:
             m_under = o.fd;
             m_under_off = o.data_off;
             m_under_size = o.meta.size;
+            m_under_meta = o.meta;
+            m_prior_known = false;
             m_size = o.meta.size;
             m_hash_ok = false;
             if (::ftruncate(m_fd, static_cast<off_t>(m_hdr + m_size)) < 0)
@@ -433,12 +418,110 @@ private:
         std::function<void(fs::fs_err)> cb;
         std::shared_ptr<storage_staging> self;
     };
-    // The digests of the body, fed in order on one lane of the hash pool.
+    // The digests of the body's parts of drive_part_bytes, fed in order on one lane of the hash pool.
     struct digests
     {
-        md5_stream      md5;
-        checksum_stream ck{default_checksum_algo};
+        std::vector<part_digest>    parts;
+        std::unique_ptr<md5_stream> md5{std::make_unique<md5_stream>()};
+        uint64_t                    crc{0};
+        uint64_t                    len{0};
+
+        void update(const char* p, size_t n)
+        {
+            while (n > 0)
+            {
+                const size_t take = static_cast<size_t>(std::min<uint64_t>(n, drive_part_bytes - len));
+                md5->update(p, take);
+                crc = crc::crc64nvme(p, take, crc);
+                len += take;
+                p += take;
+                n -= take;
+                if (len == drive_part_bytes)
+                {
+                    parts.push_back({md5->finish(), crc});
+                    md5 = std::make_unique<md5_stream>();
+                    crc = 0;
+                    len = 0;
+                }
+            }
+        }
+        // Every part fed, the last one as far as it goes.
+        std::vector<part_digest> all() const
+        {
+            std::vector<part_digest> out = parts;
+            if (len)
+                out.push_back({md5->peek(), crc});
+            return out;
+        }
     };
+    // Where some of a staging's bytes are: a descriptor and its offset, or zeros (fd -1).
+    struct piece { int fd; uint64_t at; uint64_t from; uint64_t len; };
+
+    // The bytes [off, end) as the file has them: what was written in this file, the rest in the object below it,
+    // zeros past both.
+    std::vector<piece> pieces_of(uint64_t off, uint64_t end) const
+    {
+        std::vector<piece> out;
+        if (off >= end)
+            return out;
+        if (m_under < 0)
+        {
+            out.push_back({m_fd, off, m_hdr + off, end - off});
+            return out;
+        }
+        auto it = m_written.upper_bound(off);
+        if (it != m_written.begin() && std::prev(it)->second > off)
+            --it;
+        uint64_t at = off;
+        while (at < end)
+        {
+            if (it != m_written.end() && it->first <= at)
+            {
+                const uint64_t to = std::min(end, it->second);
+                out.push_back({m_fd, at, m_hdr + at, to - at});
+                at = to;
+                ++it;
+                continue;
+            }
+            const uint64_t next = it == m_written.end() ? end : std::min(end, it->first);
+            if (at < m_under_size)
+            {
+                const uint64_t to = std::min(next, m_under_size);
+                out.push_back({m_under, at, m_under_off + at, to - at});
+                at = to;
+                continue;
+            }
+            out.push_back({-1, at, 0, next - at});
+            at = next;
+        }
+        return out;
+    }
+
+    void read_done()
+    {
+        if (--m_reads_out == 0 && m_drained)
+        {
+            auto d = std::move(m_drained);
+            m_drained = nullptr;
+            d();
+        }
+    }
+    // `then` once no read of this staging is in flight.
+    void drained(std::function<void()> then)
+    {
+        if (m_reads_out == 0)
+            then();
+        else
+            m_drained = std::move(then);
+    }
+    void release_reads()
+    {
+        m_lent = false;
+        auto held = std::move(m_reads_held);
+        m_reads_held.clear();
+        for (auto& h : held)
+            h();
+    }
 
     bool held() const { return m_committing || m_consumed || m_renewing; }
 
@@ -447,11 +530,7 @@ private:
         ++m_hash_out;
         auto d = m_digests;
         auto self = shared_from_this();
-        m_run.m_hash.submit(m_lane, [d, buf]()
-        {
-            d->md5.update(buf->data(), buf->size());
-            d->ck.update(buf->data(), buf->size());
-        }, [this, self]()
+        m_run.m_hash.submit(m_lane, [d, buf]() { d->update(buf->data(), buf->size()); }, [this, self]()
         {
             if (--m_hash_out == 0 && m_writes_out == 0 && !m_hashed_then.empty())
             {
@@ -486,130 +565,447 @@ private:
         }
     }
 
-    // The digests taken anew over the bytes as they are, for writes that did not come in order.
-    void rehash(std::function<void(fs::fs_err)> then)
+    // The digests of one part from where its bytes are, on a thread of the hash pool.
+    static bool hash_pieces(const std::vector<piece>& ps, part_digest& d)
     {
-        m_digests = std::make_shared<digests>();
-        m_hashed = 0;
-        auto self = shared_from_this();
-        const auto next = std::make_shared<std::function<void()>>();
-        *next = [this, self, then, next]()
+        md5_stream m;
+        uint64_t crc = 0;
+        std::string buf;
+        for (const piece& p : ps)
         {
-            if (m_hashed == m_size)
+            uint64_t left = p.len, from = p.from;
+            while (left > 0)
             {
-                m_hash_ok = true;
-                hashed([then]() { then(fs::fs_err::ok); });
-                return;
-            }
-            const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(4u * chunk, m_size - m_hashed));
-            auto buf = std::make_shared<std::string>(n, '\0');
-            if (!m_run.m_io.pread(m_fd, buf->data(), n, m_hdr + m_hashed, [this, self, buf, then, next, n](int64_t r)
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(left, chunk));
+                if (p.fd < 0)
+                    buf.assign(n, '\0');
+                else
                 {
-                    if (!*m_alive)
-                        return;
-                    if (r != static_cast<int64_t>(n))
-                    {
-                        then(fs::fs_err::io);
-                        return;
-                    }
-                    feed(buf);
-                    m_hashed += n;
-                    (*next)();
-                }))
-                then(fs::fs_err::io);
-        };
-        (*next)();
+                    buf.resize(n);
+                    if (::pread(p.fd, buf.data(), n, static_cast<off_t>(from)) != static_cast<ssize_t>(n))
+                        return false;
+                }
+                m.update(buf.data(), n);
+                crc = crc::crc64nvme(buf.data(), n, crc);
+                left -= n;
+                from += n;
+            }
+        }
+        d.md5 = m.finish();
+        d.crc = crc;
+        return true;
     }
 
-    // The commit that copies nothing: the header into the room before the bytes, the file synced, and the store's
-    // commit, which renames it into the bucket and journals it as any put's body, so a crash leaves the old object or
-    // this one.
+    using digest_done = std::function<void(fs::fs_err, std::shared_ptr<std::vector<part_digest>>, uint64_t)>;
+
+    // The digests of every part of the bytes as they are: those fed in order when every write came in order, else
+    // the base's for each part no write since touched (from memory, or from the file kept beside the object), and
+    // the rest taken anew.
+    void digest(digest_done then)
+    {
+        const uint64_t part = drive_part_size(m_size);
+        const uint32_t n = drive_part_count(m_size, part);
+        auto out = std::make_shared<std::vector<part_digest>>(n);
+        if (m_under < 0 && m_hash_ok && m_hashed == m_size && part == drive_part_bytes)
+        {
+            *out = m_digests->all();
+            if (out->size() == n)
+            {
+                then(fs::fs_err::ok, out, part);
+                return;
+            }
+            out->assign(n, {});
+        }
+        std::vector<char> touched(n, 1);
+        if (m_under >= 0)
+        {
+            std::fill(touched.begin(), touched.end(), 0);
+            for (const auto& [a, b] : m_written)
+            {
+                if (a >= m_size)
+                    break;
+                for (uint64_t i = a / part; i <= (std::min(b, m_size) - 1) / part; ++i)
+                    touched[static_cast<size_t>(i)] = 1;
+            }
+        }
+        auto pieces = std::make_shared<std::vector<std::vector<piece>>>(n);
+        for (uint32_t i = 0; i < n; ++i)
+            (*pieces)[i] = pieces_of(uint64_t{i} * part, std::min(m_size, (uint64_t{i} + 1) * part));
+        auto prior = std::make_shared<std::vector<part_digest>>(m_prior_known ? m_prior : std::vector<part_digest>{});
+        auto prior_part = std::make_shared<uint64_t>(m_prior_known ? m_prior_part : 0);
+        const bool load = m_under >= 0 && !m_prior_known;
+        const int dirfd = load ? m_run.m_store.bucket_dir_fd(m_bucket) : -1;
+        const std::string rel = part_digests_rel_path(m_key);
+        const object_meta under = m_under_meta;
+        const uint64_t usize = m_under_size, size = m_size;
+        const bool base = m_under >= 0;
+        auto loaded = std::make_shared<bool>(false);
+        auto good = std::make_shared<bool>(true);
+        auto self = shared_from_this();
+        m_run.m_hash.submit(m_lane, [=]()
+        {
+            if (dirfd >= 0)
+            {
+                const int fd = ::openat(dirfd, rel.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd >= 0)
+                {
+                    std::string bytes(static_cast<size_t>(drive_max_parts) * 24 + 256, '\0');
+                    const ssize_t r = ::pread(fd, bytes.data(), bytes.size(), 0);
+                    ::close(fd);
+                    if (r > 0)
+                    {
+                        bytes.resize(static_cast<size_t>(r));
+                        *loaded = decode_part_digests(bytes, under, *prior_part, *prior);
+                    }
+                }
+                if (!*loaded)
+                    prior->clear();
+            }
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                const uint64_t a = uint64_t{i} * part, b = std::min(size, a + part);
+                const bool kept = base && *prior_part == part && i < prior->size() && !touched[i] && b <= usize &&
+                                  (b - a == part || under.size == b);
+                if (kept)
+                    (*out)[i] = (*prior)[i];
+                else if (!hash_pieces((*pieces)[i], (*out)[i]))
+                {
+                    *good = false;
+                    return;
+                }
+            }
+        }, [this, self, then, out, part, load, loaded, prior, prior_part, good]()
+        {
+            if (!*m_alive)
+                return;
+            if (load && *loaded)
+            {
+                m_prior = *prior;
+                m_prior_part = *prior_part;
+                m_prior_known = true;
+            }
+            then(*good ? fs::fs_err::ok : fs::fs_err::io, out, part);
+        });
+    }
+
+    // What the commit writes into the header: the drive's meta, of these parts.
+    object_meta drive_meta(const std::vector<part_digest>& parts, uint64_t part) const
+    {
+        object_meta meta = m_base;
+        set_drive_meta(meta, m_size, part, parts);
+        meta.mtime_ms = static_cast<int64_t>(m_run.m_store.now_ms());
+        return meta;
+    }
+
+    // The commit, with nothing copied that is not needed: written in place into the object's file when it is one no
+    // other version or reader needs as it is (drive_parts.h), else this file made whole and renamed into place. A
+    // crash leaves the old object or this one either way.
     void commit_in_place(std::function<void(fs::fs_err)> cb)
     {
         m_committing = true;
         auto self = shared_from_this();
-        const auto give = [this, self, cb](fs::fs_err e) { end_in_place(cb, e); };
-        hashed([this, self, give, cb]()
+        hashed([this, self, cb]()
         {
-            materialize([this, self, give, cb](fs::fs_err me)
+            digest([this, self, cb](fs::fs_err e, std::shared_ptr<std::vector<part_digest>> parts, uint64_t part)
             {
-            if (me != fs::fs_err::ok)
-            {
-                give(me);
-                return;
-            }
-            if (!m_hash_ok)
-            {
-                rehash([this, self, give, cb](fs::fs_err e)
+                if (e != fs::fs_err::ok)
                 {
-                    if (e != fs::fs_err::ok)
-                    {
-                        give(e);
-                        return;
-                    }
-                    seal_in_place(cb);
-                });
-                return;
-            }
-            seal_in_place(cb);
+                    end_in_place(cb, e);
+                    return;
+                }
+                object_meta meta = drive_meta(*parts, part);
+                // In place the changed bytes are written twice (journal, file); a whole file copies the others once,
+                // so past a third of the file the whole file is the cheaper commit.
+                uint64_t changed = 0;
+                for (const auto& [a, b] : m_written)
+                    if (a < m_size)
+                        changed += std::min(b, m_size) - a;
+                if (m_under >= 0 && !m_versioned && !m_shrunk && m_size >= m_under_size && changed > 0 &&
+                    changed <= m_size / 3)
+                    apply_in_place(std::move(meta), parts, part, cb);
+                else
+                    rename_commit(std::move(meta), parts, part, cb);
             });
         });
     }
 
-    void seal_in_place(std::function<void(fs::fs_err)> cb)
+    // The commit that makes this file the object: what it did not write copied in from the object below
+    // (copy_file_range, which shares the blocks where the file system can), the header written into the room before
+    // the bytes, the file synced, and the store's commit, which renames it into place as any put's body.
+    void rename_commit(object_meta meta, std::shared_ptr<std::vector<part_digest>> parts, uint64_t part,
+                       std::function<void(fs::fs_err)> cb)
     {
         auto self = shared_from_this();
-        object_meta meta = m_base;
-        meta.size = m_size;
-        meta.md5 = m_digests->md5.peek();
-        set_checksum(meta, default_checksum_algo, m_digests->ck.peek_raw());
-        meta.mtime_ms = static_cast<int64_t>(m_run.m_store.now_ms());
-        auto header = std::make_shared<std::string>(encode_object_header(m_key, meta, m_hdr));
-        // A header that outgrew its room (a bucket versioned since) is the copying commit's to make.
-        if (header->size() != m_hdr)
+        materialize([this, self, meta, parts, part, cb](fs::fs_err me) mutable
         {
-            m_committing = false;
-            start(std::move(cb));
-            return;
-        }
-        const auto give = [this, self, cb](fs::fs_err e) { end_in_place(cb, e); };
-        if (!m_run.m_io.pwrite(m_fd, header->data(), static_cast<uint32_t>(header->size()), 0,
-            [this, self, header, meta, give](int64_t w)
+            if (me != fs::fs_err::ok)
             {
-                if (!*m_alive)
-                    return;
-                if (w != static_cast<int64_t>(header->size()) ||
-                    !m_run.m_io.sync(m_fd, true, [this, self, meta, give](int64_t r)
-                    {
-                        if (!*m_alive)
-                            return;
-                        if (r < 0)
-                        {
-                            give(fs::fs_err::io);
-                            return;
-                        }
-                        commit_request req;
-                        req.bucket   = m_bucket;
-                        req.key      = m_key;
-                        req.tmp_name = m_tmp;
-                        req.meta     = meta;
-                        // The name is the store's from here, whether the commit is made or not; this descriptor
-                        // reads the bytes on.
-                        m_run.m_store.drop_tmp(m_bucket, {});
-                        m_dropped = true;
-                        m_consumed = true;
-                        m_run.m_store.commit(std::move(req), [this, self, give](put_result pr)
+                end_in_place(cb, me);
+                return;
+            }
+            auto header = std::make_shared<std::string>(encode_object_header(m_key, meta, m_hdr));
+            // A header that outgrew its room is the copying commit's to make.
+            if (header->size() != m_hdr)
+            {
+                m_committing = false;
+                start(std::move(cb));
+                return;
+            }
+            const auto give = [this, self, cb](fs::fs_err e) { end_in_place(cb, e); };
+            if (!m_run.m_io.pwrite(m_fd, header->data(), static_cast<uint32_t>(header->size()), 0,
+                [this, self, header, meta, parts, part, give](int64_t w)
+                {
+                    if (!*m_alive)
+                        return;
+                    if (w != static_cast<int64_t>(header->size()) ||
+                        !m_run.m_io.sync(m_fd, true, [this, self, meta, parts, part, give](int64_t r)
                         {
                             if (!*m_alive)
                                 return;
-                            if (pr.status == st::ok)
-                                m_run.notify_put(m_bucket, m_key, pr.meta);
-                            give(err_of(pr.status));
-                        });
-                    }))
-                    give(fs::fs_err::io);
-            }))
-            give(fs::fs_err::io);
+                            if (r < 0)
+                            {
+                                give(fs::fs_err::io);
+                                return;
+                            }
+                            commit_request req;
+                            req.bucket   = m_bucket;
+                            req.key      = m_key;
+                            req.tmp_name = m_tmp;
+                            req.meta     = meta;
+                            // The name is the store's from here, whether the commit is made or not; this descriptor
+                            // reads the bytes on.
+                            m_run.m_store.drop_tmp(m_bucket, {});
+                            m_dropped = true;
+                            m_consumed = true;
+                            m_dirty = false;
+                            m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, give](put_result pr)
+                            {
+                                if (!*m_alive)
+                                    return;
+                                if (pr.status == st::ok)
+                                {
+                                    m_run.notify_put(m_bucket, m_key, pr.meta);
+                                    m_committed_meta = meta;
+                                    m_committed_parts = parts;
+                                    m_committed_part = part;
+                                    write_part_digests(meta, part, parts);
+                                }
+                                give(err_of(pr.status));
+                            });
+                        }))
+                        give(fs::fs_err::io);
+                }))
+                give(fs::fs_err::io);
+        });
+    }
+
+    // The commit in place: the ranges written since the base, and the header, into an apply journal in tmp/, synced
+    // with its name; the object's file let go of here and by the key's handles on this shard (a link in tmp/ keeps
+    // it); then the owner's commit, which writes them into the file while no one else has it open. Any other answer
+    // than done or refused is the client's; a refusal (another reader, another version since) is a rename commit.
+    void apply_in_place(object_meta meta, std::shared_ptr<std::vector<part_digest>> parts, uint64_t part,
+                        std::function<void(fs::fs_err)> cb)
+    {
+        auto header = std::make_shared<std::string>(encode_object_header(m_key, meta, m_under_off));
+        auto plan = std::make_shared<apply_plan>();
+        auto src = std::make_shared<std::vector<uint64_t>>();
+        plan->key = m_key;
+        plan->from = m_under_meta;
+        plan->to = meta;
+        plan->file_len = m_under_off + m_size;
+        for (const auto& [a, b] : m_written)
+        {
+            if (a >= m_size)
+                break;
+            plan->ranges.push_back({m_under_off + a, std::min(b, m_size) - a});
+            src->push_back(m_hdr + a);
+        }
+        plan->ranges.push_back({0, header->size()});
+        struct stat st{};
+        if (header->size() != m_under_off || plan->ranges.size() > apply_max_ranges || ::fstat(m_under, &st) != 0)
+        {
+            rename_commit(std::move(meta), parts, part, std::move(cb));
+            return;
+        }
+        plan->ino = static_cast<uint64_t>(st.st_ino);
+        plan->dev = static_cast<uint64_t>(st.st_dev);
+        auto self = shared_from_this();
+        // Reads wait from here; the commit goes on once those in flight are done with the object's file.
+        m_lent = true;
+        drained([this, self, meta, parts, part, cb, header, plan, src]() mutable
+        {
+            m_run.m_store.open_apply_journal(m_bucket, m_key, [this, self, meta, parts, part, cb, header, plan, src](
+                int jfd, std::string jname) mutable
+            {
+                if (!*m_alive)
+                {
+                    if (jfd >= 0)
+                        ::close(jfd);
+                    return;
+                }
+                const int tmpdir = m_run.m_store.tmp_dir_fd(m_bucket);
+                if (jfd < 0 || tmpdir < 0)
+                {
+                    if (jfd >= 0)
+                    {
+                        ::close(jfd);
+                        m_run.m_store.drop_tmp(m_bucket, jname);
+                    }
+                    release_reads();
+                    rename_commit(std::move(meta), parts, part, std::move(cb));
+                    return;
+                }
+                std::string keep = m_run.m_store.tmp_name();
+                keep.insert(keep.find('.') + 1, "keep-");
+                auto ok = std::make_shared<bool>(false);
+                const int tmpfd = m_fd, under = m_under;
+                m_run.m_hash.submit(m_lane, [=]()
+                {
+                    *ok = write_journal(jfd, tmpfd, *plan, *src, *header) && ::fdatasync(jfd) == 0 &&
+                          ::fsync(tmpdir) == 0;
+                    ::close(jfd);
+                    // The object's file outlives this staging's descriptor of it, which it lets go of next.
+                    const std::string proc = "/proc/self/fd/" + std::to_string(under);
+                    *ok = *ok && ::linkat(AT_FDCWD, proc.c_str(), tmpdir, keep.c_str(), AT_SYMLINK_FOLLOW) == 0;
+                }, [this, self, meta, parts, part, cb, plan, jname, keep, ok, tmpdir]() mutable
+                {
+                    if (!*m_alive)
+                        return;
+                    if (!*ok)
+                    {
+                        if (::unlinkat(tmpdir, keep.c_str(), 0) != 0) {}
+                        m_run.m_store.drop_tmp(m_bucket, jname);
+                        release_reads();
+                        rename_commit(std::move(meta), parts, part, std::move(cb));
+                        return;
+                    }
+                    // The journal's name is the commit's from here, whatever its answer.
+                    m_run.m_store.drop_tmp(m_bucket, {});
+                    m_run.m_loop.close_fd(m_under);
+                    m_under = -1;
+                    m_run.unpin(m_bucket + '\0' + m_key);
+                    commit_request req;
+                    req.bucket   = m_bucket;
+                    req.key      = m_key;
+                    req.tmp_name = jname;
+                    req.meta     = meta;
+                    req.in_place = true;
+                    req.base     = m_under_meta;
+                    req.base_ino = plan->ino;
+                    req.base_dev = plan->dev;
+                    m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, cb, keep, tmpdir](
+                        put_result pr) mutable
+                    {
+                        if (!*m_alive)
+                            return;
+                        // The file again, through the link, written into or not.
+                        m_under = ::openat(tmpdir, keep.c_str(), O_RDONLY | O_CLOEXEC);
+                        if (::unlinkat(tmpdir, keep.c_str(), 0) != 0) {}
+                        if (m_under < 0)
+                        {
+                            release_reads();
+                            end_in_place(cb, fs::fs_err::io);
+                            return;
+                        }
+                        if (pr.status == st::not_supported)
+                        {
+                            release_reads();
+                            rename_commit(std::move(meta), parts, part, std::move(cb));
+                            return;
+                        }
+                        if (pr.status == st::ok)
+                            applied(meta, parts, part);
+                        release_reads();
+                        end_in_place(cb, err_of(pr.status));
+                    });
+                });
+            });
+        });
+    }
+
+    // A journal: its head, each range's bytes from this file, the header, and the CRC of them all.
+    static bool write_journal(int jfd, int tmpfd, const apply_plan& plan, const std::vector<uint64_t>& src,
+                              const std::string& header)
+    {
+        const std::string head = encode_apply_head(plan);
+        uint64_t crc = crc::crc64nvme(head.data(), head.size());
+        uint64_t at = 0;
+        const auto put = [&](const char* p, size_t n)
+        {
+            while (n > 0)
+            {
+                const ssize_t w = ::pwrite(jfd, p, n, static_cast<off_t>(at));
+                if (w <= 0)
+                    return false;
+                at += static_cast<uint64_t>(w);
+                p += w;
+                n -= static_cast<size_t>(w);
+            }
+            return true;
+        };
+        if (!put(head.data(), head.size()))
+            return false;
+        std::string buf;
+        for (size_t i = 0; i < src.size(); ++i)
+        {
+            uint64_t left = plan.ranges[i].len, from = src[i];
+            while (left > 0)
+            {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(left, chunk));
+                buf.resize(n);
+                if (::pread(tmpfd, buf.data(), n, static_cast<off_t>(from)) != static_cast<ssize_t>(n))
+                    return false;
+                crc = crc::crc64nvme(buf.data(), n, crc);
+                if (!put(buf.data(), n))
+                    return false;
+                left -= n;
+                from += n;
+            }
+        }
+        crc = crc::crc64nvme(header.data(), header.size(), crc);
+        const std::string trailer = encode_apply_trailer(crc);
+        return put(header.data(), header.size()) && put(trailer.data(), trailer.size());
+    }
+
+    // A commit in place was made: the object's file is the base now, with nothing written over it yet.
+    void applied(const object_meta& meta, const std::shared_ptr<std::vector<part_digest>>& parts, uint64_t part)
+    {
+        m_under_meta = meta;
+        m_under_size = m_size;
+        m_written.clear();
+        m_dirty = false;
+        m_prior = *parts;
+        m_prior_part = part;
+        m_prior_known = true;
+        // What this file held is in the object now; its blocks are given back.
+        if (::ftruncate(m_fd, static_cast<off_t>(m_hdr)) < 0 || ::ftruncate(m_fd, static_cast<off_t>(m_hdr + m_size)) < 0) {}
+        m_run.notify_put(m_bucket, m_key, meta);
+        write_part_digests(meta, part, parts);
+    }
+
+    // The parts' digests of the version committed, kept beside the object for the next staging made over it; a file
+    // lost to a crash is taken anew from the bytes.
+    void write_part_digests(const object_meta& meta, uint64_t part, const std::shared_ptr<std::vector<part_digest>>& parts)
+    {
+        const int dirfd = m_run.m_store.bucket_dir_fd(m_bucket);
+        if (dirfd < 0 || meta.parts == 0)
+            return;
+        auto bytes = std::make_shared<std::string>(encode_part_digests(meta, part, *parts));
+        const std::string rel = part_digests_rel_path(m_key);
+        const std::string tmp = rel + "." + m_run.m_store.tmp_name();
+        auto self = shared_from_this();
+        m_run.m_hash.submit(m_lane, [dirfd, bytes, rel, tmp]()
+        {
+            if (::mkdirat(dirfd, std::string(part_digests_dir).c_str(), 0700) != 0 && errno != EEXIST)
+                return;
+            const int fd = ::openat(dirfd, tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (fd < 0)
+                return;
+            const bool whole = ::write(fd, bytes->data(), bytes->size()) == static_cast<ssize_t>(bytes->size());
+            ::close(fd);
+            if (!whole || ::renameat(dirfd, tmp.c_str(), dirfd, rel.c_str()) != 0)
+                if (::unlinkat(dirfd, tmp.c_str(), 0) != 0) {}
+        }, [self]() {});
     }
 
     // A commit in place answered: as the streamed one is, then whatever waited for it.
@@ -622,8 +1018,17 @@ private:
         auto self = shared_from_this();
         auto after = [this, self, cb, e, queued = std::move(queued)]() mutable
         {
-            // Writes that waited go to a staging made anew, which the commits asked meanwhile then wait for.
-            renew_if_consumed();
+            // Writes that waited go to a staging made anew, which the commits asked meanwhile then wait for, or to
+            // this one again after a commit in place.
+            if (m_consumed)
+                renew_if_consumed();
+            else
+            {
+                auto held = std::move(m_held);
+                m_held.clear();
+                for (auto& h : held)
+                    h();
+            }
             answered(cb, e, std::move(queued));
         };
         if (e == fs::fs_err::ok)
@@ -662,6 +1067,12 @@ private:
             m_under = m_fd;
             m_under_off = m_hdr;
             m_under_size = m_size;
+            m_under_meta = m_committed_meta;
+            m_prior_known = m_committed_parts != nullptr;
+            if (m_committed_parts)
+                m_prior = *m_committed_parts;
+            m_prior_part = m_committed_part;
+            m_shrunk = false;
             m_written.clear();
             m_digests = std::make_shared<digests>();
             m_hashed = 0;
@@ -903,10 +1314,29 @@ private:
     bool         m_renewing{false};
     bool         m_dropped{false};
     bool         m_failing{false};
-    // The object it is read over (its descriptor, where its bytes begin, how many), and the ranges written through it.
+    // The object it is read over (its descriptor, where its bytes begin, how many, the version it is), and the ranges
+    // written through it.
     int          m_under{-1};
     uint64_t     m_under_off{0}, m_under_size{0};
+    object_meta  m_under_meta;
     std::map<uint64_t, uint64_t> m_written;
+    // The parts' digests of that version, once known, and what the last commit made, which a staging made anew is
+    // read over.
+    std::vector<part_digest> m_prior;
+    uint64_t     m_prior_part{0};
+    bool         m_prior_known{false};
+    object_meta  m_committed_meta;
+    std::shared_ptr<std::vector<part_digest>> m_committed_parts;
+    uint64_t     m_committed_part{0};
+    // A bucket that keeps versions; bytes written or cut since the last commit; bytes of the object cut off.
+    bool         m_versioned{false};
+    bool         m_dirty{false};
+    bool         m_shrunk{false};
+    // The object's file is the owner's while a commit in place writes it: reads wait, those in flight counted.
+    bool         m_lent{false};
+    uint32_t     m_reads_out{0};
+    std::function<void()> m_drained;
+    std::vector<std::function<void()>> m_reads_held;
     std::vector<std::function<void()>> m_held;
     // The commit under way, held here so the put waiting for room has an owner, and those asked for meanwhile.
     std::shared_ptr<pump> m_pump;
@@ -956,6 +1386,14 @@ public:
             });
         };
         m_run.m_pin_sinks.emplace(m_bucket + '\0' + m_key, m_repin);
+        // A commit in place takes the key's file alone: the handle lets go of it, and reads through the staging.
+        *m_unpin = [this]()
+        {
+            if (m_fd >= 0)
+                m_run.m_loop.close_fd(m_fd);
+            m_fd = -1;
+        };
+        m_run.m_unpin_sinks.emplace(m_bucket + '\0' + m_key, m_unpin);
     }
     ~storage_handle() override
     {
@@ -1032,6 +1470,8 @@ public:
         m_key = std::move(key);
         m_repin = std::make_shared<std::function<void(std::function<void()>)>>(*m_repin);
         m_run.m_pin_sinks.emplace(m_bucket + '\0' + m_key, m_repin);
+        m_unpin = std::make_shared<std::function<void()>>(*m_unpin);
+        m_run.m_unpin_sinks.emplace(m_bucket + '\0' + m_key, m_unpin);
         bytes::writer w;
         w.u64(m_id);
         w.bytes(m_bucket + '\0' + m_key);
@@ -1157,6 +1597,7 @@ private:
     std::shared_ptr<std::function<void(const fs::lease_break&)>> m_sink{
         std::make_shared<std::function<void(const fs::lease_break&)>>()};
     std::function<void(const fs::lease_break&)> m_on_break;
+    std::shared_ptr<std::function<void()>> m_unpin{std::make_shared<std::function<void()>>()};
     std::shared_ptr<std::function<void(std::function<void()>)>> m_repin{
         std::make_shared<std::function<void(std::function<void()>)>>()};
     std::shared_ptr<std::function<void(std::function<void()>)>> m_flush{
@@ -1509,10 +1950,17 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         object_meta base;
         m_run.replication_mark(s.bucket, key, base, false, false);
         reserve_checksum(base, default_checksum_algo);
-        const bool in_place = !m_run.m_store.bucket_encrypts(s.bucket) &&
-                              m_run.m_store.bucket_versioning(s.bucket) == versioning::off;
-        const uint64_t hdr = in_place ? object_header_len(key, base) : 0;
-        auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name), hdr, std::move(base));
+        const bool in_place = !m_run.m_store.bucket_encrypts(s.bucket);
+        const bool versioned = m_run.m_store.bucket_versioning(s.bucket) != versioning::off;
+        // Room for what the commit adds: the parts' size and, in a versioned bucket, the version it is given.
+        object_meta sized = base;
+        sized.parts = drive_max_parts;
+        sized.extra.emplace_back(std::string(part_sizes_extra), std::string(20, '9'));
+        if (versioned)
+            set_version_extra(sized, version_tag{0, std::string(32, '0'), false});
+        const uint64_t hdr = in_place ? object_header_len(key, sized) : 0;
+        auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name), hdr, std::move(base),
+                                                     versioned);
         // One made meanwhile by another open is the one, and this one goes unused.
         const auto made = [this, s, key, stg, cb, shared]()
         {

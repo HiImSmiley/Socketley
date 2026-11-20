@@ -3,12 +3,16 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstring>
+#include <mutex>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bucket_policy.h"
 #include "disk_chain.h"
+#include "drive_parts.h"
 #include "lifecycle.h"
 #include "s3_tagging.h"
 #include "s3_cors.h"
@@ -104,6 +108,8 @@ object_store::object_store(event_loop& loop, file_io& io, store_options opts)
         m_opts.nshards = 1;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_AFTER_RENAME"))
         m_kill_after_rename = e;
+    if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_MID_APPLY"))
+        m_kill_mid_apply = e;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_AFTER_EVENT"))
         m_kill_after_event = e;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_HOLD_CONFIRM"))
@@ -1532,6 +1538,11 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
                 return;
             }
         }
+        if (rq.in_place)
+        {
+            commit_apply(c);
+            return;
+        }
         // The version is decided before the event is staged, which names it.
         const bool restamp = decide_version(*bp, c->req);
         c->ticket = stage_change(*bp, commit_note(rq));
@@ -1705,6 +1716,171 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
             commit_refuse(c, st::io_error);
         }
     });
+}
+
+// ─── Commits in place ───────────────────────────────────────────────────────
+
+namespace
+{
+
+// What the steps of a commit in place hand each other across the hash pool.
+struct apply_work
+{
+    int         data_fd{-1};
+    int         tmp_fd{-1};
+    std::string rel;
+    std::string journal;
+    std::string key;
+    uint64_t    ino{0};
+    uint64_t    dev{0};
+    object_meta base;
+    int         fd{-1};
+    int64_t     result{0};
+    bool        kill{false};
+};
+
+std::once_flag sigio_ignored;
+
+// The key's file opened for the commit when it is still the base the journal was written over and no other descriptor
+// has it open, under a lease that holds every open of it until the lease is let go of; -EBUSY, the file untouched,
+// when it is not.
+int64_t take_for_apply(apply_work& w)
+{
+    // A lease's break signals the process, which has nothing to do then but let the holder finish.
+    std::call_once(sigio_ignored, [] { ::signal(SIGIO, SIG_IGN); });
+    const int fd = ::openat(w.data_fd, w.rel.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? -EBUSY : -errno;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_ino != w.ino || st.st_dev != w.dev || ::fcntl(fd, F_SETLEASE, F_WRLCK) != 0)
+    {
+        ::close(fd);
+        return -EBUSY;
+    }
+    std::string head(64 * 1024, '\0');
+    const ssize_t n = ::pread(fd, head.data(), head.size(), 0);
+    decoded_header d;
+    if (n > 0)
+    {
+        head.resize(static_cast<size_t>(n));
+        d = decode_object_header(head);
+    }
+    if (n <= 0 || d.status != header_status::ok || d.key != w.key || !same_version(d.meta, w.base) ||
+        !d.moved_from.empty() || static_cast<uint64_t>(st.st_size) != d.header_len + w.base.size)
+    {
+        ::fcntl(fd, F_SETLEASE, F_UNLCK);
+        ::close(fd);
+        return -EBUSY;
+    }
+    w.fd = fd;
+    return 0;
+}
+
+// The journal applied to the file taken, the file synced and let go of, and the journal removed once it is not needed.
+int64_t apply_taken(apply_work& w)
+{
+    int64_t r = -EIO;
+    const int jfd = ::openat(w.tmp_fd, w.journal.c_str(), O_RDONLY | O_CLOEXEC);
+    apply_plan p;
+    uint64_t data_at = 0;
+    if (jfd >= 0 && read_apply_journal(jfd, p, data_at) && p.key == w.key && p.ino == w.ino && p.dev == w.dev &&
+        same_version(p.from, w.base))
+        r = apply_journal(jfd, data_at, w.fd, p, w.kill);
+    if (jfd >= 0)
+        ::close(jfd);
+    ::fcntl(w.fd, F_SETLEASE, F_UNLCK);
+    ::close(w.fd);
+    w.fd = -1;
+    // A journal that was applied is not needed again; one that was not stays for the next start.
+    if (r == 0 && ::unlinkat(w.tmp_fd, w.journal.c_str(), 0) != 0) {}
+    return r;
+}
+
+}   // namespace
+
+void object_store::commit_apply(const commit_ptr& c)
+{
+    const commit_request& rq = c->req;
+    bucket* bp = find_bucket(rq.bucket);
+    if (!bp)
+    {
+        commit_done(c, st::no_such_bucket);
+        return;
+    }
+    // Only a version no other is kept beside is written over, and only while it is still the one the journal was
+    // written against.
+    const auto cur = bp->objects.find(rq.key);
+    if (!m_hash || versioned(*bp, rq.key) || cur == bp->objects.end() || !same_version(cur->second, rq.base))
+    {
+        commit_refuse(c, st::not_supported);
+        return;
+    }
+    // The descriptor this shard keeps for the next GET would keep the lease from being had.
+    kept_drop(rq.bucket, rq.key);
+    auto w      = std::make_shared<apply_work>();
+    w->data_fd  = bp->data_fd;
+    w->tmp_fd   = bp->tmp_fd;
+    w->rel      = object_rel_path(rq.key);
+    w->journal  = rq.tmp_name;
+    w->key      = rq.key;
+    w->ino      = rq.base_ino;
+    w->dev      = rq.base_dev;
+    w->base     = rq.base;
+    w->kill     = !m_kill_mid_apply.empty() && rq.key.starts_with(m_kill_mid_apply);
+    const uint32_t lane = m_hash->next_lane();
+    m_hash->submit(lane, [w]() { w->result = take_for_apply(*w); }, [this, c, w, lane]()
+    {
+        if (!*c->alive)
+        {
+            if (w->fd >= 0)
+                ::close(w->fd);
+            return;
+        }
+        if (w->result < 0)
+        {
+            commit_refuse(c, w->result == -EBUSY ? st::not_supported : errno_status(w->result));
+            if (w->fd >= 0)
+                ::close(w->fd);
+            return;
+        }
+        bucket* bq = find_bucket(c->req.bucket);
+        if (!bq)
+        {
+            ::close(w->fd);
+            commit_done(c, st::no_such_bucket);
+            return;
+        }
+        c->ticket = stage_change(*bq, commit_note(c->req));
+        m_hash->submit(lane, [w]() { w->result = apply_taken(*w); }, [this, c, w]()
+        {
+            if (*c->alive)
+                commit_applied(c, w->result);
+        });
+    });
+}
+
+void object_store::commit_applied(const commit_ptr& c, int64_t r)
+{
+    if (r < 0)
+    {
+        // The file may be part written: its journal stays, and the next start applies it again.
+        LOG_WARN(("storage: a commit in place of \"" + c->req.key + "\" failed (" + std::string(std::strerror(static_cast<int>(-r))) +
+                  "); the next start applies its journal again").c_str());
+        commit_done(c, errno_status(r));
+        return;
+    }
+    bucket* bs = find_bucket(c->req.bucket);
+    if (!bs)
+    {
+        commit_done(c, st::no_such_bucket);
+        return;
+    }
+    ++m_totals.fsyncs;
+    std::string rec;
+    encode_put_record(rec, c->req.key, c->req.meta);
+    journal_append(*bs, rec, nullptr);
+    apply_put(*bs, c->req.key, c->req.meta);
+    invalidate_siblings(c->req.bucket, c->req.key, [this, c]() { commit_done(c, st::ok); });
 }
 
 void object_store::commit_release(const commit_state& c, bool made)
@@ -2452,6 +2628,33 @@ void object_store::tags_written(std::shared_ptr<tag_change> tc, st s, bool chang
 
 void object_store::open_tmp(std::string_view bucket_name, std::function<void(int, std::string)> cb)
 {
+    open_tmp_named(bucket_name, tmp_name(), std::move(cb));
+}
+
+void object_store::open_apply_journal(std::string_view bucket_name, std::string_view key,
+                                      std::function<void(int, std::string)> cb)
+{
+    const std::string name = tmp_name();
+    open_tmp_named(bucket_name,
+                   std::to_string(owner_of(bucket_name, key)) + std::string(apply_infix) + name.substr(name.find('.') + 1),
+                   std::move(cb));
+}
+
+int object_store::bucket_dir_fd(std::string_view bucket_name) const
+{
+    const bucket* b = find_bucket(bucket_name);
+    return !b || b->closing ? -1 : b->dir_fd;
+}
+
+int object_store::tmp_dir_fd(std::string_view bucket_name) const
+{
+    const bucket* b = find_bucket(bucket_name);
+    return !b || b->closing ? -1 : b->tmp_fd;
+}
+
+void object_store::open_tmp_named(std::string_view bucket_name, std::string name,
+                                  std::function<void(int, std::string)> cb)
+{
     bucket* b = find_bucket(bucket_name);
     if (!b || b->closing)
     {
@@ -2460,7 +2663,6 @@ void object_store::open_tmp(std::string_view bucket_name, std::function<void(int
     }
     ++b->active_ops;
     ++m_inflight;
-    std::string name = tmp_name();
     auto alive = m_alive;
     const bool q = m_io->openat(b->tmp_fd, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600,
         [this, alive, bname = std::string(bucket_name), name, cb](int64_t r)

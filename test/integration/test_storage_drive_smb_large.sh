@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Integration test: a 1 GiB file written over SMB and closed becomes its object without being copied: the storage
 # worker writes the file's bytes once (its /proc/<pid>/io write_bytes), the put is done in bounded time, and S3 reads
-# the same bytes, with the MD5 of them as its ETag. Then a change in the middle of it, which S3 reads too.
+# the same bytes, with the multipart ETag of its 8 MiB parts. Then a change in the middle of it, which S3 reads too.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a commit that copies the staged bytes into a new object: about 2 GiB
 #     written where 1 GiB is, and seconds more for the close
 #   * a commit that loses or reorders bytes, or one whose ETag is not the
-#     MD5 of the bytes (a digest taken over the wrong range)
+#     multipart one of the bytes (a part's digest taken over the wrong range)
 #   * a change in the middle of a committed file that S3 does not read, or
 #     that disturbs the bytes around it
 #   * a commit killed between renaming the file into the bucket and its
@@ -49,10 +49,12 @@ echo "  put 1 GiB: $(( (t1 - t0) / 1000000 )) ms, the worker wrote $(( (after - 
 check "smbclient puts the file" "$(echo "$out" | grep -ci 'NT_STATUS')" 0
 # The bytes once, and a margin for the bucket's journal and headers; a copy is 2048.
 check "the worker writes the file's bytes once, not twice" "$([ $(( (after - before) / 1048576 )) -lt 1300 ] && echo yes)" yes
+# Once at least, so the process measured is the one that writes them.
+check "and once at least" "$([ $(( (after - before) / 1048576 )) -ge 1000 ] && echo yes)" yes
 check "and the put is done within 60 s" "$([ $(( (t1 - t0) / 1000000000 )) -lt 60 ] && echo yes)" yes
 check "S3 reads the same bytes" "$(s3 "$ANN" "$U/fotos/big.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/big.bin")"
 etag=$(s3 "$ANN" -I "$U/fotos/big.bin" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: "\(.*\)"/\1/p')
-check "and its ETag is the MD5 of them" "$etag" "$(md5sum "$T/big.bin" | cut -d' ' -f1)"
+check "and its ETag is the multipart one of them, over 8 MiB parts" "$etag" "$(drive_etag "$T/big.bin")"
 
 # A change in the middle, through a client that writes in place.
 PY=$(drive_python)

@@ -8,7 +8,8 @@
 #   * a write after a commit that copies the object into a new staging before
 #     it lands, one staging for each of the frames in flight: a few a second
 #     where thousands are had (the floor is 1000 a second; 8 on 091248ecc),
-#     and the worker writing the whole file again for each (4.3 GB for 180 KB)
+#     and the worker writing the whole file again for each (4.3 GB for 180 KB;
+#     the bound is three times what was written, for a commit in place meanwhile)
 #   * a staging that reads its unwritten ranges from the wrong place: a read
 #     that is not the model's bytes; or a commit that leaves them out: S3's
 #     bytes not the file's
@@ -52,7 +53,7 @@ with open(sys.argv[1], "wb") as f, open(sys.argv[2], "wb") as m:
         f.write(chunk)
         m.write(chunk)
 PYTHON
-want=$(md5sum "$T/model.bin" | cut -d' ' -f1)
+want=$(drive_etag "$T/model.bin")
 for _ in $(seq 1 300); do
     [ "$(s3 "$ANN" -I "$U/fotos/rand.bin" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: "\(.*\)"/\1/p')" = "$want" ] && break
     sleep 0.1
@@ -103,8 +104,12 @@ iops=$(echo "$out" | sed -n 's/^iops //p')
 read -r got _ was <<<"$(echo "$out" | sed -n 's/^wrote //p')"
 check "4 KiB writes and reads in a committed file are answered at over 1000 a second" "$([ "${iops:-0}" -ge 1000 ] && echo yes)" yes
 check "and every read is the bytes the writes so far made" "$(echo "$out" | sed -n 's/^wrong //p')" 0
-check "and the worker writes less than twice what was written meanwhile" \
-    "$([ -n "$got" ] && [ "$got" -lt $(( 2 * was + 4194304 )) ] && echo yes)" yes
+# A client that stalls a second has its file committed meanwhile, in place, which writes the changes twice more.
+check "and the worker writes less than three times what was written meanwhile" \
+    "$([ -n "$got" ] && [ "$got" -lt $(( 3 * was + 8388608 )) ] && echo yes)" yes
+# And the process measured is the one that writes, or the bound above says nothing: the writes reach its staging file,
+# overlapping ones once.
+check "and at least half of it" "$([ -n "$got" ] && [ "$got" -ge $(( was / 2 )) ] && echo yes)" yes
 settled=""
 for _ in $(seq 1 60); do
     [ "$(s3 "$ANN" "$U/fotos/rand.bin" | sha256sum | cut -d' ' -f1)" = "$(sha "$T/model.bin")" ] && { settled=yes; break; }

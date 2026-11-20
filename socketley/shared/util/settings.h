@@ -180,6 +180,8 @@ inline constexpr setting table[] = {
     // ─── tests ───
     {"SOCKETLEY_STORAGE_KILL_AFTER_RENAME", kind::text, audience::test, 0, 0, "none",
      "a commit of a key with this prefix kills the worker"},
+    {"SOCKETLEY_STORAGE_KILL_MID_APPLY", kind::text, audience::test, 0, 0, "none",
+     "a commit in place of a key with this prefix kills the worker after its first range"},
     {"SOCKETLEY_STORAGE_KILL_AFTER_EVENT", kind::text, audience::test, 0, 0, "none",
      "an event of a key with this prefix kills the worker"},
     {"SOCKETLEY_STORAGE_HOLD_CONFIRM", kind::text, audience::test, 0, 0, "none",

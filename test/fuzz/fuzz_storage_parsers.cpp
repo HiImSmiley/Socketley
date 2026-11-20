@@ -14,6 +14,7 @@
 // and 0xF4 to 0xF7 what the disk holds: an object file's first bytes (0xF4, 0xF5) or a journal record (0xF6, 0xF7)
 // and 0xF2, 0xF3 what a WebDAV client and a sibling shard say of locks: an If header, a lock entry
 // and 0xF0, 0xF1 what another runtime's script asks over storage_rpc, and a reply, of the op the next byte names
+// and 0xEE, 0xEF what a network drive keeps beside an object: the file of its parts' digests, and an apply journal
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -27,12 +28,15 @@
 //     other fields carried, and a journal record that decodes encodes to one that decodes to itself;
 //   * an If header's tokens are each a condition of a list it parsed, and a lock entry that decodes encodes to
 //     the same bytes and is taken into a table that then holds it;
-//   * a storage_rpc request or reply that decodes encodes to bytes that decode and encode to themselves.
+//   * a storage_rpc request or reply that decodes encodes to bytes that decode and encode to themselves;
+//   * a file of parts' digests read for the version it names encodes to its bytes again and makes that version's
+//     ETag, and an apply journal that reads encodes to the head it was read from, its ranges inside the file.
 
 #include <chrono>
 
 #include "fuzz_common.h"
 #include "runtime/storage/compression.h"
+#include "runtime/storage/drive_parts.h"
 #include "runtime/storage/exif.h"
 #include "runtime/storage/lifecycle.h"
 #include "runtime/storage/lz4_block.h"
@@ -44,6 +48,7 @@
 #include "runtime/storage/s3_replication.h"
 #include "runtime/storage/s3_select.h"
 
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -332,6 +337,47 @@ void if_case(std::string_view in)
     FUZZ_CHECK(socketley::fs::submitted_tokens(h).size() <= conditions, "an If header gave more tokens than conditions");
 }
 
+// The digests' file read for the version its own fields name, so a fuzzer gets past that check to the parts.
+void part_digests_case(std::string_view in)
+{
+    object_meta m;
+    // After the magic: the size and the time (little-endian u64s), then the MD5 behind its u32 length.
+    if (in.size() >= 8 + 8 + 8 + 4 + 16)
+    {
+        uint64_t size = 0, mtime = 0;
+        std::memcpy(&size, in.data() + 8, 8);
+        std::memcpy(&mtime, in.data() + 16, 8);
+        m.size     = size;
+        m.mtime_ms = static_cast<int64_t>(mtime);
+        std::memcpy(m.md5.data(), in.data() + 28, 16);
+        m.parts = drive_part_count(size, drive_part_bytes);
+    }
+    uint64_t part = 0;
+    std::vector<part_digest> d;
+    if (!decode_part_digests(in, m, part, d))
+        return;
+    FUZZ_CHECK(encode_part_digests(m, part, d) == in, "a file of parts' digests did not encode back to its bytes");
+    object_meta again = m;
+    set_drive_meta(again, m.size, part, d);
+    FUZZ_CHECK(again.md5 == m.md5 && again.parts == m.parts, "parts' digests read back did not make the ETag");
+}
+
+void apply_case(std::string_view in)
+{
+    apply_plan p;
+    uint64_t at = 0;
+    if (!decode_apply(in, p, at))
+        return;
+    FUZZ_CHECK(encode_apply_head(p) == in.substr(0, at), "an apply journal's head did not encode back to its bytes");
+    uint64_t sum = 0;
+    for (const apply_range& r : p.ranges)
+    {
+        FUZZ_CHECK(r.len > 0 && r.off + r.len <= p.file_len, "an apply journal's range reached past its file");
+        sum += r.len;
+    }
+    FUZZ_CHECK(at + sum + apply_trailer_len == in.size(), "an apply journal's ranges did not fill it");
+}
+
 void lock_case(std::string_view in)
 {
     socketley::fs::lock_entry e;
@@ -381,6 +427,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             header_case(in);
         else
             journal_case(in);
+        return 0;
+    }
+    if (data[0] == 0xEE || data[0] == 0xEF)
+    {
+        if (data[0] == 0xEE)
+            part_digests_case(in);
+        else
+            apply_case(in);
         return 0;
     }
     switch (data[0] % 6)

@@ -99,6 +99,15 @@ std::string encode_commit(const commit_request& req)
     w.u8(static_cast<uint8_t>(req.cause));
     put_origin(w, req.who);
     w.flag(req.moved);
+    w.flag(req.in_place);
+    if (req.in_place)
+    {
+        std::string base;
+        encode_put_record(base, req.key, req.base);
+        w.bytes(base);
+        w.u64(req.base_ino);
+        w.u64(req.base_dev);
+    }
     return w.take();
 }
 
@@ -113,9 +122,17 @@ bool decode_commit(std::string_view payload, commit_request& out)
         !r.bytes(out.tmp_name, name_cap) || !r.flag(conditional) ||
         (conditional && (!r.bytes(out.cond.if_match, name_cap) || !r.bytes(out.cond.if_none_match, name_cap))) ||
         !r.view(rec, record_cap) || !r.u8(cause) || cause > static_cast<uint8_t>(change_cause::lifecycle) ||
-        !get_origin(r, out.who) || !r.flag(out.moved))
+        !get_origin(r, out.who) || !r.flag(out.moved) || !r.flag(out.in_place))
         return false;
     out.cause = static_cast<change_cause>(cause);
+    if (out.in_place)
+    {
+        std::string_view base;
+        std::string base_key;
+        if (!r.view(base, record_cap) || !r.u64(out.base_ino) || !r.u64(out.base_dev) ||
+            !decode_record(base, base_key, out.base) || base_key != out.key)
+            return false;
+    }
     return decode_record(rec, key, out.meta) && key == out.key;
 }
 

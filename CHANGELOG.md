@@ -126,14 +126,23 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - **An SMB file is committed without a copy**: the file it is written into is
   laid out as its object and renamed into place, where its whole size was copied
   into a new object at each close or flush (1 GiB: 2 GiB written, now 1 GiB).
+- **An SMB file is committed in place**: a commit writes the ranges changed
+  into the object's own file, behind an apply journal a start applies again, so
+  a 4 KiB change to a 1 GiB file commits in about 80 to 180 ms on a laptop's
+  ext4 and the worker writes about 40 KiB for it (seconds and the whole file
+  before). A read waits for the commit; a commit that finds the file open
+  elsewhere, or comes after a cut, or is in a versioned bucket writes a whole
+  file with copy_file_range instead, a reflink on xfs and btrfs.
+- **An object a drive writes has a multipart ETag** over 8 MiB parts,
+  `md5(md5(part 1)..md5(part N))-N`, its parts' digests kept beside it so a
+  commit hashes only the parts it touched; its CRC64NVME is of the whole bytes.
+  An object put whole over S3 keeps its MD5 ETag.
 - **A write to a committed SMB file no longer copies it**: the write goes into a
   sparse file beside the object and the commit fills the rest with
   copy_file_range, a reflink on xfs and btrfs; one staging per key however many
   frames are in flight (4 KiB random reads and writes 16 deep into a 256 MiB
   file over cifs on a laptop: 8 IOPS and 4.3 GB written for 180 KB before, about
-  30000 IOPS and less than what was written now). A commit on ext4 still copies
-  and syncs the unchanged bytes: a 4 KiB edit of a 1 GiB file takes seconds to
-  commit there.
+  30000 IOPS and less than what was written now).
 - **SMB leases and oplocks**: a client caches reads, writes and open handles as
   it asks, and another client's open, write, rename or lock -- over SMB, S3 or
   WebDAV, on any shard -- breaks what it caches first, the open waiting

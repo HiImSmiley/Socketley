@@ -1742,6 +1742,10 @@ private:
     std::unordered_multimap<std::string, std::weak_ptr<std::function<void(std::function<void()>)>>> m_pin_sinks;
     // Every handle of `key` on this shard pins the object it now is, then `then`.
     void repin(const std::string& key, std::function<void()> then);
+    // Where each handle of a key on this shard lets go of the object file it pinned, while the handle lives.
+    std::unordered_multimap<std::string, std::weak_ptr<std::function<void()>>> m_unpin_sinks;
+    // Every handle of `key` on this shard lets go of its object file, which a commit in place takes alone.
+    void unpin(const std::string& key);
     // Each of `opens` has its writes committed, on whichever shard it is, and then `then`.
     void flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then);
     void flush_delivered(uint64_t open, std::function<void()> done);

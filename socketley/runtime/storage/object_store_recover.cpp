@@ -5,6 +5,7 @@
 // anything.  Nothing here runs once the runtime serves, which is also why the
 // walk of the object files may take threads: they have joined before it does.
 #include "object_store.h"
+#include "drive_parts.h"
 
 #include <algorithm>
 #include <atomic>
@@ -119,6 +120,9 @@ uint64_t clean_tmp(const std::string& path, uint32_t shard, uint32_t nshards,
     for (const auto& e : fs::directory_iterator(path, ec))
     {
         if (keep.contains(e.path().filename().string()))
+            continue;
+        // An apply journal is the owner of its key's to apply, which removes it then.
+        if (e.path().filename().string().find(apply_infix) != std::string::npos)
             continue;
         uint32_t who = 0;
         const bool named  = tmp_owner(e.path().filename().string(), who);
@@ -927,6 +931,7 @@ bool object_store::recover_bucket(const std::string& name, recovery_report& rep,
     const bool versioned_dir = b->vstate != versioning::off || has_versions;
     const uint64_t rolled = roll_forward_pooled(*b, keep, versioned_dir);
     rep.rolled_forward += rolled;
+    rep.applied += replay_apply_journals(*b, base + "/tmp");
     rep.tmp_removed += clean_tmp(base + "/tmp", m_opts.shard, m_opts.nshards, {});
     // What is left in pool/ is empty, cut short or another shard's, and the last two are no refill's.
     clean_tmp(base + "/pool", m_opts.shard, m_opts.nshards, keep);
@@ -1693,6 +1698,75 @@ void object_store::close(bool clean)
         ::close(m_lock_fd);
         m_lock_fd = -1;
     }
+}
+
+// A commit in place cut short by a crash left its journal, synced before the file was touched: applied again here onto
+// a file that is still the version it goes from or already the one it goes to, so the file is the new version whole.
+// One the file has moved on from, or one torn before it was synced, is removed.
+uint64_t object_store::replay_apply_journals(bucket& b, const std::string& tmp_path)
+{
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(tmp_path, ec))
+        if (const std::string n = e.path().filename().string(); n.find(apply_infix) != std::string::npos)
+            names.push_back(n);
+    uint64_t applied = 0;
+    for (const std::string& name : names)
+    {
+        const int jfd = ::openat(b.tmp_fd, name.c_str(), O_RDONLY | O_CLOEXEC);
+        if (jfd < 0)
+            continue;
+        apply_plan p;
+        uint64_t data_at = 0;
+        const bool sound = read_apply_journal(jfd, p, data_at);
+        if (!sound)
+        {
+            // Nothing was written from it; the shard its name names removes it, or shard 0 when none of this split is.
+            uint32_t who = 0;
+            const bool named = tmp_owner(name, who);
+            if ((named && who == m_opts.shard) || (m_opts.shard == 0 && (!named || who >= m_opts.nshards)))
+                if (::unlinkat(b.tmp_fd, name.c_str(), 0) != 0) {}
+            ::close(jfd);
+            continue;
+        }
+        if (owner_of(b.name, p.key) != m_opts.shard)
+        {
+            ::close(jfd);
+            continue;
+        }
+        bool keep = false;
+        const int fd = ::openat(b.data_fd, object_rel_path(p.key).c_str(), O_RDWR | O_CLOEXEC);
+        if (fd >= 0)
+        {
+            std::string head(64 * 1024, '\0');
+            struct stat st{};
+            const ssize_t n = ::pread(fd, head.data(), head.size(), 0);
+            if (n > 0 && ::fstat(fd, &st) == 0 && st.st_ino == p.ino && st.st_dev == p.dev)
+            {
+                head.resize(static_cast<size_t>(n));
+                const decoded_header d = decode_object_header(head);
+                if (d.status == header_status::ok && d.key == p.key && apply_matches(p, d.meta))
+                {
+                    if (const int64_t r = apply_journal(jfd, data_at, fd, p); r == 0)
+                    {
+                        ++applied;
+                        LOG_INFO(("storage: " + b.name + "/" + p.key + " was being written in place when the worker "
+                                  "stopped; its journal is applied").c_str());
+                    }
+                    else
+                    {
+                        keep = true;
+                        LOG_ERROR(("storage: applying the journal of " + b.name + "/" + p.key + " failed: " +
+                                   errstr(static_cast<int>(-r)) + "; it is applied again at the next start").c_str());
+                    }
+                }
+            }
+            ::close(fd);
+        }
+        if (!keep && ::unlinkat(b.tmp_fd, name.c_str(), 0) != 0) {}
+        ::close(jfd);
+    }
+    return applied;
 }
 
 }   // namespace socketley::storage
