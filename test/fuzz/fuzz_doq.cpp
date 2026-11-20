@@ -32,6 +32,10 @@ void flush(endpoint&) {}
 void stop(endpoint&) {}
 size_t open_conns(const endpoint&) { return 0; }
 void endpoint_free::operator()(endpoint*) const {}
+endpoint_ptr open_client(const options&, app&, event_loop&, std::string&) { return {}; }
+std::shared_ptr<conn> dial(endpoint&, const sockaddr_storage&, socklen_t, const std::string&, std::string&) { return {}; }
+void close(conn&, uint64_t) {}
+uint64_t now_ns() { return 0; }
 }   // namespace socketley::quic
 const char* tls_context::server_name(const SSL*) { return "k7m2q9x4w8r3t6y5u1i0o2p4a6.resolver.lab"; }
 

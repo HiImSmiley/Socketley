@@ -15839,7 +15839,13 @@ for an authoritative server, asked as one,
 for a forwarder asked over DNS over TLS (port 853 unless given), or
 .BI https:// host [: port ][/ path ]# name
 for one asked over DNS over HTTPS (port 443, path /dns\-query unless given),
-over HTTP/2 where it offers it and HTTP/1.1 where it does not. The certificate
+over HTTP/2 where it offers it and HTTP/1.1 where it does not,
+.BI quic:// host [: port ]# name
+for one asked over DNS over QUIC (RFC 9250, ALPN doq, port 853 unless given),
+a stream a question, or
+.BI h3:// host [: port ][/ path ]# name
+for one asked over DNS over HTTPS on HTTP/3 (port 443, path /dns\-query
+unless given). The certificate
 of an encrypted forwarder is checked against the system's roots for
 .IR name ;
 one that is not for it is not asked, and its questions fail over to the next
@@ -26792,9 +26798,11 @@ Inherited by worker processes, which have no command line of their own.
 .TP
 .B SOCKETLEY_DNS_UPSTREAM_CA
 A test aid: the CA file a resolver checks the certificates of its
-.B tls://
+.BR tls:// ,
+.BR https:// ,
+.B quic://
 and
-.B https://
+.B h3://
 forwarders against.
 Default: the system's roots.
 .IP

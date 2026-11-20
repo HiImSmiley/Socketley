@@ -203,45 +203,42 @@ bool parse_forward(std::string_view text, uint16_t default_port, std::vector<for
             recursive = false;
             item.remove_prefix(5);
         }
-        else if (item.starts_with("quic://") || item.starts_with("h3://"))
-        {
-            why = "--forward: '" + std::string(item) +
-                  "' is DNS over QUIC, which this build does not carry yet; give host[:port], tls://, https:// or ns://";
-            return false;
-        }
         server s;
-        // tls://address[:port]#name and https://address[:port][/path]#name: the certificate is checked against
-        // the name, which the address alone cannot give.
+        // tls://address[:port]#name, https://address[:port][/path]#name, quic://address[:port]#name and
+        // h3://address[:port][/path]#name: the certificate is checked against the name, which the address cannot give.
         const bool tls = item.starts_with("tls://"), https = item.starts_with("https://");
-        if (tls || https)
+        const bool quic = item.starts_with("quic://"), h3 = item.starts_with("h3://");
+        if (tls || https || quic || h3)
         {
             const std::string_view whole = item;
-            item.remove_prefix(tls ? 6 : 8);
+            item.remove_prefix(tls ? 6 : https ? 8 : quic ? 7 : 5);
             const size_t hash = item.find('#');
             if (hash == std::string_view::npos || hash + 1 == item.size())
             {
                 why = "--forward: '" + std::string(whole) + "' needs the name its certificate is for after '#', as " +
-                      (tls ? "tls://9.9.9.9#dns.quad9.net" : "https://9.9.9.9/dns-query#dns.quad9.net");
+                      (tls ? "tls://9.9.9.9#dns.quad9.net" : quic ? "quic://94.140.14.14#dns.adguard-dns.com"
+                       : h3 ? "h3://1.1.1.1/dns-query#cloudflare-dns.com" : "https://9.9.9.9/dns-query#dns.quad9.net");
                 return false;
             }
             s.name = std::string(item.substr(hash + 1));
             item = item.substr(0, hash);
-            if (https)
+            if (https || h3)
             {
                 const size_t slash = item.find('/');
                 s.path = slash == std::string_view::npos ? std::string("/dns-query") : std::string(item.substr(slash));
                 item = item.substr(0, slash);
             }
-            s.kind = tls ? upstream_kind::tls : upstream_kind::https;
+            s.kind = tls ? upstream_kind::tls : https ? upstream_kind::https : quic ? upstream_kind::quic : upstream_kind::h3;
         }
         else if (item.find("://") != std::string_view::npos)
         {
-            why = "--forward: '" + std::string(item) + "' is no target; give host[:port], ns://, tls:// or https://";
+            why = "--forward: '" + std::string(item) +
+                  "' is no target; give host[:port], ns://, tls://, https://, quic:// or h3://";
             return false;
         }
-        if (!parse_address(item, tls ? 853 : https ? 443 : default_port, s))
+        if (!parse_address(item, tls || quic ? 853 : https || h3 ? 443 : default_port, s))
         {
-            why = "--forward requires [zone=]host[:port], ns://, tls:// or https:// with an address, not '" +
+            why = "--forward requires [zone=]host[:port], ns://, tls://, https://, quic:// or h3:// with an address, not '" +
                   std::string(item) + "'";
             return false;
         }
@@ -612,6 +609,10 @@ void resolve_role::stop()
     m_stopped = true;
     if (m_up)
         m_up->stop();
+    if (m_doq_up)
+        m_doq_up->stop();
+    if (m_h3_up)
+        m_h3_up->stop();
     if (m_box_fd >= 0)
     {
         if (m_box_armed && !m_loop.submit_cancel_request(&m_box_req)) {}
@@ -1007,6 +1008,10 @@ void resolve_role::tick()
     flush_log();
     if (m_up)
         m_up->tick(now_ms());
+    if (m_doq_up)
+        m_doq_up->tick(now_ms());
+    if (m_h3_up)
+        m_h3_up->tick(now_ms());
     if (m_build && m_build->done.load(std::memory_order_acquire))
     {
         m_build->th.join();
@@ -1703,6 +1708,37 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
 {
     if (m_stopped)
         return false;
+    if (to.kind == upstream_kind::quic || to.kind == upstream_kind::h3)
+    {
+        const char* ca = settings::text("SOCKETLEY_DNS_UPSTREAM_CA");
+        bool sent = false;
+        if (to.kind == upstream_kind::quic)
+        {
+            if (!m_doq_up)
+                m_doq_up = std::make_unique<doq_client>(m_loop, m_handler,
+                                                        [this](uint64_t t, std::string_view m) { quic_answer(t, m); },
+                                                        ca ? ca : "");
+            sent = m_doq_up->send(ticket, to.addr, to.len, to.name, query, len);
+        }
+        else
+        {
+            if (!m_h3_up)
+                m_h3_up = std::make_unique<socketley::h3::client>(
+                    m_loop, m_handler,
+                    [this](uint64_t t, int status, std::string body) {
+                        quic_answer(t, status == 200 ? std::string_view(body) : std::string_view{});
+                    },
+                    ca ? ca : "");
+            sent = m_h3_up->post(ticket, to.addr, to.len, to.name, to.path, "application/dns-message",
+                                 std::string(reinterpret_cast<const char*>(query), len));
+        }
+        if (!sent)
+            return false;
+        ++m_c.upstream_sent;
+        m_tls_sent_ns[ticket] = turn_clock::now_ns();
+        arm_timer();
+        return true;
+    }
     if (to.kind != upstream_kind::plain)
     {
         if (!m_up)
@@ -1794,10 +1830,34 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
     return true;
 }
 
+void resolve_role::quic_answer(uint64_t ticket, std::string_view msg)
+{
+    if (m_stopped)
+        return;
+    if (const auto it = m_tls_sent_ns.find(ticket); it != m_tls_sent_ns.end())
+    {
+        if (!msg.empty())
+            m_upstream_rtt.observe(it->second, turn_clock::now_ns());
+        m_tls_sent_ns.erase(it);
+    }
+    if (msg.empty())
+    {
+        ++m_c.upstream_failed;
+        m_resolver->failed(ticket, now_ms());
+    }
+    else
+        m_resolver->answer(ticket, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), now_ms());
+    arm_timer();
+}
+
 void resolve_role::cancel(uint64_t ticket)
 {
     if (m_up)
         m_up->cancel(ticket);
+    if (m_doq_up)
+        m_doq_up->cancel(ticket);
+    if (m_h3_up)
+        m_h3_up->cancel(ticket);
     m_tls_sent_ns.erase(ticket);
     const auto it = m_exchanges.find(ticket);
     if (it == m_exchanges.end() || it->second->cancelled)
@@ -1839,6 +1899,16 @@ bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
         return true;
     if (m_up && m_up->on_cqe(req, cqe))
         return true;
+    if (m_doq_up && m_doq_up->owns(req))
+    {
+        m_doq_up->completion(req, cqe->res);
+        return true;
+    }
+    if (m_h3_up && m_h3_up->owns(req))
+    {
+        m_h3_up->completion(req, cqe->res);
+        return true;
+    }
     const auto r = m_requests.find(req);
     if (r == m_requests.end())
         return false;
@@ -1931,8 +2001,12 @@ std::string resolve_role::stats_lines() const
         << "upstream_mismatched:" << rc.mismatched << "\n"
         << "upstream_dot_sent:" << (m_up ? m_up->counted().dot_sent : 0) << "\n"
         << "upstream_doh_sent:" << (m_up ? m_up->counted().doh_sent : 0) << "\n"
+        << "upstream_doq_sent:" << (m_doq_up ? m_doq_up->counted().sent : 0) << "\n"
+        << "upstream_h3_sent:" << (m_h3_up ? m_h3_up->counted().sent : 0) << "\n"
+        << "upstream_quic_connects:" << (m_doq_up ? m_doq_up->counted().connects : 0) + (m_h3_up ? m_h3_up->counted().connects : 0) << "\n"
         << "upstream_tls_connects:" << (m_up ? m_up->counted().connects : 0) << "\n"
-        << "upstream_tls_failed:" << (m_up ? m_up->counted().failed : 0) << "\n"
+        << "upstream_tls_failed:" << (m_up ? m_up->counted().failed : 0) + (m_doq_up ? m_doq_up->counted().failed : 0) +
+               (m_h3_up ? m_h3_up->counted().failed : 0) << "\n"
         << "upstream_h2:" << (m_up ? m_up->counted().h2 : 0) << "\n"
         << "upstream_h1:" << (m_up ? m_up->counted().h1 : 0) << "\n"
         << "referrals_followed:" << rc.referrals << "\n"

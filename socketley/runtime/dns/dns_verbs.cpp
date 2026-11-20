@@ -430,6 +430,10 @@ void resolve_role::off_loop(std::function<std::string(bool&)> work, verb_done th
 
 void resolve_role::finish_jobs()
 {
+    if (m_doq_up)
+        m_doq_up->flush();
+    if (m_h3_up)
+        m_h3_up->flush();
     for (size_t i = 0; i < m_jobs.size();)
     {
         verb_job& j = *m_jobs[i];

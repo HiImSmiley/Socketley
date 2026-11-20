@@ -35,6 +35,8 @@ enum class upstream_kind : uint8_t
     plain,
     tls,
     https,
+    quic,   // DNS over QUIC (RFC 9250)
+    h3,     // DNS over HTTPS over HTTP/3
 };
 
 struct server

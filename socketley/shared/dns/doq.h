@@ -63,4 +63,40 @@ public:
     std::unique_ptr<impl> m;
 };
 
+// The client side, for --forward quic://: one connection to each server, kept and shared by every question to it at
+// once, each a stream of its own; a question's ID is 0 on the wire and the answer is handed back under the one it had.
+class doq_client
+{
+public:
+    // A ticket's answer, or empty when it failed.
+    using answer_fn = std::function<void(uint64_t ticket, std::string_view msg)>;
+
+    // `ca` is what the servers' certificates are checked against, the system's roots when empty.
+    doq_client(event_loop& loop, io_handler* owner, answer_fn answer, std::string ca);
+    ~doq_client();
+    doq_client(const doq_client&) = delete;
+    doq_client& operator=(const doq_client&) = delete;
+
+    // `query` to the server at `to`, its certificate checked against `name`; false when it could not be sent at all.
+    bool send(uint64_t ticket, const sockaddr_storage& to, socklen_t to_len, const std::string& name,
+              const uint8_t* query, size_t len);
+    void cancel(uint64_t ticket);
+    bool owns(const io_request* req) const;
+    void completion(io_request* req, int res);
+    // Once a turn: the answers found handed on, then what is to be sent written.
+    void flush();
+    // Connections with nothing asked of them for a while closed.
+    void tick(int64_t now_ms);
+    void stop();
+
+    struct counters
+    {
+        uint64_t sent{0}, connects{0}, failed{0};
+    };
+    const counters& counted() const;
+
+    struct impl;
+    std::unique_ptr<impl> m;
+};
+
 }   // namespace socketley::dns

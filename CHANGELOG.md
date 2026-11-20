@@ -34,6 +34,10 @@ Two refusals are new, and a setup that relied on what they refuse needs a change
 - `--forward` takes `tls://addr[:port]#name` (DNS over TLS) and `https://addr[:port][/path]#name` (DNS over HTTPS,
   HTTP/2 or HTTP/1.1), one connection kept to each and its certificate checked against `name`. A private block's
   reverse zone given a forwarder (`168.192.in-addr.arpa=192.168.1.1`) is asked of it instead of answered locally.
+- `--forward` takes `quic://addr[:port]#name` (DNS over QUIC, RFC 9250) and `h3://addr[:port][/path]#name` (DNS over
+  HTTPS on HTTP/3): the QUIC endpoint dials as a client too, one connection kept to each forwarder and its questions
+  each a stream of it, closed after 30 seconds without one, and counted as `transport="doq"` and `"h3"`.
+  `fuzz_quic_endpoint` feeds the endpoint datagrams from many sources.
 - A resolver keeps its cache across a restart: written to `cache-<shard>.snap` when it stops, read back when it
   starts with the time it was down taken off every TTL.
 - With `--shards`, a resolver's lists are compiled once, by shard 0, and read by the others.

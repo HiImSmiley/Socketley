@@ -32,6 +32,8 @@
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/util/top_k.h"
 #include "dns_upstream.h"
+#include "../../shared/dns/doq.h"
+#include "../../shared/http/h3_client.h"
 
 class dns_instance;
 namespace worker_proto { struct verb_call; }
@@ -133,7 +135,8 @@ public:
     // false for no verb of a resolver's.
     using verb_done = std::function<void(std::string)>;
     bool run_verb(const worker_proto::verb_call& call, verb_done done);
-    // The verbs' work done off the loop handed back, each turn and each tick.
+    // The verbs' work done off the loop handed back, each turn and each tick; and the QUIC upstreams' answers and
+    // packets.
     void finish_jobs();
 
     struct counters
@@ -197,8 +200,11 @@ private:
     // cache-<shard>.snap: read at start, written at stop on a thread joined before the role goes.
     std::string m_snap_path;
     std::thread m_snap_writer;
-    // tls:// and https:// forwarders, a connection to each kept.
+    // tls:// and https:// forwarders, a connection to each kept; quic:// and h3:// ones on QUIC's client role.
     std::unique_ptr<upstream_pool> m_up;
+    std::unique_ptr<doq_client> m_doq_up;
+    std::unique_ptr<socketley::h3::client> m_h3_up;
+    void quic_answer(uint64_t ticket, std::string_view msg);
     // Whether a --forward rule other than the root's holds `name`, which is then asked rather than answered here.
     bool forwarded(std::string_view name) const;
 
