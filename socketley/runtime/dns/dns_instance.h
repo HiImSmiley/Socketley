@@ -141,6 +141,10 @@ public:
     // DNS over TLS (RFC 7858) on this port, under --tls's certificate; 0 for none.
     void set_dot_port(uint16_t port) { m_dot_port = port; }
     uint16_t get_dot_port() const { return m_dot_port; }
+    // DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port, which the entrance reaches by
+    // --domain; 0 for none.
+    void set_doh_port(uint16_t port) { m_doh_port = port; }
+    uint16_t get_doh_port() const { return m_doh_port; }
     uint64_t get_logs_keep() const { return m_logs_keep; }
     // Whether it resolves at all: --recursion or --forward given.
     bool resolves() const { return !m_recursion.empty() || !m_forward.empty(); }
@@ -175,6 +179,7 @@ private:
     bool        m_logs{true};
     uint64_t    m_logs_keep{7ull * 86400};
     uint16_t    m_dot_port{0};
+    uint16_t    m_doh_port{0};
 
     std::unique_ptr<socketley::dns::dns_run> m_run;
     // Runs the ring still owes completions to, freed once it owes them none.

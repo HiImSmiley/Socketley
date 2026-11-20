@@ -33,7 +33,7 @@ constexpr row rows[] = {
     {"--bind", "SPKTDIBMEURXWL", "text", "Bind address", "Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
     {"--listen", "SPKT", "text", "Unix socket", "Listen on a unix socket instead of a port.", "Network", {}, "unix:/run/socketley/app.sock"},
     {"--shards", "SPKTDIBMEXWL", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
-    {"--domain", "SPKTIBEURXWL", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
+    {"--domain", "SPKTIBEURXWLD", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
     {"--cpus", "SCPKTDIBMERXWL", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
 
     // ── TLS ─────────────────────────────────────────────────────────────────
@@ -155,6 +155,7 @@ constexpr row rows[] = {
     {"--blocklist", "D", "list", "Block lists", "Files of names it answers 0.0.0.0 for: hosts, one domain a line, ||name^.", "Resolver", {}, "/etc/socketley/lists/ads.txt"},
     {"--allowlist", "D", "list", "Allow lists", "Files of names never blocked, whatever a block list says.", "Resolver", {}, "/etc/socketley/lists/ok.txt"},
     {"--dot", "D", "int", "DNS over TLS", "A port where it answers over TLS (RFC 7858), under --tls's certificate.", "Resolver", {}, "853"},
+    {"--doh", "D", "int", "DNS over HTTPS", "A port on 127.0.0.1 for /dns-query (RFC 8484), reached through the entrance by --domain.", "Resolver", {}, "8053"},
     {"--block-answer", "D", "choice", "Block answer", "What a blocked name is answered with: null (0.0.0.0 and ::), nxdomain, nodata, refused, or an address.", "Resolver", "null,nxdomain,nodata,refused"},
 
     // ── sync ────────────────────────────────────────────────────────────────
@@ -433,6 +434,7 @@ constexpr state_key_row state_keys[] = {
     {"--allowlist", "allowlist"},
     {"--block-answer", "block_answer"},
     {"--dot", "dot"},
+    {"--doh", "doh"},
     {"--clients", "clients"},
     {"--issuer", "issuer"},
     {"--cookie-domain", "cookie_domain"},

@@ -15717,7 +15717,7 @@ each shard keeps its share. Read at start.
 Keeps a line for every question a resolving client asks, the default for a
 resolver:
 .BI client= address
-.BI proto= udp|tcp|dot|unix
+.BI proto= udp|tcp|dot|doh|unix
 (unix: through the mailbox of
 .BR daemon.resolver )
 .BI q= name
@@ -15760,6 +15760,34 @@ connection that has asked nothing for
 to a multiple of 468 bytes (RFC 8467); one that offers keepalive (RFC 7828) is
 told the idle time, over DoT and TCP and never over UDP. On every transport a
 client cookie (RFC 7873) is answered with a server cookie of RFC 9018's form.
+.TP
+.BI \-\-doh " port"
+DNS over HTTPS (RFC 8484): an HTTP/1.1 listener on 127.0.0.1 at this port that
+answers
+.B GET /dns\-query?dns=
+(the query in base64url, unpadded) and
+.B POST /dns\-query
+with a body of
+.BR application/dns\-message ,
+with the answer of that type and
+.B Cache\-Control: max\-age
+of its records' smallest TTL. With
+.BR \-\-domain ,
+the entrance routes those names to it and serves them over TLS, HTTP/2 and
+HTTP/3, so
+.BI https:// name /dns\-query
+is the resolver's address for browsers and phones. The client is the address
+the entrance forwards in X\-Forwarded\-For, taken only from a connection of
+this machine; one
+.B \-\-recursion
+does not name is answered 403. A request that is not one is answered 400, 405,
+413 or 415, another path 404. Requires
+.B \-\-recursion
+or
+.BR \-\-forward ;
+.B \-\-domain
+on a dns runtime requires
+.BR \-\-doh .
 .PP
 .B \-\-rate\-limit
 .I n

@@ -12,6 +12,8 @@
 #include <unistd.h>
 
 #include "shared/dns/cache.h"
+#include "shared/http/doh.h"
+#include "shared/util/base64.h"
 #include "shared/dns/filter.h"
 #include "shared/dns/message.h"
 #include "shared/dns/special_use.h"
@@ -655,4 +657,49 @@ TEST_CASE("wire: a record's data comes out with its names whole, and data that l
     REQUIRE(expand_rdata(reinterpret_cast<const uint8_t*>(s.data()), s.size(), type::SOA, at, 38, out));
     CHECK(out == wire_of("ns.example.") + wire_of("hostmaster.example.") + std::string(20, '\x01'));
     CHECK_FALSE(expand_rdata(reinterpret_cast<const uint8_t*>(s.data()), s.size(), type::SOA, at, 37, out));
+}
+
+TEST_CASE("doh: the query a request carries, and how long its answer may be kept")
+{
+    namespace doh = socketley::http::doh;
+    // A query for example. A, and its base64url: unpadded as RFC 8484 4.1 asks, padded as some clients send it.
+    const std::string q = std::string("\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12) + wire_of("example.") +
+                          std::string("\x00\x01\x00\x01", 4);
+    std::string b64 = socketley::base64url::encode(q);
+    while (!b64.empty() && b64.back() == '=')
+        b64.pop_back();
+    std::string msg;
+    CHECK(doh::take_query("GET", "dns=" + b64, "", "", msg) == 0);
+    CHECK(msg == q);
+    CHECK(doh::take_query("GET", "ct=x&dns=" + b64 + "&z=1", "", "", msg) == 0);
+    CHECK(msg == q);
+    CHECK(doh::take_query("GET", "dns=" + socketley::base64url::encode(q), "", "", msg) == 0);
+    CHECK(doh::take_query("GET", "dns=%%%", "", "", msg) == 400);
+    CHECK(doh::take_query("GET", "name=example", "", "", msg) == 400);
+    CHECK(doh::take_query("GET", "xdns=" + b64, "", "", msg) == 400);
+    CHECK(doh::take_query("POST", "", "application/dns-message", q, msg) == 0);
+    CHECK(msg == q);
+    CHECK(doh::take_query("POST", "", "Application/DNS-Message; charset=x", q, msg) == 0);
+    CHECK(doh::take_query("POST", "", "text/plain", q, msg) == 415);
+    CHECK(doh::take_query("POST", "", "application/dns-message", "short", msg) == 400);
+    CHECK(doh::take_query("POST", "", "application/dns-message", std::string(65536, 'x'), msg) == 413);
+    CHECK(doh::take_query("PUT", "", "application/dns-message", q, msg) == 405);
+
+    // An answer of two A records with TTLs 300 and 60, and an OPT (whose "TTL" is flags) after them: 60.
+    std::string a = q;
+    a[2] = '\x81';
+    a[3] = '\x80';
+    a[7] = 2;
+    a[11] = 1;
+    const auto rr = [&](uint32_t ttl) {
+        a += std::string("\xc0\x0c\x00\x01\x00\x01", 6);
+        socketley::bytes::append_be32(a, ttl);
+        a += std::string("\x00\x04\xc0\x00\x02\x01", 6);
+    };
+    rr(300);
+    rr(60);
+    a += std::string("\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00", 11);
+    CHECK(doh::max_age(reinterpret_cast<const uint8_t*>(a.data()), a.size()) == 60);
+    // No records at all: nothing for a cache to keep.
+    CHECK(doh::max_age(reinterpret_cast<const uint8_t*>(q.data()), q.size()) == 0);
 }

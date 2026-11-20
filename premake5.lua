@@ -3203,7 +3203,9 @@ project "test_dns_core"
         "socketley/shared/dns/message.cpp",
         "socketley/shared/dns/special_use.cpp",
         "socketley/shared/dns/cache.cpp",
-        "socketley/shared/dns/filter.cpp"
+        "socketley/shared/dns/filter.cpp",
+        "socketley/shared/http/doh.cpp",
+        "socketley/shared/util/base64.cpp"
     }
 
     filter "configurations:Debug"

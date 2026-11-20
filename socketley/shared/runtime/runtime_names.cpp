@@ -131,6 +131,8 @@ bool speaks_http(const runtime_instance& rt)
             return static_cast<const proxy_instance&>(rt).get_protocol() == protocol_http && !is_entrance(rt);
         case runtime_mail:
             return static_cast<const mail_instance&>(rt).get_web_port() != 0;
+        case runtime_dns:
+            return static_cast<const dns_instance&>(rt).get_doh_port() != 0;
         case runtime_tunnel:
             return static_cast<const tunnel_instance&>(rt).get_mode() == tunnel_instance::mode::edge;
         default:
@@ -147,6 +149,9 @@ std::string http_address(const runtime_instance& r)
 {
     if (r.get_type() == runtime_mail)
         return "127.0.0.1:" + std::to_string(static_cast<const mail_instance&>(r).get_web_port());
+    // A dns runtime's DoH listener, which is plain HTTP on loopback whatever --tls says of DoT.
+    if (r.get_type() == runtime_dns)
+        return "127.0.0.1:" + std::to_string(static_cast<const dns_instance&>(r).get_doh_port());
     if (r.get_tls())
         return {};
     if (!r.get_listen_path().empty())

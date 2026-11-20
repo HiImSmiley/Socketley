@@ -1,6 +1,7 @@
 #include "dns_instance.h"
 #include "dns_answer.h"
 #include "dns_resolve.h"
+#include "dns_doh.h"
 #include "dns_sign.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
@@ -296,6 +297,12 @@ public:
     size_t tcp_count() const { return m_conns.size(); }
     std::shared_ptr<const zone_set> zones() const { return m_zones; }
     const resolve_role* role() const { return m_role.get(); }
+    const doh_server* doh() const { return m_doh.get(); }
+    void on_loop_turn()
+    {
+        if (m_doh)
+            m_doh->on_loop_turn();
+    }
 
 private:
     struct udp_ep
@@ -454,6 +461,8 @@ private:
     std::vector<std::unique_ptr<udp_ep>> m_udp;
     std::vector<std::unique_ptr<tcp_listener>> m_tcp;
     std::unique_ptr<tls_context> m_tls;
+    // --doh's HTTP listener, the resolver's.
+    std::unique_ptr<doh_server> m_doh;
     // --dot with a certificate the entrance has not written yet: its listeners open when it is there.
     bool m_cert_wait{false};
     std::unordered_map<uint64_t, std::shared_ptr<tcp_conn>> m_conns;
@@ -622,6 +631,12 @@ bool dns_run::start(std::string& why)
     }
     if (m_role)
         m_role->set_idle(tcp_idle_secs, m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : dot_idle_secs);
+    if (m_role && m_owner.get_doh_port())
+    {
+        m_doh = std::make_unique<doh_server>(m_owner, m_loop, this, *m_role);
+        if (!m_doh->start(m_owner.get_doh_port(), shards, why))
+            return false;
+    }
     for (auto& ep : m_udp)
         arm_udp(*ep);
     for (auto& l : m_tcp)
@@ -783,6 +798,8 @@ void dns_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    if (m_doh)
+        m_doh->stop();
     if (m_role)
         m_role->stop();
     for (auto& ep : m_udp)
@@ -1621,6 +1638,8 @@ void dns_run::tick()
         arm_accept(*l);
     if (m_role)
         m_role->tick();
+    if (m_doh)
+        m_doh->tick(now);
     // The certificate the entrance was to write is there: DoT opens.
     if (m_cert_wait && !certificate_to_come())
     {
@@ -1985,6 +2004,8 @@ void dns_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     if (m_role && m_role->on_cqe(req, cqe))
         return;
+    if (m_doh && m_doh->on_cqe(req, cqe))
+        return;
     if (req == &m_wake_req)
     {
         m_wake_armed = false;
@@ -2205,6 +2226,12 @@ std::string dns_instance::config_refusal() const
         return "dns: --tls secures --dot, DNS over TLS on a port of its own such as 853; port 53 never speaks TLS\n";
     if (m_dot_port && !get_tls())
         return "dns: --dot requires --tls, with --cert and --key or the certificate of its entrance (--proxy)\n";
+    if (m_doh_port && !resolves())
+        return "dns: --doh answers what it resolves, and without --recursion or --forward it resolves nothing\n";
+    if (m_doh_port && (m_doh_port == effective_port() || m_doh_port == m_dot_port))
+        return "dns: --doh needs a port of its own; " + std::to_string(m_doh_port) + " is taken by another of its own\n";
+    if (!get_domains().empty() && !m_doh_port)
+        return "dns: --domain names what the entrance reaches over HTTP, and a dns runtime speaks it only with --doh\n";
     if (m_dot_port && m_dot_port == effective_port())
         return "dns: --dot needs a port of its own; " + std::to_string(m_dot_port) + " is the runtime's port\n";
     socketley::dns::recursion_access access;
@@ -2291,6 +2318,8 @@ bool dns_instance::runs_drained()
 void dns_instance::on_loop_turn()
 {
     m_graveyard.reap();
+    if (m_run)
+        m_run->on_loop_turn();
 }
 
 std::string dns_instance::stats_lines() const
@@ -2340,5 +2369,14 @@ std::string dns_instance::stats_lines() const
             << "signatures_kept:" << m_run->signatures_kept() << "\n";
     if (const auto* role = m_run->role())
         out << role->stats_lines();
+    if (const auto* doh = m_run->doh())
+    {
+        const auto& d = doh->counted();
+        out << "doh_requests:" << d.requests << "\n"
+            << "doh_get:" << d.get << "\n"
+            << "doh_post:" << d.post << "\n"
+            << "doh_refused:" << d.refused << "\n"
+            << "doh_forbidden:" << d.forbidden << "\n";
+    }
     return out.str();
 }

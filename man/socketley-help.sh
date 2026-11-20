@@ -1754,6 +1754,7 @@ flags_options() {
     echo "│ --logs / --no-logs     │ A line a question (resolver: on)    │"
     echo "│ --logs-keep <dur>      │ How long a day's file stays (7d)    │"
     echo "│ --dot <port>           │ DNS over TLS (853), needs --tls     │"
+    echo "│ --doh <port>           │ /dns-query on 127.0.0.1, --domain   │"
     echo "└────────────────────────┴─────────────────────────────────────┘"
     echo ""
 

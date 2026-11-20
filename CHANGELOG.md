@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--dot <port>` serves DNS over TLS (RFC 7858, ALPN `dot`) under `--tls` with `--cert`/`--key`, or the certificate of
   the runtime's entrance, waited for until it is written. Padded queries are answered padded to 468-byte blocks over
   DoT (RFC 8467), keepalive is offered over TCP and DoT (RFC 7828), and client cookies get a server cookie (RFC 9018).
+- `--doh <port>` answers DNS over HTTPS (RFC 8484, GET and POST of `/dns-query`) on 127.0.0.1; with `--domain` the
+  entrance serves it over TLS, HTTP/2 and HTTP/3, taking the client's address from the entrance's X-Forwarded-For.
 - `daemon.resolver = "<dns runtime>"` in the daemon's config.lua has the daemon and its runtimes ask every name of
   that resolver's mailbox, so a mail runtime's DANE takes the AD bit of a validating resolver of this machine.
 

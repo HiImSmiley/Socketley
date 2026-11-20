@@ -934,6 +934,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.dns_logs = d->get_logs();
             cfg.dns_logs_keep = d->get_logs_keep();
             cfg.dns_dot = d->get_dot_port();
+            cfg.dns_doh = d->get_doh_port();
             break;
         }
         case runtime_sync:
@@ -1514,6 +1515,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_int_field("logs_keep", cfg.dns_logs_keep);
             if (cfg.dns_dot)
                 append_int_field("dot", cfg.dns_dot);
+            if (cfg.dns_doh)
+                append_int_field("doh", cfg.dns_doh);
             break;
         case runtime_sync:
             append_str_field("mode", sync_mode_name(static_cast<sync_mode>(cfg.mode)));
@@ -2002,6 +2005,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.dns_logs = d.has("logs") ? json_get_bool(d, "logs") : true;
             cfg.dns_logs_keep = json_get_size(d, "logs_keep", 7ull * 86400);
             cfg.dns_dot = static_cast<uint16_t>(std::min<uint64_t>(json_get_size(d, "dot", 0), 65535));
+            cfg.dns_doh = static_cast<uint16_t>(std::min<uint64_t>(json_get_size(d, "doh", 0), 65535));
             break;
         case runtime_sync:
         {

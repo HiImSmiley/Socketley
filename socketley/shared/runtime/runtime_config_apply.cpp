@@ -156,6 +156,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_logs_keep(cfg.dns_logs_keep);
     if (asked("dot", cfg.dns_dot != 0))
         dns.set_dot_port(cfg.dns_dot);
+    if (asked("doh", cfg.dns_doh != 0))
+        dns.set_doh_port(cfg.dns_doh);
 }
 
 void apply_sync_config(sync_instance& sy, const runtime_config& cfg, bool by_presence)

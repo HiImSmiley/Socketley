@@ -5565,7 +5565,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     static constexpr uint32_t resolver_flags[] = {
                         fnv1a("--recursion"), fnv1a("--forward"), fnv1a("--blocklist"), fnv1a("--allowlist"),
                         fnv1a("--block-answer"), fnv1a("--maxmemory"), fnv1a("--logs"), fnv1a("--no-logs"),
-                        fnv1a("--logs-keep"), fnv1a("--dot")};
+                        fnv1a("--logs-keep"), fnv1a("--dot"), fnv1a("--doh")};
                     if (std::find(std::begin(resolver_flags), std::end(resolver_flags), pa.hashes[i]) ==
                         std::end(resolver_flags))
                     {

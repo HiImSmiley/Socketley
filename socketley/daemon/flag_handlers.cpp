@@ -1842,6 +1842,20 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_dot_port(static_cast<uint16_t>(port));
             return 0;
         }
+        // DNS over HTTPS behind the entrance: its HTTP/1.1 listener on loopback.
+        case fnv1a("--doh"):
+        {
+            uint32_t port = 0;
+            if (i + 1 >= pa.count || !socketley::parse_whole(pa.args[i + 1], port) || port == 0 || port > 65535)
+            {
+                flag_out() << "--doh requires a port from 1 to 65535 on 127.0.0.1, which the entrance reaches, such as "
+                              "8053\n";
+                return 1;
+            }
+            ++i;
+            dns->set_doh_port(static_cast<uint16_t>(port));
+            return 0;
+        }
         default:
             return -1;
     }
