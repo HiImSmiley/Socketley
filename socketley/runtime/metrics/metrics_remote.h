@@ -2,8 +2,7 @@
 // Prometheus remote-write 1.0: the Snappy block format a request body is compressed in, and the protobuf WriteRequest
 // inside it, read into views of the opened body and written back from labels and samples.
 //
-// Snappy as https://github.com/google/snappy/blob/main/format_description.txt has it: a varint of the length, then
-// literals and copies with 1-, 2- and 4-byte offsets; what this writes any Snappy reader opens.  The protobuf is
+// Snappy is shared/util/snappy's.  The protobuf is
 // prometheus/prompb's types.proto and remote.proto: WriteRequest{1: TimeSeries, 3: MetricMetadata},
 // TimeSeries{1: Label, 2: Sample, 3: Exemplar, 4: Histogram}, Label{1: name, 2: value}, Sample{1: double, 2: int64},
 // MetricMetadata{1: type, 2: family, 4: help, 5: unit}; unknown fields are skipped as protobuf says they must be.
@@ -14,30 +13,25 @@
 #include <string_view>
 #include <vector>
 
+#include "../../shared/util/snappy.h"
+
 namespace socketley::metrics::remote
 {
 
-// ── Snappy ──────────────────────────────────────────────────────────────────
+// ── Snappy, as shared/util/snappy has it ──────────────────────────────────
 
-// The most `n` bytes can take compressed.
-constexpr size_t snappy_bound(size_t n)
+constexpr size_t snappy_bound(size_t n) { return socketley::snappy::bound(n); }
+inline bool snappy_length(const uint8_t* in, size_t n, size_t& length) { return socketley::snappy::length(in, n, length); }
+inline size_t snappy_compress(const uint8_t* in, size_t n, uint8_t* out) { return socketley::snappy::compress(in, n, out); }
+inline long snappy_decompress(const uint8_t* in, size_t n, uint8_t* out, size_t cap)
 {
-    return 32 + n + n / 6;
+    return socketley::snappy::decompress(in, n, out, cap);
 }
-
-// The length a compressed block says it opens to, false for a preamble that is not a varint of at most 32 bits.
-bool snappy_length(const uint8_t* in, size_t n, size_t& length);
-
-// Compresses `n` bytes of `in`, fewer than 4 GiB, into `out`, which holds snappy_bound(n); the bytes written.
-size_t snappy_compress(const uint8_t* in, size_t n, uint8_t* out);
-
-// Opens block `in` into `out`, which holds `cap`; the bytes written, or -1 for a block that is malformed, does not
-// open to exactly the length it says, or would not fit.
-long snappy_decompress(const uint8_t* in, size_t n, uint8_t* out, size_t cap);
-
-void snappy_compress(std::string_view in, std::string& out);
-// False for a block that is malformed or says it opens to more than `limit` bytes, `out` then unspecified.
-bool snappy_decompress(std::string_view in, std::string& out, size_t limit);
+inline void snappy_compress(std::string_view in, std::string& out) { socketley::snappy::compress(in, out); }
+inline bool snappy_decompress(std::string_view in, std::string& out, size_t limit)
+{
+    return socketley::snappy::decompress(in, out, limit);
+}
 
 // ── WriteRequest ────────────────────────────────────────────────────────────
 

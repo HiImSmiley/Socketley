@@ -2003,7 +2003,8 @@ project "fuzz_metrics_remote"
         "test/fuzz/fuzz_metrics_remote.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
-        "socketley/runtime/metrics/metrics_remote.cpp"
+        "socketley/runtime/metrics/metrics_remote.cpp",
+        "socketley/shared/util/snappy.cpp"
     }
 
     fuzz_target_settings()
@@ -4369,7 +4370,8 @@ project "test_metrics_remote"
         "socketley"
     }
 
-    files { "test/unit/test_metrics_remote.cpp", "socketley/runtime/metrics/metrics_remote.cpp" }
+    files { "test/unit/test_metrics_remote.cpp", "socketley/runtime/metrics/metrics_remote.cpp",
+            "socketley/shared/util/snappy.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
