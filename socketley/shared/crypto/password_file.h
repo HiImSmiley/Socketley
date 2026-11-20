@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include "../util/transparent_string.h"
 
 namespace socketley
@@ -18,10 +19,13 @@ public:
     // The scram-sha-256= or scram-sha-512= field of `user`, null when the line has none.
     const std::string* scram_of(std::string_view user, bool sha512) const;
     size_t size() const { return m_hashes.size(); }
+    // Whether the line of `user` ends in `admin`: an account that may administer the runtime (a stream's).
+    bool is_admin(std::string_view user) const;
 
 private:
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_hashes;
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_scram256, m_scram512;
+    std::unordered_set<std::string> m_admins;
 };
 
 }   // namespace socketley

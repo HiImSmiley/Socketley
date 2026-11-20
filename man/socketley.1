@@ -1786,7 +1786,7 @@ With
 the command instead clears the retained message on
 .IR topic .
 .TP
-.BI "mqtt passwd " "file user " "\fR[\fB\-\-delete\fR]"
+.BI "mqtt passwd " "file user " "\fR[\fB\-\-admin\fR|\fB\-\-delete\fR]"
 Sets the password of
 .I user
 in a users file for
@@ -1798,7 +1798,12 @@ It creates the file with mode 0600 and replaces it whole, keeping every other
 line.
 With
 .BR \-\-delete ,
-it removes the user instead.
+it removes the user instead. With
+.BR \-\-admin ,
+the line ends in
+.BR admin ,
+an account a stream's Kafka clients administer it as; a new password keeps the
+word on a line that has it.
 It needs no daemon.
 A broker, and a mail runtime's
 .BR \-\-users ,

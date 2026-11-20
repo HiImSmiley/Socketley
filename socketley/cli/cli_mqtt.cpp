@@ -187,7 +187,8 @@ int cli_mqtt_sub(int argc, char** argv)
 int cli_mqtt_passwd(int argc, char** argv)
 {
     const bool remove = argc == 5 && std::string_view(argv[4]) == "--delete";
-    if (argc != 4 && !remove)
+    const bool make_admin = argc == 5 && std::string_view(argv[4]) == "--admin";
+    if (argc != 4 && !remove && !make_admin)
     {
         std::cerr << command_usage::line("mqtt-passwd");
         return 1;
@@ -237,7 +238,7 @@ int cli_mqtt_passwd(int argc, char** argv)
                " scram-sha-512=" +
                socketley::sasl::scram_text(socketley::sasl::scram_make(socketley::sasl::scram_hash::sha512, pw, salt512));
     }
-    // Every other line kept as it was, the user's own replaced where it stood.
+    // Every other line kept as it was, the user's own replaced where it stood, an admin's still an admin's.
     std::string out;
     bool found = false;
     std::istringstream in(text);
@@ -247,12 +248,15 @@ int cli_mqtt_passwd(int argc, char** argv)
         if (colon != std::string::npos && std::string_view(l).substr(0, colon) == user && !l.starts_with('#'))
         {
             found = true;
+            const bool was_admin = (" " + l + " ").find(" admin ") != std::string::npos;
             if (!remove)
-                out += line + "\n";
+                out += line + (make_admin || was_admin ? " admin" : "") + "\n";
             continue;
         }
         out += l + "\n";
     }
+    if (!remove && !found)
+        line += make_admin ? " admin" : "";
     if (remove && !found)
     {
         std::cout << "no user " << user << " in " << path << "\n";

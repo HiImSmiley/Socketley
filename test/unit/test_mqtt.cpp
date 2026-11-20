@@ -475,6 +475,12 @@ TEST_CASE("the users file takes only hashes")
     CHECK(u.hash_of("bob") == nullptr);
     CHECK_FALSE(u.parse("alice:plaintext\n", why));
     CHECK_FALSE(u.parse("nocolon\n", why));
+    // A line may end in admin, which a stream reads and the broker passes over; another word is still refused.
+    CHECK(u.parse("root:$scrypt$ln=14,r=8,p=1$abc$def admin\nalice:$scrypt$ln=14,r=8,p=1$abc$def\n", why));
+    CHECK(u.is_admin("root"));
+    CHECK_FALSE(u.is_admin("alice"));
+    CHECK(u.hash_of("root") != nullptr);
+    CHECK_FALSE(u.parse("root:$scrypt$ln=14,r=8,p=1$abc$def superuser\n", why));
 }
 
 // ── The broker ──────────────────────────────────────────────────────────────

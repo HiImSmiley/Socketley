@@ -52,6 +52,12 @@ expect "a user name with a colon is refused" "$rc" "1"
 out=$(printf '' | "$BIN" mqtt-passwd "$T/users" emptypw 2>&1); rc=$?
 expect "an empty password is refused" "$rc" "1"
 expect "and nothing else in the file moved" "$(cut -d: -f1 "$T/users" | tr '\n' ' ')" "alice bob carol "
+# A line ending in admin, which a stream takes as an administrator: written by --admin, kept by a new password, and the
+# broker still signs its user in.
+printf 'rootpass44\n' | "$BIN" mqtt-passwd "$T/users" root --admin >/dev/null 2>&1
+case "$(grep '^root:' "$T/users")" in *' admin') ok ;; *) bad "mqtt-passwd --admin ends the line in admin" "$(grep '^root:' "$T/users")" ;; esac
+printf 'rootpass55\n' | "$BIN" mqtt-passwd "$T/users" root >/dev/null 2>&1
+case "$(grep '^root:' "$T/users")" in *' admin') ok ;; *) bad "a new password keeps the admin word" "$(grep '^root:' "$T/users")" ;; esac
 
 cat > "$T/acl" <<'EOF'
 # nothing for clients without a user
@@ -139,6 +145,8 @@ def access_token(user, password, again=False):
 if phase == "main":
     def passwords():
         check("the right password lets a user in", code_of(pa, client_id="a1", username="alice", password="alicepass1"), 0)
+        check("a user whose line ends in admin signs in to the broker alike",
+              code_of(pa, client_id="a1r", username="root", password="rootpass55"), 0)
         check("a wrong one is refused as bad user name or password",
               code_of(pa, client_id="a2", username="alice", password="nope"), 0x86)
         check("so is a user the file does not hold", code_of(pa, client_id="a3", username="mallory", password="x"), 0x86)

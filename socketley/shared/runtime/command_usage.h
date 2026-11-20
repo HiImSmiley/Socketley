@@ -56,7 +56,7 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "mqtt-sessions") return "mqtt-sessions <mqtt>";
     if (verb == "mqtt-kick")     return "mqtt-kick <mqtt> <client> [--end]";
     if (verb == "mqtt-retained") return "mqtt-retained <mqtt> [filter] | --clear <topic>";
-    if (verb == "mqtt-passwd")   return "mqtt-passwd <file> <user> [--delete]";
+    if (verb == "mqtt-passwd")   return "mqtt-passwd <file> <user> [--admin|--delete]";
     if (verb == "dnssec")        return "dnssec <dns>";
     if (verb == "tunnel")
         return "tunnel <edge> invite|set <agent> [--http <name>[=<auth>],...] [--tcp <name>:<port>,...] "
