@@ -59,6 +59,11 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$ORIGIN" &
 ORIGIN_PID=$!
+# Both listening before the probe asks, or a nameserver not yet bound refuses at once and the origin is not there.
+for _ in $(seq 1 100); do
+    ss -Hlun 'sport = :53' | grep -q . && ss -Hltn "sport = :$ORIGIN" | grep -q . && break
+    sleep 0.05
+done
 unset SOCKETLEY_CONFIG
 trap 'kill $SILENT $ORIGIN_PID 2>/dev/null; daemon_stop' EXIT
 # Five seconds a try and two tries, as an operator may set it, so the resolver's own bound is far past the call's.
