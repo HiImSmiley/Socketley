@@ -607,7 +607,7 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         return;
     }
     if (pos)
-        c->in.erase(0, pos);
+        c->in.consume(pos);
 }
 
 bool stream_run::pipelines(const kconn& c) const
@@ -639,7 +639,7 @@ void stream_run::finish(const std::shared_ptr<kconn>& c)
             return;
         }
     }
-    c->in.erase(0, c->held_frame);
+    c->in.consume(c->held_frame);
     c->held_frame = 0;
     socketley::http::conn_server::release_in(*c);
     if (!c->pieces.empty())

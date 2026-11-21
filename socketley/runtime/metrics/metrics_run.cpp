@@ -541,8 +541,8 @@ int metrics_run::take_request(socketley::http::server_conn& c, request& rq, int&
     rq.method.assign(v.method);
     rq.path.assign(v.path);
     rq.query.assign(v.query);
-    rq.body.assign(c.in, v.head_len, v.body_len);
-    c.in.erase(0, v.head_len + v.body_len);
+    rq.body.assign(c.in.view(v.head_len, v.body_len));
+    c.in.consume(v.head_len + v.body_len);
     c.keep_alive = !v.close;
     return 1;
 }

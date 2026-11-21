@@ -392,7 +392,7 @@ void tunnel_run::pump(leg& g)
     const size_t backlog = link_backlog(*g.l);
     const size_t room = backlog < g.l->out_high ? g.l->out_high - backlog : 0;
     const size_t n = g.l->s.send(g.stream, std::string_view(g.in).substr(0, std::min(limit, room)), g.l->out);
-    g.in.erase(0, n);
+    g.in.consume(n);
     if (g.gated)
         g.cleared -= n;
     m_c.bytes_in += n;
@@ -1329,8 +1329,8 @@ void tunnel_run::front_request(const std::shared_ptr<http::server_conn>& c)
             refuse_front(c, 400, "the request head is too long");
         return;
     }
-    const std::string head = c->in.substr(0, end + 2);
-    c->in.erase(0, end + 4);
+    const std::string head(c->in.view(0, end + 2));
+    c->in.consume(end + 4);
     const std::string_view line = std::string_view(head).substr(0, head.find("\r\n"));
     // Where a person signs in, for a CLI given only the edge's address.
     if (line.starts_with("GET /.tunnel/idp "))
@@ -1776,7 +1776,7 @@ void upstream_hooks::serve(const std::shared_ptr<http::server_conn>& c)
     std::string plain;
     if (!u.ssl)
     {
-        plain.swap(c->in);
+        plain = c->in.take();
         run.from_edge(c, std::move(plain));
         return;
     }

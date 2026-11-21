@@ -410,8 +410,8 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             break;
         }
         const std::string method(v.method), path(v.path);
-        const std::string body = c->in.substr(v.head_len, v.body_len);
-        c->in.erase(0, v.head_len + v.body_len);
+        const std::string body(c->in.view(v.head_len, v.body_len));
+        c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
 

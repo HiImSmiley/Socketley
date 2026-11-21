@@ -542,19 +542,20 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
         const size_t whole = 4 + len, rest = c->in.size() - whole;
         if (!c->in_held && rest < len)
         {
-            std::string next(c->in, whole);
+            std::string next(c->in.view(whole));
             const size_t keep = c->in.capacity();
-            frame = std::move(c->in);
-            frame.resize(whole);
+            size_t front = 0;
+            frame = c->in.take_whole(front);
+            frame.resize(front + whole);
             c->in = std::move(next);
             if (len >= (1u << 20))
                 c->in.reserve(keep);
-            off = 4;
+            off = front + 4;
         }
         else
         {
-            frame = c->in.substr(4, len);
-            c->in.erase(0, whole);
+            frame.assign(c->in.view(4, len));
+            c->in.consume(whole);
         }
         c->smb->take(std::move(frame), off);
     }

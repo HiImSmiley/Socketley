@@ -63,6 +63,10 @@ public:
         m_buf.assign(s);
         m_off = 0;
     }
+    // What is left cut to its first `n` bytes.
+    void resize(size_t n) { m_buf.resize(m_off + n); }
+    // `n` bytes at `pos` of what is left replaced by `s`, for a head rewritten where it lies.
+    void replace(size_t pos, size_t n, std::string_view s) { m_buf.replace(m_off + pos, n, s); }
     void clear() noexcept
     {
         m_buf.clear();

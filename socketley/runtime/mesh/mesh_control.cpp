@@ -469,8 +469,8 @@ void control_run::request(const std::shared_ptr<http::server_conn>& c)
             answer(c, 400, "text/plain", "the request head is too long\n");
         return;
     }
-    const std::string head = c->in.substr(0, end + 2);
-    c->in.erase(0, end + 4);
+    const std::string head(c->in.view(0, end + 2));
+    c->in.consume(end + 4);
     const std::string_view line = std::string_view(head).substr(0, head.find("\r\n"));
     if (line.starts_with("GET /.mesh/info "))
     {

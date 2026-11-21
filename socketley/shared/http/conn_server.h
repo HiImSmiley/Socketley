@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 
 #include "../loop/event_loop.h"
+#include "../loop/in_buffer.h"
 #include "../net/read_buffer.h"
 #include "../loop/event_loop_definitions.h"
 #include "../loop/ring_read.h"
@@ -51,7 +52,8 @@ struct server_conn
     bool keep_alive{true};
     // `in` is read by a write in flight (conn_server::hold_in), so what arrives meanwhile goes to `in_side`.
     bool in_held{false};
-    std::string in;
+    // A request is taken off it with consume(), which moves nothing, so pipelined requests are parsed where they lie.
+    socketley::in_buffer in;
     std::string in_side;
     // What the runtime has answered and is not yet going out; it appends here at any time.
     std::string out;

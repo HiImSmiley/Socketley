@@ -61,7 +61,9 @@ TEST_CASE("an append that fits keeps the taken front, one that would grow gives 
     b.append("c", 1);
     CHECK(b.capacity() == cap);
     CHECK(b.size() == 10 + (cap - 40) + 1);
-    CHECK(b.view() == std::string(10, 'a') + std::string(cap - 40, 'b') + "c");
+    CHECK(b.view(0, 10) == std::string(10, 'a'));
+    CHECK(b.view(10, cap - 40) == std::string(cap - 40, 'b'));
+    CHECK(b.view(cap - 30) == "c");
 }
 
 TEST_CASE("a buffer read to its end starts again at the front")
@@ -73,6 +75,17 @@ TEST_CASE("a buffer read to its end starts again at the front")
     CHECK(b.view() == "de");
     b.consume(5);
     CHECK(b.empty());
+}
+
+TEST_CASE("what is left is cut and rewritten in place")
+{
+    in_buffer b;
+    b.append("xxGET / HTTP/1.1\r\n\r\nbody");
+    b.consume(2);
+    b.replace(0, 5, "GET /long/path");
+    CHECK(b.view() == "GET /long/path HTTP/1.1\r\n\r\nbody");
+    b.resize(14);
+    CHECK(b.view() == "GET /long/path");
 }
 
 TEST_CASE("handed out, assigned, moved and released")

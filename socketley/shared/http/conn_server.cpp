@@ -501,7 +501,10 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
     }
     else
     {
-        (c->in_held ? c->in_side : c->in).append(got.data(), n);
+        if (c->in_held)
+            c->in_side.append(got.data(), n);
+        else
+            c->in.append(got.data(), n);
         got.give_back();
     }
     c->rd_heard = true;
@@ -586,7 +589,10 @@ bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, s
             return false;
         if (r == 0)
             break;
-        (c->in_held ? c->in_side : c->in).append(buf, static_cast<size_t>(r));
+        if (c->in_held)
+            c->in_side.append(buf, static_cast<size_t>(r));
+        else
+            c->in.append(buf, static_cast<size_t>(r));
     }
     if (tls_context::has_pending_out(c->ssl))
         flush(c);
@@ -819,7 +825,7 @@ void conn_server::trim(int64_t now, int64_t quiet_secs)
         if (c->dead || now - c->last < quiet_secs)
             continue;
         if (c->in.empty() && c->in.capacity() > keep && !c->in_held)
-            std::string().swap(c->in);
+            c->in.release();
         if (c->in_side.empty() && c->in_side.capacity() > keep)
             std::string().swap(c->in_side);
         if (!c->wr_pending && c->unsent() == 0)

@@ -185,9 +185,9 @@ void web_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         rq.method = std::string(v.method);
         rq.path = std::string(v.path);
         rq.query = std::string(v.query);
-        rq.body = c->in.substr(v.head_len, v.body_len);
+        rq.body = std::string(c->in.view(v.head_len, v.body_len));
         c->keep_alive = !v.close;
-        c->in.erase(0, v.head_len + v.body_len);
+        c->in.consume(v.head_len + v.body_len);
         handle(c, std::move(rq));
     }
 }

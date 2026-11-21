@@ -168,8 +168,7 @@ void upgrade_dial::serve(const std::shared_ptr<http::server_conn>& c)
     auto& d = static_cast<dial_conn&>(*c);
     if (!d.ssl)
     {
-        std::string plain;
-        plain.swap(c->in);
+        const std::string plain = c->in.take();
         from_far(c, plain);
         return;
     }

@@ -185,11 +185,11 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         }
         ++m_c.requests;
         const std::string method(v.method), query(v.query);
-        const std::string body = c->in.substr(v.head_len, v.body_len);
+        const std::string body(c->in.view(v.head_len, v.body_len));
         const bool ours = v.path == socketley::http::doh::path ||
                           (v.path.size() > socketley::http::doh::path.size() &&
                            v.path.substr(0, socketley::http::doh::path.size() + 1) == "/dns-query/");
-        c->in.erase(0, v.head_len + v.body_len);
+        c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
         if (!ours)
         {

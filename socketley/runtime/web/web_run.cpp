@@ -972,7 +972,6 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
             answer_plain(c, refusal, std::string(socketley::http::status_text(refusal)) + "\n");
             break;
         }
-        // The views point into `in`, which the erase below moves.
         // Answered from views into `in`, which is let go of only after: an answer writes to `out` alone.
         const size_t used = v.head_len + v.body_len;
         c->http10 = std::string_view(c->in).substr(0, c->in.find("\r\n")).ends_with(" HTTP/1.0");
@@ -983,7 +982,7 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
         f.body = std::string_view(c->in).substr(v.head_len, v.body_len);
         const bool more = answer_request(c, v.method, v.path, v.query, f);
-        c->in.erase(0, used);
+        c->in.consume(used);
         if (!more || !c->keep_alive)
             break;
     }

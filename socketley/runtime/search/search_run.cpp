@@ -659,9 +659,9 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         r.method = std::string(v.method);
         r.path = std::string(v.path);
         r.query = std::string(v.query);
-        r.body = c->in.substr(v.head_len, v.body_len);
+        r.body = std::string(c->in.view(v.head_len, v.body_len));
         r.include_metadata = meta;
-        c->in.erase(0, v.head_len + v.body_len);
+        c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
         // A browser's preflight is answered before any key is asked for.
         if (r.method == "OPTIONS" && acrm)
