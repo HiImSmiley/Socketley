@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_spnego fuzz_protobuf_wire fuzz_quic_endpoint fuzz_doq fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_quic_endpoint fuzz_doq fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 # Every target premake builds is built here, from the same sources (check_libfuzzer_sources.py).
@@ -198,6 +198,9 @@ want fuzz_ntlmssp && build fuzz_ntlmssp "$ROOT/test/fuzz/fuzz_ntlmssp.cpp" "$ROO
     "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
 want fuzz_shares_file && build fuzz_shares_file "$ROOT/test/fuzz/fuzz_shares_file.cpp" \
     "$ROOT/socketley/runtime/storage/fs_shares.cpp"
+want fuzz_fs_names && build fuzz_fs_names "$ROOT/test/fuzz/fuzz_fs_names.cpp" "$ROOT/socketley/shared/storage/fs_names.cpp" \
+    "$ROOT/socketley/shared/util/unicode.cpp"
+want fuzz_dav_xml && build fuzz_dav_xml "$ROOT/test/fuzz/fuzz_dav_xml.cpp" "$ROOT/socketley/shared/storage/fs_locks.cpp"
 want fuzz_spnego && build fuzz_spnego "$ROOT/test/fuzz/fuzz_spnego.cpp" "$ROOT/socketley/shared/crypto/spnego.cpp" \
     "$ROOT/socketley/shared/util/der.cpp"
 want fuzz_ndr_srvsvc && build fuzz_ndr_srvsvc "$ROOT/test/fuzz/fuzz_ndr_srvsvc.cpp" \

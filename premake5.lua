@@ -1689,6 +1689,39 @@ project "fuzz_shares_file"
 
     fuzz_target_settings()
 
+project "fuzz_fs_names"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_fs_names.cpp",
+        "socketley/shared/storage/fs_names.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_dav_xml"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_dav_xml.cpp",
+        "socketley/shared/storage/fs_locks.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_spnego"
     kind "ConsoleApp"
     language "C++"
