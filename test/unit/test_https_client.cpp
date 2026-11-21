@@ -117,3 +117,26 @@ TEST_CASE("a stream hands on its chunks and fails on a size that is no hex numbe
                    [&](std::string_view d) { got.append(d); return true; }, err, 5));
     CHECK(got == "abc");
 }
+
+TEST_CASE("a reply reused for a second request holds the second answer's headers, not the first's")
+{
+    https_client::client c;
+    std::string err;
+    REQUIRE(c.init(err));
+    https_client::reply r;
+    {
+        one_answer first("HTTP/1.1 200 OK\r\nLocation: /first\r\nContent-Length: 118\r\nConnection: close\r\n\r\n" +
+                         std::string(118, 'a'));
+        REQUIRE(c.request("GET", first.url(), {}, {}, r, err, 5));
+    }
+    {
+        one_answer second("HTTP/1.1 201 Created\r\nLocation: /second\r\nContent-Length: 102\r\nConnection: close\r\n\r\n" +
+                          std::string(102, 'b'));
+        // With the first answer's headers kept, its length of 118 was read for this body of 102: "16 bytes short".
+        REQUIRE_MESSAGE(c.request("GET", second.url(), {}, {}, r, err, 5), err);
+    }
+    CHECK(r.status == 201);
+    CHECK(r.body == std::string(102, 'b'));
+    CHECK(r.header("location") == "/second");
+    CHECK(r.headers.size() == 3);
+}

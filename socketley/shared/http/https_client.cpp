@@ -39,6 +39,8 @@ bool fail(std::string& err, std::string why)
 // `whole` is the far end closing the stream itself, which alone ends a body that names no length.
 bool parse(const std::string& raw, bool whole, bool head, reply& out, std::string& err)
 {
+    // A reply reused for a second request starts empty: its headers are appended, and header() takes the first.
+    out = reply{};
     const size_t end = raw.find("\r\n\r\n");
     if (end == std::string::npos || raw.size() < 12)
         return fail(err, "no HTTP answer");

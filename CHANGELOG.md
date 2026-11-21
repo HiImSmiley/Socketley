@@ -295,6 +295,10 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   `text/csv` or `text/calendar` file sent as `Content-Disposition: attachment`, though the manual says they read no
   attachment; the preview already passed them over. Search, the trigram filters and the spam filter now take one
   decision for what is an attachment.
+- The command line's HTTPS client kept the headers of an earlier answer in a reply it was given again, and read the
+  first one of a name: a second answer's `Content-Length` could be the first's ("the answer ended 16 bytes short"), and
+  `socketley acme`, which reuses one reply through an order, could read a stale `Location`. Each answer now starts
+  its reply empty.
 - An HTTP/3 client that let the server open fewer streams than the server let it open aborted the worker of the
   storage runtime or entrance it spoke to (an assertion in nghttp3), taking down what else that worker served until it
   was started again; any client could do it. The server now hears only of the client's own limit.
