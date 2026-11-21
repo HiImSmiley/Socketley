@@ -315,6 +315,10 @@ fuzz_corpus_of() {
         fuzz_stream_routes)  corpus=streamroutes ;;
         fuzz_decompress)     corpus=decompress ;;
         fuzz_protobuf_wire)  corpus=protobufwire ;;
+        fuzz_search_tokenizer) corpus=searchtokenizer ;;
+        fuzz_search_filter) corpus=searchfilter ;;
+        fuzz_search_query) corpus=searchquery ;;
+        fuzz_search_segment) corpus=searchsegment ;;
         fuzz_ssh_cert)       corpus=sshcert ;;
         fuzz_decoders)       corpus=decoders ;;
         fuzz_doq)            corpus=doq ;;

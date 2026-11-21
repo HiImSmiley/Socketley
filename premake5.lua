@@ -1701,6 +1701,92 @@ project "fuzz_resp"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the search library ───────────────────────────────────────────
+--
+-- The text cutter, the filter language, the query line through a whole search, and a segment file as read from
+-- disk: what a client's documents, queries and filters reach, and what a damaged disk hands back.
+
+project "fuzz_search_tokenizer"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_tokenizer.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_filter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_filter.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_query"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_query.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_segment"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_segment.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+    }
+    fuzz_target_settings()
+
+
 -- ─── Fuzz: the MQTT codec and broker ───────────────────────────────────────
 --
 -- What every peer of an mqtt runtime reaches with its first bytes, read with

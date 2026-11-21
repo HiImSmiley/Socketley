@@ -2438,6 +2438,10 @@ KEPT_BUDGET = {
     "kafka": 8,          # 0 kept
     "decompress": 8,     # 0 kept
     "protobufwire": 8,   # 0 kept
+    "searchtokenizer": 8,   # 0 kept
+    "searchfilter": 8,   # 0 kept
+    "searchquery": 8,   # 0 kept
+    "searchsegment": 8,   # 0 kept
 }
 
 
@@ -3066,6 +3070,105 @@ def protobufwire_seeds():
         "tenth_byte_overflow": _pb_tag(1, 0) + b"\xff" * 9 + b"\x02",
     }
 
+
+# fuzz_search_tokenizer: byte 0 the rules (separators, non-separators, dictionary, stop words, Han pairs off), the
+# rest the text, in the scripts whose normalizers differ.
+
+def searchtokenizer_seeds():
+    t = lambda mode, s: bytes([mode]) + (s.encode() if isinstance(s, str) else s)
+    return {
+        "latin": t(0, "The Quick Brown Fox. Jumps, over; the lazy dog?"),
+        "numbers": t(0, "3.14 1,000 2024-05-03 $100 x=1 v1.2.3"),
+        "apostrophes": t(0, "l'homme don't l’homme can’t state-of-the-art snake_case_word"),
+        "scripts": t(0, "Straße Éléphant ＡＢＣ ﬁne Œuvre ΟΔΟΣ Йод שָׁלוֹם"),
+        "cjk": t(0, "我喜欢吃苹果 カタカナ ｶﾀｶﾅ 안녕하세요 hello世界test"),
+        "rules": t(15, "C++ and C# john.doe@x.com foo|bar a&&b The the Der der"),
+        "pairs_off": t(16, "東京都庁 東京2020"),
+        "invalid_utf8": t(0, b"ab\xff\xfe\xe2\x82 c\xf0\x9f"),
+        "long_word": t(0, "a" * 300 + " b"),
+        "separators_only": t(0, " .,;!?。、 - \n\t"),
+    }
+
+
+# fuzz_search_filter: a Meilisearch filter, parsed and evaluated against a small index.
+
+def searchfilter_seeds():
+    return {k: v.encode() for k, v in {
+        "equal": "g = drama",
+        "precedence": "g = Drama OR g = action AND y > 2014",
+        "range": "y 2000 TO 2016",
+        "in": "g IN [Drama, 'Comedy', \"Action\"] AND NOT y IS NULL",
+        "exists": "t EXISTS OR t IS EMPTY OR t IS NOT NULL OR n.a NOT EXISTS",
+        "contains": "g CONTAINS dra OR g STARTS WITH com OR g NOT STARTS WITH x",
+        "geo": "_geoRadius(48.8, 2.3, 1000) OR _geoBoundingBox([50, 3], [40, 2]) OR _geoPolygon([0,0],[0,10],[10,10])",
+        "nested_parens": "(" * 30 + "y = 1" + ")" * 30,
+        "nots": "NOT " * 100 + "y = 1",
+        "unclosed": "(g = \"Drama",
+        "reserved": "AND = x",
+        "trailing": "g = Drama year = 2015",
+        "escape": "g = 'it\\'s' OR g = \"a\\\"b\" OR g = '\\u{1F600}'",
+    }.items()}
+
+
+# fuzz_search_query: byte 0 the options (limit, offset, matching strategy, a sort), the rest a query line searched,
+# highlighted and cropped over a small index.
+
+def searchquery_seeds():
+    t = lambda mode, s: bytes([mode]) + s.encode()
+    return {
+        "words": t(5, "quick brown fox"),
+        "typos": t(5, "qiuck borwn"),
+        "prefix": t(3, "sun"),
+        "phrase": t(5, "\"new york\" city"),
+        "negation": t(5, "hello -world -\"new york\""),
+        "eleven": t(7, "a b c d e f g h i j k l"),
+        "all": t(37, "brown fox dog"),
+        "frequency": t(69, "the quick the brown"),
+        "synonym": t(5, "nyc"),
+        "join": t(5, "sun flower"),
+        "split": t(5, "sunflower"),
+        "cjk": t(5, "東京 カタ"),
+        "sorted": t(133, "words"),
+    }
+
+
+# fuzz_search_segment: a segment file; the target also tries each with its checksum made right, so a mutation reaches
+# the body's own checks. Bodies: magic, then the varint-coded parts of segment.h, then four bytes of checksum.
+
+def _sv(v):
+    out = bytearray()
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+def _ss(b):
+    return _sv(len(b)) + b
+
+def searchsegment_seeds():
+    magic = b"SKLSEG01"
+    empty = _sv(0) + _sv(0) + _sv(0) + _sv(1) + _sv(0) + _sv(0) + _sv(1) + _sv(0) + _sv(0) + _sv(1) + _sv(0) + \
+        _sv(0) + _sv(0) + _sv(0) + _sv(0)
+    one = _sv(1) + _sv(0) + _ss(b"1") + _ss(b'{"id":1,"t":"a"}') + _sv(0) + _sv(1) + _ss(b"a") + \
+        _sv(2) + _sv(0) + _sv(1) + _sv(1) + _sv(0) + _sv(2) + _sv(0) + _sv(1) + _sv(1) + _sv(1 << 16) + \
+        _sv(2) + _sv(0) + _sv(1) + _sv(1) + _sv((1 << 16) | 1) + _sv(0) + _sv(0) + _sv(0)
+    return {
+        "empty": magic + empty + b"\0\0\0\0",
+        "one_word": magic + one + b"\0\0\0\0",
+        "tombstones": magic + _sv(0) + _sv(2) + _sv(3) + _sv(4) + empty[2:] + b"\0\0\0\0",
+        "huge_count": magic + _sv(1 << 40) + b"\0\0\0\0",
+        "short": magic + b"\0",
+        # Documents, built into a segment by the target itself: words repeated across fields and documents, nested
+        # objects, arrays, numbers as text, a geo point, scripts other than Latin, and a line that is no JSON.
+        "docs_words": b"D" + b"\n".join([
+            b'{"id":1,"title":"The Quick Brown Fox","body":"jumps over the lazy dog, the quick one"}',
+            b'{"id":2,"title":"Quick guide","tags":["fox","dog"],"n":"42","nested":{"a":"brown bread","b":[1,2.5]}}',
+            b'{"id":3,"_geo":{"lat":48.8,"lng":2.3},"t":"\xc3\x9cber F\xc3\xbcchse. Stra\xc3\x9fe; \xe6\x9d\xb1\xe4\xba\xac\xe9\x83\xbd"}',
+            b'not json',
+            b'{"id":4,"empty":"","none":null,"list":[],"t":"fox fox fox fox"}']),
+        "docs_one": b"D" + b'{"id":"a","t":"alpha beta gamma alpha"}',
+    }
 
 # fuzz_decompress: byte 0 the decoder (0 gzip, 1 snappy, 2 lz4, 3 zstd, 4 the writers' round trip, 5 a batch with
 # the codec in byte 1). The decoders' seeds are the real encoders' vectors of test/unit/compression_cases.inc.
@@ -3832,7 +3935,11 @@ def main(argv):
                         ("decoders", decoders_seeds()),
                         ("kafka", kafka_seeds()),
                         ("decompress", decompress_seeds()),
-                        ("protobufwire", protobufwire_seeds())):
+                        ("protobufwire", protobufwire_seeds()),
+                        ("searchtokenizer", searchtokenizer_seeds()),
+                        ("searchfilter", searchfilter_seeds()),
+                        ("searchquery", searchquery_seeds()),
+                        ("searchsegment", searchsegment_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count
         print("%-8s %3d seeds -> %s (%d new/changed)" % (name, count, d, written))

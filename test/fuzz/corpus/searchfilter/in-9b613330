@@ -1,0 +1,1 @@
+g IN [Drama, 'Comedy', "Action"] AND NOT y IS NULL

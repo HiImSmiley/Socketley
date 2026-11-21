@@ -1,0 +1,5 @@
+D{"id":1,"title":"The Quick Brown Fox","body":"jumps over the lazy dog, the quick one"}
+{"id":2,"title":"Quick guide","tags":["fox","dog"],"n":"42","nested":{"a":"brown bread","b":[1,2.5]}}
+{"id":3,"_geo":{"lat":48.8,"lng":2.3},"t":"Über Füchse. Straße; 東京都"}
+not json
+{"id":4,"empty":"","none":null,"list":[],"t":"fox fox fox fox"}

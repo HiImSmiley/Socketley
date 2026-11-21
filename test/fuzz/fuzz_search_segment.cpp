@@ -1,0 +1,112 @@
+// Fuzz target: a segment file as the search library reads it from disk (socketley/shared/search/segment.h).
+//
+// Properties: bytes that are not a whole segment are refused; a segment that is read holds indexes that stay inside
+// its arrays (every word's entries, every entry's positions, every document's fields), and written again it reads back
+// to the same documents and words. An input that starts with 'D' is instead documents, one JSON object a line, built
+// into a segment as an index builds one: written and read it holds every array it was built with, and merged alone it
+// keeps every word, entry and position.
+//
+// WHAT THIS TARGET DOES NOT COVER: the manifest (JSON, read by json_reader).
+
+#include "fuzz_common.h"
+#include "shared/search/segment.h"
+#include "shared/util/byte_codec.h"
+#include "shared/util/crc.h"
+#include "shared/json/json_doc.h"
+
+#include <string>
+
+namespace
+{
+
+void check(std::string_view in)
+{
+    using namespace socketley::search;
+    segment s;
+    if (!segment::read(in, s))
+        return;
+    FUZZ_CHECK(s.word_post.size() == s.words.size() + 1, "a word table per word");
+    for (size_t w = 0; w + 1 < s.word_post.size(); ++w)
+        FUZZ_CHECK(s.word_post[w] <= s.word_post[w + 1] && s.word_post[w + 1] <= s.post_doc.size(), "entries in range");
+    for (size_t e = 0; e + 1 < s.post_pos.size(); ++e)
+        FUZZ_CHECK(s.post_pos[e] <= s.post_pos[e + 1] && s.post_pos[e + 1] <= s.positions.size(), "positions in range");
+    for (size_t d = 0; d + 1 < s.doc_fields.size(); ++d)
+        FUZZ_CHECK(s.doc_fields[d + 1] <= s.field_words.size(), "fields in range");
+    FUZZ_CHECK(s.keys.size() == s.ordinals.size() && s.docs.size() == s.ordinals.size(), "a key and a document each");
+    std::string again;
+    s.write(again);
+    segment back;
+    FUZZ_CHECK(segment::read(again, back), "a segment written again reads again");
+    FUZZ_CHECK(back.ordinals == s.ordinals && back.words == s.words && back.post_doc == s.post_doc &&
+                   back.positions == s.positions && back.docs == s.docs,
+               "and holds the same documents and words");
+}
+
+// Every array a segment is made of, equal in `a` and `b`.
+bool same(const socketley::search::segment& a, const socketley::search::segment& b)
+{
+    return a.ordinals == b.ordinals && a.keys == b.keys && a.docs == b.docs && a.tombstones == b.tombstones &&
+           a.words == b.words && a.word_post == b.word_post && a.post_doc == b.post_doc && a.post_pos == b.post_pos &&
+           a.positions == b.positions && a.doc_fields == b.doc_fields && a.field_words == b.field_words;
+}
+
+void built(std::string_view in)
+{
+    using namespace socketley::search;
+    std::vector<staged_doc> docs;
+    size_t from = 0;
+    while (from <= in.size() && docs.size() < 64)
+    {
+        size_t nl = in.find('\n', from);
+        if (nl == std::string_view::npos)
+            nl = in.size();
+        staged_doc d;
+        if (socketley::json::json_reader(in.substr(from, nl - from), socketley::json::json_policy{32, true, false, false})
+                .document(d.doc))
+        {
+            d.o = static_cast<ordinal>(docs.size());
+            d.key = "k" + std::to_string(docs.size());
+            docs.push_back(std::move(d));
+        }
+        from = nl + 1;
+    }
+    field_map fields;
+    const text_cutter cutter;
+    const auto seg = build_segment(docs, {}, fields, cutter);
+    FUZZ_CHECK(seg != nullptr, "documents always make a segment");
+    std::string bytes;
+    seg->write(bytes);
+    segment back;
+    FUZZ_CHECK(segment::read(bytes, back), "a segment built reads back");
+    FUZZ_CHECK(same(*seg, back), "with every array it was built with");
+    const auto merged = merge_segments({seg}, {bitmap()}, true);
+    FUZZ_CHECK(merged && merged->words == seg->words && merged->post_doc == seg->post_doc &&
+                   merged->positions == seg->positions && merged->ordinals == seg->ordinals,
+               "merged alone it keeps every word, entry and position");
+}
+
+}   // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
+{
+    using namespace socketley::search;
+    fuzz::set_current(data, size);
+    const std::string_view raw(reinterpret_cast<const char*>(fuzz::never_null(data)), size);
+    if (!raw.empty() && raw[0] == 'D')
+    {
+        built(raw.substr(1));
+        return 0;
+    }
+    // The input as it is, then with its checksum made right, so a mutation reaches the body's own checks.
+    std::string fixed(raw);
+    if (fixed.size() >= 12)
+    {
+        const uint32_t c = socketley::crc::crc32c(std::string_view(fixed).substr(8, fixed.size() - 12));
+        socketley::bytes::store32(fixed.data() + fixed.size() - 4, c);
+    }
+    for (const std::string_view in : {raw, std::string_view(fixed)})
+        check(in);
+    return 0;
+}
+
+
