@@ -1,0 +1,109 @@
+// The share file of --shares: what it takes, and every way it is refused with the line that is wrong.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <arpa/inet.h>
+#include <string>
+
+#include "../../socketley/runtime/storage/fs_shares.h"
+
+using socketley::storage::parse_shares;
+using socketley::storage::share_set;
+
+namespace
+{
+
+std::string refusal(const char* text)
+{
+    share_set s;
+    std::string why;
+    return parse_shares(text, s, why) ? std::string("taken") : why;
+}
+
+bool admits(const socketley::storage::share_rule& r, const char* ip)
+{
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    ::inet_pton(AF_INET, ip, &a.sin_addr);
+    return socketley::ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&a));
+}
+
+}   // namespace
+
+TEST_CASE("a file of shares is read whole, each with its settings and its defaults")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("# shares\n"
+                         "[Fotos]\n"
+                         "comment = Familienfotos   # shown in the list\n"
+                         "from = 192.168.1.0/24, 10.0.0.5\n"
+                         "\n"
+                         "[eingang]\n"
+                         "bucket = verein\n"
+                         "prefix = scans/\n"
+                         "read_only = on\n"
+                         "browseable = off\n"
+                         "guest = yes\r\n",
+                         s, why));
+    REQUIRE(s.shares.size() == 2);
+    const auto& f = s.shares[0];
+    CHECK(f.name == "Fotos");
+    CHECK(f.bucket == "fotos");
+    CHECK(f.prefix.empty());
+    CHECK(f.comment == "Familienfotos");
+    CHECK_FALSE(f.read_only);
+    CHECK(f.browseable);
+    CHECK(admits(f, "192.168.1.77"));
+    CHECK(admits(f, "10.0.0.5"));
+    CHECK_FALSE(admits(f, "10.0.0.6"));
+    const auto& e = s.shares[1];
+    CHECK(e.bucket == "verein");
+    CHECK(e.prefix == "scans/");
+    CHECK(e.read_only);
+    CHECK_FALSE(e.browseable);
+    CHECK(e.guest);
+    CHECK(e.from.empty());
+}
+
+TEST_CASE("an empty file offers no share")
+{
+    share_set s;
+    std::string why;
+    CHECK(parse_shares("# nothing yet\n\n", s, why));
+    CHECK(s.shares.empty());
+}
+
+TEST_CASE("every refusal names its line")
+{
+    CHECK(refusal("[a]\n[A]\n") == "line 2: the share A is named twice (share names are the same in any case)");
+    CHECK(refusal("bucket = x\n") == "line 1: bucket is no setting before the first [share]");
+    CHECK(refusal("[ok]\nbucket = Not_A_Bucket\n") == "line 2: \"Not_A_Bucket\" is no bucket name");
+    CHECK(refusal("[ok]\nprefix = /scans/\n").starts_with("line 2: prefix is a folder"));
+    CHECK(refusal("[ok]\nprefix = scans\n").starts_with("line 2: prefix is a folder"));
+    CHECK(refusal("[ok]\nread_only = maybe\n") == "line 2: read_only is on or off, not maybe");
+    CHECK(refusal("[ok]\nfrom = 192.168.1.0/33\n").starts_with("line 2: from is a list of addresses"));
+    CHECK(refusal("[ok]\ncolour = blue\n") == "line 2: colour is no share setting");
+    CHECK(refusal("[ok]\njust words\n") == "line 2: a line is [name] or setting = value");
+    CHECK(refusal("[ok\n") == "line 1: a share begins with [name]");
+    CHECK(refusal("[a/b]\n").starts_with("line 1: \"a/b\" is no share name"));
+    CHECK(refusal("[IPC$]\n").starts_with("line 1: \"IPC$\" is no share name"));
+}
+
+TEST_CASE("a setting this socketley's drives do not act on yet is refused by name, never ignored")
+{
+    CHECK(refusal("[ok]\nwrite = alice\n") == "line 2: write is not taken yet by this socketley's network drives");
+    CHECK(refusal("[ok]\nveto = *.exe\n") == "line 2: veto is not taken yet by this socketley's network drives");
+    CHECK(refusal("keytab = /etc/k\n") == "line 1: keytab is not taken yet by this socketley's network drives");
+}
+
+TEST_CASE("from names this machine and private networks only, SMB being served to no one on the internet")
+{
+    CHECK(refusal("[ok]\nfrom = 127.0.0.1, 10.0.0.0/8, 172.16.0.0/12, fd00::/8\n") == "taken");
+    CHECK(refusal("[ok]\nfrom = 0.0.0.0/0\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[ok]\nfrom = 192.168.1.0/24, 8.8.8.8\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[ok]\nfrom = 10.0.0.0/7\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[ok]\nfrom = 0.0.0.0/1\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[ok]\nfrom = ::/0\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[ok]\nfrom = 100.64.0.0/10, fe80::/64, 169.254.1.0/24\n") == "taken");
+}

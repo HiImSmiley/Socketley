@@ -603,6 +603,8 @@ void apply_storage_config(storage_instance& stg, const runtime_config& cfg, bool
         stg.set_website_domain(cfg.storage_website_domain);
     if (asked("notify_targets", !cfg.storage_notify_targets.empty()))
         stg.set_notify_targets(cfg.storage_notify_targets);
+    if (asked("shares", !cfg.storage_shares.empty()))
+        stg.set_shares(cfg.storage_shares);
     if (asked("replication_targets", !cfg.storage_replication_targets.empty()))
         stg.set_replication_targets(cfg.storage_replication_targets);
     if (asked("tiers", !cfg.storage_tiers.empty()))

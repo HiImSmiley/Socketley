@@ -3496,6 +3496,17 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
             stg->set_notify_targets(pa.args[++i]);
             return 0;
         }
+        // The network drives' shares, a file of [name] sections read at every start and again whenever it changes.
+        case fnv1a("--shares"):
+        {
+            if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].front() != '/')
+            {
+                flag_out() << "--shares requires the absolute path of a share file, such as /etc/socketley/shares\n";
+                return 1;
+            }
+            stg->set_shares(pa.args[++i]);
+            return 0;
+        }
         // The endpoints buckets replicate to, a file of `name url region access_key secret` lines read at every start.
         case fnv1a("--replication-targets"):
         {

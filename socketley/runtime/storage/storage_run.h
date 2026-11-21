@@ -58,6 +58,8 @@
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/util/transparent_string.h"
 #include "../../shared/storage/fs_backing.h"
+#include "../../shared/persist/watched_file.h"
+#include "fs_shares.h"
 #include "../../shared/storage/fs_handles.h"
 #include "../../shared/storage/fs_locks.h"
 
@@ -1590,6 +1592,16 @@ private:
     // The network drives: the store as the file layer sees it, and SMB's port.
     std::shared_ptr<storage_backing> m_fs_backing;
     std::shared_ptr<smb::listener>   m_smb;
+public:
+    // --shares: the share file, looked at again at most once a second and read when it changed; a version refused
+    // keeps the shares before it, and the log says why once.
+    void set_shares_file(std::string path) { m_shares.set_path(std::move(path)); }
+    const socketley::watched<share_set>& shares_file() const { return m_shares; }
+    // The shares as the file says now, true when there is a file.
+    const share_set* current_shares();
+private:
+    socketley::watched<share_set> m_shares;
+    uint64_t m_shares_looked{0};
     authenticator*    m_auth;
     // The --idp runtime's sessions, verified here against the key it publishes.
     socketley::idp::session_verifier m_idp;

@@ -120,6 +120,14 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   smallest are merged as they pile up. Not served: embedders and hybrid search,
   `/network`, dynamic search rules, render-template and `documents/edit`;
   `--shards` and `--lua` are refused for now.
+- **A share file for the network drives** (`--shares /etc/socketley/shares`):
+  which buckets, or folders of them, SMB offers as shares, under which names,
+  read-only or not, listed or hidden, for guests or not, and from which private
+  addresses, in the grammar of the credentials file. A file that is wrong refuses
+  `create` and the start, naming the line; the running runtime reads it again
+  within a second of a change, and keeps the shares before a version it refuses.
+  The settings for rights a share gives, recycle bins, versions and the rest are
+  refused by name until the drives act on them.
 - **`--smb` over IPv6, by `--bind`, and on `edit`**: a bare `--smb` port listens on
   every IPv4 and IPv6 address, or on `--bind`'s; `--smb [fd00::10]:445` names an
   IPv6 address; and `socketley edit NAME --smb ...` changes a stopped runtime's

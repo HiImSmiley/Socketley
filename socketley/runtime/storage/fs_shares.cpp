@@ -1,0 +1,185 @@
+// The share file of --shares, parsed: see fs_shares.h.
+#include "fs_shares.h"
+
+#include <algorithm>
+#include <cstring>
+#include <unordered_set>
+
+#include "s3_names.h"
+#include "../../shared/persist/read_file.h"
+
+namespace socketley::storage
+{
+
+namespace
+{
+
+std::string_view trim(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+        s.remove_suffix(1);
+    return s;
+}
+
+std::string lower(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+// A name a client types after \\server\: up to 80 characters, none Windows keeps out of share names, and not IPC$,
+// which the server answers itself.
+bool valid_share_name(std::string_view n)
+{
+    if (n.empty() || n.size() > 80 || lower(n) == "ipc$")
+        return false;
+    for (const char c : n)
+        if (static_cast<unsigned char>(c) < 0x20 || std::strchr("\\/:*?\"<>|[]", c))
+            return false;
+    return true;
+}
+
+bool on_off(std::string_view v, bool& out)
+{
+    if (v == "on" || v == "yes" || v == "true")
+        out = true;
+    else if (v == "off" || v == "no" || v == "false")
+        out = false;
+    else
+        return false;
+    return true;
+}
+
+// A block that lies inside one of the ranges SMB is served to: this machine, private networks, carrier and mesh
+// addresses, link-local (as the listener admits them; a block's two ends alone would let 0.0.0.0/0 through).
+bool block_is_private(const ip_block& b)
+{
+    static const char* const ranges[] = {"127.0.0.0/8",    "10.0.0.0/8",  "172.16.0.0/12", "192.168.0.0/16",
+                                         "100.64.0.0/10",  "169.254.0.0/16", "::1/128",    "fc00::/7",
+                                         "fe80::/10"};
+    for (const char* text : ranges)
+    {
+        ip_block r;
+        if (!ip_block::parse(text, r) || r.family != b.family || b.bits < r.bits)
+            continue;
+        const size_t full = r.bits / 8, rest = r.bits % 8;
+        if (std::memcmp(b.addr, r.addr, full) != 0)
+            continue;
+        const auto mask = static_cast<uint8_t>(0xFF << (8 - rest));
+        if (rest == 0 || (b.addr[full] & mask) == (r.addr[full] & mask))
+            return true;
+    }
+    return false;
+}
+
+// Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
+// not.
+constexpr std::string_view not_yet[] = {
+    "protocols", "read", "write", "admin", "bind_user", "mesh_login", "case", "encrypt", "versions", "recycle",
+    "recycle_name", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
+    "audit", "av", "squash", "tls_user", "commit_after", "lock_home", "ftp_ports", "keytab"};
+
+}   // namespace
+
+bool parse_shares(std::string_view text, share_set& out, std::string& why)
+{
+    out = {};
+    std::unordered_set<std::string> names;
+    share_rule* cur = nullptr;
+    size_t line_no = 0;
+    const auto fail = [&why, &line_no](std::string what)
+    {
+        why = "line " + std::to_string(line_no) + ": " + std::move(what);
+        return false;
+    };
+    while (!text.empty())
+    {
+        ++line_no;
+        const size_t nl = text.find('\n');
+        std::string_view line = text.substr(0, nl);
+        text.remove_prefix(nl == std::string_view::npos ? text.size() : nl + 1);
+        if (const size_t hash = line.find('#'); hash != std::string_view::npos)
+            line = line.substr(0, hash);
+        line = trim(line);
+        if (line.empty())
+            continue;
+        if (line.front() == '[')
+        {
+            if (line.back() != ']')
+                return fail("a share begins with [name]");
+            const std::string_view name = trim(line.substr(1, line.size() - 2));
+            if (!valid_share_name(name))
+                return fail("\"" + std::string(name) + "\" is no share name: 1 to 80 characters, none of \\ / : * ? \" < > | [ ], not IPC$");
+            if (!names.insert(lower(name)).second)
+                return fail("the share " + std::string(name) + " is named twice (share names are the same in any case)");
+            out.shares.push_back({});
+            cur = &out.shares.back();
+            cur->name = std::string(name);
+            cur->bucket = lower(name);
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string_view::npos)
+            return fail("a line is [name] or setting = value");
+        const std::string key = lower(trim(line.substr(0, eq)));
+        const std::string_view value = trim(line.substr(eq + 1));
+        if (std::find(std::begin(not_yet), std::end(not_yet), key) != std::end(not_yet))
+            return fail(key + " is not taken yet by this socketley's network drives");
+        if (!cur)
+            return fail(key + " is no setting before the first [share]");
+        if (key == "bucket")
+        {
+            if (!valid_bucket_name(value))
+                return fail("\"" + std::string(value) + "\" is no bucket name");
+            cur->bucket = std::string(value);
+        }
+        else if (key == "prefix")
+        {
+            if (value.empty() || value.front() == '/' || value.back() != '/' || value.find("//") != std::string_view::npos)
+                return fail("prefix is a folder of the bucket, such as scans/ or team/docs/, ending in / and not beginning with it");
+            cur->prefix = std::string(value);
+        }
+        else if (key == "comment")
+            cur->comment = std::string(value);
+        else if (key == "read_only" || key == "guest" || key == "browseable")
+        {
+            bool v = false;
+            if (!on_off(value, v))
+                return fail(key + " is on or off, not " + std::string(value));
+            (key == "read_only" ? cur->read_only : key == "guest" ? cur->guest : cur->browseable) = v;
+        }
+        else if (key == "from")
+        {
+            std::string bad;
+            if (!ip_block::parse_list(value, cur->from, bad))
+                return fail("from is a list of addresses and blocks such as 192.168.1.0/24, not " + bad);
+            for (const ip_block& b : cur->from)
+                if (!block_is_private(b))
+                    return fail("from names addresses on the internet, which SMB is not served to; name this machine "
+                                "or private networks");
+        }
+        else
+            return fail(key + " is no share setting");
+    }
+    return true;
+}
+
+bool load_shares(const std::string& path, share_set& out, std::string& why)
+{
+    std::string text;
+    if (!socketley::read_file(path, text, {.missing_ok = false, .max_bytes = 16u << 20}, &why))
+        return false;
+    if (!parse_shares(text, out, why))
+    {
+        why = path + ": " + why;
+        return false;
+    }
+    return true;
+}
+
+}   // namespace socketley::storage

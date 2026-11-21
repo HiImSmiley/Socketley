@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "cluster.h"
+#include "fs_shares.h"
 #include "s3_sigv4_auth.h"
 #include "s3_vhost.h"
 #include "sse.h"
@@ -145,6 +146,14 @@ std::string storage_instance::config_refusal() const
         std::vector<socketley::notify_target> targets;
         if (std::string why; !socketley::load_notify_targets(m_notify_targets, targets, why))
             return "storage: " + why + "\n";
+    }
+    if (!m_shares.empty())
+    {
+        if (m_shares.front() != '/')
+            return "storage: --shares requires the absolute path of a share file\n";
+        socketley::storage::share_set shares;
+        if (std::string why; !socketley::storage::load_shares(m_shares, shares, why))
+            return "storage: --shares: " + why + "\n";
     }
     if (!m_replication_targets.empty())
     {
@@ -404,6 +413,19 @@ bool storage_instance::setup(event_loop& loop)
         }
         run->notifications().set_targets(std::move(targets));
         run->notifications().set_runtimes(get_runtime_manager(), std::string(get_name()));
+    }
+    // Checked whole at every start, then read again by the run whenever it changes.
+    if (!m_shares.empty())
+    {
+        socketley::storage::share_set shares;
+        std::string why;
+        if (!socketley::storage::load_shares(m_shares, shares, why))
+        {
+            LOG_ERROR(("storage: --shares: " + why).c_str());
+            m_graveyard.retire(std::move(run));
+            return false;
+        }
+        run->set_shares_file(m_shares);
     }
     if (!m_replication_targets.empty())
     {

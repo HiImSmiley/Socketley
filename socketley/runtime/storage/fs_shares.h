@@ -1,0 +1,40 @@
+#pragma once
+// The share file of --shares (share_P76 8.3.2): which shares a storage runtime's network drives offer, each a bucket or
+// a folder of one, in the grammar of the credentials file -- `[name]` begins a share, `setting = value` lines, `#` a
+// comment. Read whole or refused whole, with the line that is wrong.
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/net/ip_block.h"
+
+namespace socketley::storage
+{
+
+struct share_rule
+{
+    std::string name;
+    std::string bucket;
+    // A folder of the bucket, ending in '/', or empty for the whole bucket.
+    std::string prefix;
+    std::string comment;
+    bool read_only{false};
+    // Offered to a guest (which --anonymous lets in).
+    bool guest{false};
+    // Shown when a client lists the shares; a hidden one is still reached by its name.
+    bool browseable{true};
+    // The addresses it is offered to; empty for any the listener admits.
+    std::vector<ip_block> from;
+};
+
+struct share_set
+{
+    std::vector<share_rule> shares;
+};
+
+// `text` as a share file; false with `why` naming the line and what is wrong with it.
+bool parse_shares(std::string_view text, share_set& out, std::string& why);
+// The file at `path` read and parsed, as parse_shares.
+bool load_shares(const std::string& path, share_set& out, std::string& why);
+
+}   // namespace socketley::storage

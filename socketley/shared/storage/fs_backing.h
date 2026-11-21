@@ -36,6 +36,8 @@ struct share
     bool        read_only{false};
     bool        guest_ok{false};
     std::string comment;
+    // Shown when a client lists the shares; a hidden one is still reached by its name.
+    bool        browseable{true};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.

@@ -6592,6 +6592,12 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
                 conn->write_buf = "cannot change the notification targets file while running; stop, import, and start\n";
                 return 1;
             }
+            // Its content is read again as it changes; the file a running runtime watches is the one it started with.
+            if (cfg.has("shares") && cfg.storage_shares != std::string(stg->get_shares()))
+            {
+                conn->write_buf = "cannot change the share file while running; edit the file itself, or stop, import, and start\n";
+                return 1;
+            }
             if (cfg.has("replication_targets") &&
                 cfg.storage_replication_targets != std::string(stg->get_replication_targets()))
             {

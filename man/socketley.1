@@ -9861,6 +9861,19 @@ so does
 .BR import . See
 .BR "Network drives" .
 .TP
+.BI \-\-shares " file"
+Names the share file of the network drives, an absolute path: which buckets, or
+folders of them, the drives offer as shares, under which names, and to whom.
+Without it, every bucket the user may list is a share of its name.
+.B create
+and every start refuse a file that is wrong, naming the line; the running
+runtime reads the file again within a second of a change, and a version it
+refuses leaves the shares before it in force, which the log says once.
+.B import
+sets it; a running runtime keeps the file it started with.
+See
+.BR "Network drives" .
+.TP
 .BI \-\-tiers " file"
 Names the file of S3 endpoints that a bucket's lifecycle may move versions to.
 Each endpoint is a storage class, named by its first field.
@@ -14794,8 +14807,9 @@ is made.
 With
 .BR \-\-smb ,
 the buckets are network drives for Windows, macOS, Linux and phones, over SMB
-2.0.2, 2.1, 3.0, 3.0.2 and 3.1.1 on TCP. Each bucket the user may list is a share
-of its name, so
+2.0.2, 2.1, 3.0, 3.0.2 and 3.1.1 on TCP. Without
+.BR \-\-shares ,
+each bucket the user may list is a share of its name, so
 .B \e\eserver\efotos
 is the bucket
 .BR fotos ,
@@ -14811,6 +14825,71 @@ smbclient //127.0.0.1/fotos \-U AKIA...           # the secret is the password
 sudo mount \-t cifs //nas/fotos /mnt/fotos \-o username=AKIA...,vers=3.1.1
 .fi
 .RE
+.PP
+With
+.BR \-\-shares ,
+the shares are those its file names, in the grammar of the credentials file:
+.B [name]
+begins a share, then
+.B setting = value
+lines;
+.B #
+begins a comment. A share is offered to a user who may list its bucket, as a bucket
+is without the file; its settings only narrow that:
+.RS
+.PP
+.nf
+[Fotos]                       # \e\eserver\eFotos, the bucket fotos
+comment    = Family photos
+from       = 192.168.1.0/24, 10.0.0.5
+
+[eingang]
+bucket     = verein           # a folder of the bucket verein
+prefix     = scans/
+read_only  = on
+browseable = off              # not listed; reached by its name
+.fi
+.RE
+.TP
+.B bucket
+The bucket; the share's name in lower case without it.
+.TP
+.B prefix
+A folder of the bucket, such as
+.BR scans/ ,
+which is the share's root.
+.TP
+.B read_only
+.BR on :
+nothing is written through the share.
+.TP
+.B guest
+.BR on :
+a guest
+.RB ( \-\-anonymous )
+reaches it, reading what an anonymous S3 request may.
+.TP
+.B browseable
+.BR off :
+left out of the list a client asks for (NetShareEnum), and still reached by its name.
+.TP
+.B comment
+The text the list shows beside it.
+.TP
+.B from
+The addresses and blocks it is offered to, such as
+.BR 192.168.1.0/24 ;
+this machine and private networks only, since SMB is served to no one on the
+Internet.
+.PP
+A share name is up to 80 characters, none of
+.BR "\e / : * ? \(dq < > | [ ]" ,
+and the same in any case. Settings the drives do not act on yet (rights a share
+gives, recycle bins, versions, Time Machine and others) are refused by name, so a
+file never seems to do what it does not. The share file
+governs SMB;
+.B /~dav/
+serves the buckets as before.
 .PP
 A user signs in with NTLMv2 inside SPNEGO: the access key is the user name and
 its secret, of at least 20 characters, is the password; NTLMv1 and LM are

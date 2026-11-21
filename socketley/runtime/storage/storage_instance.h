@@ -97,6 +97,10 @@ public:
     // every destination.
     void set_notify_targets(std::string_view f) { m_notify_targets = std::string(f); }
     std::string_view get_notify_targets() const { return m_notify_targets; }
+    // The share file of the network drives (--shares), checked at create and every start and read again whenever it
+    // changes; none offers every bucket as a share of its name.
+    void set_shares(std::string_view f) { m_shares = std::string(f); }
+    std::string_view get_shares() const { return m_shares; }
 
     // The file of `name url region access_key secret` lines naming the endpoints buckets replicate to, read at every
     // start; none refuses every replication configuration.
@@ -183,6 +187,7 @@ private:
     std::string m_domain;
     std::string m_website_domain;
     std::string m_notify_targets;
+    std::string m_shares;
     std::string m_replication_targets;
     std::string m_tiers_file;
     std::string m_federation_file;

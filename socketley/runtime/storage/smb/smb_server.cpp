@@ -1722,7 +1722,7 @@ void connection::open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_
     o.pipe = std::make_shared<rpc::pipe>();
     o.pipe->server_name = m_cfg.netbios_name;
     for (const fs::share& sh : m_store.shares(s.who))
-        if (!s.guest || sh.guest_ok)
+        if ((!s.guest || sh.guest_ok) && sh.browseable)
             o.pipe->shares.push_back({sh.name, rpc::stype_disk, sh.comment});
     o.pipe->shares.push_back({"IPC$", rpc::stype_ipc_special, "IPC Service"});
     create_resp a;

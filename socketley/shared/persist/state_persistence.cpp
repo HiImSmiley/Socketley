@@ -1179,6 +1179,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.storage_domain = std::string(stg->get_domain());
             cfg.storage_website_domain = std::string(stg->get_website_domain());
             cfg.storage_notify_targets = std::string(stg->get_notify_targets());
+            cfg.storage_shares = std::string(stg->get_shares());
             cfg.storage_replication_targets = std::string(stg->get_replication_targets());
             cfg.storage_tiers = std::string(stg->get_tiers_file());
             cfg.storage_smb = std::string(stg->get_smb());
@@ -1504,6 +1505,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("website_domain", cfg.storage_website_domain);
             if (!cfg.storage_notify_targets.empty())
                 append_str_field("notify_targets", cfg.storage_notify_targets);
+            if (!cfg.storage_shares.empty())
+                append_str_field("shares", cfg.storage_shares);
             if (!cfg.storage_replication_targets.empty())
                 append_str_field("replication_targets", cfg.storage_replication_targets);
             if (!cfg.storage_tiers.empty())
@@ -2079,6 +2082,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.storage_domain = json_get_string(d, "domain");
             cfg.storage_website_domain = json_get_string(d, "website_domain");
             cfg.storage_notify_targets = json_get_string(d, "notify_targets");
+            cfg.storage_shares = json_get_string(d, "shares");
             cfg.storage_replication_targets = json_get_string(d, "replication_targets");
             cfg.storage_tiers = json_get_string(d, "tiers");
             cfg.storage_smb = json_get_string(d, "smb");

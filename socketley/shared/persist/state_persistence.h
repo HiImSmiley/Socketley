@@ -186,6 +186,7 @@ struct runtime_config
     std::string storage_domain;
     std::string storage_website_domain;
     std::string storage_notify_targets;
+    std::string storage_shares;
     std::string storage_replication_targets;
     std::string storage_tiers;
     std::string storage_smb;

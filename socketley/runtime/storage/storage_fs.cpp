@@ -60,6 +60,22 @@ fs::fs_err err_of(st s)
     }
 }
 
+// The address of the "a.b.c.d:port" or "[v6]:port" a connection names its peer by.
+bool sockaddr_of(const std::string& text, sockaddr_storage& ss)
+{
+    ss = {};
+    if (!text.empty() && text.front() == '[')
+    {
+        const size_t end = text.find(']');
+        auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
+        a->sin6_family = AF_INET6;
+        return end != std::string::npos && ::inet_pton(AF_INET6, text.substr(1, end - 1).c_str(), &a->sin6_addr) == 1;
+    }
+    auto* a = reinterpret_cast<sockaddr_in*>(&ss);
+    a->sin_family = AF_INET;
+    return ::inet_pton(AF_INET, text.substr(0, text.find(':')).c_str(), &a->sin_addr) == 1;
+}
+
 // The client's address as a policy compares it, from the "a.b.c.d:port" or "[v6]:port" a connection names it by.
 bool ip_of(const std::string& text, client_ip& out)
 {
@@ -1865,19 +1881,62 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
     return c;
 }
 
+const share_set* storage_run::current_shares()
+{
+    if (!m_shares.configured())
+        return nullptr;
+    // Looked at again at most once a second: a stat, and a read only when the file changed.
+    if (const uint64_t now = m_store.now_ms(); now - m_shares_looked >= 1000 || m_shares_looked == 0)
+    {
+        m_shares_looked = now;
+        std::string why;
+        if (!m_shares.refresh([](share_set& s, std::string_view text, std::string& w) { return parse_shares(text, s, w); }, why))
+            LOG_WARN(("storage: --shares: " + why + "; the shares read before stay").c_str());
+    }
+    return &m_shares.value();
+}
+
 std::vector<fs::share> storage_backing::shares(const fs::who& w)
 {
     std::vector<fs::share> out;
     const auto c = judge(w);
-    for (const bucket_info& b : m_run.m_store.buckets())
-        if (m_run.lists_bucket(c, b))
-        {
-            fs::share s;
-            s.name     = b.name;
-            s.bucket   = b.name;
-            s.guest_ok = m_run.m_owner.get_anonymous();
-            out.push_back(std::move(s));
-        }
+    const bool anonymous = m_run.m_owner.get_anonymous();
+    const share_set* file = m_run.current_shares();
+    if (!file)
+    {
+        // Without --shares every bucket the user may list is a share of its name.
+        for (const bucket_info& b : m_run.m_store.buckets())
+            if (m_run.lists_bucket(c, b))
+            {
+                fs::share s;
+                s.name     = b.name;
+                s.bucket   = b.name;
+                s.guest_ok = anonymous;
+                out.push_back(std::move(s));
+            }
+        return out;
+    }
+    sockaddr_storage peer{};
+    const bool addressed = sockaddr_of(w.address, peer);
+    const std::vector<bucket_info> all = m_run.m_store.buckets();
+    for (const share_rule& r : file->shares)
+    {
+        // Offered from the addresses it names, of a bucket that is there and the user may list.
+        if (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer))))
+            continue;
+        const auto b = std::find_if(all.begin(), all.end(), [&r](const bucket_info& i) { return i.name == r.bucket; });
+        if (b == all.end() || !m_run.lists_bucket(c, *b))
+            continue;
+        fs::share s;
+        s.name       = r.name;
+        s.bucket     = r.bucket;
+        s.prefix     = r.prefix;
+        s.read_only  = r.read_only;
+        s.guest_ok   = anonymous && r.guest;
+        s.comment    = r.comment;
+        s.browseable = r.browseable;
+        out.push_back(std::move(s));
+    }
     return out;
 }
 
