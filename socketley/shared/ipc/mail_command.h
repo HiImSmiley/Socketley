@@ -7,11 +7,10 @@
 #include <vector>
 
 #include "../util/byte_codec.h"
+#include "call_markers.h"
 
 namespace socketley::mail
 {
-
-inline constexpr std::string_view command_prefix = "\x02skl-mail\n";
 
 enum class verb : uint8_t
 {

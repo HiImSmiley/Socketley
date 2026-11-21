@@ -8,12 +8,10 @@
 #include <vector>
 
 #include "idp_accounts.h"
+#include "../../shared/ipc/call_markers.h"
 
 namespace socketley::idp
 {
-
-// What marks a request channel payload as one shard's question to another.
-inline constexpr std::string_view cross_marker = "\x02skl-idp-shard\n";
 
 // An authorization code, good once for a minute.
 struct code_entry

@@ -7,13 +7,10 @@
 #include <string_view>
 
 #include "../util/byte_codec.h"
+#include "call_markers.h"
 
 namespace socketley::mqtt
 {
-
-inline constexpr std::string_view command_prefix = "\x02skl-mqtt\n";
-// One shard's word to another, which no command starts with.
-inline constexpr std::string_view shard_prefix = "\x02skl-mqtt-shard\n";
 
 enum class verb : uint8_t
 {

@@ -7,14 +7,10 @@
 #include <string_view>
 
 #include "db_store.h"
+#include "../../shared/ipc/call_markers.h"
 
 namespace socketley::db
 {
-
-// A write another shard takes to shard 0, in the asker's principal; the marker tells it from a script's call.
-inline constexpr std::string_view cross_marker = "\x02skl-db-shard\n";
-// Shard 0's word to the others that more of its log is on the disk, answered at once.
-inline constexpr std::string_view nudge_marker = "\x02skl-db-nudge\n";
 
 struct crossing
 {

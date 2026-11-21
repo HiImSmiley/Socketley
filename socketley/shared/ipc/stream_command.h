@@ -6,11 +6,10 @@
 #include <string_view>
 
 #include "../util/byte_codec.h"
+#include "call_markers.h"
 
 namespace socketley::stream
 {
-
-inline constexpr std::string_view command_prefix = "\x02skl-stream\n";
 
 enum class verb : uint8_t
 {

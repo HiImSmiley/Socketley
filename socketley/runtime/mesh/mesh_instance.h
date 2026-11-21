@@ -16,12 +16,11 @@
 #include "../../shared/runtime/retired_runs.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "../../shared/ipc/request_channel.h"
+#include "../../shared/ipc/call_markers.h"
 
 namespace socketley::mesh
 {
 class mesh_run;
-// The daemon's verbs to a coordination's or node's worker begin with this.
-inline constexpr std::string_view call_marker = "\x02skl-mesh\n";
 // A node's WireGuard port unless -p names another, Tailscale's, so a wg-quick on 51820 beside it is not in its way.
 inline constexpr uint16_t default_wg_port = 41641;
 inline constexpr uint32_t default_mtu = 1280;

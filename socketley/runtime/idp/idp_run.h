@@ -28,14 +28,12 @@
 #include "../../shared/ipc/request_channel.h"
 #include "../../shared/persist/file_stamp.h"
 #include "../../shared/util/transparent_string.h"
+#include "../../shared/ipc/call_markers.h"
 
 class idp_instance;
 
 namespace socketley::idp
 {
-
-// What marks a request channel payload as a `socketley idp-user` command, its arguments a line each after it.
-inline constexpr std::string_view command_marker = "\x02skl-idp\n";
 
 class idp_run : public io_handler, public request_origin, public socketley::http::conn_hooks
 {

@@ -14,13 +14,11 @@
 #include "../../shared/ipc/request_channel.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "shared/runtime/retired_runs.h"
+#include "../../shared/ipc/call_markers.h"
 
 namespace socketley::metrics
 {
 class metrics_run;
-
-// The marker a CLI command from the daemon begins with, so no other runtime's request is taken for one.
-inline constexpr std::string_view call_marker = "\x1fmetrics\x1f";
 
 // The port a metrics runtime listens on when -p is not given, Prometheus's own.
 inline constexpr uint16_t default_port = 9090;

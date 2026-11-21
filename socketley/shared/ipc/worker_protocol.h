@@ -20,6 +20,7 @@
 #include <span>
 #include <string_view>
 #include <vector>
+#include "call_markers.h"
 
 namespace worker_proto
 {
@@ -1333,12 +1334,6 @@ inline bool decode_chan_reply(std::string_view payload, chan_reply_view& p)
     p.payload = r.str();
     return r.ok;
 }
-
-// ── A runtime's own verb ────────────────────────────────────────────────────
-// `socketley <name> <verb> ...` for what a runtime holds in its worker, carried as a chan_req whose payload opens with
-// verb_prefix, so the daemon knows no runtime's verbs. Every shard is asked once; with more than one, shard 0 is asked
-// again with every shard's answer to say the one the CLI prints.
-inline constexpr std::string_view verb_prefix = "\x02skl-verb\n";
 
 enum class verb_pass : uint8_t
 {
