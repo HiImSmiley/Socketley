@@ -20,6 +20,11 @@
 #include "../../shared/runtime/runtime_instance.h"
 #include "shared/runtime/retired_runs.h"
 
+// A removed resolver's cache snapshots (cache.snap, a shard's cache-<n>.snap of an older build, and a write a crash left
+// as .tmp), which its last worker writes as it stops: a runtime made again under the name starts with an empty cache, as
+// a new one does, and is not answered from what another runtime of that name kept.
+void dns_forget_cache(std::string_view runtime_name);
+
 namespace socketley::dns
 {
 class dns_run;

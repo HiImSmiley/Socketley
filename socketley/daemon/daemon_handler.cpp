@@ -2529,9 +2529,10 @@ int daemon_handler::cmd_remove(ipc_connection* conn, const parsed_args& pa)
         const auto* gone = m_manager.get(n);
         const bool sync_job = gone && gone->get_type() == runtime_sync;
         // A broker's sessions under the state directory go with it; a file of its own naming is the operator's.
+        // And a resolver's cache snapshot, which a runtime made again under the name would otherwise start from.
         const bool broker_state = gone && ((gone->get_type() == runtime_mqtt &&
                                             static_cast<const mqtt_instance*>(gone)->get_persistent() == "on") ||
-                                           gone->get_type() == runtime_mail);
+                                           gone->get_type() == runtime_mail || gone->get_type() == runtime_dns);
         const runtime_type gone_type = gone ? gone->get_type() : runtime_server;
         if (m_manager.remove(n))
         {
@@ -2559,6 +2560,8 @@ void daemon_handler::forget_settled_snapshots()
         }
         if (it->second == runtime_mail)
             mail_forget_state(it->first);
+        else if (it->second == runtime_dns)
+            dns_forget_cache(it->first);
         else
             mqtt_forget_snapshots(it->first);
         it = m_forget_snapshots.erase(it);

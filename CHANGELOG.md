@@ -19,6 +19,9 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Fixed
 
+- A resolver that is removed takes its cache snapshot with it: one made again
+  under the same name loaded what the removed one kept and answered from it.
+
 - A proxy sends a request once more, on a fresh backend connection, when its
   backend closes before a byte of the answer and asking twice changes nothing
   (GET, HEAD, PUT, DELETE, OPTIONS, and a DoH query POSTed), fresh connection

@@ -9,6 +9,8 @@
 #   (an answer whose stale time too ran out while it was down is left out: test_dns_core, which moves the clock)
 #   broken     a snapshot cut short or with a byte changed is not read: the cache starts empty, the runtime starts
 #              all the same and says why
+#   removed    a resolver removed takes its snapshot with it: one made again under its name loads nothing, where it
+#              started from what the removed one kept
 #
 # Everything is asked of the lab of lib_lab_dns.sh: nothing goes to the internet.
 set -uo pipefail
@@ -63,6 +65,7 @@ snap=""
 for _ in $(seq 1 50); do snap=$(find "$HOME" -path '*rs.resolver/*' -name 'cache.snap' 2>/dev/null | head -1); [ -n "$snap" ] && break; sleep 0.1; done
 expect "stopped, it writes its cache to a file" "$([ -s "$snap" ] && echo yes)" yes
 expect "of this user's alone" "$(stat -c %a "$snap" 2>/dev/null)" 600
+cp "$snap" "$T/kept.snap" 2>/dev/null
 # Every authority gone, so an answer can only come from what was kept.
 for r in $(lab_runtimes); do "$BIN" stop "$r" >/dev/null 2>&1; done
 sleep 3
@@ -102,6 +105,21 @@ stopped || { echo "  FATAL: the snapshot was not written anew at the stop"; exit
 "$BIN" start rs >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver did not start with a cut snapshot"; exit 2; }
 expect "a snapshot cut short: started, and nothing loaded" "$(stat_of snapshot_loaded 0)" 0
+
+# ── removed ─────────────────────────────────────────────────────────────────
+# The snapshot of the first stop, which held answers, put back where the last stop wrote its own, then the runtime
+# removed: nothing of it is left, and one made again under the name loads nothing.
+stopped || { echo "  FATAL: the snapshot was not written anew at the stop"; exit 2; }
+cp "$T/kept.snap" "$snap"
+"$BIN" remove rs >/dev/null 2>&1
+left=""
+for _ in $(seq 1 50); do left=$(find "$HOME" -path '*rs.resolver/*' -name 'cache*.snap*' 2>/dev/null); [ -z "$left" ] && break; sleep 0.1; done
+expect "removed, it leaves no snapshot behind" "$left" ""
+"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local -s >/dev/null 2>&1
+lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver made again never bound"; exit 2; }
+# Its figures published once it has answered a question, which says the count read is this run's.
+q www.example.lab A >/dev/null; stat_of resolver_queries 1 >/dev/null
+expect "one made again under its name loads nothing" "$(stat_of snapshot_loaded 0)" 0
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

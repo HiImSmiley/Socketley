@@ -500,8 +500,8 @@ private:
 
     // Whether a retired worker of `name` is still running, reaping the ones that are not.
     bool predecessor_running(const std::string& name);
-    // Brokers and mail runtimes removed, whose files under the state directory go once their last worker has exited,
-    // which writes them as it stops.
+    // Brokers, mail runtimes and resolvers removed, whose files under the state directory (a resolver's: its cache
+    // snapshot) go once their last worker has exited, which writes them as it stops.
     std::map<std::string, runtime_type, std::less<>> m_forget_snapshots;
     void forget_settled_snapshots();
 

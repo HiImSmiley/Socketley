@@ -2197,6 +2197,33 @@ std::string dns_instance::ds_records(std::string& why) const
     return out;
 }
 
+void dns_forget_cache(std::string_view runtime_name)
+{
+    const std::filesystem::path dir =
+        socketley_paths::resolve().state_dir / "dns" / (std::string(runtime_name) + ".resolver");
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+    {
+        const std::string f = e.path().filename().string();
+        std::string_view rest(f);
+        if (!rest.starts_with("cache"))
+            continue;
+        rest.remove_prefix(5);
+        // "-<n>" of an older build's shard, then ".snap", then a write's ".<pid>.<k>.tmp".
+        if (rest.starts_with('-'))
+        {
+            const size_t digits = rest.find_first_not_of("0123456789", 1);
+            if (digits == 1 || digits == std::string_view::npos)
+                continue;
+            rest.remove_prefix(digits);
+        }
+        if (!rest.starts_with(".snap") || !(rest.size() == 5 || (rest[5] == '.' && rest.ends_with(".tmp"))))
+            continue;
+        std::error_code gone;
+        std::filesystem::remove(e.path(), gone);
+    }
+}
+
 std::string dns_instance::doh_socket(std::string_view runtime_name)
 {
     return socketley::unix_sock::companion_path(socketley_paths::resolve().socket_path.string(),
