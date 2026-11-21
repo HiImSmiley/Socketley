@@ -98,8 +98,9 @@ for step in plan:
                 b, self.pending = self.pending[:n], self.pending[n:]
                 return b
             def makefile(self, mode): return raw.makefile(mode)
+        # imaplib's own readers go unused from here: read, readline and send are replaced below.  (Assigning
+        # M.file to be sure is refused since Python 3.14, where it is a property with no setter.)
         z = Z(); M.sock = z
-        M.file = None
         def readline():
             line = b""
             while not line.endswith(b"\n"): line += z.recv(1)
