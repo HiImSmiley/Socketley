@@ -79,9 +79,9 @@ check("the discovery document names client_credentials", "client_credentials" in
       disc["grant_types_supported"])
 
 st, tok = post({"grant_type": "client_credentials", "scope": "kafka produce"}, basic="svc:svcsecret")
-check("a service client with its secret in Basic is given a Bearer token for an hour, alone",
+check("a service client with its secret in Basic is given a Bearer token for an hour, alone, none of the scope it asked",
       st == 200 and tok.get("token_type") == "Bearer" and tok.get("expires_in") == 3600 and
-      "refresh_token" not in tok and "id_token" not in tok and tok.get("scope") == "kafka produce", (st, tok))
+      "refresh_token" not in tok and "id_token" not in tok and tok.get("scope") == "", (st, tok))
 st2, tok2 = post({"grant_type": "client_credentials", "client_id": "svc", "client_secret": "svcsecret"})
 check("and with it in the form", st2 == 200 and tok2.get("access_token"), (st2, tok2))
 
@@ -91,11 +91,11 @@ try:
     head = jwt.get_unverified_header(at)
     c = jwt.decode(at, keys.get_signing_key_from_jwt(at).key, algorithms=["ES256"], audience="svc", issuer=I)
     good = (head.get("typ"), c["sub"], c["aud"], c["client_id"], c["scope"], c["exp"] - c["iat"], c["admin"]) == \
-           ("at+jwt", "client:svc", "svc", "svc", "kafka produce", 3600, False)
+           ("at+jwt", "client:svc", "svc", "svc", "", 3600, False)
     detail = (head, c)
 except Exception as e:
     good, detail = False, repr(e)
-check("the token verifies under the provider's keys: at+jwt, sub client:svc, aud and client_id svc, the scope, "
+check("the token verifies under the provider's keys: at+jwt, sub client:svc, aud and client_id svc, no scope (R12-S12), "
       "an hour", good, detail)
 
 st, e = post({"grant_type": "client_credentials"}, basic="svc:wrong")

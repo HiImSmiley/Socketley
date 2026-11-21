@@ -101,6 +101,10 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   asks upstream for it: it was resolved as a type and answered, and kept, empty.
   `--blocklist` and `--allowlist` refuse an `http://` list: one fetched in the
   clear is anyone's on the path to rewrite, and one allow rule unblocks all.
+- **An idp's client_credentials token carries no scope it was not granted**: the
+  token and the answer carried whatever `scope` the client asked for, which a
+  service trusting the token's scope took as granted. A client line grants no
+  scopes, so the token carries none, and the answer's `scope` is empty.
 
 ### Added
 

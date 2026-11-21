@@ -17033,7 +17033,8 @@ and its audience the client (or the
 .B resource
 asked for, one of
 .BR \-\-resources ),
-with no refresh token and no ID token; only a runtime that takes such tokens
+with no refresh token, no ID token and no scope, whatever the client asked
+(a client line grants none); only a runtime that takes such tokens
 (a stream's OAUTHBEARER) takes it, the others refuse it as no account's;
 .IP \(bu 2
 discovery at

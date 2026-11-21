@@ -1968,7 +1968,8 @@ void idp_run::service_token(const std::shared_ptr<conn>& c, const client& cl, co
         }
     }
     const int64_t now = wall::now_sec();
-    const std::string scope = socketley::json::quote(param(p, "scope"));
+    // A client line grants no scopes, so the token carries none, whatever was asked; the answer says so (RFC 6749 5.1).
+    const std::string scope = "\"\"";
     std::string claims;
     claims.reserve(320);
     claims.append("\"iss\":").append(m_issuer_json).append(",\"sub\":").append(socketley::json::quote(std::string(service_prefix) + cl.id));
