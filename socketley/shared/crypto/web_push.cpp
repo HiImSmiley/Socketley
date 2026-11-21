@@ -53,11 +53,11 @@ std::string public_of(EVP_PKEY* k)
     return std::string(reinterpret_cast<const char*>(buf), n);
 }
 
-// HKDF-Expand to at most one block of SHA-256 (RFC 5869 2.3), as every key here is.
+// HKDF-Expand over SHA-256 (RFC 5869 2.3); empty on failure.
 std::string expand(std::string_view prk, std::string_view info, size_t n)
 {
-    std::string t = hmac_sha256(prk, std::string(info) + '\x01');
-    return t.size() >= n ? t.substr(0, n) : std::string();
+    std::string out(n, '\0');
+    return hkdf_expand(EVP_sha256(), prk, info, reinterpret_cast<uint8_t*>(out.data()), n) ? out : std::string();
 }
 
 bool seal(const pkey& as_key, std::string_view payload, std::string_view ua_public, std::string_view auth,

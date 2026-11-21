@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -77,6 +79,52 @@ inline std::string pbkdf2(const EVP_MD* md, std::string_view password, std::stri
                            iterations, md, static_cast<int>(len), reinterpret_cast<unsigned char*>(out.data())))
         return {};
     return out;
+}
+
+// HKDF-Expand of RFC 5869 with HMAC over `md`: `n` bytes, at most 255 blocks, from the key `prk` and `info` into
+// `out`; false when OpenSSL could not compute them, which leaves them unusable.
+inline bool hkdf_expand(const EVP_MD* md, std::string_view prk, std::string_view info, uint8_t* out, size_t n)
+{
+    const size_t block = static_cast<size_t>(EVP_MD_get_size(md));
+    if (block == 0 || block > EVP_MAX_MD_SIZE || n > 255 * block)
+        return false;
+    // T(i) = HMAC(prk, T(i-1) | info | i), the previous block at the front of `msg`.
+    std::string msg;
+    msg.reserve(block + info.size() + 1);
+    unsigned char t[EVP_MAX_MD_SIZE] = {};
+    unsigned int tn = 0;
+    bool ok = true;
+    for (size_t at = 0, i = 1; ok && at < n; ++i)
+    {
+        msg.assign(reinterpret_cast<const char*>(t), tn);
+        msg.append(info);
+        msg += static_cast<char>(i);
+        ok = HMAC(md, prk.data(), static_cast<int>(prk.size()), reinterpret_cast<const unsigned char*>(msg.data()),
+                  msg.size(), t, &tn) != nullptr &&
+             tn == block;
+        if (ok)
+        {
+            const size_t take = std::min(block, n - at);
+            std::memcpy(out + at, t, take);
+            at += take;
+        }
+    }
+    OPENSSL_cleanse(t, sizeof t);
+    OPENSSL_cleanse(msg.data(), msg.size());
+    return ok;
+}
+
+// HKDF of RFC 5869, Extract with `salt` and then Expand, as hkdf_expand() says.
+inline bool hkdf(const EVP_MD* md, std::string_view salt, std::string_view ikm, std::string_view info, uint8_t* out,
+                 size_t n)
+{
+    unsigned char prk[EVP_MAX_MD_SIZE];
+    unsigned int pn = 0;
+    const bool ok = HMAC(md, salt.data(), static_cast<int>(salt.size()),
+                         reinterpret_cast<const unsigned char*>(ikm.data()), ikm.size(), prk, &pn) != nullptr &&
+                    hkdf_expand(md, std::string_view(reinterpret_cast<const char*>(prk), pn), info, out, n);
+    OPENSSL_cleanse(prk, sizeof prk);
+    return ok;
 }
 
 // HMAC-MD5, which NTLM proves a password and derives its session key with; empty on failure.
