@@ -282,28 +282,61 @@ public:
                 seen.insert(m_v.segs[i]->words[k]);
         return seen.size();
     }
-    // The documents of every word of a prefix range (not the prefix itself), as fn(ordinal), at typo cost 0.
+    // Per live document under a prefix range, the least position in each field any of its words stands at, as
+    // fn(ordinal, first, past the last): from the segment's prefix summary where it has one, else every entry of
+    // every word (a document then comes once per word, all its positions given).
     template <typename F>
-    void each_range_doc(const std::string& prefix, F&& fn)
+    void each_range_least(const std::string& prefix, F&& fn)
     {
-        const auto ranges = prefix_range(prefix);
+        std::vector<std::pair<size_t, size_t>> ranges;
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
             const segment& s = *m_v.segs[i];
             const bitmap& gone = *m_v.deleted[i];
+            if (const auto it = s.prefixes.find(prefix); it != s.prefixes.end())
+            {
+                const segment::prefix_summary& sum = it->second;
+                for (size_t k = 0; k < sum.docs.size(); ++k)
+                    if (gone.empty() || !gone.contains(sum.docs[k]))
+                        fn(sum.docs[k], sum.least.data() + sum.off[k], sum.least.data() + sum.off[k + 1]);
+                continue;
+            }
+            if (ranges.empty())
+                ranges = prefix_range(prefix);
             for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
                 for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
-                {
-                    bool ok = m_all_plain;
-                    for (uint32_t p = s.post_pos[e]; !ok && p < s.post_pos[e + 1]; ++p)
-                    {
-                        const uint16_t fid = pos_fid(s.positions[p]);
-                        ok = fid < m_f.searchable.size() && m_f.searchable[fid];
-                    }
-                    if (ok && (gone.empty() || !gone.contains(s.post_doc[e])))
-                        fn(s.post_doc[e]);
-                }
+                    if (gone.empty() || !gone.contains(s.post_doc[e]))
+                        fn(s.post_doc[e], s.positions.data() + s.post_pos[e], s.positions.data() + s.post_pos[e + 1]);
         }
+    }
+    bool searchable(uint32_t pos) const
+    {
+        const uint16_t fid = pos_fid(pos);
+        return fid < m_f.searchable.size() && m_f.searchable[fid];
+    }
+    // The documents of every word of a prefix range (not the prefix itself), as fn(ordinal), at typo cost 0; a
+    // document may come more than once.
+    template <typename F>
+    void each_range_doc(const std::string& prefix, F&& fn)
+    {
+        each_range_least(prefix, [&](ordinal o, const uint32_t* b, const uint32_t* e) {
+            bool ok = m_all_plain;
+            for (; !ok && b < e; ++b)
+                ok = searchable(*b);
+            if (ok)
+                fn(o);
+        });
+    }
+    // The least position in each field of each live document under a prefix range, through the fields a search
+    // reads, as fn(ordinal, position): what a term at the query's start ranks by.
+    template <typename F>
+    void each_range_least_position(const std::string& prefix, F&& fn)
+    {
+        each_range_least(prefix, [&](ordinal o, const uint32_t* b, const uint32_t* e) {
+            for (; b < e; ++b)
+                if (searchable(*b))
+                    fn(o, *b);
+        });
     }
     // Every position of every word of a prefix range in each live document, as fn(ordinal, position).
     template <typename F>
@@ -1374,7 +1407,10 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
             if (!kept_d || dist < kept_d)
                 kept_d = dist;
         };
-        if (d.range)
+        // A term at the query's start needs no more of a field than its least position: the prefix summaries have it.
+        if (d.range && qpos == 0)
+            m_words.each_range_least_position(d.words[0], take);
+        else if (d.range)
             m_words.each_range_position(d.words[0], take);
         else
             m_words.each_position(d.words[k], take);

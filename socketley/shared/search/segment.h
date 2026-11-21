@@ -93,6 +93,17 @@ struct segment
     // Per word, the code points it shares with the word before it (at most 255), and per 64 words the least of
     // those: what a walk of the words needs to skip every word under a start in a few byte reads.  Made with key_local.
     std::vector<uint8_t> word_lcp, lcp_block_min;
+    // For each start of 1 to 4 bytes that 100 words or more begin with (the word equal to it aside), as Meilisearch
+    // keeps a prefix database: its documents, ascending, and per document the least position in each field any of
+    // those words stands at, as make_pos().  Made with key_local; a short prefix's documents and its attribute and
+    // word-position ranks read it instead of every position of every word under it.
+    struct prefix_summary
+    {
+        std::vector<ordinal> docs;
+        std::vector<uint32_t> off;      // per document its first in `least`, and one past the last at the end
+        std::vector<uint32_t> least;
+    };
+    std::unordered_map<std::string, prefix_summary> prefixes;
     void index_keys();
 
     size_t size() const { return ordinals.size(); }
