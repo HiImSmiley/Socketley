@@ -401,7 +401,9 @@ what they refuse needs a change:
   kernel says of the peer's socket: any local user could name an address, and
   with it another group's views and rules. A resolver's `--rate-limit` table,
   full, forgets the clients asked least lately, never all of them: a client
-  with a /48 of IPv6 /64s reset every client's limit.
+  with a /48 of IPv6 /64s reset every client's limit. A resolver answers ANY
+  itself with RFC 8482's one HINFO record, as a zone's server does, and never
+  asks upstream for it: it was resolved as a type and answered, and kept, empty.
 
 ### Fixed
 

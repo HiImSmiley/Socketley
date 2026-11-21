@@ -1561,6 +1561,17 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         n = block_with(q, query, why, out, cap, tcp);
         return outcome::answered;
     }
+    // ANY is answered here with RFC 8482's one small record, as the authoritative side answers it (dns_answer.cpp):
+    // never asked upstream, where it matched no type and its empty NOERROR was kept as the name's ANY.
+    if (q.qtype == type::ANY)
+    {
+        ++m_c.local;
+        m_how = "local";
+        static constexpr uint8_t rfc8482[9] = {7, 'R', 'F', 'C', '8', '4', '8', '2', 0};
+        n = local_answer(q, query, rcode::NOERROR, type::HINFO, rfc8482, sizeof rfc8482, 3789, ede::none, {}, out, cap,
+                         tcp);
+        return outcome::answered;
+    }
     // A name the policy makes an alias of another is the resolver's to answer, for the other.
     if (m_policy.rules() && m_policy.rewrite_for(q.name(), m_group))
     {
