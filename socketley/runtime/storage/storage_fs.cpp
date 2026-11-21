@@ -612,6 +612,15 @@ private:
                 it->second.st = std::make_shared<part_stream>();
             }
             part_feed& f = it->second;
+            // A part written again from its first byte (a file saved anew over itself) is hashed again as it comes,
+            // the pass before given up; the commit takes the stream only if it reaches the part's end in order.
+            if (in == 0 && (f.next > 0 || !f.ok))
+            {
+                drop_ahead(f);
+                f.st = std::make_shared<part_stream>();
+                f.next = 0;
+                f.ok = true;
+            }
             if (!f.ok)
                 continue;
             if (in < f.next || f.ahead.contains(in))
