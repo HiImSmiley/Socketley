@@ -235,6 +235,7 @@ constexpr row rows[] = {
     {"--max-packet", "L", "size", "Max request", "The largest request a client may send; 100M unless given.", "Stream", {}, "100M"},
     {"--fsync", "L", "choice", "Sync to disk", "When an answered produce is on the disk: always before the answer, every --fsync-interval, or never.", "Durability", "always,interval,never"},
     {"--fsync-interval", "L", "duration", "Sync every", "How often --fsync interval syncs to disk.", "Durability", {}, "1s"},
+    {"--group-delay", "L", "duration", "Group delay", "How long a new consumer group waits for more members before its first assignment; 3s unless given.", "Stream", {}, "0s"},
 
     // ── mesh ────────────────────────────────────────────────────────────────
     {"--mode", "N", "choice", "Role", "The coordination nodes join and keep a link to, or a node: a Linux machine in the network.", "Mesh", "control,node"},
@@ -448,6 +449,7 @@ constexpr state_key_row state_keys[] = {
     {"--fsync", "fsync"},
     {"--sync", "sync"},
     {"--fsync-interval", "fsync_interval"},
+    {"--group-delay", "group_delay"},
     {"--scrub", "scrub"},
     {"--compress", "compress"},
     {"--mpu-expire", "mpu_expire"},

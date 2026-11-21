@@ -64,6 +64,9 @@ public:
     std::string_view get_fsync() const { return m_fsync; }
     void set_fsync_interval_secs(uint32_t s) { m_fsync_interval = s; }
     uint32_t get_fsync_interval_secs() const { return m_fsync_interval; }
+    // How long a new consumer group waits for more members before its first assignment (--group-delay).
+    void set_group_delay_secs(uint32_t s) { m_group_delay = s; }
+    uint32_t get_group_delay_secs() const { return m_group_delay; }
     // Partitions of a topic created without saying how many (--partitions).
     void set_partitions(uint32_t n) { m_partitions = n; }
     uint32_t get_partitions() const { return m_partitions; }
@@ -111,6 +114,7 @@ private:
     int64_t m_keep_ms{7ll * 86400 * 1000};
     std::string m_fsync{"always"};
     uint32_t m_fsync_interval{1};
+    uint32_t m_group_delay{3};
     uint32_t m_partitions{1};
     bool m_auto_create{false};
     uint32_t m_max_packet{100u << 20};

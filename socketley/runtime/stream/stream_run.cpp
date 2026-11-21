@@ -129,6 +129,7 @@ bool stream_run::start(std::string& why)
                     : fs == "interval" ? seglog::sync_policy::interval
                                        : seglog::sync_policy::always;
     m_defaults.flush_ms = static_cast<int64_t>(m_owner.get_fsync_interval_secs()) * 1000;
+    m_groups.initial_delay_ms = static_cast<int64_t>(m_owner.get_group_delay_secs()) * 1000;
 
     if (!m_topics.load(m_state_dir + "/meta/topics", why))
         return false;

@@ -397,6 +397,8 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_fsync(cfg.stream_fsync.empty() ? std::string("always") : cfg.stream_fsync);
     if (asked("fsync_interval", cfg.stream_fsync_interval != 1))
         sm.set_fsync_interval_secs(cfg.stream_fsync_interval);
+    if (asked("group_delay", cfg.stream_group_delay != 3))
+        sm.set_group_delay_secs(cfg.stream_group_delay);
     if (asked("partitions", cfg.stream_partitions != 1))
         sm.set_partitions(cfg.stream_partitions);
     if (asked("auto_create", cfg.stream_auto_create))

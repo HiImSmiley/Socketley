@@ -2972,6 +2972,10 @@ fsync_interval	number	T{
 .ad l
 Seconds between the filesystem syncs of \fB\-\-fsync interval\fR, as \fB\-\-fsync\-interval\fR \fB(requires restart)\fR
 T}
+group_delay	number	T{
+.ad l
+Seconds a new consumer group waits for more members, as \fB\-\-group\-delay\fR \fB(requires restart)\fR
+T}
 .TE
 .PP
 .B Db fields:
@@ -21730,6 +21734,16 @@ How often
 syncs,
 .B 1s
 unless given.
+.TP
+.BI "\-\-group\-delay " duration
+How long a consumer group that has no members yet waits for more to join before
+it hands out its first assignment, so a fleet of consumers started together is
+not rebalanced once for each:
+.B 3s
+unless given, Kafka's
+.BR group.initial.rebalance.delay.ms .
+.B 0s
+assigns at once, for a group of one or a test.
 .TP
 .BI "\-\-partitions " n
 Partitions of a topic made without saying how many, 1 unless given.

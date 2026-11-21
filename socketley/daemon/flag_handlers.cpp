@@ -2629,6 +2629,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             sm->set_fsync_interval_secs(static_cast<uint32_t>(secs));
             return 0;
         }
+        // Kafka's group.initial.rebalance.delay.ms: how long a new group waits for more members.
+        case fnv1a("--group-delay"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 0, 300, "--group-delay requires a duration from 0s to 5m\n", secs))
+                return 1;
+            sm->set_group_delay_secs(static_cast<uint32_t>(secs));
+            return 0;
+        }
         // Partitions of a topic made without saying how many, Kafka's num.partitions.
         case fnv1a("--partitions"):
         {

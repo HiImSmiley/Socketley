@@ -297,6 +297,7 @@ struct runtime_config
     bool stream_keep_forever = false;
     std::string stream_fsync = "always";
     uint32_t stream_fsync_interval = 1;
+    uint32_t stream_group_delay = 3;
     uint32_t stream_partitions = 1;
     bool stream_auto_create = false;
     uint32_t stream_max_packet = 100u << 20;

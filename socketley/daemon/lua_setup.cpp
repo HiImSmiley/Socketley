@@ -131,6 +131,7 @@ constexpr config_key config_keys[] = {
     { "fsync",              "--fsync",              key_kind::text    },
     { "sync",               "--sync",               key_kind::text    },
     { "fsync_interval",     "--fsync-interval",     key_kind::scalar  },
+    { "group_delay",        "--group-delay",        key_kind::scalar  },
     { "mpu_expire",         "--mpu-expire",         key_kind::scalar  },
     { "scrub",              "--scrub",              key_kind::scalar  },
     { "compress",           "--compress",           key_kind::scalar  },

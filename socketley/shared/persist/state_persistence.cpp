@@ -1053,6 +1053,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_keep_secs = sm->get_keep_ms() < 0 ? 0 : static_cast<uint64_t>(sm->get_keep_ms() / 1000);
             cfg.stream_fsync = std::string(sm->get_fsync());
             cfg.stream_fsync_interval = sm->get_fsync_interval_secs();
+            cfg.stream_group_delay = sm->get_group_delay_secs();
             cfg.stream_partitions = sm->get_partitions();
             cfg.stream_auto_create = sm->get_auto_create();
             cfg.stream_max_packet = sm->get_max_packet();
@@ -1715,6 +1716,7 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_int_field("keep", cfg.stream_keep_secs);
             append_str_field("fsync", cfg.stream_fsync);
             append_int_field("fsync_interval", cfg.stream_fsync_interval);
+            append_int_field("group_delay", cfg.stream_group_delay);
             append_int_field("partitions", cfg.stream_partitions);
             if (cfg.stream_auto_create)
                 append_bool_field("auto_create", true);
@@ -2217,6 +2219,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             if (cfg.stream_fsync.empty())
                 cfg.stream_fsync = "always";
             cfg.stream_fsync_interval = json_get_uint32(d, "fsync_interval", 1);
+            cfg.stream_group_delay = json_get_uint32(d, "group_delay", 3);
             cfg.stream_partitions = json_get_uint32(d, "partitions", 1);
             cfg.stream_auto_create = json_get_bool(d, "auto_create");
             cfg.stream_max_packet = json_get_uint32(d, "max_packet", 100u << 20);

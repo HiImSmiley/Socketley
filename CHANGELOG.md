@@ -467,6 +467,9 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   heartbeat, and refused with INVALID_REGULAR_EXPRESSION when matching it would cost more than 100,000,000 (its
   program's size times the bytes of the topics' names).
 
+- `--group-delay` on a stream: how long a consumer group that has no members yet waits for more before its first
+  assignment, Kafka's `group.initial.rebalance.delay.ms`; 3s unless given, `0s` to assign at once.
+
 A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
 
