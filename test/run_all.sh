@@ -313,6 +313,7 @@ fuzz_corpus_of() {
         fuzz_noise)          corpus=noise ;;
         fuzz_netlink)        corpus=netlink ;;
         fuzz_wg_config)      corpus=wgconfig ;;
+        fuzz_mesh_netmap)    corpus=meshnetmap ;;
         fuzz_kafka_request)  corpus=kafka ;;
         fuzz_stream_web)     corpus=streamweb ;;
         fuzz_stream_routes)  corpus=streamroutes ;;

@@ -29,7 +29,8 @@ enum runtime_type : uint8_t
     runtime_mcp     = 13,
     runtime_web     = 14,
     runtime_stream  = 15,
-    runtime_search  = 16
+    runtime_search  = 16,
+    runtime_mesh    = 17
 };
 
 // The names, once.  Five places had this switch -- lua_context,
@@ -84,6 +85,11 @@ inline std::string shards_config_refusal(runtime_type type,
     if (type == runtime_tunnel)
         return "--shards is not available on a tunnel: each agent's link is held by one process, and a visitor "
                "reaching another shard would find no agent there\n";
+
+    // A coordination's registry has one writer, and a node's interface one owner.
+    if (type == runtime_mesh)
+        return "--shards is not available on a mesh runtime: a coordination's registry has one writer and its links "
+               "must reach the process that changes it, and a node's interface has one owner\n";
 
     // One process keeps the store's target load, and a series has exactly one writer.
     if (type == runtime_metrics)

@@ -746,6 +746,13 @@ int cli_dispatch(int argc, char** argv)
             if (argc >= 3 && cli_names_runtime("tunnel", argv[2]))
                 return cli_runtime_verb(argc, argv);
             return cli_tunnel(argc, argv);
+        case fnv1a("mesh"):
+            // `socketley mesh nodes` is a runtime named mesh; `mesh join` makes this machine a node.
+            if (argc >= 3 && cli_names_runtime("mesh", argv[2]))
+                return cli_runtime_verb(argc, argv);
+            if (argc >= 3 && std::string_view(argv[2]) != "join")
+                return cli_forward(argc, argv);
+            return cli_mesh(argc, argv);
         case fnv1a("db-backup"):
             return cli_db_backup(argc, argv);
         case fnv1a("mqtt-pub"):

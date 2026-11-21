@@ -5,7 +5,7 @@ newoption { trigger = "sdk-runtimes", value = "mcp,web,...", description = "The 
 
 -- What the SDK leaves out: a type the factory cannot make is dead code the linker drops.
 local function sdk_without()
-    local all = { "cache", "server", "client", "proxy", "storage", "dns", "sync", "idp", "db", "mqtt", "mail", "tunnel", "metrics", "mcp", "web", "stream", "search" }
+    local all = { "cache", "server", "client", "proxy", "storage", "dns", "sync", "idp", "db", "mqtt", "mail", "tunnel", "metrics", "mcp", "web", "stream", "search", "mesh" }
     local out = {}
     if not _OPTIONS["sdk-runtimes"] then return out end
     local keep = {}
@@ -2152,6 +2152,22 @@ project "fuzz_wg_config"
         "test/fuzz/fuzz_common.h",
         "socketley/shared/net/wg_config.cpp",
         "socketley/shared/util/base64.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_mesh_netmap"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_mesh_netmap.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/mesh/mesh_wire.cpp"
     }
 
     fuzz_target_settings()
@@ -5067,6 +5083,39 @@ project "test_nacl_box"
 
     files { "test/unit/test_nacl_box.cpp", "socketley/shared/crypto/nacl_box.cpp",
             "socketley/shared/crypto/noise_primitives.cpp" }
+    links { "crypto", "dl" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_mesh"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_mesh.cpp", "socketley/runtime/mesh/mesh_wire.cpp", "socketley/runtime/mesh/mesh_registry.cpp",
+            "socketley/shared/util/base64.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"

@@ -639,6 +639,41 @@ constexpr field stream_fields[] = {
     counter("recovered_torn_bytes", "socketley_stream_recovered_torn_bytes_total", "Bytes a start cut off a log's torn end, none of them answered."),
 };
 
+constexpr field mesh_fields[] = {
+    gauge("nodes", "socketley_mesh_nodes", "Nodes a mesh coordination's registry holds."),
+    gauge("nodes_online", "socketley_mesh_nodes_online", "Nodes a mesh coordination has a link to now."),
+    gauge("nodes_pending", "socketley_mesh_nodes_pending", "Nodes waiting for an admin's approval."),
+    gauge("nodes_expired", "socketley_mesh_nodes_expired", "Nodes whose key ran out and that have not signed in again."),
+    gauge("members_static", "socketley_mesh_members_static", "Static members, devices with a WireGuard app and a hub."),
+    gauge("preauth_keys", "socketley_mesh_preauth_keys", "Pre-auth keys a coordination holds."),
+    gauge("map_sessions", "socketley_mesh_map_sessions", "Nodes a coordination sends netmaps to now."),
+    counter("map_updates", "socketley_mesh_map_updates_total", "Netmaps a coordination sent."),
+    counter("map_bytes", "socketley_mesh_map_bytes_total", "Bytes of netmaps a coordination sent."),
+    counter("registrations", "socketley_mesh_registrations_total", "Links of nodes a coordination took."),
+    counter("registrations_refused", "socketley_mesh_registrations_refused_total",
+            "Registrations and joins a coordination refused."),
+    counter("handshakes_failed", "socketley_mesh_handshakes_failed_total",
+            "Noise handshakes that were not a node's of this network."),
+    counter("relay_packets", "socketley_mesh_relay_packets_total", "WireGuard packets the relay carried between nodes."),
+    counter("relay_bytes", "socketley_mesh_relay_bytes_total", "Bytes of WireGuard packets the relay carried."),
+    counter("relay_dropped", "socketley_mesh_relay_dropped_total",
+            "Relayed packets dropped: a full link, or no link to the node they are for."),
+    counter("joins", "socketley_mesh_joins_total", "Join tokens a coordination gave signed-in people."),
+    gauge("peers", "socketley_mesh_peers", "Peers a node's interface holds."),
+    gauge("peers_direct", "socketley_mesh_peers_direct", "Peers a node reaches directly."),
+    gauge("peers_relayed", "socketley_mesh_peers_relayed", "Peers a node reaches through the relay."),
+    counter("netmaps", "socketley_mesh_netmaps_total", "Netmaps a node took."),
+    counter("netlink_errors", "socketley_mesh_netlink_errors_total", "Requests the kernel refused a node."),
+    counter("relay_in", "socketley_mesh_relay_in_total", "Relayed packets a node handed its interface."),
+    counter("relay_out", "socketley_mesh_relay_out_total", "Packets a node sent through the relay."),
+    gauge("linked", "socketley_mesh_linked", "1 while a node has its link to the coordination."),
+    gauge("disco", "socketley_mesh_disco", "1 while a node looks for direct ways (it has a raw socket)."),
+    counter("disco_pings", "socketley_mesh_holepunch_attempts_total", "Disco pings a node sent to its peers' endpoints."),
+    counter("disco_pongs", "socketley_mesh_disco_pongs_total", "Disco pongs a node took, each a way that answered."),
+    counter("directs_found", "socketley_mesh_holepunch_success_total", "Peers a node found a direct way to."),
+    counter("directs_lost", "socketley_mesh_directs_lost_total", "Direct ways that stopped answering, the peer back on the relay."),
+};
+
 constexpr type_entry entries[] = {
     {runtime_storage, storage_fields,
      {"socketley_storage_stat", kind::untyped, "A storage runtime's other stats figures, by name."}, true},
@@ -664,6 +699,7 @@ constexpr type_entry entries[] = {
      {"socketley_search_stat", kind::untyped, "A search runtime's other stats figures, by name."}},
     {runtime_stream, stream_fields,
      {"socketley_stream_stat", kind::untyped, "A stream runtime's other stats figures, by name."}},
+    {runtime_mesh, mesh_fields, {"socketley_mesh_stat", kind::untyped, "A mesh runtime's other stats figures, by name."}},
 };
 
 // Each type's keys sorted, for the one lookup a figure costs; built once, on first use, by whichever thread comes.

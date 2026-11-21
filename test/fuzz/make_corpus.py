@@ -3246,6 +3246,42 @@ def kafka_seeds():
     out["resp_apiversions_v0"] = bytes([0x80 | 18, 0]) + struct.pack(">hi", 35, 1) + struct.pack(">hhh", 0, 3, 11)
     return out
 
+# socketley-mesh/1's messages (fuzz_mesh_netmap.cpp): TLV of u16 field, u32 length and bytes; a hello, a welcome, a
+# netmap with a node and a member, a report, and stream messages of u32 length, u8 kind and body.
+def mesh_tlv(field, value):
+    return struct.pack(">HI", field, len(value)) + value
+
+
+def meshnetmap_seeds():
+    key = bytes(range(32))
+    hello = (mesh_tlv(1, b"\x01") + mesh_tlv(2, b"k0011223344ff.secret.key") + mesh_tlv(3, key) + mesh_tlv(4, b"nas") +
+             mesh_tlv(7, b"vps.example.com:41641") + mesh_tlv(8, struct.pack(">H", 41641)))
+    welcome = (mesh_tlv(1, b"\x00") + mesh_tlv(3, struct.pack(">I", 9)) + mesh_tlv(4, bytes([100, 71, 0, 9, 32])) +
+               mesh_tlv(6, b"nas") + mesh_tlv(7, bytes([100, 71, 0, 0, 16])) +
+               mesh_tlv(8, bytes.fromhex("fd7a115ca1e0ab120000000000000000") + b"\x40") + mesh_tlv(9, b"home"))
+    node = (mesh_tlv(1, struct.pack(">I", 3)) + mesh_tlv(2, b"vps") + mesh_tlv(3, key) +
+            mesh_tlv(4, bytes([100, 71, 0, 3, 32])) + mesh_tlv(6, b"192.0.2.1:41641") +
+            mesh_tlv(7, bytes([100, 71, 0, 20, 32])) + mesh_tlv(12, b"\x01"))
+    member = mesh_tlv(1, struct.pack(">I", 20)) + mesh_tlv(3, key) + mesh_tlv(11, b"\x01") + mesh_tlv(13, struct.pack(">H", 25))
+    netmap = mesh_tlv(1, struct.pack(">Q", 7)) + mesh_tlv(2, b"mesh.internal") + mesh_tlv(3, node) + mesh_tlv(3, member)
+    report = mesh_tlv(1, b"10.0.0.5:41641") + mesh_tlv(1, b"[2001:db8::5]:41641")
+    msg = lambda kind, body: struct.pack(">IB", len(body) + 1, kind) + body
+    stream = msg(1, netmap) + msg(2, report) + msg(1, b"")
+    return {
+        "hello": b"\x00\x00" + hello,
+        "hello_unknown_field": b"\x00\x00" + hello + mesh_tlv(999, b"later"),
+        "welcome": b"\x01\x00" + welcome,
+        "welcome_bad_status": b"\x01\x00" + mesh_tlv(1, b"\x09"),
+        "netmap": b"\x02\x00" + netmap,
+        "netmap_peer_without_key": b"\x02\x00" + mesh_tlv(3, mesh_tlv(1, struct.pack(">I", 3))),
+        "netmap_cut": b"\x02\x00" + netmap[:-5],
+        "report": b"\x03\x00" + report,
+        "stream_whole": b"\x04\x00" + stream,
+        "stream_cut_3": b"\x04\x03" + stream,
+        "stream_giant_length": b"\x04\x00" + struct.pack(">IB", 0x7fffffff, 1) + b"x",
+    }
+
+
 # WireGuard configurations in wg-quick's form (fuzz_wg_config.cpp): what a member is given, what an app exports, and
 # the shapes the strict reader refuses.
 def wgconfig_seeds():
@@ -4040,6 +4076,7 @@ def main(argv):
                         ("noise", noise_seeds()),
                         ("netlink", netlink_seeds()),
                         ("wgconfig", wgconfig_seeds()),
+                        ("meshnetmap", meshnetmap_seeds()),
                         ("sshcert", sshcert_seeds()),
                         ("httpcodecs", httpcodecs_seeds()),
                         ("mailsessions", mailsessions_seeds()),

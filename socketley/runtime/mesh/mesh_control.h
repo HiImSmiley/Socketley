@@ -1,0 +1,143 @@
+#pragma once
+// A mesh runtime's coordination (--mode control): the registry, the HTTP front behind the entrance, every node's
+// socketley-mesh/1 link with its netmap, and the relay between links.
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "mesh_link.h"
+#include "mesh_registry.h"
+#include "mesh_run.h"
+#include "../../shared/crypto/noise_primitives.h"
+#include "../../shared/http/conn_server.h"
+#include "../../shared/net/failure_bar.h"
+#include "../../shared/net/rate_bucket.h"
+
+namespace socketley::idp
+{
+class session_verifier;
+}
+
+namespace socketley::mesh
+{
+
+class control_run;
+
+class control_front : public http::conn_hooks
+{
+public:
+    explicit control_front(control_run& run);
+    control_run& run;
+    http::conn_server srv;
+
+    std::shared_ptr<http::server_conn> make_conn() override;
+    void serve(const std::shared_ptr<http::server_conn>& c) override;
+    bool keeps_open(const http::server_conn& c) const override;
+    bool written(const std::shared_ptr<http::server_conn>& c) override;
+    bool fin_at_once(const http::server_conn&) const override { return false; }
+    void closing(const std::shared_ptr<http::server_conn>& c) override;
+};
+
+class control_run : public mesh_run, public link_events
+{
+public:
+    control_run(mesh_instance& owner, event_loop& loop);
+    ~control_run() override;
+
+    bool start(std::string& why) override;
+    void stop() override;
+    bool drained() const override;
+    void on_loop_turn() override;
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    size_t conn_count() const override;
+    std::string stats() const override;
+    void call(uint64_t ticket, std::string_view verb_and_args) override;
+
+    void message(link& l, kind k, std::string& body) override;
+    void datagram(link& l, uint32_t flow, std::string_view bytes) override;
+
+private:
+    friend class control_front;
+
+    void arm_tick();
+    void tick();
+    void request(const std::shared_ptr<http::server_conn>& c);
+    void answer(const std::shared_ptr<http::server_conn>& c, int status, std::string_view type, std::string_view body,
+                std::string_view headers = {});
+    // Who a request is from: the connection's address, or behind the entrance the client it names last.
+    std::string client_of(const http::server_conn& c, std::string_view head) const;
+    // A refused attempt counted against its address, and said once a minute per address with how often since.
+    void missed(const std::string& client, std::string_view what);
+    // Whether the address may try now: not barred by its misses, not past its rate, and the coordination not past what
+    // it does in handshakes a second; false with the answer written.
+    bool may_try(const std::shared_ptr<http::server_conn>& c, const std::string& client, bool handshake);
+    void upgrade(const std::shared_ptr<http::server_conn>& c, std::string_view head);
+    void join(const std::shared_ptr<http::server_conn>& c, std::string_view head);
+    void link_bytes(const std::shared_ptr<http::server_conn>& c);
+    void flush(link& l);
+    void link_gone(link& l);
+    // The registration a node's hello asks for: registered, pending or refused, with the welcome that says it.
+    welcome admit(const hello& h, const noise::key& machine, std::string& refusal);
+    bool save(std::string& why);
+    // Every link sent the netmap it should have now.
+    void send_netmaps();
+    netmap netmap_for(const node_record& n) const;
+    bool node_live(const node_record& n, int64_t now) const;
+    // `<id>.<secret>.<key>` with this coordination's key, the form every credential it gives has.
+    std::string credential(std::string_view id, std::string_view secret) const;
+    // Whether `cred` is one of this coordination's, its id and secret split out.
+    bool split_ours(std::string_view cred, std::string& id, std::string& secret) const;
+
+    std::string verb(std::vector<std::string_view>& args, bool& ok);
+    std::string verb_nodes() const;
+    std::string verb_key(std::vector<std::string_view>& args, bool& ok);
+    std::string verb_member(std::vector<std::string_view>& args, bool& ok);
+    std::string member_config(const member_record& m, std::string_view private_key, bool& ok) const;
+
+    mesh_instance& m_owner;
+    event_loop& m_loop;
+    bool m_stopped{false};
+    io_request m_tick_req{};
+    __kernel_timespec m_tick_ts{};
+    bool m_tick_armed{false};
+
+    std::string m_dir;
+    std::string m_registry_path;
+    registry m_reg;
+    noise::keypair m_key;
+    std::unique_ptr<control_front> m_front;
+    std::unique_ptr<socketley::idp::session_verifier> m_idp;
+    // Each node's link by its id, and the endpoints it last reported.
+    std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_links;
+    std::unordered_map<uint32_t, std::vector<std::string>> m_endpoints;
+    // Each node's disco key, as it said in its last hello; a worker that starts again makes a new one.
+    std::unordered_map<uint32_t, noise::key> m_disco;
+    // The address each node's link comes from with its WireGuard port, the way to it through a NAT that keeps ports.
+    std::unordered_map<uint32_t, std::string> m_observed;
+    // Configurations a member fetches once at /.mesh/wg/<token>, by the token's hash, never written to disk.
+    struct one_time
+    {
+        std::string config;
+        int64_t until{0};
+    };
+    std::unordered_map<std::string, one_time> m_one_time;
+    // Ten refused attempts in five minutes bar an address for the rest of them; any address may try five times a
+    // second, twenty at once; and the coordination does at most 500 handshakes a second, each two X25519s.
+    socketley::failure_bar m_misses{10, std::chrono::minutes(5)};
+    socketley::rate_table m_attempts{16384};
+    socketley::rate_bucket m_dh_budget;
+    std::unordered_map<std::string, std::pair<int64_t, uint64_t>> m_said;
+    bool m_netmap_due{false};
+    uint64_t m_serial{0};
+
+    struct counters
+    {
+        uint64_t registrations{0}, refused{0}, handshakes_failed{0}, netmaps{0}, netmap_bytes{0}, relay_packets{0},
+            relay_bytes{0}, relay_dropped{0}, joins{0}, barred{0}, busy{0};
+    } m_c;
+};
+
+}   // namespace socketley::mesh

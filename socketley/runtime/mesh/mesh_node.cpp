@@ -1,0 +1,1221 @@
+#include "mesh_node.h"
+#include "mesh_instance.h"
+#include "mesh_registry.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <charconv>
+#include <cstring>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#include <openssl/evp.h>
+
+#include "../../shared/crypto/key_file.h"
+#include "../../shared/crypto/nacl_box.h"
+#include "../../shared/net/endpoint.h"
+#include "../../shared/net/rtnl.h"
+#include "../../shared/persist/private_dir.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/util/ascii.h"
+#include "../../shared/util/base64.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/random_id.h"
+#include "../../shared/util/text_list.h"
+#include "../../shared/util/version.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::mesh
+{
+
+namespace
+{
+
+constexpr size_t shim_buf = 2048;
+
+int64_t mono_us()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// How often the device is read for its peers' handshakes and bytes, and the machine's addresses for its endpoints.
+constexpr int64_t read_every_s = 2;
+constexpr int64_t report_every_s = 30;
+
+EVP_PKEY* make_x25519()
+{
+    return EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519");
+}
+
+bool load_pair(const std::string& path, std::string_view what, noise::keypair& out, std::string& why)
+{
+    EVP_PKEY* k = key_file::load_or_make(path, what, make_x25519, why);
+    size_t n = out.priv.size(), m = out.pub.size();
+    const bool ok = k && EVP_PKEY_get_raw_private_key(k, out.priv.data(), &n) == 1 && n == out.priv.size() &&
+                    EVP_PKEY_get_raw_public_key(k, out.pub.data(), &m) == 1 && m == out.pub.size();
+    EVP_PKEY_free(k);
+    if (!ok && why.empty())
+        why = std::string(what) + " in " + path + " is not an X25519 key";
+    return ok;
+}
+
+std::string_view header_of(std::string_view head, std::string_view name)
+{
+    size_t at = head.find("\r\n");
+    while (at != std::string_view::npos && at + 2 < head.size())
+    {
+        const size_t start = at + 2;
+        const size_t end = head.find("\r\n", start);
+        const std::string_view line = head.substr(start, end == std::string_view::npos ? end : end - start);
+        const size_t colon = line.find(':');
+        if (colon == name.size() && ascii::iequals(line.substr(0, colon), name))
+            return trim_blanks(line.substr(colon + 1));
+        at = end;
+    }
+    return {};
+}
+
+// An FNV-1a of the runtime's name, for the routing table and rule priority it owns.
+uint32_t name_hash(std::string_view s)
+{
+    uint32_t h = 2166136261u;
+    for (const char c : s)
+    {
+        h ^= static_cast<uint8_t>(c);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+sockaddr_storage loopback(uint16_t port)
+{
+    sockaddr_storage s{};
+    auto& in = reinterpret_cast<sockaddr_in&>(s);
+    in.sin_family = AF_INET;
+    in.sin_port = htons(port);
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return s;
+}
+
+std::string endpoint_text(const sockaddr_storage& e)
+{
+    char buf[INET6_ADDRSTRLEN];
+    if (e.ss_family == AF_INET)
+    {
+        const auto& in = reinterpret_cast<const sockaddr_in&>(e);
+        ::inet_ntop(AF_INET, &in.sin_addr, buf, sizeof buf);
+        return std::string(buf) + ":" + std::to_string(ntohs(in.sin_port));
+    }
+    if (e.ss_family == AF_INET6)
+    {
+        const auto& in = reinterpret_cast<const sockaddr_in6&>(e);
+        ::inet_ntop(AF_INET6, &in.sin6_addr, buf, sizeof buf);
+        return "[" + std::string(buf) + "]:" + std::to_string(ntohs(in.sin6_port));
+    }
+    return "-";
+}
+
+// host:port with a literal address, an IPv6 one in brackets.
+bool literal(std::string_view hp, sockaddr_storage& out)
+{
+    const size_t colon = hp.rfind(':');
+    if (colon == std::string_view::npos)
+        return false;
+    uint32_t port = 0;
+    const std::string_view p = hp.substr(colon + 1);
+    if (std::from_chars(p.data(), p.data() + p.size(), port).ec != std::errc{} || port == 0 || port > 65535)
+        return false;
+    std::string host(hp.substr(0, colon));
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']')
+        host = host.substr(1, host.size() - 2);
+    endpoint ep;
+    if (!literal_endpoint(host, static_cast<uint16_t>(port), ep))
+        return false;
+    out = ep.addr;
+    return true;
+}
+
+}   // namespace
+
+node_run::node_run(mesh_instance& owner, event_loop& loop)
+    : m_owner(owner), m_loop(loop), m_route(loop, this), m_generic(loop, this), m_raw(loop, this)
+{
+}
+
+node_run::~node_run()
+{
+    m_loop.deregister_owner(this);
+}
+
+bool node_run::save_control(std::string& why)
+{
+    return replace_file(m_dir + "/control", "to " + m_to + "\nkey " + key_text(m_control) + "\n",
+                        durability::data_and_dir, &why, 0600);
+}
+
+bool node_run::start(std::string& why)
+{
+    m_loop.register_owner(this);
+    m_dir = state_dir(m_owner.get_name());
+    if (!private_dir(m_dir, false))
+    {
+        why = m_dir + " is not a directory of this user's alone";
+        return false;
+    }
+    if (!load_pair(m_dir + "/machine.key", "the node's machine key", m_machine, why) ||
+        !load_pair(m_dir + "/node.key", "the node's WireGuard key", m_node, why))
+        return false;
+    m_ifname = m_owner.interface_name();
+    m_port = m_owner.get_port() ? m_owner.get_port() : default_wg_port;
+    const uint32_t h = name_hash(m_ifname);
+    m_table = 0x5300 + (h & 0xff);
+    m_priority = 5300 + (h % 100);
+
+    // A node that joined before dials the coordination it pinned then; one that has not, the one its credential names.
+    std::string text;
+    if (read_file(m_dir + "/control", text, {.missing_ok = true}, nullptr) && !text.empty())
+    {
+        std::string_view rest = text;
+        while (!rest.empty())
+        {
+            const size_t nl = rest.find('\n');
+            const std::string_view line = rest.substr(0, nl);
+            rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
+            if (line.starts_with("to "))
+                m_to = std::string(line.substr(3));
+            else if (line.starts_with("key ") && !key_of_text(line.substr(4), m_control))
+            {
+                why = m_dir + "/control holds no key that is one";
+                return false;
+            }
+        }
+    }
+    if (m_to.empty())
+    {
+        m_to = std::string(m_owner.get_to());
+        const std::string_view cred = m_owner.get_join();
+        const size_t last = cred.rfind('.');
+        std::string raw;
+        if (last == std::string_view::npos || !base64url::decode(cred.substr(last + 1), raw) || raw.size() != 32)
+        {
+            why = "--join is not a credential a mesh coordination gave: <id>.<secret>.<key>";
+            return false;
+        }
+        std::memcpy(m_control.data(), raw.data(), raw.size());
+        m_credential = std::string(cred);
+    }
+
+    // The network as it was when this node last heard of it, so a worker that comes back adopts the interface with the
+    // same peers before the coordination answers, and a node starts without it.
+    std::string saved;
+    if (read_file(m_dir + "/welcome", saved, {.missing_ok = true}, nullptr) && !saved.empty() && decode(saved, m_self) &&
+        read_file(m_dir + "/netmap", saved, {.missing_ok = true}, nullptr) && !saved.empty() && decode(saved, m_map))
+        m_have_map = true;
+    else
+        m_self = welcome{};
+
+    if (!m_route.open(NETLINK_ROUTE, why) || !m_generic.open(NETLINK_GENERIC, why))
+        return false;
+    m_dial = std::make_unique<net::upgrade_dial>(m_loop, this, m_owner, *this);
+    if (!m_dial->target(m_to, why))
+        return false;
+    if (!m_owner.get_hub().empty())
+        set_forwarding();
+    // A disco key of this start only, so one stolen from an earlier run steers no path.
+    if (!noise::generate(m_disco))
+    {
+        why = "no disco key could be made";
+        return false;
+    }
+    std::string no_disco;
+    m_disco_ok = m_raw.open(m_port, disco::magic, no_disco);
+    if (m_disco_ok)
+        m_raw.got = [this](const sockaddr_in& from, std::string_view packet) { on_disco(&from, packet); };
+    else
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no direct ways are looked for, every peer is reached "
+                  "through the relay: " + no_disco).c_str());
+    reconcile();
+    dial();
+    arm_tick();
+    return true;
+}
+
+void node_run::set_forwarding()
+{
+    // A hub forwards its members' packets to the other nodes; set and left set, since other software may want it too.
+    for (const char* path : {"/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"})
+    {
+        const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+        const bool ok = fd >= 0 && ::write(fd, "1", 1) == 1;
+        if (fd >= 0)
+            ::close(fd);
+        if (!ok)
+            LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": a hub forwards, and " + path + " could not be set: " +
+                      std::strerror(errno)).c_str());
+    }
+}
+
+void node_run::stop()
+{
+    if (m_stopped)
+        return;
+    m_stopped = true;
+    if (m_dial)
+        m_dial->stop();
+    for (auto& [id, s] : m_shims)
+        retire_shim(std::move(s));
+    m_shims.clear();
+    m_raw.close();
+    // What this node made in the kernel goes with it: the interface, and with it its addresses and routes; the rules
+    // are taken away one by one.
+    if (m_ifindex && m_route.is_open())
+    {
+        m_deleting = true;
+        for (const ip_block& p : {m_self.prefix4, m_self.prefix6})
+            if (p.family)
+                m_route.ask(rtnl::del_rule(m_table, m_priority, p), nullptr, nullptr);
+        m_route.ask(rtnl::del_link(m_ifindex), nullptr, [this](int, const std::string&) {
+            m_deleting = false;
+            m_route.close();
+            m_generic.close();
+        });
+        return;
+    }
+    m_route.close();
+    m_generic.close();
+}
+
+bool node_run::drained() const
+{
+    return m_loop.owner_drained(this) && m_dying.empty() && !m_deleting && m_raw.drained();
+}
+
+void node_run::on_loop_turn()
+{
+    if (m_dial)
+        m_dial->on_loop_turn();
+    flush();
+}
+
+void node_run::on_cqe(struct io_uring_cqe* cqe)
+{
+    auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+    if (!req)
+        return;
+    if (req == &m_tick_req)
+    {
+        m_tick_armed = false;
+        tick();
+        return;
+    }
+    if (m_route.on_cqe(req, cqe) || m_generic.on_cqe(req, cqe) || m_raw.on_cqe(req, cqe))
+        return;
+    if (req->type == op_recvmsg && req->owner == this && req->buffer)
+    {
+        on_shim(*reinterpret_cast<shim*>(req->buffer), cqe->res);
+        return;
+    }
+    if (m_dial)
+        m_dial->on_cqe(req, cqe);
+}
+
+void node_run::arm_tick()
+{
+    if (m_tick_armed || m_stopped)
+        return;
+    m_tick_req = io_request{};
+    m_tick_req.owner = this;
+    m_tick_req.type = op_timeout;
+    m_tick_ts = {1, 0};
+    m_tick_armed = m_loop.submit_timeout(&m_tick_ts, &m_tick_req);
+}
+
+void node_run::tick()
+{
+    if (m_stopped)
+        return;
+    const int64_t now = wall::now_sec();
+    if (m_link)
+    {
+        if (now - m_link->last_heard > silent_limit_s)
+            m_dial->close();
+        else if (now - m_link->last_ping >= ping_every_s)
+        {
+            m_link->last_ping = now;
+            m_link->ping();
+        }
+    }
+    else if (m_dial && m_dial->idle() && wall::now_ms() >= m_next_dial_ms)
+        dial();
+    if (!m_passing && !m_reading && m_ifindex && now - m_last_read >= read_every_s)
+        read_device();
+    if (m_state == state::running && now - m_last_report >= report_every_s)
+        report_endpoints();
+    if (m_state == state::running && m_disco_ok)
+        disco_tick();
+    if (m_dial)
+        m_dial->trim(now);
+    flush();
+    arm_tick();
+}
+
+void node_run::dial()
+{
+    if (m_stopped || !m_dial || !m_dial->idle())
+        return;
+    m_hs = std::make_unique<noise::ik_handshake>(noise::ik_handshake::initiator(m_machine, m_control, upgrade_token));
+    hello h;
+    h.credential = m_credential;
+    h.node_key = m_node.pub;
+    std::string host(m_owner.get_hostname());
+    if (host.empty())
+    {
+        char buf[256] = {};
+        if (::gethostname(buf, sizeof buf - 1) == 0)
+            host = buf;
+    }
+    h.hostname = host;
+    utsname u{};
+    if (::uname(&u) == 0)
+        h.os = std::string(u.sysname) + " " + u.release;
+    h.tags = std::string(m_owner.get_tags());
+    h.hub = std::string(m_owner.get_hub());
+    h.wg_port = m_port;
+    h.disco_key = m_disco.pub;
+    std::string msg1;
+    if (!m_hs->write_message(encode(h), msg1))
+    {
+        m_why = "the handshake could not be written";
+        return;
+    }
+    m_dial->dial("GET /.mesh HTTP/1.1\r\nUpgrade: " + std::string(upgrade_token) +
+                 "\r\nConnection: Upgrade\r\nUser-Agent: socketley/" + std::string(SOCKETLEY_VERSION) +
+                 "\r\nMesh-Handshake: " + base64::encode(msg1) + "\r\n");
+}
+
+void node_run::upgraded(std::string_view head, std::string_view rest)
+{
+    std::string msg2, payload;
+    welcome w;
+    noise::cipher_state send, recv;
+    if (!m_hs || !base64::decode(header_of(head, "mesh-handshake"), msg2) || !m_hs->read_message(msg2, payload) ||
+        !decode(payload, w) || !m_hs->split(send, recv))
+    {
+        m_why = "the coordination's answer is not the one its key makes";
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": " + m_why).c_str());
+        m_dial->close();
+        return;
+    }
+    m_hs.reset();
+    if (!replace_file(m_dir + "/welcome", encode(w), durability::none, nullptr, 0600)) {}
+    m_link = std::make_unique<link>(true, noise::transport(std::move(send), std::move(recv)), *this);
+    m_link->last_heard = wall::now_sec();
+    m_backoff.reset();
+    const bool first = !m_credential.empty();
+    m_self = w;
+    if (w.st == status::pending)
+    {
+        m_state = state::pending;
+        m_why = "waiting for an admin to approve this node";
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": joined " + w.network + " as " + w.name +
+                  ", waiting to be approved").c_str());
+    }
+    else
+    {
+        m_state = state::running;
+        m_why.clear();
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": " + (first ? "joined " : "linked to ") + w.network +
+                  " as " + w.name + " " + block_text(w.v4, false)).c_str());
+    }
+    // The credential is spent; from here the machine key is what the coordination knows this node by.
+    if (first)
+    {
+        std::string why;
+        if (save_control(why))
+            m_credential.clear();
+        else
+            LOG_ERROR(("mesh " + std::string(m_owner.get_name()) + ": the coordination could not be kept: " + why).c_str());
+    }
+    reconcile();
+    if (m_state == state::running)
+        report_endpoints();
+    if (!rest.empty())
+        data(rest);
+    flush();
+}
+
+void node_run::data(std::string_view bytes)
+{
+    if (!m_link)
+        return;
+    m_link->last_heard = wall::now_sec();
+    if (!m_link->feed(bytes))
+    {
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the coordination broke the protocol: " +
+                  m_link->error()).c_str());
+        m_dial->close();
+        return;
+    }
+    flush();
+}
+
+void node_run::refused(std::string_view status_line, std::string_view body)
+{
+    const std::string text = std::string(trim_blanks(body.substr(0, body.find('\n'))));
+    const std::string why = std::string(status_line) + (text.empty() ? "" : ": " + text);
+    if (why != m_why)
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the coordination refused: " + why).c_str());
+    m_why = why;
+    // Only the node's own key running out asks for a sign-in; a used or expired credential is a refusal.
+    m_state = text.find("the node's key expired") != std::string::npos ? state::needs_login : state::refused;
+}
+
+void node_run::gone(std::string_view why)
+{
+    m_link.reset();
+    m_hs.reset();
+    if (m_stopped)
+        return;
+    if (m_state == state::running || m_state == state::pending)
+    {
+        LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": the link to the coordination ended: " + std::string(why) +
+                  "; the network stays as it was").c_str());
+        m_state = state::connecting;
+    }
+    if (m_state == state::connecting)
+        m_why = std::string(why);
+    // The peers stay in the kernel, and so do the shims; only the relay waits for the link.
+    m_next_dial_ms = wall::now_ms() + m_backoff.next();
+}
+
+void node_run::goaway(link&, std::string_view why)
+{
+    if (why == "the node's key expired")
+        m_state = state::needs_login;
+    m_why = std::string(why);
+}
+
+void node_run::flush()
+{
+    if (!m_link || !m_dial || !m_dial->is_upgraded() || !m_link->has_output())
+        return;
+    std::string out;
+    if (!m_link->take(out))
+    {
+        m_dial->close();
+        return;
+    }
+    m_dial->send(out);
+}
+
+void node_run::message(link&, kind k, std::string& body)
+{
+    if (k != kind::netmap)
+        return;
+    netmap m;
+    if (!decode(body, m))
+    {
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": a netmap that cannot be read").c_str());
+        return;
+    }
+    ++m_c.netmaps;
+    if (!replace_file(m_dir + "/netmap", body, durability::none, nullptr, 0600)) {}
+    m_map = std::move(m);
+    m_have_map = true;
+    // Each peer's candidates as the netmap says now; a way already found stays while it answers.
+    std::unordered_map<uint32_t, path_state> paths;
+    for (const peer_info& p : m_map.peers)
+    {
+        if (p.member || !p.hub.empty())
+            continue;
+        path_state ps = m_paths.contains(p.id) ? std::move(m_paths[p.id]) : path_state{};
+        ps.candidates.clear();
+        for (const std::string& e : p.endpoints)
+        {
+            sockaddr_storage a{};
+            if (literal(e, a) && a.ss_family == AF_INET && ps.candidates.size() < 8)
+                ps.candidates.push_back(reinterpret_cast<const sockaddr_in&>(a));
+        }
+        paths.emplace(p.id, std::move(ps));
+    }
+    m_paths = std::move(paths);
+    // The box key of each peer's disco key, made again only when the key is new.
+    std::unordered_map<uint32_t, std::pair<noise::key, noise::key>> keys;
+    for (const peer_info& p : m_map.peers)
+    {
+        noise::key none{};
+        if (p.disco == none)
+            continue;
+        if (const auto it = m_box_keys.find(p.id); it != m_box_keys.end() && it->second.first == p.disco)
+            keys.emplace(p.id, it->second);
+        else if (noise::key shared{}; crypto::nacl::beforenm(m_disco.priv, p.disco, shared))
+            keys.emplace(p.id, std::make_pair(p.disco, shared));
+    }
+    m_box_keys = std::move(keys);
+    reconcile();
+}
+
+// ─── the kernel ─────────────────────────────────────────────────────────────
+
+sockaddr_storage node_run::endpoint_for(const peer_info& p)
+{
+    sockaddr_storage none{};
+    if (p.member)
+        return none;
+    // A hub is reached where it says the world reaches it; any other peer through the relay until a way is proven.
+    sockaddr_storage direct{};
+    if (!p.hub.empty() && literal(p.hub, direct))
+        return direct;
+    if (const auto it = m_paths.find(p.id); it != m_paths.end() && it->second.confirmed)
+    {
+        sockaddr_storage w{};
+        std::memcpy(&w, &it->second.way, sizeof it->second.way);
+        return w;
+    }
+    // A peer the kernel found directly -- WireGuard takes the source of the last authentic packet as the endpoint --
+    // is left where it is while its handshakes are fresh, rather than sent back to the relay.
+    for (const wg::peer_state& k : m_device.peers)
+        if (k.pub == p.key && k.endpoint.ss_family &&
+            !(k.endpoint.ss_family == AF_INET &&
+              reinterpret_cast<const sockaddr_in&>(k.endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK)) &&
+            k.last_handshake_s && wall::now_sec() - k.last_handshake_s < 180)
+            return none;
+    if (shim* s = shim_for(p.id))
+        return loopback(s->port);
+    return none;
+}
+
+wg::wanted node_run::wanted_device()
+{
+    wg::wanted w;
+    w.priv = m_node.priv;
+    w.port = m_port;
+    // With no netmap yet, the peers the kernel holds stay as they are: they are the network's until it says otherwise.
+    if (!m_have_map)
+    {
+        for (const wg::peer_state& k : m_device.peers)
+        {
+            wg::peer x;
+            x.pub = k.pub;
+            x.allowed = k.allowed;
+            x.keepalive = k.keepalive;
+            w.peers.push_back(std::move(x));
+        }
+        return w;
+    }
+    if (m_state != state::running && m_state != state::connecting)
+        return w;
+    for (const peer_info& p : m_map.peers)
+    {
+        wg::peer x;
+        x.pub = p.key;
+        if (p.v4.family)
+            x.allowed.push_back(p.v4);
+        if (p.v6.family)
+            x.allowed.push_back(p.v6);
+        x.allowed.insert(x.allowed.end(), p.routes.begin(), p.routes.end());
+        x.endpoint = endpoint_for(p);
+        x.keepalive = p.keepalive;
+        w.peers.push_back(std::move(x));
+    }
+    // Shims of peers no longer in the netmap are let go.
+    std::vector<uint32_t> gone;
+    for (const auto& [id, s] : m_shims)
+        if (std::none_of(m_map.peers.begin(), m_map.peers.end(), [&](const peer_info& p) { return p.id == id; }))
+            gone.push_back(id);
+    for (const uint32_t id : gone)
+    {
+        retire_shim(std::move(m_shims[id]));
+        m_shims.erase(id);
+    }
+    return w;
+}
+
+void node_run::reconcile()
+{
+    if (m_stopped)
+        return;
+    if (m_passing)
+    {
+        m_pass_again = true;
+        return;
+    }
+    m_passing = true;
+    m_pass_again = false;
+    m_step = 0;
+    ++m_c.passes;
+    pass_step();
+}
+
+void node_run::pass_done(bool ok, const std::string& why)
+{
+    m_passing = false;
+    if (!ok)
+    {
+        ++m_c.netlink_errors;
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the kernel refused: " + why).c_str());
+    }
+    if (m_pass_again && !m_stopped)
+        reconcile();
+}
+
+void node_run::pass_step()
+{
+    if (m_stopped)
+    {
+        m_passing = false;
+        return;
+    }
+    const auto next = [this](int err, const std::string& text) {
+        if (err < 0 && err != -EEXIST)
+        {
+            if (err == -ENODEV)
+                m_ifindex = 0;
+            pass_done(false, std::strerror(-err) + (text.empty() ? std::string() : " (" + text + ")"));
+            return;
+        }
+        ++m_step;
+        pass_step();
+    };
+    switch (m_step)
+    {
+        case 0:
+            if (m_wg_family)
+                return next(0, {});
+            m_generic.ask(wg::get_family(),
+                          [this](const netlink::header& h) { wg::parse_family(h, m_wg_family); },
+                          [this, next](int err, const std::string& text) {
+                              if (err == 0 && !m_wg_family)
+                                  err = -ENOENT;
+                              if (err < 0)
+                              {
+                                  pass_done(false, "the kernel has no WireGuard (modprobe wireguard): " +
+                                                       std::string(std::strerror(-err)) + " " + text);
+                                  return;
+                              }
+                              next(0, {});
+                          });
+            return;
+        case 1:
+            if (m_ifindex)
+                return next(0, {});
+            m_route.ask(rtnl::get_link(m_ifname),
+                        [this](const netlink::header& h) {
+                            rtnl::link_info li;
+                            if (rtnl::parse_link(h, li) && li.kind == "wireguard")
+                                m_ifindex = li.index;
+                        },
+                        [this, next](int err, const std::string&) {
+                            if (m_ifindex)
+                            {
+                                LOG_INFO(("mesh " + std::string(m_owner.get_name()) + ": took over the interface " +
+                                          m_ifname).c_str());
+                                ++m_step;
+                                return next(0, {});
+                            }
+                            if (err == 0)
+                            {
+                                pass_done(false, m_ifname + " is an interface that is not WireGuard; --interface names "
+                                                            "another");
+                                return;
+                            }
+                            next(0, {});
+                        });
+            return;
+        case 2:
+            // Made, then looked up again for its index.
+            m_route.ask(rtnl::new_wireguard(m_ifname, m_owner.get_mtu()), nullptr,
+                        [this, next](int err, const std::string& text) {
+                            if (err < 0 && err != -EEXIST)
+                                return next(err, text);
+                            m_route.ask(rtnl::get_link(m_ifname),
+                                        [this](const netlink::header& h) {
+                                            rtnl::link_info li;
+                                            if (rtnl::parse_link(h, li))
+                                                m_ifindex = li.index;
+                                        },
+                                        [next](int e, const std::string& t) { next(e, t); });
+                        });
+            return;
+        case 3:
+            m_route.ask(rtnl::set_link(m_ifindex, true, m_owner.get_mtu()), nullptr, next);
+            return;
+        case 4:
+        {
+            if (!m_self.v4.family)
+            {
+                // Not registered yet: only the key and port go in, so a peer adopted from before keeps working.
+                m_step = 7;
+                return pass_step();
+            }
+            ip_block v4 = m_self.v4, v6 = m_self.v6;
+            v4.bits = 32;
+            v6.bits = 128;
+            m_route.ask(rtnl::add_address(m_ifindex, v4), nullptr, nullptr);
+            m_route.ask(rtnl::add_address(m_ifindex, v6), nullptr, next);
+            return;
+        }
+        case 5:
+        {
+            ip_block v4 = m_self.v4, v6 = m_self.v6;
+            v4.bits = 32;
+            v6.bits = 128;
+            m_route.ask(rtnl::add_route(m_table, m_self.prefix4, m_ifindex, v4), nullptr, nullptr);
+            m_route.ask(rtnl::add_route(m_table, m_self.prefix6, m_ifindex, v6), nullptr, next);
+            return;
+        }
+        case 6:
+            m_route.ask(rtnl::add_rule(m_table, m_priority, m_self.prefix4), nullptr, nullptr);
+            m_route.ask(rtnl::add_rule(m_table, m_priority, m_self.prefix6), nullptr, next);
+            return;
+        case 7:
+        {
+            m_device = wg::device{};
+            m_generic.ask(wg::get_device(m_wg_family, m_ifname),
+                          [this](const netlink::header& h) { wg::parse_device(h, m_device); }, next);
+            return;
+        }
+        case 8:
+        {
+            const wg::wanted w = wanted_device();
+            m_pending_sets = wg::set_device(m_wg_family, m_ifname, w, &m_device);
+            if (m_pending_sets.empty())
+                return next(0, {});
+            // In order on the channel; the pass goes on after the last, or at the first the kernel refused.
+            const size_t n = m_pending_sets.size();
+            auto told = std::make_shared<bool>(false);
+            for (size_t i = 0; i < n; ++i)
+                m_generic.ask(std::move(m_pending_sets[i]), nullptr,
+                              [next, told, last = i + 1 == n](int err, const std::string& text) {
+                                  if (*told || (!last && err >= 0))
+                                      return;
+                                  *told = true;
+                                  next(err, text);
+                              });
+            m_pending_sets.clear();
+            return;
+        }
+        default:
+            m_last_read = 0;
+            pass_done(true, {});
+            return;
+    }
+}
+
+void node_run::read_device()
+{
+    m_reading = true;
+    auto dev = std::make_shared<wg::device>();
+    m_generic.ask(wg::get_device(m_wg_family, m_ifname),
+                  [dev](const netlink::header& h) { wg::parse_device(h, *dev); },
+                  [this, dev](int err, const std::string&) {
+                      m_reading = false;
+                      m_last_read = wall::now_sec();
+                      if (err == 0)
+                          m_device = std::move(*dev);
+                      else if (err == -ENODEV && !m_stopped)
+                      {
+                          // Someone took the interface away: made again.
+                          m_ifindex = 0;
+                          reconcile();
+                      }
+                  });
+}
+
+void node_run::report_endpoints()
+{
+    m_last_report = wall::now_sec();
+    if (!m_link)
+        return;
+    // Every address of the machine but loopback, this interface and the bridges of containers, with this node's port.
+    auto links = std::make_shared<std::unordered_map<int, std::string>>();
+    auto addrs = std::make_shared<std::vector<rtnl::address_info>>();
+    m_route.ask(rtnl::dump_links(),
+                [links](const netlink::header& h) {
+                    rtnl::link_info li;
+                    if (rtnl::parse_link(h, li))
+                        (*links)[li.index] = li.name;
+                },
+                nullptr);
+    m_route.ask(rtnl::dump_addresses(AF_UNSPEC),
+                [addrs](const netlink::header& h) {
+                    rtnl::address_info ai;
+                    if (rtnl::parse_address(h, ai))
+                        addrs->push_back(ai);
+                },
+                [this, links, addrs](int err, const std::string&) {
+                    if (err < 0 || !m_link)
+                        return;
+                    report r;
+                    for (const rtnl::address_info& a : *addrs)
+                    {
+                        const std::string& name = (*links)[a.index];
+                        if (a.index == m_ifindex || name == "lo" || name.starts_with("sl-") ||
+                            name.starts_with("docker") || name.starts_with("br-") || name.starts_with("veth") ||
+                            a.scope >= 200)
+                            continue;
+                        const std::string host = block_text(a.addr, false);
+                        r.endpoints.push_back(a.addr.family == AF_INET6 ? "[" + host + "]:" + std::to_string(m_port)
+                                                                        : host + ":" + std::to_string(m_port));
+                        if (r.endpoints.size() >= 16)
+                            break;
+                    }
+                    if (r.endpoints == m_reported)
+                        return;
+                    m_reported = r.endpoints;
+                    m_link->send(kind::report, encode(r));
+                    flush();
+                });
+}
+
+// ─── the relay's shims ──────────────────────────────────────────────────────
+
+shim* node_run::shim_for(uint32_t peer)
+{
+    if (const auto it = m_shims.find(peer); it != m_shims.end())
+        return it->second.get();
+    auto s = std::make_unique<shim>();
+    s->peer = peer;
+    s->fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_storage at = loopback(0);
+    socklen_t len = sizeof(sockaddr_in);
+    if (s->fd < 0 || ::bind(s->fd, reinterpret_cast<sockaddr*>(&at), len) < 0 ||
+        ::getsockname(s->fd, reinterpret_cast<sockaddr*>(&at), &len) < 0)
+    {
+        if (s->fd >= 0)
+            ::close(s->fd);
+        LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": no loopback socket for a relayed peer: " +
+                  std::strerror(errno)).c_str());
+        return nullptr;
+    }
+    s->port = ntohs(reinterpret_cast<sockaddr_in&>(at).sin_port);
+    s->buf.resize(shim_buf);
+    shim* p = s.get();
+    m_shims.emplace(peer, std::move(s));
+    arm_shim(*p);
+    return p;
+}
+
+bool node_run::arm_shim(shim& s)
+{
+    s.iov = iovec{s.buf.data(), s.buf.size()};
+    s.msg = msghdr{};
+    s.msg.msg_name = &s.from;
+    s.msg.msg_namelen = sizeof s.from;
+    s.msg.msg_iov = &s.iov;
+    s.msg.msg_iovlen = 1;
+    s.req = io_request{this, reinterpret_cast<char*>(&s), s.fd, 0, op_recvmsg};
+    s.pending = m_loop.submit_recvmsg(s.fd, &s.msg, &s.req);
+    return s.pending;
+}
+
+void node_run::on_shim(shim& s, int res)
+{
+    s.pending = false;
+    if (s.dying)
+    {
+        const auto it = std::find_if(m_dying.begin(), m_dying.end(), [&](const auto& d) { return d.get() == &s; });
+        if (it != m_dying.end())
+        {
+            ::close(s.fd);
+            m_dying.erase(it);
+        }
+        return;
+    }
+    // Only what the kernel's WireGuard sent: from this machine's loopback and its port.
+    const auto& from = reinterpret_cast<const sockaddr_in&>(s.from);
+    if (res > 0 && !(s.msg.msg_flags & MSG_TRUNC) && from.sin_family == AF_INET &&
+        from.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && ntohs(from.sin_port) == m_port)
+    {
+        if (m_link && m_link->send_datagram(s.peer, std::string_view(s.buf.data(), static_cast<size_t>(res)),
+                                            m_dial ? m_dial->backlog() : 0))
+            ++m_c.relay_out;
+        else
+            ++m_c.relay_dropped;
+        flush();
+    }
+    if (!m_stopped)
+        arm_shim(s);
+}
+
+void node_run::retire_shim(std::unique_ptr<shim> s)
+{
+    if (!s)
+        return;
+    if (!s->pending)
+    {
+        ::close(s->fd);
+        return;
+    }
+    s->dying = true;
+    if (!m_loop.submit_cancel_request(&s->req)) {}
+    m_dying.push_back(std::move(s));
+}
+
+void node_run::datagram(link&, uint32_t flow, std::string_view bytes)
+{
+    if (bytes.starts_with(disco::magic))
+    {
+        on_disco(nullptr, bytes);
+        return;
+    }
+    // A packet the relay brought from peer `flow`, handed to the kernel from that peer's shim.
+    shim* s = shim_for(flow);
+    if (!s)
+    {
+        ++m_c.relay_dropped;
+        return;
+    }
+    const sockaddr_storage wg = loopback(m_port);
+    if (::sendto(s->fd, bytes.data(), bytes.size(), MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&wg),
+                 sizeof(sockaddr_in)) < 0)
+        ++m_c.relay_dropped;
+    else
+        ++m_c.relay_in;
+}
+
+// ─── what it says ───────────────────────────────────────────────────────────
+
+size_t node_run::conn_count() const
+{
+    return m_link ? 1 : 0;
+}
+
+std::string node_run::stats() const
+{
+    size_t relayed = 0, direct = 0;
+    for (const wg::peer_state& p : m_device.peers)
+    {
+        if (p.endpoint.ss_family == AF_INET &&
+            reinterpret_cast<const sockaddr_in&>(p.endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+            ++relayed;
+        else if (p.endpoint.ss_family)
+            ++direct;
+    }
+    const char* st = m_state == state::running      ? "running"
+                     : m_state == state::pending    ? "pending"
+                     : m_state == state::needs_login ? "needs-login"
+                     : m_state == state::refused    ? "refused"
+                                                    : "connecting";
+    return std::string("mode:node\nstate:") + st + "\ninterface:" + m_ifname + "\naddress:" +
+           block_text(m_self.v4, false) + "\npeers:" + std::to_string(m_device.peers.size()) +
+           "\npeers_direct:" + std::to_string(direct) + "\npeers_relayed:" + std::to_string(relayed) +
+           "\nnetmaps:" + std::to_string(m_c.netmaps) + "\nnetlink_errors:" + std::to_string(m_c.netlink_errors) +
+           "\nrelay_in:" + std::to_string(m_c.relay_in) + "\nrelay_out:" + std::to_string(m_c.relay_out) +
+           "\nrelay_dropped:" + std::to_string(m_c.relay_dropped) + "\nlinked:" + (m_link ? "1" : "0") +
+           "\ndisco:" + (m_disco_ok ? "1" : "0") + "\ndisco_pings:" + std::to_string(m_c.disco_pings) +
+           "\ndisco_pongs:" + std::to_string(m_c.disco_pongs) + "\ndirects_found:" + std::to_string(m_c.directs_found) +
+           "\ndirects_lost:" + std::to_string(m_c.directs_lost) + "\n";
+}
+
+void node_run::call(uint64_t ticket, std::string_view verb_and_args)
+{
+    std::string out;
+    bool ok = true;
+    const std::string_view v = verb_and_args.substr(0, verb_and_args.find('\n'));
+    if (v == "peers" || v == "status")
+    {
+        const int64_t now = wall::now_sec();
+        const char* st = m_state == state::running      ? "running"
+                         : m_state == state::pending    ? "pending"
+                         : m_state == state::needs_login ? "needs-login"
+                         : m_state == state::refused    ? "refused"
+                                                        : "connecting";
+        out = "# " + std::string(m_owner.get_name()) + " " + st + " as " + (m_self.name.empty() ? "-" : m_self.name) +
+              " " + block_text(m_self.v4, false) + " on " + m_ifname + (m_why.empty() ? "" : ": " + m_why) + "\n";
+        out += "NAME\tADDRESS\tPATH\tENDPOINT\tHANDSHAKE\tRX\tTX\n";
+        for (const peer_info& p : m_map.peers)
+        {
+            const wg::peer_state* k = nullptr;
+            for (const wg::peer_state& x : m_device.peers)
+                if (x.pub == p.key)
+                    k = &x;
+            std::string path = "-";
+            if (k && k->endpoint.ss_family)
+                path = (k->endpoint.ss_family == AF_INET &&
+                        reinterpret_cast<const sockaddr_in&>(k->endpoint).sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+                           ? "relay"
+                           : "direct";
+            else if (p.member)
+                path = "member";
+            out += p.name + "\t" + block_text(p.v4, false) + "\t" + path + "\t" +
+                   (k ? endpoint_text(k->endpoint) : std::string("-")) + "\t" +
+                   (k && k->last_handshake_s ? std::to_string(now - k->last_handshake_s) + "s" : std::string("-")) +
+                   "\t" + std::to_string(k ? k->rx : 0) + "\t" + std::to_string(k ? k->tx : 0) + "\n";
+        }
+    }
+    else
+    {
+        ok = false;
+        out = "no such verb for a node: " + std::string(v) + "\n";
+    }
+    if (auto* mgr = m_owner.get_runtime_manager())
+        mgr->requests().complete_deferred(ticket, request_status::ok, (ok ? "0\n" : "1\n") + out);
+}
+
+}   // namespace socketley::mesh
+
+namespace socketley::mesh
+{
+
+// ─── disco ──────────────────────────────────────────────────────────────────
+
+const peer_info* node_run::peer_by_disco(const noise::key& k) const
+{
+    for (const peer_info& p : m_map.peers)
+        if (p.disco == k)
+            return &p;
+    return nullptr;
+}
+
+void node_run::send_disco(uint32_t peer, const sockaddr_in* to, const disco::message& m)
+{
+    const peer_info* p = nullptr;
+    for (const peer_info& x : m_map.peers)
+        if (x.id == peer)
+            p = &x;
+    const auto k = m_box_keys.find(peer);
+    if (!p || k == m_box_keys.end() || k->second.first != p->disco)
+        return;
+    std::string packet;
+    if (!disco::seal_with(m_disco.pub, k->second.second, m, packet))
+        return;
+    if (to)
+        m_raw.send(*to, packet);
+    else if (m_link && m_link->send_datagram(peer, packet, m_dial ? m_dial->backlog() : 0))
+        flush();
+}
+
+void node_run::disco_tick()
+{
+    const int64_t now = wall::now_sec();
+    bool changed = false;
+    for (auto& [id, ps] : m_paths)
+    {
+        if (ps.candidates.empty() || now - ps.last_ping < 5)
+            continue;
+        ps.last_ping = now;
+        // Three pings in a row unanswered on a way found, and the peer goes back to the relay.
+        if (ps.confirmed && ++ps.unanswered > 3)
+        {
+            ps.confirmed = false;
+            ps.unanswered = 0;
+            ++m_c.directs_lost;
+            changed = true;
+        }
+        std::erase_if(ps.pending, [&](const path_state::sent& s) { return mono_us() - s.at_us > 10'000'000; });
+        disco::message ping;
+        ping.t = disco::type::ping;
+        ping.node_key = m_node.pub;
+        for (const sockaddr_in& c : ps.candidates)
+        {
+            if (!random_bytes(ping.tx.data(), ping.tx.size()))
+                continue;
+            ps.pending.push_back({ping.tx, c, mono_us()});
+            if (ps.pending.size() > 32)
+                ps.pending.erase(ps.pending.begin());
+            send_disco(id, &c, ping);
+            ++m_c.disco_pings;
+        }
+        // Until a way is found, the far side is asked through the relay to ping back at once, which opens both NATs.
+        if (!ps.confirmed && now - ps.last_call >= 10 && !m_reported.empty())
+        {
+            ps.last_call = now;
+            disco::message call;
+            call.t = disco::type::call_me_maybe;
+            for (const std::string& e : m_reported)
+            {
+                sockaddr_storage a{};
+                if (literal(e, a))
+                    call.endpoints.push_back(a);
+            }
+            send_disco(id, nullptr, call);
+        }
+    }
+    if (changed)
+        reconcile();
+}
+
+void node_run::on_disco(const sockaddr_in* from, std::string_view packet)
+{
+    noise::key sender{};
+    disco::message m;
+    if (!disco::sender_of(packet, sender))
+        return;
+    const peer_info* p = peer_by_disco(sender);
+    const auto k = p ? m_box_keys.find(p->id) : m_box_keys.end();
+    if (!p || k == m_box_keys.end() || k->second.first != sender || !disco::open_with(k->second.second, packet, m))
+        return;
+    const uint32_t id = p->id;
+    switch (m.t)
+    {
+        case disco::type::ping:
+        {
+            // Answered the way it came, with the address it came from.
+            disco::message pong;
+            pong.t = disco::type::pong;
+            pong.tx = m.tx;
+            if (from)
+                std::memcpy(&pong.src, from, sizeof *from);
+            send_disco(id, from, pong);
+            break;
+        }
+        case disco::type::pong:
+        {
+            const auto it = m_paths.find(id);
+            if (it == m_paths.end())
+                break;
+            path_state& ps = it->second;
+            const auto sent = std::find_if(ps.pending.begin(), ps.pending.end(),
+                                           [&](const path_state::sent& s) { return s.tx == m.tx; });
+            if (sent == ps.pending.end() || !from)
+                break;
+            ++m_c.disco_pongs;
+            const sockaddr_in way = sent->to;
+            const uint32_t rtt = static_cast<uint32_t>(std::max<int64_t>(0, mono_us() - sent->at_us));
+            ps.pending.erase(sent);
+            ps.unanswered = 0;
+            // The first way that answers is taken, and a later one only when it answers faster by a margin.
+            const bool better = !ps.confirmed || (rtt + 1000 < ps.rtt_us && std::memcmp(&way, &ps.way, sizeof way) != 0);
+            if (better)
+            {
+                if (!ps.confirmed)
+                    ++m_c.directs_found;
+                ps.confirmed = true;
+                ps.way = way;
+                ps.rtt_us = rtt;
+                reconcile();
+            }
+            break;
+        }
+        case disco::type::call_me_maybe:
+        {
+            // Pinged at once, so this side's NAT opens for the far side's pings as they come.
+            const auto it = m_paths.find(id);
+            if (it != m_paths.end())
+                it->second.last_ping = 0;
+            disco::message ping;
+            ping.t = disco::type::ping;
+            ping.node_key = m_node.pub;
+            for (const sockaddr_storage& e : m.endpoints)
+            {
+                if (e.ss_family != AF_INET || !random_bytes(ping.tx.data(), ping.tx.size()))
+                    continue;
+                const auto& to = reinterpret_cast<const sockaddr_in&>(e);
+                if (it != m_paths.end())
+                    it->second.pending.push_back({ping.tx, to, mono_us()});
+                send_disco(id, &to, ping);
+                ++m_c.disco_pings;
+            }
+            break;
+        }
+    }
+}
+
+}   // namespace socketley::mesh

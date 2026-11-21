@@ -31,6 +31,7 @@
 #include "../runtime/web/web_instance.h"
 #include "../runtime/stream/stream_instance.h"
 #include "../runtime/search/search_instance.h"
+#include "../runtime/mesh/mesh_instance.h"
 #include "../shared/ipc/stream_command.h"
 #include "../shared/util/duration_parse.h"
 #include "../shared/persist/replaced_file.h"
@@ -1639,6 +1640,7 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("dnssec"):        return cmd_dnssec(conn, pa);
         case fnv1a("tunnel"):        return cmd_tunnel(conn, pa);
         case fnv1a("stream"):        return cmd_stream(conn, pa);
+        case fnv1a("mesh"):          return cmd_mesh(conn, pa);
         case fnv1a("verb"):          return cmd_verb(conn, pa);
         case fnv1a("metrics"):       return cmd_metrics(conn, pa);
         case fnv1a("startup"):       return cmd_startup(conn, pa);
@@ -3975,6 +3977,38 @@ int daemon_handler::cmd_metrics(ipc_connection* conn, const parsed_args& pa)
 
 // A stream's verbs, each asked of the shard that answers it: topics are made and listed on shard 0, a record goes to
 // the shard leading its partition, and the groups are those of every shard.
+int daemon_handler::cmd_mesh(ipc_connection* conn, const parsed_args& pa)
+{
+    if (pa.count < 3)
+    {
+        conn->write_buf = command_usage::line("mesh");
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    auto* instance = m_manager.get(name);
+    if (!instance || instance->get_type() != runtime_mesh)
+    {
+        conn->write_buf = "no mesh runtime named " + std::string(name) + "\n";
+        return 1;
+    }
+    if (instance->get_state() != runtime_running)
+    {
+        conn->write_buf = std::string(name) + " is not running\n";
+        return 1;
+    }
+    // The verb and its words a line each; the worker answers after its registry is on the disk, never after the
+    // network, so the daemon's loop waits milliseconds.
+    std::string payload(socketley::mesh::call_marker);
+    for (size_t i = 2; i < pa.count; ++i)
+        payload += std::string(pa.args[i]) + (i + 1 < pa.count ? "\n" : "");
+    std::string reply;
+    if (!ask_worker(conn, name, payload, reply, std::chrono::seconds(5)))
+        return 2;
+    const bool ok = reply.starts_with("0\n");
+    conn->write_buf = reply.size() >= 2 ? reply.substr(2) : std::string();
+    return ok ? 0 : 1;
+}
+
 int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
 {
     namespace sm = socketley::stream;
@@ -5730,6 +5764,17 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                         return 1;
                     }
                     result = parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
+                    break;
+                case runtime_mesh:
+                    // A mesh runtime reads its own settings when it starts, as a tunnel does.
+                    if (is_running && runtime_schema::offered(pa.args[i], type))
+                    {
+                        restore_edit();
+                        std::cout << pa.args[i] << " changes a mesh runtime when it starts: socketley edit " << name
+                                  << " " << pa.args[i] << " ... --restart\n";
+                        return 1;
+                    }
+                    result = parse_mesh_flags(static_cast<mesh_instance*>(instance), pa, i, name);
                     break;
                 default:
                     // A registered type's fields reach its worker at the next
@@ -8224,7 +8269,7 @@ bool daemon_handler::serve_map_request(const std::string& op,
         if (cfg.type == runtime_sync || cfg.type == runtime_idp || cfg.type == runtime_db ||
             cfg.type == runtime_mqtt || cfg.type == runtime_mail || cfg.type == runtime_tunnel ||
             cfg.type == runtime_metrics || cfg.type == runtime_mcp || cfg.type == runtime_web ||
-            cfg.type == runtime_stream || cfg.type == runtime_search)
+            cfg.type == runtime_stream || cfg.type == runtime_search || cfg.type == runtime_mesh)
             inst->mark_out_of_process();
         inst->set_lua_created(true);
         inst->set_child_policy(

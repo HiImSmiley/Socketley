@@ -1,0 +1,492 @@
+#include "mesh_wire.h"
+
+#include <cstring>
+
+namespace socketley::mesh
+{
+
+namespace
+{
+
+// ─── fields ───
+
+void put_u16(std::string& o, uint16_t v)
+{
+    o += static_cast<char>(v >> 8);
+    o += static_cast<char>(v & 0xff);
+}
+
+void put_u32(std::string& o, uint32_t v)
+{
+    for (int s = 24; s >= 0; s -= 8)
+        o += static_cast<char>((v >> s) & 0xff);
+}
+
+uint32_t get_u32(std::string_view b, size_t at)
+{
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i)
+        v = (v << 8) | static_cast<uint8_t>(b[at + i]);
+    return v;
+}
+
+class writer
+{
+public:
+    explicit writer(std::string& o) : m_o(o) {}
+    void bytes(uint16_t f, std::string_view v)
+    {
+        put_u16(m_o, f);
+        put_u32(m_o, static_cast<uint32_t>(v.size()));
+        m_o.append(v);
+    }
+    void str(uint16_t f, std::string_view v)
+    {
+        if (!v.empty())
+            bytes(f, v);
+    }
+    void u8(uint16_t f, uint8_t v) { bytes(f, std::string_view(reinterpret_cast<const char*>(&v), 1)); }
+    void u16(uint16_t f, uint16_t v)
+    {
+        std::string s;
+        put_u16(s, v);
+        bytes(f, s);
+    }
+    void u32(uint16_t f, uint32_t v)
+    {
+        std::string s;
+        put_u32(s, v);
+        bytes(f, s);
+    }
+    void u64(uint16_t f, uint64_t v)
+    {
+        std::string s;
+        put_u32(s, static_cast<uint32_t>(v >> 32));
+        put_u32(s, static_cast<uint32_t>(v));
+        bytes(f, s);
+    }
+    void key(uint16_t f, const noise::key& k) { bytes(f, std::string_view(reinterpret_cast<const char*>(k.data()), k.size())); }
+    // An address or prefix: its bytes and then its length in bits.
+    void block(uint16_t f, const ip_block& b)
+    {
+        if (b.family != AF_INET && b.family != AF_INET6)
+            return;
+        std::string s(reinterpret_cast<const char*>(b.addr), b.family == AF_INET ? 4 : 16);
+        s += static_cast<char>(b.bits);
+        bytes(f, s);
+    }
+
+private:
+    std::string& m_o;
+};
+
+class reader
+{
+public:
+    explicit reader(std::string_view b) : m_b(b) {}
+    bool next(uint16_t& f, std::string_view& v)
+    {
+        if (m_b.empty())
+            return false;
+        if (m_b.size() < 6)
+            return fail();
+        f = static_cast<uint16_t>((static_cast<uint8_t>(m_b[0]) << 8) | static_cast<uint8_t>(m_b[1]));
+        const uint32_t len = get_u32(m_b, 2);
+        if (len > m_b.size() - 6)
+            return fail();
+        v = m_b.substr(6, len);
+        m_b.remove_prefix(6 + len);
+        return true;
+    }
+    bool bad() const { return m_bad; }
+    bool fail()
+    {
+        m_bad = true;
+        m_b = {};
+        return false;
+    }
+
+private:
+    std::string_view m_b;
+    bool m_bad{false};
+};
+
+bool take_u8(std::string_view v, uint8_t& out)
+{
+    if (v.size() != 1)
+        return false;
+    out = static_cast<uint8_t>(v[0]);
+    return true;
+}
+
+bool take_u16(std::string_view v, uint16_t& out)
+{
+    if (v.size() != 2)
+        return false;
+    out = static_cast<uint16_t>((static_cast<uint8_t>(v[0]) << 8) | static_cast<uint8_t>(v[1]));
+    return true;
+}
+
+bool take_u32(std::string_view v, uint32_t& out)
+{
+    if (v.size() != 4)
+        return false;
+    out = get_u32(v, 0);
+    return true;
+}
+
+bool take_u64(std::string_view v, uint64_t& out)
+{
+    if (v.size() != 8)
+        return false;
+    out = (uint64_t{get_u32(v, 0)} << 32) | get_u32(v, 4);
+    return true;
+}
+
+bool take_key(std::string_view v, noise::key& out)
+{
+    if (v.size() != out.size())
+        return false;
+    std::memcpy(out.data(), v.data(), out.size());
+    return true;
+}
+
+bool take_block(std::string_view v, ip_block& out)
+{
+    out = ip_block{};
+    if (v.size() == 5)
+        out.family = AF_INET;
+    else if (v.size() == 17)
+        out.family = AF_INET6;
+    else
+        return false;
+    const size_t n = v.size() - 1;
+    std::memcpy(out.addr, v.data(), n);
+    out.bits = static_cast<uint8_t>(v[n]);
+    return out.bits <= (out.family == AF_INET ? 32 : 128);
+}
+
+// Strings bounded so a field of a megabyte is not a name.
+bool take_str(std::string_view v, std::string& out, size_t max = 255)
+{
+    if (v.size() > max)
+        return false;
+    out = std::string(v);
+    return true;
+}
+
+// ─── the messages' fields ───
+
+enum hello_field : uint16_t
+{
+    h_version = 1, h_credential, h_node_key, h_hostname, h_os, h_tags, h_hub, h_wg_port, h_disco_key
+};
+enum welcome_field : uint16_t
+{
+    w_status = 1, w_reason, w_id, w_v4, w_v6, w_name, w_prefix4, w_prefix6, w_network
+};
+enum netmap_field : uint16_t { n_serial = 1, n_domain, n_peer };
+enum peer_field : uint16_t
+{
+    p_id = 1, p_name, p_key, p_v4, p_v6, p_endpoint, p_route, p_hub, p_user, p_tags, p_member, p_online, p_keepalive,
+    p_disco
+};
+
+bool zero(const noise::key& k)
+{
+    uint8_t any = 0;
+    for (const uint8_t b : k)
+        any |= b;
+    return any == 0;
+}
+enum report_field : uint16_t { r_endpoint = 1 };
+
+}   // namespace
+
+std::string encode(const hello& h)
+{
+    std::string o;
+    writer w(o);
+    w.u8(h_version, h.version);
+    w.str(h_credential, h.credential);
+    w.key(h_node_key, h.node_key);
+    w.str(h_hostname, h.hostname);
+    w.str(h_os, h.os);
+    w.str(h_tags, h.tags);
+    w.str(h_hub, h.hub);
+    w.u16(h_wg_port, h.wg_port);
+    if (!zero(h.disco_key))
+        w.key(h_disco_key, h.disco_key);
+    return o;
+}
+
+bool decode(std::string_view b, hello& out)
+{
+    out = hello{};
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    bool key = false;
+    while (r.next(f, v))
+    {
+        bool ok = true;
+        switch (f)
+        {
+            case h_version: ok = take_u8(v, out.version); break;
+            case h_credential: ok = take_str(v, out.credential, 512); break;
+            case h_node_key: ok = key = take_key(v, out.node_key); break;
+            case h_hostname: ok = take_str(v, out.hostname); break;
+            case h_os: ok = take_str(v, out.os); break;
+            case h_tags: ok = take_str(v, out.tags, 1024); break;
+            case h_hub: ok = take_str(v, out.hub); break;
+            case h_wg_port: ok = take_u16(v, out.wg_port); break;
+            case h_disco_key: ok = take_key(v, out.disco_key); break;
+            default: break;
+        }
+        if (!ok)
+            return false;
+    }
+    return !r.bad() && key;
+}
+
+std::string encode(const welcome& w)
+{
+    std::string o;
+    writer x(o);
+    x.u8(w_status, static_cast<uint8_t>(w.st));
+    x.str(w_reason, w.reason);
+    x.u32(w_id, w.id);
+    x.block(w_v4, w.v4);
+    x.block(w_v6, w.v6);
+    x.str(w_name, w.name);
+    x.block(w_prefix4, w.prefix4);
+    x.block(w_prefix6, w.prefix6);
+    x.str(w_network, w.network);
+    return o;
+}
+
+bool decode(std::string_view b, welcome& out)
+{
+    out = welcome{};
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    bool st = false;
+    while (r.next(f, v))
+    {
+        bool ok = true;
+        uint8_t s = 0;
+        switch (f)
+        {
+            case w_status:
+                ok = take_u8(v, s) && s <= static_cast<uint8_t>(status::refused);
+                out.st = static_cast<status>(s);
+                st = ok;
+                break;
+            case w_reason: ok = take_str(v, out.reason, 1024); break;
+            case w_id: ok = take_u32(v, out.id); break;
+            case w_v4: ok = take_block(v, out.v4) && out.v4.family == AF_INET; break;
+            case w_v6: ok = take_block(v, out.v6) && out.v6.family == AF_INET6; break;
+            case w_name: ok = take_str(v, out.name); break;
+            case w_prefix4: ok = take_block(v, out.prefix4) && out.prefix4.family == AF_INET; break;
+            case w_prefix6: ok = take_block(v, out.prefix6) && out.prefix6.family == AF_INET6; break;
+            case w_network: ok = take_str(v, out.network); break;
+            default: break;
+        }
+        if (!ok)
+            return false;
+    }
+    return !r.bad() && st;
+}
+
+std::string encode(const netmap& m)
+{
+    std::string o;
+    writer w(o);
+    w.u64(n_serial, m.serial);
+    w.str(n_domain, m.domain);
+    for (const peer_info& p : m.peers)
+    {
+        std::string inner;
+        writer x(inner);
+        x.u32(p_id, p.id);
+        x.str(p_name, p.name);
+        x.key(p_key, p.key);
+        x.block(p_v4, p.v4);
+        x.block(p_v6, p.v6);
+        for (const std::string& e : p.endpoints)
+            x.str(p_endpoint, e);
+        for (const ip_block& r : p.routes)
+            x.block(p_route, r);
+        x.str(p_hub, p.hub);
+        x.str(p_user, p.user);
+        x.str(p_tags, p.tags);
+        if (p.member)
+            x.u8(p_member, 1);
+        x.u8(p_online, p.online ? 1 : 0);
+        if (p.keepalive)
+            x.u16(p_keepalive, p.keepalive);
+        if (!zero(p.disco))
+            x.key(p_disco, p.disco);
+        w.bytes(n_peer, inner);
+    }
+    return o;
+}
+
+bool decode(std::string_view b, netmap& out)
+{
+    out = netmap{};
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+    {
+        if (f == n_serial)
+        {
+            if (!take_u64(v, out.serial))
+                return false;
+        }
+        else if (f == n_domain)
+        {
+            if (!take_str(v, out.domain))
+                return false;
+        }
+        else if (f == n_peer)
+        {
+            peer_info p;
+            reader x(v);
+            uint16_t g = 0;
+            std::string_view u;
+            bool key = false;
+            while (x.next(g, u))
+            {
+                bool ok = true;
+                uint8_t flag = 0;
+                switch (g)
+                {
+                    case p_id: ok = take_u32(u, p.id); break;
+                    case p_name: ok = take_str(u, p.name); break;
+                    case p_key: ok = key = take_key(u, p.key); break;
+                    case p_v4: ok = take_block(u, p.v4) && p.v4.family == AF_INET; break;
+                    case p_v6: ok = take_block(u, p.v6) && p.v6.family == AF_INET6; break;
+                    case p_endpoint:
+                    {
+                        std::string e;
+                        ok = take_str(u, e) && p.endpoints.size() < 64;
+                        p.endpoints.push_back(std::move(e));
+                        break;
+                    }
+                    case p_route:
+                    {
+                        ip_block blk;
+                        ok = take_block(u, blk) && p.routes.size() < 4096;
+                        p.routes.push_back(blk);
+                        break;
+                    }
+                    case p_hub: ok = take_str(u, p.hub); break;
+                    case p_user: ok = take_str(u, p.user); break;
+                    case p_tags: ok = take_str(u, p.tags, 1024); break;
+                    case p_member: ok = take_u8(u, flag); p.member = flag != 0; break;
+                    case p_online: ok = take_u8(u, flag); p.online = flag != 0; break;
+                    case p_keepalive: ok = take_u16(u, p.keepalive); break;
+                    case p_disco: ok = take_key(u, p.disco); break;
+                    default: break;
+                }
+                if (!ok)
+                    return false;
+            }
+            if (x.bad() || !key || p.id == 0)
+                return false;
+            out.peers.push_back(std::move(p));
+        }
+    }
+    return !r.bad();
+}
+
+std::string encode(const report& rep)
+{
+    std::string o;
+    writer w(o);
+    for (const std::string& e : rep.endpoints)
+        w.str(r_endpoint, e);
+    return o;
+}
+
+bool decode(std::string_view b, report& out)
+{
+    out = report{};
+    reader r(b);
+    uint16_t f = 0;
+    std::string_view v;
+    while (r.next(f, v))
+        if (f == r_endpoint)
+        {
+            std::string e;
+            if (!take_str(v, e) || out.endpoints.size() >= 64)
+                return false;
+            out.endpoints.push_back(std::move(e));
+        }
+    return !r.bad();
+}
+
+std::string frame(kind k, std::string_view body)
+{
+    std::string o;
+    put_u32(o, static_cast<uint32_t>(body.size() + 1));
+    o += static_cast<char>(k);
+    o.append(body);
+    return o;
+}
+
+bool message_reader::feed(std::string_view bytes)
+{
+    if (m_bad)
+        return false;
+    if (m_at > 0 && m_at == m_in.size())
+    {
+        m_in.clear();
+        m_at = 0;
+    }
+    m_in.append(bytes);
+    if (m_in.size() - m_at >= 4 && get_u32(m_in, m_at) > max_message)
+    {
+        m_bad = true;
+        m_in.clear();
+        m_at = 0;
+        return false;
+    }
+    return true;
+}
+
+bool message_reader::next(kind& k, std::string& body)
+{
+    if (m_bad || m_in.size() - m_at < 4)
+        return false;
+    const uint32_t len = get_u32(m_in, m_at);
+    if (len == 0 || len > max_message)
+    {
+        m_bad = true;
+        return false;
+    }
+    if (m_in.size() - m_at - 4 < len)
+        return false;
+    k = static_cast<kind>(static_cast<uint8_t>(m_in[m_at + 4]));
+    body.assign(m_in, m_at + 5, len - 1);
+    m_at += 4 + len;
+    if (m_at == m_in.size())
+    {
+        m_in.clear();
+        m_at = 0;
+    }
+    else if (m_at > (1u << 16) && m_at * 2 > m_in.size())
+    {
+        m_in.erase(0, m_at);
+        m_at = 0;
+    }
+    // The next length is checked as soon as it is whole.
+    if (m_in.size() - m_at >= 4 && get_u32(m_in, m_at) > max_message)
+        m_bad = true;
+    return true;
+}
+
+}   // namespace socketley::mesh

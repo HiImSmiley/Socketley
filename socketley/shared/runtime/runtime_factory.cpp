@@ -18,6 +18,7 @@
 #include "../../runtime/web/web_instance.h"
 #include "../../runtime/stream/stream_instance.h"
 #include "../../runtime/search/search_instance.h"
+#include "../../runtime/mesh/mesh_instance.h"
 
 std::unique_ptr<runtime_instance> create_runtime(runtime_type type, std::string_view name)
 {
@@ -90,6 +91,10 @@ std::unique_ptr<runtime_instance> create_runtime(runtime_type type, std::string_
 #ifndef SOCKETLEY_WITHOUT_SEARCH
         case runtime_search:
             return std::make_unique<search_instance>(name);
+#endif
+#ifndef SOCKETLEY_WITHOUT_MESH
+        case runtime_mesh:
+            return std::make_unique<mesh_instance>(name);
 #endif
         default:
             return type_registry::make(type, name);

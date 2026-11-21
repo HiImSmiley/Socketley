@@ -247,6 +247,19 @@ struct runtime_config
     std::string tunnel_offers;
     std::string tunnel_forward;
 
+    // Mesh
+    uint8_t mesh_mode = 0;
+    std::string mesh_to;
+    std::string mesh_join;
+    std::string mesh_prefixes;
+    uint64_t mesh_key_expiry = 180ull * 86400;
+    bool mesh_device_approval = false;
+    std::string mesh_hostname;
+    std::string mesh_interface;
+    uint32_t mesh_mtu = 1280;
+    std::string mesh_tags;
+    std::string mesh_hub;
+
     // Db
     std::string db_schema;
     std::string db_keys;

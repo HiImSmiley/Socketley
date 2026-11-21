@@ -109,6 +109,24 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   every IPv4 and IPv6 address, or on `--bind`'s; `--smb [fd00::10]:445` names an
   IPv6 address; and `socketley edit NAME --smb ...` changes a stopped runtime's
   (or a running one's with `--restart`), where only `import` could.
+- **The mesh runtime**: a private WireGuard network of a person's machines and
+  devices. `socketley create mesh home --mode control -p 9460 --domain
+  mesh.example.com --idp auth` coordinates it behind the entrance; `socketley
+  mesh join mesh.example.com` makes a Linux machine a node, the person signing
+  in at the idp by a device code, or a server with a pre-auth key (`socketley
+  home key create`). A node programs the kernel's WireGuard over netlink -- no
+  app, no `wg` or `ip` -- with an address of the network's random /16 of
+  100.64.0.0/10 and /64 of fd7a:115c:a1e0::/48, a route to the range in a table
+  of its own and a peer for every other node, and keeps a link to the
+  coordination (Noise IK with the coordination's pinned key, inside HTTP's
+  upgrade, so through the entrance on 443). A peer with no direct way is
+  reached through the coordination's relay on that link. Phones, PCs, routers
+  and ESP32s join as static members through a hub: `socketley home member add
+  phone --format qr` prints a configuration wg-quick and WireGuard's apps take,
+  once, as text, a QR code in the terminal, or a link that answers once. Pre-auth
+  keys, device approval (`--device-approval`, `approve`), key expiry
+  (`--key-expiry`, 180 days) and `nodes`, `expire`, `forget`, `rename`, `member`,
+  `peers` verbs; `socketley_mesh_*` in /metrics. A node needs `CAP_NET_ADMIN`.
 - **SMB change notifications**: a client that watches a folder (Explorer, the
   Finder, `inotifywait` on a cifs mount) is told of every file and folder added,
   removed, written again or renamed below it, whether the change came over SMB,

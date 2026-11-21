@@ -1,0 +1,189 @@
+#pragma once
+// A mesh runtime's node (--mode node): its keys, its link to the coordination, the kernel WireGuard interface it
+// programs over netlink from each netmap, and the loopback sockets through which a peer it reaches no other way goes
+// over the coordination's relay.
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include "mesh_disco.h"
+#include "mesh_link.h"
+#include "mesh_run.h"
+#include "mesh_wire.h"
+#include "../../shared/crypto/noise_handshake.h"
+#include "../../shared/net/nl_channel.h"
+#include "../../shared/net/raw_udp.h"
+#include "../../shared/net/reconnect_policy.h"
+#include "../../shared/net/upgrade_dial.h"
+#include "../../shared/net/wg_netlink.h"
+
+namespace socketley::mesh
+{
+
+class node_run;
+
+// A loopback UDP socket standing in for one peer reached through the relay: the kernel sends that peer's packets to
+// it, and what the relay brings from the peer leaves it for the WireGuard port.
+struct shim
+{
+    int fd{-1};
+    uint16_t port{0};
+    uint32_t peer{0};
+    io_request req{};
+    msghdr msg{};
+    iovec iov{};
+    sockaddr_storage from{};
+    std::vector<char> buf;
+    bool pending{false};
+    // Closed once the ring has answered the receive that was cancelled under it.
+    bool dying{false};
+};
+
+class node_run : public mesh_run, public link_events, public net::upgrade_dial::events
+{
+public:
+    node_run(mesh_instance& owner, event_loop& loop);
+    ~node_run() override;
+
+    bool start(std::string& why) override;
+    void stop() override;
+    bool drained() const override;
+    void on_loop_turn() override;
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    size_t conn_count() const override;
+    std::string stats() const override;
+    void call(uint64_t ticket, std::string_view verb_and_args) override;
+
+    // The link's.
+    void message(link& l, kind k, std::string& body) override;
+    void datagram(link& l, uint32_t flow, std::string_view bytes) override;
+    void goaway(link& l, std::string_view why) override;
+    // The dial's.
+    void upgraded(std::string_view head, std::string_view rest) override;
+    void data(std::string_view bytes) override;
+    void refused(std::string_view status_line, std::string_view body) override;
+    void gone(std::string_view why) override;
+
+private:
+    enum class state : uint8_t
+    {
+        connecting,
+        pending,
+        running,
+        needs_login,
+        refused,
+    };
+
+    void arm_tick();
+    void tick();
+    void dial();
+    void flush();
+    // The kernel made to match what is wanted now, one pass at a time.
+    void reconcile();
+    void pass_step();
+    void pass_done(bool ok, const std::string& why);
+    wg::wanted wanted_device();
+    void read_device();
+    void report_endpoints();
+    // The path to a peer: its hub's or its own address directly, or a shim through the relay.
+    sockaddr_storage endpoint_for(const peer_info& p);
+    shim* shim_for(uint32_t peer);
+    bool arm_shim(shim& s);
+    void on_shim(shim& s, int res);
+    void retire_shim(std::unique_ptr<shim> s);
+    bool save_control(std::string& why);
+    void set_forwarding();
+    // Disco: every peer's candidates pinged from the WireGuard port, a pong's address taken as the way to it, and
+    // call-me-maybe through the relay so both sides ping at once.
+    void disco_tick();
+    void on_disco(const sockaddr_in* from, std::string_view packet);
+    void send_disco(uint32_t peer, const sockaddr_in* to, const disco::message& m);
+    const peer_info* peer_by_disco(const noise::key& k) const;
+
+    mesh_instance& m_owner;
+    event_loop& m_loop;
+    bool m_stopped{false};
+    io_request m_tick_req{};
+    __kernel_timespec m_tick_ts{};
+    bool m_tick_armed{false};
+
+    std::string m_dir;
+    std::string m_ifname;
+    uint16_t m_port{0};
+    uint32_t m_table{0};
+    uint32_t m_priority{0};
+    noise::keypair m_machine;
+    noise::keypair m_node;
+    // The coordination: where, and the key it must prove it holds.
+    std::string m_to;
+    noise::key m_control{};
+    std::string m_credential;
+
+    std::unique_ptr<net::upgrade_dial> m_dial;
+    std::unique_ptr<noise::ik_handshake> m_hs;
+    std::unique_ptr<link> m_link;
+    reconnect_policy m_backoff{1000, 30000};
+    int64_t m_next_dial_ms{0};
+    state m_state{state::connecting};
+    std::string m_why;
+
+    netlink::nl_channel m_route;
+    netlink::nl_channel m_generic;
+    uint16_t m_wg_family{0};
+    int m_ifindex{0};
+    welcome m_self;
+    netmap m_map;
+    bool m_have_map{false};
+    // A pass over the kernel runs, and another is wanted after it.
+    bool m_passing{false};
+    bool m_pass_again{false};
+    int m_step{0};
+    std::vector<netlink::message> m_pending_sets;
+    wg::device m_device;
+    bool m_reading{false};
+    int64_t m_last_read{0};
+    int64_t m_last_report{0};
+    std::vector<std::string> m_reported;
+    bool m_deleting{false};
+
+    struct path_state
+    {
+        std::vector<sockaddr_in> candidates;
+        bool confirmed{false};
+        sockaddr_in way{};
+        uint32_t unanswered{0};
+        uint32_t rtt_us{0};
+        int64_t last_ping{0};
+        int64_t last_call{0};
+        struct sent
+        {
+            disco::txid tx{};
+            sockaddr_in to{};
+            int64_t at_us{0};
+        };
+        std::vector<sent> pending;
+    };
+    noise::keypair m_disco;
+    net::raw_udp m_raw;
+    bool m_disco_ok{false};
+    std::unordered_map<uint32_t, path_state> m_paths;
+    // Each peer's box key, made once from its disco key when a netmap names it.
+    std::unordered_map<uint32_t, std::pair<noise::key, noise::key>> m_box_keys;
+
+    std::unordered_map<uint32_t, std::unique_ptr<shim>> m_shims;
+    std::vector<std::unique_ptr<shim>> m_dying;
+
+    struct counters
+    {
+        uint64_t netmaps{0}, netlink_errors{0}, passes{0}, relay_in{0}, relay_out{0}, relay_dropped{0}, disco_pings{0},
+            disco_pongs{0}, directs_found{0}, directs_lost{0};
+    } m_c;
+};
+
+}   // namespace socketley::mesh

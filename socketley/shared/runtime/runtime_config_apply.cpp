@@ -20,6 +20,7 @@
 #include "../../runtime/web/web_instance.h"
 #include "../../runtime/stream/stream_instance.h"
 #include "../../runtime/search/search_instance.h"
+#include "../../runtime/mesh/mesh_instance.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 
@@ -330,6 +331,39 @@ void apply_search_config(search_instance& se, const runtime_config& cfg, bool by
         se.set_max_packet(cfg.search_max_packet);
     if (asked("query_timeout", cfg.search_query_timeout_ms != 5000))
         se.set_query_timeout_ms(cfg.search_query_timeout_ms);
+}
+
+void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_presence)
+{
+    auto asked = [&](std::string_view key, bool nondefault) {
+        return by_presence ? cfg.has(key) : nondefault;
+    };
+    if (asked("mode", cfg.mesh_mode != 0))
+        ms.set_mode(cfg.mesh_mode ? mesh_instance::mode::node : mesh_instance::mode::control);
+    if (asked("to", !cfg.mesh_to.empty()))
+        ms.set_to(cfg.mesh_to);
+    if (asked("join", !cfg.mesh_join.empty()))
+        ms.set_join(cfg.mesh_join);
+    if (asked("idp", !cfg.idp.empty()))
+        ms.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        ms.set_idp_audience(cfg.idp_audience);
+    if (asked("prefixes", !cfg.mesh_prefixes.empty()))
+        ms.set_prefixes(cfg.mesh_prefixes);
+    if (asked("key_expiry", cfg.mesh_key_expiry != 180ull * 86400))
+        ms.set_key_expiry(cfg.mesh_key_expiry);
+    if (asked("device_approval", cfg.mesh_device_approval))
+        ms.set_device_approval(cfg.mesh_device_approval);
+    if (asked("hostname", !cfg.mesh_hostname.empty()))
+        ms.set_hostname(cfg.mesh_hostname);
+    if (asked("interface", !cfg.mesh_interface.empty()))
+        ms.set_interface(cfg.mesh_interface);
+    if (asked("mtu", cfg.mesh_mtu != 1280))
+        ms.set_mtu(cfg.mesh_mtu ? cfg.mesh_mtu : 1280);
+    if (asked("tags", !cfg.mesh_tags.empty()))
+        ms.set_tags(cfg.mesh_tags);
+    if (asked("hub", !cfg.mesh_hub.empty()))
+        ms.set_hub(cfg.mesh_hub);
 }
 
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)
@@ -827,6 +861,9 @@ bool apply_typed_config(runtime_instance& rt, const runtime_config& cfg, bool by
             break;
         case runtime_stream:
             apply_stream_config(static_cast<stream_instance&>(rt), cfg, by_presence);
+            break;
+        case runtime_mesh:
+            apply_mesh_config(static_cast<mesh_instance&>(rt), cfg, by_presence);
             break;
     }
 

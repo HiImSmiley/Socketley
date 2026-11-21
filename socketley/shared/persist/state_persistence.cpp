@@ -22,6 +22,7 @@
 #include "../../runtime/web/web_instance.h"
 #include "../../runtime/stream/stream_instance.h"
 #include "../../runtime/search/search_instance.h"
+#include "../../runtime/mesh/mesh_instance.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 #include "../../cli/command_hashing.h"
@@ -1017,6 +1018,24 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.search_query_timeout_ms = se->get_query_timeout_ms();
             break;
         }
+        case runtime_mesh:
+        {
+            auto* ms = static_cast<const mesh_instance*>(instance);
+            cfg.mesh_mode = static_cast<uint8_t>(ms->get_mode());
+            cfg.mesh_to = std::string(ms->get_to());
+            cfg.mesh_join = std::string(ms->get_join());
+            cfg.idp = std::string(ms->get_idp());
+            cfg.idp_audience = std::string(ms->get_idp_audience());
+            cfg.mesh_prefixes = std::string(ms->get_prefixes());
+            cfg.mesh_key_expiry = ms->get_key_expiry();
+            cfg.mesh_device_approval = ms->get_device_approval();
+            cfg.mesh_hostname = std::string(ms->get_hostname());
+            cfg.mesh_interface = std::string(ms->get_interface());
+            cfg.mesh_mtu = ms->get_mtu();
+            cfg.mesh_tags = std::string(ms->get_tags());
+            cfg.mesh_hub = std::string(ms->get_hub());
+            break;
+        }
         case runtime_stream:
         {
             auto* sm = static_cast<const stream_instance*>(instance);
@@ -1641,6 +1660,31 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             append_int_field("max_packet", cfg.search_max_packet);
             append_int_field("query_timeout", cfg.search_query_timeout_ms / 1000);
             break;
+        case runtime_mesh:
+            append_str_field("mode", cfg.mesh_mode ? "node" : "control");
+            if (!cfg.mesh_to.empty())
+                append_str_field("to", cfg.mesh_to);
+            if (!cfg.mesh_join.empty())
+                append_str_field("join", cfg.mesh_join);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
+            if (!cfg.mesh_prefixes.empty())
+                append_str_field("prefixes", cfg.mesh_prefixes);
+            append_int_field("key_expiry", cfg.mesh_key_expiry);
+            if (cfg.mesh_device_approval)
+                append_bool_field("device_approval", true);
+            if (!cfg.mesh_hostname.empty())
+                append_str_field("hostname", cfg.mesh_hostname);
+            if (!cfg.mesh_interface.empty())
+                append_str_field("interface", cfg.mesh_interface);
+            append_int_field("mtu", cfg.mesh_mtu);
+            if (!cfg.mesh_tags.empty())
+                append_str_field("tags", cfg.mesh_tags);
+            if (!cfg.mesh_hub.empty())
+                append_str_field("hub", cfg.mesh_hub);
+            break;
         case runtime_stream:
             if (cfg.stream_anonymous)
                 append_bool_field("anonymous", true);
@@ -2136,6 +2180,21 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
                 cfg.search_fsync = "always";
             cfg.search_max_packet = json_get_size(d, "max_packet", 100ull * 1024 * 1024);
             cfg.search_query_timeout_ms = json_get_uint32(d, "query_timeout", 5) * 1000;
+            break;
+        case runtime_mesh:
+            cfg.mesh_mode = json_get_word(d, "mode", {"control", "node"}) == "node" ? 1 : 0;
+            cfg.mesh_to = json_get_string(d, "to");
+            cfg.mesh_join = json_get_string(d, "join");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
+            cfg.mesh_prefixes = json_get_string(d, "prefixes");
+            cfg.mesh_key_expiry = json_get_size(d, "key_expiry", 180ull * 86400);
+            cfg.mesh_device_approval = json_get_bool(d, "device_approval");
+            cfg.mesh_hostname = json_get_string(d, "hostname");
+            cfg.mesh_interface = json_get_string(d, "interface");
+            cfg.mesh_mtu = json_get_uint32(d, "mtu", 1280);
+            cfg.mesh_tags = json_get_string(d, "tags");
+            cfg.mesh_hub = json_get_string(d, "hub");
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");

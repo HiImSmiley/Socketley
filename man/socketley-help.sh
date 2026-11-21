@@ -239,7 +239,7 @@ cli_commands() {
 
     echo -e "${BOLD}create <type> <name> [flags]${NC}"
     echo "  Create a new runtime: server, client, proxy, cache, storage, dns, sync, idp, db,"
-    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, search, or a type"
+    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, or a type"
     echo "  registered by a manifest in the daemon's types directory"
     echo "  (/etc/socketley/types/ or ~/.config/socketley/types/), whose"
     echo "  schema keys become --<key> flags. See REGISTERED TYPES in man."
@@ -1137,6 +1137,22 @@ runtime_types() {
     echo ""
 
     echo -e "${CYAN}┌─────────────────────────────────────────────────────────────────┐${NC}"
+    echo -e "${CYAN}│${NC} ${BOLD}MESH${NC}                                                           ${CYAN}│${NC}"
+    echo -e "${CYAN}├─────────────────────────────────────────────────────────────────┤${NC}"
+    echo -e "${CYAN}│${NC} A private WireGuard network of your machines and devices: a    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   coordination they join, and nodes in the kernel's WireGuard. ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Control: --mode control -p port --domain mesh --idp auth       ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   [--prefixes ranges] [--key-expiry 180d] [--device-approval]  ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Node: socketley mesh join mesh.example.com [--hub host:port]   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   or --key <pre-auth key>; --interface, --mtu, --tags          ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Phones, PCs, routers: <mesh> member add phone --format qr      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Verbs: nodes, approve, expire, forget, rename, key, member,    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   peers (a node's)                                             ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} No way direct: packets go through the coordination's relay.    ${CYAN}│${NC}"
+    echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
+    echo ""
+
+    echo -e "${CYAN}┌─────────────────────────────────────────────────────────────────┐${NC}"
     echo -e "${CYAN}│${NC} ${BOLD}DB${NC}                                                            ${CYAN}│${NC}"
     echo -e "${CYAN}├─────────────────────────────────────────────────────────────────┤${NC}"
     echo -e "${CYAN}│${NC} JSON documents for apps: characters, orders, settings, each    ${CYAN}│${NC}"
@@ -1817,6 +1833,24 @@ flags_options() {
     echo "│ --every <duration>     │ How often the whole tree is walked  │"
     echo "│ --exclude <pat,...>    │ Shell patterns left out             │"
     echo "│ --repositories <file>  │ Pull a user's git repositories      │"
+    echo "└────────────────────────┴─────────────────────────────────────┘"
+    echo ""
+
+    echo -e "${BOLD}Mesh Flags (a private WireGuard network; man: MESH FLAGS):${NC}"
+    echo "┌────────────────────────┬─────────────────────────────────────┐"
+    echo "│ --mode control|node    │ The coordination, or a node         │"
+    echo "│ --idp <idp>            │ Whose people join their machines    │"
+    echo "│ --idp-audience <ids>   │ Their clients' tokens (socketley)   │"
+    echo "│ --prefixes <ranges>    │ The network's ranges (random)       │"
+    echo "│ --key-expiry <dur>     │ How long a node's key holds (180d)  │"
+    echo "│ --device-approval      │ New nodes wait for approve          │"
+    echo "│ --to <url>             │ The coordination a node dials       │"
+    echo "│ --join <credential>    │ A join token or pre-auth key, once  │"
+    echo "│ --hostname <name>      │ The node's name in the network      │"
+    echo "│ --interface <name>     │ Its WireGuard interface (sl-<name>) │"
+    echo "│ --mtu <size>           │ The interface's MTU (1280)          │"
+    echo "│ --tags <tags>          │ The tags a node asks for            │"
+    echo "│ --hub <host:port>      │ Where static members reach this one │"
     echo "└────────────────────────┴─────────────────────────────────────┘"
     echo ""
 
@@ -4002,7 +4036,7 @@ sdk_node() {
 plain_help() {
     cat <<'EOF'
 socketley — a daemon for long-living network runtimes (server, client, proxy, cache, storage, dns, sync, idp,
-db, mqtt, mail, tunnel, metrics, mcp, web, stream, search)
+db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh)
 
 USAGE
   socketley <command> [options]
@@ -4013,7 +4047,7 @@ USAGE
 
 RUNTIMES
   create <type> <name> [flags]   create a server, client, proxy, cache, storage, dns, sync, idp,
-                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, or a manifest-registered
+                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, or a manifest-registered
                                  type (man: REGISTERED TYPES)
   start|stop|restart <name>      lifecycle
   remove <name>                  remove a runtime
@@ -4045,6 +4079,8 @@ OTHER
   tunnel <edge> invite|list|...  a tunnel edge's agents
   tunnel connect|ssh <edge> ...  a stream through a tunnel edge
   tunnel share <edge> <port>     a port of this machine at a name, for a while
+  mesh join <coordination>       this machine a node of a mesh runtime's network
+  <mesh> nodes|key|member|peers  a mesh runtime's nodes, pre-auth keys, static members, peers
   db-backup | db-restore         a db runtime to a file, or back from one
   db-query <db> <collection>     the documents a query of a db runtime finds
   mail [<mail>]                  what a mail runtime is and how it does (the name where there are more)

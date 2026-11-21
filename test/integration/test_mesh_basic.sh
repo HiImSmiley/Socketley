@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# suite: isolated -- its own user and network namespaces, two daemons, sockets and a port window
+# Integration test: a mesh runtime's coordination and two nodes, each node's daemon in a network namespace of its own
+# joined by a veth pair, as two machines on one LAN are.
+#
+# What each check would catch:
+#   * a node that never links, or links and programs nothing: the interface sl-<name> with its address, the route to
+#     the network's range in its table and the rule that sends the range there, read back from the kernel with ip(8)
+#   * a netmap that does not reach the other node: each node's peers name the other, with its address
+#   * the relay broken anywhere (the node's loopback shim, its link, the coordination's hand-on, the far shim): a ping
+#     from one node's mesh address to the other's, which with neither a hub goes through the relay alone, and the
+#     coordination's relay counters rising with it
+#   * TCP over the network: an echo through the tunnel, bytes compared
+#   * a hub reached directly: with --hub, the other node's kernel sends to the hub's own address, not a loopback shim
+#   * a credential of another network taken: a node whose credential names another key never links
+#   * a one-time key taken twice: the second node to use it is refused, and says so
+#   * a node that dies taking the network with it: kill -9 of its worker leaves the interface and its peers, and the
+#     worker that comes back takes it over with no peer changed; a ping goes through after
+#   * a stranger trying handshakes without end: past ten refusals its address is answered 429 before any key work,
+#     a token guessed at /.mesh/join is barred the same, and a node from another address links all the while
+#   * stop leaving what it made: after stop, no interface, no rule
+# A node needs CAP_NET_ADMIN, which root in a user namespace of its own has in the network namespaces it makes.
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(readlink -f "$BIN")
+if [ -z "${SL_IN_NETNS:-}" ]; then
+    if ! unshare -rn true 2>/dev/null; then
+        echo "=== Integration: a mesh runtime's network ==="
+        echo "  SKIP: no unprivileged network namespace here"
+        exit 0
+    fi
+    exec unshare -rn env SL_IN_NETNS=1 BIN="$BIN" bash "$0" "$@"
+fi
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_ports.sh"
+exec 2>&1
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); }
+bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
+check() { if eval "$2"; then ok; else bad "$1" "${3:-$2}"; fi; }
+
+echo "=== Integration: a mesh runtime's network ==="
+ip link set lo up
+if ! ip link add sl-probe type wireguard 2>/dev/null; then
+    echo "  SKIP: this kernel makes no WireGuard interface (modprobe wireguard)"
+    echo "=== Results: 0 passed, 0 failed ==="
+    exit 0
+fi
+ip link del sl-probe
+
+daemon_isolate meshbasic
+PC=$((SL_PORT_BASE + 1960))
+unset SOCKETLEY_CONFIG
+
+# The second machine: a network namespace held open by a sleeper, a veth pair to it, and a daemon of its own.
+unshare -n sleep 100000 &
+NSB=$!
+sleep 0.2
+ip link add vb0 type veth peer name vb1 netns "/proc/$NSB/ns/net"
+ip addr add 10.9.0.1/24 dev vb0
+# A second address of this machine, a stranger's, that floods the coordination below.
+ip addr add 10.9.0.3/24 dev vb0
+ip link set vb0 up
+inb() { nsenter -t "$NSB" -n -- "$@"; }
+inb ip link set lo up
+inb ip addr add 10.9.0.2/24 dev vb1
+inb ip link set vb1 up
+TMPB=$(mktemp -d /tmp/socketley-meshb-XXXXXX)
+mkdir -p "$TMPB/home"
+bcli() { inb env HOME="$TMPB/home" SOCKETLEY_SOCKET="$TMPB/daemon.sock" "$BIN" "$@"; }
+DPIDB=""
+cleanup() {
+    [ -n "$DPIDB" ] && kill "$DPIDB" 2>/dev/null
+    daemon_sweep "$TMPB/daemon.sock" 2>/dev/null
+    kill "$NSB" 2>/dev/null
+    rm -rf "$TMPB"
+    daemon_stop
+}
+trap cleanup EXIT
+daemon_start "$BIN"
+inb env HOME="$TMPB/home" SOCKETLEY_SOCKET="$TMPB/daemon.sock" "$BIN" daemon >>"$TMPB/daemon.log" 2>&1 &
+DPIDB=$!
+for _ in $(seq 1 100); do grep -q "daemon started" "$TMPB/daemon.log" 2>/dev/null && break; sleep 0.1; done
+grep -q "daemon started" "$TMPB/daemon.log" || { echo "  FATAL: the second daemon never came up"; tail -5 "$TMPB/daemon.log"; exit 2; }
+
+# ─── the coordination ───
+"$BIN" create mesh home --mode control -p "$PC" --bind 10.9.0.1 -s >/dev/null 2>&1
+st=$("$BIN" stats home 2>&1)
+check "a coordination starts" '[[ "$st" == *"prefix4:100."* ]]' "stats: $st"
+P4=$(sed -n 's/^prefix4://p' <<<"$st")
+KA=$("$BIN" home key create --reusable 2>&1)
+check "a pre-auth key is <id>.<secret>.<key>" '[[ "$KA" =~ ^k[0-9a-f]{12}\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$ ]]' "key: $KA"
+KONCE=$("$BIN" home key create 2>&1)
+
+# ─── node a on the coordination's machine, node b on the other ───
+"$BIN" create mesh a --mode node --to "http://10.9.0.1:$PC" --join "$KA" --hostname a -p 41641 -s >/dev/null 2>&1
+bcli create mesh b --mode node --to "http://10.9.0.1:$PC" --join "$KONCE" --hostname b -p 41642 -s >/dev/null 2>&1
+running() {  # cli node
+    for _ in $(seq 1 100); do
+        "$@" peers 2>/dev/null | head -1 | grep -q " running " && return 0
+        sleep 0.1
+    done
+    return 1
+}
+running "$BIN" a; r=$?; check "node a links and registers" '[ $r -eq 0 ]' "$("$BIN" a peers 2>&1 | head -1); $(grep -i mesh "$SOCKETLEY_DLOG" | tail -3)"
+running bcli b; r=$?; check "node b links over http:// to another machine and registers" '[ $r -eq 0 ]' \
+    "$(bcli b peers 2>&1 | head -1); $(grep -i mesh "$TMPB/daemon.log" | tail -3)"
+AA=$("$BIN" a peers | head -1 | awk '{print $6}')
+AB=$(bcli b peers | head -1 | awk '{print $6}')
+check "each node has an address of the network's range" '[[ "$AA" == ${P4%.*.*}.* && "$AB" == ${P4%.*.*}.* && "$AA" != "$AB" ]]' "a=$AA b=$AB range=$P4"
+check "node a's interface holds its address" 'ip -4 addr show dev sl-a | grep -q "inet $AA/32"' "$(ip addr show dev sl-a 2>&1)"
+check "node a's table routes the range over its interface" 'ip route show table all | grep -q "${P4} dev sl-a"' "$(ip route show table all | grep sl-a)"
+check "a rule sends the range to that table" 'ip rule | grep -q "to ${P4} lookup"' "$(ip rule)"
+
+# A ping through within `secs` seconds: after an interface is made again, WireGuard on the other side holds a session
+# the new one does not know until its next handshake, which comes within 15 s of unanswered data.
+reaches() {  # secs from-addr to-addr [nsenter-prefix...]
+    local secs=$1 from=$2 to=$3; shift 3
+    for _ in $(seq 1 "$secs"); do "$@" ping -c 1 -W 1 -I "$from" "$to" >/dev/null 2>&1 && return 0; done
+    return 1
+}
+seen() {  # cli node addr
+    local cli=$1 node=$2 want=$3
+    for _ in $(seq 1 100); do
+        $cli "$node" peers 2>/dev/null | grep -q "$want" && return 0
+        sleep 0.1
+    done
+    return 1
+}
+seen "$BIN" a "$AB"; r=$?; check "node a's netmap names node b" '[ $r -eq 0 ]' "$("$BIN" a peers 2>&1)"
+seen bcli b "$AA"; r=$?; check "node b's netmap names node a" '[ $r -eq 0 ]' "$(bcli b peers 2>&1)"
+
+# ─── the relay: neither is a hub and direct UDP between the machines is dropped, so the relay is the one way ───
+nft add table inet blockudp
+nft add chain inet blockudp in '{ type filter hook input priority 0 ; }'
+nft add rule inet blockudp in iifname vb0 udp dport 41641 drop
+inb nft add table inet blockudp
+inb nft add chain inet blockudp in '{ type filter hook input priority 0 ; }'
+inb nft add rule inet blockudp in iifname vb1 udp dport 41642 drop
+check "a ping from a to b goes through the relay" 'ping -c 3 -W 2 -I "$AA" "$AB" >/dev/null 2>&1' \
+    "$(ping -c 1 -W 2 -I "$AA" "$AB" 2>&1 | tail -2); $("$BIN" a peers 2>&1)"
+check "and from b to a" 'inb ping -c 3 -W 2 -I "$AB" "$AA" >/dev/null 2>&1'
+check "b's path to a is the relay" 'bcli b peers | grep "$AA" | grep -q relay' "$(bcli b peers 2>&1)"
+rp=$("$BIN" stats home | sed -n 's/^relay_packets://p')
+check "the coordination's relay counted the packets" '[ "${rp:-0}" -ge 6 ]' "relay_packets=$rp"
+
+inb python3 -c '
+import socket,sys
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((sys.argv[1],7000)); s.listen(1)
+c,_=s.accept(); d=b""
+while True:
+    x=c.recv(65536)
+    if not x: break
+    c.sendall(x)
+' "$AB" &
+ECHO=$!
+sleep 0.3
+got=$(python3 - "$AB" <<'PY'
+import socket, sys, os
+data = os.urandom(200000)
+s = socket.create_connection((sys.argv[1], 7000), timeout=10)
+s.sendall(data); s.shutdown(socket.SHUT_WR)
+back = b""
+while True:
+    x = s.recv(65536)
+    if not x: break
+    back += x
+print("same" if back == data else "differs %d" % len(back))
+PY
+)
+kill $ECHO 2>/dev/null
+check "TCP over the network: 200000 bytes echoed through the relay come back the same" '[ "$got" = same ]' "got: $got"
+
+# ─── a credential of another network, and a one-time key taken twice ───
+FAKE="${KA%.*}.$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+"$BIN" create mesh c --mode node --to "http://10.9.0.1:$PC" --join "$FAKE" --hostname c -p 41643 -s >/dev/null 2>&1
+sleep 2
+check "a node whose credential pins another key never links" '! "$BIN" c peers | head -1 | grep -q " running "' \
+    "$("$BIN" c peers 2>&1 | head -1)"
+check "the coordination counted a handshake that was not one of its network's" \
+    '[ "$("$BIN" stats home | sed -n "s/^handshakes_failed://p")" -ge 1 ]'
+"$BIN" remove c >/dev/null 2>&1
+"$BIN" create mesh d --mode node --to "http://10.9.0.1:$PC" --join "$KONCE" --hostname d -p 41644 -s >/dev/null 2>&1
+sleep 2
+check "a one-time key used twice is refused" '"$BIN" d peers | head -1 | grep -q " refused "' "$("$BIN" d peers 2>&1 | head -1)"
+check "and it says why" 'grep -q "was used, revoked or expired" "$SOCKETLEY_DLOG"'
+"$BIN" remove d >/dev/null 2>&1
+
+# ─── a hub is reached directly ───
+nft delete table inet blockudp; inb nft delete table inet blockudp
+bcli stop b >/dev/null 2>&1
+bcli edit b --hub 10.9.0.2:41642 >/dev/null 2>&1
+bcli start b >/dev/null 2>&1
+running bcli b
+direct() { for _ in $(seq 1 100); do "$BIN" a peers 2>/dev/null | grep "$AB" | grep -q "10.9.0.2:41642" && return 0; sleep 0.1; done; return 1; }
+direct; r=$?; check "a hub is reached at the address it names, not through the relay" '[ $r -eq 0 ]' "$("$BIN" a peers 2>&1)"
+reaches 30 "$AA" "$AB"; r=$?
+check "a ping to the hub goes through directly" '[ $r -eq 0 ] && ping -c 3 -W 2 -I "$AA" "$AB" >/dev/null 2>&1' \
+    "$("$BIN" a peers 2>&1); $(bcli b peers 2>&1); $(wg show sl-a 2>&1); $(inb wg show sl-b 2>&1)"
+
+# ─── a flood of handshakes that are not the network's ───
+codes=$(for _ in $(seq 1 30); do
+    curl -s -o /dev/null -w '%{http_code}\n' --interface 10.9.0.3 -H 'Upgrade: socketley-mesh/1' -H 'Connection: Upgrade' \
+        -H "Mesh-Handshake: $(head -c 120 /dev/urandom | base64 -w0)" "http://10.9.0.1:$PC/.mesh"
+done | sort | uniq -c | tr -s ' ' | tr '\n' ';')
+check "forged handshakes are refused, and past ten the address is barred before any key work" \
+    '[[ "$codes" == *" 10 401;"* && "$codes" == *" 20 429;"* ]]' "codes: $codes"
+# Once the per-second budget has filled again, so the answer is the bar's.
+sleep 4
+code=$(curl -s -o /dev/null -w '%{http_code}' --interface 10.9.0.3 -X POST -H 'Authorization: Bearer x.y.z' \
+    "http://10.9.0.1:$PC/.mesh/join")
+check "a barred address is barred at /.mesh/join as well" '[ "$code" = 429 ]' "code $code"
+# A worker's figures reach `stats` on its next report, so they are waited for.
+for _ in $(seq 1 50); do [ "$("$BIN" stats home | sed -n "s/^barred://p")" -ge 20 ] && break; sleep 0.1; done
+check "the coordination counts what it barred" '[ "$("$BIN" stats home | sed -n "s/^barred://p")" -ge 20 ]' \
+    "$("$BIN" stats home 2>&1 | tr '\n' ' ')"
+check "and says it once, not thirty times" '[ "$(grep -c "refused a handshake that is not one of this network.s from 10.9.0.3" "$SOCKETLEY_DLOG")" -eq 1 ]' \
+    "$(grep "refused" "$SOCKETLEY_DLOG" | tail -5)"
+bcli stop b >/dev/null 2>&1; bcli start b >/dev/null 2>&1
+running bcli b; r=$?; check "a node from another address links during the flood" '[ $r -eq 0 ]' "$(bcli b peers 2>&1 | head -1)"
+
+# ─── a worker that dies leaves the network, and its successor takes it over ───
+before=$(ip -o link show sl-a 2>/dev/null | awk '{print $1}')
+WPID=$("$BIN" stats a 2>/dev/null | sed -n 's/^pid://p')
+if [ -n "$WPID" ]; then
+    kill -9 "$WPID"
+    sleep 0.3
+    check "the interface outlives its worker" 'ip link show sl-a >/dev/null 2>&1'
+    running "$BIN" a
+    after=$(ip -o link show sl-a 2>/dev/null | awk '{print $1}')
+    check "the worker that came back took the same interface over" '[ -n "$before" ] && [ "$before" = "$after" ]' \
+        "before=$before after=$after"
+    reaches 30 "$AA" "$AB"; r=$?
+    check "and the network carries packets after it" '[ $r -eq 0 ]' \
+        "$("$BIN" a peers 2>&1); $(wg show sl-a 2>&1)"
+else
+    bad "the node's worker is found" "stats names no pid for a"
+fi
+
+# ─── stop takes away what it made ───
+"$BIN" stop a >/dev/null 2>&1
+gone() { for _ in $(seq 1 50); do ip link show sl-a >/dev/null 2>&1 || return 0; sleep 0.1; done; return 1; }
+gone; r=$?; check "stop takes the interface away" '[ $r -eq 0 ]'
+check "and the rule" '! ip rule | grep -q "to ${P4} lookup"' "$(ip rule)"
+
+echo "=== Results: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

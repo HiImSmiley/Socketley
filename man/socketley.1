@@ -1646,6 +1646,33 @@ socketley tunnel share edge.example.com 127.0.0.1:8080 \-\-public \-\-for 30m
 .fi
 .RE
 .TP
+.BI "mesh join " address " \fR[\fB\-\-name \fIruntime\fR] [\fB\-\-hostname \fIname\fR] [\fB\-\-hub \fIhost\fB:\fIport\fR] [\fB\-\-tags \fItags\fR] [\fB\-\-key \fIpre-auth key\fR] [\fB\-\-idp \fIidp\fR]"
+Make this machine a node of a mesh network.
+The person signs in at the coordination's idp with a code approved in a
+browser, unless a
+.B login
+is kept here, and the coordination gives a token for this join only; a server
+joins with
+.B \-\-key
+and a key that
+.BI "socketley " mesh " key create"
+printed instead.
+The node runtime, named
+.B mesh
+unless
+.B \-\-name
+gives another name, is then created and links at once.
+The idp must be beside the coordination, as for
+.BR "tunnel connect" ;
+the coordination is reached over http:// only on this machine.
+See MESH FLAGS.
+.RS
+.PP
+.nf
+socketley mesh join https://mesh.example.com
+.fi
+.RE
+.TP
 .IB db " backup " file
 Writes every document of a db runtime into
 .IR file .
@@ -21850,8 +21877,323 @@ The longest one search may take, 1s to 2m, 5s unless given.
 and
 .B \-\-lua
 are refused for now: one process holds every index.
+.SH MESH FLAGS
+A
+.B mesh
+runtime makes a user's machines and devices one private network over
+WireGuard.
+Each member gets a fixed address in a range of its own, and every member
+reaches every other by that address, through NAT and wherever it is.
+This page calls it the
+.BR "mesh runtime" ;
+the shards' mesh of a cache and the proxy's
+.B SERVICE MESH
+are other things.
+.PP
+A mesh runtime has one of two roles.
+.IP \(bu 2
+The
+.B coordination
+.RB ( "\-\-mode control" )
+keeps the network's registry: its ranges, its nodes, its static members and
+its keys.
+It answers on
+.B \-p
+behind the entrance, where nodes join and each keeps one link.
+It sends every node its netmap: the peers it reaches, their keys and
+addresses.
+It also relays WireGuard packets between nodes that have no other way.
+.IP \(bu 2
+A
+.B node
+.RB ( "\-\-mode node" )
+is a Linux machine in the network.
+It programs the kernel's WireGuard over netlink, with no app and no
+.BR wg (8)
+or
+.BR ip (8)
+tool: an interface
+.B sl\-\fIname\fR
+with the node's address, a route to the network's range in a table of its own,
+and a peer for every other node.
+.PP
+.nf
+# on the VPS, behind the entrance at https://mesh.example.com
+socketley create mesh home \-\-mode control \-p 9460 \-\-domain mesh.example.com \-\-idp auth \-s
+# on a machine at home, as a person of auth
+socketley mesh join mesh.example.com
+# a phone, from the VPS: a QR code its WireGuard app scans
+socketley home member add phone \-\-format qr
+.fi
+.PP
+A new network takes a random /16 of 100.64.0.0/10, leaving out
+100.100.0.0/16 and 100.115.0.0/16, and a random /64 of
+fd7a:115c:a1e0::/48.
+So two networks of one person rarely overlap.
+Each node is given the next free address of each.
+A removed node's addresses are not given again for 30 days.
+.PP
+.B The link.
+A node dials the coordination's
+.B /.mesh
+with
+.B "Upgrade: socketley\-mesh/1"
+and the first message of a
+.B Noise_IK_25519_ChaChaPoly_BLAKE2s
+handshake.
+Its static key is the node's machine key, and the responder's is the
+coordination's key, which the node pinned when it joined.
+So a node joins and links over http:// as safely as over https://, and a
+coordination with another key is refused.
+The link then carries Noise records, and in them the tunnel's multiplexed
+frames: a netmap whenever the network changes, the endpoints the node reports,
+a ping every 15 seconds, and the relay's packets.
+A link that is silent for 45 seconds is given up.
+A node dials again after a pause that doubles up to half a minute, and the
+network stays in the kernel meanwhile.
+.PP
+.B The relay.
+A node reaches a peer through the coordination when it has no direct way.
+For such a peer the kernel sends to a loopback port of the node's worker.
+The worker carries each packet, still encrypted by WireGuard, on its link.
+The coordination hands it on to the peer's link, and the peer's worker gives
+it to its own kernel.
+The relay works wherever the link does, through the entrance on 443.
+A packet is dropped, not queued, once a link holds 256 KiB it has not written.
+A peer that is a hub
+.RB ( \-\-hub )
+is reached directly at the address it names.
+.PP
+.B Static members.
+A phone, a Windows or macOS machine, a router or an ESP32 runs WireGuard
+without socketley.
+Such a device is given a configuration once, with
+.BR "member add" .
+It peers with one hub, a node whose
+.B \-\-hub
+names the
+.IB host : port
+the device reaches it at, and the hub forwards its packets to the other nodes.
+The coordination keeps only the member's public key; the private key it made
+is printed once and then forgotten.
+A member whose app made its own key is added with
+.BR \-\-public\-key ,
+and its configuration has no
+.B PrivateKey
+line.
+The configuration is wg-quick's INI form, which
+.BR wg\-quick (8),
+the WireGuard apps and FRITZ!OS import.
+.B \-\-format qr
+prints it as a QR code in the terminal.
+.B \-\-link
+gives an address instead, which hands the configuration out once, within
+10 minutes.
+A member that must be reachable while it sends nothing, such as a sensor that
+takes commands, is given
+.BR "\-\-keepalive 25" ;
+a phone is better without it.
+.PP
+.B Joining.
+.B "socketley mesh join"
+.I address
+asks the coordination for its idp, signs the person in there by a device
+grant (or takes a sign-in kept by
+.BR "socketley login" ),
+and asks
+.B /.mesh/join
+for a token that holds 10 minutes.
+It then creates the node runtime with
+.B \-\-to
+and
+.BR \-\-join .
+The idp must be beside the coordination, under the same registrable domain;
+.B \-\-idp
+names another.
+The command reaches a coordination over http:// only on this machine, as
+the person's access token goes in clear.
+A server joins with a pre-auth key instead:
+.B "socketley mesh join"
+.I address
+.B \-\-key
+.IR key ,
+with a key that
+.B "key create"
+printed.
+A credential is used once.
+After that the coordination knows the node by its machine key, and the node
+keeps the coordination's address and key in
+.BR <state>/mesh/<name>/control .
+.PP
+.B Expiry.
+A node's key holds for
+.B \-\-key\-expiry
+(180 days unless given).
+Then the other nodes drop it, and it waits as
+.BR needs\-login .
+Joining it again keeps its address and name.
+A node joined with a tagged key does not expire.
+.TP
+.BI "\-\-mode control" \fR|\fB node
+The coordination, or a node.
+.TP
+.BI \-p " port"
+The coordination: the port its HTTP front listens on, on 127.0.0.1 unless
+.B \-\-bind
+says otherwise, for the entrance to route to.
+A node: its WireGuard UDP port, 41641 unless given, so a wg-quick on 51820
+beside it is not in its way.
+.TP
+.BI \-\-domain " names"
+The coordination's public names; a member's link and the network's DNS domain
+are the first.
+.TP
+.BI \-\-idp " runtime" "\fR, \fP" "\-\-idp\-audience" " clients"
+The coordination: the idp whose signed-in people join machines, and the
+clients whose access tokens a join takes
+.RB ( socketley
+unless given).
+Without
+.BR \-\-idp ,
+machines join only with pre-auth keys.
+.TP
+.BI \-\-prefixes " ranges"
+The coordination: the network's ranges, one of 100.64.0.0/10 no smaller than
+a /24 and one unique local IPv6 range, each with no bit set past its length.
+They are fixed at the first start, which writes the registry.
+.TP
+.BI \-\-key\-expiry " duration"
+The coordination: how long a node's key holds; 0 for ever.
+.TP
+.B \-\-device\-approval
+The coordination: a new node waits, with no peers, until
+.B approve
+lets it in.
+A pre-auth key made with
+.B \-\-preapproved
+lets its node in at once.
+.TP
+.BI \-\-to " address"
+A node: the coordination it dials,
+.B https://
+or
+.BR http:// .
+.TP
+.BI \-\-join " credential"
+A node: the token
+.B "socketley mesh join"
+asked for, or a pre-auth key, used once.
+A credential is
+.IB id . secret . key\fR,
+where
+.I key
+is the coordination's public key the node pins.
+.TP
+.BI \-\-hostname " name"
+A node: its name in the network, the machine's unless given.
+A name that is taken is numbered, as
+.BR nas\-2 .
+.TP
+.BI \-\-interface " name"
+A node: its WireGuard interface,
+.BI sl\- name
+cut to 15 bytes unless given.
+.TP
+.BI \-\-mtu " size"
+A node: the interface's MTU, 1280 unless given, which every IPv6 path, PPPoE
+and LTE carry.
+.TP
+.BI \-\-tags " tags"
+A node: the tags it asks for,
+.BI tag: name
+each.
+.TP
+.BI \-\-hub " host:port"
+A node: the address static members reach it at, which makes it their hub.
+A hub turns on IPv4 and IPv6 forwarding, and leaves it on when it stops.
+.PP
+A mesh runtime takes no
+.BR \-\-lua ,
+no
+.B \-\-shards
+and no
+.BR \-\-tls ;
+the entrance ends TLS before the coordination, as it does for an idp.
+A node takes no
+.BR \-\-bind ,
+as the kernel's WireGuard listens on every address.
+Every setting is read when the runtime starts, so an edit while it runs
+needs
+.BR \-\-restart .
+.PP
+A node needs
+.B CAP_NET_ADMIN
+for its interface, addresses and routes.
+In a container or a user namespace whose root it is, it has it.
+.PP
+A node that stops takes away what it made in the kernel: its interface, and with
+it the addresses, routes and peers, and the rules that send the network's
+range to its table.
+A node whose worker dies takes its interface over when it starts again, with
+the peers in it, so the connections over the network go on.
+.PP
+Verbs of a coordination:
+.TP
+.BI "socketley " mesh " nodes"
+Every node with its address, user, state
+.RB ( online ,
+.BR offline ,
+.B pending
+or
+.BR expired ),
+the days left on its key and its tags, and every static member with its hub.
+.TP
+.BI "socketley " mesh " approve|expire|forget " node
+Let a pending node in, end a node's key now, or forget a node.
+Its link ends, so it comes back as what it is now.
+.TP
+.BI "socketley " mesh " rename " "node name"
+.TP
+.BI "socketley " mesh " key create [\-\-reusable] [\-\-preapproved] [\-\-expires " duration "] [\-\-tags " tags "] [\-\-user " name "]"
+A pre-auth key, printed once; the coordination keeps only its SHA-256.
+It is good once unless
+.BR \-\-reusable ,
+and for a day unless
+.B \-\-expires
+says otherwise.
+.TP
+.BI "socketley " mesh " key list|revoke " id
+.TP
+.BI "socketley " mesh " member add " name " [\-\-hub " node "] [\-\-public\-key " key "] [\-\-format conf|qr] [\-\-link] [\-\-keepalive " seconds "] [\-\-tags " tags "] [\-\-user " name "]"
+A static member and its configuration, as above; the first hub unless
+.B \-\-hub
+names one.
+.TP
+.BI "socketley " mesh " member list|remove " name
+.PP
+A node's verb:
+.TP
+.BI "socketley " mesh " peers"
+The node's state and address, and each peer with its address, its path
+.RB ( direct ,
+.B relay
+or
+.BR member ),
+its endpoint, the age of its last handshake and the bytes each way.
+.PP
+.B stats
+of a coordination counts nodes (online, pending, expired), static members,
+pre-auth keys, netmaps sent and their bytes, registrations and those refused,
+handshakes that were not a node's of the network, and the relay's packets,
+bytes and drops.
+Those of a node count its peers (direct and relayed), netmaps, the requests
+the kernel refused, and the packets it relayed each way.
+They are
+.B socketley_mesh_*
+in
+.BR /metrics .
 .SH REGISTERED TYPES
-A runtime type beyond the built-in seventeen is delivered as a manifest plus a
+A runtime type beyond the built-in eighteen is delivered as a manifest plus a
 worker binary.
 The manifest is a declarative file, never code.
 From it, the daemon learns the type's name, its worker executable and the schema of its configuration keys.

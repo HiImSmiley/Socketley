@@ -1,0 +1,135 @@
+#pragma once
+// A mesh coordination's registry: the network's ranges, its nodes, its static members, its pre-auth keys and the
+// join tokens it gave, kept in one file of lines with a version line first, rewritten whole and synced before a change
+// is answered.  Pure but for load() and save().
+//
+// ─── THE FILE ───────────────────────────────────────────────────────────────
+//   <state>/mesh/<name>/registry
+//     socketley-mesh-registry 1
+//     network <prefix4> <prefix6> <next id>
+//     node <id> <name> <user> <machine key> <node key> <v4> <v6> <created> <expires> approved|pending <tags> <hub>
+//     member <id> <name> <user> <public key> <v4> <v6> <hub node id> <keepalive> <created> <tags>
+//     key <id> <sha256 hex of the secret> <reusable 0|1> <expires> <tags> <user> <used 0|1> <preapproved 0|1>
+//     join <id> <sha256 hex of the token> <user> <expires>
+//     released <address> <until>
+//   keys Base64, times seconds since the epoch, 0 for never; an empty field is written `-`.
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/crypto/noise_primitives.h"
+#include "../../shared/net/ip_block.h"
+
+namespace socketley::mesh
+{
+
+struct node_record
+{
+    uint32_t id{0};
+    std::string name;
+    std::string user;
+    noise::key machine{};
+    noise::key node{};
+    ip_block v4;
+    ip_block v6;
+    int64_t created{0};
+    int64_t expires{0};
+    bool approved{true};
+    std::string tags;
+    std::string hub;
+};
+
+struct member_record
+{
+    uint32_t id{0};
+    std::string name;
+    std::string user;
+    noise::key pub{};
+    ip_block v4;
+    ip_block v6;
+    uint32_t hub{0};
+    uint16_t keepalive{0};
+    int64_t created{0};
+    std::string tags;
+};
+
+struct preauth_key
+{
+    std::string id;
+    std::string hash;
+    bool reusable{false};
+    int64_t expires{0};
+    std::string tags;
+    std::string user;
+    bool used{false};
+    bool preapproved{false};
+};
+
+struct join_token
+{
+    std::string id;
+    std::string hash;
+    std::string user;
+    int64_t expires{0};
+};
+
+struct released_address
+{
+    ip_block addr;
+    int64_t until{0};
+};
+
+// How long an address freed by a removal stays unused, so a rule or a cache that still names it reaches nobody else.
+inline constexpr int64_t release_hold_s = 30 * 86400;
+
+class registry
+{
+public:
+    ip_block prefix4;
+    ip_block prefix6;
+    uint32_t next_id{1};
+    std::vector<node_record> nodes;
+    std::vector<member_record> members;
+    std::vector<preauth_key> keys;
+    std::vector<join_token> joins;
+    std::vector<released_address> released;
+
+    // A network of its own: a random /16 in 100.64.0.0/10 without Tailscale's 100.100/16 and ChromeOS' 100.115/16,
+    // and a random /64 in fd7a:115c:a1e0::/48; or the ranges `prefixes` names.  False with `why`.
+    bool create(std::string_view prefixes, std::string& why);
+
+    // The next free address of each range, none of them a node's, a member's or held after a removal.
+    bool allocate(ip_block& v4, ip_block& v6, int64_t now) const;
+    // A name no node or member has, `want` made a DNS label and numbered when it is taken.
+    std::string free_name(std::string_view want, uint32_t except_id = 0) const;
+    // An address the operator chose, checked: within the range and nobody's.
+    bool address_free(const ip_block& a, uint32_t except_id) const;
+
+    node_record* node_by_id(uint32_t id);
+    node_record* node_by_machine(const noise::key& machine);
+    node_record* node_by_name(std::string_view name);
+    member_record* member_by_name(std::string_view name);
+
+    // A node's or member's removal, its addresses held for release_hold_s.
+    bool remove_node(std::string_view name, int64_t now);
+    bool remove_member(std::string_view name, int64_t now);
+    // What has expired forgotten: join tokens, held addresses, used one-time keys.
+    void prune(int64_t now);
+
+    std::string render() const;
+    // The registry of `text`; false with `why` naming the line, and for a newer version than this build reads.
+    bool parse(std::string_view text, std::string& why);
+
+    bool load(const std::string& path, bool& existed, std::string& why);
+    bool save(const std::string& path, std::string& why) const;
+};
+
+// Text forms shared with the CLI's answers.
+std::string block_text(const ip_block& b, bool with_bits = true);
+std::string key_text(const noise::key& k);
+bool key_of_text(std::string_view b64, noise::key& out);
+// A DNS label from any text: lower case letters, digits and hyphens, at most 63, never empty.
+std::string label_of(std::string_view s);
+
+}   // namespace socketley::mesh

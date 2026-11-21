@@ -34,6 +34,7 @@
 #include "../runtime/web/web_instance.h"
 #include "../runtime/stream/stream_instance.h"
 #include "../runtime/search/search_instance.h"
+#include "../runtime/mesh/mesh_instance.h"
 #include "../shared/http/http_url.h"
 #include "../runtime/metrics/metrics_query.h"
 #include "../runtime/idp/idp_logic.h"
@@ -558,7 +559,7 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
             if (t != runtime_server && t != runtime_proxy && t != runtime_cache && t != runtime_storage &&
                 t != runtime_tunnel && t != runtime_mqtt && t != runtime_mail && t != runtime_db && t != runtime_idp &&
                 t != runtime_web && t != runtime_metrics && t != runtime_mcp && t != runtime_stream &&
-                t != runtime_search)
+                t != runtime_search && t != runtime_mesh)
             {
                 flag_out() << "--congestion applies to a runtime that accepts TCP connections and sends on them: a "
                              "client, dns or sync runtime takes none\n";
@@ -2301,6 +2302,101 @@ int parse_tunnel_flags(tunnel_instance* tn, const parsed_args& pa, size_t& i, st
     }
 }
 
+int parse_mesh_flags(mesh_instance* ms, const parsed_args& pa, size_t& i, std::string_view /*name*/)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { ms->set_idp(v); }, [&](std::string_view v) { ms->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
+    const auto text = [&](const char* flag, const char* what, auto set) {
+        if (next.empty() || next.starts_with("--"))
+        {
+            flag_out() << flag << " requires " << what << "\n";
+            return 1;
+        }
+        set(next);
+        ++i;
+        return 0;
+    };
+    switch (pa.hashes[i])
+    {
+        // The coordination nodes join, or a node: a Linux machine in the network.
+        case fnv1a("--mode"):
+            if (next != "control" && next != "node")
+            {
+                flag_out() << "--mode requires control or node\n";
+                return 1;
+            }
+            ms->set_mode(next == "control" ? mesh_instance::mode::control : mesh_instance::mode::node);
+            ++i;
+            return 0;
+        case fnv1a("--to"):
+            if (!next.starts_with("https://") && !next.starts_with("http://"))
+            {
+                flag_out() << "--to requires the coordination's address, such as https://mesh.example.com\n";
+                return 1;
+            }
+            ms->set_to(next);
+            ++i;
+            return 0;
+        case fnv1a("--join"):
+            return text("--join", "the token `socketley mesh join` asked for or a key `socketley <mesh> key create` printed",
+                        [&](std::string_view v) { ms->set_join(v); });
+        case fnv1a("--prefixes"):
+        {
+            // One range of 100.64.0.0/10 and one unique local IPv6 range, each with no bit set past its length.
+            std::vector<socketley::ip_block> blocks;
+            std::string bad;
+            if (next.empty() || !socketley::ip_block::parse_list(next, blocks, bad))
+            {
+                flag_out() << "--prefixes requires ranges such as 100.71.0.0/16,fd7a:115c:a1e0:ab12::/64\n";
+                return 1;
+            }
+            ms->set_prefixes(next);
+            ++i;
+            return 0;
+        }
+        case fnv1a("--key-expiry"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 0, 100ull * 365 * 86400,
+                               "--key-expiry requires how long a node's key holds, as 90d, or 0 for ever\n", secs))
+                return 1;
+            ms->set_key_expiry(secs);
+            return 0;
+        }
+        case fnv1a("--device-approval"):
+            ms->set_device_approval(true);
+            return 0;
+        case fnv1a("--hostname"):
+            return text("--hostname", "the node's name in the network", [&](std::string_view v) { ms->set_hostname(v); });
+        case fnv1a("--interface"):
+            return text("--interface", "the name of the node's WireGuard interface",
+                        [&](std::string_view v) { ms->set_interface(v); });
+        case fnv1a("--mtu"):
+        {
+            uint32_t mtu = 0;
+            const auto [end, ec] = std::from_chars(next.data(), next.data() + next.size(), mtu);
+            if (next.empty() || ec != std::errc{} || end != next.data() + next.size() || mtu < 1280 || mtu > 65535)
+            {
+                flag_out() << "--mtu requires a size from 1280 to 65535\n";
+                return 1;
+            }
+            ms->set_mtu(mtu);
+            ++i;
+            return 0;
+        }
+        case fnv1a("--tags"):
+            return text("--tags", "tag:<name>, a comma between each", [&](std::string_view v) { ms->set_tags(v); });
+        case fnv1a("--hub"):
+            return text("--hub", "the host:port static members reach this node at",
+                        [&](std::string_view v) { ms->set_hub(v); });
+        default:
+            return -1;
+    }
+}
+
 int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
@@ -3556,6 +3652,7 @@ int parse_create_flag(runtime_instance* instance, runtime_type type, const parse
         case runtime_web:     return parse_web_flags(static_cast<web_instance*>(instance), pa, i, name);
         case runtime_stream:  return parse_stream_flags(static_cast<stream_instance*>(instance), pa, i, name);
         case runtime_search:  return parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
+        case runtime_mesh:    return parse_mesh_flags(static_cast<mesh_instance*>(instance), pa, i, name);
         // A registered type's flags come from its manifest schema.
         default:              return type_manifest::parse_registered_flag(instance, pa, i);
     }
@@ -3597,6 +3694,11 @@ bool apply_create_flags(runtime_instance* instance, runtime_manager& manager, st
     if (type == runtime_stream)
     {
         flag_out() << "stream: --lua is refused: the stream runs no script of its own\n";
+        return false;
+    }
+    if (type == runtime_mesh)
+    {
+        flag_out() << "mesh: --lua is refused: the mesh runtime runs no script of its own\n";
         return false;
     }
     if (!instance->load_lua_script(lua_script))

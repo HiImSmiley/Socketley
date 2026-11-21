@@ -19,6 +19,7 @@ examples/
 ├── web/            # A static site, and a deploy that swaps releases with no restart
 ├── stream/         # A Kafka-compatible event log: shop events, MQTT history, kcat, Python and Lua
 ├── search/         # Product search over the Meilisearch API: typos, facets, sorting, a browser's key
+├── mesh/           # A private WireGuard network: a coordination, a server that joins it, an ESP32 as a member
 ├── lua-config/     # Lua configuration and scripting
 ├── cluster/        # Several daemons discovering each other
 ├── managed/        # Binaries the daemon supervises, via `socketley add`

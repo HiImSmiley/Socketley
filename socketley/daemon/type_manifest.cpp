@@ -92,6 +92,7 @@ constexpr std::string_view reserved_keys[] = {
     "config", "bash", "start", "daemon_process",
     "domain", "bind", "acme", "acme-email", "acme_email", "acme_domains", "upstream", "master-pw", "send-to",
     "http-cache", "tls_offloaded", "mesh_wired", "companion_path",
+    "prefixes", "key_expiry", "device_approval", "interface", "mtu", "tags", "hub",
 };
 
 bool is_reserved(std::string_view key)

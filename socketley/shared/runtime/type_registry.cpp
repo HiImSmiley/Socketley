@@ -57,6 +57,7 @@ constexpr builtin_name builtins[] = {
     {runtime_metrics, "metrics"}, {runtime_mcp, "mcp"},       {runtime_web, "web"},
     {runtime_stream, "stream"},
     {runtime_search, "search"},
+    {runtime_mesh, "mesh"},
 };
 
 // Every built-in is below first_registered, so no registered type is handed a built-in's id.

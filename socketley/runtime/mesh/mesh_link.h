@@ -1,0 +1,93 @@
+#pragma once
+// One socketley-mesh/1 connection after its Noise handshake, the same at a coordination and at a node: Noise
+// transport records on the connection, inside them the multiplexed frames of tunnel_mux.h, and on those one stream of
+// mesh_wire messages each way and the relay's datagrams.  Pure: ciphertext in, events and ciphertext out.
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+#include "mesh_wire.h"
+#include "../../shared/crypto/noise_transport.h"
+#include "../../shared/net/tunnel_mux.h"
+
+namespace socketley::mesh
+{
+
+class link;
+
+class link_events
+{
+public:
+    virtual ~link_events() = default;
+    // A whole stream message from the far side.
+    virtual void message(link& l, kind k, std::string& body) = 0;
+    // A datagram the relay carries: at a coordination `flow` is the node it is for, at a node the node it is from.
+    virtual void datagram(link& l, uint32_t flow, std::string_view bytes) = 0;
+    virtual void goaway(link&, std::string_view) {}
+};
+
+// A relay datagram's service name on the link, the only one there is.
+inline constexpr std::string_view relay_service = "wg";
+// What a link holds unsent before a relayed datagram is dropped rather than queued behind it, as the tunnel's UDP does.
+inline constexpr size_t datagram_queue_limit = 256 * 1024;
+// A quiet link is pinged this often, and given up when nothing came for this long.
+inline constexpr int64_t ping_every_s = 15;
+inline constexpr int64_t silent_limit_s = 45;
+
+class link : public tunnel::events
+{
+public:
+    link(bool dialled, noise::transport t, link_events& ev);
+
+    // Ciphertext read from the connection; false, with error() set, once the far side broke Noise or the protocol.
+    bool feed(std::string_view cipher);
+    const std::string& error() const { return m_error; }
+    // What is to be written on the connection, sealed and appended to `out`; false once Noise can seal no more.
+    bool take(std::string& out);
+    bool has_output() const { return !m_plain_out.empty(); }
+
+    // A stream message to the far side, sent as far as its credit goes and the rest when it grows.
+    void send(kind k, std::string_view body);
+    // A relayed datagram, dropped and false when `backlog` (what the connection has not written) is past the limit.
+    bool send_datagram(uint32_t flow, std::string_view bytes, size_t backlog);
+    void ping();
+    void goaway(std::string_view why);
+
+    // When the far side was last heard, and this side last pinged, in seconds.
+    int64_t last_heard{0};
+    int64_t last_ping{0};
+    // The node this link is of, at a coordination; 0 until it registered.
+    uint32_t node_id{0};
+    uint64_t datagrams_dropped{0};
+    uint64_t datagrams_in{0};
+    uint64_t datagrams_out{0};
+
+    void on_hello(const tunnel::fields& f) override;
+    void on_open(uint32_t stream, std::string_view target, std::string_view peer) override;
+    void on_data(uint32_t stream, std::string_view bytes) override;
+    void on_close(uint32_t stream) override;
+    void on_reset(uint32_t stream, tunnel::reset_code code) override;
+    void on_window(uint32_t stream) override;
+    void on_pong(std::string_view token) override;
+    void on_goaway(std::string_view why) override;
+    void on_datagram(uint32_t flow, std::string_view service, std::string_view bytes) override;
+
+private:
+    void pump();
+
+    noise::transport m_noise;
+    link_events& m_ev;
+    tunnel::session m_mux;
+    std::string m_plain_out;
+    std::string m_plain_in;
+    std::string m_error;
+    // This side's stream of messages and what waits for its credit.
+    uint32_t m_stream{0};
+    std::string m_pending;
+    // The far side's stream of messages.
+    uint32_t m_their_stream{0};
+    message_reader m_reader;
+};
+
+}   // namespace socketley::mesh

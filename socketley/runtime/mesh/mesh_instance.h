@@ -1,0 +1,111 @@
+#pragma once
+// The mesh runtime: a private WireGuard network of a user's machines and devices.  Not the shards' mesh of a cache
+// (shared/ipc/shard_mesh.h) and not the proxy's service mesh; texts call this one "mesh runtime".
+//
+//   control  the coordination: its registry of nodes, static members and keys, the HTTP front behind the entrance
+//            where nodes join and keep a socketley-mesh/1 link, the netmap each node is sent, and the relay that
+//            carries WireGuard packets between nodes that have no direct way
+//   node     a Linux machine in the network: its kernel WireGuard interface programmed over netlink from the netmap,
+//            its link to the coordination, and the relay for the peers it reaches no other way
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/runtime/retired_runs.h"
+#include "../../shared/runtime/runtime_instance.h"
+#include "../../shared/ipc/request_channel.h"
+
+namespace socketley::mesh
+{
+class mesh_run;
+// The daemon's verbs to a coordination's or node's worker begin with this.
+inline constexpr std::string_view call_marker = "\x02skl-mesh\n";
+// A node's WireGuard port unless -p names another, Tailscale's, so a wg-quick on 51820 beside it is not in its way.
+inline constexpr uint16_t default_wg_port = 41641;
+inline constexpr uint32_t default_mtu = 1280;
+// A node's key lasts this long unless --key-expiry says otherwise, Tailscale's 180 days.
+inline constexpr uint64_t default_key_expiry_s = 180ull * 86400;
+}
+
+class mesh_instance : public runtime_instance, public deferred_request_sink
+{
+public:
+    enum class mode : uint8_t
+    {
+        control,
+        node,
+    };
+
+    explicit mesh_instance(std::string_view name);
+    ~mesh_instance() override;
+
+    void set_mode(mode m) { m_mode = m; }
+    mode get_mode() const { return m_mode; }
+    // The coordination a node dials (--to), https:// or http://, the key it pins coming from its credential.
+    void set_to(std::string_view url) { m_to = std::string(url); }
+    std::string_view get_to() const { return m_to; }
+    // The join token or pre-auth key a node joins with once (--join).
+    void set_join(std::string_view j) { m_join = std::string(j); }
+    std::string_view get_join() const { return m_join; }
+    void set_idp(std::string_view n) { m_idp = std::string(n); }
+    std::string_view get_idp() const { return m_idp; }
+    void set_idp_audience(std::string_view a) { m_idp_audience = std::string(a); }
+    std::string_view get_idp_audience() const { return m_idp_audience; }
+    // The network's ranges (--prefixes), one of 100.64.0.0/10 and one unique local IPv6; a random pair when empty.
+    void set_prefixes(std::string_view p) { m_prefixes = std::string(p); }
+    std::string_view get_prefixes() const { return m_prefixes; }
+    // How long a node's key holds (--key-expiry), seconds, 0 for ever.
+    void set_key_expiry(uint64_t s) { m_key_expiry = s; }
+    uint64_t get_key_expiry() const { return m_key_expiry; }
+    // New devices wait for an admin (--device-approval).
+    void set_device_approval(bool on) { m_device_approval = on; }
+    bool get_device_approval() const { return m_device_approval; }
+    // A node's name in the network (--hostname), the machine's when empty.
+    void set_hostname(std::string_view h) { m_hostname = std::string(h); }
+    std::string_view get_hostname() const { return m_hostname; }
+    // The node's interface (--interface), sl-<name> cut to 15 when empty.
+    void set_interface(std::string_view i) { m_interface = std::string(i); }
+    std::string_view get_interface() const { return m_interface; }
+    std::string interface_name() const;
+    void set_mtu(uint32_t m) { m_mtu = m; }
+    uint32_t get_mtu() const { return m_mtu; }
+    // The tags a node asks for (--tags), `tag:x` a comma between each.
+    void set_tags(std::string_view t) { m_tags = std::string(t); }
+    std::string_view get_tags() const { return m_tags; }
+    // host:port where this node takes static members' packets (--hub), empty when it is no hub.
+    void set_hub(std::string_view h) { m_hub = std::string(h); }
+    std::string_view get_hub() const { return m_hub; }
+
+    std::string config_refusal() const override;
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    bool setup(event_loop& loop) override;
+    void teardown(event_loop& loop) override;
+    void on_loop_turn() override;
+    bool runs_drained() override;
+    size_t get_connection_count() const override;
+    std::string stats_lines() const override;
+    void listen_addresses(std::vector<std::string>& out) const override;
+    uint16_t effective_port() const override;
+    bool serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload) override;
+    request_sink* as_request_sink() override { return sink_or(this); }
+
+private:
+    mode m_mode{mode::control};
+    std::string m_to;
+    std::string m_join;
+    std::string m_idp;
+    std::string m_idp_audience;
+    std::string m_prefixes;
+    uint64_t m_key_expiry{socketley::mesh::default_key_expiry_s};
+    bool m_device_approval{false};
+    std::string m_hostname;
+    std::string m_interface;
+    uint32_t m_mtu{socketley::mesh::default_mtu};
+    std::string m_tags;
+    std::string m_hub;
+
+    std::unique_ptr<socketley::mesh::mesh_run> m_run;
+    socketley::retired_runs<socketley::mesh::mesh_run> m_graveyard;
+};

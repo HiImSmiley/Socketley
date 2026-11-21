@@ -80,6 +80,12 @@ inline constexpr std::string_view for_verb(std::string_view verb)
                "[--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json] | groups | "
                "group show <group> | lag [group]";
     if (verb == "stream-check") return "stream-check <stream>";
+    if (verb == "mesh")
+        return "mesh <mesh> nodes | approve <node> | expire <node> | forget <node> | rename <node> <name> | key create "
+               "[--reusable] [--preapproved] [--expires <duration>] [--tags <tags>] [--user <name>] | key list | key revoke "
+               "<id> | member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive "
+               "<seconds>] [--tags <tags>] [--user <name>] | member list | member remove <name> | peers | mesh join "
+               "<coordination address> [--name <runtime>] [--hostname <name>] [--hub <host:port>] [--key <pre-auth key>]";
     if (verb == "verb")         return "verb <name> <verb> [arguments]";
     if (verb == "cluster")
         return "cluster [ls|ps|group <name>|stats|watch|show <daemon>|raft-status|placement|"
