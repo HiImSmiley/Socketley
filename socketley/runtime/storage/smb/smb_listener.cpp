@@ -149,6 +149,8 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         filetime_now);
     if (m_offload)
         c->smb->set_offload(m_offload);
+    if (m_check_offload)
+        c->smb->set_check_offload(m_check_offload);
     c->smb->set_work_gate({[this]() { return m_work >= m_store.request_budget() || m_store.congested(); },
                            [this](int by) { work_changed(by); },
                            [this](std::function<void()> fn) { when_open(std::move(fn)); }});

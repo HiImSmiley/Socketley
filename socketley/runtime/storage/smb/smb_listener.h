@@ -29,6 +29,8 @@ public:
     void set_on_accept(std::function<void()> fn) { m_on_accept = std::move(fn); }
     // Where each connection's large answers are signed or sealed (connection::set_offload).
     void set_offload(connection::offload_fn fn) { m_offload = std::move(fn); }
+    // Where each connection's large frames are opened or checked (connection::set_check_offload).
+    void set_check_offload(connection::offload_fn fn) { m_check_offload = std::move(fn); }
     void on_loop_turn() { m_server.on_loop_turn(); }
     // A connection silent for longer than `idle_secs` closed; Windows sends an ECHO well inside two minutes.
     void sweep(int64_t now, int64_t idle_secs);
@@ -57,6 +59,7 @@ private:
     server_config     m_cfg;
     std::function<void()> m_on_accept;
     connection::offload_fn m_offload;
+    connection::offload_fn m_check_offload;
     http::conn_server m_server;
     // Work under way on every connection against the store's request_budget(), and the connections that wait for room.
     size_t            m_work{0};

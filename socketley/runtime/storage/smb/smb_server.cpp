@@ -318,6 +318,114 @@ void connection::take(std::string frame, size_t off)
     auto w = std::make_shared<work>();
     w->buf = std::make_shared<std::string>(std::move(frame));
     w->frame = std::string_view(*w->buf).substr(std::min(off, w->buf->size()));
+    auto a = std::make_shared<arrival>();
+    a->w = std::move(w);
+    m_arrivals.push_back(a);
+    // A large frame's AES (a WRITE's MiB opened or its signature checked) runs on the hash pool where the process has
+    // cores beside its loops, so a shard serving SMB writes still answers its other clients (an S3 PUT waited 4 ms).
+    a->ready = !check_off_loop(a);
+    take_arrived();
+}
+
+bool connection::check_off_loop(const std::shared_ptr<arrival>& a)
+{
+    work& w = *a->w;
+    if (!m_check_offload || w.frame.size() < offload_min)
+        return false;
+    uint64_t sid = 0;
+    auto job = std::make_shared<crypt_job>();
+    if (transform_session(w.frame, sid))
+    {
+        const auto s = m_sessions.find(sid);
+        if (s == m_sessions.end() || !s->second.valid)
+            return false;
+        job->seal = true;
+        job->cipher = m_cipher ? m_cipher : cipher_aes128_ccm;
+        job->key = s->second.keys.decrypt;
+    }
+    else
+    {
+        // Each message's session as next() takes it (a related one its predecessor's), and its signing key now.
+        std::vector<std::string_view> parts;
+        if (!split_compound(w.frame, parts) || parts.empty())
+            return false;
+        w.sig.assign(parts.size(), -1);
+        w.sig_key.assign(parts.size(), {});
+        uint64_t last = 0;
+        bool any = false;
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            header h;
+            if (!parse_header(parts[i], h))
+                break;
+            if ((h.flags & flag_related) && (!h.session_id || h.session_id == ~uint64_t{0}))
+                h.session_id = last;
+            last = h.session_id;
+            const auto s = m_sessions.find(h.session_id);
+            if (s == m_sessions.end() || !s->second.valid || s->second.guest || s->second.keys.signing.empty())
+                continue;
+            w.sig_key[i] = s->second.keys.signing;
+            any = true;
+        }
+        if (!any)
+        {
+            w.sig.clear();
+            w.sig_key.clear();
+            return false;
+        }
+    }
+    const uint16_t dialect = m_dialect, signing = m_signing;
+    auto alive = m_alive;
+    auto wp = a->w;
+    auto opened = std::make_shared<bool>(false);
+    m_check_offload([job, wp, opened, dialect, signing]()
+    {
+        work& x = *wp;
+        if (job->seal)
+        {
+            char* at = x.buf->data() + (x.frame.data() - x.buf->data());
+            *opened = open_in_place(job->cipher, job->key, at, x.frame.size());
+            return;
+        }
+        std::vector<std::string_view> parts;
+        if (!split_compound(x.frame, parts))
+            return;
+        for (size_t i = 0; i < parts.size() && i < x.sig.size(); ++i)
+            if (!x.sig_key[i].empty())
+                x.sig[i] = signature_holds(dialect, signing, x.sig_key[i], parts[i]) ? 1 : 0;
+    }, [this, alive, a, job, opened]()
+    {
+        if (!*alive)
+            return;
+        a->ready = true;
+        a->opened = job->seal;
+        a->bad = job->seal && !*opened;
+        take_arrived();
+        // What waited for the frames under way to drop below the bound may read again.
+        if (!busy() && m_idle)
+            m_idle();
+    });
+    return true;
+}
+
+void connection::take_arrived()
+{
+    while (!m_arrivals.empty() && m_arrivals.front()->ready && !m_ended)
+    {
+        const auto a = std::move(m_arrivals.front());
+        m_arrivals.pop_front();
+        if (a->bad)
+        {
+            // A frame that cannot be opened cannot be answered; the connection is over.
+            deliver({});
+            return;
+        }
+        proceed(a->w, a->opened);
+    }
+}
+
+void connection::proceed(const std::shared_ptr<work>& w, bool opened)
+{
     // A sealed frame is opened with the key of the session it names, where it lies, and its answer is sealed for it.
     uint64_t sid = 0;
     if (transform_session(w->frame, sid))
@@ -325,7 +433,7 @@ void connection::take(std::string frame, size_t off)
         const auto s = m_sessions.find(sid);
         char* at = w->buf->data() + (w->frame.data() - w->buf->data());
         if (s == m_sessions.end() || !s->second.valid ||
-            !open_in_place(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.decrypt, at, w->frame.size()))
+            (!opened && !open_in_place(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.decrypt, at, w->frame.size())))
         {
             // A frame that cannot be opened cannot be answered; the connection is over.
             deliver({});
@@ -920,7 +1028,10 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         r(status::access_denied, {});
         return;
     }
-    if (!w->sealed && !se.guest && !signature_holds(m_dialect, m_signing, se.keys.signing, msg))
+    // Checked off the loop with the key the session still has, or here.
+    const bool checked = w->at < w->sig.size() && w->sig[w->at] >= 0 && w->sig_key[w->at] == se.keys.signing;
+    if (!w->sealed && !se.guest &&
+        !(checked ? w->sig[w->at] == 1 : signature_holds(m_dialect, m_signing, se.keys.signing, msg)))
     {
         r(status::access_denied, {});
         return;

@@ -59,11 +59,14 @@ public:
     void take(std::string frame, size_t off = 0);
     // Whether it takes no more frames for now: as many as it answers at once are under way, or one that waits for
     // them all is.
-    bool busy() const { return m_barrier || m_inflight >= max_inflight; }
+    bool busy() const { return m_barrier || m_inflight >= max_inflight || m_arrivals.size() >= max_inflight; }
     static constexpr size_t max_inflight = 64;
     // Where a large answer's signing or sealing runs, `done` back on the loop; unset, it runs in line.
     using offload_fn = std::function<void(std::function<void()> work, std::function<void()> done)>;
     void set_offload(offload_fn fn) { m_offload = std::move(fn); }
+    // Where a large frame that came in is opened or has its signatures checked, when the process has cores beside its
+    // shards' loops; unset, it is done in line, as take() reads it.
+    void set_check_offload(offload_fn fn) { m_check_offload = std::move(fn); }
     static constexpr size_t offload_min = 256 * 1024;
     // The bound on work its listener's connections may have under way against the store: whether new work must wait,
     // told +1 as a command that starts work is dispatched and -1 as it is answered, and where to ask to be told when
@@ -224,7 +227,28 @@ private:
         bool barrier{false};
         // Its answer, signed or sealed off the loop and framed, waiting to be sent.
         std::shared_ptr<std::string> offloaded;
+        // Its messages' signatures, checked off the loop with the key each one's session had as it came: 1 holds,
+        // 0 does not, -1 not checked there; the key beside it, which the check stands for only while it is unchanged.
+        std::vector<int8_t> sig;
+        std::vector<std::string> sig_key;
     };
+    // A frame as it came, checked off the loop when it is large, and taken in the order frames came once its check
+    // is back.
+    struct arrival
+    {
+        std::shared_ptr<work> w;
+        bool ready{false};
+        // Opened off the loop (a sealed frame), or found not to open.
+        bool opened{false};
+        bool bad{false};
+    };
+    std::deque<std::shared_ptr<arrival>> m_arrivals;
+    offload_fn m_check_offload;
+    // A large frame's check sent to the offload, true; false when it is checked in line as it is taken.
+    bool check_off_loop(const std::shared_ptr<arrival>& a);
+    // The frames whose checks are back, in the order they came.
+    void take_arrived();
+    void proceed(const std::shared_ptr<work>& w, bool opened);
     // One answer's signing or sealing, taken off the connection: what it needs of the session, copied on the loop.
     struct crypt_job
     {

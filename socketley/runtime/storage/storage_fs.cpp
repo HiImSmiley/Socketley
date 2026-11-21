@@ -2645,10 +2645,20 @@ bool storage_run::fs_start(std::string& err)
     m_smb->set_on_accept([this] { arm_sweep(); });
     // A large answer's AES runs on the hash pool's threads, so a shard's reads are not one core's AES.
     if (m_hash.enabled())
+    {
         m_smb->set_offload([this](std::function<void()> work, std::function<void()> done)
         {
             m_hash.submit(m_hash.next_lane(), std::move(work), std::move(done));
         });
+        // A frame that came in is checked there only with cores to spare beside the shards' loops: where every core
+        // runs a loop, the pool's threads take them from the loops and the handoffs cost more than they free (signed
+        // writes, 4 shards on 4 cores: 1,850 -> 1,319 MB/s).
+        if (event_loop::helper_cpu_count() > m_store.shards())
+            m_smb->set_check_offload([this](std::function<void()> work, std::function<void()> done)
+            {
+                m_hash.submit(m_hash.next_lane(), std::move(work), std::move(done));
+            });
+    }
     std::string why;
     const std::string host = m_owner.smb_host();
     if (!m_smb->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
