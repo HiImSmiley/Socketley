@@ -196,12 +196,13 @@ private:
     counters m_c;
     bool m_stopped{false};
 
+    // A region of this shard's own, made only when the daemon handed it no shared one.
     int m_cache_fd{-1};
     void* m_cache_base{nullptr};
     size_t m_cache_len{0};
     cache m_cache;
     std::unique_ptr<resolver> m_resolver;
-    // cache-<shard>.snap: read at start, written at stop on a thread joined before the role goes.
+    // cache.snap, shard 0's alone: read at start, written at stop on a thread joined before the role goes.
     std::string m_snap_path;
     std::thread m_snap_writer;
     // tls:// and https:// forwarders, a connection to each kept; quic:// and h3:// ones on QUIC's client role.

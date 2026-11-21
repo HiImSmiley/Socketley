@@ -60,7 +60,7 @@ before=$(ttl_of "$(q www.example.lab A +noall +answer)")
 # ── kept ────────────────────────────────────────────────────────────────────
 "$BIN" stop rs >/dev/null 2>&1
 snap=""
-for _ in $(seq 1 50); do snap=$(find "$HOME" -path '*rs.resolver/*' -name 'cache-0.snap' 2>/dev/null | head -1); [ -n "$snap" ] && break; sleep 0.1; done
+for _ in $(seq 1 50); do snap=$(find "$HOME" -path '*rs.resolver/*' -name 'cache.snap' 2>/dev/null | head -1); [ -n "$snap" ] && break; sleep 0.1; done
 expect "stopped, it writes its cache to a file" "$([ -s "$snap" ] && echo yes)" yes
 expect "of this user's alone" "$(stat -c %a "$snap" 2>/dev/null)" 600
 # Every authority gone, so an answer can only come from what was kept.

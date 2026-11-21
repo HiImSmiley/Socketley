@@ -1,6 +1,7 @@
 #pragma once
-// The resolver's cache, one region of memory every shard maps (a memfd the daemon makes before it forks them), read
-// without a lock and written without waiting.
+// The resolver's cache, one region of memory every shard maps (a memfd the daemon makes before it forks them and keeps
+// while the runtime runs, the whole of --maxmemory), read without a lock and written without waiting. A shard the
+// daemon handed no region makes one of its own share. Shard 0 alone writes it to cache.snap and reads it back.
 //
 //   header   magic, version, sizes, the hash key, the ring's head, counters, the bucket each shard is writing
 //   buckets  2^k of 128 bytes: a seqlock word and seven slots { tag, expiry, position in the ring }
@@ -120,6 +121,9 @@ public:
     // meanwhile left out: how many were kept, or -1 when `data` is not one (another version, cut short, a checksum
     // that does not hold).
     long restore(std::string_view data, uint32_t now_s, int64_t wall_s);
+    // True for the first caller in the region's life alone, which restores a snapshot into it: a shard 0 restarted
+    // while the others ran finds the region already holding what they cached since, and reads nothing on top.
+    bool claim_restore();
 
     // Every entry forgotten, or every entry for one name (each of its types).
     void flush_all();

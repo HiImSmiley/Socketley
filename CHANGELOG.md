@@ -346,6 +346,12 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   whoever the account was secured against signs in no more, and `enable` brings
   none back.
 
+- A resolver with `--shards` keeps one cache for all its shards, `--maxmemory`
+  in size: each shard kept a cache of its own share, so a name was resolved
+  once per shard and the hit ratio fell with every shard added. A shard that is
+  restarted comes back to the cache the others kept, and the snapshot is one
+  file, `cache.snap` (a `cache-0.snap` is read once in its place).
+
 - **SMB sessions are signed, and sealed only when asked**: a 3.1.1 session of a
   client that could seal was always sealed, which costs a pass of AES over every
   byte read and written. Now, as Windows Server and Samba do, a session is

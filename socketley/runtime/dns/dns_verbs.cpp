@@ -1,7 +1,8 @@
 // The verbs of a resolving dns runtime, `socketley <name> <verb> ...`: what it would answer a client and why, its cache
 // emptied, the names asked most, its lists, its query log, and its policy file edited a line at a time.
 //
-// Every shard is asked (worker_proto::verb_call): a cache is flushed and its tops counted on each, while what lives in
+// Every shard is asked (worker_proto::verb_call): each flushes the cache it reads, the one they share or, under a daemon
+// that handed none, its own, and its tops are counted on each, while what lives in
 // files of the resolver's directory -- the logs of every shard, the policy, the lists -- is shard 0's to read or edit,
 // and the other shards say nothing. A file is read and written on a thread, never on the loop.
 #include "dns_resolve.h"

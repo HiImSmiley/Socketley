@@ -629,6 +629,17 @@ public:
     // unsharded runtime and every runtime in the daemon.
     shard_clients::client_table& shard_clients_table() { return m_shard_clients; }
 
+    // ── One region of memory every shard of this runtime maps ──
+    // Its size in bytes, 0 for none, asked of the daemon's placeholder before the first shard is forked; the daemon
+    // keeps the region while the runtime runs, so a shard that crashed and restarted finds what the others left there.
+    virtual size_t shared_region_size() const { return 0; }
+    // The memfd name it goes by, which a worker checks before it takes the descriptor it was handed.
+    virtual const char* shared_region_name() const { return "socketley-runtime-region"; }
+    // The region's `len` zeroed bytes at `base` made ready for every shard, once, in the daemon; false when they cannot be.
+    virtual bool format_shared_region(void* /*base*/, size_t /*len*/) const { return false; }
+    // The region mapped in a worker, owned by the runtime from then when it says true, unmapped by the caller otherwise.
+    virtual bool adopt_shared_region(void* /*base*/, size_t /*len*/) { return false; }
+
     // A message for a connection this process does not own, set only in a
     // worker, answering nothing because the in-process path answers "queued"
     // rather than "delivered".

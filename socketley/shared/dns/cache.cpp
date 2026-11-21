@@ -38,7 +38,8 @@ struct alignas(4096) cache::header
     uint64_t total_len;
     uint64_t arena_len;
     uint32_t bucket_bits;
-    uint32_t reserved0;
+    // Set by the first shard 0 to read a snapshot into this region, so one restarted later reads none on top.
+    std::atomic<uint32_t> restore_claimed;
     uint64_t sip_k0, sip_k1;
     // Raised by a flush of everything: an entry written under another generation is gone.
     alignas(64) std::atomic<uint32_t> generation;
@@ -176,6 +177,12 @@ bool cache::attach(void* base, size_t len, uint32_t shard)
             v.store(now + 1, std::memory_order_release);
     }
     return true;
+}
+
+bool cache::claim_restore()
+{
+    uint32_t none = 0;
+    return m_h && m_h->restore_claimed.compare_exchange_strong(none, 1, std::memory_order_acq_rel);
 }
 
 const cache::counters* cache::counted() const

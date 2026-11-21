@@ -7,6 +7,7 @@
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/crypto/tls_context.h"
+#include "../../shared/dns/cache.h"
 #include "../../shared/dns/wire.h"
 #include "dns_zone.h"
 
@@ -2154,6 +2155,24 @@ using socketley::dns::dns_run;
 dns_instance::dns_instance(std::string_view name) : runtime_instance(runtime_dns, name) {}
 
 dns_instance::~dns_instance() = default;
+
+size_t dns_instance::shared_region_size() const
+{
+    return resolves() ? socketley::dns::cache::region_size(std::max<size_t>(m_max_memory, 1u << 20)) : 0;
+}
+
+bool dns_instance::format_shared_region(void* base, size_t len) const
+{
+    return socketley::dns::cache::format(base, len);
+}
+
+bool dns_instance::adopt_shared_region(void* base, size_t len)
+{
+    if (!resolves() || m_shared_cache.base())
+        return false;
+    m_shared_cache = memfd_region::mapping(base, len);
+    return true;
+}
 
 std::string dns_dnssec_dir(std::string_view runtime_name)
 {

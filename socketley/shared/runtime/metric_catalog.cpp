@@ -391,7 +391,7 @@ constexpr field dns_fields[] = {
     member("cache_misses", dns_cache_lookups, "result", "miss"),
     member("cache_stale", dns_cache_lookups, "result", "stale"),
     member("cache_prefetch", dns_cache_lookups, "result", "prefetch"),
-    gauge("cache_bytes", "socketley_dns_cache_bytes", "Bytes of answers a resolver's cache holds."),
+    gauge("cache_bytes", "socketley_dns_cache_bytes", "Bytes of answers a resolver's cache holds.", merge::max),
     counter("blocked", "socketley_dns_blocked_total", "Questions a resolver's lists, script or policy blocked."),
     counter("rate_limited", "socketley_dns_rate_limited_total", "Questions past a client's --rate-limit."),
     counter("resolver_servfail", "socketley_dns_resolver_servfail_total", "Questions a resolver answered SERVFAIL."),

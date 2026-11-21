@@ -16,6 +16,7 @@
 
 #include "../shared/loop/event_loop_definitions.h"
 #include "../shared/runtime/runtime_instance.h"
+#include "../shared/ipc/memfd_region.h"
 #include "../shared/ipc/shard_clients.h"
 #include "../shared/ipc/route_relay.h"
 #include "../shared/http/notifier.h"
@@ -404,6 +405,11 @@ private:
     // counters are touched every loop turn and the list only when a connection
     // arrives or leaves.
     std::unordered_map<std::string, shard_clients::client_table, string_hash, string_equal> m_shard_client_regions;
+
+    // The region a runtime's type asks for its shards to share (runtime_instance::shared_region_size(): a resolver's
+    // cache), for every shard count: made before the first fork and kept while the runtime runs, so a shard that
+    // crashed and restarted maps what the others still have, and dropped when it stops.
+    std::unordered_map<std::string, memfd_region::held, string_hash, string_equal> m_shared_regions;
 
     // What every shard of one runtime last reported, added up and written into
     // its placeholder, because a shard is not a runtime and the last frame to

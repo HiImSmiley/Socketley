@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <utility>
 
 namespace memfd_region
 {
@@ -45,6 +46,13 @@ inline bool has_size(int fd, size_t len)
     return fd >= 0 && ::fstat(fd, &st) == 0 && st.st_size == static_cast<off_t>(len);
 }
 
+// How many bytes `fd` holds, 0 when that cannot be read.
+inline size_t size_of(int fd)
+{
+    struct stat st{};
+    return fd >= 0 && ::fstat(fd, &st) == 0 && st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0;
+}
+
 // Whether `fd` is a memfd named `name` of `len` bytes: memfd's name in /proc/self/fd is the test, because "is this
 // descriptor open" is the wrong one and a guess would take a descriptor somebody else owns.
 inline bool is_named(int fd, const char* name, size_t len)
@@ -72,6 +80,99 @@ inline void* map(int fd, size_t len)
     void* p = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     return p == MAP_FAILED ? nullptr : p;
 }
+
+// A region's descriptor, held and closed when this goes, with nothing of it mapped: how the daemon keeps a region for
+// every child of a runtime, so a replacement maps what the others already have.
+class held
+{
+public:
+    held() = default;
+    ~held() { reset(); }
+    held(const held&) = delete;
+    held& operator=(const held&) = delete;
+    held(held&& o) noexcept : m_fd(std::exchange(o.m_fd, -1)), m_len(std::exchange(o.m_len, 0)) {}
+    held& operator=(held&& o) noexcept
+    {
+        if (this != &o)
+        {
+            reset();
+            m_fd = std::exchange(o.m_fd, -1);
+            m_len = std::exchange(o.m_len, 0);
+        }
+        return *this;
+    }
+
+    // A new region of `len` zeroed bytes named `name`, given mapped to `fill` and unmapped after; false, with nothing
+    // held, when it cannot be made or `fill` says no.
+    template <class Fill>
+    bool make(const char* name, size_t len, Fill&& fill)
+    {
+        reset();
+        int fd = -1;
+        void* base = nullptr;
+        if (!create(name, len, fd, base))
+            return false;
+        const bool filled = fill(base, len);
+        ::munmap(base, len);
+        if (!filled)
+        {
+            ::close(fd);
+            return false;
+        }
+        m_fd = fd;
+        m_len = len;
+        return true;
+    }
+
+    void reset()
+    {
+        if (m_fd >= 0)
+            ::close(m_fd);
+        m_fd = -1;
+        m_len = 0;
+    }
+
+    int fd() const { return m_fd; }
+    size_t size() const { return m_len; }
+
+private:
+    int m_fd{-1};
+    size_t m_len{0};
+};
+
+// A region mapped in this process, unmapped when this goes.
+class mapping
+{
+public:
+    mapping() = default;
+    mapping(void* base, size_t len) : m_base(base), m_len(len) {}
+    ~mapping()
+    {
+        if (m_base)
+            ::munmap(m_base, m_len);
+    }
+    mapping(const mapping&) = delete;
+    mapping& operator=(const mapping&) = delete;
+    mapping(mapping&& o) noexcept : m_base(std::exchange(o.m_base, nullptr)), m_len(std::exchange(o.m_len, 0)) {}
+    mapping& operator=(mapping&& o) noexcept
+    {
+        if (this != &o)
+        {
+            if (m_base)
+                ::munmap(m_base, m_len);
+            m_base = std::exchange(o.m_base, nullptr);
+            m_len = std::exchange(o.m_len, 0);
+        }
+        return *this;
+    }
+
+    void* base() const { return m_base; }
+    size_t size() const { return m_len; }
+
+private:
+    void* m_base{nullptr};
+    size_t m_len{0};
+};
 
 // ── Seqlock: one writer per version word, any number of readers in any process ──
 

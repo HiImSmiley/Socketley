@@ -34,6 +34,7 @@
 #include "../../shared/util/heap_trim.h"
 #include "../../shared/util/image_trim.h"
 #include "../../shared/ipc/exit_bound.h"
+#include "../../shared/ipc/memfd_region.h"
 #include "../../shared/lua/lua_context.h"
 #include "../../shared/runtime/runtime_config_apply.h"
 #include "../../shared/ipc/route_relay.h"
@@ -105,6 +106,9 @@ void note_inherited_mesh()
 // whole mesh block so no shard count can reach it, agreeing with
 // proxy_supervisor's child_deadline_fd.
 constexpr int worker_deadline_fd = worker_mesh_base + static_cast<int>(max_shards);
+
+// The region every shard of this runtime maps, agreeing with proxy_supervisor's child_shared_fd.
+constexpr int worker_shared_fd = worker_deadline_fd + 1;
 
 constexpr auto stats_interval =
     std::chrono::milliseconds(worker_proto::stats_interval_ms);
@@ -1016,6 +1020,24 @@ private:
                                                  m_rt->get_shard_index()))
                 LOG_WARN("proxy worker: the shared shard table could not be "
                          "mapped; this shard will answer only for itself");
+        }
+
+        // The region its type asks its shards to share, taken only when the descriptor is the memfd of that name, whose
+        // own size is the region's: the daemon made it from the config at the first start, an edit since may differ.
+        if (m_rt->shared_region_size() > 0)
+        {
+            const size_t len = memfd_region::size_of(worker_shared_fd);
+            if (len > 0 && memfd_region::is_named(worker_shared_fd, m_rt->shared_region_name(), len))
+            {
+                void* base = memfd_region::map(worker_shared_fd, len);
+                if (!base || !m_rt->adopt_shared_region(base, len))
+                {
+                    if (base)
+                        ::munmap(base, len);
+                    LOG_WARN("proxy worker: the region the shards share could not be mapped; this shard keeps its own");
+                }
+                ::close(worker_shared_fd);
+            }
         }
 
         // And the client list, adopted here with the same guard, because a top

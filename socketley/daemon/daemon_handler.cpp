@@ -8849,6 +8849,7 @@ void daemon_handler::reconcile_proxy_workers()
             }
             m_shard_regions.erase(it->first);
             m_shard_client_regions.erase(it->first);
+            m_shared_regions.erase(it->first);
             it = m_proxy_workers.erase(it);
             continue;
         }
@@ -9030,6 +9031,23 @@ void daemon_handler::reconcile_proxy_workers()
             clients_fd = creg.fd();
         }
 
+        // And the region its type asks its shards to share, one process or many, remade only when it is not there or
+        // the size the type now asks for differs and no shard still holds it (a supervisor keeps the number to place it
+        // in a replacement); not fatal either, since each shard then keeps one of its own.
+        int shared_fd = -1;
+        if (const size_t want_len = inst->shared_region_size(); want_len == 0)
+            m_shared_regions.erase(name);
+        else
+        {
+            auto& held = m_shared_regions[name];
+            if (held.fd() < 0 || (shards.empty() && held.size() != want_len))
+                if (!held.make(inst->shared_region_name(), want_len,
+                               [inst](void* base, size_t len) { return inst->format_shared_region(base, len); }))
+                    LOG_WARN(("could not make the region the shards of " + name + " share (" +
+                              std::to_string(want_len >> 20) + " MiB); each will keep one of its own").c_str());
+            shared_fd = held.fd();
+        }
+
         // ── The shard mesh ─────────────────────────────────────────────────
         // N(N-1)/2 socketpairs made here, the only moment both ends can reach
         // both processes, and only for a set being forked whole -- a runtime
@@ -9086,7 +9104,7 @@ void daemon_handler::reconcile_proxy_workers()
 
         // Which of N this child is, where the position in this vector is the
         // index, so no counter has to be kept beside it.
-        sup->set_shard(static_cast<uint32_t>(shards.size()), shard_fd, clients_fd);
+        sup->set_shard(static_cast<uint32_t>(shards.size()), shard_fd, clients_fd, shared_fd);
 
         // Its row of the mesh, which spawn() places and then forgets.
         if (!mesh.empty())
@@ -9229,6 +9247,7 @@ void daemon_handler::reconcile_proxy_workers()
             }
             m_shard_regions.erase(name);
             m_shard_client_regions.erase(name);
+            m_shared_regions.erase(name);
         }
     }
 

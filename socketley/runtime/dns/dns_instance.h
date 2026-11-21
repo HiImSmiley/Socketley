@@ -16,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../shared/ipc/memfd_region.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "shared/runtime/retired_runs.h"
 
@@ -183,6 +184,18 @@ public:
     void listen_addresses(std::vector<std::string>& out) const override;
     uint16_t effective_port() const override;
 
+    // A resolver's cache is one region every shard maps (shared/dns/cache.h), the whole of --maxmemory.
+    size_t shared_region_size() const override;
+    const char* shared_region_name() const override { return "socketley-dns-cache"; }
+    bool format_shared_region(void* base, size_t len) const override;
+    bool adopt_shared_region(void* base, size_t len) override;
+    // That region in a worker, null where the daemon handed none and each shard keeps a cache of its own.
+    void* shared_cache(size_t& len) const
+    {
+        len = m_shared_cache.size();
+        return m_shared_cache.base();
+    }
+
 private:
     std::string m_zones;
     std::string m_transfer;
@@ -206,6 +219,8 @@ private:
     uint16_t    m_doh_port{0};
     bool        m_doh_unix{false};
 
+    // Before the run, so it is unmapped after the run that reads it has gone.
+    memfd_region::mapping m_shared_cache;
     std::unique_ptr<socketley::dns::dns_run> m_run;
     // Runs the ring still owes completions to, freed once it owes them none.
     socketley::retired_runs<socketley::dns::dns_run> m_graveyard;

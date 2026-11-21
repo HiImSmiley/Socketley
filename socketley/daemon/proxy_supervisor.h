@@ -205,9 +205,10 @@ public:
     // `clients_fd` borrowed descriptors the daemon holds for as long as the
     // runtime exists, since a replacement shard must map what its siblings
     // already have.
-    void set_shard(uint32_t index, int region_fd, int clients_fd)
+    // `shared_fd` is the region every shard of the runtime maps, -1 for a runtime that has none, borrowed the same way.
+    void set_shard(uint32_t index, int region_fd, int clients_fd, int shared_fd = -1)
     { m_shard_index = index; m_shard_region_fd = region_fd;
-      m_shard_clients_fd = clients_fd; }
+      m_shard_clients_fd = clients_fd; m_shared_fd = shared_fd; }
     uint32_t shard_index() const { return m_shard_index; }
 
     // The shard mesh ends this child inherits, placed by the fork and closed by whoever made them: the daemon once
@@ -549,6 +550,7 @@ private:
     respawn_handler m_on_respawn;
     int          m_shard_region_fd{-1};
     int          m_shard_clients_fd{-1};
+    int          m_shared_fd{-1};
 
     // This child's callback as the daemon sees it, judged on every sweep: told
     // to stop past its limit, and killed for the death policy to replace once

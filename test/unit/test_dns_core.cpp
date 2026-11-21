@@ -562,6 +562,25 @@ TEST_CASE("cache: a region full of garbage is read as misses, never as a fault")
     CHECK(c.attach(r.base, r.len, 1));
 }
 
+TEST_CASE("cache: a snapshot is restored into a region once, never again by a shard 0 that restarted")
+{
+    region r(1 << 20);
+    CHECK_FALSE(cache().claim_restore());
+    cache first;
+    REQUIRE(first.attach(r.base, r.len, 0));
+    CHECK(first.claim_restore());
+    // The same index attached again is a restarted shard 0, which finds the region already claimed.
+    cache restarted;
+    REQUIRE(restarted.attach(r.base, r.len, 0));
+    CHECK_FALSE(restarted.claim_restore());
+    CHECK_FALSE(first.claim_restore());
+    // A region formatted anew is claimable again.
+    region fresh(1 << 20);
+    cache other;
+    REQUIRE(other.attach(fresh.base, fresh.len, 0));
+    CHECK(other.claim_restore());
+}
+
 namespace
 {
 

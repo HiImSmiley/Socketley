@@ -426,31 +426,66 @@ bool resolve_role::start(std::string& why)
     else
         o.anchors = root_anchors();
 
-    // This shard's own cache, a region the size --maxmemory gives each shard's share of.
+    // The cache every shard of this runtime shares, the region the daemon made of the whole --maxmemory; a worker
+    // the daemon handed none (an older daemon, a region that could not be made) keeps today's own share of it.
     const uint32_t shards = std::max<uint32_t>(m_owner.get_shards(), 1);
-    m_cache_len = cache::region_size(std::max<size_t>(m_owner.get_max_memory() / shards, 1u << 20));
-    if (!memfd_region::create("socketley-dns-cache", m_cache_len, m_cache_fd, m_cache_base) ||
-        !cache::format(m_cache_base, m_cache_len) || !m_cache.attach(m_cache_base, m_cache_len, 0))
+    const uint32_t me = m_owner.get_shard_index();
+    size_t shared_len = 0;
+    void* shared = m_owner.shared_cache(shared_len);
+    if (shared && !m_cache.attach(shared, shared_len, me))
+        LOG_WARN(("dns " + std::string(m_owner.get_name()) +
+                  ": the shared cache is not one this build can read; this shard keeps a cache of its own").c_str());
+    if (!m_cache.attached())
     {
-        why = "the resolver's cache of " + std::to_string(m_cache_len >> 20) + " MiB could not be made";
-        return false;
-    }
-    // What the last run kept, the time it was down taken off: a restart answers from the cache at once.
-    m_snap_path = (socketley_paths::resolve().state_dir / "dns" / (std::string(m_owner.get_name()) + ".resolver") /
-                   ("cache-" + std::to_string(m_owner.get_shard_index()) + ".snap"))
-                      .string();
-    if (std::string snap; socketley::read_file(m_snap_path, snap, socketley::read_options{true, size_t(1) << 31, true}) &&
-        !snap.empty())
-    {
-        const long kept = m_cache.restore(snap, cache::now(), wall::now_sec());
-        if (kept < 0)
-            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + m_snap_path +
-                      " is not a cache snapshot of this build, or was cut short; the cache starts empty").c_str());
-        else
+        m_cache_len = cache::region_size(std::max<size_t>(m_owner.get_max_memory() / shards, 1u << 20));
+        if (!memfd_region::create("socketley-dns-cache", m_cache_len, m_cache_fd, m_cache_base) ||
+            !cache::format(m_cache_base, m_cache_len) || !m_cache.attach(m_cache_base, m_cache_len, me))
         {
-            m_c.snapshot_loaded = static_cast<uint64_t>(kept);
-            LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(kept) +
-                      " answers brought back from the cache's snapshot").c_str());
+            why = "the resolver's cache of " + std::to_string(m_cache_len >> 20) + " MiB could not be made";
+            return false;
+        }
+    }
+    // What the last run kept, the time it was down taken off: a restart answers from the cache at once. Shard 0's
+    // alone to read and write, into a region nothing was restored into yet, so a restarted shard 0 adds no copies.
+    const std::filesystem::path dir =
+        socketley_paths::resolve().state_dir / "dns" / (std::string(m_owner.get_name()) + ".resolver");
+    if (me == 0)
+    {
+        m_snap_path = (dir / "cache.snap").string();
+        std::string snap, from = m_snap_path;
+        const socketley::read_options big{true, size_t(1) << 31, true};
+        const bool claimed = m_cache.claim_restore();
+        // A build that kept a snapshot a shard (cache-<shard>.snap) left shard 0's, read once in place of cache.snap.
+        if (claimed && (!socketley::read_file(from, snap, big) || snap.empty()))
+        {
+            from = (dir / "cache-0.snap").string();
+            if (!socketley::read_file(from, snap, big))
+                snap.clear();
+        }
+        if (claimed && !snap.empty())
+        {
+            const long kept = m_cache.restore(snap, cache::now(), wall::now_sec());
+            if (kept < 0)
+                LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + from +
+                          " is not a cache snapshot of this build, or was cut short; the cache starts empty").c_str());
+            else
+            {
+                m_c.snapshot_loaded = static_cast<uint64_t>(kept);
+                LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(kept) +
+                          " answers brought back from the cache's snapshot").c_str());
+            }
+        }
+        // Every cache-<shard>.snap is stale once there is one cache: read above, or of shards that no longer have one.
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        {
+            const std::string f = it->path().filename().string();
+            if (f.size() > 11 && f.starts_with("cache-") && f.ends_with(".snap") &&
+                std::all_of(f.begin() + 6, f.end() - 5, [](char c) { return c >= '0' && c <= '9'; }))
+            {
+                std::error_code gone;
+                std::filesystem::remove(it->path(), gone);
+            }
         }
     }
     m_resolver = std::make_unique<resolver>(*this, &m_cache, std::move(o));

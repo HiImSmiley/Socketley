@@ -16320,9 +16320,10 @@ answer carries Extended DNS Error 15 (Blocked) naming the list and its line,
 and lives 10 seconds.
 .TP
 .BI \-\-maxmemory " size"
-The resolver's cache (K, M, G). Default: 64M. With
+The resolver's cache (K, M, G), all of it. Default: 64M. With
 .BR \-\-shards ,
-each shard keeps its share. Read at start.
+the shards share the one cache of this size, so a name one shard resolved is
+answered from it by every other. Read at start.
 .TP
 .B \-\-logs
 Keeps a line for every question a resolving client asks, the default for a
@@ -16492,11 +16493,12 @@ answers, an answer up to a day past its TTL is given with TTL 30 and Extended
 DNS Error 3 (RFC 8767). An answer asked for twice in the last tenth of its life
 is asked again before it expires. When the runtime stops, the cache is written
 to
-.IR state\-dir /dns/ name .resolver/cache\- shard .snap,
+.IR state\-dir /dns/ name .resolver/cache.snap,
 readable by this user alone, and read back when it starts: a restart answers
 what it had at once, each TTL counted down by the time it was down, and what
 ran out meanwhile, stale time and all, is left out. A file that was cut short
-or changed is not read, and the cache starts empty. The names of RFC 6761 and its successors are
+or changed is not read, and the cache starts empty. A shard that dies and is
+started again comes back to the cache the other shards kept. The names of RFC 6761 and its successors are
 answered here and never asked about:
 .B localhost
 (127.0.0.1 and ::1), and
@@ -16619,7 +16621,8 @@ answered there and then.
 .PP
 And every runtime's script reaches a resolving dns runtime's verbs, as
 \fIdns\fB verb\fR runs them, on the shard of it that the request reaches (the
-policy is in force on every shard within a second; a flush is that shard's):
+policy is in force on every shard within a second, and a flush empties the cache
+every shard shares):
 .BR "socketley.dns.block(runtime, name [, {for=, group=, remove=}])" ,
 .BR "allow(...)" ,
 .BR "record(runtime, name, type, value [, {ttl=, clients=}])" ,
@@ -16941,7 +16944,8 @@ and
 .BR cache_misses ,
 .BR cache_stale ,
 .BR cache_prefetch ,
-.BR cache_bytes ,
+.B cache_bytes
+(of the cache the shards share, so the same in each),
 .B local_answers
 (names answered here),
 .BR blocked ,
