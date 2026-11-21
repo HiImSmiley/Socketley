@@ -9,6 +9,7 @@
 
 #include <cstring>
 #include <map>
+#include <utility>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -125,6 +126,8 @@ public:
             m_run.m_loop.close_fd(m_fd);
         if (m_under >= 0)
             m_run.m_loop.close_fd(m_under);
+        for (const int fd : m_close_after_reads)
+            m_run.m_loop.close_fd(fd);
         if (!m_dropped)
             m_run.m_store.drop_tmp(m_bucket, m_tmp);
         if (const auto it = m_run.m_live_stagings.find(m_bucket + '\0' + m_key);
@@ -134,7 +137,7 @@ public:
 
     uint64_t size() const override { return m_size; }
     // The key's object as it was committed, which a reader of the key reads from the object itself.
-    bool settled() const override { return m_consumed; }
+    bool settled() const override { return m_consumed && !m_landing; }
 
     void write(uint64_t off, std::string_view data, std::function<void(fs::fs_err)> cb) override
     {
@@ -544,7 +547,10 @@ private:
 
     void read_done()
     {
-        if (--m_reads_out == 0 && m_drained)
+        if (--m_reads_out == 0)
+            for (const int fd : std::exchange(m_close_after_reads, {}))
+                m_run.m_loop.close_fd(fd);
+        if (m_reads_out == 0 && m_drained)
         {
             auto d = std::move(m_drained);
             m_drained = nullptr;
@@ -569,6 +575,18 @@ private:
     }
 
     bool held() const { return m_committing || m_consumed || m_renewing; }
+
+    // A descriptor this staging reads through no more, closed once no read in flight may still use it: a read
+    // queued on it would fail, or read whatever file is given the number next.
+    void let_go(int fd)
+    {
+        if (fd < 0)
+            return;
+        if (m_reads_out == 0)
+            m_run.m_loop.close_fd(fd);
+        else
+            m_close_after_reads.push_back(fd);
+    }
 
     // The bytes [off, off + size) into the digests of the parts they fall in: a part's bytes are hashed in order from
     // its first, on a lane of its own, so one file's parts are hashed side by side; a piece that comes ahead of its
@@ -888,10 +906,14 @@ private:
                             m_dropped = true;
                             m_consumed = true;
                             m_dirty = false;
+                            // Until the owner has the object indexed, its bytes are read from here: a stat would
+                            // still name the version before.
+                            m_landing = true;
                             m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, give](put_result pr)
                             {
                                 if (!*m_alive)
                                     return;
+                                m_landing = false;
                                 if (pr.status == st::ok)
                                 {
                                     m_run.notify_put(m_bucket, m_key, pr.meta);
@@ -991,7 +1013,7 @@ private:
                     }
                     // The journal's name is the commit's from here, whatever its answer.
                     m_run.m_store.drop_tmp(m_bucket, {});
-                    m_run.m_loop.close_fd(m_under);
+                    let_go(m_under);
                     m_under = -1;
                     m_run.unpin(m_bucket + '\0' + m_key);
                     commit_request req;
@@ -1172,8 +1194,7 @@ private:
             }
             // The committed file is what the new one is read over, nothing of it copied; it is the object's, never
             // written again.
-            if (m_under >= 0)
-                m_run.m_loop.close_fd(m_under);
+            let_go(m_under);
             m_under = m_fd;
             m_under_off = m_hdr;
             m_under_size = m_size;
@@ -1301,7 +1322,7 @@ private:
                 then(fs::fs_err::io);
                 return;
             }
-            m_run.m_loop.close_fd(m_under);
+            let_go(m_under);
             m_under = -1;
             m_under_size = 0;
             m_written.clear();
@@ -1421,6 +1442,8 @@ private:
     // A commit in place under way; the file the object since, its name the store's; one made anew for writes after.
     bool         m_committing{false};
     bool         m_consumed{false};
+    // A commit sent to the key's owner and not yet answered.
+    bool         m_landing{false};
     bool         m_renewing{false};
     bool         m_dropped{false};
     bool         m_failing{false};
@@ -1458,6 +1481,7 @@ private:
     // The object's file is the owner's while a commit in place writes it: reads wait, those in flight counted.
     bool         m_lent{false};
     uint32_t     m_reads_out{0};
+    std::vector<int> m_close_after_reads;
     std::function<void()> m_drained;
     std::vector<std::function<void()>> m_reads_held;
     std::vector<std::function<void()>> m_held;
@@ -1512,8 +1536,7 @@ public:
         // A commit in place takes the key's file alone: the handle lets go of it, and reads through the staging.
         *m_unpin = [this]()
         {
-            if (m_fd >= 0)
-                m_run.m_loop.close_fd(m_fd);
+            let_go(m_fd);
             m_fd = -1;
         };
         m_run.m_unpin_sinks.emplace(m_bucket + '\0' + m_key, m_unpin);
@@ -1531,9 +1554,29 @@ public:
         m_run.m_flush_sinks.erase(m_id);
         if (m_fd >= 0)
             m_run.m_loop.close_fd(m_fd);
+        for (const int fd : m_close_after_reads)
+            m_run.m_loop.close_fd(fd);
         bytes::writer w;
         w.u64(m_id);
         m_run.handle_op("G" + w.take(), [](fs::fs_err) {});
+    }
+
+    // A pinned descriptor let go of (a newer version pinned, a commit in place taking the file), closed once no read of
+    // this handle may still use it: the loop's close cancels what is queued on it, which a client saw as ACCESS_DENIED.
+    void let_go(int fd)
+    {
+        if (fd < 0)
+            return;
+        if (m_reads_out == 0)
+            m_run.m_loop.close_fd(fd);
+        else
+            m_close_after_reads.push_back(fd);
+    }
+    void read_finished()
+    {
+        if (--m_reads_out == 0)
+            for (const int fd : std::exchange(m_close_after_reads, {}))
+                m_run.m_loop.close_fd(fd);
     }
 
     // The object file as it was opened, when it is one the drive reads as it lies.
@@ -1546,8 +1589,7 @@ public:
                 m_run.m_loop.close_fd(o.fd);
             return;
         }
-        if (m_fd >= 0)
-            m_run.m_loop.close_fd(m_fd);
+        let_go(m_fd);
         m_fd   = o.fd;
         m_off  = o.data_off;
         m_meta = std::move(o.meta);
@@ -1706,16 +1748,21 @@ private:
         }
         const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(len, m_meta.size - off));
         auto alive = m_alive;
-        if (!m_run.m_io.pread(m_fd, dst, n, m_off + off, [alive, cb](int64_t r)
+        ++m_reads_out;
+        if (!m_run.m_io.pread(m_fd, dst, n, m_off + off, [this, alive, cb](int64_t r)
             {
                 if (!*alive)
                     return;
+                read_finished();
                 if (r < 0)
                     cb(fs::fs_err::io, 0);
                 else
                     cb(fs::fs_err::ok, static_cast<uint32_t>(r));
             }))
+        {
+            read_finished();
             cb(fs::fs_err::io, 0);
+        }
     }
 
     storage_run&          m_run;
@@ -1734,6 +1781,9 @@ private:
         std::make_shared<std::function<void(std::function<void()>)>>()};
     std::vector<fs::lease_break> m_early;
     int                   m_fd{-1};
+    // Reads of the pinned file in flight, and descriptors let go of that wait for them to end.
+    uint32_t              m_reads_out{0};
+    std::vector<int>      m_close_after_reads;
     size_t                m_off{0};
     object_meta           m_meta;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};

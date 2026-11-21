@@ -129,6 +129,8 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::not_locked:    return status::range_not_locked;
         case fs::fs_err::lease_elsewhere: return status::invalid_parameter;
         case fs::fs_err::too_large:     return status::file_too_large;
+        // An I/O that failed is the client's EIO, never a refusal it would read as a missing right.
+        case fs::fs_err::io:            return status::unexpected_io_error;
         default:                        return status::access_denied;
     }
 }

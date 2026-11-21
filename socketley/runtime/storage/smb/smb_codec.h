@@ -69,6 +69,7 @@ inline constexpr uint32_t file_is_a_directory     = 0xC00000BA;
 inline constexpr uint32_t not_supported           = 0xC00000BB;
 inline constexpr uint32_t pipe_disconnected       = 0xC00000B0;
 inline constexpr uint32_t invalid_oplock_protocol = 0xC00000E3;
+inline constexpr uint32_t unexpected_io_error     = 0xC00000E9;
 inline constexpr uint32_t network_name_deleted    = 0xC00000C9;
 inline constexpr uint32_t bad_network_name        = 0xC00000CC;
 inline constexpr uint32_t request_not_accepted    = 0xC00000D0;

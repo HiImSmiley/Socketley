@@ -17,6 +17,15 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   before it negotiates; only this machine, private networks and carrier or mesh
   addresses (100.64.0.0/10) are served.
 
+### Fixed
+
+- **An SMB file read while its writer's commit landed could come back wrong**: on a
+  runtime of several shards, a client that opened a file another connection had just
+  written could read zeros where the writer's bytes were, or be refused part-way
+  with ACCESS_DENIED. The reader now reads the writer's bytes until the commit is
+  indexed, a file it read through is closed only after its reads, and an I/O error
+  is reported as one (STATUS_UNEXPECTED_IO_ERROR), not as a missing right.
+
 ### Security
 
 - **A signed-in SMB client's state is bounded**: opens, trees, sessions, waiting
