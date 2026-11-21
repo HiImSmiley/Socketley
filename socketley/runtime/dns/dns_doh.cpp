@@ -13,6 +13,9 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
+
+#include <algorithm>
 
 namespace socketley::dns
 {
@@ -69,8 +72,24 @@ struct doh_server::conn : socketley::http::server_conn
     }
 };
 
+namespace
+{
+
+// The connections the DoH listener takes: as many as its client, the entrance, opens -- one a request under way, and
+// those it keeps pooled -- up to half the descriptors the process may open. A fixed 256 was passed by 128 HTTP/2
+// clients, and a connection past it was accepted and closed at once, which the entrance did not answer for.
+size_t doh_connections()
+{
+    rlimit nofile{};
+    if (::getrlimit(RLIMIT_NOFILE, &nofile) != 0 || nofile.rlim_cur == RLIM_INFINITY)
+        return 16384;
+    return std::max<size_t>(256, nofile.rlim_cur / 2);
+}
+
+}   // namespace
+
 doh_server::doh_server(dns_instance& owner, event_loop& loop, io_handler* handler, resolve_role& role)
-    : m_owner(owner), m_role(role), m_http(loop, handler, owner, *this, 256)
+    : m_owner(owner), m_role(role), m_http(loop, handler, owner, *this, doh_connections())
 {
 }
 

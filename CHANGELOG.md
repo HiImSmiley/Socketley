@@ -19,6 +19,11 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Fixed
 
+- A resolver's DoH listener takes as many connections as its entrance opens,
+  up to half the process's open-file limit: it took 256 and closed every one
+  past them at once, which 128 HTTP/2 clients reached, and DoH then answered
+  nobody.
+
 - **An SMB file read while its writer's commit landed could come back wrong**: on a
   runtime of several shards, a client that opened a file another connection had just
   written could read zeros where the writer's bytes were, or be refused part-way
