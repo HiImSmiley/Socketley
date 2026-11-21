@@ -64,42 +64,13 @@ bool string_member(const jvalue& o, std::string_view name, std::string& out)
     return true;
 }
 
+
 // ---- JWS ----
 
-enum class alg_family : uint8_t { rsa, pss, ec };
-
-struct alg_spec
-{
-    std::string_view name;
-    alg_family       family;
-    const char*      md;
-    // An EC algorithm's curve and the bytes of each of r and s.
-    std::string_view crv;
-    size_t           coord;
-};
-
-// The algorithms a token may be signed with: no "none", and no HMAC, whose key would be the public one.
-constexpr alg_spec algs[] = {
-    {"RS256", alg_family::rsa, "SHA256", {}, 0},
-    {"RS384", alg_family::rsa, "SHA384", {}, 0},
-    {"RS512", alg_family::rsa, "SHA512", {}, 0},
-    {"PS256", alg_family::pss, "SHA256", {}, 0},
-    {"ES256", alg_family::ec, "SHA256", "P-256", 32},
-    {"ES384", alg_family::ec, "SHA384", "P-384", 48},
-};
-
-const alg_spec* find_alg(std::string_view name)
-{
-    for (const alg_spec& a : algs)
-        if (a.name == name)
-            return &a;
-    return nullptr;
-}
-
-std::string_view kty_of(const alg_spec& a)
-{
-    return a.family == alg_family::ec ? "EC" : "RSA";
-}
+using jwt::alg_family;
+using jwt::alg_spec;
+using jwt::find_alg;
+using jwt::kty_of;
 
 // Whether key `k` may verify a signature by `a`.
 bool key_fits(const jwk& k, const alg_spec& a)
@@ -114,128 +85,11 @@ const unsigned char* bytes(std::string_view s)
     return reinterpret_cast<const unsigned char*>(s.data());
 }
 
-struct pkey_ctx_free
-{
-    void operator()(EVP_PKEY_CTX* c) const { EVP_PKEY_CTX_free(c); }
-};
-struct param_bld_free
-{
-    void operator()(OSSL_PARAM_BLD* b) const { OSSL_PARAM_BLD_free(b); }
-};
-struct params_free
-{
-    void operator()(OSSL_PARAM* p) const { OSSL_PARAM_free(p); }
-};
-struct bn_free
-{
-    void operator()(BIGNUM* b) const { BN_free(b); }
-};
 struct md_ctx_free
 {
     void operator()(EVP_MD_CTX* c) const { EVP_MD_CTX_free(c); }
 };
 
-// A public key of type `type` built from `params`, null when OpenSSL takes no such key or it fails its public check.
-EVP_PKEY* key_from(const char* type, OSSL_PARAM_BLD* bld)
-{
-    std::unique_ptr<OSSL_PARAM, params_free> params(OSSL_PARAM_BLD_to_param(bld));
-    std::unique_ptr<EVP_PKEY_CTX, pkey_ctx_free> ctx(EVP_PKEY_CTX_new_from_name(nullptr, type, nullptr));
-    EVP_PKEY* key = nullptr;
-    if (!params || !ctx || EVP_PKEY_fromdata_init(ctx.get()) != 1 ||
-        EVP_PKEY_fromdata(ctx.get(), &key, EVP_PKEY_PUBLIC_KEY, params.get()) != 1)
-        return nullptr;
-    std::unique_ptr<EVP_PKEY_CTX, pkey_ctx_free> check(EVP_PKEY_CTX_new_from_pkey(nullptr, key, nullptr));
-    if (!check || EVP_PKEY_public_check(check.get()) != 1)
-    {
-        EVP_PKEY_free(key);
-        return nullptr;
-    }
-    return key;
-}
-
-EVP_PKEY* rsa_key(std::string_view n, std::string_view e)
-{
-    std::unique_ptr<BIGNUM, bn_free> bn_n(BN_bin2bn(bytes(n), static_cast<int>(n.size()), nullptr));
-    std::unique_ptr<BIGNUM, bn_free> bn_e(BN_bin2bn(bytes(e), static_cast<int>(e.size()), nullptr));
-    std::unique_ptr<OSSL_PARAM_BLD, param_bld_free> bld(OSSL_PARAM_BLD_new());
-    if (!bn_n || !bn_e || !bld || OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_RSA_N, bn_n.get()) != 1 ||
-        OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_RSA_E, bn_e.get()) != 1)
-        return nullptr;
-    EVP_PKEY* key = key_from("RSA", bld.get());
-    // A key below 2048 bits is one RFC 7518 forbids for RS and PS.
-    if (key && EVP_PKEY_get_bits(key) < 2048)
-    {
-        EVP_PKEY_free(key);
-        return nullptr;
-    }
-    return key;
-}
-
-EVP_PKEY* ec_key(std::string_view crv, std::string_view x, std::string_view y)
-{
-    const char* group = crv == "P-256" ? "prime256v1" : "secp384r1";
-    // The uncompressed point, 0x04 and the two coordinates.
-    std::string point;
-    point.reserve(1 + x.size() + y.size());
-    point.push_back('\x04');
-    point.append(x);
-    point.append(y);
-    std::unique_ptr<OSSL_PARAM_BLD, param_bld_free> bld(OSSL_PARAM_BLD_new());
-    if (!bld || OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, group, 0) != 1 ||
-        OSSL_PARAM_BLD_push_octet_string(bld.get(), OSSL_PKEY_PARAM_PUB_KEY, point.data(), point.size()) != 1)
-        return nullptr;
-    return key_from("EC", bld.get());
-}
-
-// One member of a JWK Set as a key verified with here, false for one skipped.
-bool parse_jwk(const jvalue& v, jwk& out)
-{
-    std::string use, n, e, x, y;
-    if (v.k != jvalue::kind::object || !string_member(v, "kty", out.kty) || !string_member(v, "kid", out.kid) ||
-        !string_member(v, "alg", out.alg) || !string_member(v, "use", use) || (!use.empty() && use != "sig"))
-        return false;
-    // A key whose key_ops are given is used only for what they name.
-    if (const jvalue* ops = member(v, "key_ops"))
-    {
-        if (ops->k != jvalue::kind::array ||
-            std::none_of(ops->items.begin(), ops->items.end(),
-                         [](const jvalue& o) { return o.k == jvalue::kind::string && o.s == "verify"; }))
-            return false;
-    }
-    if (!out.alg.empty())
-    {
-        const alg_spec* a = find_alg(out.alg);
-        if (!a || kty_of(*a) != out.kty)
-            return false;
-    }
-    EVP_PKEY* key = nullptr;
-    if (out.kty == "RSA")
-    {
-        std::string raw_n, raw_e;
-        if (!string_member(v, "n", n) || !string_member(v, "e", e) || !base64url::decode(n, raw_n) ||
-            !base64url::decode(e, raw_e) || raw_n.empty() || raw_e.empty() || raw_e.size() > 8 ||
-            raw_n.size() > 2048)
-            return false;
-        key = rsa_key(raw_n, raw_e);
-    }
-    else if (out.kty == "EC")
-    {
-        if (!string_member(v, "crv", out.crv) || (out.crv != "P-256" && out.crv != "P-384"))
-            return false;
-        const size_t coord = out.crv == "P-256" ? 32 : 48;
-        std::string rx, ry;
-        if (!string_member(v, "x", x) || !string_member(v, "y", y) || !base64url::decode(x, rx) ||
-            !base64url::decode(y, ry) || rx.size() != coord || ry.size() != coord)
-            return false;
-        if (!out.alg.empty() && find_alg(out.alg)->crv != out.crv)
-            return false;
-        key = ec_key(out.crv, rx, ry);
-    }
-    if (!key)
-        return false;
-    out.key.reset(key);
-    return true;
-}
 
 // The key of `keys` that verifies a token by `a` naming `kid`, null when there is no one key it can be.
 const jwk* pick_key(const jwks_keys& keys, const alg_spec& a, const std::string* kid)
@@ -854,10 +708,6 @@ bool load_federation(const std::string& path, federation_config& out, std::strin
 
 // ---- OIDC ----
 
-void evp_pkey_free::operator()(EVP_PKEY* k) const
-{
-    EVP_PKEY_free(k);
-}
 
 
 bool jws_ecdsa_to_der(std::string_view raw, size_t coord, std::string& der)
@@ -887,38 +737,6 @@ bool jws_ecdsa_to_der(std::string_view raw, size_t coord, std::string& der)
     return !der.empty();
 }
 
-bool parse_jwks(std::string_view json, jwks_keys& out, std::string& why)
-{
-    out = jwks_keys{};
-    jvalue doc;
-    json_reader reader(json);
-    const jvalue* keys = nullptr;
-    if (!reader.document(doc) || !(keys = member(doc, "keys")) || keys->k != jvalue::kind::array)
-    {
-        why = "a JWK Set is a JSON object with a keys array";
-        return false;
-    }
-    if (keys->items.size() > 100)
-    {
-        why = "a JWK Set holds at most 100 keys";
-        return false;
-    }
-    for (const jvalue& v : keys->items)
-    {
-        jwk k;
-        if (parse_jwk(v, k))
-            out.keys.push_back(std::move(k));
-        else
-            ++out.skipped;
-    }
-    ERR_clear_error();
-    if (out.keys.empty())
-    {
-        why = "the JWK Set has no RSA key of 2048 bits or more and no EC P-256 or P-384 key to verify signatures with";
-        return false;
-    }
-    return true;
-}
 
 const jwks_keys* jwks_file::current(std::string& why)
 {

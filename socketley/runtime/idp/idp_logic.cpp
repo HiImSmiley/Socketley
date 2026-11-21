@@ -542,90 +542,6 @@ std::string sign_token(EVP_PKEY* key, std::string_view kid, std::string_view typ
 namespace
 {
 
-// A token's claims when its header names `want_alg`, `kid` and `typ`, `holds` takes its signature over the part
-// before it, it was issued by `issuer` and has not expired at `now`.
-template <class Holds>
-bool read_token(std::string_view want_alg, std::string_view kid, std::string_view typ, std::string_view issuer,
-                std::string_view token, int64_t now, Holds&& holds, claims& out, std::string& why)
-{
-    using socketley::json::json_reader;
-    using socketley::json::jvalue;
-    out.clear();
-    const size_t d1 = token.find('.');
-    const size_t d2 = d1 == std::string_view::npos ? d1 : token.find('.', d1 + 1);
-    if (d2 == std::string_view::npos || token.find('.', d2 + 1) != std::string_view::npos)
-    {
-        why = "not a signed token";
-        return false;
-    }
-    std::string header, payload, sig;
-    if (!base64url::decode(token.substr(0, d1), header) ||
-        !base64url::decode(token.substr(d1 + 1, d2 - d1 - 1), payload) ||
-        !base64url::decode(token.substr(d2 + 1), sig))
-    {
-        why = "not base64url";
-        return false;
-    }
-    jvalue h;
-    if (!json_reader(header).document(h))
-    {
-        why = "the header is not JSON";
-        return false;
-    }
-    std::string alg, hkid, htyp;
-    for (const auto& [k, v] : h.members)
-    {
-        if (v.k != jvalue::kind::string)
-            continue;
-        if (k == "alg") alg = v.s;
-        else if (k == "kid") hkid = v.s;
-        else if (k == "typ") htyp = v.s;
-    }
-    // The algorithm is this provider's and never the token's choice.
-    if (alg != want_alg || hkid != kid || htyp != typ)
-    {
-        why = "not one of this provider's " + std::string(typ) + " tokens";
-        return false;
-    }
-    if (!holds(token.substr(0, d2), sig))
-    {
-        why = "the signature does not hold";
-        return false;
-    }
-    jvalue p;
-    if (!json_reader(payload).document(p))
-    {
-        why = "the claims are not JSON";
-        return false;
-    }
-    for (const auto& [k, v] : p.members)
-        switch (v.k)
-        {
-            case jvalue::kind::string:
-            case jvalue::kind::number:  out[k] = v.s; break;
-            case jvalue::kind::boolean: out[k] = v.b ? "true" : "false"; break;
-            default: break;
-        }
-    const auto iss = out.find("iss");
-    if (iss == out.end() || iss->second != issuer)
-    {
-        why = "issued by someone else";
-        return false;
-    }
-    int64_t exp = 0;
-    const auto e = out.find("exp");
-    if (e == out.end() || std::from_chars(e->second.data(), e->second.data() + e->second.size(), exp).ec != std::errc{})
-    {
-        why = "it has no expiry";
-        return false;
-    }
-    if (exp <= now)
-    {
-        why = "it has expired";
-        return false;
-    }
-    return true;
-}
 
 // The MAC this thread made last and its key, kept since making one looks HMAC and SHA-256 up by name every time.
 struct mac_context
@@ -677,43 +593,6 @@ std::string hs256(std::string_view secret, std::string_view input)
 
 }   // namespace
 
-bool verify_token(EVP_PKEY* key, std::string_view kid, std::string_view typ, std::string_view issuer,
-                  std::string_view token, int64_t now, claims& out, std::string& why)
-{
-    return read_token("ES256", kid, typ, issuer, token, now,
-                      [key](std::string_view input, std::string_view sig) {
-                          return socketley::jws::es256_verify(key, input, sig);
-                      },
-                      out, why);
-}
-
-bool verified_tokens::verify(EVP_PKEY* key, std::string_view kid, std::string_view typ, std::string_view issuer,
-                             std::string_view token, int64_t now, claims& out, std::string& why)
-{
-    std::string context = std::string(kid) + "\n" + std::string(typ) + "\n" + std::string(issuer);
-    if (const auto it = m_seen.find(token); it != m_seen.end() && it->second.context == context)
-    {
-        if (it->second.expires > now)
-        {
-            out = it->second.c;
-            return true;
-        }
-        m_seen.erase(it);
-    }
-    if (!verify_token(key, kid, typ, issuer, token, now, out, why))
-        return false;
-    if (m_seen.size() >= 4096)
-    {
-        std::erase_if(m_seen, [now](const auto& kv) { return kv.second.expires <= now; });
-        if (m_seen.size() >= 4096)
-            m_seen.clear();
-    }
-    int64_t exp = 0;
-    const std::string& e = out.find("exp")->second;
-    std::from_chars(e.data(), e.data() + e.size(), exp);
-    m_seen.insert_or_assign(std::string(token), entry{std::move(context), out, exp});
-    return true;
-}
 
 std::string token_secret(EVP_PKEY* key)
 {
@@ -746,7 +625,7 @@ std::string sign_secret_token(std::string_view secret, std::string_view typ, std
 bool verify_secret_token(std::string_view secret, std::string_view typ, std::string_view issuer, std::string_view token,
                          int64_t now, claims& out, std::string& why)
 {
-    return read_token("HS256", "self", typ, issuer, token, now,
+    return socketley::jwt::read_token("HS256", "self", typ, issuer, token, now,
                       [secret](std::string_view input, std::string_view sig) {
                           const std::string want = hs256(secret, input);
                           return !want.empty() && crypto::secure_equal(sig, want);

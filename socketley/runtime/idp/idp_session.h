@@ -13,7 +13,7 @@
 #include "idp_logic.h"
 #include "../../shared/persist/file_stamp.h"
 
-namespace socketley::storage
+namespace socketley::jwt
 {
 struct jwks_keys;
 }
@@ -83,7 +83,7 @@ private:
     std::vector<std::string> m_audiences;
     // The clients a refused token was given to, each said once in the log.
     std::set<std::string> m_refused;
-    std::unique_ptr<socketley::storage::jwks_keys> m_keys;
+    std::unique_ptr<socketley::jwt::jwks_keys> m_keys;
     std::optional<socketley::file_stamp> m_stamp;
     int64_t m_checked{0};
     // Every account's standing; empty, so every session is refused, until the file has been read once.

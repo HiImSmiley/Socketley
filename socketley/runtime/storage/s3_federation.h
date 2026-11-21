@@ -12,6 +12,7 @@
 
 #include <openssl/types.h>
 
+#include "../../shared/crypto/jwt_verify.h"
 #include "../../shared/persist/file_stamp.h"
 
 namespace socketley::storage
@@ -88,36 +89,14 @@ inline constexpr int64_t oidc_leeway_secs = 60;
 // The longest token taken, past every IdP's in practice.
 inline constexpr size_t  jwt_max_bytes = 16384;
 
+using jwt::evp_pkey_free;
+using jwt::jwk;
+using jwt::jwks_keys;
+using jwt::parse_jwks;
+
 // A JWS ECDSA signature, r and s of `coord` bytes each, as the DER SEQUENCE OpenSSL verifies.
 bool jws_ecdsa_to_der(std::string_view raw, size_t coord, std::string& der);
 
-struct evp_pkey_free
-{
-    void operator()(EVP_PKEY* k) const;
-};
-
-// One signing key of a JWK Set.
-struct jwk
-{
-    std::string kid;
-    // "RSA" or "EC".
-    std::string kty;
-    // An EC key's curve, "P-256" or "P-384".
-    std::string crv;
-    // The one alg the key signs with, empty when the key names none.
-    std::string alg;
-    std::unique_ptr<EVP_PKEY, evp_pkey_free> key;
-};
-
-struct jwks_keys
-{
-    std::vector<jwk> keys;
-    // Keys of a type, use or size not verified with here, which a provider's set commonly carries beside its own.
-    size_t skipped{0};
-};
-
-// A JWK Set's RSA (2048 bits and up) and EC P-256/P-384 signing keys; false for a set with none of them.
-bool parse_jwks(std::string_view json, jwks_keys& out, std::string& why);
 
 // The JWKS file of a provider, read again when its mtime, size or inode changed.
 class jwks_file

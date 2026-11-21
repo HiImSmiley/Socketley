@@ -12,7 +12,7 @@
 #include "idp_logic.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/json/json_doc.h"
-#include "../storage/s3_federation.h"
+#include "../../shared/crypto/jwt_verify.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/http/cookie.h"
@@ -72,8 +72,8 @@ void session_verifier::reload()
         for (const auto& [k, v] : doc.members)
             if (k == "issuer" && v.k == socketley::json::jvalue::kind::string)
                 issuer = v.s;
-    auto keys = std::make_unique<socketley::storage::jwks_keys>();
-    if (issuer.empty() || !socketley::storage::parse_jwks(text, *keys, err))
+    auto keys = std::make_unique<socketley::jwt::jwks_keys>();
+    if (issuer.empty() || !socketley::jwt::parse_jwks(text, *keys, err))
     {
         // Kept as it was: a provider being restarted rewrites its file, and its sessions are no less valid meanwhile.
         if (!m_keys)
