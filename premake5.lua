@@ -2139,6 +2139,23 @@ project "fuzz_netlink"
 
     fuzz_target_settings()
 
+project "fuzz_wg_config"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_wg_config.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/net/wg_config.cpp",
+        "socketley/shared/util/base64.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_stream_config"
     kind "ConsoleApp"
     language "C++"
@@ -5050,6 +5067,37 @@ project "test_nacl_box"
     files { "test/unit/test_nacl_box.cpp", "socketley/shared/crypto/nacl_box.cpp",
             "socketley/shared/crypto/noise_primitives.cpp" }
     links { "crypto", "dl" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_wg_config"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_wg_config.cpp", "socketley/shared/net/wg_config.cpp", "socketley/shared/util/base64.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

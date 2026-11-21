@@ -3246,6 +3246,28 @@ def kafka_seeds():
     out["resp_apiversions_v0"] = bytes([0x80 | 18, 0]) + struct.pack(">hi", 35, 1) + struct.pack(">hhh", 0, 3, 11)
     return out
 
+# WireGuard configurations in wg-quick's form (fuzz_wg_config.cpp): what a member is given, what an app exports, and
+# the shapes the strict reader refuses.
+def wgconfig_seeds():
+    ka = b"yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
+    kb = b"xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+    member = (b"# phone\n[Interface]\nPrivateKey = " + ka + b"\nAddress = 100.71.0.5/32, fd7a:115c:a1e0:ab12::5/128\n"
+              b"DNS = 100.71.0.1, home.mesh.internal\nMTU = 1280\n\n[Peer]\nPublicKey = " + kb +
+              b"\nAllowedIPs = 100.71.0.0/16, fd7a:115c:a1e0:ab12::/64\nEndpoint = mesh.example.com:41641\n"
+              b"PersistentKeepalive = 25\n")
+    return {
+        "member": member,
+        "app_export": b"[Interface]\r\nprivatekey=" + ka + b"\r\naddress = 10.0.0.2/24\r\nListenPort=51820\r\n[peer]\r\n"
+                      b"PublicKey=" + kb + b"\r\nAllowedIPs=0.0.0.0/0,::/0\r\nEndpoint=[2001:db8::1]:51820\r\n",
+        "two_peers": b"[Interface]\nPrivateKey=" + ka + b"\n[Peer]\nPublicKey=" + kb + b"\n[Peer]\nPublicKey=" + ka + b"\n",
+        "postup": b"[Interface]\nPrivateKey=" + ka + b"\nPostUp = iptables -A FORWARD\n",
+        "short_key": b"[Interface]\nPrivateKey=" + ka[:43] + b"\n",
+        "no_interface": b"[Peer]\nPublicKey=" + kb + b"\n",
+        "keepalive_off": b"[Interface]\n[Peer]\nPublicKey=" + kb + b"\nPersistentKeepalive=off\n",
+        "mapped_address": b"[Interface]\nAddress = ::ffff:10.0.0.1/120\nDNS = 1.1.1.1/24\n",
+    }
+
+
 # Netlink answers as the kernel writes them (fuzz_netlink.cpp): links, addresses, routes, the controller's family
 # id, WireGuard dumps with peers and their allowed addresses, a peer continued in the next message, and errors.
 def nl_align(b):
@@ -4017,6 +4039,7 @@ def main(argv):
                         ("tunnelmux", tunnelmux_seeds()),
                         ("noise", noise_seeds()),
                         ("netlink", netlink_seeds()),
+                        ("wgconfig", wgconfig_seeds()),
                         ("sshcert", sshcert_seeds()),
                         ("httpcodecs", httpcodecs_seeds()),
                         ("mailsessions", mailsessions_seeds()),

@@ -1,0 +1,8 @@
+[Interface]
+privatekey=yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=
+address = 10.0.0.2/24
+ListenPort=51820
+[peer]
+PublicKey=xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
+AllowedIPs=0.0.0.0/0,::/0
+Endpoint=[2001:db8::1]:51820

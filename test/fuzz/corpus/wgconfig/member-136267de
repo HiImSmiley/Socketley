@@ -1,0 +1,12 @@
+# phone
+[Interface]
+PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=
+Address = 100.71.0.5/32, fd7a:115c:a1e0:ab12::5/128
+DNS = 100.71.0.1, home.mesh.internal
+MTU = 1280
+
+[Peer]
+PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
+AllowedIPs = 100.71.0.0/16, fd7a:115c:a1e0:ab12::/64
+Endpoint = mesh.example.com:41641
+PersistentKeepalive = 25
