@@ -39,12 +39,6 @@ bool read_options(const uint8_t* rd, size_t rdlen, query_view& out)
             case opt_code::ecs:
                 out.ecs = true;
                 break;
-            case opt_code::runtime_name:
-                if (olen > max_runtime_name)
-                    return false;
-                std::memcpy(out.runtime, v, olen);
-                out.runtime_len = static_cast<uint8_t>(olen);
-                break;
             default:
                 break;
         }

@@ -1,7 +1,7 @@
 #pragma once
 // A query as a resolver reads it, and the OPT record it answers with: the header, the one question, and what EDNS
 // carries (RFC 6891) -- the payload size, DO, a cookie (RFC 7873), an ECS option it removes (RFC 7871), keepalive
-// (RFC 7828), and the runtime name the machine's own processes send over the resolver's mailbox. Written back: an
+// (RFC 7828). Written back: an
 // Extended DNS Error (RFC 8914), a cookie, keepalive and padding to RFC 8467's blocks.
 //
 // Nothing here allocates: a query is read into fixed fields, and an OPT is written into the answer's own buffer.
@@ -32,11 +32,7 @@ inline constexpr uint16_t none = 0xFFFF;
 namespace opt_code
 {
 inline constexpr uint16_t ecs = 8, cookie = 10, keepalive = 11, padding = 12, ede = 15;
-// The name of the runtime asking, from the range RFC 6891 9 leaves for local use; believed over the mailbox alone.
-inline constexpr uint16_t runtime_name = 65001;
 }
-
-inline constexpr size_t max_runtime_name = 64;
 
 struct query_view
 {
@@ -62,12 +58,8 @@ struct query_view
     uint8_t  client_cookie[8]{};
     uint8_t  server_cookie[32]{};
     uint8_t  server_cookie_len{0};
-    // The runtime that asked, for the mailbox; empty from anywhere else.
-    char     runtime[max_runtime_name]{};
-    uint8_t  runtime_len{0};
 
     std::string_view name() const { return {reinterpret_cast<const char*>(qname), qname_len}; }
-    std::string_view runtime_name() const { return {runtime, runtime_len}; }
 };
 
 enum class query_verdict : uint8_t

@@ -147,11 +147,9 @@ TEST_CASE("message: what is not one well-formed query is refused the way RFC 103
     REQUIRE(read(query("a.example", type::A, true, option(opt_code::cookie, std::string(24, 's'))), q) ==
             query_verdict::ok);
     CHECK(q.server_cookie_len == 16);
-    // The runtime name the mailbox carries, at most 64 bytes.
-    REQUIRE(read(query("a.example", type::A, true, option(opt_code::runtime_name, "mail")), q) == query_verdict::ok);
-    CHECK(q.runtime_name() == "mail");
-    CHECK(read(query("a.example", type::A, true, option(opt_code::runtime_name, std::string(65, 'x'))), q) ==
-          query_verdict::formerr);
+    // An option it does not know, of the local range or any other and of any length, is passed over (RFC 6891 6.1.2).
+    CHECK(read(query("a.example", type::A, true, option(65001, std::string(200, 'x'))), q) == query_verdict::ok);
+    CHECK(read(query("a.example", type::A, true, option(4242, "abc")), q) == query_verdict::ok);
 }
 
 TEST_CASE("message: the OPT written back carries EDE, cookie and keepalive, and pads the message to its block")
