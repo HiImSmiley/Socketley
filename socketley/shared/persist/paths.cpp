@@ -138,7 +138,14 @@ socketley_paths socketley_paths::resolve()
     if (!in_tmp && !p.state_dir.empty())
     {
         std::error_code ec;
+        const bool made = !fs::exists(p.state_dir, ec);
         fs::create_directories(p.state_dir, ec);
+        // The system daemon's, whoever comes first: root's CLI naming a socket of its own made it root's, and the
+        // daemon the unit runs as socketley could then write no runtime's state there (a storage that never came
+        // back after a restart).
+        if (made && !ec && p.system_mode && uid == 0)
+            if (struct passwd* pw = getpwnam("socketley"))
+                if (::chown(p.state_dir.c_str(), pw->pw_uid, pw->pw_gid) != 0) {}
     }
 
     if (in_tmp && !socketley::private_dir(p.state_dir.string(), true))
