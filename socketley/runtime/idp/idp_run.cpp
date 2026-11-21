@@ -728,7 +728,7 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         account_post(c, rq);
     else if (p == "/account/password" && post)
         password_post(c, rq);
-    else if ((p == "/account/totp" || p == "/account/app-password") && post)
+    else if ((p == "/account/totp" || p == "/account/app-password" || p == "/account/drive-password") && post)
         security_post(c, rq);
     else if (p == "/.well-known/openid-configuration" || p == "/.well-known/oauth-authorization-server" ||
              p == "/consent" || p == "/jwks" || p == "/authorize" || p == "/login" ||
@@ -3259,6 +3259,24 @@ std::string idp_run::security_html(const account& who)
         out += "<label for=\"ac\">The code your authenticator app shows, to make one</label><input class=\"inp\" id=\"ac\" "
                "type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required>";
     out += "<button class=\"btn pri\" type=\"submit\">Make one</button></form>";
+    // Network drives: a password per device, which a storage's SMB asks this provider to check.
+    out += "<h2>Network drives</h2><p class=\"mut\">For a computer or a phone that opens a storage's files as a drive: "
+           "sign in there with your username and the device's password.</p>";
+    for (const drive_key& k : drive_keys_of(who))
+        out += "<form method=\"post\" action=\"/account/drive-password\" class=\"row\"><input type=\"hidden\" "
+               "name=\"do\" value=\"revoke\"><input type=\"hidden\" name=\"label\" value=\"" + html_escape(k.label) +
+               "\"><span>" + html_escape(k.label) + (k.used ? "" : " (not used yet)") +
+               "</span><button class=\"btn sm bad\" type=\"submit\">Revoke</button></form>";
+    out += "<form method=\"post\" action=\"/account/drive-password\"><input type=\"hidden\" name=\"do\" value=\"add\">"
+           "<label for=\"dl\">For</label><input class=\"inp\" id=\"dl\" type=\"text\" name=\"label\" placeholder=\"Laptop\" "
+           "maxlength=\"64\" required>";
+    if (who.field("totp").empty())
+        out += "<label for=\"dp\">Your password, to make one</label><input class=\"inp\" id=\"dp\" type=\"password\" "
+               "name=\"password\" autocomplete=\"current-password\" required>";
+    else
+        out += "<label for=\"dc\">The code your authenticator app shows, to make one</label><input class=\"inp\" id=\"dc\" "
+               "type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required>";
+    out += "<button class=\"btn pri\" type=\"submit\">Make one</button></form>";
     return out;
 }
 
@@ -3459,6 +3477,94 @@ void idp_run::security_post(const std::shared_ptr<conn>& c, const request& rq)
                             account_page(cc, rq, "The app password for " + label + ", shown this once: " + pw, {}, 200);
                         m_http.resume(cc);
                     });
+                });
+            });
+            return;
+        }
+    }
+    if (rq.path == "/account/drive-password")
+    {
+        const std::string label(param(p, "label"));
+        // The list as read here, which a change waits on still holding at shard 0, so none made meanwhile is undone.
+        const std::string was(who->field("drive_keys"));
+        std::vector<drive_key> keys = drive_keys_of(*who);
+        if (label.empty() || label.size() > 64 || label.find_first_of("\t\n") != std::string::npos)
+        {
+            account_page(c, rq, {}, "Name the device the drive password is for.", 400);
+            return;
+        }
+        const auto at = std::find_if(keys.begin(), keys.end(), [&](const drive_key& k) { return k.label == label; });
+        if (what == "revoke")
+        {
+            if (at == keys.end())
+            {
+                account_page(c, rq, {}, "No device of that name.", 400);
+                return;
+            }
+            // Its open sessions end by its sid, as the command's revoke ends them.
+            const int64_t now = wall::now_sec();
+            field_list f = sign_out_fields(*who, at->id, now + drive_ended_secs, now);
+            keys.erase(at);
+            f.emplace_back("?drive_keys", was);
+            f.emplace_back("drive_keys", drive_keys_field(keys));
+            c->waiting = true;
+            update_account(id, f, saved("Revoked."));
+            return;
+        }
+        if (what == "add")
+        {
+            if (keys.size() >= 10 || at != keys.end())
+            {
+                account_page(c, rq, {}, keys.size() >= 10 ? "Ten devices are the most; revoke one first."
+                                                          : "A device of that name is there already.", 400);
+                return;
+            }
+            c->waiting = true;
+            // Made only once the person proves again who they are, as a session alone would otherwise open the drives.
+            prove_again(c, rq, *who, p, [this, weak, rq, id, label](int status, std::string_view why) {
+                auto cc = weak.lock();
+                if (!cc || cc->dead)
+                    return;
+                if (status != 0)
+                {
+                    cc->waiting = false;
+                    account_page(cc, rq, {}, why, status);
+                    m_http.resume(cc);
+                    return;
+                }
+                const account* me = m_accounts.by_id(id);
+                const std::string raw = random_string(24), id_raw = random_string(8);
+                std::vector<drive_key> now_keys = me ? drive_keys_of(*me) : std::vector<drive_key>{};
+                if (!me || raw.size() != 24 || id_raw.size() != 8 || now_keys.size() >= 10 ||
+                    std::any_of(now_keys.begin(), now_keys.end(), [&](const drive_key& k) { return k.label == label; }))
+                {
+                    cc->waiting = false;
+                    account_page(cc, rq, {}, "Ten devices are the most, or one of that name is there already.", 400);
+                    m_http.resume(cc);
+                    return;
+                }
+                static constexpr char alphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
+                std::string pw;
+                for (size_t i = 0; i < 24; ++i)
+                    pw += std::string(i && i % 4 == 0 ? "-" : "") + alphabet[static_cast<unsigned char>(raw[i]) % 32];
+                const std::string now_was(me->field("drive_keys"));
+                drive_key k;
+                k.label   = label;
+                k.id      = hex_encode(id_raw);
+                k.nt_hash = hex_encode(ntlm::nt_hash(pw));
+                k.created = wall::now_sec();
+                now_keys.push_back(std::move(k));
+                update_account(id, {{"?drive_keys", now_was}, {"drive_keys", drive_keys_field(now_keys)}},
+                               [this, weak, rq, label, pw](bool ok, const std::string& why) {
+                    auto cc = weak.lock();
+                    if (!cc || cc->dead)
+                        return;
+                    cc->waiting = false;
+                    if (!ok)
+                        account_page(cc, rq, {}, why, 400);
+                    else
+                        account_page(cc, rq, "The drive password for " + label + ", shown this once: " + pw, {}, 200);
+                    m_http.resume(cc);
                 });
             });
             return;

@@ -99,4 +99,41 @@ check "a revoked device's open session ends within the minute" \
     "$(awk '/^ended revoked/ && $4 + 0 <= 60 {print "yes"}' "$T/held.out")" yes
 check "and its password signs in no more" "$(smbls "$PW" | grep -c NT_STATUS_LOGON_FAILURE)" 1
 check "the device is gone from the list" "$("$BIN" idp-user auth drive-password alice list | wc -l)" 0
+
+# The same on the account page: made on the password again, shown once, revoked.
+export PI
+cat > "$T/page.py" <<'PYTHON'
+import http.client, os, re, sys, urllib.parse
+def post(path, form, cookie=None):
+    c = http.client.HTTPConnection("127.0.0.1", int(os.environ["PI"]))
+    h = {"Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "198.51.100.7"}
+    if cookie:
+        h["Cookie"] = cookie
+    c.request("POST", path, urllib.parse.urlencode(form), h)
+    r = c.getresponse()
+    return r.status, r.read().decode(), r.getheader("Set-Cookie") or ""
+T = os.environ["T"]
+if sys.argv[1] == "make":
+    st, _, ck = post("/login", dict(rd="/account", username="alice", password="alicepassword1"))
+    ck = ck.split(";")[0]
+    open(T + "/cookie", "w").write(ck)
+    st, body, _ = post("/account/drive-password", dict(do="add", label="Phone"), ck)
+    print("without the password %d" % st)
+    st, body, _ = post("/account/drive-password", dict(do="add", label="Phone", password="alicepassword1"), ck)
+    m = re.search(r"shown this once: ([a-z2-7-]+)", body)
+    print("made %d" % st)
+    print("listed %s" % ('name="label" value="Phone"' in body and "Revoke" in body))
+    print("pw " + (m.group(1) if m else "-"))
+else:
+    st, body, _ = post("/account/drive-password", dict(do="revoke", label="Phone"), open(T + "/cookie").read())
+    print("revoked %d %s" % (st, 'name="label" value="Phone"' not in body))
+PYTHON
+made=$("$PY" "$T/page.py" make 2>&1)
+WPW=$(echo "$made" | sed -n 's/^pw //p')
+check "the account page makes no device password on a session alone" "$(echo "$made" | sed -n 's/^without the password //p')" 401
+check "it makes one on the password, shows it once and lists the device" \
+    "$(echo "$made" | grep -E '^(made|listed)' | tr '\n' ' ')" "made 200 listed True "
+check "and SMB signs alice in by it" "$(smbls "$WPW" | grep -c ' a.txt ')" 1
+check "the account page revokes it" "$("$PY" "$T/page.py" revoke 2>&1)" "revoked 200 True"
+check "and it signs in no more" "$(smbls "$WPW" | grep -c NT_STATUS_LOGON_FAILURE)" 1
 drive_done
