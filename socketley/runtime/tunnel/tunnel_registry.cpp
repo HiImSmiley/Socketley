@@ -1,5 +1,7 @@
 #include "tunnel_registry.h"
 
+#include "../../shared/crypto/enrollment.h"
+
 #include <charconv>
 #include <filesystem>
 
@@ -367,18 +369,12 @@ bool update_agents(std::string_view edge, const std::function<bool(std::vector<a
 
 std::string hash_secret(std::string_view secret)
 {
-    const std::string d = jws::sha256(secret);
-    return hex_encode(d.data(), d.size());
+    return crypto::enrollment::hash_secret(secret);
 }
 
 bool split_credential(std::string_view cred, std::string& name, std::string& secret)
 {
-    const size_t dot = cred.find('.');
-    if (dot == std::string_view::npos || !valid_name(cred.substr(0, dot)) || cred.size() - dot - 1 < 32)
-        return false;
-    name = std::string(cred.substr(0, dot));
-    secret = std::string(cred.substr(dot + 1));
-    return true;
+    return crypto::enrollment::split_credential(cred, name, secret) && valid_name(name);
 }
 
 }   // namespace socketley::tunnel

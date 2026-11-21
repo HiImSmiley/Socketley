@@ -18,6 +18,7 @@
 
 #include "../idp/idp_session.h"
 #include "../proxy/proxy_auth.h"
+#include "../../shared/crypto/enrollment.h"
 #include "../../shared/http/cookie.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/persist/replaced_file.h"
@@ -1359,7 +1360,7 @@ void tunnel_run::front_request(const std::shared_ptr<http::server_conn>& c)
     if (scheme == "Tunnel" && split_credential(cred, name, secret))
     {
         const auto it = std::find_if(m_agents.begin(), m_agents.end(), [&](const agent& a) { return a.name == name; });
-        if (it == m_agents.end() || !it->joined || it->secret_hash != hash_secret(secret))
+        if (it == m_agents.end() || !it->joined || !crypto::enrollment::credential_matches(it->secret_hash, secret))
         {
             note_refused(name, client_of(c->peer, head));
             refuse_front(c, 401, "this agent's key is not one the edge holds");
@@ -1375,7 +1376,7 @@ void tunnel_run::front_request(const std::shared_ptr<http::server_conn>& c)
         std::string why;
         const bool ok = !key.empty() && update_agents(m_owner.get_name(), [&](std::vector<agent>& agents, std::string& w) {
             const auto a = std::find_if(agents.begin(), agents.end(), [&](const agent& x) { return x.name == name; });
-            if (a == agents.end() || a->joined || a->secret_hash != hash_secret(secret))
+            if (a == agents.end() || a->joined || !crypto::enrollment::credential_matches(a->secret_hash, secret))
             {
                 w = "the invitation is not one the edge gave, or was used";
                 return false;

@@ -421,3 +421,25 @@ TEST_CASE("services, credentials and names")
     CHECK_FALSE(split_credential("nodot", name, secret));
     CHECK(hash_secret("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
+
+#include "shared/crypto/enrollment.h"
+
+TEST_CASE("a presented credential matches its stored hash only: a last byte or a length off is refused")
+{
+    namespace en = socketley::crypto::enrollment;
+    const std::string secret(43, 'k');
+    const std::string stored = en::hash_secret(secret);
+    CHECK(en::credential_matches(stored, secret));
+    std::string last = secret;
+    last.back() = 'j';
+    CHECK_FALSE(en::credential_matches(stored, last));
+    CHECK_FALSE(en::credential_matches(stored, secret + "k"));
+    CHECK_FALSE(en::credential_matches(stored, secret.substr(0, 42)));
+    // A stored hash cut or with its last digit changed matches nothing, and an empty one never.
+    CHECK_FALSE(en::credential_matches(stored.substr(0, 63), secret));
+    std::string bent = stored;
+    bent.back() = bent.back() == '0' ? '1' : '0';
+    CHECK_FALSE(en::credential_matches(bent, secret));
+    CHECK_FALSE(en::credential_matches("", ""));
+    CHECK_FALSE(en::credential_matches("", secret));
+}
