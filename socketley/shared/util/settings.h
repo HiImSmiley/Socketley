@@ -120,6 +120,8 @@ inline constexpr setting table[] = {
      "the size from which a GET is spliced from its file"},
     {"SOCKETLEY_STORAGE_HOT_BYTES", kind::number, audience::tuning, 0, no_max, "33554432",
      "bytes of small objects a storage shard keeps in memory"},
+    {"SOCKETLEY_REQUEST_PARKED_MAX", kind::number, audience::test, 4, 4096, "4096",
+     "requests a worker may have awaiting an answer from another before the next waits for room"},
     {"SOCKETLEY_STORAGE_HASH_THREADS", kind::number, audience::tuning, 0, 16, "3, fewer for many shards",
      "threads a storage worker hashes large uploads on"},
     {"SOCKETLEY_STORAGE_RECOVERY_THREADS", kind::number, audience::tuning, 1, 64, "the worker's CPUs, at most 16",

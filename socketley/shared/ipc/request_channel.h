@@ -114,6 +114,8 @@ public:
     // The parked table, bounded because a remote that never answers must not grow it, and split as the queue is.
     static constexpr size_t MAX_PARKED             = 4096;
     static constexpr size_t MAX_PARKED_BACKGROUND  = (MAX_PARKED * 3) / 4;
+    // MAX_PARKED, or less when SOCKETLEY_REQUEST_PARKED_MAX lowers it for a test.
+    static size_t parked_bound();
 
     ~request_channel() override;
 
@@ -174,6 +176,11 @@ public:
     uint64_t park(request_origin* origin, uint64_t cookie,
                   const request_sink* sink,
                   request_class cls = request_class::client);
+    // The same for a request this worker serves for another process, counted apart from those it sent: they take at
+    // most three quarters of the bound whatever the worker's own requests hold, and its own requests are bounded
+    // without them, so answering either never waits on room the other holds (a storage shard 0 answers its peers'
+    // closes by telling every peer, while each peer's own requests wait on shard 0).
+    uint64_t park_served(request_origin* origin, uint64_t cookie, const request_sink* sink);
 
     // How long a parked request may go unanswered before its origin is told
     // `dropped`.  Longer than any budget a caller sets on top of it, so the
@@ -236,6 +243,7 @@ private:
     // while something is parked and re-armed from its own firing, so a channel
     // nobody defers on puts nothing in the ring.
     void arm_park_sweep();
+    uint64_t enter_parked(request_origin* origin, uint64_t cookie, const request_sink* sink, bool served);
 
     // Answer every parked ticket the predicate picks, `dropped`, and say how
     // many.  Collected before any is answered, because answering runs the
@@ -270,8 +278,12 @@ private:
         uint64_t            cookie{0};
         const request_sink* sink{nullptr};
         std::chrono::steady_clock::time_point armed{};
+        // Served here for another process (park_served), rather than sent by this one.
+        bool                served{false};
     };
     std::unordered_map<uint64_t, parked_request> m_parked;
+    // Of m_parked, those that are served here.
+    size_t m_parked_served{0};
     uint64_t m_next_ticket{1};
 
     // Origins allowed to receive a reply, as a flat vector because there is

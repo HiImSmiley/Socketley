@@ -152,6 +152,9 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         filetime_now);
     if (m_offload)
         c->smb->set_offload(m_offload);
+    c->smb->set_work_gate({[this]() { return m_work >= m_store.request_budget() || m_store.congested(); },
+                           [this](int by) { work_changed(by); },
+                           [this](std::function<void()> fn) { when_open(std::move(fn)); }});
     // An asynchronous answer comes on a turn of its own, so it is sent as it is made.
     c->smb->set_push([this, weak](std::string frame)
     {
@@ -220,6 +223,41 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
     }
     // An answer the store has yet to give holds the connection's reading until it is sent.
     c->waiting = c->smb->busy();
+}
+
+void listener::work_changed(int by)
+{
+    m_work = static_cast<size_t>(static_cast<int64_t>(m_work) + by);
+    if (by < 0)
+        reopen();
+}
+
+void listener::when_open(std::function<void()> fn)
+{
+    m_open_waiters.push_back(std::move(fn));
+    reopen();
+}
+
+void listener::reopen()
+{
+    // Work that ends calls this again; a store without room says when it has some.
+    if (m_open_waiters.empty() || m_work >= m_store.request_budget())
+        return;
+    if (m_store.congested())
+    {
+        if (!m_room_asked)
+        {
+            m_room_asked = true;
+            m_store.when_uncongested([this]()
+            {
+                m_room_asked = false;
+                reopen();
+            });
+        }
+        return;
+    }
+    for (auto& fn : std::exchange(m_open_waiters, {}))
+        fn();
 }
 
 void listener::closing(const std::shared_ptr<http::server_conn>& sc)

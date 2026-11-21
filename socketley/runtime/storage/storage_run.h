@@ -1584,6 +1584,8 @@ private:
     // What carries a request to a sibling shard, and the logic that makes one
     // and answers one; a runtime of one shard never calls the transport.
     channel_transport m_transport;
+    // What waits for the transport to have room for a protocol's new requests (storage_backing::congested).
+    std::vector<std::function<void()>> m_uncongested;
     shard_node        m_node;
     // The network drives: the store as the file layer sees it, and SMB's port.
     std::shared_ptr<storage_backing> m_fs_backing;

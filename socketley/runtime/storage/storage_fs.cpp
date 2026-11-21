@@ -1877,6 +1877,30 @@ void storage_backing::signed_in(const fs::who& w, bool held)
     m_run.handle_call(std::move(body), [](fs::fs_err, std::string_view) {});
 }
 
+bool storage_backing::congested() const
+{
+    // Half the table of requests awaiting an answer: what frames start stops there, and the requests that work
+    // already begun makes (a commit another shard's open asks for) always find room.
+    return m_run.m_transport.pending() >= request_channel::parked_bound() / 2;
+}
+
+size_t storage_backing::request_budget() const
+{
+    // A frame asks the other shards one thing at a time (a stat, then the open's table, then a commit), so a quarter
+    // of the table of requests awaiting an answer leaves the rest to what that work asks on its way.
+    return std::max<size_t>(1, request_channel::parked_bound() / 4);
+}
+
+void storage_backing::when_uncongested(std::function<void()> fn)
+{
+    if (!congested())
+    {
+        fn();
+        return;
+    }
+    m_run.m_uncongested.push_back(std::move(fn));
+}
+
 void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb)
 {
     if (!key.empty() && key.back() == '/')

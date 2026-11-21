@@ -68,7 +68,7 @@ void shard_node::each_peer(const std::function<std::string(uint32_t)>& make,
     auto alive = m_alive;
     for (const uint32_t j : peers)
     {
-        m_transport.call(j, make(j), [this, alive, s, j](bool ok, std::string_view reply)
+        m_transport.call_patiently(j, make(j), [this, alive, s, j](bool ok, std::string_view reply)
         {
             if (!*alive)
                 return;
@@ -87,7 +87,7 @@ void shard_node::commit(uint32_t owner, commit_request req, std::function<void(p
 {
     ++m_c.commits_out;
     auto alive = m_alive;
-    m_transport.call(owner, wire::encode_commit(req), [this, alive, cb](bool ok, std::string_view reply)
+    m_transport.call_patiently(owner, wire::encode_commit(req), [this, alive, cb](bool ok, std::string_view reply)
     {
         if (!*alive)
             return;
@@ -106,7 +106,7 @@ void shard_node::remove(uint32_t owner, std::string bucket, std::string key, std
 {
     ++m_c.removes_out;
     auto alive = m_alive;
-    m_transport.call(owner, wire::encode_remove(bucket, key, version_id, bypass, who, cond),
+    m_transport.call_patiently(owner, wire::encode_remove(bucket, key, version_id, bypass, who, cond),
                      [this, alive, cb](bool ok, std::string_view reply)
     {
         if (!*alive)
@@ -126,7 +126,7 @@ void shard_node::change_header(uint32_t owner, std::string bucket, std::string k
 {
     ++m_c.tags_out;
     auto alive = m_alive;
-    m_transport.call(owner, wire::encode_set_tags(bucket, key, version_id, change.value,
+    m_transport.call_patiently(owner, wire::encode_set_tags(bucket, key, version_id, change.value,
                                                   static_cast<uint8_t>(change.what), change.bypass, change.who),
                      [this, alive, cb](bool ok, std::string_view reply)
     {
@@ -148,7 +148,7 @@ void shard_node::move(uint32_t owner, std::string bucket, std::string from, std:
 {
     ++m_c.moves_out;
     auto alive = m_alive;
-    m_transport.call(owner, wire::encode_move(bucket, from, to, replace, who),
+    m_transport.call_patiently(owner, wire::encode_move(bucket, from, to, replace, who),
                      [this, alive, cb](bool ok, std::string_view reply)
     {
         if (!*alive)
@@ -167,6 +167,19 @@ void shard_node::fs_call(uint32_t peer, std::string body, std::function<void(boo
 {
     auto alive = m_alive;
     m_transport.call(peer, wire::encode_fs(body), [this, alive, cb](bool ok, std::string_view reply)
+    {
+        if (!*alive)
+            return;
+        if (!ok)
+            ++m_c.peer_failures;
+        cb(ok, reply);
+    });
+}
+
+void shard_node::fs_call_patiently(uint32_t peer, std::string body, std::function<void(bool, std::string_view)> cb)
+{
+    auto alive = m_alive;
+    m_transport.call_patiently(peer, wire::encode_fs(body), [this, alive, cb](bool ok, std::string_view reply)
     {
         if (!*alive)
             return;
@@ -237,7 +250,7 @@ void shard_node::flush_holds()
             auto cbs = std::make_shared<std::vector<std::function<void(bool)>>>(
                 std::make_move_iterator(m_hold_cb[owner].begin() + static_cast<ptrdiff_t>(at)),
                 std::make_move_iterator(m_hold_cb[owner].begin() + static_cast<ptrdiff_t>(at + n)));
-            m_transport.call(owner, wire::encode_hot_hold(m_store.shard(), q.data() + at, n),
+            m_transport.call_patiently(owner, wire::encode_hot_hold(m_store.shard(), q.data() + at, n),
                 [this, alive, cbs](bool ok, std::string_view reply)
                 {
                     if (!*alive)

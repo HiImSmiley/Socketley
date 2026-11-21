@@ -31,6 +31,13 @@ public:
     // reached or did not answer, and otherwise with its reply.
     virtual void call(uint32_t peer, std::string payload,
                       std::function<void(bool ok, std::string_view reply)> cb) = 0;
+    // The same for a request its sibling answers at once without asking anything itself (a broadcast of state): one
+    // refused for want of room waits for it instead of failing, which cannot wait on itself.
+    virtual void call_patiently(uint32_t peer, std::string payload,
+                                std::function<void(bool ok, std::string_view reply)> cb)
+    {
+        call(peer, std::move(payload), std::move(cb));
+    }
 };
 
 // What `stats` says about the crossings, on top of what the store says.
@@ -90,6 +97,10 @@ public:
         m_fs_handler = std::move(handler);
     }
     void fs_call(uint32_t peer, std::string body, std::function<void(bool ok, std::string_view reply)> cb);
+    // The same for a message its sibling decides at once in its own table (shard 0's opens, leases and locks), which
+    // waits for room rather than fail: what it waits for never waits on it.
+    void fs_call_patiently(uint32_t peer, std::string body,
+                           std::function<void(bool ok, std::string_view reply)> cb);
     // To every sibling, `done` once each has answered or is gone.
     void fs_each(std::string body, std::function<void(uint32_t peer, bool ok, std::string_view reply)> one,
                  std::function<void()> done);

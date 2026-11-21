@@ -144,6 +144,14 @@ public:
         cb(0);
     }
     virtual void signed_in(const who& w, bool held) { (void)w, (void)held; }
+    // Whether the backing has as much work out to its other shards as a protocol may start: a new request waits
+    // (backpressure on its client) until `when_uncongested`'s callback, which runs once room is back, while work
+    // already begun goes on, so what it waits for is never what holds the room.
+    virtual bool congested() const { return false; }
+    // How many requests of its clients a protocol listener may have begun at once, each of which may ask the other
+    // shards something: past it, the next waits for one to be answered.
+    virtual size_t request_budget() const { return SIZE_MAX; }
+    virtual void when_uncongested(std::function<void()> fn) { fn(); }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
     // A folder's names from `cursor` on (empty for the first page), at most `max`, in the store's order; `next` the

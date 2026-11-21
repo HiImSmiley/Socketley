@@ -277,6 +277,43 @@ TEST_CASE("background work cannot fill the parked table a client's request needs
     loop.shutdown_ring();
 }
 
+TEST_CASE("requests served for another process and a worker's own each keep room the other cannot take")
+{
+    // A storage shard 0 answered its peers' closes by telling every peer, while each peer's table held its own
+    // closes waiting on shard 0: one table for both, full of either, left the other's answer no room until the
+    // 30 s deadline.
+    event_loop loop;
+    REQUIRE(loop.init());
+    request_channel ch;
+    ch.attach(loop);
+
+    deferred_sink sink;
+    recording_origin origin;
+    ch.register_sink("remote", &sink);
+
+    // Served ones stop at three quarters of the bound, whatever the worker's own hold.
+    uint64_t served = 0, first = 0;
+    for (uint64_t t; (t = ch.park_served(&origin, served, &sink)) != 0; ++served)
+        first = first ? first : t;
+    CHECK(served == request_channel::MAX_PARKED * 3 / 4);
+
+    // The worker's own still park, up to the whole bound of their own.
+    for (uint64_t i = 0; i < request_channel::MAX_PARKED; ++i)
+        REQUIRE(ch.post(&origin, 1'000'000 + i, "remote", "GET", request_class::client));
+    pump(loop, 64);
+    CHECK(origin.replies.empty());
+    CHECK(ch.parked_count() == served + request_channel::MAX_PARKED);
+    CHECK(ch.park(&origin, 2'000'000, &sink) == 0);
+
+    // A served one answered makes room for the next, though the table is past the whole bound.
+    CHECK(ch.park_served(&origin, 3'000'000, &sink) == 0);
+    ch.complete_deferred(first, request_status::ok, "x");
+    CHECK(ch.park_served(&origin, 3'000'001, &sink) != 0);
+
+    ch.detach();
+    loop.shutdown_ring();
+}
+
 TEST_CASE("every request answered overloaded is counted at the bound that refused it")
 {
     // A mail runtime's burst was answered overloaded by its own parked table with nothing in stats to say so, and the

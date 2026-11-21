@@ -65,6 +65,17 @@ public:
     using offload_fn = std::function<void(std::function<void()> work, std::function<void()> done)>;
     void set_offload(offload_fn fn) { m_offload = std::move(fn); }
     static constexpr size_t offload_min = 256 * 1024;
+    // The bound on work its listener's connections may have under way against the store: whether new work must wait,
+    // told +1 as a command that starts work is dispatched and -1 as it is answered, and where to ask to be told when
+    // it may go on. A command that only ends or answers something (a CLOSE, a break's acknowledgment) never waits,
+    // so what holds the room is never what waits for it.
+    struct work_gate
+    {
+        std::function<bool()> closed;
+        std::function<void(int)> count;
+        std::function<void(std::function<void()>)> when_open;
+    };
+    void set_work_gate(work_gate g) { m_gate = std::move(g); }
     // Called when the answer a busy frame waited on has gone, so the caller may take the next.
     void set_idle_listener(std::function<void()> fn) { m_idle = std::move(fn); }
     // Where an asynchronous answer goes, a frame of its own sent whenever it is made (`send` when unset).
@@ -346,6 +357,12 @@ private:
     void deliver(std::string frame);
     // The connection is over at once: nothing more is taken or answered (MS-SMB2's "terminate the connection").
     void end();
+    // The compounds whose next command waits for the work gate, oldest first, and whether the gate was asked to say.
+    work_gate m_gate;
+    std::deque<std::shared_ptr<work>> m_gated;
+    bool m_gate_asked{false};
+    void resume_gated();
+    static bool starts_work(uint16_t command);
     // An open made and one let go, counted against its session's max_opens.
     void keep_open(open o);
     void drop_open(uint64_t vid);

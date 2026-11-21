@@ -131,6 +131,17 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
     if (const char* e = settings::text("SOCKETLEY_STORAGE_NOTIFY_HOSTS"))
         m_notify.set_hosts_file(e);
     m_idp.configure(owner.get_idp());
+    m_transport.set_timer([this](std::chrono::milliseconds wait, std::function<void()> fn)
+    {
+        return m_io.after(wait, [fn = std::move(fn)](int64_t) { fn(); });
+    });
+    m_transport.set_on_answer([this]()
+    {
+        if (m_uncongested.empty() || m_transport.pending() >= request_channel::parked_bound() / 2)
+            return;
+        for (auto& fn : std::exchange(m_uncongested, {}))
+            fn();
+    });
     m_repl.set_congestion(owner.get_congestion());
     m_tier.set_congestion(owner.get_congestion());
     // Uploads are each on the shard that owns their key; a bucket is dropped only

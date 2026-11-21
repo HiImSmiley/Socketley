@@ -27776,6 +27776,14 @@ as the publicsuffix package keeps it.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_REQUEST_PARKED_MAX
+A test aid that lowers how many requests a worker may have awaiting an answer
+from another worker (a storage shard's from its siblings) from 4096, so a test
+can fill the table. A request past it waits for an answer to come back and is
+then sent; it is not refused. The range is 4 to 4096.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_RESOLV_CONF
 A test aid that names the file from which the resolver on a runtime's loop
 reads its nameservers, search list and options.

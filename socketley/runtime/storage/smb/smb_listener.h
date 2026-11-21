@@ -58,6 +58,13 @@ private:
     std::function<void()> m_on_accept;
     connection::offload_fn m_offload;
     http::conn_server m_server;
+    // Work under way on every connection against the store's request_budget(), and the connections that wait for room.
+    size_t            m_work{0};
+    std::vector<std::function<void()>> m_open_waiters;
+    bool              m_room_asked{false};
+    void work_changed(int by);
+    void when_open(std::function<void()> fn);
+    void reopen();
     uint64_t          m_refused{0};
 };
 

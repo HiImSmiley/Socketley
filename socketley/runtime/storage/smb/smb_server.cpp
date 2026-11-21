@@ -221,6 +221,54 @@ void connection::drop_open(uint64_t vid)
     m_opens.erase(it);
 }
 
+bool connection::starts_work(uint16_t command)
+{
+    switch (static_cast<cmd>(command))
+    {
+        case cmd::session_setup:
+        case cmd::tree_connect:
+        case cmd::create:
+        case cmd::read:
+        case cmd::write:
+        case cmd::flush:
+        case cmd::lock:
+        case cmd::ioctl:
+        case cmd::query_directory:
+        case cmd::change_notify:
+        case cmd::query_info:
+        case cmd::set_info:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void connection::resume_gated()
+{
+    while (!m_gated.empty() && !m_ended)
+    {
+        if (m_gate.closed())
+        {
+            if (!m_gate_asked)
+            {
+                m_gate_asked = true;
+                auto alive = m_alive;
+                m_gate.when_open([this, alive]()
+                {
+                    if (!*alive)
+                        return;
+                    m_gate_asked = false;
+                    resume_gated();
+                });
+            }
+            return;
+        }
+        auto w = std::move(m_gated.front());
+        m_gated.pop_front();
+        next(w);
+    }
+}
+
 void connection::end()
 {
     if (m_ended)
@@ -363,6 +411,26 @@ void connection::next(const std::shared_ptr<work>& w)
     }
     w->last_session = h.session_id;
     w->last_tree    = h.tree_id;
+    // Work against the store waits while the listener's connections have as much under way as the store can ask its
+    // shards (backpressure: the client is answered later, never refused); its message id is taken when it goes on.
+    const bool gated = starts_work(h.command) && m_gate.closed;
+    if (gated && !m_ended && m_gate.closed())
+    {
+        m_gated.push_back(w);
+        if (!m_gate_asked)
+        {
+            m_gate_asked = true;
+            auto alive = m_alive;
+            m_gate.when_open([this, alive]()
+            {
+                if (!*alive)
+                    return;
+                m_gate_asked = false;
+                resume_gated();
+            });
+        }
+        return;
+    }
     // Each message id is taken once and only from those granted, so a recorded request cannot be played again
     // (MS-SMB2 3.3.5.2.3); a CANCEL takes none.
     if (m_ended || (h.command != static_cast<uint16_t>(cmd::cancel) && !consume(h.message_id, h.credit_charge)))
@@ -381,10 +449,14 @@ void connection::next(const std::shared_ptr<work>& w)
         return;
     }
     auto alive = m_alive;
-    dispatch(w, h, msg, [this, alive, w, h](uint32_t status, answer_body body)
+    if (gated)
+        m_gate.count(+1);
+    dispatch(w, h, msg, [this, alive, w, h, gated](uint32_t status, answer_body body)
     {
         if (!*alive)
             return;
+        if (gated)
+            m_gate.count(-1);
         answer(w, h, status, std::move(body));
         ++w->at;
         // An operation gone asynchronous in a related compound holds the ones after it, which depend on it, until it

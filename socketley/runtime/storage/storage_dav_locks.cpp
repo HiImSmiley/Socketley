@@ -656,7 +656,7 @@ void storage_run::handle_op(std::string body, std::function<void(fs::fs_err)> cb
         lock_decide(std::move(body), [read](std::string answer) { read(answer); });
         return;
     }
-    m_node.fs_call(0, std::move(body), [read, cb](bool ok, std::string_view answer)
+    m_node.fs_call_patiently(0, std::move(body), [read, cb](bool ok, std::string_view answer)
     {
         if (!ok)
         {
@@ -681,7 +681,7 @@ void storage_run::handle_call(std::string body, std::function<void(fs::fs_err, s
         lock_decide(std::move(body), [read](std::string answer) { read(answer); });
         return;
     }
-    m_node.fs_call(0, std::move(body), [read, cb](bool ok, std::string_view answer)
+    m_node.fs_call_patiently(0, std::move(body), [read, cb](bool ok, std::string_view answer)
     {
         if (!ok)
         {
@@ -770,8 +770,8 @@ void storage_run::breaks_sent(std::vector<fs::lease_break> breaks)
         w.u32(b.to);
         w.u32(b.epoch);
         w.flag(b.ack);
-        // A shard that does not take it has lost the open, whose break then ends by its deadline.
-        m_node.fs_call(shard, "K" + w.take(), [](bool, std::string_view) {});
+        // Waits for room rather than leave the break to its deadline; a shard that does not take it has lost the open.
+        m_node.fs_call_patiently(shard, "K" + w.take(), [](bool, std::string_view) {});
     }
 }
 
@@ -981,7 +981,7 @@ void storage_run::flushes_sent(const std::vector<uint64_t>& opens, std::function
         bytes::writer w;
         w.u64(id);
         // A shard that does not answer has lost the open, whose writes are then as committed as they will be.
-        m_node.fs_call(shard, "C" + w.take(), [alive, one](bool, std::string_view)
+        m_node.fs_call_patiently(shard, "C" + w.take(), [alive, one](bool, std::string_view)
         {
             if (!alive.expired() && *alive.lock())
                 one();

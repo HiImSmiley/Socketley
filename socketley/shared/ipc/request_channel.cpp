@@ -1,6 +1,7 @@
 #include "request_channel.h"
 #include "../loop/event_loop.h"
 #include "../util/logging.h"
+#include "../util/settings.h"
 
 #include <algorithm>
 
@@ -34,6 +35,14 @@ const char* overload_bound_name(overload_bound b)
 namespace
 {
 
+// The parked table's bound, MAX_PARKED unless SOCKETLEY_REQUEST_PARKED_MAX lowers it for a test that must fill it.
+size_t parked_max()
+{
+    static const size_t v = static_cast<size_t>(
+        socketley::settings::number<uint64_t>("SOCKETLEY_REQUEST_PARKED_MAX").value_or(request_channel::MAX_PARKED));
+    return v;
+}
+
 // What a bound is, in the words of the one log line it gets.
 std::string overload_bound_text(overload_bound b)
 {
@@ -44,8 +53,8 @@ std::string overload_bound_text(overload_bound b)
         case overload_bound::queue_bytes:
             return "the request queue's bytes are at their bound";
         case overload_bound::parked:
-            return "the table of requests awaiting an answer is full (" + std::to_string(request_channel::MAX_PARKED) +
-                   ", background work " + std::to_string(request_channel::MAX_PARKED_BACKGROUND) + ")";
+            return "the table of requests awaiting an answer is full (" + std::to_string(parked_max()) +
+                   ", background work " + std::to_string(parked_max() * 3 / 4) + ")";
         case overload_bound::wakeup:
             return "the ring took no wakeup for the queue";
         case overload_bound::way:
@@ -59,6 +68,11 @@ std::string overload_bound_text(overload_bound b)
 }
 
 }   // namespace
+
+size_t request_channel::parked_bound()
+{
+    return parked_max();
+}
 
 void request_channel::note_overloaded(overload_bound b)
 {
@@ -312,6 +326,7 @@ void request_channel::complete_deferred(uint64_t ticket, request_status st,
         return;   // answered twice, or withdrawn by drop_origin(); either is fine
 
     const parked_request p = it->second;
+    m_parked_served -= p.served;
     m_parked.erase(it);
 
     if (st == request_status::ok)
@@ -343,19 +358,36 @@ uint64_t request_channel::park(request_origin* origin, uint64_t cookie,
                                const request_sink* sink, request_class cls)
 {
     // Background work stops short as in post(), or a flood of it fills the table a waiting client parks in.
-    const size_t limit = (cls == request_class::background) ? MAX_PARKED_BACKGROUND : MAX_PARKED;
+    const size_t limit = (cls == request_class::background) ? parked_max() * 3 / 4 : parked_max();
     if (!origin)
         return 0;
-    if (m_parked.size() >= limit)
+    if (m_parked.size() - m_parked_served >= limit)
     {
         note_overloaded(overload_bound::parked);
         return 0;
     }
+    return enter_parked(origin, cookie, sink, false);
+}
+
+uint64_t request_channel::park_served(request_origin* origin, uint64_t cookie, const request_sink* sink)
+{
+    if (!origin)
+        return 0;
+    if (m_parked_served >= parked_max() * 3 / 4)
+    {
+        note_overloaded(overload_bound::parked);
+        return 0;
+    }
+    return enter_parked(origin, cookie, sink, true);
+}
+
+uint64_t request_channel::enter_parked(request_origin* origin, uint64_t cookie, const request_sink* sink, bool served)
+{
     if (!origin_live(origin))
         m_origins.push_back(origin);
     const uint64_t ticket = m_next_ticket++;
-    m_parked.emplace(ticket, parked_request{origin, cookie, sink,
-                                            std::chrono::steady_clock::now()});
+    m_parked.emplace(ticket, parked_request{origin, cookie, sink, std::chrono::steady_clock::now(), served});
+    m_parked_served += served;
     m_parked_most = std::max(m_parked_most, m_parked.size());
     arm_park_sweep();
     return ticket;
@@ -363,7 +395,11 @@ uint64_t request_channel::park(request_origin* origin, uint64_t cookie,
 
 void request_channel::withdraw(uint64_t ticket)
 {
-    m_parked.erase(ticket);
+    if (const auto it = m_parked.find(ticket); it != m_parked.end())
+    {
+        m_parked_served -= it->second.served;
+        m_parked.erase(it);
+    }
 }
 
 void request_channel::drop_origin(const request_origin* origin)
@@ -371,7 +407,15 @@ void request_channel::drop_origin(const request_origin* origin)
     // Parked requests first, since a ticket whose origin is gone can never be
     // delivered and is the one way this map grows without bound.
     for (auto it = m_parked.begin(); it != m_parked.end(); )
-        it = (it->second.origin == origin) ? m_parked.erase(it) : std::next(it);
+    {
+        if (it->second.origin != origin)
+        {
+            ++it;
+            continue;
+        }
+        m_parked_served -= it->second.served;
+        it = m_parked.erase(it);
+    }
 
     for (auto it = m_queue.begin(); it != m_queue.end(); )
     {
