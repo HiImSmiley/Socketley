@@ -217,7 +217,8 @@ public:
     void put8(uint8_t v)  { if (room(1)) m_buf[m_len++] = v; }
     void put16(uint16_t v) { if (room(2)) { wr16(m_buf + m_len, v); m_len += 2; } }
     void put32(uint32_t v) { if (room(4)) { wr32(m_buf + m_len, v); m_len += 4; } }
-    void put(const void* p, size_t n) { if (room(n)) { std::memcpy(m_buf + m_len, p, n); m_len += n; } }
+    // Nothing for nothing: an empty string_view's data() is null, which memcpy may not be given even for 0 bytes.
+    void put(const void* p, size_t n) { if (n && room(n)) { std::memcpy(m_buf + m_len, p, n); m_len += n; } }
     void patch16(size_t at, uint16_t v) { wr16(m_buf + at, v); }
 
     // A name, pointing at a suffix already written when there is one and offering its own suffixes to later names.

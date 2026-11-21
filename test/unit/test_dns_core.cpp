@@ -152,6 +152,26 @@ TEST_CASE("message: what is not one well-formed query is refused the way RFC 103
     CHECK(read(query("a.example", type::A, true, option(4242, "abc")), q) == query_verdict::ok);
 }
 
+TEST_CASE("writer: nothing put is nothing written, from a null pointer too")
+{
+    // An EDE with no text is put as an empty string_view, whose data() is null (UBSan's null memcpy source before).
+    uint8_t buf[16]{};
+    writer w(buf, sizeof buf);
+    w.put(std::string_view{}.data(), 0);
+    w.put(nullptr, 0);
+    CHECK(w.size() == 0);
+    CHECK_FALSE(w.overflowed());
+    w.put("ab", 2);
+    CHECK(w.size() == 2);
+    // And an EDE without text written as one with: its code and nothing more.
+    uint8_t out[512]{};
+    writer o(out, sizeof out);
+    opt_out opt;
+    opt.ede_code = ede::stale_answer;
+    REQUIRE(write_opt(o, opt));
+    CHECK(o.size() == 11 + 6);
+}
+
 TEST_CASE("message: the OPT written back carries EDE, cookie and keepalive, and pads the message to its block")
 {
     uint8_t buf[2048]{};
