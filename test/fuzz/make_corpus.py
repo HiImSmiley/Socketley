@@ -3246,6 +3246,31 @@ def kafka_seeds():
     out["resp_apiversions_v0"] = bytes([0x80 | 18, 0]) + struct.pack(">hi", 35, 1) + struct.pack(">hhh", 0, 3, 11)
     return out
 
+# Noise IK with cacophony's keys and prologue (fuzz_noise.cpp): its first and second messages, and transport records
+# the fixed handshake's initiator sealed, made with the noiseprotocol package once and kept as bytes.
+NOISE_M1 = bytes.fromhex("ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79440b03ddc7aac5123d06a1b23b71670e32e76c28239a7ca4ac8f784de7e44c1adbfc6e83fef7352a58d9d56157400c0a737b1d171ce368229c7b752ac25b8faf4eca690f6d896f543be02c996ab2b86b76")
+NOISE_M2 = bytes.fromhex("95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d9b5a8927f0ac9655ef76833bc7e5561f42e691ac8404efd6fbd6308b6a27c")
+NOISE_RECORDS = bytes.fromhex(
+    "001919642dfac4992cc69847f5e7a672d202dbf29db481295fe5890010cc4d00da93a5107dd0232473c914f158041078196e912aa487b5291f8c91edd7447c46df2171e19546410c5baa1e5dcdeb43cfe443cbe2782dd7fe9f5246d81740531ead65c0a2082f9c9072a723cdab283d19efceecfbe97171cac5436950ce5f9e369b9bfc309f4a35042bc7a0ecca0a466ba31aca21b4265b3ee3583b89eb21d21c698bbf05cbf4c4e6598b5d1d3d50d7c417161749a31c06d137a1e15de5888f4686714e6804935d5204f672f9e70dfd9d1ed88fc772bdec48aba5b108573ac39dfc7a43df71c921c9ea0dd6fd712c5bdcd951f4b42bd5d68a2669a6ac5ccdd32524a1ee02cc86cbc41539c4b2a631e1890afccfe5bdbcd5f627f768bae4d02f6170d23bcf4190531c86042af217a4e290b757499f0b3fef813868a702757be814ff84c14adee3842e49019fe1da848ff8310a94ec67ba874cb0ac6bd4b7badf938a2fe6b609ab3a956cbc1be00fa28968485cb1b9f2c4b30f61fb20a427f0cd3bafcb33b62f2b8b6266ab0080c3ce88229d0131467f4dbd4e0984da8fc8c168ee679e0ef2ea7a872eb93a22d0493fee52067745c285a9c4daf4bb6d34b539fbb3b6ff365b0b36226bcdfa2ba0df2a2cef7fffcb334bd9875afc3cdaf879249a46dc892f5b7a44729970a3e578280439de91281947592e8efb76cbf96ef4322c63d4262d27f71f553f6b7979ed2c1eddfaebf109d23d941c1f6537f61f3205ddc3be21463a54d8f258757441482c0d063c77653322d79563167d5e9418815731963b812c2cb361995c86eb58ac9e2b02599a718bf4d73d7b1dce14170c2aade7860fbd647b6d1c58ec4e1a0ed1258e2015ea4345d692ff2e157e29f2d71e216c1d1611ada4671189b97e07ea8aec42784a8b07bd9d4ec424902be00b1e91cd9e4a9dd92680c834f3b602223b5e9b945dca3ff01a73ab93ff593ab385e210851c3724ca1a6a1d1c76b503d53a93f2c1290567b756dc9bc8bf998216fe52d2c2288a0ed048a710d48cdefb0761d7d9ac5c2bc137a4298c366f51c61b0f8fc63887d3839939448d21517f4f60a993467b5298940f1696435d8800ebdec97c4f9855a5dc4b4fbbf168c1020609ac4b7bbe7a3a0349e95017c8a1903161c22ae67254681eaa814f4237328255fe30475cca1f1e8e0a95638ebd2892dd3444d3d843449c92def3eac1fd86cb8181d6a0acf670f697c5e5ce1ad8a9164fcdcc4d02ebbcf9dfa8127b033677a34d2cb9576a6a8cbcad139c271042f3a9c28f1481e211eeac9192f5df5deb2d2821e51023339e70e59ade9f19114443917bd587df9ab5c3e4711bd8aa857c7bfc3f8e1638c1b971e5920d3948ad1adfd8e055488ed77d07cdeca5108eef9fb739314bdfd7281cc7291c6b87edf05b88c5529f2bafa678303991cb1d4913961a87c0f7ad0d73d5d594225a4ec2f88d0c6a3366b7fd461a51d0ccb095e7f0d4a5fba78eede8ee2fc1d559f20d578a33d773268a82b8b6bece")
+
+
+def noise_seeds():
+    flipped = bytearray(NOISE_M1)
+    flipped[40] ^= 1
+    return {
+        "first_message": b"\x00\x00" + NOISE_M1,
+        "first_message_cut": b"\x00\x00" + NOISE_M1[:95],
+        "first_message_flipped": b"\x00\x00" + bytes(flipped),
+        "second_message": b"\x01\x00" + NOISE_M2,
+        "second_message_short": b"\x01\x00" + NOISE_M2[:47],
+        "records_whole": b"\x02\x00" + NOISE_RECORDS,
+        "records_cut_7": b"\x02\x07" + NOISE_RECORDS,
+        "records_then_forged": b"\x02\x00" + NOISE_RECORDS[:32] + bytes([NOISE_RECORDS[32] ^ 1]) + NOISE_RECORDS[33:],
+        "record_shorter_than_tag": b"\x02\x00\x00\x0f" + b"\x00" * 15,
+        "record_partial": b"\x02\x03" + NOISE_RECORDS[:300],
+    }
+
+
 def tunnelmux_frame(t, stream, payload=b""):
     return struct.pack(">IBI", len(payload), t, stream) + payload
 
@@ -3922,6 +3947,7 @@ def main(argv):
                         ("mqtt", mqtt_seeds()),
                         ("mail", mail_seeds()),
                         ("tunnelmux", tunnelmux_seeds()),
+                        ("noise", noise_seeds()),
                         ("sshcert", sshcert_seeds()),
                         ("httpcodecs", httpcodecs_seeds()),
                         ("mailsessions", mailsessions_seeds()),

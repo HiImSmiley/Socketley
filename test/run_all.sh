@@ -310,6 +310,7 @@ fuzz_corpus_of() {
         fuzz_resp_dispatch)  corpus=respdispatch ;;
         fuzz_sieve_budget)   corpus=sievebudget ;;
         fuzz_tunnel_mux)     corpus=tunnelmux ;;
+        fuzz_noise)          corpus=noise ;;
         fuzz_kafka_request)  corpus=kafka ;;
         fuzz_stream_web)     corpus=streamweb ;;
         fuzz_stream_routes)  corpus=streamroutes ;;
