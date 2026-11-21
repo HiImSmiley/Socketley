@@ -997,7 +997,9 @@ public:
     uint64_t stage(const change_note& n) override;
     void touched(const change_note& n) override
     {
-        fs_touched(n.bucket, n.key);
+        // A drive's own commit ends no client's lease: its writer's breaks went with each WRITE.
+        if (!n.who.drive)
+            fs_touched(n.bucket, n.key);
         fs_changed(n);
     }
     void staged(uint64_t ticket, std::function<void()> then) override;
@@ -1786,10 +1788,6 @@ private:
     // Each of `opens` has its writes committed, on whichever shard it is, and then `then`.
     void flushes_sent(const std::vector<uint64_t>& opens, std::function<void()> then);
     void flush_delivered(uint64_t open, std::function<void()> done);
-    // The keys a drive is committing, as shard 0 has been told of them, whose change ends no lease.
-    std::unordered_map<std::string, uint32_t> m_fs_own_puts;
-    // Shard 0 told a drive's commit of `key` begins (or ends), `then` once it has heard.
-    void fs_own_put(const std::string& key, bool begins, std::function<void()> then);
     // The staging the opens of each key on this shard write, while any open has it.
     std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
     std::shared_ptr<fs::staging> live_staging(const std::string& bucket, const std::string& key) const;

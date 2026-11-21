@@ -350,7 +350,7 @@ public:
         };
         // A commit asked for while one runs goes when it is over, with the bytes as they are then; one of a staging
         // that is the object already, with nothing written since, has nothing to do.
-        if (m_pump || m_announcing || m_committing || m_renewing)
+        if (m_pump || m_committing || m_renewing)
         {
             m_queued.push_back(std::move(cb));
             return;
@@ -360,18 +360,10 @@ public:
             cb(fs::fs_err::ok);
             return;
         }
-        // Shard 0 hears of it first, so the change it makes ends no client's lease: the writer's breaks went with
-        // each WRITE, and the key's owner, which tells shard 0 of every change, cannot tell this one from another's.
-        m_announcing = true;
-        auto self = shared_from_this();
-        m_run.fs_own_put(m_bucket + '\0' + m_key, true, [this, self, cb = std::move(cb)]() mutable
-        {
-            m_announcing = false;
-            if (m_hdr)
-                commit_in_place(std::move(cb));
-            else
-                start(std::move(cb));
-        });
+        if (m_hdr)
+            commit_in_place(std::move(cb));
+        else
+            start(std::move(cb));
     }
 
     // The commit by streaming the bytes into a put, for a bucket that encrypts its objects or keeps versions, once
@@ -383,7 +375,6 @@ public:
         {
             if (e != fs::fs_err::ok)
             {
-                m_run.fs_own_put(m_bucket + '\0' + m_key, false, []() {});
                 cb(e);
                 return;
             }
@@ -397,10 +388,10 @@ public:
         auto op = m_run.begin_own_put(m_bucket, m_key, object_meta{}, m_size, err, false);
         if (!op)
         {
-            m_run.fs_own_put(m_bucket + '\0' + m_key, false, []() {});
             cb(fs::fs_err::io);
             return;
         }
+        op->set_origin(drive_origin());
         auto pm = std::make_shared<pump>();
         pm->op = std::move(op);
         pm->buf.resize(chunk);
@@ -900,6 +891,7 @@ private:
                             req.key      = m_key;
                             req.tmp_name = m_tmp;
                             req.meta     = meta;
+                            req.who      = drive_origin();
                             // The name is the store's from here, whether the commit is made or not; this descriptor
                             // reads the bytes on.
                             m_run.m_store.drop_tmp(m_bucket, {});
@@ -1021,6 +1013,7 @@ private:
                     req.key      = m_key;
                     req.tmp_name = jname;
                     req.meta     = meta;
+                    req.who      = drive_origin();
                     req.in_place = true;
                     req.base     = m_under_meta;
                     req.base_ino = plan->ino;
@@ -1140,11 +1133,18 @@ private:
         }, [self]() {});
     }
 
+    // Who a commit of this staging is the change of: a drive's, which the key's owner tells shard 0 nothing of.
+    static change_origin drive_origin()
+    {
+        change_origin o;
+        o.drive = true;
+        return o;
+    }
+
     // A commit in place answered: as the streamed one is, then whatever waited for it.
     void end_in_place(const std::function<void(fs::fs_err)>& cb, fs::fs_err e)
     {
         m_committing = false;
-        m_run.fs_own_put(m_bucket + '\0' + m_key, false, []() {});
         auto queued = std::move(m_queued);
         m_queued.clear();
         auto self = shared_from_this();
@@ -1334,7 +1334,6 @@ private:
     void end(const std::shared_ptr<pump>& p, fs::fs_err e)
     {
         p->done = true;
-        m_run.fs_own_put(m_bucket + '\0' + m_key, false, []() {});
         auto cb = std::move(p->cb);
         p->cb = nullptr;
         auto self = std::move(p->self);
@@ -1487,8 +1486,6 @@ private:
     std::vector<std::function<void()>> m_held;
     // The commit under way, held here so the put waiting for room has an owner, and those asked for meanwhile.
     std::shared_ptr<pump> m_pump;
-    // Shard 0 is being told of a commit, which those asked meanwhile wait behind.
-    bool m_announcing{false};
     std::vector<std::function<void(fs::fs_err)>> m_queued;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };

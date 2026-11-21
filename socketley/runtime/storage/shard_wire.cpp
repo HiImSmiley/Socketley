@@ -50,12 +50,14 @@ void put_origin(bytes::writer& w, const change_origin& who)
     w.bytes(who.source_version);
     w.flag(who.cluster);
     w.bytes(who.stamp);
+    w.flag(who.drive);
 }
 
 bool get_origin(bytes::reader& r, change_origin& who)
 {
     return r.bytes(who.principal, 1024) && r.bytes(who.source_ip, 64) && r.flag(who.replica) &&
-           r.bytes(who.source_version, 64) && r.flag(who.cluster) && r.bytes(who.stamp, 128);
+           r.bytes(who.source_version, 64) && r.flag(who.cluster) && r.bytes(who.stamp, 128) &&
+           r.flag(who.drive);
 }
 
 bool status_byte(bytes::reader& r, st& s)

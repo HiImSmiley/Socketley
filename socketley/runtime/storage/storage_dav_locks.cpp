@@ -517,30 +517,11 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             state_told({bucket}, [answer, s]() { answer(err_reply(s)); });
             return;
         }
-        // A drive's commit, which its writer's own breaks went before.
-        case 'O':
-        {
-            bool begins = false;
-            if (!r.bytes(bucket, 2048) || !r.flag(begins))
-                break;
-            if (begins)
-                ++m_fs_own_puts[bucket];
-            else if (const auto it = m_fs_own_puts.find(bucket); it != m_fs_own_puts.end() && --it->second == 0)
-                m_fs_own_puts.erase(it);
-            answer(err_reply(fs::fs_err::ok));
-            return;
-        }
         case 'Y':
         {
             std::string lease;
             if (!r.bytes(bucket, 2048) || !r.bytes(lease, 64))
                 break;
-            // A change the key's owner saw, which is a drive's own commit.
-            if (lease.empty() && m_fs_own_puts.contains(bucket))
-            {
-                answer(err_reply(fs::fs_err::ok));
-                return;
-            }
             std::vector<fs::lease_break> breaks = m_handles.written(bucket, lease, now);
             const bool any = !breaks.empty();
             breaks_sent(std::move(breaks));
@@ -1031,13 +1012,6 @@ void storage_run::break_delivered(const fs::lease_break& b)
         m_break_sinks.erase(it);
 }
 
-void storage_run::fs_own_put(const std::string& key, bool begins, std::function<void()> then)
-{
-    bytes::writer w;
-    w.bytes(key);
-    w.flag(begins);
-    handle_op("O" + w.take(), [then](fs::fs_err) { then(); });
-}
 
 void storage_run::fs_touched(const std::string& bucket, const std::string& key)
 {

@@ -392,6 +392,8 @@ struct change_origin
     // Another node of the cluster made the change, which no node sends on, and the stamp it made it with.
     bool        cluster{false};
     std::string stamp{};
+    // A drive's commit of a file its client wrote, whose writes told shard 0 of the leases they break as they came.
+    bool        drive{false};
 };
 
 // A change of what a version keeps in its header's slots, made in place by the owner of its key.
