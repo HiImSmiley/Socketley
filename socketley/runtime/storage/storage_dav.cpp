@@ -139,7 +139,7 @@ bool split_dav(std::string_view rest, std::string& bucket, std::string& key, con
 
 bool storage_run::dav_offers(const std::shared_ptr<conn>& c, const share_rule& r, uint8_t& grants)
 {
-    grants = c->anonymous || !c->user ? 0 : grants_of(r, c->user->id);
+    grants = c->anonymous || !c->user ? 0 : grants_of(r, c->user->id, c->user->groups);
     if (!(r.protocols & share_webdav) || !m_store.has_bucket(r.bucket))
         return false;
     if (!r.from.empty())

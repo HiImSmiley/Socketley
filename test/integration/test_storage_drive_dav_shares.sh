@@ -15,6 +15,7 @@
 #     moving a file out of the share onto a key it gives him nothing on
 #   * read_only, protocols or from not applied over WebDAV
 #   * --test taking a share file create would refuse
+#   * group:<name> not given to the group's members, or given to others
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -60,6 +61,11 @@ protocols = smb
 [leer]
 bucket = fotos
 prefix = leer/
+
+[gruppe]
+bucket = fotos
+prefix = team/
+read   = group:leser
 SHARES
 drive_start davshares --shares "$F"
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
@@ -69,7 +75,7 @@ code() { local who=$1; shift; dav "$who" -o /dev/null -w '%{http_code}' "$@"; }
 hrefs() { grep -o '<D:href>[^<]*</D:href>' | sed 's/<[^>]*>//g' | sort | tr '\n' ' '; }
 
 check "the root lists the shares offered over WebDAV, and the buckets no share is named after" \
-    "$(dav "$ANN" -X PROPFIND -H 'Depth: 1' "$U/~dav/" | hrefs)" "/~dav/ /~dav/fotos/ /~dav/leer/ /~dav/lesen/ /~dav/team/ "
+    "$(dav "$ANN" -X PROPFIND -H 'Depth: 1' "$U/~dav/" | hrefs)" "/~dav/ /~dav/fotos/ /~dav/gruppe/ /~dav/leer/ /~dav/lesen/ /~dav/team/ "
 check "a share's listing names its files in its own terms" \
     "$(dav "$BEN" -X PROPFIND -H 'Depth: 1' "$U/~dav/team/" | hrefs)" "/~dav/team/ /~dav/team/doc.txt "
 check "an empty share folder is there all the same" "$(code "$ANN" -X PROPFIND -H 'Depth: 0' "$U/~dav/leer/")" 207
@@ -93,4 +99,16 @@ if command -v smbclient >/dev/null 2>&1; then
     check "which SMB offers" "$(smbclient -L 127.0.0.1 -p "$PS" -U "$KA%$SA" -m SMB3_11 2>&1 | grep -cE '^\s+nursmb\s+Disk')" 1
 fi
 check "a name that is no share is the bucket, as the web interface reads it" "$(dav "$ANN" "$U/~dav/fotos/pub/p.txt")" "pub doc"
+
+# group:<name>: the members of an IAM group. An admin key, which the credentials file is read again for, makes the
+# group leser and puts cid in it.
+ADMIN=AKIADRIVEADMIN000000:driveadminsecretdriveadminsecretdrivead0
+{ echo "${ADMIN}"; cat "$T/creds"; } > "$T/creds.new" && mv "$T/creds.new" "$T/creds"
+iam() { curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:iam" -u "$ADMIN" -d "$1&Version=2010-05-08" "$U/"; }
+check "a share for a group is no share to a user outside it" "$(code "$CID" "$U/~dav/gruppe/doc.txt")" 404
+for _ in $(seq 1 50); do [ "$(iam 'Action=CreateGroup&GroupName=leser')" = 200 ] && break; sleep 0.1; done
+check "an admin puts cid in the group leser" "$(iam 'Action=AddUserToGroup&GroupName=leser&UserName=cid')" 200
+for _ in $(seq 1 50); do [ "$(code "$CID" "$U/~dav/gruppe/doc.txt")" = 200 ] && break; sleep 0.1; done
+check "and the share lets its members read" "$(dav "$CID" "$U/~dav/gruppe/doc.txt")" "team doc"
+check "and nothing more" "$(code "$CID" -X PUT --data-binary x "$U/~dav/gruppe/g.txt")" 403
 drive_done

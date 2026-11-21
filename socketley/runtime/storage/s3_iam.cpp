@@ -1378,13 +1378,15 @@ struct api
         }
         if (a == "AddUserToGroup" || a == "RemoveUserFromGroup")
         {
-            auto ut = s.users.find(text("UserName"));
-            if (ut == s.users.end())
-                return no_entity("user", text("UserName"));
+            // A user of the credentials file joins a group as IAM's own do, its policies then theirs too and the
+            // group a share's rights may name.
             const std::string g = text("GroupName");
             if (!s.groups.count(g))
                 return no_entity("group", g);
-            auto& gs = ut->second.groups;
+            iam_user* uu = user_or_file(text("UserName"));
+            if (!uu)
+                return no_entity("user", text("UserName"));
+            auto& gs = uu->groups;
             auto it = std::find(gs.begin(), gs.end(), g);
             if (a == "AddUserToGroup" && it == gs.end())
                 gs.push_back(g);

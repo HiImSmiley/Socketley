@@ -163,8 +163,8 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
             {
                 const size_t comma = value.find(',', pos);
                 const std::string_view one = trim(value.substr(pos, comma == std::string_view::npos ? value.size() - pos : comma - pos));
-                if (one.starts_with("group:"))
-                    return fail(key + " names " + std::string(one) + ": groups are not taken yet; name the users");
+                if (one == "group:")
+                    return fail(key + " names a group without its name, such as group:familie");
                 if (one.empty() || one.find_first_of(" \t") != std::string_view::npos)
                     return fail(key + " is a list of users, or *, separated by commas");
                 who.emplace_back(one);
@@ -210,13 +210,18 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     return true;
 }
 
-uint8_t grants_of(const share_rule& r, std::string_view user)
+uint8_t grants_of(const share_rule& r, std::string_view user, const std::vector<std::string>& groups)
 {
     if (user.empty())
         return 0;
-    const auto names = [user](const std::vector<std::string>& who)
+    const auto names = [user, &groups](const std::vector<std::string>& who)
     {
-        return std::any_of(who.begin(), who.end(), [user](const std::string& w) { return w == "*" || w == user; });
+        return std::any_of(who.begin(), who.end(), [user, &groups](const std::string& w)
+        {
+            if (w.starts_with("group:"))
+                return std::find(groups.begin(), groups.end(), std::string_view(w).substr(6)) != groups.end();
+            return w == "*" || w == user;
+        });
     };
     uint8_t g = 0;
     if (names(r.read))

@@ -27,7 +27,8 @@ struct share_rule
     // The addresses it is offered to; empty for any the listener admits.
     std::vector<ip_block> from;
     // Users the share lets read, write (and remove), or do anything to its files, beside what IAM and the bucket's
-    // policy let them do and short of what they deny (share_P76 6.3.10); `*` is every signed-in user.
+    // policy let them do and short of what they deny (share_P76 6.3.10); `group:<name>` the members of an IAM group,
+    // `*` every signed-in user.
     std::vector<std::string> read, write, admin;
     // The protocols it is offered over (share_protocol bits): SMB and WebDAV unless `protocols` names fewer.
     uint8_t protocols{0xFF};
@@ -35,8 +36,8 @@ struct share_rule
 
 inline constexpr uint8_t share_smb = 1, share_webdav = 2;
 
-// What a share grants `user` (an id; empty for a guest), as fs::grant_* bits.
-uint8_t grants_of(const share_rule& r, std::string_view user);
+// What a share grants `user` (an id; empty for a guest), a member of `groups`, as fs::grant_* bits.
+uint8_t grants_of(const share_rule& r, std::string_view user, const std::vector<std::string>& groups = {});
 
 struct share_set
 {

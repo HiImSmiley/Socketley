@@ -39,6 +39,8 @@ struct user_identity
     std::shared_ptr<const bucket_policy> session_policy;
     // The policies the IAM API gave a user of the credentials file, beside the file's own.
     std::shared_ptr<const bucket_policy> iam_policy;
+    // The IAM groups it is a member of, by name, which a drive's share may give rights to (group:<name>).
+    std::vector<std::string> groups;
 
     // Nothing but a bucket policy's Deny can refuse this user anything.
     bool unrestricted() const { return admin && !has_policy && !session_policy && !iam_policy; }

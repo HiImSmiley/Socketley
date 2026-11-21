@@ -125,7 +125,7 @@ TEST_CASE("read, write and admin name users or everyone signed in, each right ta
     CHECK(grants_of(s.shares[1], "eve") == fs::grant_read);
     // A guest is no signed-in user, even for *.
     CHECK(grants_of(s.shares[1], "") == 0);
-    CHECK(refusal("[ok]\nread = group:familie\n") == "line 2: read names group:familie: groups are not taken yet; name the users");
+    CHECK(refusal("[ok]\nread = group:\n") == "line 2: read names a group without its name, such as group:familie");
     CHECK(refusal("[ok]\nwrite = ann,,ben\n") == "line 2: write is a list of users, or *, separated by commas");
 }
 
@@ -155,4 +155,19 @@ TEST_CASE("protocols names smb and webdav, both without it, and refuses what thi
     CHECK(s.shares[2].protocols == (share_smb | share_webdav));
     CHECK(refusal("[a]\nprotocols = smb, nfs\n") == "line 2: nfs is not served by this socketley yet; protocols names smb and webdav");
     CHECK(refusal("[a]\nprotocols = gopher\n") == "line 2: protocols is a list of smb and webdav, not gopher");
+}
+
+TEST_CASE("group:<name> grants the members of an IAM group, and nobody else")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("[g]\nread = group:familie\nwrite = group:eltern, ann\n", s, why));
+    using socketley::storage::grants_of;
+    namespace fs = socketley::fs;
+    CHECK(grants_of(s.shares[0], "kid", {"familie"}) == fs::grant_read);
+    CHECK(grants_of(s.shares[0], "mum", {"familie", "eltern"}) == (fs::grant_read | fs::grant_write));
+    CHECK(grants_of(s.shares[0], "ann") == (fs::grant_read | fs::grant_write));
+    CHECK(grants_of(s.shares[0], "eve", {"nachbarn"}) == 0);
+    // A user named like a group is not its member.
+    CHECK(grants_of(s.shares[0], "familie") == 0);
 }

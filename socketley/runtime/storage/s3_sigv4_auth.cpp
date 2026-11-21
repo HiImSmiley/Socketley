@@ -682,6 +682,13 @@ void sigv4_authenticator::add_iam(credential_set& set)
                 copy->iam_policy = std::move(extra);
                 set.replace_user(std::move(copy));
             }
+            // The groups the IAM API put a user of the file in, which a share's rights may name.
+            if (!iu.groups.empty())
+            {
+                auto copy = std::make_shared<user_identity>(*set.find_user(name));
+                copy->groups = iu.groups;
+                set.replace_user(std::move(copy));
+            }
             // Disabled is no sign-in for a user of the file too; the keys the file holds stay the file's to revoke.
             if (const auto d = iu.tags.find(std::string(iam_tag_disabled)); d != iu.tags.end() && d->second == "true")
             {
@@ -713,6 +720,7 @@ void sigv4_authenticator::add_iam(credential_set& set)
         u->iam_id       = iu.id;
         u->iam_path     = iu.path;
         u->disabled     = tag(iam_tag_disabled) == "true";
+        u->groups       = iu.groups;
         const std::string doc = iam_user_policy(st, iu);
         if (!doc.empty())
             compiled(*u, doc);

@@ -1929,6 +1929,8 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     const bool addressed = sockaddr_of(w.address, peer);
     const std::vector<bucket_info> all = m_run.m_store.buckets();
     const std::string_view user = c->anonymous || !c->user ? std::string_view{} : std::string_view(c->user->id);
+    static const std::vector<std::string> none;
+    const std::vector<std::string>& groups = c->anonymous || !c->user ? none : c->user->groups;
     for (const share_rule& r : file->shares)
     {
         // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
@@ -1937,7 +1939,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
             (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer)))))
             continue;
         const auto b = std::find_if(all.begin(), all.end(), [&r](const bucket_info& i) { return i.name == r.bucket; });
-        const uint8_t grants = grants_of(r, user);
+        const uint8_t grants = grants_of(r, user, groups);
         if (b == all.end() || (!grants && !m_run.lists_bucket(c, *b)))
             continue;
         fs::share s;

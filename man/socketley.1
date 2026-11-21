@@ -14889,7 +14889,9 @@ or both, the protocols it is offered over; both without it. NFS, SFTP and FTP
 are refused by name, as this release serves none.
 .TP
 .BR read ", " write ", " admin
-Users, by the names their credentials have, or
+Users, by the names their credentials have,
+.BI group: name
+for the members of an IAM group (AddUserToGroup), or
 .B *
 for every signed-in user, whom the share lets read and list its files, also write
 and remove them, or do anything to them. A right is given beside what IAM and the
@@ -14909,8 +14911,7 @@ Internet.
 .PP
 A share name is up to 80 characters, none of
 .BR "\e / : * ? \(dq < > | [ ]" ,
-and the same in any case. Settings the drives do not act on yet (groups in the
-rights, recycle bins, versions, Time Machine and others) are refused by name, so a
+and the same in any case. Settings the drives do not act on yet (recycle bins, versions, Time Machine and others) are refused by name, so a
 file never seems to do what it does not.
 .PP
 Over WebDAV, a path under
