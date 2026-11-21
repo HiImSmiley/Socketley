@@ -1051,6 +1051,10 @@ private:
     void finish_parked_read(proxy_backend_connection* bconn,
                             struct io_uring_cqe* cqe, io_request* req);
     void warn_pool_unbidden();
+    // A request a backend closed on before a byte of its answer, sent again once on a fresh connection when it may be.
+    bool reissue_allowed(const proxy_client_connection* conn) const;
+    // One line a minute for the requests answered 502 because their backend closed before answering, with how many.
+    void note_closed_before_answer(const proxy_client_connection* conn);
     // Sends an idempotent request again on a fresh connection when the socket
     // it was taken from parking for closed before a byte of the answer, true
     // when the client has been dealt with and the caller must return.
@@ -1720,6 +1724,8 @@ private:
     // per instance because the condition is a property of the backend rather
     // than of one connection.
     bool m_pool_unbidden_warned{false};
+    int64_t m_closed_before_answer_said_ms{0};
+    uint64_t m_closed_before_answer_unsaid{0};
     // The same finding on an encrypted socket, as a separate flag because
     // there the bytes are routine and what OpenSSL made of them is the
     // evidence.

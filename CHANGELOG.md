@@ -19,6 +19,12 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Fixed
 
+- A proxy sends a request once more, on a fresh backend connection, when its
+  backend closes before a byte of the answer and asking twice changes nothing
+  (GET, HEAD, PUT, DELETE, OPTIONS, and a DoH query POSTed), fresh connection
+  or pooled; then, or for any other request, it answers 502 and says so in the
+  log, a line a minute.
+
 - A resolver's DoH listener takes as many connections as its entrance opens,
   up to half the process's open-file limit: it took 256 and closed every one
   past them at once, which 128 HTTP/2 clients reached, and DoH then answered

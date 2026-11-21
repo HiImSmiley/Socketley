@@ -6,6 +6,7 @@
 #include "../../shared/loop/blocking_write.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/turn_clock.h"
+#include "../../shared/util/wall_clock.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/runtime/stats_text.h"
 #include "../../shared/lua/lua_context.h"
@@ -4222,6 +4223,10 @@ void proxy_instance::drive_client_request(proxy_client_connection* conn, int fd,
         // shape of all: both requests in the first read of a fresh connection.
         bound_pipelined_hold(conn);
 
+        // Kept to be sent again if the backend closes before a byte of the answer, on a fresh connection as on a
+        // pooled one (a pooled one says so again as it is taken).
+        conn->ex.reissue_ok = reissue_allowed(conn);
+
         bool ours = false;
         if (SOCKETLEY_UNLIKELY(!connect_to_backend(conn, target, &ours)))
         {
@@ -4276,11 +4281,14 @@ void proxy_instance::drive_client_request(proxy_client_connection* conn, int fd,
             forward_to_backend(conn, std::string_view(conn->partial.data(), n));
             // A retry resends saved_request, so a small body goes onto it as it
             // is forwarded and only a larger one gives the retry up.
-            if (conn->ex.retries_remaining > 0 && !conn->ex.saved_request.empty() &&
+            if ((conn->ex.retries_remaining > 0 || conn->ex.reissue_ok) && !conn->ex.saved_request.empty() &&
                 conn->ex.saved_request.size() + n <= RETRY_KEEP_BYTES)
                 conn->ex.saved_request.append(conn->partial.data(), n);
             else
+            {
                 conn->ex.retries_remaining = 0;
+                conn->ex.reissue_ok = false;
+            }
             if (!chunked)
                 conn->ex.body_remaining -= n;
             conn->partial.erase(0, n);
@@ -4437,10 +4445,16 @@ void proxy_instance::handle_backend_read(struct io_uring_cqe* cqe, io_request* r
                 // answer is most likely the backend's idle close crossing this
                 // request, which HAProxy retries on a fresh connection and
                 // does not hold against the backend.
-                if (m_protocol == protocol_http && conn->reused && !teardown_is_ours &&
-                    !ce.client->ex.response_started && !ce.client->closing &&
-                    reissue_unanswered(ce.client, conn))
-                    return;
+                // A fresh connection the backend closed is its failure, charged as one; the request still goes once
+                // more, on a connection of its own (the backend at its limit closes the newest and keeps the rest).
+                if (m_protocol == protocol_http && !teardown_is_ours && !ce.client->ex.response_started &&
+                    !ce.client->closing && ce.client->ex.reissue_ok)
+                {
+                    if (!conn->reused)
+                        note_backend_failure(ce.client);
+                    if (reissue_unanswered(ce.client, conn))
+                        return;
+                }
 
                 // "The backend answered" is not "bytes arrived", so the charge
                 // is stated over the framing state -- all three terms, because
@@ -4482,8 +4496,8 @@ void proxy_instance::handle_backend_read(struct io_uring_cqe* cqe, io_request* r
                     // client with it.
                     cconn->ex.backend_fd = -1;
                     conn->client_fd = -1;
-                    if (!try_retry(cconn))
-                        answer_gateway_failure(cconn, false);
+                    if (!try_retry(cconn) && answer_gateway_failure(cconn, false))
+                        note_closed_before_answer(cconn);
                     close_pair(-1, fd);
                     return;
                 }
@@ -8856,10 +8870,9 @@ bool proxy_instance::take_parked_backend(proxy_client_connection* conn)
     b->reused = true;
     b->idle_since = {};
 
-    // Kept whole in saved_request only when nothing of it is still to arrive,
-    // which is what lets reissue_unanswered() send it again.
-    conn->ex.reissue_ok = retry_safe_method(conn->ex.method, m_mesh.retry_all) &&
-                       !conn->ex.body_unbounded && conn->ex.body_remaining == 0;
+    // Kept whole in saved_request, its body with it as it arrives, which is what lets reissue_unanswered() send it
+    // again.
+    conn->ex.reissue_ok = reissue_allowed(conn);
 
     // A new exchange framed from its first byte, with a HEAD's missing body
     // told as backend_pool_acquire tells it, and without a new generation
@@ -8949,10 +8962,45 @@ void proxy_instance::drop_parked_backend(proxy_backend_connection* bconn)
     close_pair(-1, bconn->fd);
 }
 
+bool proxy_instance::reissue_allowed(const proxy_client_connection* conn) const
+{
+    // A body still to arrive past what a retry keeps cannot be sent again whole.
+    if (conn->ex.body_unbounded || conn->ex.saved_request.size() + conn->ex.body_remaining > RETRY_KEEP_BYTES)
+        return false;
+    if (retry_safe_method(conn->ex.method, m_mesh.retry_all))
+        return true;
+    // A DoH query (RFC 8484 4.1) asks a question, and asking it again changes nothing, POSTed or not.
+    if (conn->ex.method != "POST")
+        return false;
+    const std::string_view r = conn->ex.saved_request;
+    const size_t end = r.find("\r\n\r\n");
+    const std::string_view head = r.substr(0, end == std::string_view::npos ? r.size() : end);
+    static constexpr std::string_view want = "\r\ncontent-type: application/dns-message";
+    return std::search(head.begin(), head.end(), want.begin(), want.end(), [](char a, char b) {
+               return (a >= 'A' && a <= 'Z' ? char(a | 0x20) : a) == b;
+           }) != head.end();
+}
+
+void proxy_instance::note_closed_before_answer(const proxy_client_connection* conn)
+{
+    ++m_closed_before_answer_unsaid;
+    const int64_t now = socketley::wall::now_ms_coarse();
+    if (m_closed_before_answer_said_ms && now - m_closed_before_answer_said_ms < 60000)
+        return;
+    m_closed_before_answer_said_ms = now;
+    LOG_WARN(("proxy " + std::string(get_name()) + ": " + std::to_string(m_closed_before_answer_unsaid) +
+              " request(s) answered 502, their backend (" + conn->ex.backend_host + ":" +
+              std::to_string(conn->ex.backend_port) + " the latest) having closed before answering")
+                 .c_str());
+    m_closed_before_answer_unsaid = 0;
+}
+
 bool proxy_instance::reissue_unanswered(proxy_client_connection* cconn,
                                         proxy_backend_connection* bconn)
 {
-    if (!cconn->ex.reissue_ok || cconn->ex.saved_request.empty())
+    // Whole: a body not yet all kept would go out short.
+    if (!cconn->ex.reissue_ok || cconn->ex.saved_request.empty() || cconn->ex.body_remaining != 0 ||
+        cconn->ex.body_unbounded)
         return false;
     // Once, so a fresh connection that fails the same way takes the ordinary
     // road and is charged for it.
@@ -10010,7 +10058,8 @@ void proxy_instance::handle_connect(struct io_uring_cqe* cqe, io_request* req)
     if (!conn->ex.saved_request.empty())
     {
         forward_to_backend(conn, conn->ex.saved_request);
-        if (m_mesh.retry_count <= 0)
+        // Kept while it may be sent again: by --retry, or once if the backend closes before answering.
+        if (m_mesh.retry_count <= 0 && !conn->ex.reissue_ok)
             conn->ex.saved_request.clear();
     }
 
