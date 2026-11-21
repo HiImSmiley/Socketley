@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../../shared/crypto/jwt_verify.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/util/transparent_string.h"
 
@@ -19,23 +20,11 @@ typedef struct evp_pkey_st EVP_PKEY;
 namespace socketley::idp
 {
 
-// The cookie an idp runtime signs a browser in with, which every runtime that trusts it reads.
-inline constexpr std::string_view session_cookie_name = "skl_idp";
-// The subject of a token the client credentials grant gave, before the client's id; no account id starts so.
-inline constexpr std::string_view service_prefix = "client:";
-// The same session as a cookie of the provider's host alone, which the provider takes its own sign-in from where it is
-// served over HTTPS: a page on another name under the same domain can set a skl_idp of its own that the browser sends
-// here first (at a longer path), but no __Host- cookie of another host's.
-inline constexpr std::string_view host_cookie_name = "__Host-skl_idp";
-// The cookie a browser keeps once an account has signed in on it, which only the provider reads.
-inline constexpr std::string_view known_cookie_name = "skl_idp_known";
 // What an unknown user's password is checked against, a hash of the cost of a real one that no password makes: a
 // constant, so no shard derives one on its loop.
 inline constexpr std::string_view no_account_hash =
     "$scrypt$ln=14,r=8,p=1$UtWLNVX5FXTOzqls4cWkRQ==$NZlBUc0O7vs30nuIN9cFX8vTusUv0k0BmpAwoVusHuc=";
 
-// The client `socketley login` signs in as, and so the one a tunnel edge takes when no --idp-audience is named.
-inline constexpr std::string_view cli_client = "socketley";
 
 // One relying party from --clients: an id, a secret (empty for a public client, which must use PKCE), and the
 // addresses a browser may be sent back to, compared whole.
@@ -187,46 +176,6 @@ std::string sign_secret_token(std::string_view secret, std::string_view typ, std
 bool verify_secret_token(std::string_view secret, std::string_view typ, std::string_view issuer, std::string_view token,
                          int64_t now, claims& out, std::string& why);
 
-// When a token of this provider was given, to the millisecond its own claim says, or its iat's second.
-int64_t issued_ms(const claims& c);
 
-// An account's standing as the provider publishes it beside its key, for a runtime that verifies its sessions alone:
-// whether it is an admin, disabled or told to set its password again, and since when its sign-ins hold.
-struct standing
-{
-    int64_t revoked_before{0};
-    bool admin{false};
-    bool disabled{false};
-    bool reset{false};
-    // The sessions signed out one at a time, by the sid each names, while they would still verify.
-    std::vector<std::string> ended;
-
-    // Whether a sign-in given at `issued` milliseconds still holds.
-    bool admits(int64_t issued) const { return !disabled && !reset && issued >= revoked_before; }
-    // Whether the session naming `sid` was signed out on its own.
-    bool ended_session(std::string_view sid) const
-    {
-        return !sid.empty() && std::find(ended.begin(), ended.end(), sid) != ended.end();
-    }
-};
-using standing_table = std::unordered_map<std::string, standing, string_hash, string_equal>;
-
-// A session signed out on its own, a field each, so.<sid> holding when it would have expired.
-inline constexpr std::string_view signed_out_prefix = "so.";
-// Whether an account's standing line is made from this field.
-inline bool shapes_standing(std::string_view field)
-{
-    return field == "revoked_before" || field == "groups" || field == "disabled" || field == "reset" ||
-           field.starts_with(signed_out_prefix);
-}
-
-// The file's first line, which names its format.
-inline constexpr std::string_view standing_format = "socketley-idp-standing 1\n";
-
-// One account's line, `<id> <revoked_before> <flags>` and then each ended sid, the flags `a` admin, `d` disabled and
-// `r` reset, or `-`.
-void append_standing(std::string& out, std::string_view id, const standing& s);
-// The file whole, or false and `out` untouched when it is not one, so a reader keeps what it had.
-bool parse_standing(std::string_view text, standing_table& out);
 
 }   // namespace socketley::idp

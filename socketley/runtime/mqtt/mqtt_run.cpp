@@ -17,7 +17,7 @@
 #include "../../shared/ipc/mqtt_command.h"
 #include "mqtt_instance.h"
 #include "mqtt_lua.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/ws_protocol.h"

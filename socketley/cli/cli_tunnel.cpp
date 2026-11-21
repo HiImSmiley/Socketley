@@ -37,7 +37,7 @@
 #include "../shared/net/peer_address.h"
 #include "../shared/net/public_suffix.h"
 #include "../shared/net/tunnel_mux.h"
-#include "../runtime/idp/idp_logic.h"
+#include "../shared/http/session_verifier.h"
 #include "../shared/net/endpoint.h"
 
 namespace

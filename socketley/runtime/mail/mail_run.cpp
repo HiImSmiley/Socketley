@@ -35,7 +35,7 @@
 #include "mail_rspamd.h"
 #include "mail_srs.h"
 #include "mail_verify.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/util/random_id.h"

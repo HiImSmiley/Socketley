@@ -23,7 +23,7 @@
 #include "metrics_scrape.h"
 #include "metrics_store.h"
 #include "../db/db_schema.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/key_bar.h"
 #include "../../shared/loop/event_loop.h"

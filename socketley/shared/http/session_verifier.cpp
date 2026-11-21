@@ -1,4 +1,4 @@
-#include "idp_session.h"
+#include "session_verifier.h"
 
 #include <algorithm>
 #include <charconv>
@@ -8,17 +8,108 @@
 
 #include <sys/stat.h>
 
-#include "idp_instance.h"
-#include "idp_logic.h"
-#include "../../shared/util/logging.h"
-#include "../../shared/json/json_doc.h"
-#include "../../shared/crypto/jwt_verify.h"
-#include "../../shared/persist/read_file.h"
-#include "../../shared/util/wall_clock.h"
-#include "../../shared/http/cookie.h"
+#include "../persist/paths.h"
+#include "../util/logging.h"
+#include "../json/json_doc.h"
+#include "../persist/read_file.h"
+#include "../util/wall_clock.h"
+#include "cookie.h"
+#include "url.h"
+
+std::string idp_jwks_path(std::string_view runtime_name)
+{
+    return (socketley_paths::resolve().state_dir / "idp" / (std::string(runtime_name) + ".jwks")).string();
+}
+
+std::string idp_standing_path(std::string_view runtime_name)
+{
+    return (socketley_paths::resolve().state_dir / "idp" / (std::string(runtime_name) + ".standing")).string();
+}
 
 namespace socketley::idp
 {
+
+int64_t issued_ms(const claims& c)
+{
+    const auto read = [&](std::string_view k) {
+        int64_t v = 0;
+        if (const auto it = c.find(k); it != c.end())
+            std::from_chars(it->second.data(), it->second.data() + it->second.size(), v);
+        return v;
+    };
+    const int64_t ms = read("iat_ms");
+    return ms ? ms : read("iat") * 1000;
+}
+
+void append_standing(std::string& out, std::string_view id, const standing& s)
+{
+    out.append(id).append(" ").append(std::to_string(s.revoked_before)).append(" ");
+    const size_t flags = out.size();
+    if (s.admin)
+        out += 'a';
+    if (s.disabled)
+        out += 'd';
+    if (s.reset)
+        out += 'r';
+    if (out.size() == flags)
+        out += '-';
+    for (const std::string& sid : s.ended)
+        out.append(" ").append(sid);
+    out += '\n';
+}
+
+bool parse_standing(std::string_view text, standing_table& out)
+{
+    if (!text.starts_with(standing_format))
+        return false;
+    text.remove_prefix(standing_format.size());
+    standing_table read;
+    while (!text.empty())
+    {
+        const size_t nl = text.find('\n');
+        // A line cut short is a file being written, which a rename never shows, so the whole is refused.
+        if (nl == std::string_view::npos)
+            return false;
+        const std::string_view line = text.substr(0, nl);
+        text.remove_prefix(nl + 1);
+        const size_t a = line.find(' ');
+        const size_t b = a == std::string_view::npos ? a : line.find(' ', a + 1);
+        if (b == std::string_view::npos || a == 0)
+            return false;
+        standing s;
+        const auto [end, ec] = std::from_chars(line.data() + a + 1, line.data() + b, s.revoked_before);
+        if (ec != std::errc{} || end != line.data() + b)
+            return false;
+        const size_t c = line.find(' ', b + 1);
+        if (c != std::string_view::npos)
+            for (std::string_view rest = line.substr(c + 1);;)
+            {
+                const size_t sp = rest.find(' ');
+                const std::string_view sid = rest.substr(0, sp);
+                if (sid.empty())
+                    return false;
+                s.ended.emplace_back(sid);
+                if (sp == std::string_view::npos)
+                    break;
+                rest.remove_prefix(sp + 1);
+            }
+        for (const char f : line.substr(b + 1, c == std::string_view::npos ? c : c - b - 1))
+        {
+            if (f == 'a')
+                s.admin = true;
+            else if (f == 'd')
+                s.disabled = true;
+            else if (f == 'r')
+                s.reset = true;
+            else if (f != '-')
+                return false;
+        }
+        read.insert_or_assign(std::string(line.substr(0, a)), std::move(s));
+    }
+    out = std::move(read);
+    return true;
+}
+
 
 
 session_verifier::session_verifier() = default;
@@ -234,7 +325,7 @@ std::string session_verifier::login_url(std::string_view return_to)
     reload();
     if (m_issuer.empty())
         return {};
-    return m_issuer + "/login?rd=" + url_encode(return_to);
+    return m_issuer + "/login?rd=" + socketley::http::url_encode(return_to, false);
 }
 
 std::string session_verifier::logout_url(std::string_view return_to)
@@ -244,7 +335,7 @@ std::string session_verifier::logout_url(std::string_view return_to)
     reload();
     if (m_issuer.empty())
         return {};
-    return m_issuer + "/logout?post_logout_redirect_uri=" + url_encode(return_to);
+    return m_issuer + "/logout?post_logout_redirect_uri=" + socketley::http::url_encode(return_to, false);
 }
 
 }   // namespace socketley::idp

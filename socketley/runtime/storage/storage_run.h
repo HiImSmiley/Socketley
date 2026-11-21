@@ -45,7 +45,7 @@
 #include "s3_auth.h"
 #include "s3_users.h"
 #include "../../shared/net/failure_bar.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/http/h3_endpoint.h"
 #include "../../shared/storage/storage_rpc.h"
 #include "shard_node.h"

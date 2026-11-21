@@ -45,7 +45,7 @@
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/persist/segment_log.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 
 class stream_instance;
 

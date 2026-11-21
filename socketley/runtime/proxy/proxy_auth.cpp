@@ -14,7 +14,7 @@
 
 #include "../../shared/util/logging.h"
 #include "../storage/s3_sigv4_auth.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/crypto/mac.h"

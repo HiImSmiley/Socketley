@@ -27,7 +27,7 @@
 #include "../../shared/http/key_bar.h"
 #include "db_shard.h"
 #include "db_store.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/lua/db_call.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/runtime/latency_histogram.h"

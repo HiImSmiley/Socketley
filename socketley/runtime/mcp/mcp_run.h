@@ -15,7 +15,7 @@
 #include "../../shared/http/key_bar.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/util/transparent_string.h"
 
 class mcp_instance;

@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../idp/idp_session.h"
+#include "../../shared/http/session_verifier.h"
 #include "../proxy/proxy_auth.h"
 #include "../../shared/crypto/enrollment.h"
 #include "../../shared/http/cookie.h"

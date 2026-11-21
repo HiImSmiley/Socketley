@@ -18,7 +18,7 @@
 #include "../shared/loop/blocking_write.h"
 #include "../shared/persist/read_file.h"
 #include "../shared/util/ascii.h"
-#include "../runtime/idp/idp_logic.h"
+#include "../shared/http/session_verifier.h"
 #include "../shared/persist/replaced_file.h"
 
 namespace fs = std::filesystem;

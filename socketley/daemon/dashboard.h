@@ -9,7 +9,7 @@
 // draws at start, HttpOnly and SameSite=Strict, good for twelve hours unless signed out or its key's secret changes or
 // goes; a change also carries the page's own header, which no other site's request can. Without the credentials the
 // page shows the figures, not the log or a zone, and changes nothing.
-#include "../runtime/idp/idp_session.h"
+#include "../shared/http/session_verifier.h"
 #include <cstdint>
 #include <memory>
 #include <mutex>
