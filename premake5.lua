@@ -855,6 +855,43 @@ project "test_lru_index"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Tests: the search library ───
+--
+-- shared/search/ with the little of shared/util it reads, nothing of the daemon.
+
+local function search_unit(name)
+    project(name)
+        kind "ConsoleApp"
+        language "C++"
+        cppdialect "C++latest"
+        targetdir ("bin/%{cfg.buildcfg}")
+        location("%{wks.location}")
+        includedirs { "thirdparty/doctest", "socketley" }
+        files {
+            "test/unit/" .. name .. ".cpp",
+            "socketley/shared/search/**.cpp",
+            "socketley/shared/util/unicode.cpp",
+            "socketley/shared/util/crc.cpp",
+        }
+        filter "configurations:Debug"
+            defines { "DEBUG" }
+            symbols "On"
+        filter {}
+        filter "configurations:Release"
+            defines { "NDEBUG" }
+            optimize "Full"
+        filter {}
+        filter "configurations:Sanitize"
+            defines { "DEBUG" }
+            symbols "On"
+            buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+            linkoptions { "-fsanitize=address,undefined" }
+        filter {}
+end
+
+search_unit "test_search_text"
+search_unit "test_search_engine"
+
 -- ─── Test: flag value parsers ───
 --
 -- Header-only, so nothing links against the daemon: the four parsers are

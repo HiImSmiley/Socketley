@@ -1,0 +1,322 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+#include "../../socketley/shared/search/filter.h"
+#include "../../socketley/shared/search/index.h"
+#include "../../socketley/shared/search/search.h"
+
+#include <cstdlib>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace socketley::search;
+using socketley::json::jvalue;
+using search_index = socketley::search::index;
+
+namespace
+{
+
+jvalue parse(const std::string& s)
+{
+    jvalue v;
+    REQUIRE(socketley::json::json_reader(s, socketley::json::json_policy{64, true, false, false}).document(v));
+    return v;
+}
+
+// Writes `docs` (one JSON object each) as one batch, replacing.
+void add(search_index& ix, const std::vector<std::string>& docs, write_op::kind k = write_op::kind::replace)
+{
+    std::vector<write_op> ops;
+    for (const auto& d : docs)
+    {
+        write_op op;
+        op.k = k;
+        op.doc = parse(d);
+        ops.push_back(std::move(op));
+    }
+    staged_batch st = ix.stage(ops, std::nullopt);
+    REQUIRE(st.error.empty());
+    built_batch b = ix.build(st);
+    REQUIRE(b.ok);
+    ix.publish(st, b);
+}
+
+void remove(search_index& ix, const std::string& key)
+{
+    std::vector<write_op> ops(1);
+    ops[0].k = write_op::kind::remove;
+    ops[0].key = key;
+    staged_batch st = ix.stage(ops, std::nullopt);
+    built_batch b = ix.build(st);
+    ix.publish(st, b);
+}
+
+std::unique_ptr<search_index> memory_index(std::shared_ptr<index_settings> s = nullptr)
+{
+    std::string why;
+    auto ix = search_index::create({}, std::string("id"), why);
+    REQUIRE(ix);
+    if (s)
+        ix->adopt_settings(s);
+    return ix;
+}
+
+std::vector<std::string> ids(const view& v, const search_request& r)
+{
+    search_result res;
+    search_error err;
+    REQUIRE(run_search(v, r, res, err, "t"));
+    std::vector<std::string> out;
+    for (const auto& h : res.hits)
+    {
+        const jvalue d = parse(h.json);
+        out.push_back(value_at(d, "id")->s);
+    }
+    return out;
+}
+
+search_request q(const std::string& text)
+{
+    search_request r;
+    r.q = text;
+    return r;
+}
+
+using v = std::vector<std::string>;
+
+}   // namespace
+
+TEST_CASE("ordinals are given lowest free first and kept on replace, so ties fall in Meilisearch's order")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"a","t":"x"})", R"({"id":"b","t":"x"})", R"({"id":"c","t":"x"})"});
+    remove(*ix, "b");
+    add(*ix, {R"({"id":"d","t":"x"})"});
+    CHECK(ids(*ix->current(), q("")) == v{"a", "d", "c"});
+    add(*ix, {R"({"id":"a","t":"y"})"});
+    CHECK(ids(*ix->current(), q("")) == v{"a", "d", "c"});
+    CHECK(ix->current()->size() == 3);
+}
+
+TEST_CASE("words, typo and proximity put the better documents first")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"1","t":"alpha x y z beta"})", R"({"id":"2","t":"alpha beta"})", R"({"id":"3","t":"alpha"})",
+              R"({"id":"4","t":"alhpa beta"})", R"({"id":"5","t":"beta alpha"})"});
+    // All words before some, no typo before a typo, near before far.
+    CHECK(ids(*ix->current(), q("alpha beta")) == v{"2", "5", "1", "4", "3"});
+}
+
+TEST_CASE("the last word is a prefix, a typo needs five letters, the first letter counts double")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"1","t":"hello"})", R"({"id":"2","t":"help"})", R"({"id":"3","t":"computer"})"});
+    CHECK(ids(*ix->current(), q("hel")) == v{"1", "2"});
+    CHECK(ids(*ix->current(), q("hel ")).empty());
+    CHECK(ids(*ix->current(), q("compuetr")) == v{"3"});
+    CHECK(ids(*ix->current(), q("xomputer ")).empty());
+    CHECK(ids(*ix->current(), q("hepl ")).empty());
+}
+
+TEST_CASE("phrases, negatives and the matching strategy")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"1","t":"new york city"})", R"({"id":"2","t":"york new"})", R"({"id":"3","t":"old york"})"});
+    CHECK(ids(*ix->current(), q("\"new york\"")) == v{"1"});
+    // Both hold york; at position 0 in 2 and 1 in 1, so wordPosition puts 2 first.
+    CHECK(ids(*ix->current(), q("york -old")) == v{"2", "1"});
+    // Negations alone: every document but what they name, in the order they were added, with a score that is a number.
+    CHECK(ids(*ix->current(), q("-old")) == v{"1", "2"});
+    search_request neg = q("-old");
+    neg.show_score = true;
+    neg.show_details = true;
+    CHECK(ids(*ix->current(), neg) == v{"1", "2"});
+    search_request all = q("new york");
+    all.strategy = matching::all;
+    CHECK(ids(*ix->current(), all).size() == 2);
+    // `last` drops `york` and keeps documents with `new` only.
+    CHECK(ids(*ix->current(), q("new zebra")) == v{"1", "2"});
+}
+
+TEST_CASE("filters: equality any element, numbers and numeric strings, ranges, EXISTS, NULL, EMPTY")
+{
+    auto s = std::make_shared<index_settings>();
+    s->filterable = {{"g"}, {"y"}, {"t"}};
+    auto ix = memory_index(s);
+    add(*ix, {R"({"id":"1","g":["Romance","Drama"],"y":2015})", R"({"id":"2","g":"Action","y":"2015"})",
+              R"({"id":"3","t":""})", R"({"id":"4","t":null})", R"({"id":"5","t":[]})", R"({"id":"6","t":"x"})"});
+    const auto f = [&](const std::string& text) {
+        filter_node n;
+        filter_error e;
+        REQUIRE_MESSAGE(parse_filter(text, n, e), e.message);
+        search_request r;
+        r.filters.push_back(n);
+        return ids(*ix->current(), r);
+    };
+    CHECK(f("g = drama") == v{"1"});
+    CHECK(f("g = DRAMA OR g = action") == v{"1", "2"});
+    CHECK(f("y = 2015") == v{"1", "2"});
+    CHECK(f("y > 2014") == v{"1", "2"});
+    CHECK(f("y 2016 TO 2020").empty());
+    CHECK(f("t IS EMPTY") == v{"3", "5"});
+    CHECK(f("t IS NULL") == v{"4"});
+    CHECK(f("t EXISTS") == v{"3", "4", "5", "6"});
+    CHECK(f("t IS NOT EMPTY") == v{"1", "2", "4", "6"});
+    CHECK(f("g != drama") == v{"2", "3", "4", "5", "6"});
+}
+
+TEST_CASE("filter errors say what and where as Meilisearch does")
+{
+    filter_node n;
+    filter_error e;
+    CHECK_FALSE(parse_filter("genres =", n, e));
+    CHECK(e.message == "Was expecting a value but instead got nothing.\n9 `genres =`");
+    CHECK_FALSE(parse_filter("genres IN Drama", n, e));
+    CHECK(e.message == "Expected `[` after `IN` keyword.\n11-15 `genres IN Drama`");
+    CHECK_FALSE(parse_filter("genres = Drama year = 2015", n, e));
+    CHECK(e.message.rfind("Found unexpected characters at the end of the filter: `year = 2015`.", 0) == 0);
+    CHECK_FALSE(parse_filter("(genres = Drama", n, e));
+    CHECK(e.message == "Expression `(genres = Drama` is missing the following closing delimiter: `)`.\n1-15 `(genres = Drama`");
+    CHECK_FALSE(parse_filter("AND = x", n, e));
+    CHECK(parse_filter("a = 1 OR b = 2 AND c = 3", n, e));
+    CHECK(n.k == filter_node::kind::any_of);
+    // 36 nested parentheses pass, 37 do not; 147 chained NOTs pass, 148 do not.
+    const auto nest = [](int k) { return std::string(static_cast<size_t>(k), '(') + "a = 1" + std::string(static_cast<size_t>(k), ')'); };
+    CHECK(parse_filter(nest(36), n, e));
+    CHECK_FALSE(parse_filter(nest(37), n, e));
+    std::string nots;
+    for (int i = 0; i < 147; ++i)
+        nots += "NOT ";
+    CHECK(parse_filter(nots + "a = 1", n, e));
+    CHECK_FALSE(parse_filter("NOT " + nots + "a = 1", n, e));
+}
+
+TEST_CASE("sorting: numbers before strings before missing, both ways")
+{
+    auto s = std::make_shared<index_settings>();
+    s->sortable = {"p"};
+    auto ix = memory_index(s);
+    add(*ix, {R"({"id":"1","p":"b"})", R"({"id":"2","p":3})", R"({"id":"3"})", R"({"id":"4","p":1})",
+              R"({"id":"5","p":"a"})"});
+    search_request r;
+    r.sort = {"p:asc"};
+    CHECK(ids(*ix->current(), r) == v{"4", "2", "5", "1", "3"});
+    r.sort = {"p:desc"};
+    CHECK(ids(*ix->current(), r) == v{"2", "4", "1", "5", "3"});
+}
+
+TEST_CASE("ranking scores follow Meilisearch's formula")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"1","title":"the quick brown fox","body":"jumps over the lazy dog"})"});
+    search_request r = q("quick brown fox");
+    r.show_score = true;
+    r.show_details = true;
+    search_result res;
+    search_error err;
+    REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+    REQUIRE(res.hits.size() == 1);
+    CHECK(res.hits[0].score == doctest::Approx(0.9985919098822325));
+    CHECK(res.hits[0].json.find("\"wordPosition\":{\"order\":4,\"score\":0.9032258064516129}") != std::string::npos);
+}
+
+TEST_CASE("highlight marks the typed prefix and the whole of a typo; crop keeps n words around the match")
+{
+    auto ix = memory_index();
+    add(*ix, {R"({"id":"1","t":"Hello World"})",
+              R"({"id":"2","c":"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"})"});
+    search_request r = q("hel");
+    r.highlight = {"t"};
+    search_result res;
+    search_error err;
+    REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+    REQUIRE(res.hits.size() == 1);
+    CHECK(res.hits[0].json.find("\"_formatted\":{\"id\":\"1\",\"t\":\"<em>Hel</em>lo World\"}") != std::string::npos);
+    search_request c = q("ten");
+    c.crop = {"c"};
+    c.crop_length = 5;
+    REQUIRE(run_search(*ix->current(), c, res, err, "t"));
+    REQUIRE(res.hits.size() == 1);
+    CHECK(res.hits[0].json.find("\"c\":\"\xe2\x80\xa6" "eight nine ten eleven twelve\xe2\x80\xa6\"") != std::string::npos);
+}
+
+TEST_CASE("facets count over the candidates, the original of the lowest ordinal shown")
+{
+    auto s = std::make_shared<index_settings>();
+    s->filterable = {{"c"}, {"n"}};
+    auto ix = memory_index(s);
+    add(*ix, {R"({"id":"1","c":"Blue","n":10})", R"({"id":"2","c":"blue","n":2.5})", R"({"id":"3","c":"BLUE ","n":10})",
+              R"({"id":"4","c":"red"})"});
+    search_request r;
+    r.facets = {"c", "n"};
+    search_result res;
+    search_error err;
+    REQUIRE(run_search(*ix->current(), r, res, err, "t"));
+    REQUIRE(res.distribution.size() == 2);
+    CHECK(res.distribution[0].first == "c");
+    CHECK(res.distribution[0].second == std::vector<std::pair<std::string, uint64_t>>{{"Blue", 3}, {"red", 1}});
+    CHECK(res.distribution[1].second == std::vector<std::pair<std::string, uint64_t>>{{"10", 2}, {"2.5", 1}});
+    REQUIRE(res.stats.size() == 1);
+    CHECK(res.stats[0].second.first == 2.5);
+}
+
+TEST_CASE("an index on disk opens again as it was, segments merged as they pile up")
+{
+    char tmpl[] = "/tmp/skl-search-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    const std::string dir = std::string(tmpl) + "/i";
+    std::string why;
+    {
+        search_index::options o;
+        o.dir = dir;
+        o.sync = false;
+        o.max_segments = 3;
+        auto ix = search_index::create(o, std::string("id"), why);
+        REQUIRE(ix);
+        for (int i = 0; i < 12; ++i)
+        {
+            add(*ix, {"{\"id\":\"" + std::to_string(i) + "\",\"t\":\"k" + std::to_string(i) + " common\"}"});
+            if (auto m = ix->plan_merge())
+            {
+                REQUIRE(m->ok);
+                ix->publish_merge(*m);
+            }
+            ix->collect();
+        }
+        remove(*ix, "3");
+        CHECK(ix->current()->segs.size() <= 4);
+        CHECK(ids(*ix->current(), q("k3 ")).empty());
+        CHECK(ids(*ix->current(), q("k7 ")) == v{"7"});
+        CHECK(ids(*ix->current(), q("common")).size() == 11);
+    }
+    search_index::options o;
+    o.dir = dir;
+    auto ix = search_index::open(o, why);
+    REQUIRE_MESSAGE(ix, why);
+    CHECK(ix->current()->size() == 11);
+    CHECK(ids(*ix->current(), q("k3 ")).empty());
+    CHECK(ids(*ix->current(), q("k7 ")) == v{"7"});
+    CHECK(ids(*ix->current(), q("common")).size() == 11);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
+}
+
+TEST_CASE("a damaged segment file is refused, never read past its end")
+{
+    std::vector<staged_doc> docs(1);
+    docs[0].o = 0;
+    docs[0].key = "1";
+    docs[0].doc = parse(R"({"id":"1","t":"some words here","n":5,"_geo":{"lat":1,"lng":2}})");
+    field_map f;
+    text_cutter c;
+    auto seg = build_segment(docs, {}, f, c);
+    std::string bytes;
+    seg->write(bytes);
+    segment back;
+    REQUIRE(segment::read(bytes, back));
+    CHECK(back.words == seg->words);
+    for (size_t cut = 0; cut + 1 < bytes.size(); cut += 7)
+        CHECK_FALSE(segment::read(std::string_view(bytes).substr(0, cut), back));
+    std::string bad = bytes;
+    bad[bad.size() / 2] ^= 1;
+    CHECK_FALSE(segment::read(bad, back));
+}

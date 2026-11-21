@@ -1,0 +1,1003 @@
+#include "segment.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <tuple>
+
+#include "../json/json_escape.h"
+#include "../util/byte_codec.h"
+#include "../util/crc.h"
+
+namespace socketley::search
+{
+
+uint16_t field_map::id(std::string_view name)
+{
+    if (const auto it = m_ids.find(std::string(name)); it != m_ids.end())
+        return it->second;
+    const auto id = static_cast<uint16_t>(m_names.size());
+    m_names.emplace_back(name);
+    m_ids.emplace(std::string(name), id);
+    return id;
+}
+
+int field_map::find(std::string_view name) const
+{
+    const auto it = m_ids.find(std::string(name));
+    return it == m_ids.end() ? -1 : it->second;
+}
+
+std::string key_text(const jvalue& v)
+{
+    return v.s;
+}
+
+bool key_valid(const jvalue& v)
+{
+    if (v.k == jvalue::kind::number)
+    {
+        std::string_view s = v.s;
+        if (!s.empty() && s[0] == '-')
+            s.remove_prefix(1);
+        if (s.empty() || s.size() > 20)
+            return false;
+        return std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+    }
+    if (v.k != jvalue::kind::string || v.s.empty() || v.s.size() > 511)
+        return false;
+    return std::all_of(v.s.begin(), v.s.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+    });
+}
+
+const jvalue* value_at(const jvalue& doc, std::string_view path)
+{
+    const jvalue* at = &doc;
+    while (true)
+    {
+        if (at->k != jvalue::kind::object)
+            return nullptr;
+        // The longest member name that is the path or a dotted start of it, as a.b may be a key itself.
+        const jvalue* next = nullptr;
+        size_t used = 0;
+        for (const auto& [name, value] : at->members)
+            if (path.substr(0, name.size()) == name && (path.size() == name.size() || path[name.size()] == '.') &&
+                name.size() >= used)
+            {
+                next = &value;
+                used = name.size();
+            }
+        if (!next)
+            return nullptr;
+        if (used == path.size())
+            return next;
+        path.remove_prefix(used + 1);
+        at = next;
+    }
+}
+
+std::string number_text(std::string_view json_number)
+{
+    const bool integer = json_number.find_first_of(".eE") == std::string_view::npos;
+    if (integer)
+    {
+        int64_t i = 0;
+        uint64_t u = 0;
+        const char* b = json_number.data();
+        const char* e = b + json_number.size();
+        if (std::from_chars(b, e, i).ec == std::errc{} || std::from_chars(b, e, u).ec == std::errc{})
+            return std::string(json_number);
+    }
+    double d = 0;
+    std::from_chars(json_number.data(), json_number.data() + json_number.size(), d);
+    if (!std::isfinite(d))
+        return std::string(json_number);
+    char buf[64];
+    const double a = std::fabs(d);
+    if (d == 0 || (a >= 1e-5 && a < 1e16))
+    {
+        const auto r = std::to_chars(buf, buf + sizeof buf, d, std::chars_format::fixed);
+        std::string s(buf, r.ptr);
+        if (s.find('.') == std::string::npos)
+            s += ".0";
+        return s;
+    }
+    const auto r = std::to_chars(buf, buf + sizeof buf, d, std::chars_format::scientific);
+    std::string s(buf, r.ptr);
+    // C++ writes at least two exponent digits; serde_json writes them as they are.
+    const size_t e = s.find('e');
+    if (e != std::string::npos && e + 2 < s.size() && s[e + 2] == '0' && e + 3 < s.size())
+        s.erase(e + 2, 1);
+    return s;
+}
+
+void write_json(std::string& out, const jvalue& v)
+{
+    switch (v.k)
+    {
+        case jvalue::kind::null: out += "null"; break;
+        case jvalue::kind::boolean: out += v.b ? "true" : "false"; break;
+        case jvalue::kind::number: out += v.s; break;
+        case jvalue::kind::string: json::quote_into(out, v.s); break;
+        case jvalue::kind::array:
+            out += '[';
+            for (size_t i = 0; i < v.items.size(); ++i)
+            {
+                if (i)
+                    out += ',';
+                write_json(out, v.items[i]);
+            }
+            out += ']';
+            break;
+        case jvalue::kind::object:
+            out += '{';
+            for (size_t i = 0; i < v.members.size(); ++i)
+            {
+                if (i)
+                    out += ',';
+                json::quote_into(out, v.members[i].first);
+                out += ':';
+                write_json(out, v.members[i].second);
+            }
+            out += '}';
+            break;
+    }
+}
+
+std::string facet_norm(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' || s.front() == '\r'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\n' || s.back() == '\r'))
+        s.remove_suffix(1);
+    return text::lower(text::nfkd(s));
+}
+
+void segment::index_keys()
+{
+    key_local.clear();
+    key_local.reserve(keys.size());
+    for (uint32_t i = 0; i < keys.size(); ++i)
+        key_local.emplace(keys[i], i);
+}
+
+int64_t segment::local(ordinal o) const
+{
+    const auto it = std::lower_bound(ordinals.begin(), ordinals.end(), o);
+    return it != ordinals.end() && *it == o ? it - ordinals.begin() : -1;
+}
+
+size_t segment::first_word_at_or_after(std::string_view w) const
+{
+    return static_cast<size_t>(std::lower_bound(words.begin(), words.end(), w) - words.begin());
+}
+
+size_t segment::memory() const
+{
+    size_t n = ordinals.capacity() * 4 + post_doc.capacity() * 4 + post_pos.capacity() * 4 + positions.capacity() * 4 +
+               word_post.capacity() * 4 + doc_fields.capacity() * 4 + field_words.capacity() * 4 +
+               tombstones.capacity() * 4 + geo_doc.capacity() * 20;
+    for (const auto& k : keys)
+        n += k.capacity() + sizeof(std::string);
+    for (const auto& d : docs)
+        n += d.capacity() + sizeof(std::string);
+    for (const auto& w : words)
+        n += w.capacity() + sizeof(std::string);
+    for (const auto& [fid, f] : facets)
+    {
+        for (size_t i = 0; i < f.strings.size(); ++i)
+            n += f.strings[i].capacity() + f.originals[i].capacity() + f.string_docs[i].memory() + 64;
+        for (const auto& b : f.number_docs)
+            n += b.memory() + 8;
+        n += f.exists.memory() + f.nulls.memory() + f.empties.memory();
+    }
+    return n;
+}
+
+namespace
+{
+
+// What one batch's documents add to a segment while it is made.
+struct builder
+{
+    struct occurrence
+    {
+        uint32_t word;
+        ordinal o;
+        uint32_t pos;
+    };
+    std::unordered_map<std::string, uint32_t> word_ids;
+    std::vector<std::string> word_names;
+    std::vector<occurrence> occ;
+    struct facet_build
+    {
+        std::map<std::string, std::pair<std::string, std::vector<ordinal>>> strings;
+        std::map<double, std::vector<ordinal>> numbers;
+        std::vector<ordinal> exists, nulls, empties;
+    };
+    std::unordered_map<uint16_t, facet_build> facets;
+    std::unordered_map<uint16_t, uint32_t> field_docs;
+};
+
+constexpr size_t max_word_bytes = 250;
+constexpr uint32_t max_position = 65536;
+
+// A document's fields flattened as Meilisearch does: words with positions by its counter rules, values for facets.
+class flattener
+{
+public:
+    flattener(builder& b, field_map& fields, const text_cutter& cutter, ordinal o)
+        : m_b(b), m_fields(fields), m_cutter(cutter), m_o(o)
+    {
+    }
+
+    void document(const jvalue& doc)
+    {
+        for (const auto& [name, value] : doc.members)
+            member(name, value, false);
+        for (const auto& [fid, n] : m_counts)
+            m_field_words.push_back(uint32_t{fid} << 16 | std::min<uint32_t>(n, 0xffff));
+        std::sort(m_field_words.begin(), m_field_words.end());
+        for (const uint16_t fid : m_seen)
+            ++m_b.field_docs[fid];
+    }
+
+    std::vector<uint32_t> m_field_words;
+
+private:
+    struct counter
+    {
+        bool called{false};
+        uint32_t at{0};
+    };
+
+    uint16_t fid(const std::string& path)
+    {
+        const uint16_t id = m_fields.id(path);
+        if (std::find(m_seen.begin(), m_seen.end(), id) == m_seen.end())
+        {
+            m_seen.push_back(id);
+            m_b.facets[id].exists.push_back(m_o);
+        }
+        return id;
+    }
+
+    // A call of the field's counter: 0 the first time, after that 8 past the last word it indexed.
+    uint32_t call(uint16_t id)
+    {
+        counter& c = m_counters[id];
+        if (!c.called)
+        {
+            c.called = true;
+            c.at = 0;
+        }
+        else
+            c.at += 8;
+        return c.at;
+    }
+
+    void member(const std::string& path, const jvalue& v, bool nested)
+    {
+        const uint16_t id = fid(path);
+        switch (v.k)
+        {
+            case jvalue::kind::object:
+                if (v.members.empty())
+                {
+                    call(id);
+                    m_b.facets[id].empties.push_back(m_o);
+                    return;
+                }
+                if (nested)
+                    call(id);
+                for (const auto& [name, value] : v.members)
+                    member(path + "." + name, value, true);
+                return;
+            case jvalue::kind::array:
+                if (v.items.empty())
+                {
+                    call(id);
+                    m_b.facets[id].empties.push_back(m_o);
+                    return;
+                }
+                if (nested)
+                    call(id);
+                for (const jvalue& item : v.items)
+                    element(path, id, item);
+                return;
+            default: leaf(path, id, v); return;
+        }
+    }
+
+    void element(const std::string& path, uint16_t id, const jvalue& v)
+    {
+        switch (v.k)
+        {
+            case jvalue::kind::object:
+                if (v.members.empty())
+                {
+                    call(id);
+                    return;
+                }
+                for (const auto& [name, value] : v.members)
+                    member(path + "." + name, value, true);
+                return;
+            case jvalue::kind::array:
+                if (v.items.empty())
+                {
+                    call(id);
+                    return;
+                }
+                for (const jvalue& item : v.items)
+                    element(path, id, item);
+                return;
+            default: leaf(path, id, v); return;
+        }
+    }
+
+    void leaf(const std::string& path, uint16_t id, const jvalue& v)
+    {
+        auto& f = m_b.facets[id];
+        std::string text;
+        switch (v.k)
+        {
+            case jvalue::kind::null:
+                f.nulls.push_back(m_o);
+                call(id);
+                return;
+            case jvalue::kind::boolean:
+                text = v.b ? "true" : "false";
+                add_string(f, text, text);
+                break;
+            case jvalue::kind::number:
+            {
+                double d = 0;
+                std::from_chars(v.s.data(), v.s.data() + v.s.size(), d);
+                if (std::isfinite(d))
+                    f.numbers[d].push_back(m_o);
+                text = number_text(v.s);
+                break;
+            }
+            case jvalue::kind::string:
+            {
+                text = v.s;
+                if (v.s.empty())
+                    f.empties.push_back(m_o);
+                else
+                    add_string(f, facet_norm(v.s), v.s);
+                // A string that reads as a number is a number to filters and sorting too.
+                double d = 0;
+                const auto r = std::from_chars(v.s.data(), v.s.data() + v.s.size(), d);
+                if (!v.s.empty() && r.ec == std::errc{} && r.ptr == v.s.data() + v.s.size() && std::isfinite(d))
+                    f.numbers[d].push_back(m_o);
+                break;
+            }
+            default: return;
+        }
+        (void)path;
+        counter& c = m_counters[id];
+        if (c.called && c.at >= max_position)
+            return;
+        const uint32_t start = call(id);
+        words(id, text, start);
+    }
+
+    void add_string(builder::facet_build& f, const std::string& norm, const std::string& original)
+    {
+        if (norm.empty())
+            return;
+        auto& slot = f.strings[norm];
+        if (slot.second.empty())
+            slot.first = original;
+        slot.second.push_back(m_o);
+    }
+
+    void words(uint16_t id, std::string_view text, uint32_t start)
+    {
+        m_pieces.clear();
+        m_cutter.cut_into(text, m_pieces);
+        bool first = true, hard = false;
+        uint32_t pos = start;
+        counter& c = m_counters[id];
+        for (const piece& p : m_pieces)
+        {
+            if (p.kind == piece_kind::hard_separator)
+            {
+                hard = true;
+                continue;
+            }
+            if (p.kind == piece_kind::soft_separator || p.lemma.empty())
+                continue;
+            if (!first)
+                pos += hard ? 8 : 1;
+            first = false;
+            hard = false;
+            if (pos >= max_position)
+                break;
+            c.at = pos;
+            if (p.kind == piece_kind::stop_word || p.lemma.size() > max_word_bytes)
+                continue;
+            ++m_counts[id];
+            auto [it, made] = m_b.word_ids.try_emplace(p.lemma, static_cast<uint32_t>(m_b.word_names.size()));
+            if (made)
+                m_b.word_names.push_back(p.lemma);
+            m_b.occ.push_back({it->second, m_o, make_pos(id, pos)});
+        }
+    }
+
+    builder& m_b;
+    field_map& m_fields;
+    const text_cutter& m_cutter;
+    ordinal m_o;
+    std::unordered_map<uint16_t, counter> m_counters;
+    std::unordered_map<uint16_t, uint32_t> m_counts;
+    std::vector<uint16_t> m_seen;
+    std::vector<piece> m_pieces;
+};
+
+bitmap sorted_bitmap(std::vector<ordinal>& v)
+{
+    std::sort(v.begin(), v.end());
+    return bitmap::from_sorted(v);
+}
+
+bool coordinate(const jvalue* v, double& out)
+{
+    if (!v)
+        return false;
+    if (v->k == jvalue::kind::number || v->k == jvalue::kind::string)
+    {
+        const char* b = v->s.data();
+        const auto r = std::from_chars(b, b + v->s.size(), out);
+        return r.ec == std::errc{} && r.ptr == b + v->s.size() && std::isfinite(out);
+    }
+    return false;
+}
+
+}   // namespace
+
+std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
+                                       field_map& fields, const text_cutter& cutter)
+{
+    std::sort(docs.begin(), docs.end(), [](const staged_doc& a, const staged_doc& b) { return a.o < b.o; });
+    auto seg = std::make_shared<segment>();
+    builder b;
+    seg->ordinals.reserve(docs.size());
+    seg->doc_fields.reserve(docs.size() + 1);
+    for (staged_doc& d : docs)
+    {
+        seg->ordinals.push_back(d.o);
+        seg->keys.push_back(d.key);
+        std::string text;
+        write_json(text, d.doc);
+        seg->docs.push_back(std::move(text));
+        flattener f(b, fields, cutter, d.o);
+        f.document(d.doc);
+        seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
+        seg->field_words.insert(seg->field_words.end(), f.m_field_words.begin(), f.m_field_words.end());
+        if (const jvalue* g = value_at(d.doc, "_geo"); g && g->k == jvalue::kind::object)
+        {
+            double lat = 0, lng = 0;
+            if (coordinate(value_at(*g, "lat"), lat) && coordinate(value_at(*g, "lng"), lng))
+            {
+                seg->geo_doc.push_back(d.o);
+                seg->geo_lat.push_back(lat);
+                seg->geo_lng.push_back(lng);
+            }
+        }
+    }
+    seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
+    std::sort(tombstones.begin(), tombstones.end());
+    tombstones.erase(std::unique(tombstones.begin(), tombstones.end()), tombstones.end());
+    seg->tombstones = std::move(tombstones);
+
+    // Words in byte order, and the occurrences by word, document and position.
+    std::vector<uint32_t> order(b.word_names.size());
+    for (uint32_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return b.word_names[x] < b.word_names[y]; });
+    std::vector<uint32_t> rank(order.size());
+    for (uint32_t i = 0; i < order.size(); ++i)
+        rank[order[i]] = i;
+    for (auto& o : b.occ)
+        o.word = rank[o.word];
+    std::sort(b.occ.begin(), b.occ.end(), [](const builder::occurrence& x, const builder::occurrence& y) {
+        return std::tie(x.word, x.o, x.pos) < std::tie(y.word, y.o, y.pos);
+    });
+    seg->words.reserve(order.size());
+    for (const uint32_t i : order)
+        seg->words.push_back(std::move(b.word_names[i]));
+    seg->word_post.reserve(seg->words.size() + 1);
+    seg->positions.reserve(b.occ.size());
+    size_t at = 0;
+    for (uint32_t w = 0; w < seg->words.size(); ++w)
+    {
+        seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
+        while (at < b.occ.size() && b.occ[at].word == w)
+        {
+            const ordinal o = b.occ[at].o;
+            seg->post_doc.push_back(o);
+            seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
+            while (at < b.occ.size() && b.occ[at].word == w && b.occ[at].o == o)
+            {
+                if (seg->positions.size() == seg->post_pos.back() || seg->positions.back() != b.occ[at].pos)
+                    seg->positions.push_back(b.occ[at].pos);
+                ++at;
+            }
+        }
+    }
+    seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
+    seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
+
+    for (auto& [id, f] : b.facets)
+    {
+        segment::facet& out = seg->facets[id];
+        for (auto& [norm, slot] : f.strings)
+        {
+            out.strings.push_back(norm);
+            out.originals.push_back(std::move(slot.first));
+            out.string_docs.push_back(sorted_bitmap(slot.second));
+        }
+        for (auto& [value, list] : f.numbers)
+        {
+            out.numbers.push_back(value);
+            out.number_docs.push_back(sorted_bitmap(list));
+        }
+        out.exists = sorted_bitmap(f.exists);
+        out.nulls = sorted_bitmap(f.nulls);
+        out.empties = sorted_bitmap(f.empties);
+    }
+    seg->field_docs = std::move(b.field_docs);
+    return seg;
+}
+
+// ---- merging ----
+
+std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,
+                                        const std::vector<bitmap>& deleted, bool keep_tombstones)
+{
+    auto seg = std::make_shared<segment>();
+    // The documents that live, from every part, by ordinal; an ordinal lives in at most one part.
+    struct live
+    {
+        ordinal o;
+        uint32_t part;
+        uint32_t local;
+    };
+    std::vector<live> docs;
+    for (uint32_t p = 0; p < parts.size(); ++p)
+        for (uint32_t i = 0; i < parts[p]->ordinals.size(); ++i)
+            if (!deleted[p].contains(parts[p]->ordinals[i]))
+                docs.push_back({parts[p]->ordinals[i], p, i});
+    std::sort(docs.begin(), docs.end(), [](const live& a, const live& b) { return a.o < b.o; });
+    bitmap kept;
+    {
+        std::vector<ordinal> os;
+        os.reserve(docs.size());
+        for (const live& d : docs)
+            os.push_back(d.o);
+        kept = bitmap::from_sorted(os);
+    }
+    for (const live& d : docs)
+    {
+        const segment& s = *parts[d.part];
+        seg->ordinals.push_back(d.o);
+        seg->keys.push_back(s.keys[d.local]);
+        seg->docs.push_back(s.docs[d.local]);
+        seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
+        seg->field_words.insert(seg->field_words.end(), s.field_words.begin() + s.doc_fields[d.local],
+                                s.field_words.begin() + s.doc_fields[d.local + 1]);
+    }
+    seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
+    if (keep_tombstones)
+    {
+        std::vector<ordinal> t;
+        for (const auto& p : parts)
+            t.insert(t.end(), p->tombstones.begin(), p->tombstones.end());
+        std::sort(t.begin(), t.end());
+        t.erase(std::unique(t.begin(), t.end()), t.end());
+        seg->tombstones = std::move(t);
+    }
+    // Words: a k-way merge of the parts' sorted lists.
+    std::vector<size_t> cursor(parts.size(), 0);
+    while (true)
+    {
+        const std::string* least = nullptr;
+        for (size_t p = 0; p < parts.size(); ++p)
+            if (cursor[p] < parts[p]->words.size() && (!least || parts[p]->words[cursor[p]] < *least))
+                least = &parts[p]->words[cursor[p]];
+        if (!least)
+            break;
+        const std::string word = *least;
+        struct entry
+        {
+            ordinal o;
+            uint32_t part;
+            uint32_t at;
+        };
+        std::vector<entry> entries;
+        for (uint32_t p = 0; p < parts.size(); ++p)
+        {
+            const segment& s = *parts[p];
+            if (cursor[p] >= s.words.size() || s.words[cursor[p]] != word)
+                continue;
+            const size_t w = cursor[p]++;
+            for (uint32_t e = s.word_post[w]; e < s.word_post[w + 1]; ++e)
+                if (!deleted[p].contains(s.post_doc[e]))
+                    entries.push_back({s.post_doc[e], p, e});
+        }
+        if (entries.empty())
+            continue;
+        std::sort(entries.begin(), entries.end(), [](const entry& a, const entry& b) { return a.o < b.o; });
+        seg->words.push_back(word);
+        seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
+        for (const entry& e : entries)
+        {
+            const segment& s = *parts[e.part];
+            seg->post_doc.push_back(e.o);
+            seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
+            seg->positions.insert(seg->positions.end(), s.positions.begin() + s.post_pos[e.at],
+                                  s.positions.begin() + s.post_pos[e.at + 1]);
+        }
+    }
+    seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.size()));
+    seg->post_pos.push_back(static_cast<uint32_t>(seg->positions.size()));
+    // Facets: values merged by value, their documents unioned and cut to those that live.
+    std::unordered_map<uint16_t, std::vector<const segment::facet*>> by_field;
+    std::unordered_map<uint16_t, std::vector<uint32_t>> part_of;
+    for (uint32_t p = 0; p < parts.size(); ++p)
+        for (const auto& [id, f] : parts[p]->facets)
+        {
+            by_field[id].push_back(&f);
+            part_of[id].push_back(p);
+        }
+    for (const auto& [id, list] : by_field)
+    {
+        std::map<std::string, std::pair<std::string, bitmap>> strings;
+        std::map<double, bitmap> numbers;
+        bitmap exists, nulls, empties;
+        for (const segment::facet* f : list)
+        {
+            for (size_t i = 0; i < f->strings.size(); ++i)
+            {
+                const bitmap d = f->string_docs[i] & kept;
+                if (d.empty())
+                    continue;
+                auto& slot = strings[f->strings[i]];
+                // The original of the lowest ordinal holding the value.
+                if (slot.second.empty() || d.min() < slot.second.min())
+                    slot.first = f->originals[i];
+                slot.second |= d;
+            }
+            for (size_t i = 0; i < f->numbers.size(); ++i)
+            {
+                const bitmap d = f->number_docs[i] & kept;
+                if (!d.empty())
+                    numbers[f->numbers[i]] |= d;
+            }
+            exists |= f->exists & kept;
+            nulls |= f->nulls & kept;
+            empties |= f->empties & kept;
+        }
+        if (exists.empty())
+            continue;
+        segment::facet& out = seg->facets[id];
+        for (auto& [norm, slot] : strings)
+        {
+            out.strings.push_back(norm);
+            out.originals.push_back(std::move(slot.first));
+            out.string_docs.push_back(std::move(slot.second));
+        }
+        for (auto& [value, d] : numbers)
+        {
+            out.numbers.push_back(value);
+            out.number_docs.push_back(std::move(d));
+        }
+        out.exists = std::move(exists);
+        out.nulls = std::move(nulls);
+        out.empties = std::move(empties);
+        seg->field_docs[id] = static_cast<uint32_t>(out.exists.size());
+    }
+    for (uint32_t p = 0; p < parts.size(); ++p)
+        for (size_t i = 0; i < parts[p]->geo_doc.size(); ++i)
+            if (!deleted[p].contains(parts[p]->geo_doc[i]))
+            {
+                seg->geo_doc.push_back(parts[p]->geo_doc[i]);
+                seg->geo_lat.push_back(parts[p]->geo_lat[i]);
+                seg->geo_lng.push_back(parts[p]->geo_lng[i]);
+            }
+    {
+        std::vector<size_t> idx(seg->geo_doc.size());
+        for (size_t i = 0; i < idx.size(); ++i)
+            idx[i] = i;
+        std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return seg->geo_doc[a] < seg->geo_doc[b]; });
+        std::vector<ordinal> d;
+        std::vector<double> la, ln;
+        for (const size_t i : idx)
+        {
+            d.push_back(seg->geo_doc[i]);
+            la.push_back(seg->geo_lat[i]);
+            ln.push_back(seg->geo_lng[i]);
+        }
+        seg->geo_doc = std::move(d);
+        seg->geo_lat = std::move(la);
+        seg->geo_lng = std::move(ln);
+    }
+    return seg;
+}
+
+// ---- the file form ----
+
+namespace
+{
+
+constexpr char seg_magic[8] = {'S', 'K', 'L', 'S', 'E', 'G', '0', '1'};
+
+void put_v(std::string& out, uint64_t v)
+{
+    bytes::append_uvarint(out, v);
+}
+
+void put_s(std::string& out, std::string_view s)
+{
+    put_v(out, s.size());
+    out.append(s);
+}
+
+void put_u32s(std::string& out, const std::vector<uint32_t>& v, bool delta)
+{
+    put_v(out, v.size());
+    uint32_t prev = 0;
+    for (const uint32_t x : v)
+    {
+        put_v(out, delta ? x - prev : x);
+        prev = x;
+    }
+}
+
+void put_f64(std::string& out, double d)
+{
+    uint64_t u = 0;
+    std::memcpy(&u, &d, 8);
+    bytes::append64(out, u);
+}
+
+void put_bitmap(std::string& out, const bitmap& b)
+{
+    std::string s;
+    b.write(s);
+    put_s(out, s);
+}
+
+struct reader
+{
+    std::string_view in;
+    size_t at{0};
+    bool ok{true};
+
+    uint64_t v()
+    {
+        uint64_t x = 0;
+        if (ok && !bytes::load_uvarint(in.data(), in.size(), at, x))
+            ok = false;
+        return ok ? x : 0;
+    }
+    // A count, refused when it is more than the bytes left could hold.
+    size_t count(size_t least_bytes_each = 1)
+    {
+        const uint64_t n = v();
+        if (ok && n > (in.size() - at) / std::max<size_t>(least_bytes_each, 1))
+            ok = false;
+        return ok ? static_cast<size_t>(n) : 0;
+    }
+    std::string_view s()
+    {
+        const size_t n = count();
+        if (!ok)
+            return {};
+        const std::string_view r = in.substr(at, n);
+        at += n;
+        return r;
+    }
+    void u32s(std::vector<uint32_t>& out, bool delta)
+    {
+        const size_t n = count();
+        out.clear();
+        out.reserve(n);
+        uint32_t prev = 0;
+        for (size_t i = 0; i < n && ok; ++i)
+        {
+            const uint64_t x = v();
+            const uint64_t y = delta ? uint64_t{prev} + x : x;
+            if (y > 0xffffffffu)
+                ok = false;
+            prev = static_cast<uint32_t>(y);
+            out.push_back(prev);
+        }
+    }
+    double f64()
+    {
+        if (!ok || in.size() - at < 8)
+        {
+            ok = false;
+            return 0;
+        }
+        const uint64_t u = bytes::load64(in.data() + at);
+        at += 8;
+        double d = 0;
+        std::memcpy(&d, &u, 8);
+        return d;
+    }
+    bitmap bm()
+    {
+        bitmap b;
+        const std::string_view raw = s();
+        if (ok && !bitmap::read(raw, b))
+            ok = false;
+        return b;
+    }
+};
+
+bool ascending(const std::vector<uint32_t>& v, bool strict)
+{
+    for (size_t i = 1; i < v.size(); ++i)
+        if (strict ? v[i] <= v[i - 1] : v[i] < v[i - 1])
+            return false;
+    return true;
+}
+
+}   // namespace
+
+void segment::write(std::string& out) const
+{
+    out.append(seg_magic, 8);
+    const size_t body = out.size();
+    put_u32s(out, ordinals, true);
+    for (size_t i = 0; i < ordinals.size(); ++i)
+    {
+        put_s(out, keys[i]);
+        put_s(out, docs[i]);
+    }
+    put_u32s(out, tombstones, true);
+    put_v(out, words.size());
+    for (const auto& w : words)
+        put_s(out, w);
+    put_u32s(out, word_post, true);
+    put_u32s(out, post_doc, false);
+    put_u32s(out, post_pos, true);
+    put_u32s(out, positions, false);
+    put_u32s(out, doc_fields, true);
+    put_u32s(out, field_words, false);
+    put_v(out, facets.size());
+    std::vector<uint16_t> ids;
+    for (const auto& [id, f] : facets)
+        ids.push_back(id);
+    std::sort(ids.begin(), ids.end());
+    for (const uint16_t id : ids)
+    {
+        const facet& f = facets.at(id);
+        put_v(out, id);
+        put_v(out, f.strings.size());
+        for (size_t i = 0; i < f.strings.size(); ++i)
+        {
+            put_s(out, f.strings[i]);
+            put_s(out, f.originals[i]);
+            put_bitmap(out, f.string_docs[i]);
+        }
+        put_v(out, f.numbers.size());
+        for (size_t i = 0; i < f.numbers.size(); ++i)
+        {
+            put_f64(out, f.numbers[i]);
+            put_bitmap(out, f.number_docs[i]);
+        }
+        put_bitmap(out, f.exists);
+        put_bitmap(out, f.nulls);
+        put_bitmap(out, f.empties);
+    }
+    put_u32s(out, geo_doc, true);
+    for (size_t i = 0; i < geo_doc.size(); ++i)
+    {
+        put_f64(out, geo_lat[i]);
+        put_f64(out, geo_lng[i]);
+    }
+    put_v(out, field_docs.size());
+    for (const uint16_t id : [&] {
+             std::vector<uint16_t> v;
+             for (const auto& [k, n] : field_docs)
+                 v.push_back(k);
+             std::sort(v.begin(), v.end());
+             return v;
+         }())
+    {
+        put_v(out, id);
+        put_v(out, field_docs.at(id));
+    }
+    bytes::append32(out, crc::crc32c(std::string_view(out).substr(body)));
+}
+
+bool segment::read(std::string_view in, segment& out)
+{
+    out = segment{};
+    if (in.size() < 12 || std::memcmp(in.data(), seg_magic, 8) != 0)
+        return false;
+    const std::string_view body = in.substr(8, in.size() - 12);
+    if (bytes::load32(in.data() + in.size() - 4) != crc::crc32c(body))
+        return false;
+    reader r{body};
+    r.u32s(out.ordinals, true);
+    if (!r.ok || !ascending(out.ordinals, true))
+        return false;
+    for (size_t i = 0; i < out.ordinals.size() && r.ok; ++i)
+    {
+        out.keys.emplace_back(r.s());
+        out.docs.emplace_back(r.s());
+    }
+    r.u32s(out.tombstones, true);
+    const size_t nwords = r.count();
+    for (size_t i = 0; i < nwords && r.ok; ++i)
+        out.words.emplace_back(r.s());
+    r.u32s(out.word_post, true);
+    r.u32s(out.post_doc, false);
+    r.u32s(out.post_pos, true);
+    r.u32s(out.positions, false);
+    r.u32s(out.doc_fields, true);
+    r.u32s(out.field_words, false);
+    if (!r.ok)
+        return false;
+    // Every index into another array within it, so a read never runs past one.
+    if (out.word_post.size() != out.words.size() + 1 || out.word_post.front() != 0 ||
+        out.word_post.back() != out.post_doc.size() || out.post_pos.size() != out.post_doc.size() + 1 ||
+        out.post_pos.front() != 0 || out.post_pos.back() != out.positions.size() ||
+        out.doc_fields.size() != out.ordinals.size() + 1 || out.doc_fields.front() != 0 ||
+        out.doc_fields.back() != out.field_words.size() || !ascending(out.word_post, false) ||
+        !ascending(out.post_pos, false) || !ascending(out.doc_fields, false))
+        return false;
+    for (size_t i = 1; i < out.words.size(); ++i)
+        if (!(out.words[i - 1] < out.words[i]))
+            return false;
+    const size_t nfacets = r.count(2);
+    for (size_t i = 0; i < nfacets && r.ok; ++i)
+    {
+        const uint64_t id = r.v();
+        if (id > 0xffff)
+            return false;
+        facet& f = out.facets[static_cast<uint16_t>(id)];
+        const size_t ns = r.count(3);
+        for (size_t k = 0; k < ns && r.ok; ++k)
+        {
+            f.strings.emplace_back(r.s());
+            f.originals.emplace_back(r.s());
+            f.string_docs.push_back(r.bm());
+        }
+        const size_t nn = r.count(9);
+        for (size_t k = 0; k < nn && r.ok; ++k)
+        {
+            f.numbers.push_back(r.f64());
+            f.number_docs.push_back(r.bm());
+        }
+        f.exists = r.bm();
+        f.nulls = r.bm();
+        f.empties = r.bm();
+    }
+    r.u32s(out.geo_doc, true);
+    for (size_t i = 0; i < out.geo_doc.size() && r.ok; ++i)
+    {
+        out.geo_lat.push_back(r.f64());
+        out.geo_lng.push_back(r.f64());
+    }
+    const size_t nfd = r.count(2);
+    for (size_t i = 0; i < nfd && r.ok; ++i)
+    {
+        const uint64_t id = r.v();
+        const uint64_t n = r.v();
+        if (id > 0xffff || n > 0xffffffffu)
+            return false;
+        out.field_docs[static_cast<uint16_t>(id)] = static_cast<uint32_t>(n);
+    }
+    return r.ok && r.at == body.size();
+}
+
+}   // namespace socketley::search

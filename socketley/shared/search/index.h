@@ -1,0 +1,194 @@
+#pragma once
+// An index: settings, the field names its documents use, and the segments that hold them, each batch of writes one
+// more segment, the smallest merged as they pile up. A search reads a view, the index as it was at one moment, which
+// nothing changes after; a write makes the next one. Writing a batch has three steps so the work that blocks can run
+// off the loop: stage() decides what changes (on the loop), build() makes the segment and writes it and the manifest
+// to disk (anywhere), publish() makes it what new views see (on the loop, after build).
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "bitmap.h"
+#include "filter.h"
+#include "segment.h"
+#include "text.h"
+
+namespace socketley::search
+{
+
+// What a filterable attribute pattern allows (Meilisearch's granular form; a plain name allows all of it).
+struct filterable_rule
+{
+    std::string pattern;
+    bool facet_search{true};
+    bool equality{true};
+    bool comparison{false};
+};
+
+struct index_settings
+{
+    std::vector<std::string> searchable{"*"};
+    std::vector<std::string> displayed{"*"};
+    std::vector<filterable_rule> filterable;
+    std::vector<std::string> sortable;
+    std::vector<std::string> ranking_rules{"words", "typo", "proximity", "attributeRank", "sort", "wordPosition",
+                                           "exactness"};
+    std::vector<std::string> stop_words;
+    std::vector<std::string> separator_tokens, non_separator_tokens, dictionary;
+    std::map<std::string, std::vector<std::string>> synonyms;
+    std::optional<std::string> distinct;
+    bool proximity_by_attribute{false};
+    bool typo_enabled{true};
+    uint32_t one_typo{5}, two_typos{9};
+    std::vector<std::string> typo_off_words, typo_off_attributes;
+    bool typo_off_numbers{false};
+    uint32_t max_values_per_facet{100};
+    std::map<std::string, std::string> sort_facet_values_by{{"*", "alpha"}};
+    uint32_t max_total_hits{1000};
+    bool facet_search{true};
+    bool prefix_search{true};
+    std::optional<uint32_t> search_cutoff_ms;
+    // Han and kana cut into pairs.
+    bool cjk_pairs{true};
+
+    text_rules text() const;
+    // Whether the text cutting rules of two settings differ, so the documents must be cut again.
+    bool cuts_differently(const index_settings& o) const;
+};
+
+// Whether a Meilisearch attribute pattern (`*`, `a*`, `*b`, `a.b`) matches the field `name`, a parent of it included.
+bool pattern_matches(std::string_view pattern, std::string_view name);
+
+// The index at one moment.
+struct view
+{
+    std::vector<std::shared_ptr<const segment>> segs;
+    std::vector<std::shared_ptr<const bitmap>> deleted;   // per segment, the ordinals later segments replaced or deleted
+    std::shared_ptr<const field_map> fields;
+    std::shared_ptr<const index_settings> settings;
+    std::shared_ptr<const text_cutter> cutter;
+    bitmap live;                  // every document's ordinal
+    std::optional<std::string> primary_key;
+    // The settings as their owner wrote them, kept in the manifest as they are.
+    std::string settings_text;
+    uint64_t generation{0};
+
+    size_t size() const { return live.size(); }
+    // Where a live ordinal is: its segment and its local number; false where it is not in the view.
+    bool locate(ordinal o, size_t& seg, size_t& local) const;
+    // The document of a live ordinal as compact JSON; empty where there is none.
+    std::string_view doc(ordinal o) const;
+    std::optional<ordinal> find_key(std::string_view key) const;
+    // The documents per field name, for Meilisearch's fieldDistribution.
+    std::map<std::string, uint64_t> field_distribution() const;
+    // The documents a filter matches; the fields it names are not checked here.
+    bitmap filtered(const filter_node& f, bool contains_enabled = true) const;
+    // A field's documents by normalized string value, for facets and sorting; numbers separately.
+    struct field_values
+    {
+        std::vector<std::string> strings;      // normalized, ascending
+        std::vector<std::string> originals;
+        std::vector<bitmap> string_docs;
+        std::vector<double> numbers;
+        std::vector<bitmap> number_docs;
+        bitmap exists, nulls, empties;
+    };
+    field_values values_of(std::string_view field, bool with_children = true) const;
+    size_t memory() const;
+};
+
+// One change to an index.
+struct write_op
+{
+    enum class kind : uint8_t { replace, update, remove, remove_filter, clear };
+    kind k{kind::replace};
+    jvalue doc;               // replace, update
+    bool only_existing{false};  // replace, update: a document not already there is passed over
+    std::string key;          // remove
+    filter_node filter;       // remove_filter
+};
+
+struct staged_batch
+{
+    std::vector<staged_doc> docs;
+    std::vector<ordinal> tombstones;
+    std::vector<std::string> deleted_keys;
+    field_map fields;
+    std::shared_ptr<const index_settings> settings;
+    std::string settings_text;
+    std::optional<std::string> primary_key;
+    uint64_t indexed{0}, deleted{0};
+    bool rebuild{false};      // a whole new set of segments (a clear, or settings that cut text differently)
+    std::string error_code, error;   // the batch fails as a whole when set
+};
+
+struct built_batch
+{
+    std::shared_ptr<const segment> seg;
+    std::vector<size_t> merged;        // the segments of the view the new one replaces, when it is a merge
+    uint64_t seg_id{0};
+    std::string manifest;
+    bool ok{true};
+    std::string error;
+};
+
+class index
+{
+public:
+    struct options
+    {
+        std::string dir;          // empty: kept in memory only
+        bool sync{true};          // fdatasync segment files and the manifest
+        size_t max_segments{10};
+    };
+
+    // Reads the manifest and every segment; blocking, so off the loop. Null with `why` where the index is damaged.
+    static std::unique_ptr<index> open(const options& opts, std::string& why);
+    // A new empty index there.
+    static std::unique_ptr<index> create(const options& opts, std::optional<std::string> primary_key,
+                                         std::string& why);
+
+    std::shared_ptr<const view> current() const { return m_view; }
+    const options& opts() const { return m_opts; }
+
+    // The changes of `ops` against the current view, under `settings` where given (else the current ones).
+    staged_batch stage(std::vector<write_op>& ops, std::optional<std::string> primary_key_hint,
+                       std::shared_ptr<const index_settings> settings = nullptr,
+                       std::optional<std::string> settings_text = std::nullopt) const;
+    // Settings and the text they are kept as, made current without writing (at open, before the first search).
+    void adopt_settings(std::shared_ptr<const index_settings> settings);
+    // The segment, its file and the manifest after it; blocking where the index is on disk.
+    built_batch build(staged_batch& staged) const;
+    // Makes a built batch what new views see.
+    void publish(staged_batch& staged, built_batch& built);
+    // A merge of the smallest neighbouring segments when there are too many, or nothing; blocking like build().
+    std::optional<built_batch> plan_merge() const;
+    void publish_merge(built_batch& built);
+    // Deletes the files of segments no view holds any more.
+    void collect();
+
+    // What the next manifest would hold, as JSON.
+    std::string manifest_text(const std::vector<uint64_t>& seg_ids, const field_map& fields,
+                              std::string_view settings_text, const std::optional<std::string>& pk) const;
+
+private:
+    index(options o) : m_opts(std::move(o)) {}
+    void republish(std::vector<std::shared_ptr<const segment>> segs, std::vector<uint64_t> ids,
+                   std::shared_ptr<const field_map> fields, std::shared_ptr<const index_settings> settings,
+                   std::string settings_text, std::optional<std::string> pk);
+    bool write_file(const std::string& name, std::string_view data, std::string& why) const;
+
+    options m_opts;
+    std::shared_ptr<const view> m_view;
+    std::vector<uint64_t> m_seg_ids;
+    uint64_t m_next_seg{1};
+    std::unordered_map<std::string, ordinal> m_keys;   // primary key -> ordinal of the live document
+    std::vector<uint64_t> m_retired;                    // segment files to delete once unused
+    std::vector<std::weak_ptr<const segment>> m_retired_segs;
+};
+
+}   // namespace socketley::search

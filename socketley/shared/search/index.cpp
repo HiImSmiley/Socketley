@@ -1,0 +1,881 @@
+#include "index.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "geo.h"
+#include "../json/json_escape.h"
+#include "../persist/read_file.h"
+#include "../persist/replaced_file.h"
+
+namespace socketley::search
+{
+
+text_rules index_settings::text() const
+{
+    text_rules r;
+    r.separators = separator_tokens;
+    r.non_separators = non_separator_tokens;
+    r.dictionary = dictionary;
+    r.stop_words = stop_words;
+    r.cjk_pairs = cjk_pairs;
+    return r;
+}
+
+bool index_settings::cuts_differently(const index_settings& o) const
+{
+    return separator_tokens != o.separator_tokens || non_separator_tokens != o.non_separator_tokens ||
+           dictionary != o.dictionary || stop_words != o.stop_words || cjk_pairs != o.cjk_pairs;
+}
+
+bool pattern_matches(std::string_view pattern, std::string_view name)
+{
+    if (pattern == "*")
+        return true;
+    // A parent names every field below it.
+    if (name.size() > pattern.size() && name.substr(0, pattern.size()) == pattern && name[pattern.size()] == '.' &&
+        pattern.find('*') == std::string_view::npos)
+        return true;
+    const size_t star = pattern.find('*');
+    if (star == std::string_view::npos)
+        return pattern == name;
+    const std::string_view head = pattern.substr(0, star), tail = pattern.substr(star + 1);
+    if (tail.find('*') != std::string_view::npos)
+    {
+        // `*inner*`: the inner part anywhere.
+        const std::string_view inner = tail.substr(0, tail.find('*'));
+        return head.empty() && name.find(inner) != std::string_view::npos;
+    }
+    return name.size() >= head.size() + tail.size() && name.substr(0, head.size()) == head &&
+           name.substr(name.size() - tail.size()) == tail;
+}
+
+// ---- the view ----
+
+bool view::locate(ordinal o, size_t& seg, size_t& local) const
+{
+    for (size_t i = segs.size(); i-- > 0;)
+    {
+        const int64_t l = segs[i]->local(o);
+        if (l >= 0 && !deleted[i]->contains(o))
+        {
+            seg = i;
+            local = static_cast<size_t>(l);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string_view view::doc(ordinal o) const
+{
+    size_t s = 0, l = 0;
+    return locate(o, s, l) ? std::string_view(segs[s]->docs[l]) : std::string_view();
+}
+
+std::optional<ordinal> view::find_key(std::string_view key) const
+{
+    const std::string k(key);
+    for (size_t i = segs.size(); i-- > 0;)
+    {
+        const auto it = segs[i]->key_local.find(k);
+        if (it == segs[i]->key_local.end())
+            continue;
+        const ordinal o = segs[i]->ordinals[it->second];
+        if (!deleted[i]->contains(o))
+            return o;
+    }
+    return std::nullopt;
+}
+
+std::map<std::string, uint64_t> view::field_distribution() const
+{
+    std::map<std::string, uint64_t> out;
+    for (size_t i = 0; i < segs.size(); ++i)
+        for (const auto& [fid, f] : segs[i]->facets)
+        {
+            const uint64_t n = deleted[i]->empty() ? f.exists.size() : (f.exists - *deleted[i]).size();
+            if (n)
+                out[fields->name(fid)] += n;
+        }
+    return out;
+}
+
+view::field_values view::values_of(std::string_view field, bool with_children) const
+{
+    field_values out;
+    std::map<std::string, std::pair<std::string, bitmap>> strings;
+    std::map<double, bitmap> numbers;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        const bitmap& gone = *deleted[i];
+        for (const auto& [fid, f] : segs[i]->facets)
+        {
+            const std::string& name = fields->name(fid);
+            const bool mine = name == field || (with_children && name.size() > field.size() &&
+                                                name.compare(0, field.size(), field) == 0 && name[field.size()] == '.');
+            if (!mine)
+                continue;
+            for (size_t k = 0; k < f.strings.size(); ++k)
+            {
+                bitmap d = gone.empty() ? f.string_docs[k] : f.string_docs[k] - gone;
+                if (d.empty())
+                    continue;
+                auto& slot = strings[f.strings[k]];
+                if (slot.second.empty() || d.min() < slot.second.min())
+                    slot.first = f.originals[k];
+                slot.second |= d;
+            }
+            for (size_t k = 0; k < f.numbers.size(); ++k)
+            {
+                bitmap d = gone.empty() ? f.number_docs[k] : f.number_docs[k] - gone;
+                if (!d.empty())
+                    numbers[f.numbers[k]] |= d;
+            }
+            out.exists |= gone.empty() ? f.exists : f.exists - gone;
+            out.nulls |= gone.empty() ? f.nulls : f.nulls - gone;
+            out.empties |= gone.empty() ? f.empties : f.empties - gone;
+        }
+    }
+    for (auto& [norm, slot] : strings)
+    {
+        out.strings.push_back(norm);
+        out.originals.push_back(std::move(slot.first));
+        out.string_docs.push_back(std::move(slot.second));
+    }
+    for (auto& [v, d] : numbers)
+    {
+        out.numbers.push_back(v);
+        out.number_docs.push_back(std::move(d));
+    }
+    return out;
+}
+
+namespace
+{
+
+bool as_number(std::string_view s, double& d)
+{
+    while (!s.empty() && s.front() == ' ')
+        s.remove_prefix(1);
+    while (!s.empty() && s.back() == ' ')
+        s.remove_suffix(1);
+    if (!s.empty() && s.front() == '+')
+        s.remove_prefix(1);
+    const auto r = std::from_chars(s.data(), s.data() + s.size(), d);
+    return r.ec == std::errc{} && r.ptr == s.data() + s.size() && std::isfinite(d);
+}
+
+bitmap union_range(const std::vector<bitmap>& docs, size_t from, size_t to)
+{
+    bitmap out;
+    for (size_t i = from; i < to; ++i)
+        out |= docs[i];
+    return out;
+}
+
+}   // namespace
+
+bitmap view::filtered(const filter_node& f, bool contains_enabled) const
+{
+    using k = filter_node::kind;
+    switch (f.k)
+    {
+        case k::all_of:
+        {
+            bitmap acc = live;
+            for (const auto& c : f.kids)
+            {
+                acc &= filtered(c, contains_enabled);
+                if (acc.empty())
+                    break;
+            }
+            return acc;
+        }
+        case k::any_of:
+        {
+            bitmap acc;
+            for (const auto& c : f.kids)
+                acc |= filtered(c, contains_enabled);
+            return acc;
+        }
+        case k::negate: return f.kids.empty() ? live : live - filtered(f.kids[0], contains_enabled);
+        case k::geo_radius:
+        case k::geo_box:
+        case k::geo_polygon:
+        {
+            std::vector<ordinal> hit;
+            for (size_t i = 0; i < segs.size(); ++i)
+            {
+                const segment& s = *segs[i];
+                for (size_t g = 0; g < s.geo_doc.size(); ++g)
+                {
+                    if (deleted[i]->contains(s.geo_doc[g]))
+                        continue;
+                    const double lat = s.geo_lat[g], lng = s.geo_lng[g];
+                    bool in = false;
+                    if (f.k == k::geo_radius)
+                        in = geo::haversine_m(f.geo[0], f.geo[1], lat, lng) <= f.geo[2];
+                    else if (f.k == k::geo_box)
+                        in = geo::in_box(f.geo[0], f.geo[1], f.geo[2], f.geo[3], lat, lng);
+                    else
+                        in = geo::in_polygon(f.geo, lat, lng);
+                    if (in)
+                        hit.push_back(s.geo_doc[g]);
+                }
+            }
+            std::sort(hit.begin(), hit.end());
+            return bitmap::from_sorted(hit);
+        }
+        default: break;
+    }
+    const field_values v = values_of(f.field);
+    const auto equal = [&](std::string_view value) {
+        bitmap out;
+        const std::string norm = facet_norm(value);
+        const auto it = std::lower_bound(v.strings.begin(), v.strings.end(), norm);
+        if (it != v.strings.end() && *it == norm)
+            out |= v.string_docs[static_cast<size_t>(it - v.strings.begin())];
+        double d = 0;
+        if (as_number(value, d))
+        {
+            const auto n = std::lower_bound(v.numbers.begin(), v.numbers.end(), d);
+            if (n != v.numbers.end() && *n == d)
+                out |= v.number_docs[static_cast<size_t>(n - v.numbers.begin())];
+        }
+        return out;
+    };
+    // Numbers in [lo, hi] (each bound open or closed), and strings in the same bounds compared as normalized text.
+    const auto between = [&](const std::string* lo, bool lo_in, const std::string* hi, bool hi_in) {
+        bitmap out;
+        double a = -INFINITY, b = INFINITY;
+        const bool lo_num = !lo || as_number(*lo, a);
+        const bool hi_num = !hi || as_number(*hi, b);
+        if (lo_num && hi_num)
+        {
+            const auto from = lo_in ? std::lower_bound(v.numbers.begin(), v.numbers.end(), a)
+                                    : std::upper_bound(v.numbers.begin(), v.numbers.end(), a);
+            const auto to = hi_in ? std::upper_bound(v.numbers.begin(), v.numbers.end(), b)
+                                  : std::lower_bound(v.numbers.begin(), v.numbers.end(), b);
+            if (from < to)
+                out |= union_range(v.number_docs, static_cast<size_t>(from - v.numbers.begin()),
+                                   static_cast<size_t>(to - v.numbers.begin()));
+        }
+        const std::string ln = lo ? facet_norm(*lo) : std::string(), hn = hi ? facet_norm(*hi) : std::string();
+        size_t from = 0, to = v.strings.size();
+        if (lo)
+            from = static_cast<size_t>((lo_in ? std::lower_bound(v.strings.begin(), v.strings.end(), ln)
+                                              : std::upper_bound(v.strings.begin(), v.strings.end(), ln)) -
+                                       v.strings.begin());
+        if (hi)
+            to = static_cast<size_t>((hi_in ? std::upper_bound(v.strings.begin(), v.strings.end(), hn)
+                                            : std::lower_bound(v.strings.begin(), v.strings.end(), hn)) -
+                                     v.strings.begin());
+        // Numeric bounds compare numbers (strings that read as numbers among them), others compare text.
+        if (from < to && !(lo_num && hi_num))
+            out |= union_range(v.string_docs, from, to);
+        return out;
+    };
+    switch (f.k)
+    {
+        case k::equal: return equal(f.values[0]);
+        case k::not_equal: return live - equal(f.values[0]);
+        case k::in:
+        {
+            bitmap out;
+            for (const auto& value : f.values)
+                out |= equal(value);
+            return out;
+        }
+        case k::greater: return between(&f.values[0], false, nullptr, false);
+        case k::greater_eq: return between(&f.values[0], true, nullptr, false);
+        case k::less: return between(nullptr, false, &f.values[0], false);
+        case k::less_eq: return between(nullptr, false, &f.values[0], true);
+        case k::range: return between(&f.values[0], true, &f.values[1], true);
+        case k::exists: return v.exists;
+        case k::is_null: return v.nulls;
+        case k::is_empty: return v.empties;
+        case k::contains:
+        case k::starts_with:
+        {
+            bitmap out;
+            if (f.k == k::contains && !contains_enabled)
+                return out;
+            const std::string needle = facet_norm(f.values[0]);
+            for (size_t i = 0; i < v.strings.size(); ++i)
+                if (f.k == k::starts_with ? v.strings[i].compare(0, needle.size(), needle) == 0
+                                          : v.strings[i].find(needle) != std::string::npos)
+                    out |= v.string_docs[i];
+            return out;
+        }
+        default: return {};
+    }
+}
+
+size_t view::memory() const
+{
+    size_t n = live.memory();
+    for (size_t i = 0; i < segs.size(); ++i)
+        n += segs[i]->memory() + deleted[i]->memory();
+    return n;
+}
+
+// ---- the index ----
+
+namespace
+{
+
+std::string seg_name(uint64_t id)
+{
+    return "seg-" + std::to_string(id);
+}
+
+std::string lower_ascii(std::string s)
+{
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + 32);
+    return s;
+}
+
+}   // namespace
+
+bool index::write_file(const std::string& name, std::string_view data, std::string& why) const
+{
+    if (m_opts.dir.empty())
+        return true;
+    return replace_file(m_opts.dir + "/" + name, data, m_opts.sync ? durability::data_and_dir : durability::none,
+                        &why);
+}
+
+std::string index::manifest_text(const std::vector<uint64_t>& seg_ids, const field_map& fields,
+                                 std::string_view settings_text, const std::optional<std::string>& pk) const
+{
+    std::string m = "{\"version\":1,\"segments\":[";
+    for (size_t i = 0; i < seg_ids.size(); ++i)
+        m += (i ? "," : "") + std::to_string(seg_ids[i]);
+    m += "],\"fields\":[";
+    for (size_t i = 0; i < fields.size(); ++i)
+    {
+        if (i)
+            m += ',';
+        json::quote_into(m, fields.name(static_cast<uint16_t>(i)));
+    }
+    m += "],\"primaryKey\":";
+    if (pk)
+        json::quote_into(m, *pk);
+    else
+        m += "null";
+    m += ",\"settings\":";
+    json::quote_into(m, settings_text);
+    m += "}";
+    return m;
+}
+
+void index::republish(std::vector<std::shared_ptr<const segment>> segs, std::vector<uint64_t> ids,
+                      std::shared_ptr<const field_map> fields, std::shared_ptr<const index_settings> settings,
+                      std::string settings_text, std::optional<std::string> pk)
+{
+    auto v = std::make_shared<view>();
+    v->segs = std::move(segs);
+    v->fields = std::move(fields);
+    v->settings = std::move(settings);
+    v->settings_text = std::move(settings_text);
+    v->primary_key = std::move(pk);
+    v->generation = m_view ? m_view->generation + 1 : 1;
+    if (!m_view || !m_view->cutter || !m_view->settings || m_view->settings->cuts_differently(*v->settings))
+        v->cutter = std::make_shared<text_cutter>(v->settings->text());
+    else
+        v->cutter = m_view->cutter;
+    // What each segment lost to the ones after it: their documents and their tombstones.
+    bitmap seen;
+    v->deleted.resize(v->segs.size());
+    for (size_t i = v->segs.size(); i-- > 0;)
+    {
+        const segment& s = *v->segs[i];
+        const bitmap mine = s.all();
+        v->deleted[i] = std::make_shared<const bitmap>(mine & seen);
+        v->live |= mine - seen;
+        seen |= mine;
+        seen |= bitmap::from_sorted(s.tombstones);
+    }
+    for (uint64_t gone_id : m_seg_ids)
+        if (std::find(ids.begin(), ids.end(), gone_id) == ids.end())
+            m_retired.push_back(gone_id);
+    if (m_view)
+        for (size_t i = 0; i < m_view->segs.size(); ++i)
+            if (std::find(v->segs.begin(), v->segs.end(), m_view->segs[i]) == v->segs.end())
+                m_retired_segs.push_back(m_view->segs[i]);
+    m_seg_ids = std::move(ids);
+    m_view = std::move(v);
+}
+
+std::unique_ptr<index> index::create(const options& opts, std::optional<std::string> primary_key, std::string& why)
+{
+    std::unique_ptr<index> ix(new index(opts));
+    if (!opts.dir.empty())
+    {
+        if (::mkdir(opts.dir.c_str(), 0700) != 0 && errno != EEXIST)
+        {
+            why = "cannot make " + opts.dir + ": " + std::strerror(errno);
+            return nullptr;
+        }
+        if (!ix->write_file("MANIFEST", ix->manifest_text({}, field_map{}, "", primary_key), why))
+            return nullptr;
+    }
+    ix->republish({}, {}, std::make_shared<field_map>(), std::make_shared<index_settings>(), "", primary_key);
+    return ix;
+}
+
+std::unique_ptr<index> index::open(const options& opts, std::string& why)
+{
+    std::unique_ptr<index> ix(new index(opts));
+    std::string text;
+    if (!read_whole_file(opts.dir + "/MANIFEST", text))
+    {
+        why = "no manifest in " + opts.dir;
+        return nullptr;
+    }
+    json::jvalue m;
+    if (!json::json_reader(text).document(m))
+    {
+        why = "the manifest of " + opts.dir + " is not JSON";
+        return nullptr;
+    }
+    const jvalue* segs = value_at(m, "segments");
+    const jvalue* names = value_at(m, "fields");
+    const jvalue* pk = value_at(m, "primaryKey");
+    const jvalue* settings = value_at(m, "settings");
+    if (!segs || segs->k != jvalue::kind::array || !names || names->k != jvalue::kind::array)
+    {
+        why = "the manifest of " + opts.dir + " lacks its segments";
+        return nullptr;
+    }
+    auto fields = std::make_shared<field_map>();
+    for (const jvalue& n : names->items)
+        fields->id(n.s);
+    std::vector<std::shared_ptr<const segment>> list;
+    std::vector<uint64_t> ids;
+    for (const jvalue& s : segs->items)
+    {
+        uint64_t id = 0;
+        std::from_chars(s.s.data(), s.s.data() + s.s.size(), id);
+        std::string bytes;
+        auto seg = std::make_shared<segment>();
+        if (!read_whole_file(opts.dir + "/" + seg_name(id), bytes) || !segment::read(bytes, *seg))
+        {
+            why = "segment " + std::to_string(id) + " of " + opts.dir + " is damaged";
+            return nullptr;
+        }
+        seg->index_keys();
+        ix->m_next_seg = std::max(ix->m_next_seg, id + 1);
+        list.push_back(std::move(seg));
+        ids.push_back(id);
+    }
+    std::optional<std::string> primary;
+    if (pk && pk->k == jvalue::kind::string)
+        primary = pk->s;
+    ix->republish(std::move(list), std::move(ids), std::move(fields), std::make_shared<index_settings>(),
+                  settings && settings->k == jvalue::kind::string ? settings->s : std::string(), primary);
+    const view& v = *ix->m_view;
+    for (size_t i = 0; i < v.segs.size(); ++i)
+        for (size_t l = 0; l < v.segs[i]->size(); ++l)
+            if (!v.deleted[i]->contains(v.segs[i]->ordinals[l]))
+                ix->m_keys[v.segs[i]->keys[l]] = v.segs[i]->ordinals[l];
+    // Files no manifest names are what a crash between a segment and its manifest left.
+    if (DIR* d = ::opendir(opts.dir.c_str()))
+    {
+        while (const dirent* e = ::readdir(d))
+        {
+            const std::string n = e->d_name;
+            if (n.rfind("seg-", 0) != 0 && n.find(".tmp") == std::string::npos)
+                continue;
+            uint64_t id = 0;
+            if (n.rfind("seg-", 0) == 0)
+                std::from_chars(n.data() + 4, n.data() + n.size(), id);
+            if (n.find(".tmp") != std::string::npos ||
+                std::find(ix->m_seg_ids.begin(), ix->m_seg_ids.end(), id) == ix->m_seg_ids.end())
+                ::unlink((opts.dir + "/" + n).c_str());
+        }
+        ::closedir(d);
+    }
+    return ix;
+}
+
+void index::adopt_settings(std::shared_ptr<const index_settings> settings)
+{
+    const view& v = *m_view;
+    republish(v.segs, m_seg_ids, v.fields, std::move(settings), v.settings_text, v.primary_key);
+}
+
+staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string> pk_hint,
+                          std::shared_ptr<const index_settings> settings, std::optional<std::string> settings_text) const
+{
+    const view& v = *m_view;
+    staged_batch out;
+    out.fields = *v.fields;
+    out.settings = settings ? settings : v.settings;
+    out.settings_text = settings_text ? *settings_text : v.settings_text;
+    out.primary_key = v.primary_key;
+    out.rebuild = settings && v.settings->cuts_differently(*settings);
+    const auto fail = [&](std::string code, std::string why) {
+        out.error_code = std::move(code);
+        out.error = std::move(why);
+        out.docs.clear();
+        return out;
+    };
+    // The primary key: the index's, else the one the write names, else the one field of the first document ending
+    // in `id`.
+    if (pk_hint && out.primary_key && *pk_hint != *out.primary_key)
+        return fail("index_primary_key_already_exists", "Index already has a primary key: `" + *out.primary_key + "`.");
+    if (!out.primary_key && pk_hint)
+        out.primary_key = pk_hint;
+    if (!out.primary_key)
+        for (const write_op& op : ops)
+            if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
+            {
+                std::vector<std::string> found;
+                for (const auto& [name, value] : op.doc.members)
+                {
+                    const std::string l = lower_ascii(name);
+                    if (l.size() >= 2 && l.compare(l.size() - 2, 2, "id") == 0)
+                        found.push_back(name);
+                }
+                std::sort(found.begin(), found.end());
+                if (found.empty())
+                    return fail("index_primary_key_no_candidate_found",
+                                "The primary key inference failed as the engine did not find any field ending with "
+                                "`id` in its name. Please specify the primary key manually using the `primaryKey` "
+                                "query parameter.");
+                if (found.size() > 1)
+                {
+                    std::string list;
+                    for (size_t i = 0; i < found.size(); ++i)
+                        list += (i ? " and '" : "'") + found[i] + "'";
+                    return fail("index_primary_key_multiple_candidates_found",
+                                "The primary key inference failed as the engine found " +
+                                    std::to_string(found.size()) + " fields ending with `id` in their names: " + list +
+                                    ". Please specify the primary key manually using the `primaryKey` query parameter.");
+                }
+                out.primary_key = found[0];
+                break;
+            }
+
+    // The batch's view of each key it touches: its ordinal and, while it lives, its document.
+    struct state
+    {
+        ordinal o;
+        bool live;
+        bool staged;       // its document is in this batch
+        size_t at;         // where in out.docs
+        bool existed;      // it was in the view before the batch
+    };
+    std::unordered_map<std::string, state> touched;
+    bitmap taken = v.live;
+    bitmap freed_now;
+    std::vector<ordinal> free_list;
+    {
+        // Ordinals below the highest live one that nothing holds, lowest first, then those after it.
+        const uint32_t top = v.live.empty() ? 0 : v.live.max() + 1;
+        const bitmap holes = bitmap::range(0, top) - v.live;
+        holes.each([&](uint32_t x) {
+            free_list.push_back(x);
+            return true;
+        });
+    }
+    size_t next_free = 0;
+    uint32_t next_new = v.live.empty() ? 0 : v.live.max() + 1;
+    const auto allocate = [&]() -> ordinal {
+        if (next_free < free_list.size())
+            return free_list[next_free++];
+        return next_new++;
+    };
+    const auto lookup = [&](const std::string& key) -> state* {
+        if (const auto it = touched.find(key); it != touched.end())
+            return &it->second;
+        const auto it = m_keys.find(key);
+        if (it == m_keys.end())
+            return nullptr;
+        return &touched.emplace(key, state{it->second, true, false, 0, true}).first->second;
+    };
+    const auto remove = [&](const std::string& key) {
+        state* s = lookup(key);
+        if (!s || !s->live)
+            return false;
+        s->live = false;
+        if (s->staged)
+            out.docs[s->at].key.clear();
+        if (s->existed)
+            out.tombstones.push_back(s->o);
+        out.deleted_keys.push_back(key);
+        ++out.deleted;
+        return true;
+    };
+
+    std::vector<std::pair<std::string, jvalue>> rebuilt;
+    if (out.rebuild)
+    {
+        // Every live document cut again, by the new rules, into one new set of segments.
+        for (size_t i = 0; i < v.segs.size(); ++i)
+            for (size_t l = 0; l < v.segs[i]->size(); ++l)
+            {
+                const ordinal o = v.segs[i]->ordinals[l];
+                if (v.deleted[i]->contains(o))
+                    continue;
+                staged_doc d;
+                d.o = o;
+                d.key = v.segs[i]->keys[l];
+                json::json_reader(v.segs[i]->docs[l], json::json_policy{64, true, false, false}).document(d.doc);
+                touched[d.key] = state{o, true, true, out.docs.size(), true};
+                out.docs.push_back(std::move(d));
+            }
+    }
+
+    for (write_op& op : ops)
+    {
+        switch (op.k)
+        {
+            case write_op::kind::clear:
+                for (const auto& [key, o] : m_keys)
+                    remove(key);
+                for (auto& [key, s] : touched)
+                    if (s.live)
+                        remove(key);
+                break;
+            case write_op::kind::remove: remove(op.key); break;
+            case write_op::kind::remove_filter:
+            {
+                const bitmap hit = v.filtered(op.filter);
+                hit.each([&](uint32_t o) {
+                    size_t s = 0, l = 0;
+                    if (v.locate(o, s, l))
+                        remove(v.segs[s]->keys[l]);
+                    return true;
+                });
+                break;
+            }
+            case write_op::kind::replace:
+            case write_op::kind::update:
+            {
+                const jvalue* id = value_at(op.doc, *out.primary_key);
+                if (!id)
+                {
+                    std::string doc;
+                    write_json(doc, op.doc);
+                    return fail("missing_document_id",
+                                "Document doesn't have a `" + *out.primary_key + "` attribute: `" + doc + "`.");
+                }
+                if (!key_valid(*id))
+                {
+                    std::string val;
+                    write_json(val, *id);
+                    return fail("invalid_document_id",
+                                "Document identifier `" + val +
+                                    "` is invalid. A document identifier can be of type integer or string, only "
+                                    "composed of alphanumeric characters (a-z A-Z 0-9), hyphens (-) and underscores "
+                                    "(_), and can not be more than 511 bytes.");
+                }
+                const std::string key = key_text(*id);
+                state* s = lookup(key);
+                if (op.only_existing && (!s || !s->live))
+                    break;
+                jvalue doc = std::move(op.doc);
+                if (op.k == write_op::kind::update && s && s->live)
+                {
+                    // Add or update: the fields given replace those of the same name, the others stay.
+                    jvalue base;
+                    if (s->staged)
+                        base = out.docs[s->at].doc;
+                    else
+                        json::json_reader(v.doc(s->o), json::json_policy{64, true, false, false}).document(base);
+                    for (auto& [name, value] : doc.members)
+                    {
+                        bool done = false;
+                        for (auto& [bn, bv] : base.members)
+                            if (bn == name)
+                            {
+                                bv = std::move(value);
+                                done = true;
+                                break;
+                            }
+                        if (!done)
+                            base.members.emplace_back(name, std::move(value));
+                    }
+                    doc = std::move(base);
+                }
+                ++out.indexed;
+                if (s && s->staged && s->live)
+                {
+                    out.docs[s->at].doc = std::move(doc);
+                    break;
+                }
+                if (!s)
+                {
+                    const ordinal o = allocate();
+                    s = &touched.emplace(key, state{o, true, false, 0, false}).first->second;
+                }
+                else if (!s->live)
+                {
+                    // Deleted earlier in this batch: it comes back under a new number, as a new document.
+                    if (s->staged)
+                        out.docs[s->at].key.clear();
+                    s->o = allocate();
+                    s->existed = false;
+                    s->live = true;
+                }
+                s->staged = true;
+                s->at = out.docs.size();
+                out.docs.push_back(staged_doc{s->o, key, std::move(doc)});
+                break;
+            }
+        }
+    }
+    (void)taken;
+    (void)freed_now;
+    // Documents deleted again within the batch are dropped.
+    out.docs.erase(std::remove_if(out.docs.begin(), out.docs.end(), [](const staged_doc& d) { return d.key.empty(); }),
+                   out.docs.end());
+    return out;
+}
+
+built_batch index::build(staged_batch& staged) const
+{
+    built_batch b;
+    const auto cutter = !staged.rebuild && staged.settings == m_view->settings
+                            ? m_view->cutter
+                            : std::make_shared<text_cutter>(staged.settings->text());
+    auto seg = build_segment(staged.docs, staged.rebuild ? std::vector<ordinal>{} : staged.tombstones, staged.fields,
+                             *cutter);
+    seg->index_keys();
+    b.seg_id = m_next_seg;
+    std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;
+    if (!seg->ordinals.empty() || !seg->tombstones.empty())
+        ids.push_back(b.seg_id);
+    b.manifest = manifest_text(ids, staged.fields, staged.settings_text, staged.primary_key);
+    if (!m_opts.dir.empty())
+    {
+        std::string bytes;
+        seg->write(bytes);
+        if ((!seg->ordinals.empty() || !seg->tombstones.empty()) && !write_file(seg_name(b.seg_id), bytes, b.error))
+            b.ok = false;
+        else if (!write_file("MANIFEST", b.manifest, b.error))
+            b.ok = false;
+    }
+    b.seg = std::move(seg);
+    return b;
+}
+
+void index::publish(staged_batch& staged, built_batch& built)
+{
+    const view& v = *m_view;
+    std::vector<std::shared_ptr<const segment>> segs = staged.rebuild ? std::vector<std::shared_ptr<const segment>>{}
+                                                                       : v.segs;
+    std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;
+    if (!built.seg->ordinals.empty() || !built.seg->tombstones.empty())
+    {
+        segs.push_back(built.seg);
+        ids.push_back(built.seg_id);
+        m_next_seg = built.seg_id + 1;
+    }
+    for (const std::string& k : staged.deleted_keys)
+        m_keys.erase(k);
+    if (staged.rebuild)
+        m_keys.clear();
+    for (size_t i = 0; i < built.seg->size(); ++i)
+        m_keys[built.seg->keys[i]] = built.seg->ordinals[i];
+    republish(std::move(segs), std::move(ids), std::make_shared<field_map>(std::move(staged.fields)), staged.settings,
+              staged.settings_text, staged.primary_key);
+}
+
+std::optional<built_batch> index::plan_merge() const
+{
+    const view& v = *m_view;
+    if (v.segs.size() <= m_opts.max_segments)
+        return std::nullopt;
+    // The window of four neighbours holding the fewest documents.
+    const size_t width = std::min<size_t>(4, v.segs.size());
+    size_t best = 0, best_docs = SIZE_MAX;
+    for (size_t i = 0; i + width <= v.segs.size(); ++i)
+    {
+        size_t n = 0;
+        for (size_t k = i; k < i + width; ++k)
+            n += v.segs[k]->size();
+        if (n < best_docs)
+        {
+            best_docs = n;
+            best = i;
+        }
+    }
+    std::vector<std::shared_ptr<const segment>> parts(v.segs.begin() + static_cast<ptrdiff_t>(best),
+                                                      v.segs.begin() + static_cast<ptrdiff_t>(best + width));
+    std::vector<bitmap> gone;
+    for (size_t k = best; k < best + width; ++k)
+        gone.push_back(*v.deleted[k]);
+    built_batch b;
+    auto merged = merge_segments(parts, gone, best > 0);
+    merged->index_keys();
+    b.seg_id = m_next_seg;
+    for (size_t k = best; k < best + width; ++k)
+        b.merged.push_back(k);
+    std::vector<uint64_t> ids;
+    for (size_t k = 0; k < m_seg_ids.size(); ++k)
+    {
+        if (k == best)
+            ids.push_back(b.seg_id);
+        if (k < best || k >= best + width)
+            ids.push_back(m_seg_ids[k]);
+    }
+    b.manifest = manifest_text(ids, *v.fields, v.settings_text, v.primary_key);
+    if (!m_opts.dir.empty())
+    {
+        std::string bytes;
+        merged->write(bytes);
+        if (!write_file(seg_name(b.seg_id), bytes, b.error) || !write_file("MANIFEST", b.manifest, b.error))
+            b.ok = false;
+    }
+    b.seg = std::move(merged);
+    return b;
+}
+
+void index::publish_merge(built_batch& built)
+{
+    const view& v = *m_view;
+    std::vector<std::shared_ptr<const segment>> segs;
+    std::vector<uint64_t> ids;
+    for (size_t k = 0; k < v.segs.size(); ++k)
+    {
+        if (k == built.merged.front())
+        {
+            segs.push_back(built.seg);
+            ids.push_back(built.seg_id);
+        }
+        if (std::find(built.merged.begin(), built.merged.end(), k) == built.merged.end())
+        {
+            segs.push_back(v.segs[k]);
+            ids.push_back(m_seg_ids[k]);
+        }
+    }
+    m_next_seg = built.seg_id + 1;
+    republish(std::move(segs), std::move(ids), v.fields, v.settings, v.settings_text, v.primary_key);
+}
+
+void index::collect()
+{
+    // A segment some view still reads keeps its file until that view is gone.
+    std::vector<std::weak_ptr<const segment>> still;
+    for (auto& w : m_retired_segs)
+        if (!w.expired())
+            still.push_back(w);
+    m_retired_segs = std::move(still);
+    if (!m_retired_segs.empty() || m_opts.dir.empty())
+        return;
+    for (const uint64_t id : m_retired)
+        ::unlink((m_opts.dir + "/" + seg_name(id)).c_str());
+    m_retired.clear();
+}
+
+}   // namespace socketley::search

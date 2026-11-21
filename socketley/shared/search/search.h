@@ -1,0 +1,94 @@
+#pragma once
+// A search of one view, ranked as Meilisearch ranks: the query's words and their derivations (prefix, typos, split
+// words, two- and three-word joins, synonyms), the documents a filter and the matching strategy leave, then the
+// ranking rules one after the other as a bucket sort, ties in ordinal order. The hits come back as JSON objects
+// with what a Meilisearch hit carries: the displayed fields asked for, _formatted, _matchesPosition, the scores.
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "filter.h"
+#include "index.h"
+
+namespace socketley::search
+{
+
+enum class matching : uint8_t { last, all, frequency };
+
+struct search_request
+{
+    std::optional<std::string> q;
+    size_t offset{0}, limit{20};
+    std::optional<size_t> page, hits_per_page;
+    // Filters ANDed: each one a parsed tree.
+    std::vector<filter_node> filters;
+    std::vector<std::string> facets;
+    std::vector<std::string> retrieve{"*"};
+    std::vector<std::string> highlight, crop;
+    size_t crop_length{10};
+    std::string crop_marker{"\xe2\x80\xa6"};
+    std::string pre_tag{"<em>"}, post_tag{"</em>"};
+    bool matches_position{false}, show_score{false}, show_details{false};
+    std::optional<double> score_threshold;
+    std::vector<std::string> sort;
+    std::optional<std::string> distinct;
+    std::vector<std::string> search_on;   // attributesToSearchOn; empty: all searchable
+    matching strategy{matching::last};
+    bool contains_enabled{false};
+    // Documents only these may see, for rights; null: all.
+    const bitmap* allowed{nullptr};
+    // Every candidate's hit is wanted (a merge across indexes and partitions computes its own page).
+    bool exhaustive_totals{false};
+};
+
+struct hit
+{
+    ordinal o{0};
+    std::string json;                 // the hit object
+    double score{1.0};                // _rankingScore
+    std::string details;              // _rankingScoreDetails as JSON
+    // For merging across indexes: per ranking rule, its kind and rank, or a sort value.
+    struct part
+    {
+        enum class kind : uint8_t { rank, sort_number, sort_string, sort_missing, geo };
+        kind k{kind::rank};
+        uint64_t rank{0}, max_rank{1};
+        double number{0};
+        std::string text;
+        bool ascending{true};
+    };
+    std::vector<part> parts;
+};
+
+struct search_result
+{
+    std::vector<hit> hits;
+    uint64_t total{0};
+    // facet -> value -> count, in Meilisearch's order; stats as min/max of numbers.
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, uint64_t>>>> distribution;
+    std::vector<std::pair<std::string, std::pair<double, double>>> stats;
+    bool has_facets{false};
+    bitmap candidates;
+};
+
+struct search_error
+{
+    std::string code;      // Meilisearch's error code
+    std::string message;
+};
+
+// One search. False with `err` for a request the index cannot answer (an attribute not sortable, ...).
+bool run_search(const view& v, const search_request& r, search_result& out, search_error& err,
+                const std::string& index_uid);
+
+// The values of a facet whose normalized form starts with `query` (with typos by its length), counted in `docs`.
+std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& v, const std::string& facet,
+                                                                    const std::string& query, const bitmap& docs,
+                                                                    size_t limit);
+
+// The documents' JSON with only `fields` (or all, for "*") that are displayed, in document order.
+std::string retrieved(const view& v, std::string_view doc, const std::vector<std::string>& fields);
+
+}   // namespace socketley::search
