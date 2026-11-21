@@ -124,6 +124,13 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   smallest are merged as they pile up. Not served: embedders and hybrid search,
   `/network`, dynamic search rules, render-template and `documents/edit`;
   `--shards` and `--lua` are refused for now.
+- **Device passwords for the network drives** (`socketley idp-user auth
+  drive-password alice add laptop`): an idp runtime makes a password per device,
+  prints it once and keeps only its NT hash, which never leaves it. A storage whose
+  `--idp` names it signs an SMB client in by the account's username and a device
+  password, asking the idp to check the NTLMv2 proof, as the storage user of that
+  name. Revoking a device ends its open sessions within seconds; signing out
+  everywhere, a new password or disabling the account ends them too.
 - **A share file for the network drives** (`--shares /etc/socketley/shares`):
   which buckets, or folders of them, SMB offers as shares, under which names,
   read-only or not, listed or hidden, for guests or not, and from which private

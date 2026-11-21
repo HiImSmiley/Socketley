@@ -7,6 +7,7 @@
 // WebDAV drive signs in.
 #include "storage_fs.h"
 
+#include <charconv>
 #include <cstring>
 #include <map>
 #include <utility>
@@ -24,6 +25,8 @@
 #include "smb/smb_listener.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/ntlm.h"
+#include "../../shared/util/hex.h"
+#include "../idp/idp_run.h"
 #include "../../shared/storage/fs_locks.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/crc.h"
@@ -1869,7 +1872,9 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
         c->anonymous = true;
         return c;
     }
-    const auth_verdict v = m_run.m_auth->authorize_key(w.user);
+    // A drive password of the idp signs in as this storage's user of the account's name, as the web interface does.
+    const auth_verdict v = w.account.empty() ? m_run.m_auth->authorize_key(w.user)
+                                             : m_run.m_auth->authorize_identity(w.user);
     if (!v.allowed && !v.anonymous)
     {
         c->anonymous = true;
@@ -1954,6 +1959,67 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         out.push_back(std::move(s));
     }
     return out;
+}
+
+void storage_backing::check_ntlm(const fs::who& w, const ntlm::authenticate& a, std::string challenge,
+                                 std::function<void(fs::ntlm_check)> cb)
+{
+    // A user of this storage's credentials signs in by its secret, here.
+    const std::string nt = nt_hash(a.user);
+    const std::string idp(m_run.m_owner.get_idp());
+    if (!nt.empty() || idp.empty())
+    {
+        fs::backing::check_ntlm(w, a, std::move(challenge), std::move(cb));
+        return;
+    }
+    // Else by a drive password of the --idp runtime, which keeps its NT hashes and answers only whether one held.
+    const auto bad = [](std::string_view s) { return s.find('\n') != std::string_view::npos; };
+    if (a.user.empty() || bad(a.user) || bad(a.domain))
+    {
+        cb({});
+        return;
+    }
+    std::string payload(socketley::idp::command_marker);
+    payload += "ntlm\n" + a.user + "\n" + a.domain + "\n" + hex_encode(challenge) + "\n" + hex_encode(a.nt_response) +
+               "\n" + hex_encode(a.encrypted_session_key) + "\n" + std::to_string(a.flags);
+    m_run.m_transport.ask(idp, std::move(payload), [cb](bool ok, std::string_view reply)
+    {
+        fs::ntlm_check c;
+        // ok <account id> TAB <ms> TAB <device id> TAB <session key, hex> TAB <username>
+        if (!ok || !reply.starts_with("ok "))
+        {
+            cb(std::move(c));
+            return;
+        }
+        std::vector<std::string_view> f;
+        for (std::string_view rest = reply.substr(3);;)
+        {
+            const size_t tab = rest.find('\t');
+            f.push_back(rest.substr(0, tab));
+            if (tab == std::string_view::npos)
+                break;
+            rest = rest.substr(tab + 1);
+        }
+        int64_t ms = 0;
+        if (f.size() == 5 && std::from_chars(f[1].data(), f[1].data() + f[1].size(), ms).ec == std::errc{} &&
+            hex_decode(f[3], c.key) && c.key.size() == 16 && !f[0].empty() && !f[2].empty() && !f[4].empty())
+        {
+            c.ok        = true;
+            c.account   = std::string(f[0]);
+            c.issued_ms = ms;
+            c.sid       = std::string(f[2]);
+            c.username  = std::string(f[4]);
+        }
+        cb(std::move(c));
+    });
+}
+
+bool storage_backing::still_signed_in(const fs::who& w)
+{
+    if (w.account.empty())
+        return true;
+    bool admin = false;
+    return m_run.m_idp.enabled() && m_run.m_idp.holds(w.account, w.issued_ms, w.sid, admin);
 }
 
 std::string storage_backing::nt_hash(std::string_view user)

@@ -74,6 +74,25 @@ public:
         }
     }
 
+    // A request to another runtime of the daemon, by its name, answered as a shard's call is.
+    void ask(const std::string& target, std::string payload, std::function<void(bool, std::string_view)> cb)
+    {
+        if (!m_channel)
+        {
+            cb(false, {});
+            return;
+        }
+        const uint64_t cookie = next_cookie();
+        m_pending.emplace(cookie, std::move(cb));
+        if (!m_channel->post(this, cookie, target, payload, request_class::client))
+        {
+            auto it = m_pending.find(cookie);
+            auto fn = std::move(it->second);
+            m_pending.erase(it);
+            fn(false, {});
+        }
+    }
+
     void call_patiently(uint32_t peer, std::string payload,
                         std::function<void(bool, std::string_view)> cb) override
     {

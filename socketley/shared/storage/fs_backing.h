@@ -13,6 +13,7 @@
 
 #include "fs_handles.h"
 #include "fs_types.h"
+#include "../crypto/ntlm.h"
 
 namespace socketley::fs
 {
@@ -25,6 +26,20 @@ struct who
     std::string address;
     // "smb", "webdav", "nfs", "sftp", "ftp".
     std::string protocol;
+    // Signed in by an idp's drive password: the account's id, the device's sid a revocation names and when.
+    std::string account;
+    std::string sid;
+    int64_t     issued_ms{0};
+};
+
+// What an NTLMv2 sign-in's check found: the session key both ends share, and for one an idp's drive password held,
+// the account, the device's sid and when it was given.
+struct ntlm_check
+{
+    bool        ok{false};
+    std::string key;
+    std::string account, sid, username;
+    int64_t     issued_ms{0};
 };
 
 // What a share's file grants its user beside IAM and the bucket's policy (read: read and list; write: also write and
@@ -152,6 +167,20 @@ public:
         cb(0);
     }
     virtual void signed_in(const who& w, bool held) { (void)w, (void)held; }
+    // An NTLMv2 AUTHENTICATE `a` against the CHALLENGE's `challenge`: by the NT hash nt_hash() gives, or wherever else
+    // the backing keeps a user's (an idp's drive passwords), answered once.
+    virtual void check_ntlm(const who& w, const ntlm::authenticate& a, std::string challenge,
+                            std::function<void(ntlm_check)> cb)
+    {
+        (void)w;
+        ntlm_check c;
+        const std::string nt = nt_hash(a.user);
+        c.ok = !nt.empty() && ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), challenge, c.key);
+        cb(std::move(c));
+    }
+    // Whether a sign-in check_ntlm gave an account still holds: the account not disabled or signed out, the device not
+    // revoked. True for one of no account.
+    virtual bool still_signed_in(const who& w) { (void)w; return true; }
     // Whether the backing has as much work out to its other shards as a protocol may start: a new request waits
     // (backpressure on its client) until `when_uncongested`'s callback, which runs once room is back, while work
     // already begun goes on, so what it waits for is never what holds the room.

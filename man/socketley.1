@@ -1285,6 +1285,8 @@ socketley daemon stats
 .B idp\-user \fIidp\fR totp \fIuser\fR on\fR|\fBoff
 .TQ
 .B idp\-user \fIidp\fR app\-password \fIuser\fR add \fIlabel\fR|\fBremove \fIlabel\fR|\fBlist
+.TQ
+.B idp\-user \fIidp\fR drive\-password \fIuser\fR add \fIlabel\fR|\fBrevoke \fIlabel\fR|\fBlist
 Manage the accounts an
 .B idp
 runtime keeps. The changes are made in the idp's own process.
@@ -1344,6 +1346,23 @@ A user can do all of this on their own account page,
 .BR /account .
 There, the second step is turned on only after a code proves that the app has
 the key.
+.IP
+.B drive\-password add
+creates a password for one device's network drives, 24 letters and digits in
+groups of four (about 120 bits), printed once. Only its NT hash is kept, and it
+never leaves the idp: a storage runtime whose
+.B \-\-idp
+names this one sends an SMB client's NTLMv2 proof here, and is told only whether
+a device's password made it, with the session key and the device's id.
+The client is the storage's user of the account's name. A device's failures
+count against the account, as a mail app's do.
+.B revoke
+ends the device's open SMB sessions within seconds, wherever they are, and its
+password signs in no more;
+.B list
+names each device, when it was made and when it last signed in (to the hour).
+.B show
+says how many devices an account has, never a hash.
 .IP
 .B import
 copies a storage runtime's users, each with the password it has there.
@@ -14928,7 +14947,13 @@ web interface goes on reading.
 .PP
 A user signs in with NTLMv2 inside SPNEGO: the access key is the user name and
 its secret, of at least 20 characters, is the password; NTLMv1 and LM are
-refused. A connection that has not negotiated within 10 seconds is closed; at
+refused. With
+.BR \-\-idp ,
+a user may also sign in by the username of an account there and one of its
+device passwords
+.RB ( "idp\-user ... drive\-password" ),
+which the idp checks; the session is this storage's user of that name, and ends
+when the device is revoked or the account disabled or signed out everywhere. A connection that has not negotiated within 10 seconds is closed; at
 most four sign-ins may be under way on one connection, the oldest given up for
 a fifth, each finished within 10 seconds, and an NTLM NEGOTIATE or SPNEGO
 mechanism list of more than 1 KiB is refused, so a client that has not signed
@@ -17172,6 +17197,21 @@ checks count as a sign-in's do, so a session alone can change neither. A second
 step that is on can be replaced only by turning it off. Signing out everywhere,
 and setting a new password, end the account's app passwords along with its
 sessions.
+.PP
+A device password
+.RB ( "idp\-user ... drive\-password" )
+signs a device in to the network drives of every storage runtime whose
+.B \-\-idp
+names this provider. The provider keeps its NT hash, which SMB's NTLMv2 needs and
+which signs in as the password does, so it never leaves the provider: a storage
+sends the client's proof, and is told whether a device's password made it. Signing
+out everywhere, a new password and disabling the account end the devices' open
+sessions; the passwords stay, so a drive connects again by itself, except for a
+disabled account. Revoking one device ends only its own sessions.
+.B show
+and the log never hold a hash;
+.B socketley export \-\-full
+does, as it holds every password's hash, since a restore must sign the devices in.
 .PP
 Tokens are signed ES256 with a P\-256 key. The key is made at the first start
 and kept in the state directory, so a restart signs nobody out. A refresh token

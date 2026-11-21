@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Integration test: drive passwords of an idp runtime sign a storage's SMB clients in. `idp-user ... drive-password add`
+# prints a password once and keeps only its NT hash, which never leaves the idp: the storage (--idp) sends the NTLMv2
+# proof to the idp's `ntlm` action, which answers with the session key. The client is the storage user of the
+# account's name. `show` says how many devices, never a hash. Revoking a device ends its open SMB session within the
+# minute the plan allows, and its password signs in no more.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * the storage not asking the idp: a drive password refused (only the
+#     credentials file's secrets signed in before)
+#   * the idp taking any proof: a wrong password signed in
+#   * the hash shown: `show` printing the field
+#   * a revocation that ends nothing: the open session going on reading
+#   * a revoked password still taken
+# suite: isolated
+set -uo pipefail
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_drive.sh"
+exec 2>&1
+
+echo "=== Integration: storage SMB drive, drive passwords of an idp runtime ==="
+command -v smbclient >/dev/null 2>&1 || { echo "  SKIP: smbclient is not installed"; exit 0; }
+PY=$(drive_python)
+[ -n "$PY" ] || { echo "  SKIP: no Python with smbprotocol"; exit 0; }
+daemon_isolate smbidp
+trap 'daemon_stop' EXIT
+daemon_start "$BIN"
+T="$SOCKETLEY_TMPD"
+PI=$((SL_PORT_BASE + 1961)); P1=$((SL_PORT_BASE + 1962)); PS=$((SL_PORT_BASE + 1963)); U="http://127.0.0.1:$P1"
+AK=AKIADRIVEALICE000000; AS=drivealicesecretdrivealicesecretdrivea0
+printf '[alice]\n%s:%s\n' "$AK" "$AS" > "$T/creds"
+printf 'files - http://127.0.0.1:9/cb\n' > "$T/clients"
+"$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
+"$BIN" create storage st -p "$P1" --dir "$T/d" --credentials "$T/creds" --idp auth --smb "127.0.0.1:$PS" -s \
+    >"$T/create.out" 2>&1 || { echo "  FAIL [create]: $(cat "$T/create.out")"; exit 1; }
+for p in "$PI/jwks" "$P1/"; do
+    for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
+done
+for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PS") 2>/dev/null && break; sleep 0.1; done
+"$BIN" idp-user auth add alice --password alicepassword1 >/dev/null 2>&1
+s3 "$AK:$AS" -o /dev/null -X PUT "$U/fotos"
+s3 "$AK:$AS" -o /dev/null -X PUT --data-binary 'from alice' "$U/fotos/a.txt"
+
+PW=$("$BIN" idp-user auth drive-password alice add laptop 2>&1)
+check "a drive password is made and printed once, 24 letters in groups of four" \
+    "$(echo "$PW" | grep -cE '^[a-z2-7]{4}(-[a-z2-7]{4}){5}$')" 1
+check "the account shows how many devices, never a hash" "$("$BIN" idp-user auth show alice | grep '^drive_keys')" \
+    "drive_keys: 1 device(s)"
+check "and the list names the device" "$("$BIN" idp-user auth drive-password alice list | cut -f1)" "laptop"
+smbls() { smbclient //127.0.0.1/fotos -p "$PS" -U "alice%$1" -m SMB3_11 -c ls 2>&1; }
+check "SMB signs alice in by the drive password, as the storage user alice" "$(smbls "$PW" | grep -c ' a.txt ')" 1
+check "and refuses a wrong one" "$(smbls "abcd-efgh-ijkl-mnop-qrst-uvwx" | grep -c NT_STATUS_LOGON_FAILURE)" 1
+check "and alice's own idp password, which is no drive password" "$(smbls alicepassword1 | grep -c NT_STATUS_LOGON_FAILURE)" 1
+
+# An open session, then the device revoked: its next requests fail within the minute.
+export PS PW T
+"$PY" - > "$T/held.out" 2>&1 <<'PYTHON' &
+import os, time, uuid
+from smbprotocol.connection import Connection
+from smbprotocol.session import Session
+from smbprotocol.tree import TreeConnect
+from smbprotocol.open import Open, CreateDisposition, CreateOptions, ImpersonationLevel
+c = Connection(uuid.uuid4(), "127.0.0.1", int(os.environ["PS"]))
+c.connect()
+s = Session(c, "alice", os.environ["PW"], require_encryption=False)
+s.connect()
+t = TreeConnect(s, r"\\127.0.0.1\fotos")
+t.connect()
+open(os.environ["T"] + "/held", "w").close()
+start = None
+for _ in range(900):
+    if start is None and os.path.exists(os.environ["T"] + "/revoked"):
+        start = time.monotonic()
+    try:
+        o = Open(t, "a.txt")
+        o.create(ImpersonationLevel.Impersonation, 0x120089, 0x80, 7, CreateDisposition.FILE_OPEN,
+                 CreateOptions.FILE_NON_DIRECTORY_FILE)
+        o.close()
+    except Exception as e:
+        print("ended %s after %.1f s: %s" % ("revoked" if start else "early", time.monotonic() - (start or 0),
+              type(e).__name__), flush=True)
+        break
+    time.sleep(0.1)
+else:
+    print("never ended", flush=True)
+PYTHON
+py=$!
+for _ in $(seq 1 100); do [ -f "$T/held" ] && break; sleep 0.1; done
+"$BIN" idp-user auth drive-password alice revoke laptop >/dev/null 2>&1
+touch "$T/revoked"
+wait $py
+sed 's/^/  /' "$T/held.out" | head -3
+check "a revoked device's open session ends within the minute" \
+    "$(awk '/^ended revoked/ && $4 + 0 <= 60 {print "yes"}' "$T/held.out")" yes
+check "and its password signs in no more" "$(smbls "$PW" | grep -c NT_STATUS_LOGON_FAILURE)" 1
+check "the device is gone from the list" "$("$BIN" idp-user auth drive-password alice list | wc -l)" 0
+drive_done

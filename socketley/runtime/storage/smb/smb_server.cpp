@@ -1351,15 +1351,34 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
             r(barred > 0 ? status::account_locked_out : status::insufficient_resources, {});
             return;
         }
-        const std::string nt = m_store.nt_hash(a.user);
-        std::string key;
-        bool ok = !nt.empty() && ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), s.server_challenge, key) &&
-                  ntlm::mic_holds(a, key, s.ntlm_negotiate, s.ntlm_challenge, ntlm_msg);
-        // A client's mechListMIC holds over the mechanisms it offered, or someone between took one away.
-        if (ok && wrapped && !tok.mic.empty())
-            ok = crypto::secure_equal(tok.mic, ntlm::sign(key, a.flags, false, 0, s.mech_types));
-        m_store.signed_in(s.who, ok);
-        signed_in(sid, ok, std::move(key), a.flags, !tok.mic.empty(), wrapped, std::move(r));
+        // By the NT hash the backing keeps, or the backing asks where it is kept (an idp's drive passwords).
+        m_store.check_ntlm(s.who, a, s.server_challenge,
+            [this, alive, sid, a, tok, wrapped, ntlm_msg, r = std::move(r)](fs::ntlm_check c) mutable
+        {
+            if (!*alive)
+                return;
+            const auto it = m_sessions.find(sid);
+            if (it == m_sessions.end() || it->second.valid)
+            {
+                r(status::logon_failure, {});
+                return;
+            }
+            session& s = it->second;
+            bool ok = c.ok && ntlm::mic_holds(a, c.key, s.ntlm_negotiate, s.ntlm_challenge, ntlm_msg);
+            // A client's mechListMIC holds over the mechanisms it offered, or someone between took one away.
+            if (ok && wrapped && !tok.mic.empty())
+                ok = crypto::secure_equal(tok.mic, ntlm::sign(c.key, a.flags, false, 0, s.mech_types));
+            if (ok && !c.account.empty())
+            {
+                // The account's username is who the session is, and its device's sid what a revocation ends.
+                s.who.user      = c.username;
+                s.who.account   = c.account;
+                s.who.sid       = c.sid;
+                s.who.issued_ms = c.issued_ms;
+            }
+            m_store.signed_in(s.who, ok);
+            signed_in(sid, ok, std::move(c.key), a.flags, !tok.mic.empty(), wrapped, std::move(r));
+        });
     });
 }
 
@@ -1958,6 +1977,25 @@ void connection::tick()
     {
         deliver({});
         return;
+    }
+    // A session an idp's drive password signed in holds while its account and device do: a revoked device's sessions
+    // end within this tick, its next request answered USER_SESSION_DELETED.
+    std::vector<uint64_t> gone;
+    for (const auto& [id, se] : m_sessions)
+        if (se.valid && !se.who.account.empty() && !m_store.still_signed_in(se.who))
+            gone.push_back(id);
+    for (const uint64_t sid : gone)
+    {
+        // What it waits on is answered as a deleted session's, and its files are let go as a LOGOFF lets them.
+        end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::user_session_deleted);
+        std::erase_if(m_opens, [this, sid](auto& p)
+        {
+            if (p.second.session != sid)
+                return false;
+            let_go(p.second);
+            return true;
+        });
+        m_sessions.erase(sid);
     }
     // A wake that was lost (a shard that went while it told a change) costs a waiting lock a second, not forever.
     retry_locks();

@@ -42,6 +42,8 @@
 #include "../../shared/http/cookie.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/hex.h"
+#include "../../shared/crypto/ntlm.h"
 #include "../../shared/util/text_list.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/net/peer_address.h"
@@ -60,6 +62,8 @@ constexpr size_t  max_devices   = 10000;
 constexpr uint32_t max_devices_from = 20;
 constexpr std::string_view device_grant = "urn:ietf:params:oauth:grant-type:device_code";
 constexpr int64_t token_secs    = 3600;
+// How long a revoked drive password's sid stays signed out, past any storage's look at its SMB sessions.
+constexpr int64_t drive_ended_secs = 86400;
 constexpr int64_t refresh_secs  = 30 * 86400;
 constexpr int64_t session_secs  = 12 * 3600;
 constexpr int64_t remember_secs = 30 * 86400;
@@ -197,6 +201,52 @@ std::vector<std::string> app_password_lines(std::string_view field)
             out.emplace_back(l);
         rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
     }
+    return out;
+}
+
+struct drive_key
+{
+    std::string label, id, nt_hash;
+    int64_t     created{0}, used{0};
+};
+
+// An account's drive passwords, a line each: label, device id, NT hash (hex) and when it was made and last used.
+std::vector<drive_key> drive_keys_of(const account& a)
+{
+    std::vector<drive_key> out;
+    for (const std::string& l : app_password_lines(a.field("drive_keys")))
+    {
+        drive_key k;
+        size_t at = 0;
+        std::vector<std::string_view> f;
+        for (std::string_view rest = l; ; )
+        {
+            const size_t tab = rest.find('\t');
+            f.push_back(rest.substr(0, tab));
+            if (tab == std::string_view::npos)
+                break;
+            rest = rest.substr(tab + 1);
+        }
+        (void)at;
+        if (f.size() < 4 || f[2].size() != 32)
+            continue;
+        k.label   = std::string(f[0]);
+        k.id      = std::string(f[1]);
+        k.nt_hash = std::string(f[2]);
+        std::from_chars(f[3].data(), f[3].data() + f[3].size(), k.created);
+        if (f.size() > 4)
+            std::from_chars(f[4].data(), f[4].data() + f[4].size(), k.used);
+        out.push_back(std::move(k));
+    }
+    return out;
+}
+
+std::string drive_keys_field(const std::vector<drive_key>& keys)
+{
+    std::string out;
+    for (const drive_key& k : keys)
+        out += k.label + "\t" + k.id + "\t" + k.nt_hash + "\t" + std::to_string(k.created) + "\t" +
+               std::to_string(k.used) + "\n";
     return out;
 }
 
@@ -3811,6 +3861,71 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
                                                        : std::string("none"));
         return;
     }
+    // ntlm <user> <domain> <server challenge> <NTLMv2 response> <encrypted session key> <flags>, the last four in hex
+    // and decimal: a storage's network drive checking an SMB sign-in against the user's drive passwords, whose NT
+    // hashes stay here. Counted as a mail app's are, under drive:<user>. ok <account id> TAB <ms> TAB <device id> TAB
+    // <session key in hex> TAB <username>: the device id is the sid revoking it signs out.
+    if (action == "ntlm")
+    {
+        const account* who = named(user);
+        if (who && (who->disabled() || who->field("reset") == "1"))
+            who = nullptr;
+        ntlm::authenticate a;
+        std::string challenge;
+        uint32_t flags = 0;
+        if (args.size() < 7 || !hex_decode(args[3], challenge) || challenge.size() != 8 ||
+            !hex_decode(args[4], a.nt_response) || !hex_decode(args[5], a.encrypted_session_key) ||
+            std::from_chars(args[6].data(), args[6].data() + args[6].size(), flags).ec != std::errc{})
+        {
+            answer_command(ticket, "error: idp-user ntlm <user> <domain> <challenge> <response> <session key> <flags>");
+            return;
+        }
+        a.flags  = flags;
+        a.user   = user;
+        a.domain = args[2];
+        std::string acct = "drive:" + (who ? std::string(who->username()) : user);
+        socketley::ascii::lower_in_place(acct);
+        if (const int64_t now = wall::now_sec(); m_limits.wait(acct, now, account_free) > 0)
+        {
+            ++m_c.barred;
+            answer_command(ticket, "error: wait");
+            return;
+        }
+        std::string key, device;
+        int64_t used = 0;
+        if (who)
+            for (const drive_key& k : drive_keys_of(*who))
+            {
+                std::string nt;
+                if (!hex_decode(k.nt_hash, nt))
+                    continue;
+                if (ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), challenge, key))
+                {
+                    device = k.id;
+                    used = k.used;
+                    break;
+                }
+            }
+        if (device.empty())
+        {
+            count_failed({acct}, wall::now_sec(), [this, ticket] { answer_command(ticket, "error: no"); });
+            return;
+        }
+        // When a device last signed in, to the hour, so a busy drive writes the account once an hour at most.
+        if (const int64_t now = wall::now_sec(); now - used >= 3600)
+        {
+            std::vector<drive_key> keys = drive_keys_of(*who);
+            for (drive_key& k : keys)
+                if (k.id == device)
+                    k.used = now;
+            std::string why;
+            if (!write_account(who->id, {{"drive_keys", drive_keys_field(keys)}}, why))
+                LOG_WARN(("idp " + std::string(m_owner.get_name()) + ": a drive password's last use is not kept: " + why).c_str());
+        }
+        answer_command(ticket, "ok " + who->id + "\t" + std::to_string(wall::now_ms()) + "\t" + device + "\t" +
+                                   hex_encode(key) + "\t" + std::string(who->username()));
+        return;
+    }
     if (action == "verify")
     {
         const account* who = named(user);
@@ -3992,6 +4107,70 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
         apply({{"totp", key}}, totp_uri(url_host(m_issuer), user, key) + "\nkey: " + key);
         return;
     }
+    // drive-password <user> add <label> | revoke <label> | list: a password each device signs in to a storage's
+    // network drives with (SMB's NTLMv2), kept as its NT hash only, which never leaves this process: a storage asks
+    // `ntlm` to check a sign-in. Revoking one ends the device's open sessions by the sid it signed in under.
+    if (action == "drive-password")
+    {
+        const std::string how = args.size() > 2 ? args[2] : std::string(), label = args.size() > 3 ? args[3] : std::string();
+        std::vector<drive_key> keys = drive_keys_of(*who);
+        if (how == "list")
+        {
+            std::string out;
+            for (const drive_key& k : keys)
+                out += k.label + "\t" + k.id + "\tcreated " + std::to_string(k.created) + "\tlast used " +
+                       (k.used ? std::to_string(k.used) : std::string("never")) + "\n";
+            answer_command(ticket, out);
+            return;
+        }
+        if (label.empty() || label.find_first_of("\t\n") != std::string::npos || label.size() > 64 ||
+            (how != "add" && how != "revoke"))
+        {
+            answer_command(ticket, "error: idp-user drive-password <user> add <label> | revoke <label> | list");
+            return;
+        }
+        const auto at = std::find_if(keys.begin(), keys.end(), [&](const drive_key& k) { return k.label == label; });
+        if (how == "revoke")
+        {
+            if (at == keys.end())
+            {
+                answer_command(ticket, "error: " + user + " has no drive password named " + label);
+                return;
+            }
+            // The device's sessions end by its sid, for as long as a drive's check of them takes to see it.
+            const int64_t now = wall::now_sec();
+            field_list f = sign_out_fields(*who, at->id, now + drive_ended_secs, now);
+            keys.erase(at);
+            f.emplace_back("drive_keys", drive_keys_field(keys));
+            apply(f, "ok");
+            return;
+        }
+        if (at != keys.end() || keys.size() >= 10)
+        {
+            answer_command(ticket, at != keys.end() ? "error: " + user + " has a drive password named " + label + " already"
+                                                    : "error: " + user + " has ten drive passwords; revoke one first");
+            return;
+        }
+        // 24 letters and digits of base32, about 120 bits, in groups of four as a mount dialog takes them.
+        const std::string raw = random_string(24), id_raw = random_string(8);
+        if (raw.size() != 24 || id_raw.size() != 8)
+        {
+            answer_command(ticket, "error: no randomness for a password");
+            return;
+        }
+        static constexpr char alphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
+        std::string pw;
+        for (size_t i = 0; i < 24; ++i)
+            pw += std::string(i && i % 4 == 0 ? "-" : "") + alphabet[static_cast<unsigned char>(raw[i]) % 32];
+        drive_key k;
+        k.label   = label;
+        k.id      = hex_encode(id_raw);
+        k.nt_hash = hex_encode(ntlm::nt_hash(pw));
+        k.created = wall::now_sec();
+        keys.push_back(std::move(k));
+        apply({{"drive_keys", drive_keys_field(keys)}}, pw);
+        return;
+    }
     // app-password <user> add <label> | remove <label> | list: passwords a mail app signs in with, each its own.
     if (action == "app-password")
     {
@@ -4169,14 +4348,19 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
     if (action == "show")
     {
         std::string out = "id: " + id + "\n";
+        // A drive password's NT hash signs in as the password does, so it is said by its devices only.
         for (const auto& [k, v] : who->fields)
-            out += k + ": " + (k == "password" ? std::string("(set)") : v) + "\n";
+            out += k + ": " +
+                   (k == "password"     ? std::string("(set)")
+                    : k == "drive_keys" ? std::to_string(drive_keys_of(*who).size()) + " device(s)"
+                                        : v) +
+                   "\n";
         answer_command(ticket, out);
         return;
     }
     answer_command(ticket, "error: unknown action '" + action +
-                               "'; idp-user takes add, passwd, set, disable, enable, logout, remove, show, list "
-                               "and import");
+                               "'; idp-user takes add, passwd, set, disable, enable, logout, remove, show, list, "
+                               "import, totp, app-password and drive-password");
 }
 
 void idp_run::import_page(uint64_t ticket, std::string_view reply)
