@@ -139,6 +139,16 @@ public:
     // The key's object as it was committed, which a reader of the key reads from the object itself.
     bool settled() const override { return m_consumed && !m_landing; }
 
+    // Whether `fd` is the file this staging reads the key's committed bytes from: its own once a commit made it the
+    // object, the object below it after a commit in place.
+    bool holds_file_of(int fd) const
+    {
+        const int mine = m_consumed ? m_fd : m_under;
+        struct stat a{}, b{};
+        return mine >= 0 && fd >= 0 && ::fstat(mine, &a) == 0 && ::fstat(fd, &b) == 0 && a.st_ino == b.st_ino &&
+               a.st_dev == b.st_dev;
+    }
+
     void write(uint64_t off, std::string_view data, std::function<void(fs::fs_err)> cb) override
     {
         auto copy = std::make_shared<std::string>(data);
@@ -566,6 +576,7 @@ private:
     }
 
     bool held() const { return m_committing || m_consumed || m_renewing; }
+
 
     // A descriptor this staging reads through no more, closed once no read in flight may still use it: a read
     // queued on it would fail, or read whatever file is given the number next.
@@ -1576,17 +1587,30 @@ public:
                 m_run.m_loop.close_fd(fd);
     }
 
-    // The object file as it was opened, when it is one the drive reads as it lies.
+    static bool plain(const object_meta& m) { return !is_encrypted(m) && !is_compressed(m) && !is_tiered(m); }
+
+    // The object file as it was opened, when it is one the drive reads as it lies. When the file is the one this
+    // shard's staging of the key holds, the handle reads through the staging and keeps no descriptor of its own (one
+    // more for every open of a file a client writes, otherwise).
     void pin(open_result o)
     {
-        if (o.status != st::ok || is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta) ||
-            !m_run.app_allowed(m_c, "GET", m_bucket, m_key, {}, &o.meta))
+        if (o.status != st::ok || !plain(o.meta) || !m_run.app_allowed(m_c, "GET", m_bucket, m_key, {}, &o.meta))
         {
             if (o.fd >= 0)
                 m_run.m_loop.close_fd(o.fd);
             return;
         }
         let_go(m_fd);
+        if (auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(m_bucket, m_key));
+            live && live->holds_file_of(o.fd))
+        {
+            m_run.m_loop.close_fd(o.fd);
+            m_fd = -1;
+            m_meta = std::move(o.meta);
+            m_borrowed = std::move(live);
+            return;
+        }
+        m_borrowed.reset();
         m_fd   = o.fd;
         m_off  = o.data_off;
         m_meta = std::move(o.meta);
@@ -1618,9 +1642,9 @@ public:
             if (!*alive)
                 return;
             const bool there = r == st::ok && !is_delete_marker(m);
-            if (!there || (m_fd >= 0 && same_version(m, m_meta)))
+            if (!there || ((m_fd >= 0 || m_borrowed) && same_version(m, m_meta)))
             {
-                read_pinned(off, len, dst, cb);
+                read_held(off, len, dst, cb);
                 return;
             }
             // Another client wrote the key since: its bytes are the file's now.
@@ -1633,7 +1657,7 @@ public:
                     return;
                 }
                 pin(std::move(o));
-                read_pinned(off, len, dst, cb);
+                read_held(off, len, dst, cb);
             });
         });
     }
@@ -1736,6 +1760,15 @@ public:
     }
 
 private:
+    // The version this handle has: from its descriptor, or through the staging that holds the file when it keeps none.
+    void read_held(uint64_t off, uint32_t len, char* dst, const std::function<void(fs::fs_err, uint32_t)>& cb)
+    {
+        if (m_fd < 0 && m_borrowed)
+            m_borrowed->read_into(off, len, dst, cb);
+        else
+            read_pinned(off, len, dst, cb);
+    }
+
     void read_pinned(uint64_t off, uint32_t len, char* dst, const std::function<void(fs::fs_err, uint32_t)>& cb)
     {
         if (m_fd < 0 || off >= m_meta.size)
@@ -1783,6 +1816,8 @@ private:
     std::vector<int>      m_close_after_reads;
     size_t                m_off{0};
     object_meta           m_meta;
+    // The staging that holds the file of the version this handle reads, when the handle keeps no descriptor of it.
+    std::shared_ptr<storage_staging> m_borrowed;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 
