@@ -415,6 +415,17 @@ public:
         }
     }
 
+    // How many entries `w` has across the segments.
+    size_t entries_of(const std::string& w)
+    {
+        size_t n = 0;
+        const auto& at = word_at(w);
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+            if (at[i] >= 0)
+                n += m_v.segs[i]->word_post[static_cast<size_t>(at[i]) + 1] - m_v.segs[i]->word_post[static_cast<size_t>(at[i])];
+        return n;
+    }
+
     // A word's place in each segment's dictionary, -1 where it is not, looked up once a search.
     const std::vector<int64_t>& word_at(const std::string& w)
     {
@@ -710,7 +721,14 @@ struct node
     // word in one pass, never looked up word by word per document.
     bool heavy() const { return derivs.size() >= 16 || std::any_of(derivs.begin(), derivs.end(), [](const deriv& d) { return d.range; }); }
     // Ranked in bulk: heavy, or in so many documents that a pass over its entries costs less than a search for each.
-    bool bulk() const { return heavy() || any.size() >= 2048; }
+    // Ranked in bulk: heavy, or in so many documents, with so many of them to rank, that one pass over its entries
+    // costs less than a search for each.
+    bool has_range() const
+    {
+        return std::any_of(derivs.begin(), derivs.end(), [](const deriv& d) { return d.range; });
+    }
+    size_t entries{0};   // the entries of all its words, counted when first asked, plus one
+    
     bitmap level[3];                 // documents at typo cost 0, 1, 2 (before base)
     bitmap any;
 };
@@ -930,7 +948,27 @@ private:
     // Per node and typo level of a term of many words, what attributeRank and wordPosition read of each document.
     std::unordered_map<uint64_t, term_reach> m_reach;
     const term_reach* reach_of(size_t node_index, uint8_t level);
+    // Whether a node is ranked in bulk, by one pass over every entry of its words, rather than by a search per
+    // document per word: a range has no word of its own to search for; otherwise whichever costs less, a search
+    // costing some eight entries' worth.
+    bool bulk(size_t node_index)
+    {
+        node& nd = m_nodes[node_index];
+        if (nd.has_range())
+            return true;
+        if (!nd.entries)
+        {
+            size_t n = 1;
+            for (const deriv& d : nd.derivs)
+                for (const std::string& w : d.words)
+                    if (!w.empty())
+                        n += m_words.entries_of(w);
+            nd.entries = n;
+        }
+        return m_ranking * nd.derivs.size() * 8 > nd.entries;
+    }
     std::vector<uint32_t> m_ps;   // positions, reused by the rules
+    size_t m_ranking{0};          // how many documents the rule being applied ranks
     // Per words bucket, the most typos a way through its terms could have; -1 until asked.
     std::vector<int64_t> m_typo_most;
     // A term of many words (a short prefix): its positions in every document, sorted, built once word by word, so a
@@ -1308,6 +1346,21 @@ doc_match& searcher::match_of(ordinal o)
     m_match_pool.emplace_back();
     slot = static_cast<uint32_t>(m_match_pool.size());
     doc_match& m = m_match_pool.back();
+    // One term, one node: its one words bucket, and the way through is the node at the document's typo level.
+    if (m_nodes.size() == 1 && m_q.terms.size() == 1 && m_bucket_docs.size() == 1)
+    {
+        const node& nd = m_nodes[0];
+        const uint32_t l = level_of(nd, o);
+        if (l > 2 || !m_bucket_docs[0].contains(o))
+            return m;
+        m.words_bucket = 0;
+        if (m_active[0][0])
+        {
+            m.typo = nd.base + l;
+            m.path.push_back({0u, static_cast<uint8_t>(l)});
+        }
+        return m;
+    }
     for (size_t b = 0; b < m_bucket_docs.size(); ++b)
         if (m_bucket_docs[b].contains(o))
         {
@@ -1378,7 +1431,7 @@ doc_match& searcher::match_of(ordinal o)
 const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
 {
     const node& nd = m_nodes[node_index];
-    if (!nd.bulk())
+    if (!bulk(node_index))
         return nullptr;
     const uint64_t key = (static_cast<uint64_t>(node_index) << 2) | level;
     auto [it, made] = m_reach.try_emplace(key);
@@ -1427,7 +1480,7 @@ void searcher::positions_of(const node& n, uint8_t level, ordinal o, bool last_w
             k = last_word ? k - 1 : k + 1;
         return d.words[k];
     };
-    if (n.bulk())
+    if (bulk(static_cast<size_t>(&n - m_nodes.data())))
     {
         const uint64_t key = (static_cast<uint64_t>(&n - m_nodes.data()) << 3) | (uint64_t{level} << 1) | (last_word ? 1u : 0u);
         auto [it, made] = m_pos_tables.try_emplace(key);
@@ -1644,6 +1697,9 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
                 {
                     if (exact[k].empty())
                         continue;
+                    // A word the document does not hold has no position in it: no search for one.
+                    if (!m_words.docs(exact[k], false).contains(o))
+                        break;
                     ps.clear();
                     m_words.positions(exact[k], o, ps);
                     for (const uint32_t pos : ps)
@@ -2055,6 +2111,14 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
     };
     std::vector<lite> ranks;
     ranks.reserve(docs.size());
+    m_ranking = docs.size();
+    const bool one_term = m_nodes.size() == 1 && m_q.terms.size() == 1 && m_bucket_docs.size() == 1 &&
+                          (kind == rule_kind::attribute_rank || kind == rule_kind::word_position);
+    const term_reach* one_reach[4] = {};
+    if (one_term)
+        for (uint8_t l = 0; l < 3; ++l)
+            if (!m_nodes[0].level[l].empty())
+                one_reach[l] = reach_of(0, l);
     // The legacy rule's details are its own per document, two scores; the others' follow from rank and maximum.
     std::vector<std::string> legacy_json;
     for (const ordinal o : docs)
@@ -2069,6 +2133,32 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
             const double ws = static_cast<double>(w.rank) / static_cast<double>(w.max_rank);
             legacy_json.push_back("\"attributeRankingOrderScore\":" + fmt_double(as) + ",\"queryWordDistanceScore\":" +
                                   fmt_double(ws));
+        }
+        else if (const term_reach* reach = one_term ? one_reach[std::min<uint32_t>(level_of(m_nodes[0], o), 3)] : nullptr)
+        {
+            // One term ranked in bulk: its rank read straight from the per-document arrays, as rank_of() reads it.
+            const node& nd = m_nodes[0];
+            if (kind == rule_kind::attribute_rank)
+            {
+                const uint64_t max = uint64_t{m_f.max_weight} * nd.words;
+                const uint32_t w = reach->weight.p.get()[o];
+                const uint64_t cost = uint64_t{w ? std::min(w - 1, m_f.max_weight) : m_f.max_weight} * nd.words;
+                ranks.push_back({o, 1 + max - std::min(cost, max), 1 + max});
+            }
+            else
+            {
+                const uint64_t max = 10ull * nd.words;
+                const uint32_t dist = reach->distance.p.get()[o];
+                uint64_t c = max;
+                if (dist)
+                {
+                    uint64_t sum = 0;
+                    for (uint32_t i = 0; i < nd.words; ++i)
+                        sum += distance_cost(dist - 1 + i);
+                    c = std::min(c, sum);
+                }
+                ranks.push_back({o, 1 + max - std::min(c, max), 1 + max});
+            }
         }
         else
         {
