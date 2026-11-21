@@ -105,7 +105,7 @@ parsed_query parse_query(const text_cutter& cut, std::string_view q, bool prefix
             {
                 const bool neg = phrase_negative;
                 close_phrase();
-                phrase = qterm{};
+                phrase.emplace();
                 phrase->phrase = true;
                 phrase_negative = neg;
             }
@@ -118,7 +118,7 @@ parsed_query parse_query(const text_cutter& cut, std::string_view q, bool prefix
         }
         if (quotes % 2 == 1)
         {
-            phrase = qterm{};
+            phrase.emplace();
             phrase->phrase = true;
             phrase_negative = negative_next;
             negative_next = false;
