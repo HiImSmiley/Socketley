@@ -6,7 +6,8 @@
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a commit that copies the staged bytes into a new object: about 2 GiB
-#     written where 1 GiB is, and seconds more for the close
+#     written where 1 GiB is (write_bytes, which a file system in memory does
+#     not count: skipped there), and seconds more for the close
 #   * a commit that loses or reorders bytes, or one whose ETag is not the
 #     multipart one of the bytes (a part's digest taken over the wrong range)
 #   * a change in the middle of a committed file that S3 does not read, or
@@ -47,10 +48,14 @@ t1=$(date +%s%N)
 after=$(wrote)
 echo "  put 1 GiB: $(( (t1 - t0) / 1000000 )) ms, the worker wrote $(( (after - before) / 1048576 )) MiB"
 check "smbclient puts the file" "$(echo "$out" | grep -ci 'NT_STATUS')" 0
-# The bytes once, and a margin for the bucket's journal and headers; a copy is 2048.
-check "the worker writes the file's bytes once, not twice" "$([ $(( (after - before) / 1048576 )) -lt 1300 ] && echo yes)" yes
-# Once at least, so the process measured is the one that writes them.
-check "and once at least" "$([ $(( (after - before) / 1048576 )) -ge 1000 ] && echo yes)" yes
+if [ "$(stat -f -c %T "$T")" = tmpfs ]; then
+    echo "  SKIP (2 checks): $T is tmpfs, whose writes no block device counts in write_bytes"
+else
+    # The bytes once, and a margin for the bucket's journal and headers; a copy is 2048.
+    check "the worker writes the file's bytes once, not twice" "$([ $(( (after - before) / 1048576 )) -lt 1300 ] && echo yes)" yes
+    # Once at least, so the process measured is the one that writes them.
+    check "and once at least" "$([ $(( (after - before) / 1048576 )) -ge 1000 ] && echo yes)" yes
+fi
 check "and the put is done within 60 s" "$([ $(( (t1 - t0) / 1000000000 )) -lt 60 ] && echo yes)" yes
 check "S3 reads the same bytes" "$(s3 "$ANN" "$U/fotos/big.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/big.bin")"
 etag=$(s3 "$ANN" -I "$U/fotos/big.bin" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: "\(.*\)"/\1/p')
