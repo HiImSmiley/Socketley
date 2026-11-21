@@ -27,6 +27,9 @@
 #   * a message refused for now not tried again by itself, or kept past --queue-lifetime rather than given up
 #     and bounced; a server that answers 354 to a pipelined DATA after refusing every RCPT left waiting for the
 #     data, so the connection hangs and the retry never comes
+# Every SMTP and LMTP client names itself (local_hostname): without it smtplib asks DNS for this machine's name after the
+# greeting, and a resolver retry there (5 s, seen on the jetson) outlasts SOCKETLEY_MAIL_IDLE_MS below, so the server
+# says 421 idle and closes before the client's EHLO.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -171,7 +174,7 @@ wait_inbox() {
 # ─── sub-addresses ──────────────────────────────────────────────────────────
 r=$(python3 - "$P" <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1])); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), local_hostname="client.test"); s.ehlo("x")
 print(s.sendmail("dave@else.test", ["alice+news@example.test"],
       "From: dave@else.test\r\nTo: alice+news@example.test\r\nSubject: tagged\r\n\r\nfor the tag\r\n"))
 PY
@@ -183,7 +186,7 @@ check "and lands in user's own INBOX" "$(inbox_count alice)" "1"
 # ─── POP3 ───────────────────────────────────────────────────────────────────
 python3 - "$P" <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1])); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), local_hostname="client.test"); s.ehlo("x")
 s.sendmail("erin@else.test", ["alice@example.test"],
            "From: erin@else.test\r\nTo: alice@example.test\r\nSubject: second\r\n\r\n.a line that starts with a dot\r\nend\r\n")
 PY
@@ -241,7 +244,7 @@ check "and a wrong password is -ERR" "$r" "-ERR"
 # ─── LMTP ───────────────────────────────────────────────────────────────────
 r=$(python3 - "$LMTP" <<'PY'
 import smtplib, sys
-s = smtplib.LMTP("127.0.0.1", int(sys.argv[1]))
+s = smtplib.LMTP("127.0.0.1", int(sys.argv[1]), local_hostname="client.test")
 print("ehlo", s.docmd("EHLO", "x")[0])
 s.ehlo_resp = None
 print("lhlo", s.docmd("LHLO", "x")[0])
@@ -264,7 +267,7 @@ check "and the mailbox has it" "$(inbox_count carl)" "1"
 # ─── quota warning ──────────────────────────────────────────────────────────
 python3 - "$P" <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1])); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), local_hostname="client.test"); s.ehlo("x")
 s.sendmail("gus@else.test", ["carl@example.test"],
            "From: gus@else.test\r\nTo: carl@example.test\r\nSubject: big\r\n\r\n" + "x" * 2500 + "\r\n")
 PY
@@ -314,7 +317,7 @@ recs=$("$BIN" mail m dns 2>/dev/null)
 cat > "$T/grey.py" <<'PY'
 import smtplib, sys, time
 def once(rcpt, src):
-    s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=(src, 0)); s.ehlo("x")
+    s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=(src, 0), local_hostname="client.test"); s.ehlo("x")
     s.mail("hal@b.test"); c = s.rcpt(rcpt)[0]; s.quit(); return c
 print(once("info@example.test", "127.0.0.2"), once("info@example.test", "127.0.0.2"))
 time.sleep(1.3)
@@ -333,7 +336,7 @@ aligned() { python3 - "$P" "$1" <<'PY' 2>&1 | tail -1
 import smtplib, sys
 port, d = int(sys.argv[1]), sys.argv[2]
 msg = ("From: ops@mail.%s\r\nTo: info@example.test\r\nSubject: aligned?\r\n\r\nfrom the ops desk\r\n" % d).encode()
-s = smtplib.SMTP("127.0.0.1", port, source_address=("127.0.0.2", 0), timeout=30)
+s = smtplib.SMTP("127.0.0.1", port, source_address=("127.0.0.2", 0), timeout=30, local_hostname="client.test")
 try:
     s.ehlo("client.test"); s.sendmail("bounce@" + d, ["info@example.test"], msg); print("sent")
 except smtplib.SMTPDataError as e:
@@ -351,7 +354,7 @@ check "the log says which list is in force" "$(grep -q "public suffix list: $T/p
 # ─── SRS ────────────────────────────────────────────────────────────────────
 python3 - "$P" <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0)); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0), local_hostname="client.test"); s.ehlo("x")
 s.sendmail("hal@b.test", ["info@example.test"], "From: hal@b.test\r\nTo: info@example.test\r\nSubject: fwd\r\n\r\nforwarded on\r\n")
 PY
 f=""
@@ -363,7 +366,7 @@ srs=$(sed -n 's/^from //p' "$f" 2>/dev/null | head -1)
 # pass SPF for this domain and align, so the next hop's DMARC would pass the forgery.
 python3 - "$P" <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0)); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0), local_hostname="client.test"); s.ehlo("x")
 for sender in ("bob@example.test", "hal@b.test"):
     s.sendmail(sender, ["info@example.test"], "From: Bob <bob@example.test>\r\nTo: info@example.test\r\n"
                "Subject: wire it\r\n\r\nforged as ours by %s\r\n" % sender)
@@ -373,7 +376,7 @@ check "a stranger's message with a From of this domain that DMARC did not pass i
     "$(grep -l "forged as ours" "$T"/sink/* 2>/dev/null | wc -l)" "0"
 r=$(python3 - "$P" "$srs" <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0)); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0), local_hostname="client.test"); s.ehlo("x")
 s.mail("")
 good = s.rcpt(sys.argv[2])[0]
 forged = sys.argv[2].replace("SRS0=", "SRS0=x", 1)
@@ -385,7 +388,7 @@ check "a bounce to it is taken, and one to a forged one refused" "$r" "250 550"
 # ─── LIMITS ─────────────────────────────────────────────────────────────────
 r=$(python3 - "$P" <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1])); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), local_hostname="client.test"); s.ehlo("x")
 print(s.has_extn("limits"), s.esmtp_features.get("limits", ""))
 PY
 )
@@ -445,7 +448,7 @@ r=$(python3 - "$PSH" <<'PY'
 import smtplib, sys
 # Each a connection of its own.
 for i in range(12):
-    s = smtplib.SMTP("127.0.0.1", int(sys.argv[1])); s.ehlo("x")
+    s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), local_hostname="client.test"); s.ehlo("x")
     s.sendmail("ops@remote.test", ["good%d@remote.test" % i], "From: ops@remote.test\r\nSubject: sharded %d\r\n\r\nsharded body\r\n" % i)
     s.sendmail("shard@remote.test", ["held%d@temp.test" % i], "From: shard@remote.test\r\nSubject: held %d\r\n\r\nheld\r\n" % i)
     s.quit()
@@ -478,7 +481,7 @@ ready_tcp 127.0.0.1 "$PSP" || bad "the scanned runtime listens" "$(tail -3 "$SOC
 r=$(python3 - "$PSP" <<'PY'
 import smtplib, sys
 def send(subject):
-    s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0)); s.ehlo("x")
+    s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0), local_hostname="client.test"); s.ehlo("x")
     try:
         s.sendmail("hal@b.test", ["carl@example.test"], "From: hal@b.test\r\nTo: carl@example.test\r\nSubject: %s\r\n\r\nbody\r\n" % subject)
         return "250"
@@ -505,7 +508,7 @@ printf 'require "vacation";\nvacation :days 1 "carl is away";\n' > "$T/away.siev
     || bad "carl's vacation is put" "$("$BIN" mail sp sieve carl list 2>&1)"
 python3 - "$PSP" >/dev/null 2>&1 <<'PY'
 import smtplib, sys
-s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0)); s.ehlo("x")
+s = smtplib.SMTP("127.0.0.1", int(sys.argv[1]), source_address=("127.0.0.2", 0), local_hostname="client.test"); s.ehlo("x")
 for who, subject in (("ivy", "junky again"), ("jay", "clean again")):
     s.sendmail(who + "@b.test", ["carl@example.test"], "From: %s@b.test\r\nTo: carl@example.test\r\nSubject: %s\r\n"
                "Message-ID: <%s@b.test>\r\n\r\nbody\r\n" % (who, subject, who))
