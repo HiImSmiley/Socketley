@@ -51,6 +51,10 @@ import sys, json, time
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+# IAM signs for no region below, as botocore's own signer does for a global service given none. The CRT signer it
+# takes up wherever awscrt is installed refuses an empty region, so "v4" stays botocore's own on every machine.
+import botocore.auth
+botocore.auth.AUTH_TYPE_MAPS["v4"] = botocore.auth.SigV4Auth
 port, phase, state = sys.argv[1], sys.argv[2], sys.argv[3]
 url = "http://127.0.0.1:%s" % port
 cfg = Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1})

@@ -138,18 +138,22 @@ out=$("$BIN" idp-user nosuch list 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok || bad "idp-user on no idp runtime is refused" "rc $rc: $out"
 
 # ── A storage's users, taken over with the passwords they have there ───────
-python3 - "$PS" <<'PY' >/dev/null 2>&1
+# A region, though IAM is global: the CRT signer botocore takes up wherever awscrt is installed signs for none.
+MKUSERS=$(python3 - "$PS" <<'PY' 2>&1
 import sys, boto3
 from botocore.config import Config
-iam = boto3.client("iam", endpoint_url="http://127.0.0.1:%s" % sys.argv[1], region_name="", aws_access_key_id="AKIAIDPROOT000000000",
-                   aws_secret_access_key="idprootsecretidprootsecretidprootsecret0", config=Config(retries={"max_attempts": 1}))
+iam = boto3.client("iam", endpoint_url="http://127.0.0.1:%s" % sys.argv[1], region_name="us-east-1",
+                   aws_access_key_id="AKIAIDPROOT000000000", aws_secret_access_key="idprootsecretidprootsecretidprootsecret0",
+                   config=Config(retries={"max_attempts": 1}))
 iam.create_user(UserName="dora")
 iam.create_login_profile(UserName="dora", Password="dorapassword1")
 iam.create_user(UserName="alice")
 PY
+)
 sleep 0.3
 IMP=$("$BIN" idp-user auth import ui 2>&1); rc=$?
-case "$IMP" in "2 imported, 1 already here"*) ok ;; *) bad "a storage's users are imported, an account of the same name kept" "rc $rc: $IMP" ;; esac
+case "$IMP" in "2 imported, 1 already here"*) ok ;;
+    *) bad "a storage's users are imported, an account of the same name kept" "rc $rc: $IMP; boto3: $(tail -1 <<<"$MKUSERS")" ;; esac
 # The storage's admin comes over as no admin, which would be root by SSH certificate, and is named for the operator.
 case "$IMP" in *"root was an admin of the storage and is none here; idp-user auth set root groups=admins makes it one"*) ok ;;
     *) bad "an admin of the storage imported is named as one" "$IMP" ;; esac
