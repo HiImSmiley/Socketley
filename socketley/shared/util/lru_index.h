@@ -105,6 +105,39 @@ public:
         m_head = m_tail = nullptr;
     }
 
+    // A found entry, to use or erase without hashing its key again; null when there is none.
+    using handle = node*;
+    handle locate(std::string_view key)
+    {
+        const auto it = m_map.find(key);
+        return it == m_map.end() ? nullptr : &it->second;
+    }
+    static V& value(handle h) { return h->value; }
+    static const std::string& key(handle h) { return *h->key; }
+    void touch(handle h) { to_front(*h); }
+    void erase(handle h)
+    {
+        unlink(*h);
+        m_map.erase(m_map.find(*h->key));
+    }
+    // Takes out every entry for which pred(key, value) holds, and says how many.
+    template <typename F>
+    size_t erase_if(F&& pred)
+    {
+        size_t n = 0;
+        for (node* at = m_head; at;)
+        {
+            node* next = at->next;
+            if (pred(static_cast<const std::string&>(*at->key), at->value))
+            {
+                erase(at);
+                ++n;
+            }
+            at = next;
+        }
+        return n;
+    }
+
     // An entry that is pinned is passed over by coldest() until it is unpinned as often as it was pinned.
     bool pin(std::string_view key)
     {
@@ -227,7 +260,13 @@ private:
         o.m_head = o.m_tail = nullptr;
     }
 
-    std::unordered_map<std::string, node, string_hash, string_equal> m_map;
+    // Not noexcept, so libstdc++ keeps each node's hash code and a probe never hashes a neighbour's key again.
+    struct kept_hash
+    {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const { return socketley::nh_hash(sv); }
+    };
+    std::unordered_map<std::string, node, kept_hash, string_equal> m_map;
     node* m_head{nullptr};
     node* m_tail{nullptr};
 };

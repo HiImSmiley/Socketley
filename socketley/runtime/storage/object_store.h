@@ -61,6 +61,7 @@
 #include "../../shared/loop/file_io.h"
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/loop/hash_pool.h"
+#include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
 
 namespace socketley::storage
@@ -1416,9 +1417,9 @@ private:
     // What a start's roll forward found at a key's path before it and moved there, null for nothing, by bucket NUL key.
     std::unordered_map<std::string, std::vector<std::shared_ptr<const object_meta>>, string_hash, string_equal> m_rolled_over;
 
+    // Kept under its bucket, a NUL and its key.
     struct hot_entry
     {
-        std::string id;        // bucket, a NUL, key
         std::string body;
         object_meta meta;
         std::string head;
@@ -1426,9 +1427,9 @@ private:
         const object_meta* live;
     };
     // What an entry counts against the budget: its bytes, its name, the headers rendered for it and, with no body, its metadata.
-    static uint64_t held_bytes(const hot_entry& e)
+    static uint64_t held_bytes(std::string_view id, const hot_entry& e)
     {
-        uint64_t n = e.body.size() + e.id.size() + e.head.size();
+        uint64_t n = e.body.size() + id.size() + e.head.size();
         if (!e.body.empty())
             return n;
         n += sizeof(hot_entry) + e.meta.content_type.size();
@@ -1453,8 +1454,7 @@ private:
     void kept_drop(std::string_view bucket, std::string_view key);
     void kept_drop_bucket(std::string_view bucket);
     void kept_clear();
-    std::list<hot_entry>                                         m_hot_lru;   // most recent first
-    std::unordered_map<std::string_view, std::list<hot_entry>::iterator> m_hot_index;
+    socketley::util::lru_index<hot_entry> m_hot;
     uint64_t    m_hot_bytes{0};
     uint64_t    m_hot_budget{32ull << 20};
     std::string m_hot_scratch;

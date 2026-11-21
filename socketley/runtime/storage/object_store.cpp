@@ -133,40 +133,38 @@ const std::string& object_store::hot_id(std::string_view bucket_name, std::strin
 const std::string* object_store::hot_get(std::string_view bucket_name, std::string_view key,
                                          const object_meta& current)
 {
-    if (m_hot_index.empty())
+    if (m_hot.empty())
         return nullptr;
-    auto it = m_hot_index.find(hot_id(bucket_name, key));
-    if (it == m_hot_index.end())
+    const auto h = m_hot.locate(hot_id(bucket_name, key));
+    if (!h)
         return nullptr;
-    if (!same_version(it->second->meta, current))
+    hot_entry& e = m_hot.value(h);
+    if (!same_version(e.meta, current))
     {
-        m_hot_bytes -= held_bytes(*it->second);
-        m_hot_lru.erase(it->second);
-        m_hot_index.erase(it);
+        m_hot_bytes -= held_bytes(m_hot.key(h), e);
+        m_hot.erase(h);
         return nullptr;
     }
-    m_hot_lru.splice(m_hot_lru.begin(), m_hot_lru, it->second);
-    return &it->second->body;
+    m_hot.touch(h);
+    return &e.body;
 }
 
 bool object_store::hot_find(std::string_view bucket_name, std::string_view key, hot_hit& out)
 {
-    if (m_hot_index.empty())
+    if (m_hot.empty())
         return false;
-    auto it = m_hot_index.find(hot_id(bucket_name, key));
-    if (it == m_hot_index.end())
+    const auto h = m_hot.locate(hot_id(bucket_name, key));
+    if (!h)
         return false;
-    hot_entry& e = *it->second;
+    hot_entry& e = m_hot.value(h);
     // A copy of another shard's key has no record here, and is current until its owner's drop.
     if (e.live && !same_version(e.meta, *e.live))
     {
-        m_hot_bytes -= held_bytes(e);
-        const auto lit = it->second;
-        m_hot_index.erase(it);
-        m_hot_lru.erase(lit);
+        m_hot_bytes -= held_bytes(m_hot.key(h), e);
+        m_hot.erase(h);
         return false;
     }
-    m_hot_lru.splice(m_hot_lru.begin(), m_hot_lru, it->second);
+    m_hot.touch(h);
     out.meta    = e.live ? e.live : &e.meta;
     out.body    = e.body.size() == e.meta.size ? &e.body : nullptr;
     out.head    = &e.head;
@@ -195,26 +193,22 @@ void object_store::hot_insert(const std::string& id, const object_meta& read, st
     // The bytes of an object under a client's key are opened for whoever holds it, and never kept for the next reader.
     if (!body.empty() && sse_mode_of(read) == sse_mode::c)
         return;
-    if (auto it = m_hot_index.find(id); it != m_hot_index.end())
+    if (const auto h = m_hot.locate(id))
     {
         // A copy of the metadata alone gives way to one of the whole body.
-        const hot_entry& e = *it->second;
+        const hot_entry& e = m_hot.value(h);
         if (e.body.size() == e.meta.size || body.size() != read.size)
             return;
-        m_hot_bytes -= held_bytes(e);
-        const auto lit = it->second;
-        m_hot_index.erase(it);
-        m_hot_lru.erase(lit);
+        m_hot_bytes -= held_bytes(id, e);
     }
-    m_hot_lru.push_front(hot_entry{id, std::string(body), read, {}, live});
-    m_hot_index.emplace(m_hot_lru.front().id, m_hot_lru.begin());
-    m_hot_bytes += held_bytes(m_hot_lru.front());
-    while (m_hot_bytes > m_hot_budget && !m_hot_lru.empty())
+    hot_entry& e = *m_hot.use(id).first;
+    e = hot_entry{std::string(body), read, {}, live};
+    m_hot_bytes += held_bytes(id, e);
+    while (m_hot_bytes > m_hot_budget && !m_hot.empty())
     {
-        hot_entry& old = m_hot_lru.back();
-        m_hot_bytes -= held_bytes(old);
-        m_hot_index.erase(old.id);
-        m_hot_lru.pop_back();
+        const auto [old_id, old] = m_hot.coldest();
+        m_hot_bytes -= held_bytes(*old_id, *old);
+        m_hot.pop_coldest();
     }
 }
 
@@ -366,50 +360,37 @@ void object_store::hot_forget_owner(uint32_t shard)
     for (uint32_t slot = 0; slot < cache_slot_count; ++slot)
         if (cache_shard_of_slot(slot, m_opts.nshards) == shard)
             m_held_since[slot] = 0;
-    for (auto it = m_hot_lru.begin(); it != m_hot_lru.end();)
-    {
-        const std::string_view id(it->id);
+    m_hot.erase_if([&](const std::string& id, const hot_entry& e) {
         const size_t z = id.find('\0');
-        if (owner_of(id.substr(0, z), id.substr(z + 1)) == shard)
-        {
-            m_hot_bytes -= held_bytes(*it);
-            m_hot_index.erase(it->id);
-            it = m_hot_lru.erase(it);
-        }
-        else
-            ++it;
-    }
+        if (owner_of(std::string_view(id).substr(0, z), std::string_view(id).substr(z + 1)) != shard)
+            return false;
+        m_hot_bytes -= held_bytes(id, e);
+        return true;
+    });
 }
 
 void object_store::hot_drop(std::string_view bucket_name, std::string_view key)
 {
     kept_drop(bucket_name, key);
-    if (m_hot_index.empty())
+    if (m_hot.empty())
         return;
-    auto it = m_hot_index.find(hot_id(bucket_name, key));
-    if (it == m_hot_index.end())
+    const auto h = m_hot.locate(hot_id(bucket_name, key));
+    if (!h)
         return;
-    m_hot_bytes -= held_bytes(*it->second);
-    auto lit = it->second;
-    m_hot_index.erase(it);
-    m_hot_lru.erase(lit);
+    m_hot_bytes -= held_bytes(m_hot.key(h), m_hot.value(h));
+    m_hot.erase(h);
 }
 
 void object_store::hot_drop_bucket(std::string_view bucket_name)
 {
     kept_drop_bucket(bucket_name);
     hot_note_drop(0);
-    for (auto it = m_hot_lru.begin(); it != m_hot_lru.end();)
-    {
-        if (std::string_view(it->id).substr(0, it->id.find('\0')) == bucket_name)
-        {
-            m_hot_bytes -= held_bytes(*it);
-            m_hot_index.erase(it->id);
-            it = m_hot_lru.erase(it);
-        }
-        else
-            ++it;
-    }
+    m_hot.erase_if([&](const std::string& id, const hot_entry& e) {
+        if (std::string_view(id).substr(0, id.find('\0')) != bucket_name)
+            return false;
+        m_hot_bytes -= held_bytes(id, e);
+        return true;
+    });
 }
 
 uint32_t object_store::owner_of(std::string_view bucket_name, std::string_view key) const

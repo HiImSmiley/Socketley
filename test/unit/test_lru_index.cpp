@@ -107,6 +107,28 @@ TEST_CASE("coldest passes over a pinned entry until it is unpinned as often as p
     CHECK_FALSE(l.contains("c"));
 }
 
+TEST_CASE("a located entry is used and erased without its key, and erase_if takes out what it names")
+{
+    lru_index<int> l;
+    for (int i = 0; i < 6; ++i)
+        *l.use(std::to_string(i)).first = i;
+    auto h = l.locate("2");
+    REQUIRE(h);
+    CHECK(lru_index<int>::value(h) == 2);
+    CHECK(lru_index<int>::key(h) == "2");
+    CHECK_FALSE(l.locate("9"));
+    l.touch(h);
+    CHECK(hot_first(l) == std::vector<std::string>{"2", "5", "4", "3", "1", "0"});
+    l.erase(l.locate("5"));
+    CHECK(hot_first(l) == std::vector<std::string>{"2", "4", "3", "1", "0"});
+    CHECK(l.erase_if([](const std::string&, int v) { return v % 2 == 0; }) == 3);
+    CHECK(hot_first(l) == std::vector<std::string>{"3", "1"});
+    CHECK(cold_first(l) == std::vector<std::string>{"1", "3"});
+    CHECK(l.erase_if([](const std::string&, int) { return true; }) == 2);
+    CHECK(l.empty());
+    CHECK(l.coldest().first == nullptr);
+}
+
 TEST_CASE("a moved index keeps its order, its keys and the links in its nodes")
 {
     lru_index<int> a;
