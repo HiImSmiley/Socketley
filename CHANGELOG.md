@@ -93,6 +93,18 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **A search runtime** (`socketley create search find --keys file -s`, port 7700):
+  full-text search for applications over the Meilisearch API (1.56), so the
+  Meilisearch SDKs, InstantSearch through instant-meilisearch and Laravel Scout work
+  against it unchanged. Text is split into words as Meilisearch splits it and ranked
+  by its rules, with its scores: typos, the last word as a prefix, phrases,
+  negations, filters, facets and facet search, sorting, distinct, highlighting and
+  cropping, multi-search with federation, tasks and batches, API keys derived from
+  the master key as Meilisearch derives them, tenant tokens, dumps. Each batch of
+  writes becomes a segment file on the disk before its task succeeds, and the
+  smallest are merged as they pile up. Not served: embedders and hybrid search,
+  `/network`, dynamic search rules, render-template and `documents/edit`;
+  `--shards` and `--lua` are refused for now.
 - **`--smb` over IPv6, by `--bind`, and on `edit`**: a bare `--smb` port listens on
   every IPv4 and IPv6 address, or on `--bind`'s; `--smb [fd00::10]:445` names an
   IPv6 address; and `socketley edit NAME --smb ...` changes a stopped runtime's

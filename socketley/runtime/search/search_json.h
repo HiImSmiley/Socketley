@@ -1,0 +1,53 @@
+#pragma once
+// Meilisearch's JSON on the way in and out: settings checked, merged and rendered in its order, the parameters of a
+// search read from a body or a query string into the library's request, errors worded as it words them.
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "search_run.h"
+#include "../../shared/json/json_doc.h"
+
+namespace socketley::search
+{
+
+using json::jvalue;
+
+// The settings of a new index, in Meilisearch's order.
+jvalue default_settings();
+// `patch` (a whole settings object, or one key's value with `key` set) checked and merged into `settings`; a null
+// value sets that key back to its default. False with `err` at the first fault.
+bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key, api_error& err);
+// The library's settings from a full settings object.
+index_settings typed_settings(const jvalue& settings);
+// The setting names, in Meilisearch's order, and the path segment of each (`ranking-rules`).
+const std::vector<std::pair<std::string, std::string>>& setting_names();
+// What a PUT, PATCH or DELETE of a settings path takes: PATCH for the objects, PUT for the rest.
+bool setting_takes_patch(std::string_view key);
+
+// A search body or query string read into `out`; false with `err`.
+bool read_search(const jvalue& body, search_request& out, api_error& err, std::string_view where = {});
+// A query string as a JSON object of strings, its lists split at commas where `lists` names them.
+jvalue query_object(std::string_view query);
+// A GET search's query string turned into the body a POST would carry.
+bool search_from_query(std::string_view query, jvalue& out, api_error& err);
+// A filter as Meilisearch takes it (a string, an array of strings and arrays) parsed into ANDed trees.
+bool read_filter(const jvalue& f, std::vector<filter_node>& out, api_error& err, const std::string& code);
+
+// JSON helpers.
+std::string jstr(std::string_view s);
+std::string found(const jvalue& v);   // "a string: `\"x\"`" and the like
+std::string rfc3339(int64_t ns);
+std::string iso_duration(int64_t ns);
+int64_t now_ns();
+std::string uuid_v4();
+std::string uuid_v7();
+// Whether an index uid is one Meilisearch takes: 1 to 400 of [A-Za-z0-9_-].
+bool index_uid_valid(std::string_view uid);
+// A directory and everything in it removed.
+void remove_tree(const std::string& path);
+// A query string's value with %xx and + undone.
+std::string url_decode(std::string_view s);
+
+}   // namespace socketley::search

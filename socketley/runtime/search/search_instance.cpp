@@ -1,0 +1,88 @@
+#include "search_instance.h"
+
+#include "search_run.h"
+#include "../../shared/persist/paths.h"
+#include "../../shared/util/logging.h"
+
+search_instance::search_instance(std::string_view name) : runtime_instance(runtime_search, name) {}
+
+search_instance::~search_instance() = default;
+
+std::string search_instance::data_dir() const
+{
+    return m_dir.empty() ? (socketley_paths::resolve().state_dir / "search" / std::string(get_name())).string() : m_dir;
+}
+
+std::string search_instance::config_refusal() const
+{
+    if (!get_listen_path().empty())
+        return "search: --listen unix: is not served; the runtime listens on its port\n";
+    if (m_keys.empty() && !m_anonymous)
+        return "search: give --keys, the file of the keys that may ask (an admin key is the master key), or "
+               "--anonymous for a port only this machine reaches\n";
+    if (m_anonymous && !m_keys.empty())
+        return "search: --anonymous lets anyone ask, so it does not go with --keys\n";
+    if (!m_dir.empty() && m_dir.front() != '/')
+        return "search: --dir requires the absolute path of the directory the indexes are kept in\n";
+    if (m_fsync != "always" && m_fsync != "interval" && m_fsync != "never")
+        return "search: --fsync requires always, interval or never\n";
+    if (get_shards() > 1)
+        return "search: --shards is not served yet; one process holds every index\n";
+    return {};
+}
+
+void search_instance::on_cqe(struct io_uring_cqe*)
+{
+    // Every completion belongs to the run, which is its own owner; nothing lands here.
+}
+
+bool search_instance::setup(event_loop& loop)
+{
+    auto run = std::make_unique<socketley::search::search_run>(*this, loop);
+    std::string why;
+    if (!run->start(why))
+    {
+        LOG_ERROR(("search " + std::string(get_name()) + ": " + why).c_str());
+        m_graveyard.retire(std::move(run));
+        return false;
+    }
+    m_run = std::move(run);
+    return true;
+}
+
+void search_instance::teardown(event_loop&)
+{
+    m_graveyard.retire(std::move(m_run));
+}
+
+bool search_instance::runs_drained()
+{
+    return m_graveyard.drain();
+}
+
+void search_instance::on_loop_turn()
+{
+    m_graveyard.reap();
+    if (m_run)
+        m_run->on_loop_turn();
+}
+
+size_t search_instance::get_connection_count() const
+{
+    return m_run ? m_run->conn_count() : 0;
+}
+
+std::string search_instance::stats_lines() const
+{
+    return m_run ? m_run->stats() : std::string();
+}
+
+void search_instance::listen_addresses(std::vector<std::string>& out) const
+{
+    out.push_back("tcp:" + std::to_string(effective_port()));
+}
+
+uint16_t search_instance::effective_port() const
+{
+    return get_port() ? get_port() : 7700;
+}

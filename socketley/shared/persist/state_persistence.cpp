@@ -21,6 +21,7 @@
 #include "../../runtime/mcp/mcp_instance.h"
 #include "../../runtime/web/web_instance.h"
 #include "../../runtime/stream/stream_instance.h"
+#include "../../runtime/search/search_instance.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 #include "../../cli/command_hashing.h"
@@ -1004,6 +1005,18 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.idp_audience = std::string(mc->get_idp_audience());
             break;
         }
+        case runtime_search:
+        {
+            auto* se = static_cast<const search_instance*>(instance);
+            cfg.search_keys = std::string(se->get_keys_path());
+            cfg.search_anonymous = se->get_anonymous();
+            cfg.search_origins = std::string(se->get_origins());
+            cfg.search_dir = std::string(se->get_dir());
+            cfg.search_fsync = std::string(se->get_fsync());
+            cfg.search_max_packet = se->get_max_packet();
+            cfg.search_query_timeout_ms = se->get_query_timeout_ms();
+            break;
+        }
         case runtime_stream:
         {
             auto* sm = static_cast<const stream_instance*>(instance);
@@ -1614,6 +1627,19 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             if (!cfg.idp_audience.empty())
                 append_str_field("idp_audience", cfg.idp_audience);
             break;
+        case runtime_search:
+            if (!cfg.search_keys.empty())
+                append_str_field("keys", cfg.search_keys);
+            if (cfg.search_anonymous)
+                append_bool_field("anonymous", true);
+            if (!cfg.search_origins.empty())
+                append_str_field("origins", cfg.search_origins);
+            if (!cfg.search_dir.empty())
+                append_str_field("dir", cfg.search_dir);
+            append_str_field("fsync", cfg.search_fsync);
+            append_int_field("max_packet", cfg.search_max_packet);
+            append_int_field("query_timeout", cfg.search_query_timeout_ms / 1000);
+            break;
         case runtime_stream:
             if (cfg.stream_anonymous)
                 append_bool_field("anonymous", true);
@@ -2096,6 +2122,17 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mcp_instructions = json_get_string(d, "instructions");
             cfg.idp = json_get_string(d, "idp");
             cfg.idp_audience = json_get_string(d, "idp_audience");
+            break;
+        case runtime_search:
+            cfg.search_keys = json_get_string(d, "keys");
+            cfg.search_anonymous = json_get_bool(d, "anonymous");
+            cfg.search_origins = json_get_string(d, "origins");
+            cfg.search_dir = json_get_string(d, "dir");
+            cfg.search_fsync = json_get_string(d, "fsync");
+            if (cfg.search_fsync.empty())
+                cfg.search_fsync = "always";
+            cfg.search_max_packet = json_get_size(d, "max_packet", 100ull * 1024 * 1024);
+            cfg.search_query_timeout_ms = json_get_uint32(d, "query_timeout", 5) * 1000;
             break;
         case runtime_stream:
             cfg.stream_anonymous = json_get_bool(d, "anonymous");

@@ -13,7 +13,7 @@ namespace
 {
 
 // The types a flag is offered for, one letter each: Server, Client, Proxy, cache (K), sTorage, Dns, sYnc, Idp, dB, Mqtt,
-// mail (E), tunnel (U), metRics, mcp (X), Web, stream (L, for log).
+// mail (E), tunnel (U), metRics, mcp (X), Web, stream (L, for log), searcH.
 struct row
 {
     std::string_view flag, types, kind, label, help, section, choices = {}, placeholder = {}, aliases = {};
@@ -22,19 +22,19 @@ struct row
 
 constexpr row rows[] = {
     // ── basics ──────────────────────────────────────────────────────────────
-    {"-p", "SCPKTDIBMEURXWL", "int", "Port", "The port it listens on (a client: the port of its target).", "Basics", {}, "8080"},
-    {"-s", "SCPKTDIBMEURXWL", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
+    {"-p", "SCPKTDIBMEURXWLH", "int", "Port", "The port it listens on (a client: the port of its target).", "Basics", {}, "8080"},
+    {"-s", "SCPKTDIBMEURXWLH", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
     {"-g", "SCPKTDME", "text", "Group", "Puts it in a group; a proxy with --backend @group reaches every member.", "Basics", {}, "web", "--group"},
     {"--lua", "SCPKTMEXD", "path", "Lua script", "A script with the runtime's callbacks, run at start.", "Basics", {}, "/etc/socketley/app.lua"},
     {"--lua-ffi", "SCPKTMEXW", "switch", "Lua FFI", "Let the script require(\"ffi\"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process.", "Basics"},
-    {"--test", "SCPKTDIBMEURXWL", "switch", "Dry run", "Check the type, the name and every flag, and keep nothing.", "Basics", {}, {}, {}, true},
+    {"--test", "SCPKTDIBMEURXWLH", "switch", "Dry run", "Check the type, the name and every flag, and keep nothing.", "Basics", {}, {}, {}, true},
 
     // ── network ─────────────────────────────────────────────────────────────
-    {"--bind", "SPKTDIBMEURXWL", "text", "Bind address", "Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
+    {"--bind", "SPKTDIBMEURXWLH", "text", "Bind address", "Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
     {"--listen", "SPKT", "text", "Unix socket", "Listen on a unix socket instead of a port.", "Network", {}, "unix:/run/socketley/app.sock"},
     {"--shards", "SPKTDIBMEXWL", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
-    {"--domain", "SPKTIBEURXWLD", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
-    {"--cpus", "SCPKTDIBMERXWL", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
+    {"--domain", "SPKTIBEURXWLDH", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
+    {"--cpus", "SCPKTDIBMERXWLH", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
 
     // ── TLS ─────────────────────────────────────────────────────────────────
     {"--tls", "SCPKTMED", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
@@ -45,10 +45,10 @@ constexpr row rows[] = {
     {"--acme-email", "SPKT", "text", "ACME e-mail", "The address the CA writes to about the certificate.", "TLS", {}, "ops@example.com"},
 
     // ── limits ──────────────────────────────────────────────────────────────
-    {"--max-connections", "SPKTIBMEXWL", "int", "Max connections", "The most clients at once.", "Limits", {}, "10000", "--max-conn"},
+    {"--max-connections", "SPKTIBMEXWLH", "int", "Max connections", "The most clients at once.", "Limits", {}, "10000", "--max-conn"},
     {"--rate-limit", "SPKD", "int", "Rate limit", "Messages a second per connection; a resolver's questions a second per client.", "Limits", {}, "100"},
     {"--global-rate-limit", "SPK", "int", "Global rate limit", "Messages a second over all connections.", "Limits", {}, "10000"},
-    {"--congestion", "SPKTIBMEURXWL", "text", "Congestion control", "The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss.", "Limits", {}, "bbr"},
+    {"--congestion", "SPKTIBMEURXWLH", "text", "Congestion control", "The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss.", "Limits", {}, "bbr"},
     {"--idle-timeout", "SPKTLD", "duration", "Idle timeout", "Close a connection that has received nothing for this long; off unless given.", "Limits", {}, "5m"},
     {"--read-buffer", "SCPKT", "size", "Read buffer", "How much data may pile up from one connection before it is refused; 1M unless given.", "Limits", {}, "1M"},
     {"--write-buffer", "SCPKTM", "size", "Write buffer", "How much unsent data may queue up for one connection before it is dropped; 8M unless given.", "Limits", {}, "8M"},
@@ -56,7 +56,7 @@ constexpr row rows[] = {
     {"--reconnect", "C", "int", "Reconnect", "Reconnect with backoff when the connection drops: the most attempts, 0 for no limit.", "Limits", {}, "0"},
 
     // ── output ──────────────────────────────────────────────────────────────
-    {"--log", "SCPKTDMEURXWL", "path", "State log", "A file it appends each state change to.", "Output", {}, "/var/log/socketley/app.log"},
+    {"--log", "SCPKTDMEURXWLH", "path", "State log", "A file it appends each state change to.", "Output", {}, "/var/log/socketley/app.log"},
     {"-w", "SC", "path", "Message file", "A file every received message is written to.", "Output", {}, "/var/log/socketley/msgs"},
     {"-b", "SC", "switch", "Print messages", "Print every received message.", "Output"},
     {"-bp", "SC", "switch", "…with name", "Print them with the runtime's name before each.", "Output"},
@@ -207,6 +207,15 @@ constexpr row rows[] = {
 
     // ── stream ──────────────────────────────────────────────────────────────
     {"--users", "L", "path", "Users", "The accounts SASL signs in: socketley mqtt-passwd lines, whose SCRAM fields SCRAM-SHA-256 and -512 check.", "Stream", {}, "/etc/socketley/stream.users"},
+    // ── search ──────────────────────────────────────────────────────────────
+    {"--keys", "H", "path", "Keys", "The keys that may call it, one per line: name and secret, plus admin for Meilisearch's master key.", "Search", {}, "/etc/socketley/search.keys"},
+    {"--anonymous", "H", "switch", "Anonymous", "Anyone may call it without a key, as Meilisearch without a master key; only for a port no other machine reaches.", "Search"},
+    {"--origins", "H", "list", "Origins", "The web origins a browser may call it from; * (any) unless given.", "Search", {}, "https://shop.example.com"},
+    {"--dir", "H", "path", "Directory", "Where the indexes, tasks and keys are kept; <state>/search/<name> unless given.", "Search", {}, "/var/lib/socketley/search/find"},
+    {"--max-packet", "H", "size", "Max request", "The largest request body a client may send; 100M unless given.", "Search", {}, "100M"},
+    {"--query-timeout", "H", "duration", "Query timeout", "The longest one search may take; 5s unless given.", "Search", {}, "5s"},
+    {"--fsync", "H", "choice", "Sync to disk", "When a write is on the disk before its task succeeds: always, every second, or never.", "Durability", "always,interval,never"},
+
     {"--anonymous", "L", "switch", "Anonymous", "Any client that reaches the port produces and consumes, without signing in.", "Stream"},
     {"--idp", "L", "text", "Identity provider", "The idp runtime whose access tokens sign clients in by OAUTHBEARER, a person's or a service's (client credentials).", "Stream", {}, "auth"},
     {"--idp-audience", "L", "list", "Token clients", "The idp's clients whose access tokens it takes.", "Stream", {}, "kafka"},
@@ -557,6 +566,7 @@ constexpr std::pair<char, runtime_type> letters[] = {
     {'D', runtime_dns},    {'Y', runtime_sync},   {'I', runtime_idp},   {'B', runtime_db},     {'M', runtime_mqtt},
     {'E', runtime_mail},   {'U', runtime_tunnel}, {'R', runtime_metrics}, {'X', runtime_mcp},
     {'W', runtime_web},    {'L', runtime_stream},
+    {'H', runtime_search},
 };
 
 char letter_of(runtime_type type)

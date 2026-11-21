@@ -1,0 +1,218 @@
+#pragma once
+// The search runtime's running half: the Meilisearch API on its connections, the indexes of shared/search behind
+// it, the task queue that applies writes one batch at a time (staged on the loop, written to disk on a thread of its
+// own, published on the loop), and the API keys made through /keys beside those of --keys.
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <time.h>
+
+#include "../../shared/http/conn_server.h"
+#include "../../shared/http/cors.h"
+#include "../../shared/http/key_bar.h"
+#include "../../shared/loop/event_loop.h"
+#include "../../shared/loop/event_loop_definitions.h"
+#include "../../shared/loop/file_io.h"
+#include "../../shared/loop/hash_pool.h"
+#include "../../shared/search/index.h"
+#include "../../shared/search/search.h"
+#include "../../shared/util/transparent_string.h"
+
+class search_instance;
+
+namespace socketley::search
+{
+
+// An API error: Meilisearch's code, its message, the status and type its code carries.
+struct api_error
+{
+    int status{400};
+    std::string code, message;
+    std::string json() const;
+};
+api_error api_fail(std::string code, std::string message);
+
+// What an index of the API holds beside the library's index.
+struct api_index
+{
+    std::string uid;
+    int64_t created_ns{0}, updated_ns{0};
+    std::unique_ptr<index> ix;
+    // The settings as Meilisearch renders them, and as the library reads them.
+    std::string settings_json;
+    // The experimental foreignKeys setting, kept as given.
+    std::string foreign_keys{"[]"};
+};
+
+struct api_key
+{
+    std::string uid, name, description;
+    bool has_name{false}, has_description{false};
+    std::vector<std::string> actions, indexes;
+    std::string expires_at;   // as written back, empty for null
+    int64_t expires_s{0};     // 0: never
+    int64_t created_ns{0}, updated_ns{0};
+};
+
+struct task
+{
+    uint64_t uid{0};
+    std::optional<uint64_t> batch;
+    std::string index_uid;    // empty for a task of no index
+    std::string type;
+    std::string status{"enqueued"};
+    std::optional<uint64_t> canceled_by;
+    std::string details;      // a JSON object, or empty for none
+    std::string error;        // a JSON error object, or empty for null
+    int64_t enqueued_ns{0}, started_ns{0}, finished_ns{0};
+    std::string custom_metadata;
+    bool has_metadata{false};
+    // The work, kept until it is done.
+    std::vector<write_op> ops;
+    std::optional<std::string> primary_key;
+    std::string body;          // settings, index update, swaps, cancel/delete filters
+    uint64_t received{0};
+};
+
+class search_run : public io_handler, public socketley::http::conn_hooks
+{
+public:
+    search_run(search_instance& owner, event_loop& loop);
+    ~search_run() override;
+
+    bool start(std::string& why);
+    void stop();
+    void on_loop_turn();
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    bool drained() const;
+    size_t conn_count() const { return m_http.size(); }
+    std::string stats() const;
+
+private:
+    // ---- HTTP ----
+    struct request
+    {
+        std::string method, path, query, body, content_type, authorization, origin;
+        std::vector<std::string> parts;   // the path split at '/'
+        bool include_metadata{false};
+        std::string acrh;                 // Access-Control-Request-Headers
+        bool preflight{false};
+    };
+    struct response
+    {
+        int status{200};
+        std::string body;
+        std::string extra;
+    };
+    std::shared_ptr<socketley::http::server_conn> make_conn() override;
+    void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    void answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, bool cors);
+    response route(request& r);
+
+    // ---- who asks ----
+    struct who
+    {
+        bool master{false};
+        const api_key* key{nullptr};
+        bool search_only{false};          // a --keys key that is not admin
+        // A tenant token's rules: index pattern -> filter JSON (empty for none).
+        bool tenant{false};
+        std::vector<std::pair<std::string, std::string>> rules;
+    };
+    std::optional<api_error> authenticate(const request& r, const std::string& action, who& w);
+    std::optional<api_error> may_index(const who& w, const std::string& uid, bool search);
+    bool reload_keys(std::string& why);
+    std::string master_key() const;
+    std::string key_of(const api_key& k) const;
+    std::optional<api_error> tenant_token(std::string_view token, who& w);
+
+    // ---- the API ----
+    response r_indexes(request& r, who& w);
+    response r_index(request& r, who& w, const std::string& uid);
+    response r_documents(request& r, who& w, api_index* ix, const std::string& uid);
+    response r_search(request& r, who& w, const std::string& uid);
+    response r_multi_search(request& r, who& w);
+    response r_facet_search(request& r, who& w, const std::string& uid);
+    response r_settings(request& r, who& w, const std::string& uid);
+    response r_tasks(request& r, who& w);
+    response r_batches(request& r, who& w);
+    response r_keys(request& r, who& w);
+    response r_stats(request& r, who& w, const std::string* uid);
+    response enqueue(task t, int status = 202);
+    std::string index_json(const api_index& ix) const;
+    std::string task_json(const task& t) const;
+    std::string summary_json(const task& t) const;
+    std::string key_json(const api_key& k) const;
+    std::string stats_json(const api_index& ix, bool internal = false, bool human = false) const;
+    // A search of one index; false with `err`, the result JSON in `out` otherwise.
+    bool one_search(const json::jvalue& q, const who& w, const std::string& uid, bool federated, std::string& out,
+                    search_result& res, api_error& err, double weight = 1.0, size_t query_at = 0);
+
+    // ---- tasks ----
+    void schedule();
+    void run_batch(std::vector<task*> batch);
+    void finish(task& t, std::string details, std::string error);
+    void finish_batch(std::vector<task*>& batch);
+    void persist_task(const task& t);
+    void load_tasks();
+    void save_meta();
+    void save_keys();
+    api_index* find_index(const std::string& uid);
+    api_index* make_index(const std::string& uid, std::optional<std::string> pk, std::string& why);
+    std::string index_dir(const std::string& uid) const;
+
+    search_instance& m_owner;
+    event_loop& m_loop;
+    socketley::file_io m_io;
+    socketley::http::conn_server m_http;
+    // The lane that writes: segments, manifests, the task log; one thread, so writes stay in order.
+    socketley::hash_pool m_lane{1};
+    std::string m_dir;
+
+    std::map<std::string, std::unique_ptr<api_index>> m_indexes;
+    std::deque<std::unique_ptr<task>> m_tasks;            // every kept task, ascending by uid
+    std::unordered_map<uint64_t, task*> m_task_by_uid;
+    uint64_t m_next_task{0};
+    uint64_t m_next_batch{0};
+    struct batch_record
+    {
+        uint64_t uid{0};
+        std::vector<uint64_t> tasks;
+        int64_t started_ns{0}, finished_ns{0};
+        std::string details;
+    };
+    std::map<uint64_t, batch_record> m_batches;
+    bool m_busy{false};
+    int64_t m_last_update_ns{0};
+    int m_log_fd{-1};
+    uint64_t m_log_lines{0};
+
+    std::vector<api_key> m_api_keys;
+    struct file_key
+    {
+        std::string name, secret;
+        bool admin{false};
+    };
+    std::vector<file_key> m_file_keys;
+    int64_t m_keys_mtime{-1}, m_keys_checked{-1};
+    socketley::http::key_bar m_wrong_keys;
+    socketley::http::cors::origins m_origins;
+    std::map<std::string, bool> m_features;
+    // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
+    std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
+
+    io_request m_tick_req{};
+    __kernel_timespec m_tick_ts{};
+    bool m_tick_armed{false};
+    bool m_stopped{false};
+    void arm_tick();
+};
+
+}   // namespace socketley::search

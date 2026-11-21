@@ -160,6 +160,7 @@ Object.assign(P, {
   tunnel: '<path d="M3.5 20v-8a8.5 8.5 0 0 1 17 0v8"/><path d="M8.5 20v-7a3.5 3.5 0 0 1 7 0v7"/><path d="M2.5 20h19"/>',
   metrics: '<path d="M3.5 20.5h17"/><path d="M5 16.5l4.5-5 3.5 3 6-7.5"/><circle cx="19" cy="7" r="1.3"/>',
   stream: '<path d="M4 6h16M4 12h16M4 18h10"/><circle cx="18" cy="18" r="1.6"/>',
+  search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l5 5"/>',
   web: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M3 9h18M6.5 6.8h.01M9 6.8h.01"/><path d="M7.5 13h9M7.5 16h5.5"/>',
   mcp: '<path d="M8 4v4M16 4v4"/><rect x="5.5" y="8" width="13" height="6" rx="2"/><path d="M12 14v6"/>',
   sync: '<path d="M4 11a8 8 0 0 1 13.7-5.6L20 7.5"/><path d="M20 13a8 8 0 0 1-13.7 5.6L4 16.5"/><path d="M20 3.5V7.5h-4M4 20.5v-4h4"/>',
@@ -182,7 +183,8 @@ const TYPES = {
   metrics: ['metrics', 'Metrics', 'Every figure of this daemon and the endpoints it scrapes, kept for years and read by PromQL, as Grafana reads a Prometheus.'],
   mcp: ['mcp', 'MCP', 'A Model Context Protocol server: an AI client is offered the tools its script declares.'],
   web: ['web', 'Web', 'A site of files for browsers: its pages, their caching and compression, a new release seen at once.'],
-  stream: ['stream', 'Stream', 'A durable event log in topics on disk that Kafka clients and tools write and read unchanged.']
+  stream: ['stream', 'Stream', 'A durable event log in topics on disk that Kafka clients and tools write and read unchanged.'],
+  search: ['search', 'Search', 'Full-text search with typos, filters and facets over the Meilisearch API, for the apps that use one.']
 };
 const ARRAYS = new Set(['backends', 'upstreams']);
 const TUNNEL_AGENT = new Set(['--to', '--join', '--offer']);
@@ -1175,7 +1177,7 @@ function form(type, conf, editing, running) {
     if (!sections.has(f.section)) sections.set(f.section, []);
     sections.get(f.section).push(f);
   }
-  const OPEN = new Set(['Basics', 'Network', TYPES[type] ? TYPES[type][1] : '', 'Server', 'Client', 'Proxy', 'Cache', 'Storage', 'DNS', 'Sync', 'Identity', 'MQTT', 'Metrics', 'MCP', 'Web', 'Stream']);
+  const OPEN = new Set(['Basics', 'Network', TYPES[type] ? TYPES[type][1] : '', 'Server', 'Client', 'Proxy', 'Cache', 'Storage', 'DNS', 'Sync', 'Identity', 'MQTT', 'Metrics', 'MCP', 'Web', 'Stream', 'Search']);
   // Basics first, then what only this type has, then what every type has.
   const COMMON = ['Basics', 'Network', 'TLS', 'Limits', 'Output'];
   const order = [...sections.keys()].sort((a, b) => (a === 'Basics' ? -1 : b === 'Basics' ? 1 : COMMON.includes(a) - COMMON.includes(b)));

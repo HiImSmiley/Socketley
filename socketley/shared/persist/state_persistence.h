@@ -286,6 +286,15 @@ struct runtime_config
     bool stream_auto_create = false;
     uint32_t stream_max_packet = 100u << 20;
     uint64_t stream_max_bytes = 0;
+
+    // Search
+    std::string search_keys;
+    bool search_anonymous = false;
+    std::string search_origins;
+    std::string search_dir;
+    std::string search_fsync = "always";
+    uint64_t search_max_packet = 100ull * 1024 * 1024;
+    uint32_t search_query_timeout_ms = 5000;
     bool web_lua_pages = false;
 
     // Metrics

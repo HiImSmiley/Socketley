@@ -1,0 +1,1262 @@
+#include "search_json.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <set>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "../../shared/json/json_escape.h"
+#include "../../shared/util/random_id.h"
+
+namespace socketley::search
+{
+
+namespace
+{
+
+jvalue str(std::string s)
+{
+    jvalue v;
+    v.k = jvalue::kind::string;
+    v.s = std::move(s);
+    return v;
+}
+
+jvalue num(std::string s)
+{
+    jvalue v;
+    v.k = jvalue::kind::number;
+    v.s = std::move(s);
+    return v;
+}
+
+jvalue boolean(bool b)
+{
+    jvalue v;
+    v.k = jvalue::kind::boolean;
+    v.b = b;
+    return v;
+}
+
+jvalue arr(std::vector<std::string> items)
+{
+    jvalue v;
+    v.k = jvalue::kind::array;
+    for (auto& s : items)
+        v.items.push_back(str(std::move(s)));
+    return v;
+}
+
+jvalue obj()
+{
+    jvalue v;
+    v.k = jvalue::kind::object;
+    return v;
+}
+
+jvalue* field_of(jvalue& o, std::string_view name)
+{
+    for (auto& [n, v] : o.members)
+        if (n == name)
+            return &v;
+    return nullptr;
+}
+
+void set_member(jvalue& o, const std::string& name, jvalue v)
+{
+    if (jvalue* m = field_of(o, name))
+        *m = std::move(v);
+    else
+        o.members.emplace_back(name, std::move(v));
+}
+
+const std::vector<std::string> default_rules = {"words", "typo", "proximity", "attributeRank", "sort",
+                                                "wordPosition", "exactness"};
+
+bool is_uint(const jvalue& v, uint64_t& out)
+{
+    if (v.k != jvalue::kind::number || v.s.find_first_of(".eE-") != std::string::npos)
+        return false;
+    return std::from_chars(v.s.data(), v.s.data() + v.s.size(), out).ec == std::errc{};
+}
+
+std::string type_error(std::string_view at, std::string_view want, const jvalue& v)
+{
+    return "Invalid value type" + (at.empty() ? std::string() : " at `" + std::string(at) + "`") + ": expected " +
+           std::string(want) + ", but found " + found(v);
+}
+
+}   // namespace
+
+std::string api_error::json() const
+{
+    std::string type = "invalid_request";
+    if (code == "missing_authorization_header" || code == "missing_master_key" || code == "invalid_api_key")
+        type = "auth";
+    else if (code == "internal" || code == "index_creation_failed")
+        type = "internal";
+    else if (code == "io_error" || code == "no_space_left_on_device")
+        type = "system";
+    return "{\"message\":" + jstr(message) + ",\"code\":" + jstr(code) + ",\"type\":\"" + type +
+           "\",\"link\":\"https://docs.meilisearch.com/errors#" + code + "\"}";
+}
+
+api_error api_fail(std::string code, std::string message)
+{
+    api_error e;
+    e.code = std::move(code);
+    e.message = std::move(message);
+    const std::string& c = e.code;
+    if (c == "missing_authorization_header" || c == "missing_master_key")
+        e.status = 401;
+    else if (c == "invalid_api_key")
+        e.status = 403;
+    else if (c == "api_key_not_found" || c == "batch_not_found" || c == "document_not_found" ||
+             c == "index_not_found" || c == "task_not_found" || c == "webhook_not_found")
+        e.status = 404;
+    else if (c == "api_key_already_exists" || c == "index_already_exists")
+        e.status = 409;
+    else if (c == "payload_too_large")
+        e.status = 413;
+    else if (c == "invalid_content_type" || c == "missing_content_type" || c == "unsupported_media_type")
+        e.status = 415;
+    else if (c == "internal" || c == "index_creation_failed")
+        e.status = 500;
+    return e;
+}
+
+std::string jstr(std::string_view s)
+{
+    return json::quote(s);
+}
+
+std::string found(const jvalue& v)
+{
+    std::string text;
+    write_json(text, v);
+    switch (v.k)
+    {
+        case jvalue::kind::null: return "null";
+        case jvalue::kind::boolean: return "a boolean: `" + text + "`";
+        case jvalue::kind::number:
+            if (v.s.find_first_of(".eE") != std::string::npos)
+                return "a number: `" + text + "`";
+            return (v.s[0] == '-' ? "a negative integer: `" : "a positive integer: `") + text + "`";
+        case jvalue::kind::string: return "a string: `" + text + "`";
+        case jvalue::kind::array: return "an array: `" + text + "`";
+        case jvalue::kind::object: return "an object: `" + text + "`";
+    }
+    return text;
+}
+
+int64_t now_ns()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string rfc3339(int64_t ns)
+{
+    const time_t s = static_cast<time_t>(ns / 1000000000);
+    int64_t frac = ns % 1000000000;
+    struct tm t{};
+    gmtime_r(&s, &t);
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour,
+                  t.tm_min, t.tm_sec);
+    std::string out = buf;
+    if (frac)
+    {
+        char f[16];
+        std::snprintf(f, sizeof f, ".%09lld", static_cast<long long>(frac));
+        std::string fs = f;
+        while (fs.back() == '0')
+            fs.pop_back();
+        out += fs;
+    }
+    return out + "Z";
+}
+
+std::string iso_duration(int64_t ns)
+{
+    if (ns <= 0)
+        return "PT0S";
+    const int64_t s = ns / 1000000000, f = ns % 1000000000;
+    std::string out = "PT" + std::to_string(s);
+    if (f)
+    {
+        char b[16];
+        if (f % 1000000 == 0)
+            std::snprintf(b, sizeof b, ".%03lld", static_cast<long long>(f / 1000000));
+        else if (f % 1000 == 0)
+            std::snprintf(b, sizeof b, ".%06lld", static_cast<long long>(f / 1000));
+        else
+            std::snprintf(b, sizeof b, ".%09lld", static_cast<long long>(f));
+        out += b;
+    }
+    return out + "S";
+}
+
+namespace
+{
+
+std::string uuid_from(unsigned char* b, int version)
+{
+    b[6] = static_cast<unsigned char>((b[6] & 0x0f) | (version << 4));
+    b[8] = static_cast<unsigned char>((b[8] & 0x3f) | 0x80);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (i == 4 || i == 6 || i == 8 || i == 10)
+            out += '-';
+        out += hex[b[i] >> 4];
+        out += hex[b[i] & 15];
+    }
+    return out;
+}
+
+}   // namespace
+
+std::string uuid_v4()
+{
+    unsigned char b[16];
+    random_bytes(b, sizeof b);
+    return uuid_from(b, 4);
+}
+
+std::string uuid_v7()
+{
+    unsigned char b[16];
+    random_bytes(b, sizeof b);
+    const uint64_t ms = static_cast<uint64_t>(now_ns() / 1000000);
+    for (int i = 0; i < 6; ++i)
+        b[i] = static_cast<unsigned char>(ms >> (8 * (5 - i)));
+    return uuid_from(b, 7);
+}
+
+std::string url_decode(std::string_view s)
+{
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if (s[i] == '+')
+            out += ' ';
+        else if (s[i] == '%' && i + 2 < s.size())
+        {
+            int v = 0;
+            if (std::from_chars(s.data() + i + 1, s.data() + i + 3, v, 16).ptr == s.data() + i + 3)
+            {
+                out += static_cast<char>(v);
+                i += 2;
+            }
+            else
+                out += s[i];
+        }
+        else
+            out += s[i];
+    }
+    return out;
+}
+
+jvalue query_object(std::string_view query)
+{
+    jvalue o = obj();
+    size_t at = 0;
+    while (at < query.size())
+    {
+        size_t amp = query.find('&', at);
+        if (amp == std::string_view::npos)
+            amp = query.size();
+        const std::string_view pair = query.substr(at, amp - at);
+        const size_t eq = pair.find('=');
+        const std::string name = url_decode(pair.substr(0, eq));
+        if (!name.empty())
+            set_member(o, name, str(eq == std::string_view::npos ? std::string() : url_decode(pair.substr(eq + 1))));
+        at = amp + 1;
+    }
+    return o;
+}
+
+// ---- settings ----
+
+const std::vector<std::pair<std::string, std::string>>& setting_names()
+{
+    static const std::vector<std::pair<std::string, std::string>> names = {
+        {"displayedAttributes", "displayed-attributes"},   {"searchableAttributes", "searchable-attributes"},
+        {"filterableAttributes", "filterable-attributes"}, {"sortableAttributes", "sortable-attributes"},
+        {"rankingRules", "ranking-rules"},                 {"stopWords", "stop-words"},
+        {"nonSeparatorTokens", "non-separator-tokens"},    {"separatorTokens", "separator-tokens"},
+        {"dictionary", "dictionary"},                      {"synonyms", "synonyms"},
+        {"distinctAttribute", "distinct-attribute"},       {"proximityPrecision", "proximity-precision"},
+        {"typoTolerance", "typo-tolerance"},               {"faceting", "faceting"},
+        {"pagination", "pagination"},                      {"embedders", "embedders"},
+        {"searchCutoffMs", "search-cutoff-ms"},            {"localizedAttributes", "localized-attributes"},
+        {"facetSearch", "facet-search"},                   {"prefixSearch", "prefix-search"},
+    };
+    return names;
+}
+
+bool setting_takes_patch(std::string_view key)
+{
+    return key == "typoTolerance" || key == "faceting" || key == "pagination" || key == "embedders";
+}
+
+jvalue default_settings()
+{
+    jvalue s = obj();
+    s.members.emplace_back("displayedAttributes", arr({"*"}));
+    s.members.emplace_back("searchableAttributes", arr({"*"}));
+    s.members.emplace_back("filterableAttributes", arr({}));
+    s.members.emplace_back("sortableAttributes", arr({}));
+    s.members.emplace_back("rankingRules", arr(default_rules));
+    s.members.emplace_back("stopWords", arr({}));
+    s.members.emplace_back("nonSeparatorTokens", arr({}));
+    s.members.emplace_back("separatorTokens", arr({}));
+    s.members.emplace_back("dictionary", arr({}));
+    s.members.emplace_back("synonyms", obj());
+    s.members.emplace_back("distinctAttribute", jvalue{});
+    s.members.emplace_back("proximityPrecision", str("byWord"));
+    jvalue typo = obj();
+    typo.members.emplace_back("enabled", boolean(true));
+    jvalue sizes = obj();
+    sizes.members.emplace_back("oneTypo", num("5"));
+    sizes.members.emplace_back("twoTypos", num("9"));
+    typo.members.emplace_back("minWordSizeForTypos", sizes);
+    typo.members.emplace_back("disableOnWords", arr({}));
+    typo.members.emplace_back("disableOnAttributes", arr({}));
+    typo.members.emplace_back("disableOnNumbers", boolean(false));
+    s.members.emplace_back("typoTolerance", typo);
+    jvalue faceting = obj();
+    faceting.members.emplace_back("maxValuesPerFacet", num("100"));
+    jvalue by = obj();
+    by.members.emplace_back("*", str("alpha"));
+    faceting.members.emplace_back("sortFacetValuesBy", by);
+    s.members.emplace_back("faceting", faceting);
+    jvalue pagination = obj();
+    pagination.members.emplace_back("maxTotalHits", num("1000"));
+    s.members.emplace_back("pagination", pagination);
+    s.members.emplace_back("embedders", obj());
+    s.members.emplace_back("searchCutoffMs", jvalue{});
+    s.members.emplace_back("localizedAttributes", jvalue{});
+    s.members.emplace_back("facetSearch", boolean(true));
+    s.members.emplace_back("prefixSearch", str("indexingTime"));
+    return s;
+}
+
+namespace
+{
+
+std::string code_of(std::string_view key)
+{
+    std::string out = "invalid_settings_";
+    for (const char c : key)
+        if (c >= 'A' && c <= 'Z')
+        {
+            out += '_';
+            out += static_cast<char>(c + 32);
+        }
+        else
+            out += c;
+    return out;
+}
+
+// A list of strings; `at` is where it stands for the message.
+bool strings(const jvalue& v, std::string_view at, const std::string& code, std::vector<std::string>& out,
+             api_error& err)
+{
+    if (v.k != jvalue::kind::array)
+    {
+        err = api_fail(code, type_error(at, "an array", v));
+        return false;
+    }
+    out.clear();
+    for (size_t i = 0; i < v.items.size(); ++i)
+    {
+        if (v.items[i].k != jvalue::kind::string)
+        {
+            err = api_fail(code, type_error(std::string(at) + "[" + std::to_string(i) + "]", "a string", v.items[i]));
+            return false;
+        }
+        out.push_back(v.items[i].s);
+    }
+    return true;
+}
+
+jvalue sorted_set(std::vector<std::string> v)
+{
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return arr(std::move(v));
+}
+
+bool valid_rule(const std::string& r)
+{
+    static const std::set<std::string> plain = {"words", "typo", "proximity", "attribute", "attributeRank",
+                                                "wordPosition", "sort", "exactness"};
+    if (plain.count(r))
+        return true;
+    const size_t colon = r.rfind(':');
+    return colon != std::string::npos && colon > 0 &&
+           (r.compare(colon + 1, std::string::npos, "asc") == 0 || r.compare(colon + 1, std::string::npos, "desc") == 0);
+}
+
+// One setting's value checked and brought to the form GET shows; null is the default.
+bool setting_value(const std::string& key, const jvalue& v, std::string_view at, jvalue& out, api_error& err)
+{
+    const std::string code = code_of(key);
+    if (v.k == jvalue::kind::null)
+    {
+        const jvalue d = default_settings();
+        for (const auto& [n, dv] : d.members)
+            if (n == key)
+                out = dv;
+        return true;
+    }
+    std::vector<std::string> list;
+    if (key == "displayedAttributes" || key == "searchableAttributes")
+    {
+        if (!strings(v, at, code, list, err))
+            return false;
+        if (std::find(list.begin(), list.end(), "*") != list.end())
+            list = {"*"};
+        out = arr(list);
+        return true;
+    }
+    if (key == "sortableAttributes" || key == "stopWords" || key == "nonSeparatorTokens" || key == "separatorTokens" ||
+        key == "dictionary")
+    {
+        if (!strings(v, at, code, list, err))
+            return false;
+        out = sorted_set(list);
+        return true;
+    }
+    if (key == "rankingRules")
+    {
+        if (!strings(v, at, code, list, err))
+            return false;
+        bool attribute = false, split = false;
+        for (size_t i = 0; i < list.size(); ++i)
+        {
+            if (list[i].rfind("_geoPoint(", 0) == 0)
+            {
+                err = api_fail(code, "Invalid value at `" + std::string(at) + "[" + std::to_string(i) + "]`: `_geoPoint` is a "
+                                     "reserved keyword and thus can't be used as a ranking rule. `_geoPoint` can only be "
+                                     "used for sorting at search time");
+                return false;
+            }
+            if (!valid_rule(list[i]))
+            {
+                err = api_fail(code, "Invalid value at `" + std::string(at) + "[" + std::to_string(i) + "]`: `" + list[i] +
+                                         "` ranking rule is invalid. Valid ranking rules are words, typo, sort, "
+                                         "proximity, attribute, exactness and custom ranking rules.");
+                return false;
+            }
+            attribute = attribute || list[i] == "attribute";
+            split = split || list[i] == "attributeRank" || list[i] == "wordPosition";
+        }
+        if (attribute && split)
+        {
+            err = api_fail(code, "Mixed usage of the attribute, attributeRank, and wordPosition ranking rules. You must "
+                                 "either use the attribute ranking rule alone or the attributeRank and wordPosition "
+                                 "ranking rules.");
+            return false;
+        }
+        out = arr(list);
+        return true;
+    }
+    if (key == "filterableAttributes")
+    {
+        if (v.k != jvalue::kind::array)
+        {
+            err = api_fail(code, type_error(at, "an array", v));
+            return false;
+        }
+        out = v;
+        for (size_t i = 0; i < out.items.size(); ++i)
+        {
+            jvalue& e = out.items[i];
+            if (e.k == jvalue::kind::string)
+                continue;
+            if (e.k != jvalue::kind::object)
+            {
+                err = api_fail(code, type_error(std::string(at) + "[" + std::to_string(i) + "]", "a string", e));
+                return false;
+            }
+            if (!field_of(e, "attributePatterns"))
+            {
+                err = api_fail(code, "Missing field `attributePatterns` inside `[" + std::to_string(i) + "]`");
+                return false;
+            }
+            for (const auto& [n, m] : e.members)
+                if (n != "attributePatterns" && n != "features")
+                {
+                    err = api_fail(code, "Unknown field `" + n + "` inside `[" + std::to_string(i) +
+                                             "]`: expected one of `attributePatterns`, `features`");
+                    return false;
+                }
+            // The features filled in as Meilisearch shows them.
+            jvalue f = obj();
+            bool facet = false, eq = true, cmp = false;
+            if (jvalue* given = field_of(e, "features"); given && given->k == jvalue::kind::object)
+            {
+                if (jvalue* fs = field_of(*given, "facetSearch"); fs && fs->k == jvalue::kind::boolean)
+                    facet = fs->b;
+                if (jvalue* fl = field_of(*given, "filter"); fl && fl->k == jvalue::kind::object)
+                {
+                    if (jvalue* q = field_of(*fl, "equality"); q && q->k == jvalue::kind::boolean)
+                        eq = q->b;
+                    if (jvalue* c = field_of(*fl, "comparison"); c && c->k == jvalue::kind::boolean)
+                        cmp = c->b;
+                }
+            }
+            f.members.emplace_back("facetSearch", boolean(facet));
+            jvalue fl = obj();
+            fl.members.emplace_back("equality", boolean(eq));
+            fl.members.emplace_back("comparison", boolean(cmp));
+            f.members.emplace_back("filter", fl);
+            set_member(e, "features", f);
+            jvalue patterns = *field_of(e, "attributePatterns");
+            e.members.clear();
+            e.members.emplace_back("attributePatterns", patterns);
+            e.members.emplace_back("features", f);
+        }
+        return true;
+    }
+    if (key == "synonyms")
+    {
+        if (v.k != jvalue::kind::object)
+        {
+            err = api_fail(code, type_error(at, "an object", v));
+            return false;
+        }
+        std::map<std::string, std::vector<std::string>> m;
+        for (const auto& [name, values] : v.members)
+        {
+            if (!strings(values, std::string(at) + "." + name, code, list, err))
+                return false;
+            std::sort(list.begin(), list.end());
+            list.erase(std::unique(list.begin(), list.end()), list.end());
+            m[name] = list;
+        }
+        out = obj();
+        for (auto& [name, values] : m)
+            out.members.emplace_back(name, arr(values));
+        return true;
+    }
+    if (key == "distinctAttribute")
+    {
+        if (v.k != jvalue::kind::string)
+        {
+            err = api_fail(code, type_error(at, "a string", v));
+            return false;
+        }
+        out = v;
+        return true;
+    }
+    if (key == "proximityPrecision" || key == "prefixSearch")
+    {
+        const bool prox = key == "proximityPrecision";
+        if (v.k != jvalue::kind::string ||
+            (prox ? (v.s != "byWord" && v.s != "byAttribute") : (v.s != "indexingTime" && v.s != "disabled")))
+        {
+            err = api_fail(code, v.k == jvalue::kind::string
+                                     ? "Unknown value `" + v.s + "`" + (at.empty() ? "" : " at `" + std::string(at) + "`") +
+                                           (prox ? ": expected one of `byWord`, `byAttribute`"
+                                                 : ": expected one of `indexingTime`, `disabled`")
+                                     : type_error(at, "a string", v));
+            return false;
+        }
+        out = v;
+        return true;
+    }
+    if (key == "facetSearch")
+    {
+        if (v.k != jvalue::kind::boolean)
+        {
+            err = api_fail(code, type_error(at, "a boolean", v));
+            return false;
+        }
+        out = v;
+        return true;
+    }
+    if (key == "searchCutoffMs")
+    {
+        uint64_t n = 0;
+        if (!is_uint(v, n))
+        {
+            err = api_fail(code, type_error(at, "a positive integer", v));
+            return false;
+        }
+        out = v;
+        return true;
+    }
+    if (key == "localizedAttributes")
+    {
+        if (v.k != jvalue::kind::array)
+        {
+            err = api_fail(code, type_error(at, "an array", v));
+            return false;
+        }
+        for (size_t i = 0; i < v.items.size(); ++i)
+            if (v.items[i].k != jvalue::kind::object || !value_at(v.items[i], "attributePatterns"))
+            {
+                err = api_fail(code, "Missing field `attributePatterns` inside `[" + std::to_string(i) + "]`");
+                return false;
+            }
+        out = v;
+        return true;
+    }
+    if (key == "embedders")
+    {
+        if (v.k != jvalue::kind::object)
+        {
+            err = api_fail(code, type_error(at, "an object", v));
+            return false;
+        }
+        if (!v.members.empty())
+        {
+            err = api_fail(code, "Embedders are not served yet: semantic and hybrid search come later.");
+            return false;
+        }
+        out = v;
+        return true;
+    }
+    return true;
+}
+
+// An object setting merged field by field into what it was.
+bool merge_object(const std::string& key, jvalue& cur, const jvalue& v, std::string_view at, api_error& err)
+{
+    const std::string code = code_of(key);
+    if (v.k == jvalue::kind::null)
+        return setting_value(key, v, at, cur, err);
+    if (v.k != jvalue::kind::object)
+    {
+        err = api_fail(code, type_error(at, "an object", v));
+        return false;
+    }
+    const jvalue defaults = [&] {
+        jvalue d = default_settings();
+        return *field_of(d, key);
+    }();
+    for (const auto& [name, value] : v.members)
+    {
+        const jvalue* dv = nullptr;
+        for (const auto& [dn, dval] : defaults.members)
+            if (dn == name)
+                dv = &dval;
+        if (!dv)
+        {
+            std::string list;
+            for (const auto& [dn, dval] : defaults.members)
+                list += (list.empty() ? "`" : ", `") + dn + "`";
+            err = api_fail(code, "Unknown field `" + name + "`: expected one of " + list);
+            return false;
+        }
+        jvalue* slot = field_of(cur, name);
+        if (value.k == jvalue::kind::null)
+        {
+            *slot = *dv;
+            continue;
+        }
+        if (dv->k == jvalue::kind::object)
+        {
+            if (value.k != jvalue::kind::object)
+            {
+                err = api_fail(code, type_error("." + name, "an object", value));
+                return false;
+            }
+            for (const auto& [n2, v2] : value.members)
+            {
+                if (name == "sortFacetValuesBy" && v2.k == jvalue::kind::string && v2.s != "alpha" && v2.s != "count" &&
+                    v2.s != "sampledCount")
+                {
+                    err = api_fail(code, "Unknown value `" + v2.s + "` at `.sortFacetValuesBy." + n2 +
+                                             "`: expected one of `alpha`, `count`, `sampledCount`");
+                    return false;
+                }
+                set_member(*slot, n2, v2.k == jvalue::kind::null && value_at(*dv, n2) ? *value_at(*dv, n2) : v2);
+            }
+            if (name == "minWordSizeForTypos")
+            {
+                uint64_t one = 0, two = 0;
+                is_uint(*field_of(*slot, "oneTypo"), one);
+                is_uint(*field_of(*slot, "twoTypos"), two);
+                if (one > 255 || two > 255 || two < one)
+                {
+                    err = api_fail(code, "Invalid value at `.minWordSizeForTypos`: `minWordSizeForTypos` setting is "
+                                         "invalid. `oneTypo` and `twoTypos` fields should be between `0` and `255`, and "
+                                         "`twoTypos` should be greater or equals to `oneTypo` but found `oneTypo: " +
+                                             std::to_string(one) + "` and twoTypos: " + std::to_string(two) + "`.");
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (dv->k == jvalue::kind::number)
+        {
+            uint64_t n = 0;
+            if (!is_uint(value, n))
+            {
+                err = api_fail(code, type_error("." + name, "a positive integer", value));
+                return false;
+            }
+            if (name == "maxTotalHits" && n == 0)
+            {
+                err = api_fail(code, "Invalid value at `.maxTotalHits`: a non-zero integer value lower than "
+                                     "`18446744073709551615` was expected, but found a zero");
+                return false;
+            }
+        }
+        else if (dv->k == jvalue::kind::boolean && value.k != jvalue::kind::boolean)
+        {
+            err = api_fail(code, type_error("." + name, "a boolean", value));
+            return false;
+        }
+        else if (dv->k == jvalue::kind::array)
+        {
+            std::vector<std::string> list;
+            if (!strings(value, "." + name, code, list, err))
+                return false;
+        }
+        *slot = value;
+    }
+    return true;
+}
+
+}   // namespace
+
+bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key, api_error& err)
+{
+    if (!key.empty())
+    {
+        jvalue* cur = field_of(settings, key);
+        if (setting_takes_patch(key))
+            return merge_object(std::string(key), *cur, patch, "", err);
+        jvalue out;
+        if (!setting_value(std::string(key), patch, "", out, err))
+            return false;
+        *cur = std::move(out);
+        return true;
+    }
+    if (patch.k != jvalue::kind::object)
+    {
+        err = api_fail("bad_request", type_error("", "an object", patch));
+        return false;
+    }
+    for (const auto& [name, value] : patch.members)
+    {
+        bool known = false;
+        for (const auto& [n, path] : setting_names())
+            known = known || n == name;
+        if (!known)
+        {
+            std::string list;
+            for (const auto& [n, path] : setting_names())
+                list += (list.empty() ? "`" : ", `") + n + "`";
+            err = api_fail("bad_request", "Unknown field `" + name + "`: expected one of " + list);
+            return false;
+        }
+    }
+    jvalue next = settings;
+    for (const auto& [name, value] : patch.members)
+    {
+        jvalue* cur = field_of(next, name);
+        if (setting_takes_patch(name))
+        {
+            if (!merge_object(name, *cur, value, "." + name, err))
+                return false;
+            continue;
+        }
+        jvalue out;
+        if (!setting_value(name, value, "." + name, out, err))
+        {
+            // Errors of a whole settings object name the field they are at.
+            if (err.message.rfind("Invalid value at `[", 0) == 0)
+                err.message.insert(18, "." + name);
+            return false;
+        }
+        *cur = std::move(out);
+    }
+    settings = std::move(next);
+    return true;
+}
+
+index_settings typed_settings(const jvalue& s)
+{
+    index_settings t;
+    const auto list = [&](const char* name) {
+        std::vector<std::string> out;
+        if (const jvalue* v = value_at(s, name); v && v->k == jvalue::kind::array)
+            for (const auto& i : v->items)
+                if (i.k == jvalue::kind::string)
+                    out.push_back(i.s);
+        return out;
+    };
+    t.searchable = list("searchableAttributes");
+    t.displayed = list("displayedAttributes");
+    t.sortable = list("sortableAttributes");
+    t.ranking_rules = list("rankingRules");
+    t.stop_words = list("stopWords");
+    t.separator_tokens = list("separatorTokens");
+    t.non_separator_tokens = list("nonSeparatorTokens");
+    t.dictionary = list("dictionary");
+    if (const jvalue* f = value_at(s, "filterableAttributes"))
+        for (const auto& e : f->items)
+        {
+            if (e.k == jvalue::kind::string)
+                t.filterable.push_back({e.s, true, true, true});
+            else if (const jvalue* ps = value_at(e, "attributePatterns"))
+            {
+                const jvalue* feat = value_at(e, "features");
+                filterable_rule r;
+                r.facet_search = feat && value_at(*feat, "facetSearch") && value_at(*feat, "facetSearch")->b;
+                const jvalue* fl = feat ? value_at(*feat, "filter") : nullptr;
+                r.equality = !fl || !value_at(*fl, "equality") || value_at(*fl, "equality")->b;
+                r.comparison = fl && value_at(*fl, "comparison") && value_at(*fl, "comparison")->b;
+                for (const auto& p : ps->items)
+                {
+                    r.pattern = p.s;
+                    t.filterable.push_back(r);
+                }
+            }
+        }
+    if (const jvalue* syn = value_at(s, "synonyms"))
+        for (const auto& [name, values] : syn->members)
+        {
+            const text_cutter cut(t.text());
+            auto& slot = t.synonyms[cut.normalize(name)];
+            for (const auto& v : values.items)
+                slot.push_back(v.s);
+        }
+    if (const jvalue* d = value_at(s, "distinctAttribute"); d && d->k == jvalue::kind::string)
+        t.distinct = d->s;
+    if (const jvalue* p = value_at(s, "proximityPrecision"); p && p->k == jvalue::kind::string)
+        t.proximity_by_attribute = p->s == "byAttribute";
+    if (const jvalue* typo = value_at(s, "typoTolerance"))
+    {
+        if (const jvalue* e = value_at(*typo, "enabled"))
+            t.typo_enabled = e->b;
+        uint64_t n = 0;
+        if (const jvalue* o = value_at(*typo, "minWordSizeForTypos.oneTypo"); o && is_uint(*o, n))
+            t.one_typo = static_cast<uint32_t>(n);
+        if (const jvalue* o = value_at(*typo, "minWordSizeForTypos.twoTypos"); o && is_uint(*o, n))
+            t.two_typos = static_cast<uint32_t>(n);
+        if (const jvalue* w = value_at(*typo, "disableOnWords"))
+            for (const auto& i : w->items)
+                t.typo_off_words.push_back(i.s);
+        if (const jvalue* a = value_at(*typo, "disableOnAttributes"))
+            for (const auto& i : a->items)
+                t.typo_off_attributes.push_back(i.s);
+        if (const jvalue* d = value_at(*typo, "disableOnNumbers"))
+            t.typo_off_numbers = d->b;
+    }
+    if (const jvalue* f = value_at(s, "faceting"))
+    {
+        uint64_t n = 0;
+        if (const jvalue* m = value_at(*f, "maxValuesPerFacet"); m && is_uint(*m, n))
+            t.max_values_per_facet = static_cast<uint32_t>(std::min<uint64_t>(n, UINT32_MAX));
+        if (const jvalue* by = value_at(*f, "sortFacetValuesBy"))
+        {
+            t.sort_facet_values_by.clear();
+            for (const auto& [n2, v] : by->members)
+                t.sort_facet_values_by[n2] = v.s;
+        }
+    }
+    if (const jvalue* p = value_at(s, "pagination.maxTotalHits"))
+    {
+        uint64_t n = 0;
+        if (is_uint(*p, n))
+            t.max_total_hits = static_cast<uint32_t>(std::min<uint64_t>(n, UINT32_MAX));
+    }
+    if (const jvalue* fs = value_at(s, "facetSearch"); fs && fs->k == jvalue::kind::boolean)
+        t.facet_search = fs->b;
+    if (const jvalue* ps = value_at(s, "prefixSearch"); ps && ps->k == jvalue::kind::string)
+        t.prefix_search = ps->s != "disabled";
+    if (const jvalue* c = value_at(s, "searchCutoffMs"))
+    {
+        uint64_t n = 0;
+        if (is_uint(*c, n))
+            t.search_cutoff_ms = static_cast<uint32_t>(n);
+    }
+    return t;
+}
+
+// ---- searches ----
+
+bool read_filter(const jvalue& f, std::vector<filter_node>& out, api_error& err, const std::string& code)
+{
+    const auto one = [&](const std::string& text, filter_node& n) {
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos)
+        {
+            n.k = filter_node::kind::all_of;
+            return true;
+        }
+        filter_error fe;
+        if (!parse_filter(text, n, fe))
+        {
+            err = api_fail(code, fe.message);
+            return false;
+        }
+        return true;
+    };
+    if (f.k == jvalue::kind::null)
+        return true;
+    if (f.k == jvalue::kind::string)
+    {
+        filter_node n;
+        if (!one(f.s, n))
+            return false;
+        out.push_back(std::move(n));
+        return true;
+    }
+    if (f.k != jvalue::kind::array)
+    {
+        std::string t;
+        write_json(t, f);
+        err = api_fail(code, "Invalid syntax for the filter parameter: `expected String, Array, found: " + t + "`.");
+        return false;
+    }
+    for (const jvalue& e : f.items)
+    {
+        if (e.k == jvalue::kind::string)
+        {
+            filter_node n;
+            if (!one(e.s, n))
+                return false;
+            out.push_back(std::move(n));
+        }
+        else if (e.k == jvalue::kind::array)
+        {
+            filter_node any;
+            any.k = filter_node::kind::any_of;
+            for (const jvalue& x : e.items)
+            {
+                if (x.k != jvalue::kind::string)
+                {
+                    std::string t;
+                    write_json(t, x);
+                    err = api_fail(code, "Invalid syntax for the filter parameter: `expected String, found: " + t + "`.");
+                    return false;
+                }
+                filter_node n;
+                if (!one(x.s, n))
+                    return false;
+                any.kids.push_back(std::move(n));
+            }
+            out.push_back(std::move(any));
+        }
+        else
+        {
+            std::string t;
+            write_json(t, e);
+            err = api_fail(code, "Invalid syntax for the filter parameter: `expected String, [String], found: " + t + "`.");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool search_from_query(std::string_view query, jvalue& out, api_error& err)
+{
+    static const std::set<std::string> lists = {"attributesToRetrieve", "attributesToCrop", "attributesToHighlight",
+                                                "facets", "attributesToSearchOn", "locales"};
+    static const std::set<std::string> numbers = {"offset", "limit", "page", "hitsPerPage", "cropLength"};
+    static const std::set<std::string> bools = {"showMatchesPosition", "showRankingScore", "showRankingScoreDetails",
+                                                "showPerformanceDetails", "retrieveVectors"};
+    static const std::vector<std::string> known = {
+        "q", "offset", "limit", "page", "hitsPerPage", "attributesToRetrieve", "attributesToCrop", "cropLength",
+        "cropMarker", "attributesToHighlight", "highlightPreTag", "highlightPostTag", "showMatchesPosition", "filter",
+        "sort", "distinct", "facets", "matchingStrategy", "attributesToSearchOn", "rankingScoreThreshold", "locales",
+        "hybridEmbedder", "hybridSemanticRatio", "vector", "retrieveVectors", "personalizeUserContext", "useNetwork",
+        "showRankingScore", "showRankingScoreDetails", "showPerformanceDetails"};
+    const jvalue q = query_object(query);
+    out = obj();
+    for (const auto& [name, value] : q.members)
+    {
+        if (std::find(known.begin(), known.end(), name) == known.end())
+        {
+            std::string list;
+            for (const auto& k : known)
+                list += (list.empty() ? "`" : ", `") + k + "`";
+            err = api_fail("bad_request", "Unknown parameter `" + name + "`: expected one of " + list);
+            return false;
+        }
+        const std::string& s = value.s;
+        if (lists.count(name))
+        {
+            std::vector<std::string> parts;
+            size_t at = 0;
+            while (at <= s.size())
+            {
+                const size_t c = s.find(',', at);
+                parts.push_back(s.substr(at, c == std::string::npos ? std::string::npos : c - at));
+                if (c == std::string::npos)
+                    break;
+                at = c + 1;
+            }
+            out.members.emplace_back(name, arr(parts));
+        }
+        else if (name == "sort")
+        {
+            // Commas inside _geoPoint(...) belong to it.
+            std::vector<std::string> parts;
+            std::string cur;
+            int depth = 0;
+            for (const char c : s)
+            {
+                if (c == '(')
+                    ++depth;
+                if (c == ')')
+                    --depth;
+                if (c == ',' && depth == 0)
+                {
+                    parts.push_back(cur);
+                    cur.clear();
+                }
+                else
+                    cur += c;
+            }
+            parts.push_back(cur);
+            out.members.emplace_back(name, arr(parts));
+        }
+        else if (numbers.count(name))
+        {
+            uint64_t n = 0;
+            if (std::from_chars(s.data(), s.data() + s.size(), n).ptr != s.data() + s.size() || s.empty())
+            {
+                err = api_fail("invalid_search_" + code_of(name).substr(17),
+                               "Invalid value in parameter `" + name + "`: could not parse `" + s + "` as a positive integer");
+                return false;
+            }
+            out.members.emplace_back(name, num(s));
+        }
+        else if (bools.count(name))
+        {
+            if (s != "true" && s != "false")
+            {
+                err = api_fail("invalid_search_" + code_of(name).substr(17),
+                               "Invalid value in parameter `" + name + "`: could not parse `" + s +
+                                   "` as a boolean, expected either `true` or `false`");
+                return false;
+            }
+            out.members.emplace_back(name, boolean(s == "true"));
+        }
+        else if (name == "rankingScoreThreshold")
+            out.members.emplace_back(name, num(s));
+        else if (name == "filter")
+        {
+            jvalue j;
+            if (json::json_reader(s, json::json_policy{32, false, false, true}).document(j))
+                out.members.emplace_back(name, j);
+            else
+                out.members.emplace_back(name, str(s));
+        }
+        else
+            out.members.emplace_back(name, str(s));
+    }
+    return true;
+}
+
+bool read_search(const jvalue& body, search_request& out, api_error& err, std::string_view where)
+{
+    static const std::vector<std::string> known = {
+        "q", "offset", "limit", "page", "hitsPerPage", "attributesToRetrieve", "attributesToCrop", "cropLength",
+        "cropMarker", "attributesToHighlight", "highlightPreTag", "highlightPostTag", "showMatchesPosition", "filter",
+        "sort", "distinct", "facets", "matchingStrategy", "attributesToSearchOn", "rankingScoreThreshold", "locales",
+        "hybrid", "vector", "retrieveVectors", "media", "personalize", "useNetwork", "showRankingScore",
+        "showRankingScoreDetails", "showPerformanceDetails", "inlineRule"};
+    const std::string prefix = where.empty() ? std::string() : "Inside `" + std::string(where) + "`: ";
+    if (body.k != jvalue::kind::object)
+    {
+        err = api_fail("bad_request", prefix + type_error("", "an object", body));
+        return false;
+    }
+    out = search_request{};
+    const auto code = [](const std::string& name) {
+        std::string c = "invalid_search_";
+        for (const char ch : name)
+            if (ch >= 'A' && ch <= 'Z')
+            {
+                c += '_';
+                c += static_cast<char>(ch + 32);
+            }
+            else
+                c += ch;
+        return c;
+    };
+    const auto fail = [&](const std::string& name, std::string msg) {
+        err = api_fail(code(name), prefix + std::move(msg));
+        return false;
+    };
+    for (const auto& [name, v] : body.members)
+    {
+        if (std::find(known.begin(), known.end(), name) == known.end() && name != "indexUid" && name != "federationOptions")
+        {
+            std::string list;
+            for (const auto& k : known)
+                list += (list.empty() ? "`" : ", `") + k + "`";
+            err = api_fail("bad_request", prefix + "Unknown field `" + name + "`: expected one of " + list);
+            return false;
+        }
+        const std::string at = "." + name;
+        const auto uint_of = [&](size_t& slot) {
+            uint64_t n = 0;
+            if (!is_uint(v, n))
+                return fail(name, type_error(at, "a positive integer", v));
+            slot = static_cast<size_t>(n);
+            return true;
+        };
+        const auto bool_of = [&](bool& slot) {
+            if (v.k != jvalue::kind::boolean)
+                return fail(name, type_error(at, "a boolean", v));
+            slot = v.b;
+            return true;
+        };
+        const auto list_of = [&](std::vector<std::string>& slot) {
+            if (v.k == jvalue::kind::null)
+                return true;
+            std::vector<std::string> l;
+            api_error e;
+            if (!strings(v, at, code(name), l, e))
+                return fail(name, e.message);
+            slot = std::move(l);
+            return true;
+        };
+        const auto string_of = [&](std::string& slot) {
+            if (v.k != jvalue::kind::string)
+                return fail(name, type_error(at, "a string", v));
+            slot = v.s;
+            return true;
+        };
+        if (name == "q")
+        {
+            if (v.k == jvalue::kind::null)
+                continue;
+            if (v.k != jvalue::kind::string)
+                return fail(name, type_error(at, "a string", v));
+            out.q = v.s;
+        }
+        else if (name == "offset" && !uint_of(out.offset))
+            return false;
+        else if (name == "limit" && !uint_of(out.limit))
+            return false;
+        else if (name == "page" || name == "hitsPerPage")
+        {
+            if (v.k == jvalue::kind::null)
+                continue;
+            size_t n = 0;
+            if (!uint_of(n))
+                return false;
+            (name == "page" ? out.page : out.hits_per_page) = n;
+        }
+        else if (name == "cropLength" && !uint_of(out.crop_length))
+            return false;
+        else if (name == "attributesToRetrieve" && !list_of(out.retrieve))
+            return false;
+        else if (name == "attributesToCrop" && !list_of(out.crop))
+            return false;
+        else if (name == "attributesToHighlight" && !list_of(out.highlight))
+            return false;
+        else if (name == "facets" && !list_of(out.facets))
+            return false;
+        else if (name == "attributesToSearchOn" && !list_of(out.search_on))
+            return false;
+        else if (name == "sort" && !list_of(out.sort))
+            return false;
+        else if (name == "cropMarker" && !string_of(out.crop_marker))
+            return false;
+        else if (name == "highlightPreTag" && !string_of(out.pre_tag))
+            return false;
+        else if (name == "highlightPostTag" && !string_of(out.post_tag))
+            return false;
+        else if (name == "showMatchesPosition" && !bool_of(out.matches_position))
+            return false;
+        else if (name == "showRankingScore" && !bool_of(out.show_score))
+            return false;
+        else if (name == "showRankingScoreDetails" && !bool_of(out.show_details))
+            return false;
+        else if (name == "distinct")
+        {
+            if (v.k == jvalue::kind::null)
+                continue;
+            std::string d;
+            if (!string_of(d))
+                return false;
+            out.distinct = d;
+        }
+        else if (name == "matchingStrategy")
+        {
+            if (v.k != jvalue::kind::string || (v.s != "last" && v.s != "all" && v.s != "frequency"))
+                return fail(name, v.k == jvalue::kind::string
+                                      ? "Unknown value `" + v.s + "` at `.matchingStrategy`: expected one of `last`, `all`, `frequency`"
+                                      : type_error(at, "a string", v));
+            out.strategy = v.s == "all" ? matching::all : v.s == "frequency" ? matching::frequency : matching::last;
+        }
+        else if (name == "rankingScoreThreshold")
+        {
+            if (v.k == jvalue::kind::null)
+                continue;
+            double d = -1;
+            if (v.k == jvalue::kind::number)
+                std::from_chars(v.s.data(), v.s.data() + v.s.size(), d);
+            if (v.k != jvalue::kind::number || d < 0 || d > 1)
+                return fail(name, "Invalid value at `.rankingScoreThreshold`: the value of `rankingScoreThreshold` is "
+                                  "invalid, expected a float between `0.0` and `1.0`.");
+            out.score_threshold = d;
+        }
+        else if (name == "filter")
+        {
+            api_error e;
+            if (!read_filter(v, out.filters, e, "invalid_search_filter"))
+            {
+                err = api_fail(e.code, prefix + e.message);
+                return false;
+            }
+        }
+        else if (name == "vector" && v.k != jvalue::kind::null && !value_at(body, "hybrid"))
+        {
+            err = api_fail("missing_search_hybrid",
+                           prefix + "Invalid request: missing `hybrid` parameter when `vector` or `media` are present.");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool index_uid_valid(std::string_view uid)
+{
+    if (uid.empty() || uid.size() > 400)
+        return false;
+    return std::all_of(uid.begin(), uid.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+    });
+}
+
+void remove_tree(const std::string& path)
+{
+    if (DIR* d = ::opendir(path.c_str()))
+    {
+        while (const dirent* e = ::readdir(d))
+        {
+            const std::string n = e->d_name;
+            if (n == "." || n == "..")
+                continue;
+            const std::string p = path + "/" + n;
+            struct stat st{};
+            if (::lstat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+                remove_tree(p);
+            else
+                ::unlink(p.c_str());
+        }
+        ::closedir(d);
+    }
+    ::rmdir(path.c_str());
+}
+
+}   // namespace socketley::search

@@ -1,0 +1,806 @@
+#include "search_run.h"
+
+#include <algorithm>
+#include <charconv>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "search_instance.h"
+#include "search_json.h"
+#include "../../shared/crypto/mac.h"
+#include "../../shared/http/http_framing.h"
+#include "../../shared/http/request_head.h"
+#include "../../shared/http/status.h"
+#include "../../shared/json/json_escape.h"
+#include "../../shared/loop/blocking_write.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
+#include "../../shared/util/base64.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::search
+{
+
+namespace
+{
+
+constexpr size_t max_conns = 4096;
+constexpr size_t max_head = 64 * 1024;
+constexpr int64_t idle_secs = 300;
+
+void make_dirs(const std::string& path)
+{
+    for (size_t i = 1; i <= path.size(); ++i)
+        if (i == path.size() || path[i] == '/')
+            ::mkdir(path.substr(0, i).c_str(), 0700);
+}
+
+}   // namespace
+
+search_run::search_run(search_instance& owner, event_loop& loop)
+    : m_owner(owner), m_loop(loop), m_io(loop, this), m_http(loop, this, owner, *this, max_conns)
+{
+    for (const char* f : {"metrics", "logsRoute", "tasksStreamingRoute", "editDocumentsByFunction", "containsFilter",
+                          "dynamicSearchRules", "network", "getTaskDocumentsRoute", "taskQueueCompactionRoute",
+                          "compositeEmbedders", "chatCompletions", "multimodal", "foreignKeys",
+                          "disableDocumentsFetchQueue", "legacySearch", "renderRoute", "mcpRoute"})
+        m_features[f] = false;
+}
+
+search_run::~search_run()
+{
+    if (m_log_fd >= 0)
+        ::close(m_log_fd);
+}
+
+std::string search_run::index_dir(const std::string& uid) const
+{
+    return m_dir + "/indexes/" + uid;
+}
+
+bool search_run::start(std::string& why)
+{
+    m_dir = m_owner.data_dir();
+    make_dirs(m_dir + "/indexes");
+    m_origins = socketley::http::cors::origins::parse(m_owner.get_origins().empty() ? "*" : m_owner.get_origins());
+    if (!m_owner.get_keys_path().empty() && !reload_keys(why))
+        return false;
+    // The indexes as the last run left them.
+    std::string meta;
+    if (read_whole_file(m_dir + "/indexes.json", meta))
+    {
+        jvalue m;
+        if (json::json_reader(meta).document(m))
+            for (const auto& [uid, info] : m.members)
+            {
+                index::options o;
+                o.dir = index_dir(uid);
+                o.sync = m_owner.get_fsync() != "never";
+                std::string err;
+                auto ix = index::open(o, err);
+                if (!ix)
+                {
+                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + err).c_str());
+                    continue;
+                }
+                auto a = std::make_unique<api_index>();
+                a->uid = uid;
+                a->ix = std::move(ix);
+                if (const jvalue* c = value_at(info, "createdAt"))
+                    std::from_chars(c->s.data(), c->s.data() + c->s.size(), a->created_ns);
+                if (const jvalue* u = value_at(info, "updatedAt"))
+                    std::from_chars(u->s.data(), u->s.data() + u->s.size(), a->updated_ns);
+                jvalue s = default_settings();
+                const std::string& kept = a->ix->current()->settings_text;
+                jvalue parsed;
+                if (!kept.empty() && json::json_reader(kept).document(parsed))
+                    s = parsed;
+                std::string text;
+                write_json(text, s);
+                a->settings_json = text;
+                a->ix->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                m_indexes[uid] = std::move(a);
+            }
+    }
+    std::string keys;
+    if (read_whole_file(m_dir + "/keys.json", keys))
+    {
+        jvalue k;
+        if (json::json_reader(keys, json::json_policy{8, false, false, true}).document(k))
+            for (const jvalue& e : k.items)
+            {
+                api_key key;
+                const auto s = [&](const char* n) {
+                    const jvalue* v = value_at(e, n);
+                    return v && v->k == jvalue::kind::string ? v->s : std::string();
+                };
+                key.uid = s("uid");
+                key.name = s("name");
+                key.has_name = value_at(e, "name") && value_at(e, "name")->k == jvalue::kind::string;
+                key.description = s("description");
+                key.has_description = value_at(e, "description") && value_at(e, "description")->k == jvalue::kind::string;
+                key.expires_at = s("expiresAt");
+                for (const char* n : {"actions", "indexes"})
+                    if (const jvalue* a = value_at(e, n))
+                        for (const auto& i : a->items)
+                            (std::string(n) == "actions" ? key.actions : key.indexes).push_back(i.s);
+                const auto n = [&](const char* name) {
+                    int64_t v = 0;
+                    if (const jvalue* x = value_at(e, name))
+                        std::from_chars(x->s.data(), x->s.data() + x->s.size(), v);
+                    return v;
+                };
+                key.expires_s = n("expiresS");
+                key.created_ns = n("createdNs");
+                key.updated_ns = n("updatedNs");
+                m_api_keys.push_back(std::move(key));
+            }
+    }
+    else
+    {
+        // Meilisearch's four default keys, made once.
+        const int64_t now = now_ns();
+        const auto make = [&](const char* name, const char* desc, std::vector<std::string> actions, int64_t at) {
+            api_key k;
+            k.uid = uuid_v4();
+            k.name = name;
+            k.has_name = true;
+            k.description = desc;
+            k.has_description = true;
+            k.actions = std::move(actions);
+            k.indexes = {"*"};
+            k.created_ns = k.updated_ns = at;
+            m_api_keys.push_back(std::move(k));
+        };
+        make("Default Chat API Key", "Use it to chat and search from the frontend", {"chatCompletions", "search"}, now);
+        make("Default Read-Only Admin API Key",
+             "Use it to read information across the whole database. Caution! Do not expose this key on a public frontend",
+             {"*.get", "keys.get"}, now + 1);
+        make("Default Admin API Key",
+             "Use it for anything that is not a search operation. Caution! Do not expose it on a public frontend", {"*"},
+             now + 2);
+        make("Default Search API Key", "Use it to search from the frontend", {"search"}, now + 3);
+        save_keys();
+    }
+    load_tasks();
+    m_log_fd = ::open((m_dir + "/tasks.log").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (m_log_fd < 0)
+    {
+        why = "cannot open the task log in " + m_dir;
+        return false;
+    }
+    m_lane.name("search-write");
+    if (!m_lane.attach(m_io))
+        m_lane.stop();
+    if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
+        return false;
+    m_loop.register_owner(this);
+    m_http.start_accepting();
+    schedule();
+    return true;
+}
+
+void search_run::stop()
+{
+    if (m_stopped)
+        return;
+    m_stopped = true;
+    m_http.stop();
+    m_lane.retire(m_loop);
+    if (m_tick_armed)
+        m_loop.submit_timeout_remove(&m_tick_req);
+}
+
+bool search_run::drained() const
+{
+    return m_loop.owner_drained(this);
+}
+
+void search_run::on_loop_turn()
+{
+    m_http.on_loop_turn();
+}
+
+void search_run::on_cqe(struct io_uring_cqe* cqe)
+{
+    auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+    if (!req)
+        return;
+    if (req == &m_tick_req)
+    {
+        m_tick_armed = false;
+        if (m_stopped)
+            return;
+        m_http.sweep(wall::now_sec_coarse(), idle_secs);
+        for (auto& [uid, ix] : m_indexes)
+            ix->ix->collect();
+        arm_tick();
+        return;
+    }
+    if (file_io::owns_type(req->type))
+    {
+        m_io.on_cqe(cqe);
+        return;
+    }
+    m_http.on_cqe(req, cqe);
+}
+
+void search_run::arm_tick()
+{
+    if (m_tick_armed || m_stopped)
+        return;
+    m_tick_req = io_request{};
+    m_tick_req.owner = this;
+    m_tick_req.type = op_timeout;
+    m_tick_ts = {5, 0};
+    m_tick_armed = m_loop.submit_timeout(&m_tick_ts, &m_tick_req);
+}
+
+std::shared_ptr<socketley::http::server_conn> search_run::make_conn()
+{
+    return std::make_shared<socketley::http::server_conn>();
+}
+
+void search_run::accepted(const std::shared_ptr<socketley::http::server_conn>&)
+{
+    arm_tick();
+}
+
+std::string search_run::stats() const
+{
+    uint64_t docs = 0;
+    for (const auto& [uid, ix] : m_indexes)
+        docs += ix->ix->current()->size();
+    size_t pending = 0;
+    for (const auto& t : m_tasks)
+        pending += t->status == "enqueued" || t->status == "processing";
+    return "indexes:" + std::to_string(m_indexes.size()) + "\ndocuments:" + std::to_string(docs) +
+           "\ntasks_pending:" + std::to_string(pending) +
+           "\nsearches:" + std::to_string(m_owner.m_stat_searches) +
+           "\nwrites:" + std::to_string(m_owner.m_stat_writes) +
+           "\ntasks_failed:" + std::to_string(m_owner.m_stat_tasks_failed) +
+           "\nrefused:" + std::to_string(m_owner.m_stat_refused) + "\n";
+}
+
+// ---- keys ----
+
+bool search_run::reload_keys(std::string& why)
+{
+    const int64_t now = wall::now_sec_coarse();
+    if (now == m_keys_checked)
+        return true;
+    m_keys_checked = now;
+    const std::string path(m_owner.get_keys_path());
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+    {
+        why = "the keys file " + path + " cannot be read";
+        return false;
+    }
+    if (st.st_mtim.tv_sec == m_keys_mtime)
+        return true;
+    std::string text;
+    if (!read_whole_file(path, text))
+    {
+        why = "the keys file " + path + " cannot be read";
+        return false;
+    }
+    std::vector<file_key> keys;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos)
+            nl = text.size();
+        std::string line = text.substr(at, nl - at);
+        at = nl + 1;
+        if (const size_t hash = line.find('#'); hash != std::string::npos)
+            line.resize(hash);
+        std::vector<std::string> words;
+        size_t w = 0;
+        while (w < line.size())
+        {
+            while (w < line.size() && (line[w] == ' ' || line[w] == '\t' || line[w] == '\r'))
+                ++w;
+            const size_t start = w;
+            while (w < line.size() && line[w] != ' ' && line[w] != '\t' && line[w] != '\r')
+                ++w;
+            if (w > start)
+                words.push_back(line.substr(start, w - start));
+        }
+        if (words.empty())
+            continue;
+        if (words.size() < 2 || words.size() > 3 || (words.size() == 3 && words[2] != "admin") || words[1].size() < 16)
+        {
+            why = "--keys requires lines of `name secret [admin]`, each secret at least 16 characters";
+            return false;
+        }
+        keys.push_back({words[0], words[1], words.size() == 3});
+    }
+    m_file_keys = std::move(keys);
+    m_keys_mtime = st.st_mtim.tv_sec;
+    return true;
+}
+
+std::string search_run::master_key() const
+{
+    for (const auto& k : m_file_keys)
+        if (k.admin)
+            return k.secret;
+    return {};
+}
+
+std::string search_run::key_of(const api_key& k) const
+{
+    const std::string mac = socketley::crypto::hmac_sha256(master_key(), k.uid);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    for (const unsigned char c : mac)
+    {
+        out += hex[c >> 4];
+        out += hex[c & 15];
+    }
+    return out;
+}
+
+void search_run::save_keys()
+{
+    std::string out = "[";
+    for (size_t i = 0; i < m_api_keys.size(); ++i)
+    {
+        const api_key& k = m_api_keys[i];
+        if (i)
+            out += ',';
+        out += "{\"uid\":" + jstr(k.uid) + ",\"name\":" + (k.has_name ? jstr(k.name) : "null") +
+               ",\"description\":" + (k.has_description ? jstr(k.description) : "null") + ",\"actions\":[";
+        for (size_t a = 0; a < k.actions.size(); ++a)
+            out += (a ? "," : "") + jstr(k.actions[a]);
+        out += "],\"indexes\":[";
+        for (size_t a = 0; a < k.indexes.size(); ++a)
+            out += (a ? "," : "") + jstr(k.indexes[a]);
+        out += "],\"expiresAt\":" + jstr(k.expires_at) + ",\"expiresS\":\"" + std::to_string(k.expires_s) +
+               "\",\"createdNs\":\"" + std::to_string(k.created_ns) + "\",\"updatedNs\":\"" +
+               std::to_string(k.updated_ns) + "\"}";
+    }
+    out += "]";
+    const std::string path = m_dir + "/keys.json";
+    m_lane.submit(0, [path, out] { replace_file(path, out, durability::data_and_dir); }, [] {});
+}
+
+void search_run::save_meta()
+{
+    std::string out = "{";
+    bool first = true;
+    for (const auto& [uid, ix] : m_indexes)
+    {
+        if (!first)
+            out += ',';
+        first = false;
+        out += jstr(uid) + ":{\"createdAt\":\"" + std::to_string(ix->created_ns) + "\",\"updatedAt\":\"" +
+               std::to_string(ix->updated_ns) + "\"}";
+    }
+    out += "}";
+    const std::string path = m_dir + "/indexes.json";
+    const bool sync = m_owner.get_fsync() != "never";
+    m_lane.submit(0, [path, out, sync] { replace_file(path, out, sync ? durability::data_and_dir : durability::none); },
+                  [] {});
+}
+
+// ---- who asks ----
+
+namespace
+{
+
+bool action_covers(const std::string& granted, const std::string& wanted)
+{
+    if (granted == "*" || granted == wanted)
+        return true;
+    if (granted == "*.get")
+        return wanted.size() > 4 && wanted.compare(wanted.size() - 4, 4, ".get") == 0 && wanted != "keys.get";
+    if (granted.size() > 2 && granted.compare(granted.size() - 2, 2, ".*") == 0)
+        return wanted.compare(0, granted.size() - 1, granted, 0, granted.size() - 1) == 0;
+    return false;
+}
+
+bool index_pattern_covers(const std::string& p, const std::string& uid)
+{
+    if (p == "*")
+        return true;
+    if (!p.empty() && p.back() == '*')
+        return uid.compare(0, p.size() - 1, p, 0, p.size() - 1) == 0;
+    return p == uid;
+}
+
+}   // namespace
+
+std::optional<api_error> search_run::authenticate(const request& r, const std::string& action, who& w)
+{
+    w = who{};
+    const bool keys_route = action.rfind("keys.", 0) == 0;
+    if (m_owner.get_anonymous() || (m_file_keys.empty() && m_owner.get_keys_path().empty()))
+    {
+        if (keys_route)
+            return api_fail("missing_master_key", "Meilisearch is running without a master key. To access this API "
+                                                  "endpoint, you must have set a master key at launch.");
+        w.master = true;
+        return std::nullopt;
+    }
+    std::string why;
+    if (!reload_keys(why))
+        LOG_WARN(("search " + std::string(m_owner.get_name()) + ": " + why).c_str());
+    if (r.authorization.rfind("Bearer", 0) != 0)
+        return api_fail("missing_authorization_header",
+                        "The Authorization header is missing. It must use the bearer authorization method.");
+    std::string_view token = std::string_view(r.authorization).substr(6);
+    if (!token.empty() && token.front() == ' ')
+        token.remove_prefix(1);
+    const api_error invalid = api_fail("invalid_api_key", "The provided API key is invalid.");
+    if (token.empty())
+        return invalid;
+    for (const auto& k : m_file_keys)
+        if (socketley::crypto::secure_equal(k.secret, token))
+        {
+            if (k.admin)
+            {
+                w.master = true;
+                return std::nullopt;
+            }
+            // A key of --keys that is not admin searches every index and reads its own.
+            w.search_only = true;
+            if (action != "search" && action != "version" && action != "indexes.get" && action != "settings.get" &&
+                action != "documents.get" && action != "stats.get")
+                return invalid;
+            return std::nullopt;
+        }
+    if (master_key().empty())
+        return invalid;
+    const int64_t now_s = wall::now_sec();
+    for (const auto& k : m_api_keys)
+        if (socketley::crypto::secure_equal(key_of(k), token))
+        {
+            if (k.expires_s && now_s >= k.expires_s)
+                return invalid;
+            bool allowed = false;
+            for (const auto& a : k.actions)
+                allowed = allowed || action_covers(a, action);
+            if (!allowed)
+                return invalid;
+            w.key = &k;
+            return std::nullopt;
+        }
+    if (action == "search" && std::count(token.begin(), token.end(), '.') == 2)
+        return tenant_token(token, w);
+    return invalid;
+}
+
+std::optional<api_error> search_run::tenant_token(std::string_view token, who& w)
+{
+    const auto fail = [](std::string why) {
+        return api_fail("invalid_api_key", "Could not decode tenant token, " + why + ".");
+    };
+    const size_t d1 = token.find('.'), d2 = token.find('.', d1 + 1);
+    std::string head_text, body_text, sig;
+    if (!socketley::base64url::decode(token.substr(0, d1), head_text) ||
+        !socketley::base64url::decode(token.substr(d1 + 1, d2 - d1 - 1), body_text) ||
+        !socketley::base64url::decode(token.substr(d2 + 1), sig))
+        return fail("JSON error: expected value at line 1 column 1");
+    jvalue head, body;
+    if (!json::json_reader(head_text, json::json_policy{8, true, false, true}).document(head) ||
+        !json::json_reader(body_text, json::json_policy{16, true, false, true}).document(body))
+        return fail("JSON error: expected value at line 1 column 1");
+    const jvalue* alg = value_at(head, "alg");
+    if (!alg || alg->k != jvalue::kind::string)
+        return fail("JSON error: missing field `alg`");
+    const EVP_MD* md = alg->s == "HS256" ? EVP_sha256() : alg->s == "HS384" ? EVP_sha384() : alg->s == "HS512" ? EVP_sha512() : nullptr;
+    if (!md)
+        return fail("InvalidAlgorithm");
+    const jvalue* uid = value_at(body, "apiKeyUid");
+    if (!uid)
+        return fail("JSON error: missing field `apiKeyUid`");
+    const jvalue* rules = value_at(body, "searchRules");
+    if (!rules)
+        return fail("JSON error: missing field `searchRules`");
+    if (value_at(body, "aud"))
+        return fail("InvalidAudience");
+    const api_key* parent = nullptr;
+    for (const auto& k : m_api_keys)
+        if (uid->k == jvalue::kind::string && k.uid == uid->s)
+            parent = &k;
+    if (!parent || master_key().empty())
+        return api_fail("invalid_api_key", "The provided API key is invalid.");
+    const std::string mac = socketley::crypto::hmac(md, key_of(*parent), token.substr(0, d2));
+    if (!socketley::crypto::secure_equal(mac, sig))
+        return fail("InvalidSignature");
+    if (const jvalue* exp = value_at(body, "exp"); exp && exp->k != jvalue::kind::null)
+    {
+        int64_t e = 0;
+        if (exp->k != jvalue::kind::number || std::from_chars(exp->s.data(), exp->s.data() + exp->s.size(), e).ec != std::errc{})
+            return fail("JSON error: invalid type: expected i64");
+        const int64_t now = wall::now_sec();
+        if (now > e)
+            return api_fail("invalid_api_key", "Tenant token expired. Was valid up to `" + std::to_string(e) +
+                                                   "` and we're now `" + std::to_string(now) + "`.");
+    }
+    if (parent->expires_s && wall::now_sec() >= parent->expires_s)
+        return api_fail("invalid_api_key", "The provided API key is invalid.");
+    bool search = false;
+    for (const auto& a : parent->actions)
+        search = search || action_covers(a, "search");
+    if (!search)
+        return api_fail("invalid_api_key", "The provided API key is invalid.");
+    w.key = parent;
+    w.tenant = true;
+    if (rules->k == jvalue::kind::array)
+    {
+        for (const auto& r : rules->items)
+            if (r.k == jvalue::kind::string)
+                w.rules.push_back({r.s, std::string()});
+    }
+    else if (rules->k == jvalue::kind::object)
+    {
+        for (const auto& [pattern, rule] : rules->members)
+        {
+            std::string filter;
+            if (const jvalue* f = rule.k == jvalue::kind::object ? value_at(rule, "filter") : nullptr)
+                write_json(filter, *f);
+            w.rules.push_back({pattern, filter});
+        }
+    }
+    else
+        return fail("JSON error: data did not match any variant of untagged enum SearchRules");
+    return std::nullopt;
+}
+
+std::optional<api_error> search_run::may_index(const who& w, const std::string& uid, bool search)
+{
+    (void)search;
+    if (w.master || w.search_only || !w.key)
+        return std::nullopt;
+    if (w.tenant)
+    {
+        bool in_rules = false;
+        for (const auto& [p, f] : w.rules)
+            in_rules = in_rules || index_pattern_covers(p, uid);
+        if (!in_rules)
+        {
+            std::vector<std::string> names;
+            for (const auto& [p, f] : w.rules)
+                names.push_back(p);
+            std::sort(names.begin(), names.end());
+            std::string list;
+            for (size_t i = 0; i < names.size(); ++i)
+                list += (i ? ", " : "") + jstr(names[i]);
+            return api_fail("invalid_api_key", "The provided tenant token cannot acces the index `" + uid +
+                                                   "`, allowed indexes are [" + list + "].");
+        }
+    }
+    for (const auto& p : w.key->indexes)
+        if (index_pattern_covers(p, uid))
+            return std::nullopt;
+    if (w.tenant)
+        return api_fail("invalid_api_key", "The API key used to generate this tenant token cannot acces the index `" + uid + "`.");
+    std::vector<std::string> names = w.key->indexes;
+    std::sort(names.begin(), names.end());
+    std::string list;
+    for (size_t i = 0; i < names.size(); ++i)
+        list += (i ? ", " : "") + jstr(names[i]);
+    return api_fail("invalid_api_key", "The API key cannot acces the index `" + uid + "`, authorized indexes are [" + list + "].");
+}
+
+// ---- HTTP ----
+
+void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, bool cors)
+{
+    if (r.status >= 400)
+        ++m_owner.m_stat_refused;
+    std::string& o = c->out;
+    o += "HTTP/1.1 " + std::to_string(r.status) + " " + socketley::http::status_text(r.status) + "\r\n";
+    if (!r.body.empty() && r.extra.find("Content-Type:") == std::string::npos)
+        o += "Content-Type: application/json\r\n";
+    o += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
+    o += "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n";
+    if (cors)
+        o += "Access-Control-Allow-Origin: *\r\n";
+    o += r.extra;
+    if (!c->keep_alive)
+        o += "Connection: close\r\n";
+    o += "\r\n";
+    o += r.body;
+}
+
+void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
+{
+    while (socketley::http::conn_server::takes_more(*c))
+    {
+        socketley::http::request_view v;
+        int refusal = 400;
+        request r;
+        bool meta = false;
+        bool acrm = false;
+        const int got = socketley::http::take_request(c->in, max_head, m_owner.get_max_packet(), v, refusal,
+                                                      [&](std::string_view f, std::string_view value) {
+            if (header_name_equals(f, "authorization", 13))
+                r.authorization.assign(value);
+            else if (header_name_equals(f, "content-type", 12))
+                r.content_type.assign(value);
+            else if (header_name_equals(f, "origin", 6))
+                r.origin.assign(value);
+            else if (header_name_equals(f, "meili-include-metadata", 22))
+                meta = value == "true";
+            else if (header_name_equals(f, "access-control-request-method", 29))
+                acrm = true;
+            else if (header_name_equals(f, "access-control-request-headers", 30))
+                r.acrh.assign(value);
+        });
+        if (got == 0)
+            break;
+        if (got < 0)
+        {
+            c->keep_alive = false;
+            response bad;
+            bad.status = refusal;
+            if (refusal == 413)
+                bad.body = api_fail("payload_too_large",
+                                    "The provided payload reached the size limit. The maximum accepted payload size is " +
+                                        std::to_string(m_owner.get_max_packet() / 1000000) + " MB.")
+                               .json();
+            answer(c, bad, true);
+            break;
+        }
+        r.method = std::string(v.method);
+        r.path = std::string(v.path);
+        r.query = std::string(v.query);
+        r.body = c->in.substr(v.head_len, v.body_len);
+        r.include_metadata = meta;
+        c->in.erase(0, v.head_len + v.body_len);
+        c->keep_alive = !v.close;
+        // A browser's preflight is answered before any key is asked for.
+        if (r.method == "OPTIONS" && acrm)
+        {
+            response p;
+            p.extra = "Access-Control-Allow-Methods: PUT, HEAD, PATCH, TRACE, CONNECT, DELETE, OPTIONS, POST, GET\r\n"
+                      "Access-Control-Max-Age: 86400\r\n";
+            if (!r.acrh.empty())
+                p.extra += "Access-Control-Allow-Headers: " + r.acrh + "\r\n";
+            answer(c, p, true);
+            continue;
+        }
+        size_t at = 0;
+        while (at < r.path.size())
+        {
+            while (at < r.path.size() && r.path[at] == '/')
+                ++at;
+            const size_t end = r.path.find('/', at);
+            if (at < r.path.size())
+                r.parts.push_back(url_decode(r.path.substr(at, end == std::string::npos ? std::string::npos : end - at)));
+            at = end == std::string::npos ? r.path.size() : end;
+        }
+        const response out = route(r);
+        answer(c, out, !r.origin.empty());
+    }
+}
+
+// ---- tasks: the log ----
+
+void search_run::persist_task(const task& t)
+{
+    std::string line = "{\"task\":" + task_json(t) + ",\"enq\":\"" + std::to_string(t.enqueued_ns) + "\",\"sta\":\"" +
+                       std::to_string(t.started_ns) + "\",\"fin\":\"" + std::to_string(t.finished_ns) + "\"";
+    if (t.status == "enqueued")
+    {
+        line += ",\"work\":{\"body\":" + jstr(t.body) + ",\"pk\":" + (t.primary_key ? jstr(*t.primary_key) : "null") +
+                ",\"received\":" + std::to_string(t.received) + "}";
+    }
+    line += "}\n";
+    ++m_log_lines;
+    const int fd = m_log_fd;
+    const bool sync = m_owner.get_fsync() == "always";
+    m_lane.submit(0, [fd, line, sync] {
+        if (fd >= 0 && socketley::write_all(fd, line.data(), line.size()) && sync)
+            ::fdatasync(fd);
+    }, [] {});
+}
+
+void search_run::load_tasks()
+{
+    std::string text;
+    if (!read_whole_file(m_dir + "/tasks.log", text))
+        return;
+    std::map<uint64_t, std::unique_ptr<task>> by;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos)
+            break;   // a line torn by a crash is no record
+        jvalue rec;
+        if (json::json_reader(std::string_view(text).substr(at, nl - at), json::json_policy{64, true, false, false})
+                .document(rec))
+        {
+            if (const jvalue* gone = value_at(rec, "deleted"))
+            {
+                uint64_t u = 0;
+                std::from_chars(gone->s.data(), gone->s.data() + gone->s.size(), u);
+                by.erase(u);
+            }
+            else if (const jvalue* tj = value_at(rec, "task"))
+            {
+                auto t = std::make_unique<task>();
+                const auto s = [&](const char* n) {
+                    const jvalue* v = value_at(*tj, n);
+                    return v && v->k == jvalue::kind::string ? v->s : std::string();
+                };
+                const auto u = [&](const char* n) -> std::optional<uint64_t> {
+                    const jvalue* v = value_at(*tj, n);
+                    uint64_t x = 0;
+                    if (!v || v->k != jvalue::kind::number)
+                        return std::nullopt;
+                    std::from_chars(v->s.data(), v->s.data() + v->s.size(), x);
+                    return x;
+                };
+                t->uid = u("uid").value_or(0);
+                t->batch = u("batchUid");
+                t->index_uid = s("indexUid");
+                t->status = s("status");
+                t->type = s("type");
+                t->canceled_by = u("canceledBy");
+                if (const jvalue* d = value_at(*tj, "details"))
+                    write_json(t->details, *d);
+                if (const jvalue* e = value_at(*tj, "error"); e && e->k == jvalue::kind::object)
+                    write_json(t->error, *e);
+                if (const jvalue* m = value_at(*tj, "customMetadata"))
+                {
+                    t->custom_metadata = m->s;
+                    t->has_metadata = true;
+                }
+                const auto ns = [&](const char* n) {
+                    int64_t v = 0;
+                    if (const jvalue* x = value_at(rec, n))
+                        std::from_chars(x->s.data(), x->s.data() + x->s.size(), v);
+                    return v;
+                };
+                t->enqueued_ns = ns("enq");
+                t->started_ns = ns("sta");
+                t->finished_ns = ns("fin");
+                if (const jvalue* w = value_at(rec, "work"))
+                {
+                    if (const jvalue* b = value_at(*w, "body"))
+                        t->body = b->s;
+                    if (const jvalue* p = value_at(*w, "pk"); p && p->k == jvalue::kind::string)
+                        t->primary_key = p->s;
+                    if (const jvalue* r = value_at(*w, "received"))
+                        std::from_chars(r->s.data(), r->s.data() + r->s.size(), t->received);
+                }
+                else if (const auto it = by.find(t->uid); it != by.end())
+                {
+                    t->body = std::move(it->second->body);
+                    t->primary_key = it->second->primary_key;
+                    t->received = it->second->received;
+                }
+                m_next_task = std::max(m_next_task, t->uid + 1);
+                if (t->batch)
+                    m_next_batch = std::max(m_next_batch, *t->batch + 1);
+                by[t->uid] = std::move(t);
+            }
+        }
+        at = nl + 1;
+        ++m_log_lines;
+    }
+    for (auto& [uid, t] : by)
+    {
+        // A task the last run did not finish is done again from its start.
+        if (t->status == "processing")
+        {
+            t->status = "enqueued";
+            t->batch.reset();
+            t->started_ns = 0;
+        }
+        m_task_by_uid[uid] = t.get();
+        m_tasks.push_back(std::move(t));
+    }
+}
+
+}   // namespace socketley::search

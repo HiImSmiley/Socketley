@@ -19,6 +19,7 @@
 #include "../../runtime/mcp/mcp_instance.h"
 #include "../../runtime/web/web_instance.h"
 #include "../../runtime/stream/stream_instance.h"
+#include "../../runtime/search/search_instance.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 
@@ -308,6 +309,27 @@ void apply_web_config(web_instance& wb, const runtime_config& cfg, bool by_prese
         wb.set_backend(cfg.backends.empty() ? std::string() : cfg.backends.front());
     if (asked("fastcgi_root", !cfg.fcgi_remote_root.empty()))
         wb.set_fastcgi_root(cfg.fcgi_remote_root);
+}
+
+void apply_search_config(search_instance& se, const runtime_config& cfg, bool by_presence)
+{
+    auto asked = [&](std::string_view key, bool nondefault) {
+        return by_presence ? cfg.has(key) : nondefault;
+    };
+    if (asked("keys", !cfg.search_keys.empty()))
+        se.set_keys_path(cfg.search_keys);
+    if (asked("anonymous", cfg.search_anonymous))
+        se.set_anonymous(cfg.search_anonymous);
+    if (asked("origins", !cfg.search_origins.empty()))
+        se.set_origins(cfg.search_origins);
+    if (asked("dir", !cfg.search_dir.empty()))
+        se.set_dir(cfg.search_dir);
+    if (asked("fsync", cfg.search_fsync != "always"))
+        se.set_fsync(cfg.search_fsync.empty() ? std::string("always") : cfg.search_fsync);
+    if (asked("max_packet", cfg.search_max_packet != 100ull * 1024 * 1024))
+        se.set_max_packet(cfg.search_max_packet);
+    if (asked("query_timeout", cfg.search_query_timeout_ms != 5000))
+        se.set_query_timeout_ms(cfg.search_query_timeout_ms);
 }
 
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence)
@@ -797,6 +819,9 @@ bool apply_typed_config(runtime_instance& rt, const runtime_config& cfg, bool by
             break;
         case runtime_web:
             apply_web_config(static_cast<web_instance&>(rt), cfg, by_presence);
+            break;
+        case runtime_search:
+            apply_search_config(static_cast<search_instance&>(rt), cfg, by_presence);
             break;
         case runtime_stream:
             apply_stream_config(static_cast<stream_instance&>(rt), cfg, by_presence);

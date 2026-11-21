@@ -1,0 +1,698 @@
+#include "search_run.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <set>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "search_instance.h"
+#include "search_json.h"
+#include "../../shared/loop/blocking_write.h"
+#include "../../shared/persist/replaced_file.h"
+
+namespace socketley::search
+{
+
+bool task_documents(const task& t, std::vector<jvalue>& docs, bool& update, bool& skip, api_error& err);
+
+
+api_index* search_run::make_index(const std::string& uid, std::optional<std::string> pk, std::string& why)
+{
+    index::options o;
+    o.dir = index_dir(uid);
+    o.sync = m_owner.get_fsync() != "never";
+    auto ix = index::create(o, pk, why);
+    if (!ix)
+        return nullptr;
+    auto a = std::make_unique<api_index>();
+    a->uid = uid;
+    a->ix = std::move(ix);
+    a->created_ns = a->updated_ns = now_ns();
+    std::string text;
+    write_json(text, default_settings());
+    a->settings_json = text;
+    api_index* out = a.get();
+    m_indexes[uid] = std::move(a);
+    return out;
+}
+
+void search_run::finish(task& t, std::string details, std::string error)
+{
+    t.finished_ns = now_ns();
+    if (!t.started_ns)
+        t.started_ns = t.finished_ns;
+    t.status = error.empty() ? "succeeded" : "failed";
+    if (!details.empty())
+        t.details = std::move(details);
+    t.error = std::move(error);
+    if (!t.error.empty())
+        ++m_owner.m_stat_tasks_failed;
+    t.ops.clear();
+    // A document task keeps what it was sent, which the task documents route reads; the others drop their bodies.
+    if (t.type != "documentAdditionOrUpdate")
+    {
+        t.body.clear();
+        t.body.shrink_to_fit();
+    }
+    m_last_update_ns = t.finished_ns;
+    if (api_index* ix = t.index_uid.empty() ? nullptr : find_index(t.index_uid))
+        ix->updated_ns = t.finished_ns;
+    persist_task(t);
+}
+
+void search_run::finish_batch(std::vector<task*>& batch)
+{
+    if (batch.empty())
+        return;
+    batch_record& b = m_batches[*batch.front()->batch];
+    b.finished_ns = now_ns();
+    std::string merged = "{";
+    for (task* t : batch)
+        if (t->details.size() > 2)
+            merged += std::string(merged.size() > 1 ? "," : "") + t->details.substr(1, t->details.size() - 2);
+    b.details = merged + "}";
+    if (m_batches.size() > 10000)
+        m_batches.erase(m_batches.begin());
+    save_meta();
+}
+
+void search_run::schedule()
+{
+    if (m_busy || m_stopped)
+        return;
+    // Cancelations and deletions of tasks go before the rest.
+    for (auto& tp : m_tasks)
+    {
+        task& t = *tp;
+        if (t.status != "enqueued" || (t.type != "taskCancelation" && t.type != "taskDeletion"))
+            continue;
+        t.batch = m_next_batch++;
+        t.started_ns = now_ns();
+        m_batches[*t.batch] = batch_record{*t.batch, {t.uid}, t.started_ns, 0, {}};
+        const jvalue q = query_object(t.body);
+        std::set<std::string> statuses, types, indexes;
+        std::set<uint64_t> uids;
+        for (const auto& [name, v] : q.members)
+        {
+            size_t at = 0;
+            while (at <= v.s.size())
+            {
+                const size_t c = v.s.find(',', at);
+                const std::string x = v.s.substr(at, c == std::string::npos ? std::string::npos : c - at);
+                if (name == "statuses" && x != "*")
+                    statuses.insert(x);
+                if (name == "types" && x != "*")
+                    types.insert(x);
+                if (name == "indexUids" && x != "*")
+                    indexes.insert(x);
+                if (name == "uids")
+                {
+                    uint64_t u = 0;
+                    std::from_chars(x.data(), x.data() + x.size(), u);
+                    uids.insert(u);
+                }
+                if (c == std::string::npos)
+                    break;
+                at = c + 1;
+            }
+        }
+        const auto matches = [&](const task& o) {
+            return o.uid != t.uid && (statuses.empty() || statuses.count(o.status)) && (types.empty() || types.count(o.type)) &&
+                   (indexes.empty() || indexes.count(o.index_uid)) && (uids.empty() || uids.count(o.uid));
+        };
+        uint64_t done = 0;
+        const bool del = t.type == "taskDeletion";
+        if (del)
+        {
+            std::vector<uint64_t> gone;
+            for (const auto& o : m_tasks)
+                if (matches(*o) && o->status != "enqueued" && o->status != "processing")
+                    gone.push_back(o->uid);
+            for (const uint64_t u : gone)
+            {
+                m_task_by_uid.erase(u);
+                const int fd = m_log_fd;
+                const std::string line = "{\"deleted\":\"" + std::to_string(u) + "\"}\n";
+                m_lane.submit(0, [fd, line] {
+                    if (fd >= 0 && socketley::write_all(fd, line.data(), line.size())) {}
+                }, [] {});
+            }
+            m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(),
+                                         [&](const std::unique_ptr<task>& o) { return !m_task_by_uid.count(o->uid); }),
+                          m_tasks.end());
+            done = gone.size();
+            // A batch whose tasks are all deleted goes with them, as Meilisearch's does.
+            for (auto it = m_batches.begin(); it != m_batches.end();)
+            {
+                bool any = it->first == *t.batch;
+                for (const uint64_t u : it->second.tasks)
+                    any = any || m_task_by_uid.count(u);
+                it = any ? std::next(it) : m_batches.erase(it);
+            }
+        }
+        else
+            for (auto& o : m_tasks)
+                if (matches(*o) && o->status == "enqueued")
+                {
+                    o->status = "canceled";
+                    o->canceled_by = t.uid;
+                    o->batch = t.batch;
+                    o->started_ns = t.started_ns;
+                    o->finished_ns = now_ns();
+                    o->ops.clear();
+                    o->body.clear();
+                    persist_task(*o);
+                    ++done;
+                }
+        // The details as enqueued, the count of what was done put in.
+        std::string d = t.details;
+        const std::string slot = del ? "\"deletedTasks\":null" : "\"canceledTasks\":null";
+        if (const size_t at = d.find(slot); at != std::string::npos)
+            d.replace(at, slot.size(), std::string(del ? "\"deletedTasks\":" : "\"canceledTasks\":") + std::to_string(done));
+        std::vector<task*> one{&t};
+        finish(t, d, {});
+        finish_batch(one);
+        // The vector may have been changed under `t`'s iterator: start over.
+        schedule();
+        return;
+    }
+    task* head = nullptr;
+    for (auto& tp : m_tasks)
+        if (tp->status == "enqueued")
+        {
+            head = tp.get();
+            break;
+        }
+    if (!head)
+        return;
+    std::vector<task*> batch{head};
+    if (head->type == "documentAdditionOrUpdate")
+    {
+        // The next document additions of the same index join it, up to 1,000 tasks or 100 MB.
+        size_t bytes = head->body.size();
+        bool after = false;
+        for (auto& tp : m_tasks)
+        {
+            if (tp.get() == head)
+            {
+                after = true;
+                continue;
+            }
+            if (!after || tp->status != "enqueued")
+                continue;
+            if (tp->index_uid != head->index_uid)
+                continue;
+            if (tp->type != "documentAdditionOrUpdate" || batch.size() >= 1000 || bytes + tp->body.size() > (100u << 20))
+                break;
+            batch.push_back(tp.get());
+            bytes += tp->body.size();
+        }
+    }
+    const uint64_t buid = m_next_batch++;
+    batch_record rec;
+    rec.uid = buid;
+    rec.started_ns = now_ns();
+    for (task* t : batch)
+    {
+        t->status = "processing";
+        t->batch = buid;
+        t->started_ns = rec.started_ns;
+        rec.tasks.push_back(t->uid);
+    }
+    m_batches[buid] = rec;
+    run_batch(std::move(batch));
+}
+
+void search_run::run_batch(std::vector<task*> batch)
+{
+    m_busy = true;
+    task& head = *batch.front();
+    const auto done_all = [this](std::vector<task*>& b) {
+        finish_batch(b);
+        m_busy = false;
+        schedule();
+    };
+    const auto fail_all = [this, done_all](std::vector<task*> b, const api_error& e) {
+        for (task* t : b)
+        {
+            std::string d = t->details;
+            for (const char* slot : {"\"indexedDocuments\":null", "\"deletedDocuments\":null"})
+                if (const size_t at = d.find(slot); at != std::string::npos)
+                    d.replace(at, std::strlen(slot), std::string(slot).substr(0, std::strlen(slot) - 4) + "0");
+            finish(*t, d, e.json());
+        }
+        done_all(b);
+    };
+    const std::string uid = head.index_uid;
+
+    if (head.type == "dumpCreation" || head.type == "snapshotCreation")
+    {
+        // A dump: each index's documents, settings and metadata, as the layout inside Meilisearch's v6 archive.
+        const std::string dump_uid = [&] {
+            char b[96];
+            const time_t s = static_cast<time_t>(now_ns() / 1000000000);
+            struct tm t{};
+            gmtime_r(&s, &t);
+            std::snprintf(b, sizeof b, "%04d%02d%02d-%02d%02d%02d%03d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                          t.tm_hour, t.tm_min, t.tm_sec, static_cast<int>((now_ns() / 1000000) % 1000));
+            return std::string(b);
+        }();
+        struct part
+        {
+            std::string uid, settings, docs, meta;
+        };
+        std::vector<part> parts;
+        for (const auto& [name, ix] : m_indexes)
+        {
+            part p;
+            p.uid = name;
+            p.settings = ix->settings_json;
+            const auto v = ix->ix->current();
+            v->live.each([&](uint32_t o) {
+                p.docs.append(v->doc(o));
+                p.docs += '\n';
+                return true;
+            });
+            p.meta = "{\"uid\":" + jstr(name) + ",\"primaryKey\":" + (v->primary_key ? jstr(*v->primary_key) : "null") +
+                     ",\"createdAt\":\"" + rfc3339(ix->created_ns) + "\",\"updatedAt\":\"" + rfc3339(ix->updated_ns) + "\"}";
+            parts.push_back(std::move(p));
+        }
+        const std::string dir = m_dir + (head.type == "dumpCreation" ? "/dumps/" + dump_uid : "/snapshots/" + dump_uid);
+        auto b = std::make_shared<std::vector<task*>>(batch);
+        m_lane.submit(0, [dir, parts] {
+            for (const std::string& d : {dir.substr(0, dir.rfind('/')), dir, dir + "/indexes"})
+                ::mkdir(d.c_str(), 0700);
+            replace_file(dir + "/metadata.json", "{\"dumpVersion\":\"V6\",\"dbVersion\":\"1.56.2\"}", durability::data);
+            for (const auto& p : parts)
+            {
+                const std::string at = dir + "/indexes/" + p.uid;
+                ::mkdir(at.c_str(), 0700);
+                replace_file(at + "/settings.json", p.settings, durability::data);
+                replace_file(at + "/documents.jsonl", p.docs, durability::data);
+                replace_file(at + "/metadata.json", p.meta, durability::data);
+            }
+        }, [this, b, dump_uid, done_all]() mutable {
+            for (task* t : *b)
+                finish(*t, t->type == "dumpCreation" ? "{\"dumpUid\":" + jstr(dump_uid) + "}" : "", {});
+            done_all(*b);
+        });
+        return;
+    }
+
+    if (head.type == "indexSwap")
+    {
+        bool good = false;
+        jvalue swaps;
+        good = json::json_reader(head.body, json::json_policy{8, false, false, true}).document(swaps);
+        for (const auto& s : swaps.items)
+        {
+            const jvalue* names = value_at(s, "indexes");
+            const jvalue* rename = value_at(s, "rename");
+            if (!good || !names || names->items.size() != 2)
+                continue;
+            const std::string a = names->items[0].s, b2 = names->items[1].s;
+            const bool ren = rename && rename->b;
+            if (!find_index(a) || (!ren && !find_index(b2)))
+            {
+                fail_all(batch, api_fail("index_not_found", "Index `" + (find_index(a) ? b2 : a) + "` not found."));
+                return;
+            }
+        }
+        // Each pair: the directories exchanged (or one renamed), both indexes opened again where they now are.
+        std::vector<std::pair<std::string, std::pair<std::string, bool>>> todo;
+        for (const auto& s : swaps.items)
+        {
+            const jvalue* names = value_at(s, "indexes");
+            const jvalue* rename = value_at(s, "rename");
+            todo.push_back({names->items[0].s, {names->items[1].s, rename && rename->b}});
+        }
+        for (const auto& [a, rest] : todo)
+        {
+            m_indexes.erase(a);
+            m_indexes.erase(rest.first);
+        }
+        const std::string base = m_dir + "/indexes/";
+        auto b = std::make_shared<std::vector<task*>>(batch);
+        m_lane.submit(0, [base, todo] {
+            for (const auto& [a, rest] : todo)
+            {
+                if (rest.second)
+                    ::rename((base + a).c_str(), (base + rest.first).c_str());
+                else
+                {
+                    ::rename((base + a).c_str(), (base + a + ".swap").c_str());
+                    ::rename((base + rest.first).c_str(), (base + a).c_str());
+                    ::rename((base + a + ".swap").c_str(), (base + rest.first).c_str());
+                }
+            }
+        }, [this, b, todo, done_all]() mutable {
+            for (const auto& [a, rest] : todo)
+                for (const std::string& n : {a, rest.first})
+                {
+                    index::options o;
+                    o.dir = index_dir(n);
+                    o.sync = m_owner.get_fsync() != "never";
+                    std::string why;
+                    if (auto ix = index::open(o, why))
+                    {
+                        auto entry = std::make_unique<api_index>();
+                        entry->uid = n;
+                        entry->ix = std::move(ix);
+                        entry->created_ns = entry->updated_ns = now_ns();
+                        jvalue s = default_settings();
+                        jvalue parsed;
+                        if (!entry->ix->current()->settings_text.empty() &&
+                            json::json_reader(entry->ix->current()->settings_text).document(parsed))
+                            s = parsed;
+                        write_json(entry->settings_json, s);
+                        entry->ix->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                        m_indexes[n] = std::move(entry);
+                    }
+                }
+            for (task* t : *b)
+                finish(*t, {}, {});
+            done_all(*b);
+        });
+        return;
+    }
+
+    api_index* ix = find_index(uid);
+    if (head.type == "indexCreation")
+    {
+        if (ix)
+        {
+            fail_all(batch, api_fail("index_already_exists", "Index `" + uid + "` already exists."));
+            return;
+        }
+        std::string why;
+        if (!make_index(uid, head.primary_key, why))
+        {
+            fail_all(batch, api_fail("index_creation_failed", why));
+            return;
+        }
+        finish(head, {}, {});
+        done_all(batch);
+        return;
+    }
+    if (head.type == "indexDeletion")
+    {
+        if (!ix)
+        {
+            fail_all(batch, api_fail("index_not_found", "Index `" + uid + "` not found."));
+            return;
+        }
+        const uint64_t n = ix->ix->current()->size();
+        m_indexes.erase(uid);
+        const std::string dir = index_dir(uid);
+        auto b = std::make_shared<std::vector<task*>>(batch);
+        m_lane.submit(0, [dir] { remove_tree(dir); }, [this, b, n, done_all]() mutable {
+            for (task* t : *b)
+                finish(*t, "{\"deletedDocuments\":" + std::to_string(n) + "}", {});
+            done_all(*b);
+        });
+        return;
+    }
+    // Every other task writes to an index, made first where a document or setting names one not there.
+    if (!ix && head.type != "indexUpdate" && !(head.type == "documentDeletion"))
+    {
+        std::string why;
+        ix = make_index(uid, std::nullopt, why);
+        if (!ix)
+        {
+            fail_all(batch, api_fail("index_creation_failed", why));
+            return;
+        }
+    }
+    if (!ix)
+    {
+        fail_all(batch, api_fail("index_not_found", "Index `" + uid + "` not found."));
+        return;
+    }
+    if (head.type == "indexCompaction")
+    {
+        // Segments are merged as they pile up, so a compaction has nothing left to merge.
+        const std::string size = std::to_string(ix->ix->current()->memory()) + " B";
+        finish(head, "{\"preCompactionSize\":" + jstr(size) + ",\"postCompactionSize\":" + jstr(size) + "}", {});
+        done_all(batch);
+        return;
+    }
+    if (head.type == "settingsUpdate" && head.body.rfind("foreignKeys\n", 0) == 0)
+    {
+        ix->foreign_keys = head.body.substr(12);
+        finish(head, {}, {});
+        done_all(batch);
+        return;
+    }
+    std::vector<write_op> ops;
+    std::optional<std::string> pk_hint;
+    std::shared_ptr<const index_settings> settings;
+    std::optional<std::string> settings_text;
+    jvalue new_settings;
+    std::string rename_to;
+    uint64_t indexed = 0;
+    if (head.type == "documentAdditionOrUpdate")
+    {
+        for (task* t : batch)
+        {
+            std::vector<jvalue> docs;
+            bool update = false, skip = false;
+            api_error err;
+            if (!task_documents(*t, docs, update, skip, err))
+            {
+                fail_all({t}, err);
+                return;
+            }
+            if (t->primary_key)
+            {
+                if (pk_hint && *pk_hint != *t->primary_key)
+                    break;
+                pk_hint = t->primary_key;
+            }
+            for (auto& d : docs)
+            {
+                write_op op;
+                op.k = update ? write_op::kind::update : write_op::kind::replace;
+                op.only_existing = skip;
+                op.doc = std::move(d);
+                ops.push_back(std::move(op));
+                ++indexed;
+            }
+        }
+    }
+    else if (head.type == "documentDeletion")
+    {
+        const std::string kind = head.body.substr(0, head.body.find('\n'));
+        const std::string rest = head.body.substr(head.body.find('\n') + 1);
+        if (kind == "ids")
+        {
+            jvalue ids;
+            json::json_reader(rest, json::json_policy{4, false, false, true}).document(ids);
+            for (const auto& id : ids.items)
+            {
+                write_op op;
+                op.k = write_op::kind::remove;
+                op.key = id.s;
+                ops.push_back(std::move(op));
+            }
+        }
+        else if (kind == "clear")
+        {
+            write_op op;
+            op.k = write_op::kind::clear;
+            ops.push_back(std::move(op));
+        }
+        else
+        {
+            jvalue f;
+            json::json_reader(rest, json::json_policy{32, false, false, true}).document(f);
+            std::vector<filter_node> fs;
+            api_error err;
+            if (!read_filter(f, fs, err, "invalid_document_filter"))
+            {
+                fail_all(batch, err);
+                return;
+            }
+            const auto& s = *ix->ix->current()->settings;
+            for (const auto& node : fs)
+            {
+                std::vector<const filter_node*> leaves;
+                filter_fields(node, leaves);
+                for (const filter_node* l : leaves)
+                {
+                    bool fine = false;
+                    for (const auto& r : s.filterable)
+                        fine = fine || pattern_matches(r.pattern, l->field);
+                    if (!fine)
+                    {
+                        std::string list;
+                        for (const auto& r : s.filterable)
+                            list += (list.empty() ? "`" : ", `") + r.pattern + "`";
+                        fail_all(batch, api_fail("invalid_document_filter",
+                                                 "Index `" + uid + "`: Attribute `" + l->field + "` is not filterable. " +
+                                                     (list.empty() ? std::string("This index does not have configured filterable attributes.")
+                                                                   : "Available filterable attribute patterns are: " + list + ".")));
+                        return;
+                    }
+                }
+                write_op op;
+                op.k = write_op::kind::remove_filter;
+                op.filter = node;
+                ops.push_back(std::move(op));
+            }
+        }
+    }
+    else if (head.type == "settingsUpdate")
+    {
+        const std::string key = head.body.substr(0, head.body.find('\n'));
+        jvalue patch;
+        json::json_reader(std::string_view(head.body).substr(key.size() + 1), json::json_policy{64, false, false, true})
+            .document(patch);
+        json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(new_settings);
+        api_error err;
+        if (!merge_settings(new_settings, patch, key, err))
+        {
+            fail_all(batch, err);
+            return;
+        }
+        std::string text;
+        write_json(text, new_settings);
+        settings = std::make_shared<index_settings>(typed_settings(new_settings));
+        settings_text = text;
+    }
+    else if (head.type == "indexUpdate")
+    {
+        jvalue body;
+        json::json_reader(head.body, json::json_policy{8, true, false, true}).document(body);
+        const auto v = ix->ix->current();
+        if (head.primary_key)
+        {
+            if (v->primary_key && *v->primary_key != *head.primary_key && v->size() > 0)
+            {
+                fail_all(batch, api_fail("index_primary_key_already_exists", "Index `" + uid + "`: Index already has a primary key: `" +
+                                                                               *v->primary_key + "`."));
+                return;
+            }
+        }
+        if (const jvalue* r = value_at(body, "uid"); r && r->k == jvalue::kind::string && r->s != uid)
+        {
+            if (find_index(r->s))
+            {
+                fail_all(batch, api_fail("index_already_exists", "Index `" + r->s + "` already exists."));
+                return;
+            }
+            rename_to = r->s;
+        }
+    }
+    // Staged on the loop, built on the lane, published here.
+    auto staged = std::make_shared<staged_batch>(ix->ix->stage(ops, pk_hint, settings, settings_text));
+    // An index with no document takes a new primary key; one with documents was refused above.
+    if (head.type == "indexUpdate" && head.primary_key)
+        staged->primary_key = head.primary_key;
+    if (!staged->error.empty())
+    {
+        if (batch.size() > 1)
+        {
+            // One task's fault fails only that task: the batch is tried again a task at a time.
+            for (size_t i = 1; i < batch.size(); ++i)
+            {
+                batch[i]->status = "enqueued";
+                batch[i]->batch.reset();
+                batch[i]->started_ns = 0;
+            }
+            batch.resize(1);
+            m_batches[*head.batch].tasks.resize(1);
+            run_batch(std::move(batch));
+            return;
+        }
+        fail_all(batch, api_fail(staged->error_code, staged->error));
+        return;
+    }
+    auto built = std::make_shared<built_batch>();
+    auto merge = std::make_shared<std::optional<built_batch>>();
+    index* lib = ix->ix.get();
+    auto b = std::make_shared<std::vector<task*>>(batch);
+    m_lane.submit(0, [lib, staged, built] { *built = lib->build(*staged); },
+                  [this, b, staged, built, merge, uid, indexed, settings, new_settings, rename_to, lib, done_all, fail_all]() mutable {
+        api_index* ix = find_index(uid);
+        if (!ix || ix->ix.get() != lib)
+        {
+            fail_all(*b, api_fail("index_not_found", "Index `" + uid + "` not found."));
+            return;
+        }
+        if (!built->ok)
+        {
+            fail_all(*b, api_fail("io_error", built->error));
+            return;
+        }
+        lib->publish(*staged, *built);
+        if (settings)
+            write_json(ix->settings_json = std::string(), new_settings);
+        for (task* t : *b)
+        {
+            std::string d = t->details;
+            if (t->type == "documentAdditionOrUpdate")
+            {
+                const std::string slot = "\"indexedDocuments\":null";
+                if (const size_t at = d.find(slot); at != std::string::npos)
+                    d.replace(at, slot.size(), "\"indexedDocuments\":" + std::to_string(t->received));
+            }
+            else if (t->type == "documentDeletion")
+            {
+                const std::string slot = "\"deletedDocuments\":null";
+                if (const size_t at = d.find(slot); at != std::string::npos)
+                    d.replace(at, slot.size(), "\"deletedDocuments\":" + std::to_string(staged->deleted));
+            }
+            finish(*t, d, {});
+        }
+        (void)indexed;
+        if (!rename_to.empty())
+        {
+            // A rename: the index's directory moved and opened again under its new name.
+            auto moved = std::move(m_indexes[uid]);
+            m_indexes.erase(uid);
+            const std::string from = index_dir(uid), to = index_dir(rename_to);
+            const int64_t created = moved->created_ns;
+            moved.reset();
+            m_lane.submit(0, [from, to] { ::rename(from.c_str(), to.c_str()); },
+                          [this, b, rename_to, created, done_all]() mutable {
+                index::options o;
+                o.dir = index_dir(rename_to);
+                o.sync = m_owner.get_fsync() != "never";
+                std::string why;
+                if (auto ix2 = index::open(o, why))
+                {
+                    auto entry = std::make_unique<api_index>();
+                    entry->uid = rename_to;
+                    entry->ix = std::move(ix2);
+                    entry->created_ns = created;
+                    entry->updated_ns = now_ns();
+                    jvalue s = default_settings();
+                    jvalue parsed;
+                    if (!entry->ix->current()->settings_text.empty() &&
+                        json::json_reader(entry->ix->current()->settings_text).document(parsed))
+                        s = parsed;
+                    write_json(entry->settings_json, s);
+                    entry->ix->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                    m_indexes[rename_to] = std::move(entry);
+                }
+                done_all(*b);
+            });
+            return;
+        }
+        // Too many segments: the smallest neighbours merged before the next batch.
+        m_lane.submit(0, [lib, merge] { *merge = lib->plan_merge(); }, [this, b, merge, lib, uid, done_all]() mutable {
+            api_index* still = find_index(uid);
+            if (still && still->ix.get() == lib && *merge && (*merge)->ok)
+                lib->publish_merge(**merge);
+            if (still && still->ix.get() == lib)
+                lib->collect();
+            done_all(*b);
+        });
+    });
+}
+
+}   // namespace socketley::search

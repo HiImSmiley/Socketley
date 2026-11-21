@@ -1,0 +1,74 @@
+#pragma once
+// A search runtime: indexes an application fills and searches over the Meilisearch API, on one port, with the
+// keys of a --keys file as Meilisearch's master key and the keys made through /keys beside them.
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/runtime/runtime_instance.h"
+#include "shared/runtime/retired_runs.h"
+
+namespace socketley::search
+{
+class search_run;
+}
+
+class search_instance : public runtime_instance
+{
+public:
+    explicit search_instance(std::string_view name);
+    ~search_instance() override;
+
+    // The file of keys (--keys), `name secret [admin]` a line; an admin key is a master key. Read again when it changes.
+    void set_keys_path(std::string_view p) { m_keys = std::string(p); }
+    std::string_view get_keys_path() const { return m_keys; }
+    // Asked by anyone, with no key (--anonymous), as Meilisearch without a master key.
+    void set_anonymous(bool on) { m_anonymous = on; }
+    bool get_anonymous() const { return m_anonymous; }
+    // The web origins a browser may call it from (--origins), comma-separated; * for any.
+    void set_origins(std::string_view list) { m_origins = std::string(list); }
+    std::string_view get_origins() const { return m_origins; }
+    // Where the indexes, the task list and the keys made through the API are kept (--dir).
+    void set_dir(std::string_view d) { m_dir = std::string(d); }
+    std::string_view get_dir() const { return m_dir; }
+    std::string data_dir() const;
+    // When a write is on the disk before its task succeeds (--fsync): always, interval or never.
+    void set_fsync(std::string_view m) { m_fsync = std::string(m); }
+    std::string_view get_fsync() const { return m_fsync; }
+    // The largest request body (--max-packet), Meilisearch's 100 MB by default.
+    void set_max_packet(uint64_t n) { m_max_packet = n; }
+    uint64_t get_max_packet() const { return m_max_packet; }
+    // The longest a search may take (--query-timeout), in milliseconds; searchCutoffMs stays below it.
+    void set_query_timeout_ms(uint32_t ms) { m_query_timeout_ms = ms; }
+    uint32_t get_query_timeout_ms() const { return m_query_timeout_ms; }
+
+    socketley::search::search_run* run() const { return m_run.get(); }
+
+    std::string config_refusal() const override;
+    void on_cqe(struct io_uring_cqe* cqe) override;
+    bool setup(event_loop& loop) override;
+    void teardown(event_loop& loop) override;
+    void on_loop_turn() override;
+    bool runs_drained() override;
+    size_t get_connection_count() const override;
+    std::string stats_lines() const override;
+    void listen_addresses(std::vector<std::string>& out) const override;
+    uint16_t effective_port() const override;
+
+    // Counters the stats line and the metrics read; added on the loop.
+    uint64_t m_stat_searches{0}, m_stat_writes{0}, m_stat_tasks_failed{0}, m_stat_refused{0};
+
+private:
+    std::string m_keys;
+    bool m_anonymous{false};
+    std::string m_origins;
+    std::string m_dir;
+    std::string m_fsync{"always"};
+    uint64_t m_max_packet{100ull * 1024 * 1024};
+    uint32_t m_query_timeout_ms{5000};
+
+    std::unique_ptr<socketley::search::search_run> m_run;
+    socketley::retired_runs<socketley::search::search_run> m_graveyard;
+};

@@ -73,6 +73,7 @@ class metrics_instance;
 class mcp_instance;
 class web_instance;
 class stream_instance;
+class search_instance;
 
 enum server_mode : uint8_t;
 enum client_mode : uint8_t;
@@ -109,6 +110,7 @@ int parse_metrics_flags(metrics_instance* mt, const parsed_args& pa, size_t& i, 
 int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::string_view name);
 int parse_web_flags(web_instance* wb, const parsed_args& pa, size_t& i, std::string_view name);
 int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, std::string_view name);
+int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, std::string_view name);
 
 // One flag of a create line for a runtime of `type`, answered as parse_common_flags answers: -1 for one no parser knows.
 int parse_create_flag(runtime_instance* instance, runtime_type type, const parsed_args& pa, size_t& i, bool& autostart,

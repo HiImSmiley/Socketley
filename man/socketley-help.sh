@@ -239,7 +239,7 @@ cli_commands() {
 
     echo -e "${BOLD}create <type> <name> [flags]${NC}"
     echo "  Create a new runtime: server, client, proxy, cache, storage, dns, sync, idp, db,"
-    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, or a type"
+    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, search, or a type"
     echo "  registered by a manifest in the daemon's types directory"
     echo "  (/etc/socketley/types/ or ~/.config/socketley/types/), whose"
     echo "  schema keys become --<key> flags. See REGISTERED TYPES in man."
@@ -1104,6 +1104,21 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Groups: classic and KIP-848 (group.protocol=consumer), the     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        broker assigning with uniform or range                  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create stream events -p 9092 --anonymous -s ${CYAN}│${NC}"
+    echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
+    echo ""
+
+    echo -e "${CYAN}┌─────────────────────────────────────────────────────────────────┐${NC}"
+    echo -e "${CYAN}│${NC} ${BOLD}SEARCH${NC}                                                         ${CYAN}│${NC}"
+    echo -e "${CYAN}├─────────────────────────────────────────────────────────────────┤${NC}"
+    echo -e "${CYAN}│${NC} Full-text search over the Meilisearch API (1.56): its SDKs,    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   instant-meilisearch and Laravel Scout work unchanged. Typos, ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   prefixes, filters, facets, sorting, highlighting, tasks, keys${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   and tenant tokens; port 7700 unless -p says otherwise.       ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Flags: --keys file (name secret [admin]; admin = master key)   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        or --anonymous, --origins list, --dir dir,              ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --fsync always|interval|never, --max-packet 100M,       ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --query-timeout 5s                                      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Example: socketley create search find --keys /etc/k -s         ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""
 
@@ -3986,7 +4001,7 @@ sdk_node() {
 plain_help() {
     cat <<'EOF'
 socketley — a daemon for long-living network runtimes (server, client, proxy, cache, storage, dns, sync, idp,
-db, mqtt, mail, tunnel, metrics, mcp, web, stream)
+db, mqtt, mail, tunnel, metrics, mcp, web, stream, search)
 
 USAGE
   socketley <command> [options]
@@ -3997,7 +4012,7 @@ USAGE
 
 RUNTIMES
   create <type> <name> [flags]   create a server, client, proxy, cache, storage, dns, sync, idp,
-                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, or a manifest-registered
+                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, or a manifest-registered
                                  type (man: REGISTERED TYPES)
   start|stop|restart <name>      lifecycle
   remove <name>                  remove a runtime

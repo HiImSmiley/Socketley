@@ -128,6 +128,7 @@ bool speaks_http(const runtime_instance& rt)
         case runtime_metrics:
         case runtime_mcp:
         case runtime_web:
+        case runtime_search:
             return true;
         case runtime_proxy:
             return static_cast<const proxy_instance&>(rt).get_protocol() == protocol_http && !is_entrance(rt);
@@ -135,9 +136,16 @@ bool speaks_http(const runtime_instance& rt)
             return static_cast<const dns_instance&>(rt).serves_doh();
         case runtime_tunnel:
             return static_cast<const tunnel_instance&>(rt).get_mode() == tunnel_instance::mode::edge;
-        default:
+        case runtime_client:
+        case runtime_cache:
+        case runtime_sync:
+        case runtime_mqtt:
+        case runtime_mail:
+        case runtime_stream:
             return false;
     }
+    // A registered type speaks what its manifest says, which is not HTTP behind the entrance.
+    return false;
 }
 
 namespace

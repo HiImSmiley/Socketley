@@ -33,6 +33,7 @@
 #include "../runtime/mcp/mcp_instance.h"
 #include "../runtime/web/web_instance.h"
 #include "../runtime/stream/stream_instance.h"
+#include "../runtime/search/search_instance.h"
 #include "../shared/http/http_url.h"
 #include "../runtime/metrics/metrics_query.h"
 #include "../runtime/idp/idp_logic.h"
@@ -556,7 +557,8 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
             // The runtimes whose listeners or own connections it is set on, which are the ones that send.
             if (t != runtime_server && t != runtime_proxy && t != runtime_cache && t != runtime_storage &&
                 t != runtime_tunnel && t != runtime_mqtt && t != runtime_mail && t != runtime_db && t != runtime_idp &&
-                t != runtime_web && t != runtime_metrics && t != runtime_mcp && t != runtime_stream)
+                t != runtime_web && t != runtime_metrics && t != runtime_mcp && t != runtime_stream &&
+                t != runtime_search)
             {
                 flag_out() << "--congestion applies to a runtime that accepts TCP connections and sends on them: a "
                              "client, dns or sync runtime takes none\n";
@@ -2351,6 +2353,74 @@ int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::str
     }
 }
 
+int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, std::string_view /*name*/)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    switch (pa.hashes[i])
+    {
+        // The keys that may ask, `name secret [admin]` a line, an admin key Meilisearch's master key.
+        case fnv1a("--keys"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--keys requires the absolute path of a file with one key a line: name secret [admin]\n";
+                return 1;
+            }
+            se->set_keys_path(pa.args[++i]);
+            return 0;
+        case fnv1a("--anonymous"):
+            se->set_anonymous(true);
+            return 0;
+        case fnv1a("--origins"):
+            if (!origins_ok(next))
+            {
+                flag_out() << origins_usage;
+                return 1;
+            }
+            se->set_origins(pa.args[++i]);
+            return 0;
+        // Where the indexes are kept, as stream keeps its logs under --dir.
+        case fnv1a("--dir"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--dir requires the absolute path of the directory the indexes are kept in\n";
+                return 1;
+            }
+            se->set_dir(pa.args[++i]);
+            return 0;
+        case fnv1a("--fsync"):
+            if (next != "always" && next != "interval" && next != "never")
+            {
+                flag_out() << "--fsync requires always, interval or never\n";
+                return 1;
+            }
+            se->set_fsync(pa.args[++i]);
+            return 0;
+        case fnv1a("--max-packet"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(next, bytes) || bytes < 1024 || bytes > (1ull << 30))
+            {
+                flag_out() << "--max-packet requires a size from 1K to 1G, such as 100M\n";
+                return 1;
+            }
+            ++i;
+            se->set_max_packet(bytes);
+            return 0;
+        }
+        case fnv1a("--query-timeout"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 1, 120, "--query-timeout requires how long a query may run, from 1s to 2m, as 5s\n",
+                               secs))
+                return 1;
+            se->set_query_timeout_ms(static_cast<uint32_t>(secs * 1000));
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
 int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
@@ -3476,6 +3546,7 @@ int parse_create_flag(runtime_instance* instance, runtime_type type, const parse
         case runtime_mcp:     return parse_mcp_flags(static_cast<mcp_instance*>(instance), pa, i, name);
         case runtime_web:     return parse_web_flags(static_cast<web_instance*>(instance), pa, i, name);
         case runtime_stream:  return parse_stream_flags(static_cast<stream_instance*>(instance), pa, i, name);
+        case runtime_search:  return parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
         // A registered type's flags come from its manifest schema.
         default:              return type_manifest::parse_registered_flag(instance, pa, i);
     }

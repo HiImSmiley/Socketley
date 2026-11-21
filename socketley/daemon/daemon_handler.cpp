@@ -30,6 +30,7 @@
 #include "../runtime/mcp/mcp_instance.h"
 #include "../runtime/web/web_instance.h"
 #include "../runtime/stream/stream_instance.h"
+#include "../runtime/search/search_instance.h"
 #include "../shared/ipc/stream_command.h"
 #include "../shared/util/duration_parse.h"
 #include "../shared/persist/replaced_file.h"
@@ -1811,6 +1812,12 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
     if (type == runtime_web && !lua_script.empty())
     {
         std::cout << "web: --lua is not run; a .lua file under --root is a page with --lua-pages\n";
+        m_manager.remove(name);
+        return 1;
+    }
+    if (type == runtime_search && !lua_script.empty())
+    {
+        std::cout << "search: --lua is refused: the search runtime runs no script of its own yet\n";
         m_manager.remove(name);
         return 1;
     }
@@ -5713,6 +5720,17 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     }
                     result = parse_stream_flags(static_cast<stream_instance*>(instance), pa, i, name);
                     break;
+                case runtime_search:
+                    // A search runtime reads its own settings when it starts, as a tunnel does.
+                    if (is_running && runtime_schema::offered(pa.args[i], type))
+                    {
+                        restore_edit();
+                        std::cout << pa.args[i] << " changes a search runtime when it starts: socketley edit " << name
+                                  << " " << pa.args[i] << " ... --restart\n";
+                        return 1;
+                    }
+                    result = parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
+                    break;
                 default:
                     // A registered type's fields reach its worker at the next
                     // start, which is when the config frame is built.
@@ -8206,7 +8224,7 @@ bool daemon_handler::serve_map_request(const std::string& op,
         if (cfg.type == runtime_sync || cfg.type == runtime_idp || cfg.type == runtime_db ||
             cfg.type == runtime_mqtt || cfg.type == runtime_mail || cfg.type == runtime_tunnel ||
             cfg.type == runtime_metrics || cfg.type == runtime_mcp || cfg.type == runtime_web ||
-            cfg.type == runtime_stream)
+            cfg.type == runtime_stream || cfg.type == runtime_search)
             inst->mark_out_of_process();
         inst->set_lua_created(true);
         inst->set_child_policy(

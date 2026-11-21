@@ -56,6 +56,7 @@ constexpr builtin_name builtins[] = {
     {runtime_mqtt, "mqtt"},       {runtime_mail, "mail"},     {runtime_tunnel, "tunnel"},
     {runtime_metrics, "metrics"}, {runtime_mcp, "mcp"},       {runtime_web, "web"},
     {runtime_stream, "stream"},
+    {runtime_search, "search"},
 };
 
 // Every built-in is below first_registered, so no registered type is handed a built-in's id.

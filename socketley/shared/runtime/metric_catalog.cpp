@@ -606,6 +606,16 @@ constexpr field web_fields[] = {
           merge::first),
 };
 
+constexpr field search_fields[] = {
+    gauge("indexes", "socketley_search_indexes", "Indexes a search runtime holds.", merge::first),
+    gauge("documents", "socketley_search_documents", "Documents in a search runtime's indexes.", merge::first),
+    gauge("tasks_pending", "socketley_search_tasks_pending", "Tasks enqueued or being processed.", merge::first),
+    counter("searches", "socketley_search_searches_total", "Searches a search runtime answered."),
+    counter("writes", "socketley_search_writes_total", "Document writes a search runtime took."),
+    counter("tasks_failed", "socketley_search_tasks_failed_total", "Tasks that failed."),
+    counter("refused", "socketley_search_refused_total", "Requests answered with an error."),
+};
+
 constexpr field stream_fields[] = {
     gauge("topics", "socketley_stream_topics", "Topics a stream holds.", merge::first),
     gauge("partitions_leader", "socketley_stream_partitions_leader", "Partitions a stream's shards lead."),
@@ -650,6 +660,8 @@ constexpr type_entry entries[] = {
      {"socketley_metrics_stat", kind::untyped, "A metrics runtime's other stats figures, by name."}},
     {runtime_mcp, mcp_fields, {"socketley_mcp_stat", kind::untyped, "An mcp runtime's other stats figures, by name."}},
     {runtime_web, web_fields, {"socketley_web_stat", kind::untyped, "A web runtime's other stats figures, by name."}},
+    {runtime_search, search_fields,
+     {"socketley_search_stat", kind::untyped, "A search runtime's other stats figures, by name."}},
     {runtime_stream, stream_fields,
      {"socketley_stream_stat", kind::untyped, "A stream runtime's other stats figures, by name."}},
 };
