@@ -400,8 +400,13 @@ void stream_run::tick()
         const auto pick = [&](const std::shared_ptr<socketley::http::server_conn>& sc) {
             const auto& kc = static_cast<const kconn&>(*sc);
             bool admin = false;
+            // An account removed, given another password or another standing since it signed in is let go too.
+            const bool account_changed =
+                kc.authed && kc.account_from && kc.account_from != from_idp && kc.principal.starts_with("User:") &&
+                account_print(std::string_view(kc.principal).substr(5), kc.account_from) != kc.account_print;
             if ((!kc.authed && now - kc.opened_ms > 10000) || (kc.session_ends_ms && wall_now > kc.session_ends_ms) ||
-                (!kc.idp_sub.empty() && m_idp && !m_idp->holds(kc.idp_sub, kc.idp_signed_in_ms, kc.idp_sid, admin)))
+                (!kc.idp_sub.empty() && m_idp && !m_idp->holds(kc.idp_sub, kc.idp_signed_in_ms, kc.idp_sid, admin)) ||
+                account_changed)
                 late.push_back(sc);
         };
         m_boot.for_each(pick);
@@ -1182,6 +1187,40 @@ void stream_run::compact_next(int64_t now_ms)
 
 // ─── accounts ───────────────────────────────────────────────────────────────
 
+uint64_t stream_run::account_print(std::string_view user, uint8_t from) const
+{
+    const auto add = [](std::string& out, const std::string* s) {
+        out += s ? *s : std::string();
+        out += '\n';
+    };
+    std::string out;
+    if (from == from_users)
+    {
+        if (!m_users.hash_of(user))
+            return 0;
+        add(out, m_users.hash_of(user));
+        add(out, m_users.scram_of(user, false));
+        add(out, m_users.scram_of(user, true));
+        out += m_users.is_admin(user) ? "admin" : "";
+    }
+    else if (from == from_keys)
+    {
+        const auto it = m_keys.find(std::string(user));
+        if (it == m_keys.end())
+            return 0;
+        out = it->second.secret + (it->second.admin ? "\nadmin" : "\n");
+    }
+    else if (from == from_api)
+    {
+        if (!m_scram.of(user, false) && !m_scram.of(user, true))
+            return 0;
+        add(out, m_scram.of(user, false));
+        add(out, m_scram.of(user, true));
+    }
+    // Never 0, which says the line is gone.
+    return std::hash<std::string>{}(out) | 1;
+}
+
 void stream_run::load_keys(bool first)
 {
     const std::string path(m_owner.get_keys());
@@ -1319,6 +1358,8 @@ void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint
     c->admin = from == from_users ? m_users.is_admin(user)
              : from == from_keys  ? m_keys.contains(user) && m_keys.at(user).admin
                                   : false;
+    c->account_from = from;
+    c->account_print = account_print(user, from);
     c->principal = "User:" + user;
     c->sasl = 0;
     c->scram.reset();

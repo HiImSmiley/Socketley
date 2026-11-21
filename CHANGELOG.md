@@ -429,7 +429,7 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 - `--keys` on a stream: `name secret [admin]` a line, signing in by SASL PLAIN. Without `--acl` a stream's
   administration (deleting topics and records, partitions, settings, quotas, ACLs, SCRAM) is an admin account's: a
   `--users` or `--keys` line ending in `admin`, or an idp admin, never a client because of the address it connects
-  from.
+  from. A connection whose account's line changes or goes (a new password, a key taken out) is ended within a second.
 
 A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.

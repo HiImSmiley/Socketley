@@ -10,6 +10,7 @@
 #   * a signed-in client without admin setting everybody's quota, adding a SCRAM user or deleting a topic, from
 #     127.0.0.1 as from anywhere
 #   * an admin account's line (--users or --keys) not let administer, a --keys key not signing in, a wrong one taken
+#   * a user given a new password, or a key taken out of --keys, keeping the connection it opened before (R12-S4)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -42,9 +43,9 @@ chmod 600 "$T/keys"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" ev topic create orders --partitions 1 >/dev/null 2>&1
 
-tally < <(timeout 120 python3 - "$P" "$HERE" 2>&1 <<'PY'
-import hashlib, os, sys
-P = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+tally < <(timeout 120 python3 - "$P" "$HERE" "$BIN" "$T/users" "$T/keys" 2>&1 <<'PY'
+import hashlib, os, subprocess, sys, time
+P, BIN, USERS, KEYS = int(sys.argv[1]), sys.argv[3], sys.argv[4], sys.argv[5]; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:400]))
@@ -95,6 +96,26 @@ c = k.Conn(P)
 e, msg = k.sign_in_plain(c, "ops", "operatorskey0123456789")
 check("a key ending in admin sets a quota", e == 0 and alter_quota(c, "y", 1048576.0) == 0, (e, msg))
 check("and deletes a topic", delete_topic(c, "orders") == 0)
+# R12-S4: an account changed under an open connection ends it, within the second the files are read again in.
+def ends(conn):
+    until = time.time() + 5
+    while time.time() < until:
+        try:
+            k.metadata(conn, None, 1); time.sleep(0.3)
+        except Exception:
+            return True
+    return False
+c = k.Conn(P)
+e, _ = k.sign_in_scram(c, "bob", "eraser")
+subprocess.run([BIN, "mqtt-passwd", USERS, "bob"], input=b"newpassword\n", capture_output=True)
+check("bob's connection ends once his password changes", e == 0 and ends(c))
+c = k.Conn(P)
+e, msg = k.sign_in_scram(c, "bob", "newpassword")
+check("and he signs in with the new one", e == 0, (e, msg))
+c = k.Conn(P)
+e, _ = k.sign_in_plain(c, "svc", "servicekey0123456789")
+open(KEYS, "w").write("ops  operatorskey0123456789 admin\n")
+check("a key taken out of --keys ends the connection it signed in", e == 0 and ends(c))
 PY
 )
 

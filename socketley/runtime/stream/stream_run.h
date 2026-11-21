@@ -152,7 +152,10 @@ struct kconn : socketley::http::server_conn
     bool idp_admin{false};
     // Signed in by an account whose --users or --keys line says admin, which without --acl administers the stream.
     bool admin{false};
-
+    // Where the account it signed in with stands (1 --users, 2 --keys, 3 the SCRAM API), and a fingerprint of what its
+    // line held then (no secret kept per connection): a line changed or removed ends the connection.
+    uint8_t account_from{0};
+    uint64_t account_print{0};
     // A forwarded request's ticket on the channel, or with `on_done` the shard's own sub-request it answers.
     uint64_t ticket{0};
     std::function<void(bool, std::string_view)> on_done;
@@ -512,6 +515,8 @@ private:
     // Where an account stands, which sign_in keeps and the sweep compares.
     static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4;
     void sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
+    // A fingerprint of what `user`'s line in its table holds now, 0 when it has none.
+    uint64_t account_print(std::string_view user, uint8_t from) const;
     void load_keys(bool first);
     std::unordered_map<std::string, socketley::service_key> m_keys;
     std::string m_keys_stamp;

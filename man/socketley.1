@@ -21174,7 +21174,8 @@ no password away; PLAIN, which sends it, only to a client on this machine. A
 line ending in
 .B admin
 .RB ( "mqtt passwd \-\-admin" )
-is an account that administers the stream. A
+is an account that administers the stream. A connection whose account's line
+changes or goes, a password given anew included, is ended within a second. A
 client has ten seconds from connecting to sign in, sends nothing but
 ApiVersions, SaslHandshake and SaslAuthenticate before it has, and an address
 that fails ten times within five minutes is refused until they have passed.
@@ -21189,8 +21190,9 @@ a line, a secret of 16 characters or more, and
 after it for a key that administers the stream, the form mcp's
 .B \-\-keys
 reads. PLAIN is taken where it is for
-.BR \-\-users ,
-and the file is read again within a second.
+.BR \-\-users ;
+the file is read again within a second, and a connection whose key changes or
+goes is ended.
 .TP
 .BI "\-\-idp " idp ", \-\-idp\-audience " clients
 Sign clients in with OAUTHBEARER (KIP-255), the access token of an idp runtime
