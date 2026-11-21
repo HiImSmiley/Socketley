@@ -38,6 +38,13 @@ TEST_CASE("a share's path is the key under its prefix, NFC, a folder's with its 
     for (int i = 0; i < 5; ++i)
         deep += std::string(250, 'd') + "\\";
     CHECK(path_to_key(deep, '\\', "", false, key) == fs_err::too_long);
+    // A name within name_max as sent that NFC makes longer (U+0344 is two bytes, U+0308 U+0301 four) is too long all
+    // the same: the key holds the NFC name, and a key no lookup could be given again is never made.
+    std::string grows(251, 'x');
+    grows += "\xCD\x84\xCD\x84";
+    REQUIRE(check_name(grows) == fs_err::ok);
+    CHECK(path_to_key(grows, '\\', "", false, key) == fs_err::too_long);
+    CHECK(path_to_key(std::string(251, 'x') + "\xCD\x84", '\\', "", false, key) == fs_err::ok);
     CHECK(leaf("a/b/c.txt") == "c.txt");
     CHECK(leaf("a/b/") == "b");
     CHECK(leaf("top") == "top");

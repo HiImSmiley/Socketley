@@ -122,6 +122,9 @@ fs_err path_to_key(std::string_view path, char sep, std::string_view prefix, boo
             return e;
         if (!unicode::nfc(part, name))
             return fs_err::name_invalid;
+        // NFC can lengthen a name (U+0344 becomes U+0308 U+0301), so the bound holds for the name the key keeps.
+        if (name.size() > name_max)
+            return fs_err::too_long;
         key += name;
         if (end < path.size())
             key += '/';
