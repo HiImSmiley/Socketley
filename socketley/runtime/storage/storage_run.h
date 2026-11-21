@@ -821,8 +821,9 @@ public:
 
     // HTTP/3, in storage_h3.cpp: a UDP socket beside the TCP listener when --tls is on; datagrams in and out through
     // the ring, each QUIC connection's streams conns as HTTP/2's are; a stream's DATA, its answer, its end.
+    // `smb` puts SMB on the same endpoint by its own ALPN (--smb ...,quic), the drive's port started already.
     bool h3_open(uint16_t port, uint16_t advertise, uint32_t shard, uint32_t shards, const std::string& cert,
-                 const std::string& key, const std::string& ca);
+                 const std::string& key, const std::string& ca, bool smb);
     bool h3_owns(io_request* req) const;
     void h3_cqe(io_request* req, int res);
     void h3_pull(const std::shared_ptr<conn>& c, std::string_view fresh = {});

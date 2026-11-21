@@ -79,6 +79,8 @@ public:
     virtual ~app() = default;
     // The ALPN the application is spoken under, as TLS's wire form spells one protocol: "h3", "doq".
     virtual std::string_view alpn() const = 0;
+    // Whether a client's offer of `proto` is taken: alpn() alone, unless the application is several (quic_mux.h).
+    virtual bool speaks(std::string_view proto) const { return proto == alpn(); }
     // The keys for application data are in; false ends the connection.
     virtual bool ready(conn& c) = 0;
     // A stream's bytes, `fin` with its last; how many of them the windows are given back now, or -1 to end the
@@ -107,6 +109,8 @@ public:
     virtual void gone(conn& c) = 0;
     // The application's code for "no error", which a stop closes every connection with.
     virtual uint64_t no_error() const = 0;
+    // The code a stop closes this connection with: no_error(), unless the application is several.
+    virtual uint64_t no_error_of(const conn& c) const { (void)c; return no_error(); }
 
     // The runtime's counters, which differ in name and place per runtime.
     virtual void opened() {}

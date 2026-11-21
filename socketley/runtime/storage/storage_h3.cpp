@@ -18,6 +18,7 @@
 #include <cstring>
 
 #include "../../shared/http/h3_endpoint.h"
+#include "smb/smb_listener.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/number_parse.h"
 #include "../../shared/util/settings.h"
@@ -60,7 +61,7 @@ private:
 // ─── The endpoint ───────────────────────────────────────────────────────────
 
 bool storage_run::h3_open(uint16_t port, uint16_t advertise, uint32_t shard, uint32_t shards, const std::string& cert,
-                          const std::string& key, const std::string& ca)
+                          const std::string& key, const std::string& ca, bool smb)
 {
     h3::options o;
     o.owner     = this;
@@ -74,6 +75,7 @@ bool storage_run::h3_open(uint16_t port, uint16_t advertise, uint32_t shard, uin
     o.bind      = std::string(m_owner.get_bind_address());
     o.max_head  = max_head;
     o.who       = "storage " + std::string(m_owner.get_name());
+    o.beside    = smb && m_smb ? &m_smb->quic_app() : nullptr;
     m_h3_host = std::make_unique<storage_h3_host>(*this);
     std::string err;
     m_h3 = h3::open(o, *m_h3_host, m_loop, err);
@@ -263,7 +265,7 @@ namespace socketley::storage
 {
 
 bool storage_run::h3_open(uint16_t, uint16_t, uint32_t, uint32_t, const std::string&, const std::string&,
-                          const std::string&)
+                          const std::string&, bool)
 {
     return false;
 }

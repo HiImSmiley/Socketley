@@ -2692,7 +2692,7 @@ void storage_backing::space(const fs::who&, const fs::share&, std::function<void
 bool storage_run::fs_start(std::string& err)
 {
     const uint16_t port = m_owner.smb_port();
-    if (!port)
+    if (!port && !m_owner.smb_quic())
         return true;
     m_fs_backing = std::make_shared<storage_backing>(*this);
     smb::server_config cfg;
@@ -2730,6 +2730,9 @@ bool storage_run::fs_start(std::string& err)
                 m_hash.submit(m_hash.next_lane(), std::move(work), std::move(done));
             });
     }
+    // `--smb quic` alone: the drive is the QUIC endpoint's, which h3_open() gives it.
+    if (!port)
+        return true;
     std::string why;
     const std::string host = m_owner.smb_host();
     if (!m_smb->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))

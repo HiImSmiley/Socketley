@@ -1,7 +1,8 @@
 #pragma once
 // SMB's port in the storage worker: the connections conn_server accepts and reads, each with its smb::connection,
 // Direct TCP frames cut out of what it read and handed over whole, and its answers written back. A frame whose answer
-// waits on the store holds the connection's reading until it is sent.
+// waits on the store holds the connection's reading until it is sent. And SMB over QUIC (MS-SMB2 2.1, share_P76
+// 6.1.12): the same frames on the one stream a client opens on the runtime's QUIC endpoint, under ALPN "smb".
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -10,8 +11,12 @@
 #include "smb_server.h"
 #include "../../../shared/http/conn_server.h"
 
+namespace socketley::quic { class app; }
+
 namespace socketley::storage::smb
 {
+
+class quic_side;
 
 // Its own owner of what it submits, so the loop hands it its completions and the storage worker never looks at them.
 class listener : public http::conn_hooks, public io_handler
@@ -34,13 +39,15 @@ public:
     void on_loop_turn() { m_server.on_loop_turn(); }
     // A connection silent for longer than `idle_secs` closed; Windows sends an ECHO well inside two minutes.
     void sweep(int64_t now, int64_t idle_secs);
-    size_t connections() const { return m_server.size(); }
+    size_t connections() const;
     size_t sessions() const;
+    // The application the runtime's QUIC endpoint speaks SMB by, made on the first ask; never with no QUIC endpoint.
+    quic::app& quic_app();
     // Connections closed unanswered because their peer is on the internet.
     uint64_t refused() const { return m_refused; }
     // Whether a peer at `peer` is served: this machine, a private network, a carrier's or a mesh's.
     static bool admits(const sockaddr_storage& peer);
-    bool drained() const { return m_server.empty(); }
+    bool drained() const;
 
     std::shared_ptr<http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<http::server_conn>& c) override;
@@ -48,6 +55,12 @@ public:
     void closing(const std::shared_ptr<http::server_conn>& c) override;
 
 private:
+    friend class quic_side;
+    // An smb::connection as the port's are made: its answers by `send`, its asynchronous ones by `push`, `idle` told
+    // when it takes frames again, and its work under the listener's bound.
+    std::unique_ptr<connection> open_connection(std::string peer, connection::send_fn send, connection::send_fn push,
+                                                std::function<void()> idle);
+
     struct conn : http::server_conn
     {
         std::unique_ptr<smb::connection> smb;
@@ -69,6 +82,7 @@ private:
     void when_open(std::function<void()> fn);
     void reopen();
     uint64_t          m_refused{0};
+    std::unique_ptr<quic_side> m_quic;
 };
 
 }   // namespace socketley::storage::smb

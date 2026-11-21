@@ -17,6 +17,7 @@
 #include <nghttp3/nghttp3.h>
 #include "../net/quic_conn.h"
 #include "../net/quic_endpoint.h"
+#include "../net/quic_mux.h"
 #include "../util/logging.h"
 
 namespace socketley::h3
@@ -71,6 +72,9 @@ struct endpoint final : quic::app
     options     o{};
     // The Alt-Svc value every answer over TCP carries, which names the port a browser should try.
     std::string alt;
+    // HTTP/3 and the application beside it, when there is one; before `qe`, which tells it of every connection as
+    // it stops.
+    std::unique_ptr<quic::mux> mx;
     quic::endpoint_ptr qe;
     // Streams let go of while pull() was handing them a body, kept until that pull() is done with them.
     std::vector<std::unique_ptr<stream>> doomed;
@@ -856,7 +860,12 @@ endpoint_ptr open(const options& o, host& h, event_loop& loop, std::string& err)
     q.retry_after = o.retry_after;
     q.cc = o.cc;
     q.inbox_tag = "socketley-h3";
-    e->qe = quic::open(q, *e, loop, err);
+    if (o.beside)
+    {
+        e->mx = std::make_unique<quic::mux>(*e, *o.beside);
+        q.what = "HTTP/3 and " + std::string(o.beside->alpn());
+    }
+    e->qe = quic::open(q, e->mx ? static_cast<quic::app&>(*e->mx) : *e, loop, err);
     if (!e->qe)
         return {};
     // Behind a proxy the port a browser reaches may not be this one; 0 offers HTTP/3 to no one who was not told.

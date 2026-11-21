@@ -139,7 +139,7 @@ constexpr row rows[] = {
     {"--notify-targets", "T", "path", "Webhooks", "The webhooks event notifications may go to.", "Storage extras"},
     {"--replication-targets", "T", "path", "Replication targets", "The S3 endpoints buckets may replicate to; only an admin may name one.", "Storage extras"},
     {"--tiers", "T", "path", "Tiers", "The S3 endpoints lifecycle may move versions to.", "Storage extras"},
-    {"--smb", "T", "text", "SMB port", "Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445.", "Network drives"},
+    {"--smb", "T", "text", "SMB port", "Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445; with ,quic also over QUIC on -p (needs --tls).", "Network drives"},
     {"--shares", "T", "path", "Share file", "Which buckets and folders the network drives offer as shares, read again whenever it changes; without it every bucket is a share of its name.", "Network drives", {}, "/etc/socketley/shares"},
     {"--federation", "T", "path", "Federation", "The OIDC provider and LDAP directory STS trusts.", "Storage extras"},
     {"--nodes", "T", "path", "Cluster nodes", "Make it a node of a storage cluster.", "Storage extras"},

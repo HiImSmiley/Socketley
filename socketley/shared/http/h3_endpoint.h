@@ -154,6 +154,9 @@ struct options
     std::string cc{"bbr"};
     // The runtime the endpoint is, for its messages: "storage <name>", "proxy <name>".
     std::string who{"http3"};
+    // Another application the port speaks by its own ALPN, the connections that choose it its own (quic_mux.h):
+    // storage's SMB. It outlives the endpoint.
+    quic::app*  beside{nullptr};
 };
 
 struct endpoint_free { void operator()(endpoint* e) const; };

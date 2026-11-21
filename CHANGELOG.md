@@ -108,6 +108,14 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **SMB over QUIC** (`--smb 445,quic`, or `--smb quic` with no TCP port): the
+  network drives on the storage runtime's own QUIC endpoint, its `-p` over UDP with
+  the certificate of `--tls`, beside HTTP/3 under the ALPN `smb` (MS-SMB2 2.1).
+  TLS 1.3 proves the server and hides the sign-in, so a client on the Internet is
+  served over QUIC, where TCP refuses it; Windows 11 connects with
+  `net use ... /TRANSPORT:QUIC`, Samba 4.23's smbclient with
+  `client smb transports = quic`.
+
 - **JMAP SearchSnippet/get** marks what a filter looks for: each Email's subject and a preview of up to 255 bytes of
   its text around the first match, with `<mark>` around each and the rest escaped as HTML, where it answered null.
 - **IMAP SEARCH=FUZZY** (RFC 6203): `FUZZY` before a text key finds its words with typos forgiven and accents and

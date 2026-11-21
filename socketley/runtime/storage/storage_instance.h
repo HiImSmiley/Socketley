@@ -106,7 +106,7 @@ public:
     // start; none refuses every replication configuration.
     void set_replication_targets(std::string_view f) { m_replication_targets = std::string(f); }
     std::string_view get_replication_targets() const { return m_replication_targets; }
-    // SMB's port (--smb), "445" or "address:port", empty for none.
+    // What --smb says (smb/smb_flag.h): "445", "address:port", "quic" and ",seal" in a comma list; empty for none.
     void set_smb(std::string_view v) { m_smb = std::string(v); }
     std::string_view get_smb() const { return m_smb; }
     // The port of --smb, 0 for none, and its address in network order, 0 for every one of --bind's.
@@ -115,6 +115,8 @@ public:
     std::string smb_host() const;
     // `--smb ...,seal`: every session is sealed, and one that cannot seal is refused.
     bool smb_seal() const;
+    // `--smb ...,quic`: SMB on the runtime's QUIC endpoint too, under ALPN "smb".
+    bool smb_quic() const;
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.
     void set_tiers_file(std::string_view f) { m_tiers_file = std::string(f); }
     std::string_view get_tiers_file() const { return m_tiers_file; }

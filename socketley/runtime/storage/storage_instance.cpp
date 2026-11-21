@@ -18,6 +18,7 @@
 #include "sse.h"
 #include "shard_wire.h"
 #include "storage_run.h"
+#include "smb/smb_flag.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/util/logging.h"
@@ -74,35 +75,26 @@ void storage_instance::listen_addresses(std::vector<std::string>& out) const
 
 uint16_t storage_instance::smb_port() const
 {
-    const std::string_view v = std::string_view(m_smb).substr(0, m_smb.find(','));
-    const size_t colon = v.rfind(':');
-    const std::string_view p = colon == std::string_view::npos ? v : v.substr(colon + 1);
-    uint32_t n = 0;
-    for (const char c : p)
-    {
-        if (c < '0' || c > '9' || n > 65535)
-            return 0;
-        n = n * 10 + static_cast<uint32_t>(c - '0');
-    }
-    return n >= 1 && n <= 65535 ? static_cast<uint16_t>(n) : 0;
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_smb_flag(m_smb, f) ? f.port : 0;
 }
 
 std::string storage_instance::smb_host() const
 {
-    const std::string where = m_smb.substr(0, m_smb.find(','));
-    const size_t colon = where.rfind(':');
-    if (colon == std::string::npos)
-        return {};
-    std::string host = where.substr(0, colon);
-    if (host.size() > 2 && host.front() == '[' && host.back() == ']')
-        host = host.substr(1, host.size() - 2);
-    return host;
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_smb_flag(m_smb, f) ? f.host : std::string{};
 }
 
 bool storage_instance::smb_seal() const
 {
-    const size_t comma = m_smb.find(',');
-    return comma != std::string::npos && std::string_view(m_smb).substr(comma + 1) == "seal";
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_smb_flag(m_smb, f) && f.seal;
+}
+
+bool storage_instance::smb_quic() const
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_smb_flag(m_smb, f) && f.quic;
 }
 
 std::string storage_instance::config_refusal() const
@@ -115,6 +107,10 @@ std::string storage_instance::config_refusal() const
         return "storage: a runtime with no credentials serves nobody; pass --access-key and "
                "--secret-key or --credentials to require signed requests, or --anonymous to "
                "accept every request without authentication\n";
+    // SMB over QUIC is the runtime's QUIC endpoint, which is its -p over UDP with the certificate of --tls.
+    if (smb_quic() && (!get_tls() || !get_listen_path().empty()))
+        return "storage: --smb quic serves SMB on this runtime's QUIC endpoint, its -p over UDP with the certificate "
+               "of --tls, so it needs --tls and a port\n";
     if (!m_cluster_file.empty())
     {
         socketley::storage::cluster_config cluster;
@@ -539,13 +535,15 @@ bool storage_instance::setup(event_loop& loop)
     // HTTP/3 on the same port over UDP, unless SOCKETLEY_STORAGE_HTTP3=0; a port it cannot have only leaves it out.
     if (listen_path.empty() && get_tls())
     {
+        // SMB over QUIC rides the HTTP/3 endpoint, which is opened for it whatever SOCKETLEY_STORAGE_HTTP3 says.
         // The port the Alt-Svc header names is this one unless SOCKETLEY_STORAGE_HTTP3_ADVERTISE says another --
         // the one a proxy in front forwards UDP from -- or 0, for none.
         const uint16_t advertise =
             socketley::settings::number<uint16_t>("SOCKETLEY_STORAGE_HTTP3_ADVERTISE").value_or(effective_port());
-        if (socketley::settings::flag("SOCKETLEY_STORAGE_HTTP3", true))
+        if (socketley::settings::flag("SOCKETLEY_STORAGE_HTTP3", true) || smb_quic())
             run->h3_open(effective_port(), advertise, get_shard_index(), std::max<uint32_t>(get_shards(), 1),
-                         std::string(get_cert_path()), std::string(get_key_path()), std::string(get_ca_path()));
+                         std::string(get_cert_path()), std::string(get_key_path()), std::string(get_ca_path()),
+                         smb_quic());
     }
 #endif
     m_run = std::move(run);

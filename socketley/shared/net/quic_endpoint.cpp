@@ -250,18 +250,18 @@ struct endpoint
 namespace
 {
 
-// The ALPN a client offers that this endpoint's application speaks, or a fatal alert.
+// The first ALPN a client offers that this endpoint's application speaks, or a fatal alert.
 int alpn_select(SSL* ssl, const unsigned char** out, unsigned char* outlen, const unsigned char* in, unsigned int inlen,
                 void* arg)
 {
     (void)ssl;
-    const std::string_view want = static_cast<const app*>(arg)->alpn();
+    const app* a = static_cast<const app*>(arg);
     for (unsigned int p = 0; p < inlen;)
     {
         const unsigned int n = in[p];
         if (n == 0 || p + 1 + n > inlen)
             break;
-        if (n == want.size() && std::memcmp(in + p + 1, want.data(), n) == 0)
+        if (a->speaks(std::string_view(reinterpret_cast<const char*>(in + p + 1), n)))
         {
             *out = in + p + 1;
             *outlen = static_cast<unsigned char>(n);
@@ -1436,7 +1436,7 @@ void endpoint::stop()
     auto all = conns;
     for (auto& hc : all)
     {
-        ngtcp2_ccerr_set_application_error(&hc->err, a->no_error(), nullptr, 0);
+        ngtcp2_ccerr_set_application_error(&hc->err, a->no_error_of(*hc), nullptr, 0);
         close(hc);
     }
     if (tm_armed && !loop->submit_timeout_remove(&tm)) {}

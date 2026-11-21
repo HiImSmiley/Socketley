@@ -2076,6 +2076,7 @@ lua_config() {
     echo "│                        │ only an admin key may name one      │"
     echo "│ --smb <port>           │ The buckets as network drives over  │"
     echo "│                        │ SMB 2/3, or address:port, [v6]:port;│"
+    echo "│                        │ ,quic also over QUIC (needs --tls); │"
     echo "│                        │ ,seal seals every session           │"
     echo "│ --shares <file>        │ The drives' shares: buckets, folders│"
     echo "│                        │ of them, read-only, from; re-read   │"
