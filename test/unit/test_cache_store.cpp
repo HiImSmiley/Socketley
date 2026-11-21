@@ -511,9 +511,9 @@ TEST_CASE("cache_store eviction")
     cache_store store;
     // The limit counts the containers, not just the payload: a key costs what
     // its strings allocate plus ~74 for the map node and, while a limit is
-    // configured, ~139 more for the LRU bookkeeping.  A 40-byte value is past
+    // configured, ~105 more for the LRU bookkeeping.  A 40-byte value is past
     // the small-string limit and takes a 64-byte heap block of its own, so an
-    // entry below is ~279 bytes: 600 holds two of them and evicts on the third.
+    // entry below is ~245 bytes: 600 holds two of them and evicts on the third.
     store.set_max_memory(600);
     store.set_eviction(evict_allkeys_lru);
 
@@ -884,12 +884,12 @@ TEST_CASE("cache_store memory accounting past the small-string limit")
     SUBCASE("a key and value past the limit are charged for their heap blocks")
     {
         // The shape that used to read 1.4x low: 26-byte key, 100-byte value.
-        // The key exists three times over — once in the map node, once in the
-        // LRU list node, once as the LRU map's key — and each copy owns a block.
+        // The key exists twice over — once in the map node, once as the LRU's
+        // map key — and each copy owns a block.
         const std::string key(26, 'k');
         const std::string val(100, 'v');
 
-        const size_t floor_ = fixed + 3 * heap_block(key.size()) + heap_block(val.size());
+        const size_t floor_ = fixed + 2 * heap_block(key.size()) + heap_block(val.size());
         CHECK(reported_cost(key, val, true) >= floor_);
     }
 
@@ -914,12 +914,11 @@ TEST_CASE("cache_store memory accounting past the small-string limit")
         const size_t lru_fixed = reported_cost(short_key, val, true)
                                - reported_cost(short_key, val, false);
 
-        // For a longer key it is that plus the two extra copies of the key.
-        // Their bytes were counted nowhere — the map node's copy was counted
-        // once and stood in for all three.
+        // For a longer key it is that plus the LRU's copy of the key, whose
+        // bytes were once counted nowhere: the map node's copy stood in for it.
         const size_t lru_long = reported_cost(long_key, val, true)
                               - reported_cost(long_key, val, false);
-        CHECK(lru_long >= lru_fixed + 2 * heap_block(long_key.size()));
+        CHECK(lru_long >= lru_fixed + heap_block(long_key.size()));
     }
 
     SUBCASE("with no limit configured there is no LRU to charge for")
@@ -953,7 +952,7 @@ TEST_CASE("cache_store memory accounting past the small-string limit")
         // 234 B/key was right and 340 B/key was not; the difference is entirely
         // in these blocks.  Reading low is what lets a cache with --maxmemory
         // 256M settle well above 256 MB, so the check is one-sided on purpose.
-        const size_t floor_ = size_t(n) * (fixed + 3 * heap_block(26) + heap_block(val.size()));
+        const size_t floor_ = size_t(n) * (fixed + 2 * heap_block(26) + heap_block(val.size()));
         CHECK(store.get_memory_used() - empty >= floor_);
     }
 
@@ -4746,11 +4745,14 @@ TEST_CASE("allkeys-random evicts a key drawn from the whole keyspace, never the 
             keys.push_back("k" + std::to_string(i));
             REQUIRE(store.set(keys.back(), std::string(200, 'v')));
         }
-        // Past the limit by one more key, which costs exactly the keys it pushes out.
-        while (store.get_memory_used() + 600 < 64 * 1024)
+        // Full: the next key, costing what the last one did, would not fit, so writing it evicts.
+        size_t per_key = 0;
+        while (per_key == 0 || store.get_memory_used() + per_key <= 64 * 1024)
         {
+            const size_t before = store.get_memory_used();
             keys.push_back("k" + std::to_string(keys.size()));
             REQUIRE(store.set(keys.back(), std::string(200, 'v')));
+            per_key = store.get_memory_used() > before ? store.get_memory_used() - before : per_key;
         }
         REQUIRE(store.set("new", std::string(200, 'n')));
         CHECK(store.exists("new"));

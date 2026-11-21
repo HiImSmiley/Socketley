@@ -886,7 +886,7 @@ size_t cache_store::value_cost(std::string_view key) const
 size_t cache_store::key_cost(std::string_view key) const
 {
     return stored_string(key) + key_entry_overhead + value_cost(key)
-         + (m_lru_map.count(key) ? lru_entry_overhead + lru_key_copies(key.size()) : 0)
+         + (m_lru.contains(key) ? lru_entry_overhead + lru_key_copies(key.size()) : 0)
          + (m_expiry.count(key) ? expiry_entry_overhead : 0);
 }
 
@@ -3363,11 +3363,11 @@ void cache_store::flush_all()
             retired(cache_store& s)
                 : data(std::move(s.m_data)), lists(std::move(s.m_lists)), sets(std::move(s.m_sets)),
                   hashes(std::move(s.m_hashes)), zsets(std::move(s.m_zsets)), streams(std::move(s.m_streams)),
-                  expiry(std::move(s.m_expiry)), lru_order(std::move(s.m_lru_order)), lru_map(std::move(s.m_lru_map))
+                  expiry(std::move(s.m_expiry)), lru(std::move(s.m_lru))
             {
             }
             string_map data; list_map lists; set_map sets; hash_map hashes; zset_map zsets; stream_map streams;
-            expiry_map expiry; std::list<std::string> lru_order; decltype(m_lru_map) lru_map;
+            expiry_map expiry; socketley::util::lru_index<char> lru;
         };
         std::unique_ptr<garbage> r = std::make_unique<retired>(*this);
         // With no thread to be had it is freed here, as every flush was.
@@ -3386,8 +3386,7 @@ void cache_store::flush_all()
     m_zset_members = 0;
     m_expiry.clear();
     m_current_memory = 0;
-    m_lru_order.clear();
-    m_lru_map.clear();
+    m_lru.clear();
 }
 
 bool cache_store::load_owned(std::string_view path, size_t offset, uint32_t shard_index, uint32_t shard_count)
@@ -3880,14 +3879,10 @@ void cache_store::rebuild_lru()
 
 void cache_store::drop_lru(std::string_view key)
 {
-    // Transparent find — no std::string allocation for the lookup.
-    auto it = m_lru_map.find(key);
-    if (it == m_lru_map.end())
+    if (!m_lru.erase(key))
         return;
-    m_lru_order.erase(it->second);
-    m_lru_map.erase(it);
-    // The two copies of the key go with them, counted here because entering
-    // and leaving the LRU is the only thing that creates or destroys them.
+    // The copy of the key goes with it, counted here because entering and
+    // leaving the LRU is the only thing that creates or destroys it.
     track_sub(lru_key_copies(key.size()));
 }
 
@@ -3896,24 +3891,12 @@ void cache_store::touch_lru(std::string_view key)
     if (__builtin_expect(m_max_memory == 0, 1))
         return;  // No memory limit, skip LRU tracking
 
-    // Use transparent lookup (string_view) to avoid string allocation on find()
-    auto it = m_lru_map.find(key);
-    if (it != m_lru_map.end())
-    {
-        // Relink the existing node rather than destroying and rebuilding it,
-        // because erase plus push_back copies the key string again on every
-        // cache hit.
-        m_lru_order.splice(m_lru_order.end(), m_lru_order, it->second);
-    }
-    else
-    {
-        std::string k(key);
-        m_lru_order.push_back(k);
-        m_lru_map[std::move(k)] = std::prev(m_lru_order.end());
-        // Two more copies of the key now exist and nothing else counts them,
-        // while the splice branch allocates nothing.
-        track_add(lru_key_copies(key.size()));
-    }
+    // A hit relinks the node with no allocation; only a key new to the order
+    // is copied, and that copy is counted.
+    if (m_lru.touch(key))
+        return;
+    m_lru.use(std::string(key));
+    track_add(lru_key_copies(key.size()));
 }
 
 bool cache_store::try_evict(size_t needed, const std::string_view* protect)
@@ -3923,80 +3906,76 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
 
     // Same measure check_memory uses — evicting against payload alone would
     // stop far short of the limit the caller actually set.
-    while (get_memory_used() + needed > m_max_memory && !m_lru_order.empty())
+    while (get_memory_used() + needed > m_max_memory && !m_lru.empty())
     {
         // The key the caller is writing is not a candidate, so when it is the
         // only thing left the write is refused rather than paid for with its
         // own data.
-        const bool protect_resident = (protect != nullptr && m_lru_map.count(*protect) != 0);
-        const bool pinned_resident  = (m_pinned != nullptr && m_lru_map.count(*m_pinned) != 0
+        const bool protect_resident = (protect != nullptr && m_lru.contains(*protect));
+        const bool pinned_resident  = (m_pinned != nullptr && m_lru.contains(*m_pinned)
                                        && !(protect_resident && *m_pinned == *protect));
-        const size_t candidates = m_lru_order.size() - (protect_resident ? 1 : 0)
-                                                     - (pinned_resident ? 1 : 0);
+        const size_t candidates = m_lru.size() - (protect_resident ? 1 : 0)
+                                               - (pinned_resident ? 1 : 0);
         if (candidates == 0)
             break;
 
-        // Both branches go through drop_lru(), which is the one place that
-        // knows what leaving the LRU costs, so an eviction path that skipped
-        // it would leak those bytes into the reported figure.
         auto is_held = [&](std::string_view k) {
             return (protect_resident && k == *protect) || (pinned_resident && k == *m_pinned);
         };
 
         size_t skip = 0;
-        auto node = m_lru_order.end();
+        std::string victim;
+        bool found = false;
         if (m_eviction != evict_allkeys_lru)   // evict_allkeys_random
         {
             static thread_local std::mt19937 rng(std::random_device{}());
 
             // A random bucket, then a random key in its chain, as Redis samples, since walking the order to a random index costs half the keyspace per victim.
-            const size_t buckets = m_lru_map.bucket_count();
-            for (int tries = 0; tries < 64 && node == m_lru_order.end(); ++tries)
+            const size_t buckets = m_lru.bucket_count();
+            for (int tries = 0; tries < 64 && !found; ++tries)
             {
                 const size_t b   = std::uniform_int_distribution<size_t>(0, buckets - 1)(rng);
-                const size_t len = m_lru_map.bucket_size(b);
+                const size_t len = m_lru.bucket_size(b);
                 if (len == 0)
                     continue;
-                auto it = m_lru_map.begin(b);
-                std::advance(it, static_cast<std::ptrdiff_t>(
-                                     std::uniform_int_distribution<size_t>(0, len - 1)(rng)));
-                if (!is_held(it->first))
-                    node = it->second;
+                const size_t pick = std::uniform_int_distribution<size_t>(0, len - 1)(rng);
+                size_t at = 0;
+                m_lru.each_in_bucket(b, [&](const std::string& k, char&) {
+                    if (at++ == pick && !is_held(k))
+                    {
+                        victim = k;
+                        found  = true;
+                    }
+                });
             }
 
             // A table emptied far below its bucket count rarely lands a sample, and the walk below is short there.
-            if (node == m_lru_order.end())
+            if (!found)
                 skip = std::uniform_int_distribution<size_t>(0, candidates - 1)(rng);
         }
 
-        // The LRU policy takes the front of the order and the random one the
-        // skip'th candidate, both stepping over the protected keys if they are
-        // in their path.
-        for (auto n = node == m_lru_order.end() ? m_lru_order.begin() : m_lru_order.end();
-             n != m_lru_order.end(); ++n)
-        {
-            if (is_held(*n))
-                continue;
-            if (skip == 0)
-            {
-                node = n;
-                break;
-            }
-            --skip;
-        }
-        if (node == m_lru_order.end())
+        // The LRU policy takes the coldest key and the random one the skip'th
+        // candidate from there, both stepping over the protected keys.
+        if (!found)
+            m_lru.each_cold_first([&](const std::string& k, char&) {
+                if (is_held(k))
+                    return true;
+                if (skip == 0)
+                {
+                    victim = k;
+                    found  = true;
+                    return false;
+                }
+                --skip;
+                return true;
+            });
+        if (!found)
             break;
-        std::string victim = *node;
 
-        const size_t order_before = m_lru_order.size();
+        // drop_lru() is the one place that knows what leaving the LRU costs,
+        // so an eviction path that skipped it would leak those bytes into the
+        // reported figure.
         drop_lru(victim);
-        if (m_lru_order.size() == order_before)
-        {
-            // The map held no entry for this node, which cannot happen while
-            // the two stay in step, and leaving it in place would spin here
-            // forever.
-            m_lru_order.erase(node);
-        }
         m_expiry.erase(victim);
 
         // Delete from whichever container holds it

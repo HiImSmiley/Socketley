@@ -20,6 +20,7 @@
 #include "stream_log.h"
 #include "heap_cost.h"
 
+#include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
 
 using string_map = key_table<std::string>;
@@ -704,8 +705,7 @@ private:
 
     void touch_lru(std::string_view key);
 
-    // Remove a key from both LRU structures together, because erasing only
-    // from m_lru_map orphans the node and touch_lru then appends a second one.
+    // Takes a key out of the eviction order, with the bytes its copy there cost.
     void drop_lru(std::string_view key);
 
     // `protect`, when not null, names the key try_evict() may not take -- the
@@ -754,7 +754,7 @@ private:
     // string takes past its SSO buffer depends on the length and is charged at
     // the payload sites.
     static constexpr size_t key_entry_overhead    = 74;
-    static constexpr size_t lru_entry_overhead    = 139;
+    static constexpr size_t lru_entry_overhead    = 105;
     static constexpr size_t expiry_entry_overhead = 64;
     static constexpr size_t list_elem_overhead    = 32;
     static constexpr size_t set_elem_overhead     = 64;
@@ -813,12 +813,12 @@ private:
         return malloc_chunk((new_len < 2 * cap ? 2 * cap : new_len) + 1);
     }
 
-    // The LRU keeps two further copies of the key and nothing else counts
-    // their bytes, tracked by touch_lru/drop_lru because those two decide
-    // whether a key is in the LRU at all.
+    // The LRU keeps one further copy of the key and nothing else counts its
+    // bytes, tracked by touch_lru/drop_lru because those two decide whether a
+    // key is in the LRU at all.
     static constexpr size_t lru_key_copies(size_t key_len)
     {
-        return key_len <= sso_capacity ? 0 : 2 * malloc_chunk(key_len + 1);
+        return key_len <= sso_capacity ? 0 : malloc_chunk(key_len + 1);
     }
 
     // What a brand new key costs, added by callers to what they pass
@@ -936,7 +936,7 @@ private:
     {
         return (m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size()
                 + m_zsets.size() + m_streams.size()) * key_entry_overhead
-             + m_lru_map.size() * lru_entry_overhead
+             + m_lru.size() * lru_entry_overhead
              + m_expiry.size()  * expiry_entry_overhead
              + m_list_elems     * list_elem_overhead
              + m_set_elems      * set_elem_overhead
@@ -979,8 +979,8 @@ private:
     size_t m_hash_fields = 0;
     size_t m_zset_members = 0;
     eviction_policy m_eviction = evict_none;
-    std::list<std::string> m_lru_order;
-    std::unordered_map<std::string, std::list<std::string>::iterator, string_hash, string_equal> m_lru_map;
+    // The eviction order, its links in the map's nodes; the value is unused.
+    socketley::util::lru_index<char> m_lru;
     // The key a pin_source holds, which try_evict() skips as it skips `protect`.
     const std::string_view* m_pinned = nullptr;
 

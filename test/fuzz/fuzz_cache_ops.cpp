@@ -52,9 +52,9 @@
 //     may carry usage past the ceiling, by the single expiry node it adds and
 //     not a byte more.  The reasoning is at OP_EXPIRE, where it is enforced.
 //
-//  4. THE LRU AND THE KEY MAPS AGREE.  m_lru_order and m_lru_map must be a
-//     bijection: same size, no key twice, and every map iterator must still
-//     point at the node holding its own key.  Every key in the LRU must be a
+//  4. THE LRU AND THE KEY MAPS AGREE.  m_lru's order and its map must be a
+//     bijection: same size, no key twice, and every node must still name its
+//     own key.  Every key in the LRU must be a
 //     live key, and while a limit is configured every live key must be in the
 //     LRU.  This is the invariant the orphaned-node bug broke, and it is
 //     invisible from outside the class until eviction drops a live key — which
@@ -70,7 +70,7 @@
 //
 // ─── ON REACHING INSIDE THE CLASS ───────────────────────────────────────────
 //
-// Invariants 2 and 4 are about m_lru_order, m_lru_map, m_current_memory and the
+// Invariants 2 and 4 are about m_lru, m_current_memory and the
 // element counters, all private.  There are three ways to get at them: add a
 // friend declaration to cache_store.h, add a test-only accessor, or redefine
 // the access specifier for this translation unit.  The first two change
@@ -639,27 +639,21 @@ void check_structure(cache_store& s)
     for (int& c : lru_count) c = 0;
 
     size_t order_n = 0;
-    for (const std::string& k : s.m_lru_order)
-    {
+    s.m_lru.each_cold_first([&](const std::string& k, char&) {
         const int i = key_index(k);
         CACHE_CHECK(i >= 0, "the LRU order holds a key that no operation ever wrote");
         lru_count[i]++;
         CACHE_CHECK(lru_count[i] == 1,
                     "the same key appears twice in the LRU order — eviction will walk the stale "
                     "node and delete the live key it names");
+        const auto h = s.m_lru.locate(k);
+        CACHE_CHECK(h != nullptr && socketley::util::lru_index<char>::key(h) == k,
+                    "an LRU node does not name the map entry holding its own key");
         order_n++;
-    }
-    CACHE_CHECK(s.m_lru_map.size() == order_n,
+        return true;
+    });
+    CACHE_CHECK(s.m_lru.size() == order_n,
                 "the LRU map and the LRU order hold different numbers of keys");
-
-    for (const auto& entry : s.m_lru_map)
-    {
-        const int i = key_index(entry.first);
-        CACHE_CHECK(i >= 0, "the LRU map holds a key that no operation ever wrote");
-        CACHE_CHECK(lru_count[i] == 1, "an LRU map entry names a key that is not in the LRU order");
-        CACHE_CHECK(*entry.second == entry.first,
-                    "an LRU map iterator does not point at the node holding its own key");
-    }
 
     // --- 4b: an LRU entry names a live key, and (with a limit) every live key
     //         is in the LRU ---
@@ -711,15 +705,14 @@ void check_structure(cache_store& s)
 
     // --- 2: the reported payload is never below what the strings must allocate ---
     //
-    // A key's block is counted once for the map node, and twice more when the
-    // key is in the LRU (the m_lru_order node and the m_lru_map key own a copy
-    // each).  Whether it is in the LRU is *observed* rather than derived from
+    // A key's block is counted once for the map node, and once more when the
+    // key is in the LRU (its map's key owns a copy).  Whether it is in the LRU is *observed* rather than derived from
     // the limit, so this stays a statement about bytes and not about
     // cache_store's own rules.
     auto key_floor = [&](std::string_view k) {
         size_t bytes = string_floor(k.size());
-        if (s.m_lru_map.count(k))
-            bytes += 2 * heap_block(k.size());
+        if (s.m_lru.contains(k))
+            bytes += heap_block(k.size());
         return bytes;
     };
 
@@ -776,7 +769,7 @@ void check_structure(cache_store& s)
 
     // --- 2b: an empty store owes nothing ---
     if (s.m_data.empty() && s.m_lists.empty() && s.m_sets.empty() && s.m_hashes.empty() && s.m_zsets.empty()
-        && s.m_streams.empty() && s.m_lru_map.empty())
+        && s.m_streams.empty() && s.m_lru.empty())
     {
         CACHE_FINDING("mem-baseline", s.m_current_memory == 0,
                       "every key is gone but the store still believes it holds payload — "
@@ -999,13 +992,13 @@ void snapshot_lru(world& w, lru_snapshot& snap)
         snap.present[i] = (w.sh[i].type != T_NONE);
     }
     int p = 0;
-    for (const std::string& k : w.store.m_lru_order)
-    {
+    w.store.m_lru.each_cold_first([&](const std::string& k, char&) {
         const int i = key_index(k);
         if (i >= 0)
             snap.pos[i] = p;
         p++;
-    }
+        return true;
+    });
 }
 
 // Which keys eviction was allowed to take, as opposed to how many.
@@ -1016,7 +1009,7 @@ void snapshot_lru(world& w, lru_snapshot& snap)
 // deal weaker than the property it stands for.  The two sharp statements, both
 // of them free of arithmetic:
 //
-//   * Eviction takes from m_lru_order and nowhere else.  A key that was live
+//   * Eviction takes from m_lru and nowhere else.  A key that was live
 //     but *not in that order* is one try_evict() could not have reached, so if
 //     it is gone, something else dropped it — and the store has no other
 //     mechanism that may.  This is the shape of the defect that once left an
@@ -1040,7 +1033,7 @@ void check_evictable(world& w, const lru_snapshot& snap, int wrote_key)
 
         CACHE_FINDING("evict-not-candidate", !(snap.present[i] && snap.pos[i] < 0),
                       "a key vanished that was not in the eviction order — try_evict() takes "
-                      "from m_lru_order and nothing else may remove a live key, so the order "
+                      "from m_lru and nothing else may remove a live key, so the order "
                       "and the map have come apart");
 
         CACHE_FINDING("evict-wrote-key", i != wrote_key,
@@ -1052,7 +1045,7 @@ void check_evictable(world& w, const lru_snapshot& snap, int wrote_key)
 
 // After an LRU-policy step: everything that was evicted must have been older
 // than everything that survived.  try_evict takes from the front of
-// m_lru_order, so this holds by construction — unless the order and the map
+// m_lru, so this holds by construction — unless the order and the map
 // have come apart, which is exactly the bug that dropped a live,
 // most-recently-used key.  The key the step itself wrote is excluded: it is
 // touched to the back after eviction runs, so its own position says nothing.
@@ -1325,10 +1318,12 @@ bool run_step(world& w, const step& s)
     auto refusal_excusable_for = [&](const std::string& named, const std::string* kept = nullptr) -> bool {
         if (!had_limit)  return false;   // nothing may be refused for memory at all
         if (!can_evict)  return true;    // nothing may be freed to make room
-        for (const std::string& lk : w.store.m_lru_order)
-            if (lk != named && (kept == nullptr || lk != *kept))
-                return false;            // a candidate was still standing there
-        return true;
+        bool alone = true;
+        w.store.m_lru.each_cold_first([&](const std::string& lk, char&) {
+            alone = lk == named || (kept != nullptr && lk == *kept);
+            return alone;                // a candidate was still standing there
+        });
+        return alone;
     };
     auto refusal_excusable = [&]() -> bool { return refusal_excusable_for(k); };
 
