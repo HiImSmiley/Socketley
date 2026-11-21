@@ -885,22 +885,7 @@ void jmap_session::method(const std::string& name, const json::jvalue& args, con
         name == "Identity/changes" || name == "EmailSubmission/changes")
         return changes(name.substr(0, name.find('/')), args, std::move(done));
     if (name == "SearchSnippet/get")
-    {
-        // No highlighting is made here: each Email's snippet is null, which a client shows as its preview.
-        std::string list, missing;
-        if (const json::jvalue* ids = json::member(args, "emailIds"); ids && ids->k == json::jvalue::kind::array)
-            for (const auto& v : ids->items)
-            {
-                where w;
-                std::string& to = v.k == json::jvalue::kind::string && locate(v.s, w) ? list : missing;
-                if (!to.empty())
-                    to += ",";
-                to += &to == &list ? "{\"emailId\":" + json::quote(v.s) + ",\"subject\":null,\"preview\":null}"
-                                               : json::quote(v.s);
-            }
-        return done({{"SearchSnippet/get", "{\"accountId\":" + json::quote(account_of(m_user)) + ",\"list\":[" + list +
-                                               "],\"notFound\":[" + missing + "]}"}});
-    }
+        return snippet_get(args, std::move(done));
     if (name == "Mailbox/queryChanges" || name == "Email/queryChanges" || name == "EmailSubmission/queryChanges")
         return done({{"error", "{\"type\":\"cannotCalculateChanges\"}"}});
     if (name == "EmailSubmission/get" || name == "EmailSubmission/query")

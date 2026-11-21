@@ -192,6 +192,8 @@ private:
     void mailbox_query(const json::jvalue& args, std::function<void(answer)> done);
     void mailbox_set(const json::jvalue& args, const std::shared_ptr<call_state>& cs, std::function<void(answer)> done);
     void email_get(const json::jvalue& args, std::function<void(answer)> done);
+    // SearchSnippet/get: each Email's subject and a preview of its text with what the filter looks for marked.
+    void snippet_get(const json::jvalue& args, std::function<void(answer)> done);
     void email_query(const json::jvalue& args, std::function<void(answer)> done);
     void email_set(const json::jvalue& args, const std::shared_ptr<call_state>& cs, std::function<void(answer)> done);
     void email_import(const json::jvalue& args, const std::shared_ptr<call_state>& cs, std::function<void(answer)> done);

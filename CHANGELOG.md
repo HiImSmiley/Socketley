@@ -108,6 +108,8 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **JMAP SearchSnippet/get** marks what a filter looks for: each Email's subject and a preview of up to 255 bytes of
+  its text around the first match, with `<mark>` around each and the rest escaped as HTML, where it answered null.
 - **IMAP SEARCH=FUZZY** (RFC 6203): `FUZZY` before a text key finds its words with typos forgiven and accents and
   case folded, as a search runtime does, and `RETURN (RELEVANCY)` scores what it finds; a search without `FUZZY`
   looks for the string as written, as before.

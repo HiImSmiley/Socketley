@@ -1179,6 +1179,220 @@ void jmap_session::email_get(const jvalue& args, std::function<void(answer)> don
     (*step)();
 }
 
+namespace
+{
+
+// What a filter looks for in the text, which a snippet marks: its text, body and subject strings, through AND and OR
+// but not under NOT, whose strings a message found does not hold.
+void snippet_terms(const jvalue& f, std::vector<std::string>& subject, std::vector<std::string>& body, int depth = 0)
+{
+    if (f.k != jvalue::kind::object || depth > 16)
+        return;
+    if (const jvalue* op = json::member(f, "operator"); op && op->k == jvalue::kind::string)
+    {
+        if (op->s == "NOT")
+            return;
+        if (const jvalue* cs = json::member(f, "conditions"); cs && cs->k == jvalue::kind::array)
+            for (const auto& c : cs->items)
+                snippet_terms(c, subject, body, depth + 1);
+        return;
+    }
+    for (const char* k : {"text", "subject", "body"})
+        if (const jvalue* v = json::member(f, k); v && v->k == jvalue::kind::string && !v->s.empty())
+        {
+            if (std::string_view(k) != "body")
+                subject.push_back(v->s);
+            if (std::string_view(k) != "subject")
+                body.push_back(v->s);
+        }
+}
+
+// Where `needle` first stands in `hay` at or after `from`, letters of either case alike, or npos.
+size_t find_ci(std::string_view hay, std::string_view needle, size_t from)
+{
+    if (needle.empty() || hay.size() < needle.size())
+        return std::string_view::npos;
+    for (size_t i = from; i + needle.size() <= hay.size(); ++i)
+    {
+        size_t k = 0;
+        while (k < needle.size() && socketley::ascii::lower(hay[i + k]) == socketley::ascii::lower(needle[k]))
+            ++k;
+        if (k == needle.size())
+            return i;
+    }
+    return std::string_view::npos;
+}
+
+void html_into(std::string& out, std::string_view s)
+{
+    for (const char c : s)
+        switch (c)
+        {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            default: out += c;
+        }
+}
+
+// `text` as HTML with each place a term stands wrapped in <mark>, earliest first; empty where no term stands in it.
+std::string marked(std::string_view text, const std::vector<std::string>& terms)
+{
+    std::string out;
+    bool any = false;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t best = std::string_view::npos, len = 0;
+        for (const auto& t : terms)
+            if (const size_t p = find_ci(text, t, at); p < best || (p == best && t.size() > len))
+            {
+                best = p;
+                len = t.size();
+            }
+        if (best == std::string_view::npos)
+            break;
+        html_into(out, text.substr(at, best - at));
+        out += "<mark>";
+        html_into(out, text.substr(best, len));
+        out += "</mark>";
+        any = true;
+        at = best + len;
+    }
+    if (!any)
+        return {};
+    html_into(out, text.substr(at));
+    return out;
+}
+
+// At most 255 bytes of `text` around the first place a term stands, its runs of space made one, cut at characters.
+std::string preview_window(std::string_view text, const std::vector<std::string>& terms)
+{
+    std::string flat;
+    for (const char c : text)
+    {
+        const bool space = c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        if (!space)
+            flat += c;
+        else if (!flat.empty() && flat.back() != ' ')
+            flat += ' ';
+    }
+    size_t first = std::string::npos;
+    for (const auto& t : terms)
+        first = std::min(first, find_ci(flat, t, 0));
+    if (first == std::string::npos)
+        return {};
+    // From the word some sixty bytes before the first mark, to the last whole word within 255 bytes.
+    size_t from = first > 60 ? first - 60 : 0;
+    if (from > 0)
+    {
+        const size_t space = flat.find(' ', from);
+        from = space != std::string::npos && space < first ? space + 1 : first;
+    }
+    size_t to = std::min(flat.size(), from + 255);
+    if (to < flat.size())
+    {
+        const size_t space = flat.rfind(' ', to);
+        if (space != std::string::npos && space > first)
+            to = space;
+        while (to > from && (static_cast<unsigned char>(flat[to]) & 0xc0) == 0x80)
+            --to;
+    }
+    while (to > from && flat[to - 1] == ' ')
+        --to;
+    return flat.substr(from, to - from);
+}
+
+}   // namespace
+
+void jmap_session::snippet_get(const jvalue& args, std::function<void(answer)> done)
+{
+    struct job
+    {
+        std::vector<std::string> ids, subject_terms, body_terms;
+        size_t at{0};
+        std::string list, missing;
+        bool looping{false}, waiting{false};
+    };
+    auto j = std::make_shared<job>();
+    if (const jvalue* ids = json::member(args, "emailIds"); ids && ids->k == jvalue::kind::array)
+    {
+        if (!get_ids(ids, j->ids))
+            return done({{"error", set_error("requestTooLarge")}});
+    }
+    if (const jvalue* f = json::member(args, "filter"))
+        snippet_terms(*f, j->subject_terms, j->body_terms);
+    auto step = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak = step;
+    *step = [this, j, weak, done, alive = m_alive] {
+        auto self = weak.lock();
+        if (!*alive || !self)
+            return;
+        j->looping = true;
+        while (j->at < j->ids.size())
+        {
+            const std::string id = j->ids[j->at++];
+            where w;
+            if (!locate(id, w))
+            {
+                j->missing += (j->missing.empty() ? "" : ",") + q(id);
+                continue;
+            }
+            const imap_message m = *w.m();
+            const auto write = [this, j, id, key = m.key](std::shared_ptr<const std::string> bytes) {
+                std::string subject, preview;
+                if (bytes)
+                {
+                    const std::string_view whole(*bytes);
+                    const std::string_view head = header_block(whole);
+                    if (!j->subject_terms.empty())
+                        subject = marked(mime::decode_words(header_value(head, "Subject")), j->subject_terms);
+                    if (!j->body_terms.empty())
+                    {
+                        std::vector<std::string> texts;
+                        body_texts(whole, m_store.structure(key, bytes).get(), texts);
+                        std::string all;
+                        for (const auto& t : texts)
+                            all += (all.empty() ? "" : " ") + t;
+                        preview = marked(preview_window(all, j->body_terms), j->body_terms);
+                    }
+                }
+                j->list += std::string(j->list.empty() ? "" : ",") + "{\"emailId\":" + q(id) +
+                           ",\"subject\":" + (subject.empty() ? "null" : q(subject)) +
+                           ",\"preview\":" + (preview.empty() ? "null" : q(preview)) + "}";
+            };
+            if (j->subject_terms.empty() && j->body_terms.empty())
+            {
+                write(nullptr);
+                continue;
+            }
+            j->waiting = true;
+            const auto got = [j, self, write, alive](std::shared_ptr<const std::string> b) {
+                if (!*alive)
+                    return;
+                write(b);
+                j->waiting = false;
+                if (!j->looping)
+                    (*self)();
+            };
+            if (j->body_terms.empty())
+                m_store.head(m.key, m.size, got);
+            else
+                m_store.body(m.key, m.size, got);
+            if (j->waiting)
+            {
+                j->looping = false;
+                return;
+            }
+        }
+        j->looping = false;
+        done({{"SearchSnippet/get", "{\"accountId\":" + q(account_of(m_user)) + ",\"list\":[" + j->list +
+                                        "],\"notFound\":[" + j->missing + "]}"}});
+    };
+    (*step)();
+}
+
 void jmap_session::email_query(const jvalue& args, std::function<void(answer)> done)
 {
     using cand = query_cand;
