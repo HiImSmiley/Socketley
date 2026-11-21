@@ -45,9 +45,9 @@ dirs=$(printf '%s:' "${MNTS[@]}" | sed 's/:$//')
 errors=0; bad=0; reads=0
 for r in 1 2 3 4; do
     fio --name=j --directory="$dirs" --ioengine=libaio --direct=1 --rw=write --bs=1M --iodepth=8 --numjobs=64 --size=16M \
-        --verify=crc32c --do_verify=0 > "$T/w$r.out" 2>&1
+        --verify=crc32c --do_verify=0 --verify_state_save=0 > "$T/w$r.out" 2>&1
     fio --name=j --directory="$dirs" --ioengine=libaio --direct=1 --rw=read --bs=1M --iodepth=8 --numjobs=64 --size=16M \
-        --verify=crc32c --group_reporting > "$T/r$r.out" 2>&1
+        --verify=crc32c --verify_state_load=0 --group_reporting > "$T/r$r.out" 2>&1
     e=$(grep -c 'io_u error' "$T/r$r.out"); v=$(grep -ci 'verify.*bad\|bad magic\|crc32c.*wanted' "$T/r$r.out")
     n=$(sed -n 's/.*READ: bw=.*io=\([0-9.]*[KMG]i*B\).*/\1/p' "$T/r$r.out" | head -1)
     echo "  round $r: $e read errors, $v bad blocks, read ${n:-nothing}"
