@@ -37,6 +37,14 @@ struct slot
 };
 static_assert(sizeof(slot) == 16);
 
+// A slot of the table at `table`, read and written as bytes: the image is the caller's, whatever its alignment.
+inline slot slot_at(const uint8_t* table, uint64_t i)
+{
+    slot s;
+    std::memcpy(&s, table + i * sizeof(slot), sizeof s);
+    return s;
+}
+
 std::string_view trim(std::string_view s)
 {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
@@ -208,15 +216,16 @@ std::string filter_builder::build() const
     h.bits = bits;
     std::string out(sizeof h + (size_t(1) << bits) * sizeof(slot), '\0');
     std::memcpy(out.data(), &h, sizeof h);
-    auto* table = reinterpret_cast<slot*>(out.data() + sizeof h);
+    auto* table = reinterpret_cast<uint8_t*>(out.data() + sizeof h);
     const uint64_t mask = (uint64_t(1) << bits) - 1;
     for (const rule* r : order)
     {
         const uint64_t hv = key_hash(h.k0, h.k1, r->name);
         uint64_t i = hv & mask;
-        while (table[i].h != 0)
+        while (slot_at(table, i).h != 0)
             i = (i + 1) & mask;
-        table[i] = slot{hv, r->list, r->kind, r->scope, r->line};
+        const slot s{hv, r->list, r->kind, r->scope, r->line};
+        std::memcpy(table + i * sizeof(slot), &s, sizeof s);
     }
     return out;
 }
@@ -244,7 +253,6 @@ filter_view::verdict filter_view::check(std::string_view wire) const
     verdict blocked;
     if (!m_table)
         return blocked;
-    const auto* table = reinterpret_cast<const slot*>(m_table);
     // Every suffix of the name, from the name itself up to its top label.
     for (size_t at = 0; at < wire.size() && wire[at];)
     {
@@ -252,9 +260,11 @@ filter_view::verdict filter_view::check(std::string_view wire) const
         const bool whole = at == 0;
         const uint64_t hv = key_hash(m_k0, m_k1, suffix);
         // A table at most three quarters full ends every probe at an empty slot.
-        for (uint64_t i = hv & m_mask, probes = 0; table[i].h != 0 && probes <= m_mask; i = (i + 1) & m_mask, ++probes)
+        for (uint64_t i = hv & m_mask, probes = 0; probes <= m_mask; i = (i + 1) & m_mask, ++probes)
         {
-            const slot& s = table[i];
+            const slot s = slot_at(m_table, i);
+            if (s.h == 0)
+                break;
             if (s.h != hv)
                 continue;
             const bool applies = whole ? s.scope == filter_rule::exact || s.scope == filter_rule::name_and_below

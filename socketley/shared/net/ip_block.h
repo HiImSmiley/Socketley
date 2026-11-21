@@ -51,8 +51,10 @@ struct ip_block
         {
             out.family = AF_INET6;
             out.bits = static_cast<uint8_t>(bits < 0 ? 128 : bits);
-            // An IPv4 address written as IPv6 is the IPv4 one, as a peer is matched, its prefix below the 96 bits.
-            if (IN6_IS_ADDR_V4MAPPED(reinterpret_cast<const in6_addr*>(out.addr)) && out.bits >= 96)
+            // An IPv4 address written as IPv6 is the IPv4 one, as a peer is matched, its prefix below the 96 bits. Its
+            // bytes compared as bytes: addr lies at offset 1 of the struct, where an in6_addr may not be read.
+            static constexpr uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+            if (std::memcmp(out.addr, mapped, sizeof mapped) == 0 && out.bits >= 96)
             {
                 std::memmove(out.addr, out.addr + 12, 4);
                 out.family = AF_INET;

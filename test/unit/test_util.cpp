@@ -8,6 +8,7 @@
 #include "shared/util/settings.h"
 #include "shared/util/proc_stat.h"
 #include "shared/util/byte_codec.h"
+#include "shared/net/ip_block.h"
 #include "shared/net/rate_bucket.h"
 #include "shared/runtime/stats_text.h"
 #include "shared/loop/line_framing.h"
@@ -416,6 +417,26 @@ TEST_CASE("rate_table: a client is its IPv4 address or its IPv6 /64, and a full 
     CHECK(t.take(a, 1, 1, 3500));
     CHECK(t.size() == 1);
     CHECK_FALSE(t.take(a, 1, 1, 3500));
+}
+
+TEST_CASE("ip_block: an IPv4 address written as IPv6 is the IPv4 block, its prefix less the 96 bits")
+{
+    // Read from the struct's own bytes, at an offset no in6_addr may be read from (UBSan's misaligned load before).
+    socketley::ip_block b;
+    REQUIRE(socketley::ip_block::parse("::ffff:192.0.2.0/120", b));
+    CHECK(b.family == AF_INET);
+    CHECK(b.bits == 24);
+    CHECK(b.addr[0] == 192);
+    CHECK(b.addr[2] == 2);
+    REQUIRE(socketley::ip_block::parse("::ffff:192.0.2.7", b));
+    CHECK(b.family == AF_INET);
+    CHECK(b.bits == 32);
+    // Below 96 bits it stays an IPv6 block, and a block that is not mapped is IPv6 whatever its prefix.
+    REQUIRE(socketley::ip_block::parse("::ffff:0:0/80", b));
+    CHECK(b.family == AF_INET6);
+    REQUIRE(socketley::ip_block::parse("2001:db8::/112", b));
+    CHECK(b.family == AF_INET6);
+    CHECK(b.bits == 112);
 }
 
 TEST_CASE("rate_table: a client with a /48 of /64s does not reset another client's limit")
