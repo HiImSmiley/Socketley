@@ -2749,7 +2749,35 @@ def dnsresolver_seeds():
              b"plain.example\n# comment\n! comment\n||mod.example^$important\n/regex/\n")
     rrsig = (struct.pack("!HBBIIIH", 1, 13, 2, 300, 2000000000, 1700000000, 12345) + _dns_name("example.com") + b"s" * 64)
     nsec3 = bytes([1, 1, 0, 12, 4, 0xaa, 0xbb, 0xcc, 0xdd, 20]) + b"h" * 20 + bytes([0, 1, 0x40])
+
+    # R12: RRSIGs whose signer names another zone than the one that holds the set (an unrelated zone, the root, a
+    # child, the owner itself for a DS), and NSEC3 records of one zone whose salt and iterations change between them.
+    def sig(covered, labels, signer):
+        return struct.pack("!HBBIIIH", covered, 13, labels, 300, 2000000000, 1700000000, 4242) + _dns_name(signer) + b"S" * 64
+    def signed_answer(signers, qtype=1, rdata=bytes([192, 0, 2, 1])):
+        recs = _rr(q, qtype, rdata) + b"".join(_rr(q, 46, sig(qtype, 3, z)) for z in signers)
+        return (struct.pack("!HHHHHH", 0, 0x8400, 1, 1 + len(signers), 0, 0) + _dns_name("www.example.com")
+                + struct.pack("!HH", 1, 1) + recs)
+    def nsec3_rd(salt, iterations, flags=0):
+        return bytes([1, flags]) + struct.pack("!H", iterations) + bytes([len(salt)]) + salt + bytes([20]) + b"n" * 20 \
+            + bytes([0, 6, 0x40, 0x01, 0x00, 0x00, 0x00, 0x03])
+    varied = (struct.pack("!HHHHHH", 0, 0x8403, 1, 0, 3, 0) + _dns_name("www.example.com") + struct.pack("!HH", 1, 1)
+              + _rr(_dns_name("aaaa.example.com"), 50, nsec3_rd(b"\x01\x02", 0))
+              + _rr(_dns_name("bbbb.example.com"), 50, nsec3_rd(b"", 150))
+              + _rr(_dns_name("cccc.example.com"), 50, nsec3_rd(b"\xff" * 255, 65535, 1)))
+    # An upstream answer is validated when the bytes after the mode are odd in number (fuzz_dns_resolver.cpp).
+    def validating(m):
+        return m if len(m) % 2 else m + b"\0"
     return {
+        "signer_unrelated": b"\0" + validating(signed_answer(["unsigned.example.org"])),
+        "signer_root": b"\0" + validating(signed_answer([""])),
+        "signer_child": b"\0" + validating(signed_answer(["deeper.www.example.com"])),
+        "signer_two": b"\0" + validating(signed_answer(["unsigned.example.org", "example.com"])),
+        "signer_ds_self": b"\0" + validating(signed_answer(["www.example.com"], 43, struct.pack("!HBB", 4242, 13, 2) + b"d" * 32)),
+        "nsec3_salts_vary": b"\0" + validating(varied),
+        "nsec3_salt_empty": b"\4" + nsec3_rd(b"", 0),
+        "nsec3_salt_255": b"\4" + nsec3_rd(b"\xab" * 255, 65535, 1),
+        "nsec3_iter_max": b"\4" + nsec3_rd(b"\x01", 65535),
         "referral": b"\0" + referral,
         "answer_chain": b"\0" + answer,
         "poison": b"\0" + poison,
@@ -3731,6 +3759,14 @@ def doq_seeds():
         "uni": _doq_event(0, 3, framed),
         "reset": _doq_event(0, 0, framed[:5]) + bytes([0, 4, 0, 0]),
         "too_long": _doq_event(0, 0, framed + b"extra"),
+        # R12: FIN in odd places -- alone after a whole message, inside the length, right after it, on a stream that
+        # carried nothing, with data after it, and after two messages on one stream.
+        "fin_alone": _doq_event(0, 0, framed) + _doq_event(0, 1, b""),
+        "fin_in_length": _doq_event(0, 1, framed[:1]),
+        "fin_after_length": _doq_event(0, 1, framed[:2]),
+        "fin_empty_stream": _doq_event(4, 1, b""),
+        "after_fin": _doq_event(0, 1, framed) + _doq_event(0, 0, framed),
+        "two_then_fin": _doq_event(0, 0, framed + framed) + _doq_event(0, 1, b""),
     }
 
 

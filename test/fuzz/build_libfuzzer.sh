@@ -17,8 +17,11 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_spnego fuzz_protobuf_wire"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_spnego fuzz_protobuf_wire fuzz_quic_endpoint fuzz_doq fuzz_h2_client"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
+
+# Every target premake builds is built here, from the same sources (check_libfuzzer_sources.py).
+python3 "$ROOT/test/fuzz/check_libfuzzer_sources.py" "$ROOT" || { echo "libfuzzer build: its sources are not premake's"; exit 2; }
 
 want() {
     case " $WANT " in *" $1 "*) return 0 ;; *) return 1 ;; esac
@@ -129,7 +132,9 @@ want fuzz_dns_resolver && build fuzz_dns_resolver "$ROOT/test/fuzz/fuzz_dns_reso
     "$ROOT/socketley/shared/dns/wire.cpp" "$ROOT/socketley/shared/dns/message.cpp" "$ROOT/socketley/shared/dns/cache.cpp" \
     "$ROOT/socketley/shared/dns/filter.cpp" "$ROOT/socketley/shared/dns/resolver.cpp" \
     "$ROOT/socketley/shared/dns/resolver_validate.cpp" "$ROOT/socketley/shared/dns/validator.cpp" \
-    "$ROOT/socketley/shared/dns/canonical.cpp" -lcrypto
+    "$ROOT/socketley/shared/dns/canonical.cpp" "$ROOT/socketley/shared/dns/denial_cache.cpp" \
+    "$ROOT/socketley/shared/dns/policy.cpp" "$ROOT/socketley/shared/dns/text.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" -lcrypto
 want fuzz_metrics_text && build fuzz_metrics_text "$ROOT/test/fuzz/fuzz_metrics_text.cpp" \
     "$ROOT/socketley/runtime/metrics/metrics_text.cpp"
 want fuzz_metrics_query && build fuzz_metrics_query "$ROOT/test/fuzz/fuzz_metrics_query.cpp" -I"$ROOT/test/unit" \
@@ -141,7 +146,7 @@ want fuzz_metrics_rules && build fuzz_metrics_rules "$ROOT/test/fuzz/fuzz_metric
     "$ROOT/socketley/runtime/metrics/metrics_promql_parse.cpp" "$ROOT/socketley/runtime/metrics/metrics_promql_eval.cpp" \
     "$ROOT/socketley/shared/util/regex.cpp" "$ROOT/socketley/runtime/metrics/metrics_text.cpp"
 want fuzz_metrics_remote && build fuzz_metrics_remote "$ROOT/test/fuzz/fuzz_metrics_remote.cpp" \
-    "$ROOT/socketley/runtime/metrics/metrics_remote.cpp"
+    "$ROOT/socketley/runtime/metrics/metrics_remote.cpp" "$ROOT/socketley/shared/util/snappy.cpp"
 want fuzz_mqtt && build fuzz_mqtt "$ROOT/test/fuzz/fuzz_mqtt.cpp" "$ROOT/socketley/runtime/mqtt/mqtt_codec.cpp" \
     "$ROOT/socketley/runtime/mqtt/mqtt_topics.cpp" "$ROOT/socketley/runtime/mqtt/mqtt_broker.cpp" \
     "$ROOT/socketley/runtime/mqtt/mqtt_broker_store.cpp"
@@ -156,7 +161,8 @@ want fuzz_mail && build fuzz_mail "$ROOT/test/fuzz/fuzz_mail.cpp" "$ROOT/socketl
     "$ROOT/socketley/runtime/mail/mail_tls_policy.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lssl -lcrypto
 want fuzz_db && build fuzz_db "$ROOT/test/fuzz/fuzz_db.cpp" "$ROOT/socketley/runtime/db/db_doc.cpp" \
     "$ROOT/socketley/runtime/db/db_schema.cpp" "$ROOT/socketley/runtime/db/db_store.cpp" \
-    "$ROOT/socketley/runtime/db/db_log.cpp" "$ROOT/socketley/shared/crypto/jws.cpp" \
+    "$ROOT/socketley/shared/persist/segment_log_files.cpp" "$ROOT/socketley/shared/util/crc.cpp" \
+    "$ROOT/socketley/shared/crypto/jws.cpp" \
     "$ROOT/socketley/shared/crypto/key_file.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lcrypto
 want fuzz_http_codecs && build fuzz_http_codecs "$ROOT/test/fuzz/fuzz_http_codecs.cpp" "$ROOT/socketley/shared/http/hpack.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" "$ROOT/socketley/shared/util/crc.cpp"
@@ -166,7 +172,7 @@ want fuzz_decoders && build fuzz_decoders "$ROOT/test/fuzz/fuzz_decoders.cpp" "$
     "$ROOT/socketley/shared/net/idna.cpp" "$ROOT/socketley/shared/net/public_suffix.cpp" \
     "$ROOT/socketley/shared/util/base64.cpp" "$ROOT/socketley/shared/persist/tar_archive.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \
-    "$ROOT/socketley/shared/util/crc.cpp" -lpthread
+    "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/shared/util/gzip.cpp" -lpthread
 want fuzz_smb2 && build fuzz_smb2 "$ROOT/test/fuzz/fuzz_smb2.cpp" "$ROOT/socketley/runtime/storage/smb/smb_codec.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp"
 want fuzz_ntlmssp && build fuzz_ntlmssp "$ROOT/test/fuzz/fuzz_ntlmssp.cpp" "$ROOT/socketley/shared/crypto/ntlm.cpp" \
@@ -183,6 +189,15 @@ want fuzz_smb_server && build fuzz_smb_server "$ROOT/test/fuzz/fuzz_smb_server.c
     "$ROOT/socketley/shared/crypto/smb_kdf.cpp" "$ROOT/socketley/shared/storage/fs_names.cpp" \
     "$ROOT/socketley/shared/storage/fs_handles.cpp" \
     "$ROOT/socketley/shared/util/der.cpp" "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
+# The QUIC targets link the bundled OpenSSL 3.5 and ngtcp2, as the daemon does: ngtcp2's crypto backend needs 3.5's
+# QUIC API. Each includes the source it fuzzes (quic_endpoint.cpp, doq.cpp), as premake builds it.
+QUIC=(-I"$ROOT/thirdparty/openssl/include" -I"$ROOT/thirdparty/ngtcp2/include" -DSOCKETLEY_HTTP3=1)
+QUIC_LIBS=(-L"$ROOT/thirdparty/ngtcp2/lib" -L"$ROOT/thirdparty/openssl/lib" -lngtcp2_crypto_ossl -lngtcp2
+    -l:libssl.a -l:libcrypto.a -ldl -lpthread)
+want fuzz_quic_endpoint && build fuzz_quic_endpoint "${QUIC[@]}" "$ROOT/test/fuzz/fuzz_quic_endpoint.cpp" "${QUIC_LIBS[@]}"
+want fuzz_doq && build fuzz_doq "${QUIC[@]}" "$ROOT/test/fuzz/fuzz_doq.cpp" "${QUIC_LIBS[@]}"
+want fuzz_h2_client && build fuzz_h2_client "$ROOT/test/fuzz/fuzz_h2_client.cpp" \
+    "$ROOT/socketley/shared/http/hpack.cpp" "$ROOT/socketley/shared/http/h2_client.cpp"
 want fuzz_h2_session && build fuzz_h2_session "$ROOT/test/fuzz/fuzz_h2_session.cpp" -std=c++23 \
     "$ROOT/socketley/shared/http/hpack.cpp" "$ROOT/socketley/shared/http/mux_head.cpp"
 want fuzz_sieve_budget && build fuzz_sieve_budget "$ROOT/test/fuzz/fuzz_sieve_budget.cpp" -std=c++23 \
