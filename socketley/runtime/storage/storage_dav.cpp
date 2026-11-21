@@ -4,8 +4,10 @@
 // operation for, a folder's listing, making, removal, copy and move, is done here over the keys under it.
 #include "storage_run.h"
 #include "storage_dav.h"
+#include "storage_instance.h"
 
 #include <algorithm>
+#include <cstring>
 
 
 #include "digest.h"
@@ -99,8 +101,16 @@ void file_response(std::string& x, std::string_view href, std::string_view name,
 
 }   // namespace
 
-std::string dav_href(std::string_view bucket, std::string_view key)
+std::string dav_href(std::string_view bucket, std::string_view key, const dav_view* v)
 {
+    if (v && bucket == v->bucket && (key.starts_with(v->prefix) || std::string(key) + "/" == v->prefix))
+    {
+        std::string h = "/~dav/";
+        url_encode_to(h, v->name, true);
+        h += '/';
+        url_encode_to(h, key.size() > v->prefix.size() ? key.substr(v->prefix.size()) : std::string_view{}, true);
+        return h;
+    }
     std::string h = "/~dav/";
     if (!bucket.empty())
     {
@@ -113,12 +123,131 @@ std::string dav_href(std::string_view bucket, std::string_view key)
 
 // The bucket and the key a path under /~dav/ names, the names checked and made NFC as every file protocol's are
 // (fs::path_to_key, audit R12-H7); false for a name no file may have: "..", ".", an empty one, NUL, a control character.
-bool split_dav(std::string_view rest, std::string& bucket, std::string& key)
+bool split_dav(std::string_view rest, std::string& bucket, std::string& key, const dav_view* v)
 {
     const size_t slash = rest.find('/');
-    bucket.assign(rest.substr(0, slash));
-    return fs::path_to_key(slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1), '/', {},
-                           false, key) == fs::fs_err::ok;
+    const std::string_view first = rest.substr(0, slash);
+    const std::string_view path = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1);
+    if (v && same_share_name(first, v->name))
+    {
+        bucket = v->bucket;
+        return fs::path_to_key(path, '/', v->prefix, false, key) == fs::fs_err::ok;
+    }
+    bucket.assign(first);
+    return fs::path_to_key(path, '/', {}, false, key) == fs::fs_err::ok;
+}
+
+bool storage_run::dav_offers(const std::shared_ptr<conn>& c, const share_rule& r, uint8_t& grants)
+{
+    grants = c->anonymous || !c->user ? 0 : grants_of(r, c->user->id);
+    if (!(r.protocols & share_webdav) || !m_store.has_bucket(r.bucket))
+        return false;
+    if (!r.from.empty())
+    {
+        const client_ip& ip = client_address(*c);
+        sockaddr_storage ss{};
+        if (ip.family == 6)
+        {
+            auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
+            a->sin6_family = AF_INET6;
+            std::memcpy(&a->sin6_addr, ip.addr, 16);
+        }
+        else
+        {
+            // A unix socket's peer, the entrance, is this machine.
+            auto* a = reinterpret_cast<sockaddr_in*>(&ss);
+            a->sin_family = AF_INET;
+            static constexpr uint8_t loopback[4] = {127, 0, 0, 1};
+            std::memcpy(&a->sin_addr, ip.family == 4 ? ip.addr : loopback, 4);
+        }
+        if (!ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&ss)))
+            return false;
+    }
+    if (c->anonymous)
+        return r.guest && m_owner.get_anonymous();
+    if (grants)
+        return true;
+    for (const bucket_info& b : m_store.buckets())
+        if (b.name == r.bucket)
+            return lists_bucket(c, b);
+    return false;
+}
+
+std::vector<std::string> storage_run::dav_listed_shares(const std::shared_ptr<conn>& c)
+{
+    std::vector<std::string> out;
+    if (const share_set* file = current_shares())
+        for (const share_rule& r : file->shares)
+            if (uint8_t g = 0; r.browseable && dav_offers(c, r, g))
+                out.push_back(r.name);
+    return out;
+}
+
+bool storage_run::names_a_share(std::string_view name)
+{
+    const share_set* file = current_shares();
+    return file && std::any_of(file->shares.begin(), file->shares.end(),
+                               [name](const share_rule& r) { return same_share_name(name, r.name); });
+}
+
+bool storage_run::dav_route(const std::shared_ptr<conn>& c)
+{
+    const share_set* file = current_shares();
+    if (!file)
+        return true;
+    const std::string_view rest = c->req.key;
+    const std::string_view first = rest.substr(0, rest.find('/'));
+    if (first.empty())
+        return true;
+    const auto r = std::find_if(file->shares.begin(), file->shares.end(),
+                                [first](const share_rule& s) { return same_share_name(first, s.name); });
+    if (r == file->shares.end())
+        return true;
+    // A share named here and not offered to this request is no share, and never the bucket of the same name.
+    uint8_t grants = 0;
+    if (!dav_offers(c, *r, grants))
+    {
+        app_reply(c, 404, "No such share.\n");
+        return false;
+    }
+    auto v = std::make_shared<dav_view>();
+    v->name      = r->name;
+    v->bucket    = r->bucket;
+    v->prefix    = r->prefix;
+    v->read_only = r->read_only;
+    v->grants    = grants;
+    c->share_grants = grants;
+    c->share_bucket = r->bucket;
+    c->share_prefix = r->prefix;
+    c->dav_share    = std::move(v);
+    return true;
+}
+
+bool storage_run::dav_destination(const std::shared_ptr<conn>& c, std::string_view rest)
+{
+    const share_set* file = current_shares();
+    if (!file)
+        return true;
+    const std::string_view first = rest.substr(0, rest.find('/'));
+    const dav_view* here = c->dav_share.get();
+    for (const share_rule& r : file->shares)
+    {
+        if (!same_share_name(first, r.name))
+            continue;
+        // Into another share, its settings and rights would be this one's; a copy or move stays where it is offered.
+        if (!here || !same_share_name(here->name, r.name))
+        {
+            app_reply(c, 403, "A copy or a move stays within its share.\n");
+            return false;
+        }
+        if (here->read_only)
+        {
+            app_reply(c, 403, "The share is read-only.\n");
+            return false;
+        }
+        return true;
+    }
+    return true;
 }
 
 // ─── The applications ───────────────────────────────────────────────────────
@@ -466,10 +595,20 @@ void storage_run::op_dav(const std::shared_ptr<conn>& c)
     }
     if (!app_login(c, "socketley"))
         return;
+    // A path that begins with a share's name is in the share's bucket and folder, by its settings.
+    if (!dav_route(c))
+        return;
     std::string bucket, key;
-    if (!split_dav(r.key, bucket, key))
+    if (!split_dav(r.key, bucket, key, c->dav_share.get()))
     {
         app_reply(c, 400, "That is no name a file or a folder may have.\n");
+        return;
+    }
+    if (c->dav_share && c->dav_share->read_only &&
+        (r.method == "PUT" || r.method == "DELETE" || r.method == "MKCOL" || r.method == "MOVE" || r.method == "POST" ||
+         r.method == "PROPPATCH" || r.method == "LOCK"))
+    {
+        app_reply(c, 403, "The share is read-only.\n");
         return;
     }
     // A file's upload in parts, S3's multipart under the drive's sign-in, so a browser sends a large file's parts
@@ -605,7 +744,7 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         return;
     s3_request& r = c->req;
     std::string bucket, key;
-    if (!split_dav(r.key, bucket, key))
+    if (!split_dav(r.key, bucket, key, c->dav_share.get()))
     {
         app_reply(c, 400, "That is no name a file or a folder may have.\n");
         return;
@@ -647,7 +786,7 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         // Properties are not kept; each one asked for is answered as set, as clients that stamp times expect.
         std::string x(multistatus_head);
         x += "<D:response><D:href>";
-        xml_escape_to(x, dav_href(bucket, key));
+        xml_escape_to(x, dav_href(bucket, key, c->dav_share.get()));
         x += "</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
         app_reply(c, 207, std::move(x), "application/xml; charset=utf-8");
         return;
@@ -773,7 +912,9 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                         app_reply(cc, 400, "A Destination under /~dav/ is needed.\n");
                         return;
                     }
-                    if (!split_dav(decoded, dst_b, dst_k))
+                    if (!dav_destination(cc, decoded))
+                        return;
+                    if (!split_dav(decoded, dst_b, dst_k, cc->dav_share.get()))
                     {
                         app_reply(cc, 400, "That Destination is no name a file or a folder may have.\n");
                         return;
@@ -885,7 +1026,9 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
                 app_reply(cc, 400, "A Destination under /~dav/ is needed.\n");
                 return;
             }
-            if (!split_dav(decoded, dst_b, dst_k))
+            if (!dav_destination(cc, decoded))
+                return;
+            if (!split_dav(decoded, dst_b, dst_k, cc->dav_share.get()))
             {
                 app_reply(cc, 400, "That Destination is no name a file or a folder may have.\n");
                 return;
@@ -1091,8 +1234,15 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
         dir_response(x, "/~dav/", "", 0);
         if (children)
         {
+            for (const std::string& name : dav_listed_shares(c))
+            {
+                std::string h = "/~dav/";
+                url_encode_to(h, name, true);
+                h += '/';
+                dir_response(x, h, name, 0);
+            }
             for (const bucket_info& b : m_store.buckets())
-                if (lists_bucket(c, b))
+                if (lists_bucket(c, b) && !names_a_share(b.name))
                     dir_response(x, dav_href(b.name, {}), b.name, b.created_ms,
                                  b.owner.empty() ? default_owner : std::string_view(b.owner));
         }
@@ -1129,21 +1279,24 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                 return;
             }
             std::string x(multistatus_head);
-            dir_response(x, dav_href(bucket, prefix), prefix.empty() ? std::string_view(bucket) : last_name(prefix), 0,
-                         {}, dav_lockdiscovery(bucket, prefix));
+            const dav_view* v = cc->dav_share.get();
+            // A share's own folder is the share, by its name.
+            const std::string_view shown = v && prefix == v->prefix ? std::string_view(v->name)
+                                           : prefix.empty() ? std::string_view(bucket) : last_name(prefix);
+            dir_response(x, dav_href(bucket, prefix, v), shown, 0, {}, dav_lockdiscovery(bucket, prefix, v));
             if (children)
             {
                 // A child's locks are told only where it has one, which keeps a large folder's listing as it was.
-                const auto locks = [this, &bucket](const std::string& path)
+                const auto locks = [this, &bucket, v](const std::string& path)
                 {
                     return m_locks.size() && !m_locks.locks_on(bucket, path, static_cast<int64_t>(m_store.now_ms())).empty()
-                               ? dav_lockdiscovery(bucket, path) : std::string{};
+                               ? dav_lockdiscovery(bucket, path, v) : std::string{};
                 };
                 for (const std::string& sub : p.prefixes)
-                    dir_response(x, dav_href(bucket, sub), last_name(sub), 0, {}, locks(sub));
+                    dir_response(x, dav_href(bucket, sub, v), last_name(sub), 0, {}, locks(sub));
                 for (const list_entry& e : p.objects)
                     if (e.key != prefix)
-                        file_response(x, dav_href(bucket, e.key), last_name(e.key), e.meta, locks(e.key));
+                        file_response(x, dav_href(bucket, e.key, v), last_name(e.key), e.meta, locks(e.key));
             }
             x += "</D:multistatus>";
             app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
@@ -1156,7 +1309,8 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
     };
     if (key.empty() || key.back() == '/')
     {
-        list_folder(key, !key.empty());
+        // A share's own folder is there though nothing is in it yet.
+        list_folder(key, !key.empty() && !(c->dav_share && key == c->dav_share->prefix));
         return;
     }
     m_store.stat_object(bucket, key, [this, weak, bucket, key, list_folder](st s, const object_meta& m)
@@ -1170,7 +1324,8 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
             return;
         }
         std::string x(multistatus_head);
-        file_response(x, dav_href(bucket, key), last_name(key), m, dav_lockdiscovery(bucket, key));
+        file_response(x, dav_href(bucket, key, cc->dav_share.get()), last_name(key), m,
+                      dav_lockdiscovery(bucket, key, cc->dav_share.get()));
         x += "</D:multistatus>";
         app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
     });
@@ -1201,8 +1356,15 @@ void storage_run::dav_collection(const std::shared_ptr<conn>& c, const std::stri
     if (bucket.empty())
     {
         std::vector<std::pair<std::string, std::string>> links;
+        for (const std::string& name : dav_listed_shares(c))
+        {
+            std::string h = "/~dav/";
+            url_encode_to(h, name, true);
+            h += '/';
+            links.emplace_back(std::move(h), name + "/");
+        }
         for (const bucket_info& b : m_store.buckets())
-            if (lists_bucket(c, b))
+            if (lists_bucket(c, b) && !names_a_share(b.name))
                 links.emplace_back(dav_href(b.name, {}), b.name + "/");
         app_reply(c, 200, page("/", links), "text/html; charset=utf-8");
         return;
@@ -1228,10 +1390,10 @@ void storage_run::dav_collection(const std::shared_ptr<conn>& c, const std::stri
         }
         std::vector<std::pair<std::string, std::string>> links;
         for (const std::string& sub : p.prefixes)
-            links.emplace_back(dav_href(bucket, sub), std::string(last_name(sub)) + "/");
+            links.emplace_back(dav_href(bucket, sub, cc->dav_share.get()), std::string(last_name(sub)) + "/");
         for (const list_entry& e : p.objects)
             if (e.key != prefix)
-                links.emplace_back(dav_href(bucket, e.key), std::string(last_name(e.key)));
+                links.emplace_back(dav_href(bucket, e.key, cc->dav_share.get()), std::string(last_name(e.key)));
         app_reply(cc, 200, page(bucket + "/" + prefix, links), "text/html; charset=utf-8");
     });
 }

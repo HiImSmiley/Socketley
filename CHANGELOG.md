@@ -127,7 +127,10 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   `create` and the start, naming the line; the running runtime reads it again
   within a second of a change, and keeps the shares before a version it refuses.
   `read`, `write` and `admin` give users rights through the share beside what IAM
-  and the bucket's policy give them, never past a Deny, and not over S3. Groups,
+  and the bucket's policy give them, never past a Deny, and not over S3. The same
+  shares are served over WebDAV: `/~dav/<share>/` is the share's folder by its
+  settings, its rights confined to it, and `protocols = smb, webdav` says which
+  serve it. Groups,
   recycle bins, versions and the rest are refused by name until the drives act on
   them.
 - **`--smb` over IPv6, by `--bind`, and on `edit`**: a bare `--smb` port listens on

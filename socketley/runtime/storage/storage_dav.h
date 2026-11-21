@@ -1,5 +1,6 @@
 #pragma once
 // What the WebDAV drive's files share: how a path under /~dav/ names a bucket and a key, and back.
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -9,9 +10,36 @@ namespace socketley::storage
 inline constexpr std::string_view multistatus_head =
     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">";
 
-// The path under /~dav/ of `key` in `bucket`, each name percent-encoded.
-std::string dav_href(std::string_view bucket, std::string_view key);
+// A share of the share file as WebDAV serves it: /~dav/<name>/ is the folder `prefix` of `bucket`.
+struct dav_view
+{
+    std::string name, bucket, prefix;
+    bool        read_only{false};
+    // What it grants the request's user (fs::grant_*).
+    uint8_t     grants{0};
+};
+
+// Whether two share names are one, as SMB compares them: the same in any case of ASCII.
+inline bool same_share_name(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+        if (x != y)
+            return false;
+    }
+    return true;
+}
+
+// The path under /~dav/ of `key` in `bucket`, each name percent-encoded; under the share `v` names when the key is
+// in its folder.
+std::string dav_href(std::string_view bucket, std::string_view key, const dav_view* v = nullptr);
 // The bucket and key of a path under /~dav/, the key's names checked and made NFC; false for a name no file may have.
-bool split_dav(std::string_view rest, std::string& bucket, std::string& key);
+// A path that begins with the name of the share `v` is in its bucket, under its folder.
+bool split_dav(std::string_view rest, std::string& bucket, std::string& key, const dav_view* v = nullptr);
 
 }   // namespace socketley::storage

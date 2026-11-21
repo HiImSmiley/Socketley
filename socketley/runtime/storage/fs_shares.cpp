@@ -81,7 +81,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "protocols", "bind_user", "mesh_login", "case", "encrypt", "versions", "recycle",
+    "bind_user", "mesh_login", "case", "encrypt", "versions", "recycle",
     "recycle_name", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
     "audit", "av", "squash", "tls_user", "commit_after", "lock_home", "ftp_ports", "keytab"};
 
@@ -168,6 +168,27 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 if (one.empty() || one.find_first_of(" \t") != std::string_view::npos)
                     return fail(key + " is a list of users, or *, separated by commas");
                 who.emplace_back(one);
+                if (comma == std::string_view::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
+        else if (key == "protocols")
+        {
+            cur->protocols = 0;
+            size_t pos = 0;
+            while (pos <= value.size())
+            {
+                const size_t comma = value.find(',', pos);
+                const std::string p = lower(trim(value.substr(pos, comma == std::string_view::npos ? value.size() - pos : comma - pos)));
+                if (p == "smb")
+                    cur->protocols |= share_smb;
+                else if (p == "webdav")
+                    cur->protocols |= share_webdav;
+                else if (p == "nfs" || p == "sftp" || p == "ftp")
+                    return fail(p + " is not served by this socketley yet; protocols names smb and webdav");
+                else
+                    return fail("protocols is a list of smb and webdav, not " + (p.empty() ? std::string("an empty name") : p));
                 if (comma == std::string_view::npos)
                     break;
                 pos = comma + 1;

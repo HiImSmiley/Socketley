@@ -60,6 +60,7 @@
 #include "../../shared/storage/fs_backing.h"
 #include "../../shared/persist/watched_file.h"
 #include "fs_shares.h"
+#include "storage_dav.h"
 #include "../../shared/storage/fs_handles.h"
 #include "../../shared/storage/fs_locks.h"
 
@@ -560,8 +561,12 @@ struct conn
     bool        replica{false};
     bool        policy_admitted{false};
     // What the network drive's share the request came through grants its user (fs::grant_*): an action of them that
-    // nothing allows is let in, one a policy denies is not (share_P76 6.3.10).
+    // nothing allows is let in, one a policy denies is not (share_P76 6.3.10); only on the share's bucket, under its
+    // folder, so a request through one share reaches nothing else by its rights.
     uint8_t     share_grants{0};
+    std::string share_bucket, share_prefix;
+    // The share a WebDAV request's path named, whose folder it is in and whose names its answers give.
+    std::shared_ptr<const dav_view> dav_share;
     // A missing key is answered AccessDenied, for a requester a policy lets read and not list, as S3 does.
     bool        hide_missing{false};
     // The grants the object's own ACL must give, the bucket's having left the request to them.
@@ -1073,7 +1078,7 @@ public:
     // shard has let them go, so the answer after it finds none.
     void dav_locks_gone(const std::string& bucket, const std::string& path, bool tree, std::function<void()> then);
     // A PROPFIND's lockdiscovery and supportedlock of `path`.
-    std::string dav_lockdiscovery(const std::string& bucket, const std::string& path);
+    std::string dav_lockdiscovery(const std::string& bucket, const std::string& path, const dav_view* v = nullptr);
     std::string lock_principal(const conn& c) const;
     void fs_setup();
     void fs_tick();
@@ -1134,6 +1139,17 @@ public:
     // HTTP Basic credentials, the web interface's session cookie, or none on a runtime that takes none; false after
     // answering 401.
     bool app_login(const std::shared_ptr<conn>& c, std::string_view realm);
+    // A WebDAV path that begins with a share's name made the share's view (conn::dav_share), false when it was
+    // answered: a share not offered to this request. A Destination's share is the request's own, or refused.
+    bool dav_route(const std::shared_ptr<conn>& c);
+    // Whether share `r` is offered over WebDAV to the request (its protocols, from, guest, rights or the bucket's
+    // listing), with what it grants the request's user.
+    bool dav_offers(const std::shared_ptr<conn>& c, const share_rule& r, uint8_t& grants);
+    // The shares the root of /~dav/ lists to the request, and whether a name is a share's, which no bucket listing
+    // under it repeats.
+    std::vector<std::string> dav_listed_shares(const std::shared_ptr<conn>& c);
+    bool names_a_share(std::string_view name);
+    bool dav_destination(const std::shared_ptr<conn>& c, std::string_view rest);
     // Failed sign-ins counted by the client's address, an IPv6 one by its /64, in this shard's memory: past
     // ten within a quarter hour a sign-in from there is refused until the quarter hour ends. Shard 0's also counts
     // every shard's SMB sign-ins (I and J of lock_decide).

@@ -45,7 +45,7 @@ uint32_t timeout_of(std::string_view h)
     return static_cast<uint32_t>(n);
 }
 
-std::string activelock(const fs::lock_entry& e)
+std::string activelock(const fs::lock_entry& e, const dav_view* v = nullptr)
 {
     std::string x = "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope>";
     x += e.scope == fs::lock_scope::exclusive ? "<D:exclusive/>" : "<D:shared/>";
@@ -56,7 +56,7 @@ std::string activelock(const fs::lock_entry& e)
     x += "<D:timeout>Second-" + std::to_string(e.timeout_s) + "</D:timeout><D:locktoken><D:href>";
     x += e.token;
     x += "</D:href></D:locktoken><D:lockroot><D:href>";
-    xml_escape_to(x, dav_href(e.bucket, e.root));
+    xml_escape_to(x, dav_href(e.bucket, e.root, v));
     x += "</D:href></D:lockroot></D:activelock>";
     return x;
 }
@@ -1063,7 +1063,7 @@ namespace
 
 // The bucket and key an If list is about: its tag's, or the request's own; false for a tag that is no drive's URL.
 bool if_resource(const fs::if_list& l, const std::string& bucket, const std::string& path, std::string& b,
-                 std::string& k)
+                 std::string& k, const dav_view* v)
 {
     b = bucket;
     k = path;
@@ -1073,7 +1073,7 @@ bool if_resource(const fs::if_list& l, const std::string& bucket, const std::str
     std::string decoded;
     if (at == std::string::npos || !percent_decode(std::string_view(l.resource).substr(at + 6), decoded, false))
         return false;
-    return split_dav(decoded, b, k);
+    return split_dav(decoded, b, k, v);
 }
 
 }   // namespace
@@ -1091,13 +1091,13 @@ bool storage_run::dav_if_fetch(const std::shared_ptr<conn>& c, std::function<voi
         return true;
     std::string bucket, path;
     // A name no file may have is refused by the request itself, after this.
-    if (!split_dav(c->req.key, bucket, path))
+    if (!split_dav(c->req.key, bucket, path, c->dav_share.get()))
         return true;
     std::vector<std::pair<std::string, std::string>> want;
     for (const fs::if_list& l : h.lists)
     {
         std::string b, k;
-        if (!if_resource(l, bucket, path, b, k) || m_store.owns(b, k))
+        if (!if_resource(l, bucket, path, b, k, c->dav_share.get()) || m_store.owns(b, k))
             continue;
         for (const fs::if_condition& cond : l.conditions)
             if (cond.etag && c->dav_if_etags.try_emplace(b + '\0' + k).second)
@@ -1141,7 +1141,7 @@ bool storage_run::dav_if_holds(const std::shared_ptr<conn>& c, const std::string
     for (const fs::if_list& l : h.lists)
     {
         std::string b, k;
-        if (!if_resource(l, bucket, path, b, k))
+        if (!if_resource(l, bucket, path, b, k, c->dav_share.get()))
             continue;
         bool all = true;
         for (const fs::if_condition& cond : l.conditions)
@@ -1187,7 +1187,7 @@ bool storage_run::dav_may_change(const std::shared_ptr<conn>& c, const std::stri
                            static_cast<int64_t>(m_store.now_ms()), &in_the_way) == fs::fs_err::ok)
         return true;
     std::string x = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted><D:href>";
-    xml_escape_to(x, dav_href(bucket, in_the_way));
+    xml_escape_to(x, dav_href(bucket, in_the_way, c->dav_share.get()));
     x += "</D:href></D:lock-token-submitted></D:error>";
     app_reply(c, 423, std::move(x), "application/xml; charset=utf-8");
     return false;
@@ -1209,11 +1209,11 @@ void storage_run::dav_locks_gone(const std::string& bucket, const std::string& p
     lock_op("X" + w.take(), [then = std::move(then)](fs::fs_err, fs::lock_entry) { then(); });
 }
 
-std::string storage_run::dav_lockdiscovery(const std::string& bucket, const std::string& path)
+std::string storage_run::dav_lockdiscovery(const std::string& bucket, const std::string& path, const dav_view* v)
 {
     std::string x = "<D:lockdiscovery>";
     for (const fs::lock_entry& e : m_locks.locks_on(bucket, path, static_cast<int64_t>(m_store.now_ms())))
-        x += activelock(e);
+        x += activelock(e, v);
     x += "</D:lockdiscovery><D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype>"
          "<D:write/></D:locktype></D:lockentry><D:lockentry><D:lockscope><D:shared/></D:lockscope><D:locktype>"
          "<D:write/></D:locktype></D:lockentry></D:supportedlock>";
@@ -1245,7 +1245,7 @@ void storage_run::dav_lock(const std::shared_ptr<conn>& c, std::string bucket, s
         resp.headers.emplace_back("Lock-Token", "<" + e.token + ">");
         resp.headers.emplace_back("Content-Type", "application/xml; charset=utf-8");
         resp.body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>" +
-                    activelock(e) + "</D:lockdiscovery></D:prop>";
+                    activelock(e, cc->dav_share.get()) + "</D:lockdiscovery></D:prop>";
         send_response(cc, std::move(resp));
     };
     const auto failed = [this, weak](fs::fs_err s)

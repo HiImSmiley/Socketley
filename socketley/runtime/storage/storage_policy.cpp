@@ -51,6 +51,22 @@ bool share_grants_admit(uint8_t grants, s3_action action)
     }
 }
 
+// Whether `key` of `bucket` (or, for a listing, the prefix it asks for) lies in the share the request came through,
+// which its grants are confined to.
+bool within_share(const conn& c, std::string_view bucket, std::string_view key, const s3_request& r)
+{
+    if (bucket != c.share_bucket)
+        return false;
+    if (c.share_prefix.empty())
+        return true;
+    if (!key.empty())
+        return key.starts_with(c.share_prefix);
+    for (const auto& [name, value] : r.query)
+        if (name == "prefix")
+            return std::string_view(value).starts_with(c.share_prefix);
+    return false;
+}
+
 // The condition keys of a request as this runtime parsed it.
 class request_context final : public policy_context
 {
@@ -377,7 +393,8 @@ void storage_run::apply_policy(const std::shared_ptr<conn>& c, const request_vie
             dest = policy_effect::allow;
     }
     // What a drive's share grants its user stands where nothing else allows it, and short of any Deny.
-    if (dest == policy_effect::none && c->share_grants && share_grants_admit(c->share_grants, action))
+    if (dest == policy_effect::none && c->share_grants && share_grants_admit(c->share_grants, action) &&
+        within_share(*c, r.bucket, r.key, r))
         dest = policy_effect::allow;
     // An object's own grants are read where the object is, so a request its bucket does not admit waits for them.
     if (dest == policy_effect::none && !copy_from)
@@ -407,8 +424,8 @@ void storage_run::apply_policy(const std::shared_ptr<conn>& c, const request_vie
             sq.key    = sk;
             src       = judge(sb, sq);
             // A copy within the share reads its source through it.
-            if (src == policy_effect::none && sb == r.bucket && c->share_grants &&
-                share_grants_admit(c->share_grants, sq.action))
+            if (src == policy_effect::none && c->share_grants && share_grants_admit(c->share_grants, sq.action) &&
+                within_share(*c, sb, sk, r))
                 src = policy_effect::allow;
         }
         else if (u)

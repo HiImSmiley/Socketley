@@ -14882,6 +14882,12 @@ left out of the list a client asks for (NetShareEnum), and still reached by its 
 .B comment
 The text the list shows beside it.
 .TP
+.B protocols
+.BR smb ,
+.B webdav
+or both, the protocols it is offered over; both without it. NFS, SFTP and FTP
+are refused by name, as this release serves none.
+.TP
 .BR read ", " write ", " admin
 Users, by the names their credentials have, or
 .B *
@@ -14905,10 +14911,19 @@ A share name is up to 80 characters, none of
 .BR "\e / : * ? \(dq < > | [ ]" ,
 and the same in any case. Settings the drives do not act on yet (groups in the
 rights, recycle bins, versions, Time Machine and others) are refused by name, so a
-file never seems to do what it does not. The share file
-governs SMB;
+file never seems to do what it does not.
+.PP
+Over WebDAV, a path under
 .B /~dav/
-serves the buckets as before.
+that begins with a share's name is in the share: its folder, by its settings, the
+names in what it answers its own (\fB/~dav/team/doc.txt\fP, not the bucket's path);
+its rights reach nothing outside it, a COPY or MOVE into another share is refused, and
+a share not offered to the request, over WebDAV or from its address, is no share and
+not the bucket of its name either. The root of
+.B /~dav/
+lists the shares offered to the user, then the buckets no share is named after; a
+name that is no share is the bucket of that name, as without the file, which the
+web interface goes on reading.
 .PP
 A user signs in with NTLMv2 inside SPNEGO: the access key is the user name and
 its secret, of at least 20 characters, is the password; NTLMv1 and LM are

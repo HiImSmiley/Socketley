@@ -141,3 +141,18 @@ TEST_CASE("the example share file is one the runtime takes")
     CHECK(read);
     CHECK(s.shares.size() == 4);
 }
+
+TEST_CASE("protocols names smb and webdav, both without it, and refuses what this socketley does not serve")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("[a]\n[b]\nprotocols = smb\n[c]\nprotocols = WebDAV, smb\n", s, why));
+    using socketley::storage::share_smb;
+    using socketley::storage::share_webdav;
+    CHECK((s.shares[0].protocols & share_smb));
+    CHECK((s.shares[0].protocols & share_webdav));
+    CHECK(s.shares[1].protocols == share_smb);
+    CHECK(s.shares[2].protocols == (share_smb | share_webdav));
+    CHECK(refusal("[a]\nprotocols = smb, nfs\n") == "line 2: nfs is not served by this socketley yet; protocols names smb and webdav");
+    CHECK(refusal("[a]\nprotocols = gopher\n") == "line 2: protocols is a list of smb and webdav, not gopher");
+}

@@ -1885,6 +1885,8 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& 
 {
     auto c = judge(w);
     c->share_grants = c->anonymous ? 0 : s.grants;
+    c->share_bucket = s.bucket;
+    c->share_prefix = s.prefix;
     return c;
 }
 
@@ -1931,7 +1933,8 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     {
         // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
         // who may list the bucket.
-        if (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer))))
+        if (!(r.protocols & share_smb) ||
+            (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer)))))
             continue;
         const auto b = std::find_if(all.begin(), all.end(), [&r](const bucket_info& i) { return i.name == r.bucket; });
         const uint8_t grants = grants_of(r, user);
