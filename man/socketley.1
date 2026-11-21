@@ -16002,10 +16002,11 @@ the forwarder answers this machine alone. Read at start.
 Files of names that a resolving client is answered for with
 .B \-\-block\-answer
 instead of their records, comma\-separated. A source that begins with
-.B http://
-or
 .B https://
-is a URL: shard 0 fetches it into
+is a URL (one of
+.B http://
+is refused, since a list fetched in the clear is anyone's on the path to
+rewrite, and one allow rule unblocks everything): shard 0 fetches it into
 .IR state\-dir /dns/ name .resolver/lists/
 and asks for it again a day after it last did, with the ETag it was given, so
 a list that did not change is answered 304 and not sent again; a fetch that
@@ -27343,7 +27344,11 @@ A test aid: the CA file a resolver checks the certificates of its
 .B quic://
 and
 .B h3://
-forwarders against.
+forwarders against, and the servers its
+.B \-\-blocklist
+and
+.B \-\-allowlist
+URLs are fetched from.
 Default: the system's roots.
 .IP
 Inherited by worker processes, which have no command line of their own.

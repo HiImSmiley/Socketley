@@ -217,7 +217,7 @@ inline constexpr setting table[] = {
     {"SOCKETLEY_DNS_LIST_REFRESH", kind::number, audience::test, 1, 31536000, "86400",
      "how many seconds a dns runtime keeps a list it fetched from a URL before it asks for it again"},
     {"SOCKETLEY_DNS_UPSTREAM_CA", kind::text, audience::test, 0, 0, "the system's roots",
-     "the CA file a resolver checks the certificates of its tls:// and https:// forwarders against"},
+     "the CA file a resolver checks the certificates of its tls:// and https:// forwarders and its lists' servers against"},
     {"SOCKETLEY_DNS_TRUST_ANCHOR", kind::text, audience::test, 0, 0, "the root's KSK-2017 and KSK-2024",
      "a file of the root's DS records a dns runtime's resolver validates from, or none"},
     {"SOCKETLEY_MAIL_MX_PORT", kind::number, audience::test, 1, 65535, "25",

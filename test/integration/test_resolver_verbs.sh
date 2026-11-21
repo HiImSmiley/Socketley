@@ -46,6 +46,10 @@ cleanup() {
 }
 trap cleanup EXIT
 lab_env
+# The list server speaks https:// (a list is never fetched over http://), with a certificate the resolver is given.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -keyout "$T/web.key" -out "$T/web.pem" \
+    -subj /CN=127.0.0.1 -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+export SOCKETLEY_DNS_UPSTREAM_CA="$T/web.pem"
 daemon_start "$BIN"
 lab_up "$T" || { echo "  FATAL: the lab did not come up"; exit 2; }
 
@@ -67,13 +71,18 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("ETag", tag)
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", 18780), H).serve_forever()
+import ssl
+srv = http.server.HTTPServer(("127.0.0.1", 18780), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(os.path.join(root, "..", "web.pem"), os.path.join(root, "..", "web.key"))
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
 EOF
 python3 "$T/web.py" "$T/web" & WEB=$!
 
 printf '||ads.example.lab^\n' > "$T/ads.txt"
 printf 'group kids block-answer=nxdomain\nclient 10.9.0.3 kids\n' > "$T/p.policy"
-"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion lan --rrl 0 --blocklist "$T/ads.txt,http://127.0.0.1:18780/remote.txt" \
+"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion lan --rrl 0 --blocklist "$T/ads.txt,https://127.0.0.1:18780/remote.txt" \
     --policy "$T/p.policy" --doh 18053 --domain dns.lab -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
 sleep 2
@@ -220,7 +229,7 @@ expect "device del: the id no longer the device's" "$(doh "/$id" ads.example.lab
 # ── lists ───────────────────────────────────────────────────────────────────
 lists=$("$BIN" rs lists)
 has "lists: a file with its rules" "$lists" "$T/ads.txt	block	1 rules"
-has "a URL fetched" "$lists" "http://127.0.0.1:18780/remote.txt	block	1 rules"
+has "a URL fetched" "$lists" "https://127.0.0.1:18780/remote.txt	block	1 rules"
 expect "its name blocked" "$(a 127.0.0.1 tracker.example.lab)" "0.0.0.0"
 lists=$("$BIN" rs lists --update)
 has "lists --update: asked again with its ETag, not modified" "$lists" "not modified"

@@ -404,6 +404,8 @@ what they refuse needs a change:
   with a /48 of IPv6 /64s reset every client's limit. A resolver answers ANY
   itself with RFC 8482's one HINFO record, as a zone's server does, and never
   asks upstream for it: it was resolved as a type and answered, and kept, empty.
+  `--blocklist` and `--allowlist` refuse an `http://` list: one fetched in the
+  clear is anyone's on the path to rewrite, and one allow rule unblocks all.
 
 ### Fixed
 

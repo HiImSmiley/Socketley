@@ -782,7 +782,14 @@ void resolve_role::load_lists()
     for (auto& [src, allow] : sources)
     {
         names.push_back(src);
-        if (src.starts_with("http://") || src.starts_with("https://"))
+        // Kept from before create refused it: never fetched in the clear, where anyone on the path writes the list.
+        if (src.starts_with("http://"))
+        {
+            m_list_sources.emplace_back();
+            m_list_stamps.push_back(stamp_of({}));
+            continue;
+        }
+        if (src.starts_with("https://"))
         {
             list_fetch f;
             f.url = src;
@@ -820,6 +827,12 @@ void resolve_role::load_lists()
             std::string text;
             list_state& st = b->states[i];
             const std::string& file = sources[i].first;
+            if (file.empty())
+            {
+                st.why = "refused: http://, a list comes over https:// or from a file";
+                b->why += b->names[i] + " is refused: a list comes over https:// or from a file; ";
+                continue;
+            }
             if (!socketley::read_file(file, text, socketley::read_options{false, size_t(256) << 20, false}))
             {
                 st.why = b->names[i] != file ? "not fetched yet" : "could not be read";
@@ -939,15 +952,17 @@ void resolve_role::fetch_lists(bool now)
     m_fetch_busy = true;
     // Off the loop, with the client the ACME and webhook calls use: a list is a few megabytes once a day, and the
     // copy it leaves is what the compile, on a thread of its own as well, reads.
+    // The CA a test names for its upstreams, its list server's too; the system's roots otherwise.
+    const char* ca = settings::text("SOCKETLEY_DNS_UPSTREAM_CA");
     off_loop(
-        [items](bool&) {
+        [items, ca = std::string(ca ? ca : "")](bool&) {
             std::error_code ec;
             for (item& it : *items)
             {
                 std::filesystem::create_directories(std::filesystem::path(it.path).parent_path(), ec);
                 https_client::client c;
                 std::string err, etag;
-                if (!c.init(err))
+                if (!c.init(err, ca))
                 {
                     it.status = "error: " + err;
                     continue;

@@ -1790,6 +1790,21 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
                 flag_out() << flag << " requires files of names, comma-separated\n";
                 return 1;
             }
+            // A list fetched in the clear is anyone's on the path to rewrite, and an allow rule wins over every block.
+            for (std::string_view rest = pa.args[i + 1]; !rest.empty();)
+            {
+                const size_t comma = rest.find(',');
+                std::string_view item = rest.substr(0, comma);
+                rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+                while (!item.empty() && item.front() == ' ')
+                    item.remove_prefix(1);
+                if (item.size() >= 7 && std::string_view(item.data(), 7) == "http://")
+                {
+                    flag_out() << flag << " fetches a list over https:// or reads a file, not http:// (" << item
+                               << "): a list fetched in the clear is anyone's on the path to rewrite\n";
+                    return 1;
+                }
+            }
             if (block)
                 dns->set_blocklist(pa.args[++i]);
             else
