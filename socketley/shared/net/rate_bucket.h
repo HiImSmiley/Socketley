@@ -10,6 +10,8 @@
 #include <ctime>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -123,7 +125,8 @@ struct client_key_hash
 };
 
 // A bucket per client, at most `cap` of them: a table that would grow past that forgets the clients whose buckets are
-// full again, which have nothing to remember, and if none are, starts over, as the dns runtime's RRL table does.
+// full again, which have nothing to remember, and if none are, the eighth asked least lately, as failure_bar does --
+// never all of them, which let anyone with a /48 of /64s reset every client's limit, its own too (R12-R8).
 class rate_table
 {
 public:
@@ -151,14 +154,25 @@ public:
     void   clear() { m_buckets.clear(); }
 
 private:
+    // An eighth at once, so a flood of new keys pays a scan per thousands of them and not one each; a client asking
+    // now, limited or not, is among the last to go.
     void forget(int64_t now_ms)
     {
         std::erase_if(m_buckets, [now_ms](auto& kv) {
             rate_bucket& b = kv.second;
             return b.tokens + b.rate * static_cast<double>(now_ms - b.last_ms) / 1000.0 >= b.burst;
         });
-        if (m_buckets.size() >= m_cap)
-            m_buckets.clear();
+        if (m_buckets.size() < m_cap)
+            return;
+        std::vector<std::pair<int64_t, client_key>> asked;
+        asked.reserve(m_buckets.size());
+        for (const auto& [k, b] : m_buckets)
+            asked.emplace_back(b.last_ms, k);
+        const size_t cut = std::max<size_t>(1, asked.size() / 8);
+        std::nth_element(asked.begin(), asked.begin() + static_cast<std::ptrdiff_t>(cut - 1), asked.end(),
+                         [](const auto& x, const auto& y) { return x.first < y.first; });
+        for (size_t i = 0; i < cut; ++i)
+            m_buckets.erase(asked[i].second);
     }
 
     size_t m_cap;

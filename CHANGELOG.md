@@ -399,7 +399,9 @@ what they refuse needs a change:
   names at a slow zone held a socket for each. DoH believes X-Forwarded-For
   only from a process of this user, root or the daemon's account, which the
   kernel says of the peer's socket: any local user could name an address, and
-  with it another group's views and rules.
+  with it another group's views and rules. A resolver's `--rate-limit` table,
+  full, forgets the clients asked least lately, never all of them: a client
+  with a /48 of IPv6 /64s reset every client's limit.
 
 ### Fixed
 

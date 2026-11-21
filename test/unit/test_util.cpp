@@ -406,17 +406,43 @@ TEST_CASE("rate_table: a client is its IPv4 address or its IPv6 /64, and a full 
     const auto a = addr("192.0.2.1"), b = addr("192.0.2.2"), c = addr("192.0.2.3");
     CHECK(t.take(a, 1, 1, 1000));
     CHECK_FALSE(t.take(a, 1, 1, 1000));
-    CHECK(t.take(b, 1, 1, 1000));
-    // Full, with both buckets empty: nothing is idle to forget, so the table starts over and c is let in.
-    CHECK(t.take(c, 1, 1, 1000));
-    CHECK(t.size() == 1);
-    // a was forgotten with the rest, which is the price of a table that cannot grow.
-    CHECK(t.take(a, 1, 1, 1000));
+    CHECK(t.take(b, 1, 1, 1001));
+    // Full, with both buckets empty: nothing is idle to forget, so the one asked least lately, a, goes and c is let in.
+    CHECK(t.take(c, 1, 1, 1002));
     CHECK(t.size() == 2);
-    // Later both are full again, so they are what a newcomer pushes out, and the newcomer is limited as anyone.
-    CHECK(t.take(b, 1, 1, 2500));
+    // b is still limited, where a table that started over forgot it too.
+    CHECK_FALSE(t.take(b, 1, 1, 1002));
+    // Later every bucket is full again, so they are what a newcomer pushes out, and the newcomer is limited as anyone.
+    CHECK(t.take(a, 1, 1, 3500));
     CHECK(t.size() == 1);
-    CHECK_FALSE(t.take(b, 1, 1, 2500));
+    CHECK_FALSE(t.take(a, 1, 1, 3500));
+}
+
+TEST_CASE("rate_table: a client with a /48 of /64s does not reset another client's limit")
+{
+    const auto v6 = [](uint64_t prefix) {
+        sockaddr_storage ss{};
+        ss.ss_family = AF_INET6;
+        auto& a = reinterpret_cast<sockaddr_in6&>(ss).sin6_addr;
+        a.s6_addr[0] = 0x20;
+        a.s6_addr[1] = 0x01;
+        for (int i = 0; i < 6; ++i)
+            a.s6_addr[2 + i] = static_cast<uint8_t>(prefix >> (8 * (5 - i)));
+        return socketley::client_key::of(ss);
+    };
+    socketley::rate_table t(64);
+    const auto limited = v6(0xABCDEF);
+    // One token, and almost none a second: once taken, refused for the rest of the test.
+    REQUIRE(t.take(limited, 0.001, 1, 1000));
+    size_t let_in = 0;
+    for (uint64_t i = 0; i < 1000; ++i)
+    {
+        // A new /64 a millisecond, each taking its one token, so none is full again and the table fills over and over.
+        CHECK(t.take(v6(0x100000 + i), 0.001, 1, 1001 + static_cast<int64_t>(i)));
+        let_in += t.take(limited, 0.001, 1, 1001 + static_cast<int64_t>(i)) ? 1 : 0;
+        CHECK(t.size() <= 64);
+    }
+    CHECK(let_in == 0);
 }
 
 TEST_CASE("a varint is the shortest LEB128, and one that runs out or overflows its width is refused")
