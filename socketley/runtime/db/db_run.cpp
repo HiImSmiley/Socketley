@@ -2240,6 +2240,11 @@ bool db_run::cross(uint32_t shard, const crossing& what, crossed then)
     return true;
 }
 
+std::string_view db_run::request_from() const
+{
+    return m_owner.get_name();
+}
+
 void db_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
     // A nudge's answer says nothing but that the next may go.

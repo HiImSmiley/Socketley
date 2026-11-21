@@ -52,12 +52,26 @@ enum class overload_bound : uint8_t
 // The `stats` key of a bound, without its "requests_overloaded_" prefix.
 const char* overload_bound_name(overload_bound b);
 
+// Who a request comes from, stamped by the channel and never read from the payload: the asking runtime's name (empty
+// for the daemon's own requests), and whether the payload is a client's bytes a runtime passes on (a server's
+// `cache` line), which only a sink that serves clients' commands takes.
+struct request_stamp
+{
+    std::string from;
+    bool relayed{false};
+};
+
 // What answers requests for a runtime name; a payload is what would arrive on
 // the target's own port, and the answer is appended to `out`.
 class request_sink
 {
 public:
     virtual ~request_sink() = default;
+
+    // Whether it serves a relayed request (request_stamp::relayed): a cache, whose commands a server's clients send,
+    // and a sink that carries requests on to another process, which passes the stamp with them. Any other is never
+    // given one: the request is answered no_target.
+    virtual bool takes_relayed() const { return false; }
     virtual void serve_request(std::string_view payload, std::string& out) = 0;
 
     // A sink across a boundary cannot fill `out` before returning, so it may
@@ -98,6 +112,9 @@ public:
 
     // The longest answer the way back can carry, so a sink can decline what it could not take back once given up.
     virtual size_t reply_room(uint64_t /*cookie*/) const { return SIZE_MAX; }
+
+    // The runtime it asks for, which the channel stamps on each request it posts; empty for the daemon's own.
+    virtual std::string_view request_from() const { return {}; }
 };
 
 class request_channel : public io_handler
@@ -144,13 +161,35 @@ public:
 
     // False means not taken and no reply will ever come; true means exactly one
     // on_request_reply(), whatever becomes of the target.
+    // The request is stamped with origin->request_from(); `relayed` says the payload is a client's bytes passed on.
     bool post(request_origin* origin, uint64_t cookie,
               std::string_view target, std::string_view payload,
-              request_class cls = request_class::client);
+              request_class cls = request_class::client, bool relayed = false);
     // The same, the payload taken over rather than copied.
     bool post_owned(request_origin* origin, uint64_t cookie,
                     std::string_view target, std::string&& payload,
-                    request_class cls = request_class::client);
+                    request_class cls = request_class::client, bool relayed = false);
+    // A request that crossed from another process, stamped as the process that carried it says: the daemon for a
+    // worker, a sibling shard for a shard.
+    bool post_stamped(request_origin* origin, uint64_t cookie,
+                      std::string_view target, std::string_view payload,
+                      request_class cls, request_stamp stamp);
+    // The stamp of the request a sink is being given now, on this thread; an empty one outside a sink's call.
+    static const request_stamp& serving();
+    // What serving() says for as long as it lives: the channel's drain holds one around each sink's call, and a
+    // worker around a sink it gives a request that crossed from the daemon. Put back after, since a sink may post
+    // and drain again.
+    class stamp_scope
+    {
+    public:
+        explicit stamp_scope(const request_stamp& s);
+        ~stamp_scope();
+        stamp_scope(const stamp_scope&) = delete;
+        stamp_scope& operator=(const stamp_scope&) = delete;
+
+    private:
+        const request_stamp* m_saved;
+    };
 
     // Revoke an origin, discarding its queued requests, and call it before the
     // origin is destroyed.
@@ -210,6 +249,8 @@ public:
     uint64_t stat_dropped_bg() const { return m_stat_dropped_bg; }
     uint64_t stat_served()    const { return m_stat_served; }
     uint64_t stat_no_target() const { return m_stat_no_target; }
+    // Relayed requests refused for a sink that does not take them (a server's --cache naming no cache).
+    uint64_t stat_relayed_refused() const { return m_stat_relayed_refused; }
     uint64_t stat_wakeups()   const { return m_stat_wakeups; }
     // Parked requests answered by something other than their target: the
     // deadline, a sink that went, or a detach.
@@ -236,7 +277,7 @@ private:
     // Whether a request of this size and class may be queued now, counting the refusal when not.
     bool admit(request_origin* origin, std::string_view target, size_t size, request_class cls);
     void enqueue(request_origin* origin, uint64_t cookie, std::string_view target,
-                 std::string&& payload, request_class cls);
+                 std::string&& payload, request_class cls, request_stamp&& stamp);
     void drain();
 
     // Come back for parked requests that have waited too long.  Armed only
@@ -258,6 +299,7 @@ private:
         std::string     target;
         std::string     payload;
         request_class   cls{request_class::client};
+        request_stamp   stamp;
     };
 
     std::deque<entry> m_queue;
@@ -313,6 +355,7 @@ private:
     uint64_t m_stat_wakeups{0};
     uint64_t m_stat_deferred{0};
     uint64_t m_stat_deferred_refused{0};
+    uint64_t m_stat_relayed_refused{0};
     uint64_t m_stat_parked_dropped{0};
     uint64_t m_stat_overloaded[static_cast<size_t>(overload_bound::count_)]{};
     size_t   m_parked_most{0};

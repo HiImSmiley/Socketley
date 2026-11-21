@@ -104,6 +104,8 @@ public:
 
     // ── request_origin ──────────────────────────────────────────────────────
     void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
+    // This runtime's name, which the request channel stamps on what it asks.
+    std::string_view request_from() const override;
 
 private:
     // The most a fitted connection's write takes, and its chunks hold: a client's PINGRESP waits behind no more.

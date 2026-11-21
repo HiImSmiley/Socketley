@@ -66,6 +66,8 @@ public:
     // Shard 0's word that more of its log is on the disk, which a reading shard takes in.
     void nudged();
     void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
+    // This runtime's name, which the request channel stamps on what it asks.
+    std::string_view request_from() const override;
 
     // One request as the HTTP side and a script both put it: a method, a path below the database, and a body.
     struct answer

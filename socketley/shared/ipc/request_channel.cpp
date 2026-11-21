@@ -1,9 +1,11 @@
 #include "request_channel.h"
+
 #include "../loop/event_loop.h"
 #include "../util/logging.h"
 #include "../util/settings.h"
 
 #include <algorithm>
+#include <optional>
 
 const char* request_status_text(request_status st)
 {
@@ -240,23 +242,58 @@ bool request_channel::kick()
     return true;
 }
 
+namespace
+{
+// The stamp of the request being given to a sink on this thread, so a sink reads it without its signature changing.
+thread_local const request_stamp* t_serving = nullptr;
+
+} // namespace
+
+request_channel::stamp_scope::stamp_scope(const request_stamp& s) : m_saved(t_serving)
+{
+    t_serving = &s;
+}
+
+request_channel::stamp_scope::~stamp_scope()
+{
+    t_serving = m_saved;
+}
+
+const request_stamp& request_channel::serving()
+{
+    static const request_stamp none;
+    return t_serving ? *t_serving : none;
+}
+
 bool request_channel::post(request_origin* origin, uint64_t cookie,
                            std::string_view target, std::string_view payload,
-                           request_class cls)
+                           request_class cls, bool relayed)
 {
     if (!admit(origin, target, payload.size(), cls))
         return false;
-    enqueue(origin, cookie, target, std::string(payload), cls);
+    enqueue(origin, cookie, target, std::string(payload), cls,
+            request_stamp{std::string(origin->request_from()), relayed});
     return true;
 }
 
 bool request_channel::post_owned(request_origin* origin, uint64_t cookie,
                                  std::string_view target, std::string&& payload,
-                                 request_class cls)
+                                 request_class cls, bool relayed)
 {
     if (!admit(origin, target, payload.size(), cls))
         return false;
-    enqueue(origin, cookie, target, std::move(payload), cls);
+    enqueue(origin, cookie, target, std::move(payload), cls,
+            request_stamp{std::string(origin->request_from()), relayed});
+    return true;
+}
+
+bool request_channel::post_stamped(request_origin* origin, uint64_t cookie,
+                                   std::string_view target, std::string_view payload,
+                                   request_class cls, request_stamp stamp)
+{
+    if (!admit(origin, target, payload.size(), cls))
+        return false;
+    enqueue(origin, cookie, target, std::string(payload), cls, std::move(stamp));
     return true;
 }
 
@@ -302,7 +339,7 @@ bool request_channel::admit(request_origin* origin, std::string_view target, siz
 }
 
 void request_channel::enqueue(request_origin* origin, uint64_t cookie, std::string_view target,
-                              std::string&& payload, request_class cls)
+                              std::string&& payload, request_class cls, request_stamp&& stamp)
 {
     if (!origin_live(origin))
         m_origins.push_back(origin);
@@ -313,6 +350,7 @@ void request_channel::enqueue(request_origin* origin, uint64_t cookie, std::stri
     e.target.assign(target);
     e.payload = std::move(payload);
     e.cls = cls;
+    e.stamp = std::move(stamp);
     m_bytes += e.payload.size();
     m_queue.push_back(std::move(e));
     m_stat_posted++;
@@ -494,6 +532,14 @@ void request_channel::drain()
         // runtime and republish this table.
         auto  sit  = m_sinks.find(e.target);
         auto* sink = (sit == m_sinks.end()) ? m_default_sink : sit->second;
+        // A client's bytes passed on reach only a sink that serves clients' commands (or carries them on), so a
+        // server's `--cache` naming a stream cannot hand its clients the stream's own commands.
+        if (sink && e.stamp.relayed && !sink->takes_relayed())
+        {
+            m_stat_relayed_refused++;
+            sink = nullptr;
+        }
+        std::optional<stamp_scope> serving_now(std::in_place, e.stamp);
         if (sink && !sink->serves_inline())
         {
             // The sink is on the other side of a socket and cannot fill
@@ -535,6 +581,7 @@ void request_channel::drain()
             m_stat_no_target++;
         }
 
+        serving_now.reset();
         // Re-checked after the sink has run, because Lua can stop or remove
         // the runtime that asked and the pointer taken off the entry would be
         // into retired storage.

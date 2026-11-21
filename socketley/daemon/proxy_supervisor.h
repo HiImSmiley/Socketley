@@ -57,6 +57,10 @@ public:
                         std::string_view payload) override;
     // A child still connected refused a request for its backlog.
     request_status refusal(std::string_view target, size_t size) const override;
+    // It carries a relayed request on to its worker, stamp and all, and the runtime there judges it.
+    bool takes_relayed() const override { return true; }
+    // What the worker asks is stamped as the runtime it runs, whatever it says of itself.
+    std::string_view request_from() const override;
 
     // A reply to something the worker asked, carrying the worker's own ticket
     // back unchanged so this side keeps no table.

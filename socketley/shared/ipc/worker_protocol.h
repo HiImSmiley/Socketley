@@ -1219,7 +1219,14 @@ struct chan_request_wire
     uint64_t    ticket{0};
     std::string target;    // runtime name the request is addressed to
     std::string payload;
+    // The channel's stamp (request_stamp): who asks, and whether the payload is a client's bytes passed on. A trailer
+    // an older frame does not have, which then reads as the daemon's own request, not relayed.
+    std::string from;
+    bool        relayed{false};
 };
+
+// The trailer's flags byte.
+inline constexpr uint8_t chan_relayed = 1;
 
 struct chan_reply_wire
 {
@@ -1229,13 +1236,16 @@ struct chan_reply_wire
 };
 
 inline std::string encode_chan_request(uint64_t ticket, std::string_view target,
-                                       std::string_view payload)
+                                       std::string_view payload, std::string_view from = {},
+                                       bool relayed = false)
 {
     std::string out;
-    out.reserve(16 + target.size() + payload.size());
+    out.reserve(21 + target.size() + payload.size() + from.size());
     socketley::bytes::append64(out, ticket);
     put_str(out, target);
     put_str(out, payload);
+    out.push_back(static_cast<char>(relayed ? chan_relayed : 0));
+    put_str(out, from);
     return out;
 }
 
@@ -1245,6 +1255,13 @@ inline bool decode_chan_request(std::string_view payload, chan_request_wire& q)
     q.ticket  = r.u64();
     q.target  = std::string(r.str());
     q.payload = std::string(r.str());
+    q.relayed = false;
+    q.from.clear();
+    if (r.ok && !r.done())
+    {
+        q.relayed = (r.u8() & chan_relayed) != 0;
+        q.from    = std::string(r.str());
+    }
     return r.ok;
 }
 
@@ -1270,20 +1287,24 @@ inline bool decode_chan_reply(std::string_view payload, chan_reply_wire& p)
 
 // The chan frames built straight into a writer's queue, header included, so a
 // crossing is copied once on the way out instead of three times.
-inline size_t chan_request_frame_size(std::string_view target, std::string_view payload)
+inline size_t chan_request_frame_size(std::string_view target, std::string_view payload,
+                                      std::string_view from = {})
 {
-    return header_size + 16 + target.size() + payload.size();
+    return header_size + 21 + target.size() + payload.size() + from.size();
 }
 
 inline void append_chan_request_frame(std::string& out, uint64_t ticket,
-                                      std::string_view target, std::string_view payload)
+                                      std::string_view target, std::string_view payload,
+                                      std::string_view from = {}, bool relayed = false)
 {
-    socketley::bytes::append32(out, static_cast<uint32_t>(16 + target.size() + payload.size()));
+    socketley::bytes::append32(out, static_cast<uint32_t>(21 + target.size() + payload.size() + from.size()));
     put_u16(out, version);
     put_u16(out, static_cast<uint16_t>(frame_type::chan_req));
     socketley::bytes::append64(out, ticket);
     put_str(out, target);
     put_str(out, payload);
+    out.push_back(static_cast<char>(relayed ? chan_relayed : 0));
+    put_str(out, from);
 }
 
 inline size_t chan_reply_frame_size(std::string_view payload)
@@ -1308,6 +1329,8 @@ struct chan_request_view
     uint64_t         ticket{0};
     std::string_view target;
     std::string_view payload;
+    std::string_view from;
+    bool             relayed{false};
 };
 
 struct chan_reply_view
@@ -1323,6 +1346,13 @@ inline bool decode_chan_request(std::string_view payload, chan_request_view& q)
     q.ticket  = r.u64();
     q.target  = r.str();
     q.payload = r.str();
+    q.relayed = false;
+    q.from    = {};
+    if (r.ok && !r.done())
+    {
+        q.relayed = (r.u8() & chan_relayed) != 0;
+        q.from    = r.str();
+    }
     return r.ok;
 }
 

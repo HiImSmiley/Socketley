@@ -1630,6 +1630,11 @@ void stream_run::expire_consumes(int64_t now)
 
 // ─── the channel ────────────────────────────────────────────────────────────
 
+std::string_view stream_run::request_from() const
+{
+    return m_owner.get_name();
+}
+
 void stream_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
     if (auto g = m_gathers.find(cookie); g != m_gathers.end())
@@ -1705,7 +1710,11 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             return answer("ok");
         case verb::kafka:
         {
-            // A sibling's client asked what only shard 0 writes; answered here as if it had asked here.
+            // A sibling's client asked what only shard 0 writes; answered here as if it had asked here. Only a shard
+            // of this stream forwards one, as the channel stamps it: a principal and an admin flag named by anyone
+            // else (another runtime, a server's client through its --cache) are never believed (R12-S11).
+            if (request_channel::serving().from != m_owner.get_name())
+                return answer("");
             std::string frame, principal, peer;
             bool admin = false, idp_admin = false;
             if (!r.bytes(frame, 256u << 20) || !r.bytes(principal, 1024) || !r.bytes(peer, sizeof(sockaddr_storage)) ||

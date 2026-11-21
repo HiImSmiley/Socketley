@@ -4772,6 +4772,11 @@ bool idp_run::cross(uint32_t shard, const shard_call& call, std::function<void(b
     return true;
 }
 
+std::string_view idp_run::request_from() const
+{
+    return m_owner.get_name();
+}
+
 void idp_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
     // An answer nobody waits for any more, since this shard stopped.

@@ -3352,6 +3352,11 @@ void mail_run::pump_asks()
     m_asks_pumping = false;
 }
 
+std::string_view mail_run::request_from() const
+{
+    return m_owner.get_name();
+}
+
 void mail_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
     const auto it = m_replies.find(cookie);

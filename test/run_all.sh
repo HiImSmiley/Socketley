@@ -319,6 +319,7 @@ fuzz_corpus_of() {
         fuzz_stream_routes)  corpus=streamroutes ;;
         fuzz_decompress)     corpus=decompress ;;
         fuzz_protobuf_wire)  corpus=protobufwire ;;
+        fuzz_worker_chan)    corpus=workerchan ;;
         fuzz_search_tokenizer) corpus=searchtokenizer ;;
         fuzz_search_filter) corpus=searchfilter ;;
         fuzz_search_query) corpus=searchquery ;;

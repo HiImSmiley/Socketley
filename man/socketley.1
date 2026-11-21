@@ -5419,6 +5419,8 @@ or "cache get foo".
 The server runs them against the linked cache and returns the response to the
 sender only.
 The server's mode still handles normal messages.
+Only a cache takes what the link carries, since it is the clients' bytes: a
+name that is another kind of runtime is answered as if nothing held it.
 .IP
 .B "The link also archives: every ordinary message is written to that cache."
 Every message that is not a

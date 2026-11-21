@@ -882,6 +882,8 @@ public:
     // An answer from the linked cache one turn later, whose cookie names the
     // connection and the identity it had, so a client that has gone fails the
     // compare and the answer is dropped.
+    // This runtime's name, which the request channel stamps on what it asks.
+    std::string_view request_from() const override { return get_name(); }
     void on_request_reply(uint64_t cookie, request_status st,
                           std::string_view reply) override;
 

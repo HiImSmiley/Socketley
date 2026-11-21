@@ -1896,10 +1896,18 @@ bool proxy_supervisor::serve_deferred(uint64_t ticket, std::string_view target,
     // `target` is this supervisor's own runtime by construction — the channel
     // only reaches here through the name this sink is registered under — but it
     // is sent rather than re-derived, so the two sides read the same field.
+    // The channel's stamp goes along, so the worker's runtime knows who asks and whether it is a client's bytes.
+    const request_stamp& stamp = request_channel::serving();
     std::string f = worker_proto::frame(worker_proto::frame_type::chan_req,
-                                        worker_proto::encode_chan_request(ticket, target, payload));
+                                        worker_proto::encode_chan_request(ticket, target, payload, stamp.from,
+                                                                          stamp.relayed));
     const size_t cap = owed_cap(f.size());
     return write_frame(std::move(f), cap);
+}
+
+std::string_view proxy_supervisor::request_from() const
+{
+    return m_placeholder ? std::string_view(m_placeholder->get_name()) : std::string_view();
 }
 
 request_status proxy_supervisor::refusal(std::string_view, size_t) const
@@ -1957,8 +1965,10 @@ void proxy_supervisor::on_chan_req(std::string_view payload)
         }
     }
 
+    // Stamped as this supervisor's runtime, whatever the frame says of its sender: the daemon knows which worker
+    // asks. Whether the payload is a client's bytes passed on is the worker's to say.
     if (!m_channel ||
-        !m_channel->post(this, q.ticket, q.target, q.payload, request_class::client))
+        !m_channel->post(this, q.ticket, q.target, q.payload, request_class::client, q.relayed))
     {
         // Nothing was taken, so no reply is coming and answering here is the
         // whole difference between a refusal and a hang; a channel that is

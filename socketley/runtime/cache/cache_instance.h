@@ -512,11 +512,15 @@ public:
     bool serves_inline() const override { return m_shard_n <= 1; }
     bool serve_deferred(uint64_t ticket, std::string_view target,
                         std::string_view payload) override;
+    // A server's clients send it their commands through the server's --cache (request_stamp::relayed).
+    bool takes_relayed() const override { return true; }
 
     // ── request_origin ──────────────────────────────────────────────────────
     // The other half of the same channel: a shard asking a sibling for a key
     // it does not own, with the cookie naming the group of commands this reply
     // answers.
+    // This runtime's name, which the request channel stamps on what it asks.
+    std::string_view request_from() const override { return get_name(); }
     void on_request_reply(uint64_t cookie, request_status st,
                           std::string_view reply) override;
     // The same interpreter over exactly one command, newlines included,

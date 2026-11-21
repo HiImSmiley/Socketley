@@ -186,6 +186,65 @@ TEST_CASE("order is kept across the deferred path")
     loop.shutdown_ring();
 }
 
+namespace {
+// An origin that is a runtime, which the channel names on what it asks.
+struct named_origin : recording_origin
+{
+    std::string_view request_from() const override { return "srv"; }
+};
+
+// Records who the channel says asks, while it is being given the request.
+struct stamp_sink : inline_sink
+{
+    bool takes{false};
+    std::vector<request_stamp> seen;
+    bool takes_relayed() const override { return takes; }
+    void serve_request(std::string_view p, std::string& out) override
+    {
+        seen.push_back(request_channel::serving());
+        inline_sink::serve_request(p, out);
+    }
+};
+}   // namespace
+
+TEST_CASE("a sink is told who asks, and a client's bytes passed on reach only a sink that takes them (R12-S11)")
+{
+    event_loop loop;
+    REQUIRE(loop.init());
+    request_channel ch;
+    ch.attach(loop);
+
+    stamp_sink stream_like, cache_like;
+    cache_like.takes = true;
+    named_origin origin;
+    ch.register_sink("ev", &stream_like);
+    ch.register_sink("kv", &cache_like);
+
+    REQUIRE(ch.post(&origin, 1, "ev", "asked", request_class::client));
+    REQUIRE(ch.post(&origin, 2, "ev", "relayed", request_class::client, true));
+    REQUIRE(ch.post(&origin, 3, "kv", "relayed", request_class::client, true));
+    pump(loop);
+
+    REQUIRE(origin.replies.size() == 3);
+    // The runtime that asked is named, whatever the payload says.
+    REQUIRE(stream_like.seen.size() == 1);
+    CHECK(stream_like.seen[0].from == "srv");
+    CHECK_FALSE(stream_like.seen[0].relayed);
+    CHECK(origin.replies[0].st == request_status::ok);
+    // A client's bytes never reach a sink that does not serve clients' commands.
+    CHECK(origin.replies[1].st == request_status::no_target);
+    CHECK(ch.stat_relayed_refused() == 1);
+    // A cache takes them, told they are a client's.
+    REQUIRE(cache_like.seen.size() == 1);
+    CHECK(cache_like.seen[0].relayed);
+    CHECK(origin.replies[2].st == request_status::ok);
+    // Outside a sink's call nobody is asking.
+    CHECK(request_channel::serving().from.empty());
+
+    ch.detach();
+    loop.shutdown_ring();
+}
+
 TEST_CASE("a sink that will not take the request answers no_target")
 {
     event_loop loop;
@@ -636,6 +695,41 @@ TEST_CASE("a channel request survives the frame")
     // Verbatim, spaces and newlines intact: nothing on this wire parses cache
     // commands, which is the entire reason it was chosen.
     CHECK(q.payload == payload);
+}
+
+TEST_CASE("a channel request carries who asks and whether it is a client's bytes; an older frame reads as the daemon's")
+{
+    using namespace worker_proto;
+    auto f = encode_chan_request(9, "ev", "PAYLOAD", "srv", true);
+    chan_request_wire q;
+    REQUIRE(decode_chan_request(f, q));
+    CHECK(q.payload == "PAYLOAD");
+    CHECK(q.from == "srv");
+    CHECK(q.relayed);
+    chan_request_view v;
+    REQUIRE(decode_chan_request(f, v));
+    CHECK(v.from == "srv");
+    CHECK(v.relayed);
+
+    // A frame of a build before the stamp ends after the payload: it is read, as the daemon's own request.
+    std::string old;
+    socketley::bytes::append64(old, 9);
+    put_str(old, "ev");
+    put_str(old, "PAYLOAD");
+    chan_request_wire o;
+    REQUIRE(decode_chan_request(old, o));
+    CHECK(o.payload == "PAYLOAD");
+    CHECK(o.from.empty());
+    CHECK_FALSE(o.relayed);
+
+    // The frame built straight into a writer's queue says the same, and its size is what it writes.
+    std::string w;
+    append_chan_request_frame(w, 9, "ev", "PAYLOAD", "srv", true);
+    CHECK(w.size() == chan_request_frame_size("ev", "PAYLOAD", "srv"));
+    chan_request_view wv;
+    REQUIRE(decode_chan_request(std::string_view(w).substr(header_size), wv));
+    CHECK(wv.from == "srv");
+    CHECK(wv.relayed);
 }
 
 TEST_CASE("a channel reply survives the frame")

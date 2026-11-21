@@ -5555,7 +5555,9 @@ void server_instance::post_cache_request(server_connection* conn,
     }
 
     const auto cls = silent ? request_class::background : request_class::client;
-    if (!mgr->requests().post(this, cache_cookie(conn, silent), cname, payload, cls))
+    // Relayed: a client's `cache` line, or its messages stored, which only a cache serves; --cache naming any other
+    // runtime is answered as if nothing held the name.
+    if (!mgr->requests().post(this, cache_cookie(conn, silent), cname, payload, cls, true))
     {
         // The channel took nothing, so a command the client is waiting on is
         // answered by closing -- an error written now would arrive ahead of

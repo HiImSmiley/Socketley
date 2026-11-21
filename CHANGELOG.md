@@ -108,6 +108,15 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   token and the answer carried whatever `scope` the client asked for, which a
   service trusting the token's scope took as granted. A client line grants no
   scopes, so the token carries none, and the answer's `scope` is empty.
+- **A request between runtimes says who asks, and a server's clients reach only a
+  cache**: the request channel stamps each request with the name of the runtime
+  that asks (the daemon names a worker's, whatever it says of itself) and whether
+  it carries a client's bytes. A server's `--cache` naming a stream handed a
+  WebSocket client's message to it as the stream's own shard would send it, and
+  a crafted one, a Kafka request with the admin flag set, deleted a topic. Now
+  a stream believes a forwarded Kafka request only from its own shards, and what
+  a server's `--cache` carries reaches a cache and no other runtime, nor any
+  runtime's verbs.
 
 ### Added
 

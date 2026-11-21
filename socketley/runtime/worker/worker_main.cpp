@@ -208,14 +208,19 @@ public:
         // resolve it, and false means the backlog is full, so the channel
         // answers the origin rather than parking a ticket nothing will
         // complete.  One past max_payload goes in pieces.
-        const size_t size = worker_proto::chan_request_frame_size(target, payload);
+        // The stamp goes along; the daemon takes the relayed bit from it and names the sender itself.
+        const request_stamp& stamp = request_channel::serving();
+        const size_t size = worker_proto::chan_request_frame_size(target, payload, stamp.from);
         if (!worker_proto::write_wire(*m_w, size, [&](std::string& out) {
-                worker_proto::append_chan_request_frame(out, ticket, target, payload);
+                worker_proto::append_chan_request_frame(out, ticket, target, payload, stamp.from, stamp.relayed);
             }, owed_cap(size)))
             return false;
         m_w->note_owed(worker_proto::wire_size(size), worker_proto::goes_in_pieces(size));
         return true;
     }
+
+    // It carries a relayed request on, stamp and all, and the runtime that serves it judges.
+    bool takes_relayed() const override { return true; }
 
     // What one frame holds, which a runtime that sizes its own crossings keeps to, though a longer request goes in pieces.
     size_t request_room(std::string_view target) const override
@@ -1578,6 +1583,12 @@ private:
         auto* self = static_cast<worker*>(ctx);
         if (!self || !self->m_rt)
             return mesh_verdict::refused;
+        // A client's bytes a sibling passed on reach no verb, and only a sink that serves clients' commands; the
+        // stamp is the one shard_link::handle() set from the frame.
+        if (request_channel::serving().relayed &&
+            (worker_proto::is_verb(payload) || !self->m_rt->as_request_sink() ||
+             !self->m_rt->as_request_sink()->takes_relayed()))
+            return mesh_verdict::refused;
         if (worker_proto::is_verb(payload))
             return self->take_verb(ticket, from->serial(), payload) == request_status::ok ? mesh_verdict::deferred
                                                                                            : mesh_verdict::overloaded;
@@ -2178,6 +2189,16 @@ private:
         // this worker built its runtime.
         uint8_t     st = 1;   // no_target
         std::string reply;
+        // Who asks, as the daemon stamped it; a client's bytes a runtime passed on reach no verb, and only a sink
+        // that serves clients' commands.
+        const request_stamp stamp{std::string(q.from), q.relayed};
+        const request_channel::stamp_scope serving(stamp);
+        if (q.relayed && (worker_proto::is_verb(q.payload) || !m_rt || !m_rt->as_request_sink() ||
+                          !m_rt->as_request_sink()->takes_relayed()))
+        {
+            answer_daemon(q.ticket, st, reply);
+            return;
+        }
         if (m_rt && worker_proto::is_verb(q.payload))
         {
             const request_status took = take_verb(q.ticket, 0, q.payload);

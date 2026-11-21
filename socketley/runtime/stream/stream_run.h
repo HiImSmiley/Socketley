@@ -262,6 +262,8 @@ public:
     // A request on the channel: the CLI's verbs, a sibling shard's, another runtime's records.
     void command(uint64_t ticket, std::string_view payload);
     void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
+    // This runtime's name, which the request channel stamps on what it asks.
+    std::string_view request_from() const override;
 
 private:
     // conn_hooks

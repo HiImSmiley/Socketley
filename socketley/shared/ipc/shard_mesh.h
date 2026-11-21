@@ -166,9 +166,12 @@ public:
         if (!alive())
             return false;
 
-        if (!put(worker_proto::chan_request_frame_size(target, payload),
+        // The channel's stamp goes along: the sibling serves it as who asked here.
+        const request_stamp& stamp = request_channel::serving();
+        if (!put(worker_proto::chan_request_frame_size(target, payload, stamp.from),
                 [&](std::string& out) {
-                    worker_proto::append_chan_request_frame(out, ticket, target, payload);
+                    worker_proto::append_chan_request_frame(out, ticket, target, payload, stamp.from,
+                                                            stamp.relayed);
                 }))
         {
             // The backlog is full or the socket is gone, and either way this
@@ -690,6 +693,9 @@ private:
             }
 
             std::string reply;
+            // Served as who asked on the sibling's side, which its channel stamped.
+            const request_stamp stamp{std::string(q.from), q.relayed};
+            const request_channel::stamp_scope serving(stamp);
             const mesh_verdict v = m_server
                 ? m_server(m_ctx, this, q.ticket, q.target, q.payload, reply)
                 : mesh_verdict::refused;
@@ -867,7 +873,7 @@ public:
         {
             if (m_held_bytes + payload.size() <= hold_bytes && m_held.size() < request_channel::MAX_PARKED)
             {
-                m_held.push_back({ticket, std::string(target), std::string(payload)});
+                m_held.push_back({ticket, std::string(target), std::string(payload), request_channel::serving()});
                 m_held_bytes += target.size() + payload.size();
                 return true;
             }
@@ -916,6 +922,9 @@ public:
         release_held();
     }
 
+    // It carries a relayed request on to the sibling, stamp and all, and the runtime there judges it.
+    bool takes_relayed() const override { return true; }
+
     size_t request_room(std::string_view target) const override
     {
         if ((m_link && m_link->alive()) || (m_next && m_next->alive()))
@@ -957,6 +966,8 @@ private:
         m_held_bytes = 0;
         for (const held& h : out)
         {
+            // Sent as who asked when it was kept, since nobody is asking now.
+            const request_channel::stamp_scope serving(h.stamp);
             if (m_link && m_link->send_request(h.ticket, h.target, h.payload))
             {
                 ++m_direct;
@@ -980,6 +991,7 @@ private:
         uint64_t    ticket;
         std::string target;
         std::string payload;
+        request_stamp stamp;
     };
     // What a client's pipeline sends between a sibling's restart and its link's switch, which is one round trip.
     static constexpr size_t hold_bytes = request_channel::MAX_PENDING_BYTES;

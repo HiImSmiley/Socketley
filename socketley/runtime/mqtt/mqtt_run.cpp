@@ -1642,6 +1642,11 @@ void mqtt_run::post_route(size_t i)
     });
 }
 
+std::string_view mqtt_run::request_from() const
+{
+    return m_owner.get_name();
+}
+
 void mqtt_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
     if (m_claim_cookies.contains(cookie) || m_late_claims.contains(cookie))

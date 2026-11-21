@@ -2368,6 +2368,21 @@ project "fuzz_protobuf_wire"
 
     fuzz_target_settings()
 
+project "fuzz_worker_chan"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_worker_chan.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_ssh_cert"
     kind "ConsoleApp"
     language "C++"

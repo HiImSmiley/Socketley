@@ -86,6 +86,8 @@ public:
     // A command of the CLI, a script or a notification, answered through the channel.
     void command(uint64_t ticket, std::string_view payload);
     void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
+    // This runtime's name, which the request channel stamps on what it asks.
+    std::string_view request_from() const override;
 
     size_t conn_count() const { return m_conns.size(); }
     std::string stats() const;
