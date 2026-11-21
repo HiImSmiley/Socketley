@@ -24,7 +24,7 @@ api_index* search_run::make_index(const std::string& uid, std::optional<std::str
 {
     index::options o;
     o.dir = index_dir(uid);
-    o.sync = m_owner.get_fsync() != "never";
+    o.sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
     auto ix = index::create(o, pk, why);
     if (!ix)
         return nullptr;
@@ -357,7 +357,7 @@ void search_run::run_batch(std::vector<task*> batch)
                 {
                     index::options o;
                     o.dir = index_dir(n);
-                    o.sync = m_owner.get_fsync() != "never";
+                    o.sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
                     std::string why;
                     if (auto ix = index::open(o, why))
                     {
@@ -663,7 +663,7 @@ void search_run::run_batch(std::vector<task*> batch)
                           [this, b, rename_to, created, done_all]() mutable {
                 index::options o;
                 o.dir = index_dir(rename_to);
-                o.sync = m_owner.get_fsync() != "never";
+                o.sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
                 std::string why;
                 if (auto ix2 = index::open(o, why))
                 {

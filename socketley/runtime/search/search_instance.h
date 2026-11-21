@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../../shared/ipc/request_channel.h"
+#include "../../shared/persist/sync_mode.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "shared/runtime/retired_runs.h"
 
@@ -38,6 +39,13 @@ public:
     // When a write is on the disk before its task succeeds (--fsync): always, interval or never.
     void set_fsync(std::string_view m) { m_fsync = std::string(m); }
     std::string_view get_fsync() const { return m_fsync; }
+    // The mode --fsync names, always for none the runtime would not have taken.
+    socketley::persist::sync_mode fsync_mode() const
+    {
+        socketley::persist::sync_mode m = socketley::persist::sync_mode::always;
+        socketley::persist::parse_sync_mode(m_fsync, m);
+        return m;
+    }
     // The largest request body (--max-packet), Meilisearch's 100 MB by default.
     void set_max_packet(uint64_t n) { m_max_packet = n; }
     uint64_t get_max_packet() const { return m_max_packet; }

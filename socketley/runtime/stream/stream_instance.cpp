@@ -1,4 +1,5 @@
 #include "stream_instance.h"
+#include "../../shared/persist/sync_mode.h"
 
 #include "../../shared/ipc/stream_command.h"
 #include "stream_run.h"
@@ -54,7 +55,7 @@ std::string stream_instance::config_refusal() const
                " needs the ports up to " + std::to_string(port + get_shards()) + ", past 65535\n";
     if (!m_dir.empty() && m_dir.front() != '/')
         return "stream: --dir requires the absolute path of the directory the logs are kept in\n";
-    if (m_fsync != "always" && m_fsync != "interval" && m_fsync != "never")
+    if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(m_fsync, m))
         return "stream: --fsync requires always, interval or never\n";
     if (m_web != 0 && (m_web == port || (get_shards() > 1 && !m_no_cluster && m_web > port && m_web <= port + get_shards())))
         return "stream: --web " + std::to_string(m_web) + " is a Kafka port of this stream; give it a port of its own\n";

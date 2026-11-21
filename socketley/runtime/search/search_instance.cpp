@@ -1,4 +1,5 @@
 #include "search_instance.h"
+#include "../../shared/persist/sync_mode.h"
 
 #include "search_run.h"
 #include "../../shared/lua/search_call.h"
@@ -25,7 +26,7 @@ std::string search_instance::config_refusal() const
         return "search: --anonymous lets anyone ask, so it does not go with --keys\n";
     if (!m_dir.empty() && m_dir.front() != '/')
         return "search: --dir requires the absolute path of the directory the indexes are kept in\n";
-    if (m_fsync != "always" && m_fsync != "interval" && m_fsync != "never")
+    if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(m_fsync, m))
         return "search: --fsync requires always, interval or never\n";
     if (get_shards() > 1)
         return "search: --shards is not served yet; one process holds every index\n";

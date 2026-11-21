@@ -42,7 +42,7 @@
 #include "../shared/net/dns_feed.h"
 #include "../shared/net/idna.h"
 #include "../runtime/storage/s3_vhost.h"
-#include "../runtime/storage/sync_mode.h"
+#include "../shared/persist/sync_mode.h"
 #include "../runtime/storage/sync_runners.h"
 #include "../shared/util/number_parse.h"
 #include "../shared/util/text_list.h"
@@ -2484,7 +2484,7 @@ int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, st
             se->set_dir(pa.args[++i]);
             return 0;
         case fnv1a("--fsync"):
-            if (next != "always" && next != "interval" && next != "never")
+            if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(next, m))
             {
                 flag_out() << "--fsync requires always, interval or never\n";
                 return 1;
@@ -2614,7 +2614,7 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             return 0;
         }
         case fnv1a("--fsync"):
-            if (next != "always" && next != "interval" && next != "never")
+            if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(next, m))
             {
                 flag_out() << "--fsync requires always, interval or never\n";
                 return 1;
@@ -3450,8 +3450,8 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         // When an answered write reaches the disk: before its answer, within --fsync-interval after it, or at a stop.
         case fnv1a("--fsync"):
         {
-            socketley::storage::sync_mode m;
-            if (i + 1 >= pa.count || !socketley::storage::parse_sync_mode(pa.args[i + 1], m))
+            socketley::persist::sync_mode m;
+            if (i + 1 >= pa.count || !socketley::persist::parse_sync_mode(pa.args[i + 1], m))
             {
                 flag_out() << "--fsync requires always, interval or never\n";
                 return 1;

@@ -56,7 +56,7 @@
 #include "object_format.h"
 #include "s3_acl.h"
 #include "sse.h"
-#include "sync_mode.h"
+#include "../../shared/persist/sync_mode.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/ipc/cache_shard_map.h"
@@ -66,6 +66,9 @@
 
 namespace socketley::storage
 {
+
+using persist::parse_sync_mode;
+using persist::sync_mode;
 
 struct cors_config;
 struct lifecycle_config;

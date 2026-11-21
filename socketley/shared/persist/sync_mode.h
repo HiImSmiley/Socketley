@@ -1,9 +1,9 @@
 #pragma once
-// When a storage runtime's answered writes reach the disk, as --fsync names it.
+// When a runtime's answered writes reach the disk, as its --fsync names it: storage's, stream's and search's.
 #include <cstdint>
 #include <string_view>
 
-namespace socketley::storage
+namespace socketley::persist
 {
 
 // Before the answer, within an interval after it, or whenever the kernel writes it back; a stop syncs everything.
@@ -23,4 +23,4 @@ inline bool parse_sync_mode(std::string_view s, sync_mode& out)
     return true;
 }
 
-}   // namespace socketley::storage
+}   // namespace socketley::persist

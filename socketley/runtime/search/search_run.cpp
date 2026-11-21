@@ -79,7 +79,7 @@ bool search_run::start(std::string& why)
             {
                 index::options o;
                 o.dir = index_dir(uid);
-                o.sync = m_owner.get_fsync() != "never";
+                o.sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
                 std::string err;
                 auto ix = index::open(o, err);
                 if (!ix)
@@ -385,7 +385,7 @@ void search_run::save_meta()
     }
     out += "}";
     const std::string path = m_dir + "/indexes.json";
-    const bool sync = m_owner.get_fsync() != "never";
+    const bool sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
     m_lane.submit(0, [path, out, sync] { replace_file(path, out, sync ? durability::data_and_dir : durability::none); },
                   [] {});
 }
@@ -796,7 +796,7 @@ void search_run::persist_task(const task& t)
     line += "}\n";
     ++m_log_lines;
     const int fd = m_log_fd;
-    const bool sync = m_owner.get_fsync() == "always";
+    const bool sync = m_owner.fsync_mode() == socketley::persist::sync_mode::always;
     m_lane.submit(0, [fd, line, sync] {
         if (fd >= 0 && socketley::write_all(fd, line.data(), line.size()) && sync)
             ::fdatasync(fd);

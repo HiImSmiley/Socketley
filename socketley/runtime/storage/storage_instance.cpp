@@ -139,7 +139,7 @@ std::string storage_instance::config_refusal() const
     if (std::vector<std::string> d; !m_website_domain.empty())
         if (std::string why; !socketley::storage::parse_domains(m_website_domain, d, why))
             return "storage: --website-domain: " + why + "\n";
-    if (socketley::storage::sync_mode m; !m_fsync.empty() && !socketley::storage::parse_sync_mode(m_fsync, m))
+    if (socketley::persist::sync_mode m; !m_fsync.empty() && !socketley::persist::parse_sync_mode(m_fsync, m))
         return "storage: --fsync is always, interval or never, not " + m_fsync + "\n";
     if (!m_notify_targets.empty())
     {
@@ -349,7 +349,7 @@ bool storage_instance::setup(event_loop& loop)
     opts.shard     = get_shard_index();
     opts.nshards   = std::max<uint32_t>(get_shards(), 1);
     opts.max_bytes = m_max_bytes;
-    if (!m_fsync.empty() && !socketley::storage::parse_sync_mode(m_fsync, opts.sync))
+    if (!m_fsync.empty() && !socketley::persist::parse_sync_mode(m_fsync, opts.sync))
     {
         LOG_ERROR(("storage: --fsync is always, interval or never, not " + m_fsync).c_str());
         return false;
