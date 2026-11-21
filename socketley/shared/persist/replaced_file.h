@@ -31,6 +31,119 @@ enum class durability : uint8_t
     data_and_dir,   // and the rename synced into the directory, so a crash brings neither the old file back nor half
 };
 
+// A file written in pieces and put in place whole: the pieces go to a file beside it, which commit() syncs as asked
+// and renames over the path, so a reader in any process sees the old content or the new and never part of either.
+// The file beside it is made new, never through a link someone left at its name: under a name no other writer uses,
+// or, given `fixed`, at the path with `fixed` after it, whatever a run cut short left there taken away first, for a
+// directory others write in, where leftovers of crashes must not pile up.  Abandoned unless committed.
+class replaced_writer
+{
+public:
+    replaced_writer() = default;
+    replaced_writer(const replaced_writer&) = delete;
+    replaced_writer& operator=(const replaced_writer&) = delete;
+    ~replaced_writer() { abandon(); }
+
+    // False with errno where the file beside the path cannot be made.
+    bool open(const std::string& path, mode_t mode = 0600, std::string_view fixed = {})
+    {
+        abandon();
+        m_path = path;
+        if (fixed.empty())
+        {
+            static std::atomic<uint64_t> next{0};
+            // Ending in .tmp, which is how a start that finds one a crash left recognises it.
+            m_tmp = path + "." + std::to_string(::getpid()) + "." +
+                    std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
+        }
+        else
+        {
+            m_tmp = path + std::string(fixed);
+            if (::unlink(m_tmp.c_str()) != 0) {}
+        }
+        m_fd = ::open(m_tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (m_fd < 0)
+        {
+            const int err = errno;
+            m_tmp.clear();
+            errno = err;
+            return false;
+        }
+        return true;
+    }
+    // The next piece; false with errno where it could not be written.
+    bool write(std::string_view data) { return m_fd >= 0 && write_all(m_fd, data.data(), data.size()); }
+    // The file beside the path, for its mode, owner and times before it takes the name.
+    int fd() const { return m_fd; }
+    const std::string& tmp_path() const { return m_tmp; }
+    // Synced as `sync` says, closed and renamed over the path; false with errno and `step` the one that failed
+    // ("write" for the sync, "close", "rename", or "sync" for the directory's, the new content already in place), the
+    // file beside it taken away.
+    bool commit(durability sync, const char** step = nullptr)
+    {
+        const auto fail = [&](const char* s) {
+            const int err = errno;
+            if (m_fd >= 0)
+                ::close(m_fd);
+            m_fd = -1;
+            ::unlink(m_tmp.c_str());
+            m_tmp.clear();
+            errno = err;
+            if (step)
+                *step = s;
+            return false;
+        };
+        if (m_fd < 0)
+        {
+            errno = EBADF;
+            if (step)
+                *step = "write";
+            return false;
+        }
+        if (sync != durability::none && ::fsync(m_fd) != 0)
+            return fail("write");
+        const int fd = m_fd;
+        m_fd = -1;
+        if (::close(fd) != 0)
+            return fail("close");
+        if (::rename(m_tmp.c_str(), m_path.c_str()) != 0)
+            return fail("rename");
+        m_tmp.clear();
+        if (sync != durability::data_and_dir)
+            return true;
+        const int dfd = ::open(dir_of(m_path).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        const bool synced = dfd >= 0 && ::fsync(dfd) == 0;
+        const int err = errno;
+        if (dfd >= 0)
+            ::close(dfd);
+        errno = err;
+        if (!synced && step)
+            *step = "sync";
+        return synced;
+    }
+    // Closed and the file beside the path taken away, errno as it was.
+    void abandon()
+    {
+        const int err = errno;
+        if (m_fd >= 0)
+            ::close(m_fd);
+        m_fd = -1;
+        if (!m_tmp.empty())
+            ::unlink(m_tmp.c_str());
+        m_tmp.clear();
+        errno = err;
+    }
+    static std::string dir_of(const std::string& path)
+    {
+        const size_t slash = path.rfind('/');
+        return slash == std::string::npos ? std::string(".") : path.substr(0, slash ? slash : 1);
+    }
+
+private:
+    std::string m_path, m_tmp;
+    int m_fd{-1};
+};
+
 // `data` as the whole of `path`, written beside it under a name no other writer uses and renamed over it, so a reader
 // in any process sees the old content or the new; false with `why` at the step that failed. With data_and_dir a
 // failed directory sync is false after the new content is already in place. An owner other than -1 is given to the
@@ -38,57 +151,35 @@ enum class durability : uint8_t
 inline bool replace_file(const std::string& path, std::string_view data, durability sync, std::string* why = nullptr,
                          mode_t mode = 0600, uid_t owner = static_cast<uid_t>(-1), gid_t group = static_cast<gid_t>(-1))
 {
-    static std::atomic<uint64_t> next{0};
-    // Ending in .tmp, which is how a start that finds one a crash left recognises it.
-    const std::string tmp = path + "." + std::to_string(::getpid()) + "." +
-                            std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
-    const auto failed = [&](const char* step) {
+    replaced_writer w;
+    const auto failed = [&](const char* step, const std::string& tmp) {
         if (why)
             *why = std::string(step) + " failed for " + tmp + ": " + std::strerror(errno);
         return false;
     };
-    // Made new, never through a link someone left at the name, at the mode said rather than the umask's.
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-    if (fd < 0)
-        return failed("open");
-    if ((owner != static_cast<uid_t>(-1) || group != static_cast<gid_t>(-1)) && ::fchown(fd, owner, group) != 0) {}
-    if (::fchmod(fd, mode) != 0 || !write_all(fd, data.data(), data.size()) ||
-        (sync != durability::none && ::fsync(fd) != 0))
+    if (!w.open(path, mode))
+        return failed("open", path + ".<pid>.<n>.tmp");
+    const std::string tmp = w.tmp_path();
+    if ((owner != static_cast<uid_t>(-1) || group != static_cast<gid_t>(-1)) && ::fchown(w.fd(), owner, group) != 0) {}
+    if (::fchmod(w.fd(), mode) != 0 || !w.write(data))
     {
-        const int err = errno;
-        ::close(fd);
-        ::unlink(tmp.c_str());
-        errno = err;
-        return failed("write");
+        w.abandon();
+        return failed("write", tmp);
     }
-    if (::close(fd) != 0)
-    {
-        const int err = errno;
-        ::unlink(tmp.c_str());
-        errno = err;
-        return failed("close");
-    }
-    if (::rename(tmp.c_str(), path.c_str()) != 0)
-    {
-        const int err = errno;
-        ::unlink(tmp.c_str());
-        errno = err;
-        if (why)
-            *why = "rename failed for " + tmp + " to " + path + ": " + std::strerror(err);
-        return false;
-    }
-    if (sync != durability::data_and_dir)
+    const char* step = nullptr;
+    if (w.commit(sync, &step))
         return true;
-    const size_t slash = path.rfind('/');
-    const std::string dir = slash == std::string::npos ? std::string(".") : path.substr(0, slash ? slash : 1);
-    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    const bool synced = dfd >= 0 && ::fsync(dfd) == 0;
     const int err = errno;
-    if (dfd >= 0)
-        ::close(dfd);
-    if (!synced && why)
-        *why = "sync failed for the directory " + dir + ": " + std::strerror(err);
-    return synced;
+    if (why)
+    {
+        if (std::string_view(step) == "rename")
+            *why = "rename failed for " + tmp + " to " + path + ": " + std::strerror(err);
+        else if (std::string_view(step) == "sync")
+            *why = "sync failed for the directory " + replaced_writer::dir_of(path) + ": " + std::strerror(err);
+        else
+            *why = std::string(step) + " failed for " + tmp + ": " + std::strerror(err);
+    }
+    return false;
 }
 
 // `data` as `path` unless a file is there already, which then stays as it is: written whole under a name no other

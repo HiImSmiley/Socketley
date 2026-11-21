@@ -1,4 +1,5 @@
 #include "segment_log_files.h"
+#include "replaced_file.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -750,14 +751,12 @@ void segment_files::forget(uint32_t seg)
 bool segment_files::write_file(const segment_layout& layout, const std::string& path,
                                const std::vector<std::string>& payloads, std::vector<uint64_t>& offs, std::string& why)
 {
-    const std::string tmp = path + ".tmp";
     // A backup goes where the operator names, which others may write in: what lies at the name beforehand, a link
     // among them, is taken away and never written through, and a file made there meanwhile fails the copy.
-    if (::unlink(tmp.c_str()) != 0 && errno != ENOENT) {}
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0)
+    replaced_writer w;
+    if (!w.open(path, 0600, ".tmp"))
     {
-        why = tmp + " cannot be written";
+        why = path + ".tmp cannot be written";
         return false;
     }
     std::string buf = head_of(layout);
@@ -771,17 +770,15 @@ bool segment_files::write_file(const segment_layout& layout, const std::string& 
         persist::append_frame(buf, persist::frame_crc::crc32, p);
         if (buf.size() >= (1u << 20))
         {
-            ok = ok && write_all(fd, buf.data(), buf.size());
+            ok = ok && w.write(buf);
             at += buf.size();
             buf.clear();
         }
     }
-    ok = ok && write_all(fd, buf.data(), buf.size()) && ::fsync(fd) == 0;
-    ::close(fd);
-    const std::string dir = std::filesystem::path(path).parent_path().string();
-    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0 || !sync_dir(dir))
+    ok = ok && w.write(buf);
+    if (!ok || !w.commit(durability::data_and_dir))
     {
-        ::unlink(tmp.c_str());
+        w.abandon();
         why = path + " could not be written to the disk";
         return false;
     }

@@ -1,6 +1,7 @@
 // `socketley export --full <file>` and `socketley restore <file>`: this machine's socketley whole, its setup and its
 // data, in one tar archive, and put back from one on a machine whose daemon is stopped.
 #include "cli.h"
+#include "../shared/persist/replaced_file.h"
 
 #include <fcntl.h>
 #include <grp.h>
@@ -764,12 +765,10 @@ int cli_restore(int argc, char** argv)
         }
         if (e.type != '0' && e.type != '7')
             continue;
-        // Written beside it and moved over it whole, so a restore cut short leaves no file half written.
-        const std::string tmp = target.string() + ".restore-tmp";
-        // Made new, never through what a restore cut short or anyone else left at the name.
-        if (::unlink(tmp.c_str()) != 0) {}
-        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0)
+        // Written beside it and moved over it whole, so a restore cut short leaves no file half written; made new,
+        // never through what a restore cut short or anyone else left at the name.
+        socketley::replaced_writer out;
+        if (!out.open(target.string(), 0600, ".restore-tmp"))
         {
             std::cout << "restore: " << target.string() << " could not be written: " << std::strerror(errno) << "\n";
             return 2;
@@ -781,30 +780,19 @@ int cli_restore(int argc, char** argv)
             if (!tar.read(chunk, 1u << 20, why))
             {
                 std::cout << "restore: " << why << "\n";
-                ::close(fd);
-                fs::remove(tmp, ec);
+                out.abandon();
                 return 2;
             }
-            for (std::string_view rest = chunk; written && !rest.empty();)
-            {
-                const ssize_t w = ::write(fd, rest.data(), rest.size());
-                if (w < 0 && errno == EINTR)
-                    continue;
-                written = w > 0;
-                if (written)
-                    rest.remove_prefix(static_cast<size_t>(w));
-            }
+            written = out.write(chunk);
         }
-        if (::fchmod(fd, mode) != 0) {}
-        if (root_user && ::fchown(fd, uid, gid) != 0) {}
+        if (::fchmod(out.fd(), mode) != 0) {}
+        if (root_user && ::fchown(out.fd(), uid, gid) != 0) {}
         const timespec times[2] = {{e.mtime, 0}, {e.mtime, 0}};
-        if (::futimens(fd, times) != 0) {}
-        written = ::fsync(fd) == 0 && written;
-        written = ::close(fd) == 0 && written;
-        if (!written || ::rename(tmp.c_str(), target.c_str()) != 0)
+        if (::futimens(out.fd(), times) != 0) {}
+        if (!written || !out.commit(socketley::durability::data))
         {
             std::cout << "restore: " << target.string() << " could not be written: " << std::strerror(errno) << "\n";
-            fs::remove(tmp, ec);
+            out.abandon();
             return 2;
         }
         ++files;

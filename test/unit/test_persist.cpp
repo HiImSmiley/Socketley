@@ -79,6 +79,45 @@ TEST_CASE("a replace that cannot be made says which step failed, and leaves the 
     CHECK(read(p) == "kept");
 }
 
+TEST_CASE("a file written in pieces takes its place whole at commit, and is gone when abandoned")
+{
+    const std::string d = fresh_dir();
+    const std::string p = d + "/f";
+    REQUIRE(socketley::replace_file(p, "old", socketley::durability::data));
+    {
+        socketley::replaced_writer w;
+        REQUIRE(w.open(p));
+        REQUIRE(w.write("ne"));
+        REQUIRE(w.write("w"));
+        // Not there until committed: a reader sees the old content.
+        CHECK(read(p) == "old");
+        REQUIRE(w.commit(socketley::durability::data_and_dir));
+    }
+    CHECK(read(p) == "new");
+    {
+        socketley::replaced_writer w;
+        REQUIRE(w.open(p, 0600, ".tmp"));
+        REQUIRE(w.write("dropped"));
+        // Dropped unfinished: the file beside it goes, the old content stays.
+    }
+    CHECK(read(p) == "new");
+    CHECK_FALSE(::access((p + ".tmp").c_str(), F_OK) == 0);
+    // A fixed name: what a run cut short left there is taken away, a link never written through.
+    REQUIRE(::symlink((d + "/elsewhere").c_str(), (p + ".tmp").c_str()) == 0);
+    {
+        socketley::replaced_writer w;
+        REQUIRE(w.open(p, 0600, ".tmp"));
+        REQUIRE(w.write("fixed"));
+        REQUIRE(w.commit(socketley::durability::data));
+    }
+    CHECK(read(p) == "fixed");
+    CHECK_FALSE(::access((d + "/elsewhere").c_str(), F_OK) == 0);
+    std::vector<std::string> left;
+    for (const auto& e : std::filesystem::directory_iterator(d))
+        left.push_back(e.path().filename().string());
+    CHECK(left == std::vector<std::string>{"f"});
+}
+
 TEST_CASE("of writers racing to make one file, one wins whole and the others take it as made")
 {
     const std::string d = fresh_dir(), p = d + "/once";
