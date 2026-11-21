@@ -21178,7 +21178,8 @@ The accounts a client signs in as with SASL, absolute: the file
 writes, whose lines carry the SCRAM credentials of each password beside its
 scrypt hash, so the same file serves an mqtt, a mail and a stream runtime.
 SCRAM\-SHA\-256 and SCRAM\-SHA\-512 are offered on every port, since they give
-no password away; PLAIN, which sends it, only to a client on this machine. A
+no password away; PLAIN, which sends it, over TLS or to a client of this machine
+(127.0.0.1 or ::1: a tunnel's visitor, which comes from 127.0.0.2, is not one). A
 line ending in
 .B admin
 .RB ( "mqtt passwd \-\-admin" )
