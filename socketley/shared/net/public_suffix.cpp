@@ -1,14 +1,26 @@
 #include "public_suffix.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <string_view>
 #include <vector>
 
 #include <arpa/inet.h>
+#include <sys/stat.h>
 
 #include "idna.h"
 #include "../persist/read_file.h"
 #include "../util/ascii.h"
 #include "../util/logging.h"
+#include "../util/settings.h"
+
+namespace socketley::public_suffix
+{
+// embedded_version, embedded_commit, embedded_rules and embedded_list: the snapshot scripts/update-public-suffix.sh
+// writes, pinned by the list's VERSION and COMMIT lines.
+#include "public_suffix_list.inc"
+}
 
 namespace socketley::public_suffix
 {
@@ -98,13 +110,57 @@ bool list::same_owner(std::string_view a, std::string_view b) const
     return registrable(a) == registrable(b);
 }
 
-const list& system_list()
+namespace
+{
+
+// The VERSION a list says of itself ("2026-11-20_10-39-09_UTC"), or for one that says none, as Debian's copy did not,
+// the time its file was last written in the same form; empty when neither is known.
+std::string version_of(std::string_view text, const char* path)
+{
+    if (const size_t at = text.find("// VERSION: "); at != std::string_view::npos)
+    {
+        const size_t from = at + 12, end = text.find('\n', from);
+        return std::string(text.substr(from, end == std::string_view::npos ? std::string_view::npos : end - from));
+    }
+    struct stat st{};
+    if (::stat(path, &st) != 0)
+        return {};
+    std::tm tm{};
+    ::gmtime_r(&st.st_mtime, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%d_%H-%M-%S_UTC", &tm);
+    return buf;
+}
+
+}   // namespace
+
+const list& list_in_force()
 {
     static const list l = [] {
+        // The system's list where it is newer than the one built in: a distribution keeps it current between releases
+        // of this program, which the built-in one cannot be. Said once either way, never left to guess.
+        const char* path = settings::text("SOCKETLEY_PUBLIC_SUFFIX_LIST");
+        if (!path)
+            path = "/usr/share/publicsuffix/public_suffix_list.dat";
         list out;
         std::string text;
-        if (socketley::read_file("/usr/share/publicsuffix/public_suffix_list.dat", text))
+        const bool read = socketley::read_file(path, text);
+        const std::string system = read ? version_of(text, path) : std::string();
+        if (read && system > embedded_version)
+        {
             out.load(text);
+            if (!out.empty())
+            {
+                LOG_INFO((std::string("public suffix list: ") + path + " (" + system + ")").c_str());
+                return out;
+            }
+        }
+        out = list{};
+        out.load(embedded_list);
+        LOG_INFO((std::string("public suffix list: the one built in (") + std::string(embedded_version) + ", " +
+                  std::to_string(embedded_rules) + " rules), " + path +
+                  (read ? " being older (" + system + ")" : std::string(" not being there")))
+                     .c_str());
         return out;
     }();
     return l;
@@ -112,13 +168,13 @@ const list& system_list()
 
 std::string registrable(std::string_view name)
 {
-    const list& l = system_list();
+    const list& l = list_in_force();
     if (!l.empty())
         return l.registrable(name);
-    // Without the list no two names are known to be one organization's, so relaxed alignment is strict: the last two
-    // labels would make bank.co.uk and attacker.co.uk one.
+    // The built-in list is never empty; were it, no two names would be known to be one organization's, so relaxed
+    // alignment would be strict: the last two labels would make bank.co.uk and attacker.co.uk one.
     [[maybe_unused]] static const bool told = [] {
-        LOG_WARN("no public suffix list at /usr/share/publicsuffix: DMARC aligns names strictly");
+        LOG_ERROR("no public suffix list, not even the built-in one: DMARC aligns names strictly");
         return true;
     }();
     return lower(name);

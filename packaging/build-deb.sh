@@ -125,6 +125,8 @@ emit_notice "LuaJIT"   "statically linked into /usr/bin/socketley" \
     thirdparty/luajit/COPYRIGHT
 emit_notice "sol2"     "header-only, compiled into /usr/bin/socketley" \
     thirdparty/sol2/LICENSE.txt
+emit_notice "Public Suffix List" "its rules compiled into /usr/bin/socketley (MPL-2.0)" \
+    socketley/shared/net/public_suffix_list.NOTICE
 # The documented build links liburing's archive from scripts/build-thirdparty.sh; one against a shared liburing names it in Depends.
 if objdump -p "$BINARY" | grep -q 'NEEDED *liburing\.so'; then
     URING_HOW="dynamically linked (see Depends)"
@@ -166,6 +168,7 @@ Description: Network runtime daemon with Docker-style management
  Socketley is a Linux-only daemon that manages long-living network
  runtimes (servers, proxies, caches, websites, storage and more) in a Docker-like style.
 Depends: $DEPENDS
+Recommends: publicsuffix
 Section: net
 Priority: optional
 EOF

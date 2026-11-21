@@ -202,6 +202,8 @@ inline constexpr setting table[] = {
      "a hosts file the notifier resolves names from"},
     {"SOCKETLEY_STORAGE_REPLICATION_HOSTS", kind::text, audience::test, 0, 0, "none",
      "a hosts file replication and tiering resolve names from"},
+    {"SOCKETLEY_PUBLIC_SUFFIX_LIST", kind::text, audience::tuning, 0, 0, "/usr/share/publicsuffix/public_suffix_list.dat",
+     "the Public Suffix List file taken in place of the built-in one when it is newer"},
     {"SOCKETLEY_RESOLV_CONF", kind::text, audience::test, 0, 0, "/etc/resolv.conf",
      "the resolv.conf the resolver on the loop reads its nameservers from"},
     {"SOCKETLEY_DNS_ROOT_HINTS", kind::text, audience::test, 0, 0, "the root servers' own addresses",

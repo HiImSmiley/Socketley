@@ -259,7 +259,7 @@ bool beside_edge(std::string_view edge_host, std::string_view issuer)
     if (h == edge_host)
         return true;
     // One registrable domain and not one parent label, which made evil.duckdns.org beside home.duckdns.org.
-    return socketley::public_suffix::system_list().same_owner(h, edge_host);
+    return socketley::public_suffix::list_in_force().same_owner(h, edge_host);
 }
 
 // The idp the edge takes sign-ins of, asked of the edge itself when none was given; a sign-in kept here goes only to an

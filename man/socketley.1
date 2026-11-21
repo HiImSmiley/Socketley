@@ -1584,12 +1584,9 @@ machine only when that idp is beside the edge, such as
 for
 .BR edge.example.com .
 Beside means in the same registrable domain according to the Public Suffix
-List in
-.IR /usr/share/publicsuffix ,
-so two names under
+List (see DMARC below for which copy), so two names under
 .B duckdns.org
 do not count.
-Without the list, only the edge's own name counts.
 Any other idp is trusted only when it is given with
 .BR \-\-idp .
 .IP
@@ -18507,12 +18504,16 @@ When 512 messages are already waiting to be checked, the next one is answered
 451.
 .PP
 For DMARC, the organizational domain of a name is its registrable domain under
-the Public Suffix List of the publicsuffix package
-.RB ( /usr/share/publicsuffix ).
+the Public Suffix List.
 For example, mail.example.co.uk belongs to example.co.uk.
+The list is the one the publicsuffix package keeps in
+.I /usr/share/publicsuffix
+when it is newer than the copy built into socketley, and that copy otherwise,
+so a machine without the package (Arch, Fedora without publicsuffix\-list)
+aligns as one with it; the log says once which list is in force.
+.B SOCKETLEY_PUBLIC_SUFFIX_LIST
+names another file to compare.
 The list's rules past ASCII are compared as A\-labels.
-Without the package, each name is its own organizational domain, so relaxed
-alignment behaves as strict; the log says so once.
 .PP
 .B The spool.
 A message is synced to disk before the client is answered 250.
@@ -27289,6 +27290,15 @@ Inherited by worker processes, which have no command line of their own.
 A test aid that sets how many seconds a burning share link's files outlive its
 last allowed download.
 Default: 600 (see Drive, links, media and the web interface).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_PUBLIC_SUFFIX_LIST
+The Public Suffix List file that mail's DMARC alignment, and the tunnel's own
+host check, take in place of the copy built into socketley when the file is
+newer: by the list's own VERSION line, or by when the file was last written for
+a list without one. Default: /usr/share/publicsuffix/public_suffix_list.dat,
+as the publicsuffix package keeps it.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

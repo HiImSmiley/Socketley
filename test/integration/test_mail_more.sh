@@ -11,6 +11,9 @@
 #   * a stranger let in on its first try under --greylist, or kept out once it came back
 #   * forwarded mail sent on under the stranger's own address, so SPF at the far end fails it
 #   * a stranger's message with a From of this domain that DMARC did not pass forwarded, aligned with SPF here
+#   * DMARC's relaxed alignment judged by another Public Suffix List than the one SOCKETLEY_PUBLIC_SUFFIX_LIST names:
+#     mail.example.org's From not aligned with example.org's SPF, or mail.example.net's aligned with example.net's
+#     where that list makes example.net a suffix
 #   * a bounce to the rewritten address not taken, or a forged one taken
 #   * the MTA-STS policy not served, or served for a domain not its own
 #   * mail to user+tag@ refused rather than delivered to user
@@ -71,9 +74,15 @@ echo "=== Integration: POP3, LMTP, greylisting, SRS, MTA-STS, sub-addresses, quo
 python3 "$HERE/lib_fake_dns.py" "$NS" 0 normal remote.test=MX:10:mx.remote.test mx.remote.test=127.0.0.1 \
     busy.test=MX:10:mx.busy.test mx.busy.test=127.0.0.3 few.test=MX:10:mx.few.test mx.few.test=127.0.0.4 \
     temp.test=MX:10:mx.temp.test mx.temp.test=127.0.0.5 \
-    "b.test=TXT:v=spf1 ip4:127.0.0.2 -all" >/dev/null 2>&1 &
+    "b.test=TXT:v=spf1 ip4:127.0.0.2 -all" \
+    "example.org=TXT:v=spf1 ip4:127.0.0.2 -all" "_dmarc.mail.example.org=TXT:v=DMARC1; p=reject" \
+    "example.net=TXT:v=spf1 ip4:127.0.0.2 -all" "_dmarc.mail.example.net=TXT:v=DMARC1; p=reject" >/dev/null 2>&1 &
 PIDS+=($!)
 printf 'nameserver 127.0.0.1\noptions timeout:1 attempts:1 port:%s\n' "$NS" > "$T/resolv.conf"
+# A Public Suffix List of the test's own, newer than any the binary carries, in which example.net is itself a suffix.
+printf '// VERSION: 2999-01-01_00-00-00_UTC\n// ===BEGIN ICANN DOMAINS===\norg\nnet\nexample.net\ntest\n// ===END ICANN DOMAINS===\n' \
+    > "$T/psl.dat"
+export SOCKETLEY_PUBLIC_SUFFIX_LIST="$T/psl.dat"
 export SOCKETLEY_RESOLV_CONF="$T/resolv.conf" SOCKETLEY_MAIL_MX_PORT="$SINK" SOCKETLEY_MAIL_LOCAL_EXCHANGERS=1 SOCKETLEY_MAIL_BUSY_HOLD_MS=3000 \
     SOCKETLEY_MAIL_QUEUE_SCALE=60 SOCKETLEY_MAIL_IDLE_MS=3000
 mkdir -p "$T/sink"
@@ -316,6 +325,28 @@ r=$(python3 "$T/grey.py" "$PG")
 check "a stranger's first tries are put off" "$(sed -n 1p <<<"$r")" "451 451"
 check "and once it comes back after the delay it is taken, and from then on" "$(sed -n 2p <<<"$r")" "250 250"
 check "and this machine's own programs are never greylisted" "$(sed -n 3p <<<"$r")" "250"
+
+# ─── DMARC's organizational domain, by the list SOCKETLEY_PUBLIC_SUFFIX_LIST names ──────────────────────────────
+# From mail.<d> with an SPF pass for <d> and p=reject at _dmarc.mail.<d>: relaxed alignment holds where <d> is the
+# registrable domain of both (example.org under that list), and not where the list makes <d> a suffix (example.net).
+aligned() { python3 - "$P" "$1" <<'PY' 2>&1 | tail -1
+import smtplib, sys
+port, d = int(sys.argv[1]), sys.argv[2]
+msg = ("From: ops@mail.%s\r\nTo: info@example.test\r\nSubject: aligned?\r\n\r\nfrom the ops desk\r\n" % d).encode()
+s = smtplib.SMTP("127.0.0.1", port, source_address=("127.0.0.2", 0), timeout=30)
+try:
+    s.ehlo("client.test"); s.sendmail("bounce@" + d, ["info@example.test"], msg); print("sent")
+except smtplib.SMTPDataError as e:
+    print("data %d" % e.smtp_code)
+except smtplib.SMTPRecipientsRefused as e:
+    print("rcpt %d" % list(e.recipients.values())[0][0])
+PY
+}
+check "mail.example.org aligns with example.org's SPF by the list given, and is taken" "$(aligned example.org)" "sent"
+check "mail.example.net does not, where that list makes example.net a suffix: refused by p=reject" \
+    "$(aligned example.net)" "data 550"
+# Once a process that reads it: a worker each.
+check "the log says which list is in force" "$(grep -q "public suffix list: $T/psl.dat" "$SOCKETLEY_DLOG" && echo said)" "said"
 
 # ─── SRS ────────────────────────────────────────────────────────────────────
 python3 - "$P" <<'PY'

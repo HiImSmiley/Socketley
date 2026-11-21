@@ -262,6 +262,14 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Fixed
 
+- Mail's DMARC alignment uses a Public Suffix List built into the binary when
+  the system has none, or an older one, at /usr/share/publicsuffix: on Arch and
+  on Fedora without publicsuffix-list every domain was its own organisation, so
+  mail from ops@mail.example.com failed relaxed alignment for example.com and
+  was rejected or junked. The log says once which list is in force;
+  `SOCKETLEY_PUBLIC_SUFFIX_LIST` names another file, and the .deb recommends
+  publicsuffix.
+
 - IMAP SEARCH and JMAP's text and body filters found a word that only an attachment of text held, a
   `text/csv` or `text/calendar` file sent as `Content-Disposition: attachment`, though the manual says they read no
   attachment; the preview already passed them over. Search, the trigram filters and the spam filter now take one

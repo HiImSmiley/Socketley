@@ -783,10 +783,9 @@ TEST_CASE("DMARC: aligned SPF or DKIM passes, a policy is taken from the organiz
     const std::string msg = "From: Alice <alice@news.example.test>\r\nTo: b@here.test\r\nSubject: x\r\n\r\nbody\r\n";
     r.txts["example.test"] = {"v=spf1 ip4:192.0.2.1 -all"};
     r.txts["_dmarc.example.test"] = {"v=DMARC1; p=reject; sp=quarantine"};
-    // A subdomain is the parent's organization by the system's suffix list; without one alignment is strict.
-    const bool psl = !socketley::public_suffix::system_list().empty();
-    if (!psl)
-        MESSAGE("no system public suffix list: news.example.test is its own organization, with no policy");
+    // A subdomain is the parent's organization by the suffix list in force, the system's or the one built in.
+    REQUIRE_FALSE(socketley::public_suffix::list_in_force().empty());
+    const bool psl = true;
     // SPF passes for the parent domain, aligned under relaxed alignment.
     auto res = check_inbound(msg, "192.0.2.1", "mx.example.test", "bounce@example.test", r, 0);
     CHECK(res.spf == "pass");
@@ -1062,17 +1061,11 @@ TEST_CASE("the Public Suffix List: rules, wildcards and exceptions decide the re
     CHECK(l.registrable("me.blogspot.com") == "me.blogspot.com");
     CHECK(l.registrable("a.b.example.test") == "example.test");
     CHECK(l.registrable("localhost") == "localhost");
-    // The system's list where the publicsuffix package put one, and a name its own where it did not.
-    if (!socketley::public_suffix::system_list().empty())
-    {
-        CHECK(organizational_domain("mail.example.co.uk") == "example.co.uk");
-        CHECK(organizational_domain("a.b.example.com.au") == "example.com.au");
-    }
-    else
-    {
-        MESSAGE("no system public suffix list: alignment is strict");
-        CHECK(organizational_domain("mail.example.co.uk") == "mail.example.co.uk");
-    }
+    // By the list in force, on every machine: the system's where it is newer, the one built in where there is none.
+    REQUIRE_FALSE(socketley::public_suffix::list_in_force().empty());
+    CHECK(organizational_domain("mail.example.co.uk") == "example.co.uk");
+    CHECK(organizational_domain("a.b.example.com.au") == "example.com.au");
+    CHECK(organizational_domain("ops.mail.example.com") == "example.com");
 }
 
 TEST_CASE("the Public Suffix List: two names are one owner's within one registrable domain, as a tunnel's idp and edge")

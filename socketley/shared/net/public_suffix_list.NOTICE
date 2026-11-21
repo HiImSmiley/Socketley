@@ -1,0 +1,12 @@
+The Public Suffix List, as compiled into /usr/bin/socketley.
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+Source:  https://publicsuffix.org/list/public_suffix_list.dat
+VERSION: 2026-11-20_10-39-09_UTC
+COMMIT:  d7d7f1fd55166aaf73ad2f526e72634490acd9c8
+
+The complete text of the Mozilla Public License 2.0 is at /usr/share/common-licenses/MPL-2.0
+and at https://mozilla.org/MPL/2.0/.
