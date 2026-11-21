@@ -531,11 +531,26 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         }
         if (c->in.size() - pos < 4 + static_cast<size_t>(n))
         {
-            if (c->in.capacity() < pos + 4 + static_cast<size_t>(n))
+            // Room for the rest, unless batches waiting for their sync are written from these bytes: then the rest
+            // waits beside them (in_side) and joins them once those are answered, and nothing here moves.
+            if (!c->in_held && c->in.capacity() < pos + 4 + static_cast<size_t>(n))
                 c->in.reserve(pos + 4 + static_cast<size_t>(n));
             break;
         }
         const std::string_view frame(c->in.data() + pos + 4, static_cast<size_t>(n));
+        // Behind produce requests that wait for durability only another produce is taken, its answer queued after
+        // theirs; any other request waits until they are answered, so every answer goes out in the order asked.
+        const bool is_produce = n >= 8 && seglog::load_be16(frame.data()) == 0;
+        const bool behind = !c->answers_in_order.empty();
+        if (behind && (!is_produce || !pipelines(*c)))
+        {
+            c->held_frame = static_cast<uint32_t>(pos);
+            c->waiting = true;
+            socketley::http::conn_server::hold_in(*c);
+            return;
+        }
+        if (behind)
+            c->answers_in_order.push_back({seglog::load_be32(frame.data() + 4), false, {}});
         c->held_frame = static_cast<uint32_t>(pos + 4 + static_cast<size_t>(n));
         ++m_c.requests;
         const auto began = std::chrono::steady_clock::now();
@@ -554,9 +569,28 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         if (!now)
         {
             // Answered on a later turn from the bytes where they lie, which nothing may move meanwhile.
-            c->waiting = true;
             socketley::http::conn_server::hold_in(*c);
+            if (is_produce && pipelines(*c))
+            {
+                // The next produce already here goes into the same sync.
+                if (!behind)
+                    c->answers_in_order.push_back({seglog::load_be32(frame.data() + 4), false, {}});
+                ++m_c.produce_pipelined;
+                pos += 4 + static_cast<size_t>(n);
+                continue;
+            }
+            c->waiting = true;
             return;
+        }
+        if (behind)
+        {
+            // Answered at once (an error, a duplicate) into its place behind the waiting ones, or by nothing at all
+            // (acks=0), which leaves no place to wait for.
+            if (!c->answers_in_order.back().ready)
+                c->answers_in_order.pop_back();
+            pos += 4 + static_cast<size_t>(n);
+            c->held_frame = static_cast<uint32_t>(pos);
+            continue;
         }
         c->held_frame = 0;
         pos += 4 + static_cast<size_t>(n);
@@ -567,8 +601,31 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
             break;
         }
     }
+    if (!c->answers_in_order.empty())
+    {
+        // Produce requests wait for their syncs; what arrives meanwhile is read beside the bytes they are written
+        // from, and taken when every one of them is answered.
+        c->held_frame = static_cast<uint32_t>(pos);
+        c->waiting = true;
+        socketley::http::conn_server::hold_in(*c);
+        return;
+    }
     if (pos)
         c->in.erase(0, pos);
+}
+
+bool stream_run::pipelines(const kconn& c) const
+{
+    return !c.forwarded && m_quota.all().empty() && c.answers_in_order.size() < max_pipelined;
+}
+
+void stream_run::send_ready_answers(kconn& c)
+{
+    while (!c.answers_in_order.empty() && c.answers_in_order.front().ready)
+    {
+        c.out.append(c.answers_in_order.front().frame);
+        c.answers_in_order.pop_front();
+    }
 }
 
 void stream_run::finish(const std::shared_ptr<kconn>& c)
@@ -577,6 +634,15 @@ void stream_run::finish(const std::shared_ptr<kconn>& c)
         return;
     if (c->forwarded)
         return deliver(c);
+    if (!c->answers_in_order.empty())
+    {
+        send_ready_answers(*c);
+        if (!c->answers_in_order.empty())
+        {
+            server_of(c)->flush(c);
+            return;
+        }
+    }
     c->in.erase(0, c->held_frame);
     c->held_frame = 0;
     socketley::http::conn_server::release_in(*c);
@@ -710,6 +776,16 @@ void stream_run::send_frame(const std::shared_ptr<kconn>& c, int16_t, int16_t, i
     seglog::store_be32(head, static_cast<int32_t>(head_len - 4 + body.size()));
     seglog::store_be32(head + 4, correlation);
     head[8] = 0;
+    // A produce's answer while produce requests wait in order goes into its place, out only after those before it.
+    for (auto& a : c->answers_in_order)
+        if (!a.ready && a.correlation == correlation && body.splices().empty())
+        {
+            a.frame.assign(head, head_len);
+            a.frame.append(body.out());
+            a.ready = true;
+            m_c.bytes_out += head_len + body.out().size();
+            return;
+        }
     c->out.append(head, head_len);
     const std::string& mem = body.out();
     size_t at = 0;
@@ -2134,6 +2210,7 @@ std::string stream_run::stats() const
     st::put(out, "fsyncs", m_ring.fsyncs);
     st::put(out, "storage_errors", m_ring.write_errors);
     st::put(out, "duplicate_batches", m_c.duplicates);
+    st::put(out, "produce_pipelined", m_c.produce_pipelined);
     st::put(out, "auth_failures", m_c.auth_failed);
     st::put(out, "offset_commits", m_c.offset_commits);
     st::put(out, "fetch_waits", m_c.fetch_waits);

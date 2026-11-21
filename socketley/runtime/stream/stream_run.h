@@ -119,6 +119,17 @@ struct kconn : socketley::http::server_conn
     int64_t opened_ms{0};
     // The request being answered later, its bytes held at the front of `in`.
     uint32_t held_frame{0};
+    // Produce requests taken while an earlier one waits for its batches to be durable, in the order they came: the
+    // correlation id each answers and, once given, the answer, which goes out only after every one before it. Their
+    // batches join the same sync as the first's, so a client that keeps several requests in flight pays one sync
+    // for all of them rather than one each.
+    struct pending_answer
+    {
+        int32_t correlation{0};
+        bool ready{false};
+        std::string frame;
+    };
+    std::deque<pending_answer> answers_in_order;
     // What goes after `out`: memory and spans of segment files, in order.
     std::deque<piece> pieces;
     int sock_flags{-1};
@@ -365,6 +376,12 @@ private:
                     const socketley::kafka::writer& body, bool flexible);
     // A request answered later: its bytes let go, and the connection takes the next.
     void finish(const std::shared_ptr<kconn>& c);
+    // Whether a produce that waits for durability lets the connection's next produce in behind it.
+    bool pipelines(const kconn& c) const;
+    // The answers at the front of answers_in_order that are given, onto `out` in order.
+    void send_ready_answers(kconn& c);
+    // How many produce requests a connection may have waiting at once.
+    static constexpr size_t max_pipelined = 128;
     // The next piece after `out`: false when none is left.
     bool pump(const std::shared_ptr<kconn>& c);
     void pump_later(const std::shared_ptr<kconn>& c);
@@ -654,6 +671,8 @@ private:
         uint64_t requests{0}, request_errors{0}, bytes_in{0}, bytes_out{0}, records_in{0}, batches_in{0};
         uint64_t zero_copy_bytes{0}, copied_bytes{0}, duplicates{0}, offset_commits{0}, fetch_waits{0};
         uint64_t storage_errors{0}, torn_bytes{0}, auth_failed{0};
+        // Produce requests taken behind one waiting for its sync, to share it.
+        uint64_t produce_pipelined{0};
         // Under --no-cluster: client requests that needed another shard, and the record bytes that went across or
         // were sent here from another shard's files.
         uint64_t relayed_requests{0}, relayed_bytes{0};
