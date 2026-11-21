@@ -89,16 +89,18 @@ def scenario(port):
     b = k.produce(c, "vs", 1, ib)[1:]
     out["idempotent retry"] = (a, b)
     out["out of order"] = k.produce(c, "vs", 1, k.batch([(None, b"g", [])], producer_id=pid, epoch=0, base_seq=7))[1]
-    # A broker just started has no coordinator until its offsets topic is made, and says so (15) as clients retry on.
+    # A broker just started has no coordinator until its offsets topic is made, and says so (15), then is still loading
+    # the group's partition (14) or names another (16) for a while; clients find it again and retry, as this does.
     for _ in range(100):
         e, node, host, cp = k.find_coordinator(c, "g1")
         if e == 0:
-            break
+            cc = k.Conn(cp)
+            e1, _, _, _, mid, _ = k.join_group(cc, "g1", "")
+            if e1 not in RETRIABLE | {16}:
+                break
         time.sleep(0.2)
-    cc = k.Conn(cp)
-    e1, _, _, _, mid, _ = k.join_group(cc, "g1", "")
     out["join without id"] = e1
-    e2, gen, proto, leader, mid2, members = k.join_group(cc, "g1", mid)
+    e2, gen, proto, leader, mid2, members = ready(lambda: k.join_group(cc, "g1", mid), lambda r: r[0])
     out["join"] = (e2, gen, proto, leader == mid2, len(members))
     out["sync"] = k.sync_group(cc, "g1", gen, mid2, [(mid2, b"assign")])
     out["heartbeat"] = k.heartbeat(cc, "g1", gen, mid2)
