@@ -434,6 +434,8 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   address by the client the entrance names.
 - Topics named `socketley.` are the broker's own, as `__` ones are: a client neither makes one (CreateTopics,
   auto-creation, `--web`) nor writes one; the operator makes them with `topic create`.
+- A Produce request's compressed batches open to at most 256 times the bytes of records it sent (at least 1 MiB, at
+  most 64 MiB) together; past that the partition's data is refused with CORRUPT_MESSAGE.
 
 A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.

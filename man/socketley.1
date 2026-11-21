@@ -21039,10 +21039,12 @@ A batch may be compressed with any codec Kafka has:
 .BR zstd ,
 the last from Produce v7 as in Kafka. It is kept as the client sent it, and its
 records are opened when it is taken, so a batch that does not open, holds
-another count of records than it says, or would open to more than 64 MiB is
-refused with
+another count of records than it says, or would open past what the request
+may is refused with
 .B CORRUPT_MESSAGE
-and never written. The CLI's
+and never written. A request's batches open to 256 times the bytes of records
+it sent together, at least 1 MiB and at most 64 MiB, so a few KiB cannot cost
+the shard's loop 64 MiB of decoding. The CLI's
 .BR consume ,
 .B socketley.stream.read
 and the cleaner of a compacted topic open it the same way; the cleaner writes

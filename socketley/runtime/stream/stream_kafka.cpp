@@ -827,6 +827,14 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
     const bool acks0 = q.acks == 0;
     const bool acks_ok = q.acks == 0 || q.acks == 1 || q.acks == -1;
     std::string opened;
+    // What a request's compressed batches may open to in all, on the loop: 256 times the bytes of records it sent, at
+    // least 1 MiB and at most 64 MiB, so a few KiB of zstd cannot cost the shard 64 MiB of decoding, while data that
+    // compresses well, as padded or repeated records do, opens as it does at Kafka.
+    size_t sent = 0;
+    for (const auto& tq : q.topic_data)
+        for (const auto& pq : tq.partition_data)
+            sent += pq.records_null ? 0 : pq.records.mem.size();
+    size_t open_budget = std::min(seglog::open_limit, std::max<size_t>(1 << 20, sent * 256));
     const int64_t now = now_ms();
     // Under --no-cluster, the partitions other shards lead, by shard, in the order asked.
     std::map<uint32_t, std::vector<std::pair<size_t, size_t>>> relay;
@@ -920,12 +928,19 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 // newest record of each key and a record without one has no place in it.
                 std::string_view records;
                 const char* why_not = nullptr;
-                if (!seglog::open_records(data + at, b, opened, records, why_not))
+                // The request's compressed batches open within its budget together.
+                const size_t cap = std::min(seglog::open_limit, open_budget);
+                if (!seglog::open_records(data + at, b, opened, records, why_not, cap))
                 {
                     e = err::corrupt_message;
-                    pr.error_message = why_not;
+                    pr.error_message = b.compression() != seglog::codec::none
+                                           ? "the request's batches open to more than 256 times what it sent (at least 1 MiB, "
+                                             "at most 64 MiB), or a batch does not open"
+                                           : why_not;
                     break;
                 }
+                if (b.compression() != seglog::codec::none)
+                    open_budget -= std::min(open_budget, records.size());
                 bool keyless = false, in_order = true;
                 int32_t delta = 0;
                 const bool whole = seglog::for_each_record(data + at, b, [&](const seglog::record_view& rec) {
