@@ -61,6 +61,10 @@ public:
     // them all is.
     bool busy() const { return m_barrier || m_inflight >= max_inflight; }
     static constexpr size_t max_inflight = 64;
+    // Where a large answer's signing or sealing runs, `done` back on the loop; unset, it runs in line.
+    using offload_fn = std::function<void(std::function<void()> work, std::function<void()> done)>;
+    void set_offload(offload_fn fn) { m_offload = std::move(fn); }
+    static constexpr size_t offload_min = 256 * 1024;
     // Called when the answer a busy frame waited on has gone, so the caller may take the next.
     void set_idle_listener(std::function<void()> fn) { m_idle = std::move(fn); }
     // Where an asynchronous answer goes, a frame of its own sent whenever it is made (`send` when unset).
@@ -207,7 +211,27 @@ private:
         std::vector<uint64_t> went_async;
         // It changes the connection or a session, so nothing else runs beside it.
         bool barrier{false};
+        // Its answer, signed or sealed off the loop and framed, waiting to be sent.
+        std::shared_ptr<std::string> offloaded;
     };
+    // One answer's signing or sealing, taken off the connection: what it needs of the session, copied on the loop.
+    struct crypt_job
+    {
+        std::string m;
+        size_t      start{0};
+        bool        seal{false};
+        bool        sign{false};
+        uint16_t    dialect{0};
+        uint16_t    signing{0};
+        uint16_t    cipher{0};
+        std::string key;
+        uint64_t    nonce{0};
+        uint64_t    sid{0};
+        void run();
+        std::string done();
+    };
+    crypt_job crypt_of(work& w);
+    offload_fn m_offload;
     // A request answered STATUS_PENDING whose answer comes later: a lock that waits for the ranges it wants, or a
     // CREATE for another client's lease to be broken (`retry`, called with the async id).
     struct waiting

@@ -1060,6 +1060,61 @@ TEST_CASE("what a session holds is bounded, a CANCEL acts only when signed, a VA
     }
 }
 
+TEST_CASE("a large answer is signed or sealed off the loop, sent only once that is done, and signed right")
+{
+    for (const uint16_t d : {dialect_210, dialect_311})
+    {
+        client c;
+        c.store.objects["big.bin"] = std::string(600000, 'q');
+        std::vector<std::pair<std::function<void()>, std::function<void()>>> queued;
+        c.conn->set_offload([&queued](std::function<void()> work, std::function<void()> done)
+        {
+            queued.emplace_back(std::move(work), std::move(done));
+        });
+        c.negotiate({d});
+        REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        REQUIRE(c.connect("files") == status::success);
+        file_id f;
+        REQUIRE(c.create("big.bin", disp_open, 0, f) == status::success);
+        // A small READ goes out in line.
+        std::string got;
+        CHECK(c.read(f, 0, 100, got) == status::success);
+        CHECK(queued.empty());
+        // A READ of 512 KiB waits for its signature from the offload, and is sent once it is made.
+        std::string b;
+        p16(b, 49);
+        b += '\0';
+        b += '\0';
+        p32(b, 524288);
+        p64(b, 0);
+        b += client::id_bytes(f);
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        p16(b, 0);
+        p16(b, 0);
+        b += '\0';
+        c.charge = 8;
+        std::string m = c.request(cmd::read, b, c.session, c.tree);
+        ::socketley::storage::smb::sign(c.dialect, c.signing, c.keys.signing, m);
+        c.sent.clear();
+        c.conn->take(m);
+        CHECK(c.sent.empty());
+        CHECK(c.conn->busy() == false);
+        REQUIRE(queued.size() == 1);
+        queued[0].first();
+        queued[0].second();
+        REQUIRE(c.sent.size() == 1);
+        const std::string answer = c.sent[0].substr(4);
+        header h;
+        REQUIRE(parse_header(answer, h));
+        CHECK(h.status == status::success);
+        CHECK(answer.size() == 64 + 16 + 524288);
+        CHECK(signature_holds(c.dialect, c.signing, c.keys.signing, answer));
+        CHECK(answer.substr(80, 3) == "qqq");
+    }
+}
+
 TEST_CASE("a sign-in that offered Kerberos first is closed with a mechListMIC, and a wrong one of the client's refused")
 {
     client c;

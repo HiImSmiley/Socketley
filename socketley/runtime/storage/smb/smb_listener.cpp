@@ -150,6 +150,8 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
                 send_out(*cc, std::move(frame));
         },
         filetime_now);
+    if (m_offload)
+        c->smb->set_offload(m_offload);
     // An asynchronous answer comes on a turn of its own, so it is sent as it is made.
     c->smb->set_push([this, weak](std::string frame)
     {

@@ -2395,6 +2395,12 @@ bool storage_run::fs_start(std::string& err)
     const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
     m_smb = std::make_shared<smb::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns);
     m_smb->set_on_accept([this] { arm_sweep(); });
+    // A large answer's AES runs on the hash pool's threads, so a shard's reads are not one core's AES.
+    if (m_hash.enabled())
+        m_smb->set_offload([this](std::function<void()> work, std::function<void()> done)
+        {
+            m_hash.submit(m_hash.next_lane(), std::move(work), std::move(done));
+        });
     std::string why;
     const std::string host = m_owner.smb_host();
     if (!m_smb->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))

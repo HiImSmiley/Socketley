@@ -523,25 +523,58 @@ std::string connection::framed_in_place(work& w)
         w.answer_at = 0;
         return framed_joined(w);
     }
-    std::string m = std::move(w.answers.front());
-    size_t start = w.answer_at;
-    const size_t n = m.size() - start;
+    auto job = crypt_of(w);
+    job.run();
+    return job.done();
+}
+
+connection::crypt_job connection::crypt_of(work& w)
+{
+    crypt_job j;
+    j.m = std::move(w.answers.front());
+    j.start = w.answer_at;
+    j.dialect = m_dialect;
+    j.signing = m_signing;
+    j.cipher = m_cipher ? m_cipher : cipher_aes128_ccm;
     header h;
-    const bool parsed = parse_header(std::string_view(m).substr(start), h);
+    const bool parsed = parse_header(std::string_view(j.m).substr(j.start), h);
     if (w.sealed)
     {
         const auto s = m_sessions.find(w.sealed_session);
-        if (s != m_sessions.end() && start >= 4 + transform_size &&
-            seal_in_place(m_cipher ? m_cipher : cipher_aes128_ccm, s->second.keys.encrypt, ++s->second.nonce,
-                          w.sealed_session, m.data() + start - transform_size, m.data() + start, n))
-            start -= transform_size;
+        if (s != m_sessions.end() && j.start >= 4 + transform_size)
+        {
+            j.seal = true;
+            j.key = s->second.keys.encrypt;
+            j.nonce = ++s->second.nonce;
+            j.sid = w.sealed_session;
+        }
     }
     else if (parsed && h.session_id)
     {
         const auto s = m_sessions.find(h.session_id);
         if (s != m_sessions.end() && s->second.valid && !s->second.guest)
-            sign(m_dialect, m_signing, s->second.keys.signing, m.data() + start, n);
+        {
+            j.sign = true;
+            j.key = s->second.keys.signing;
+        }
     }
+    return j;
+}
+
+void connection::crypt_job::run()
+{
+    const size_t n = m.size() - start;
+    if (seal)
+    {
+        if (seal_in_place(cipher, key, nonce, sid, m.data() + start - transform_size, m.data() + start, n))
+            start -= transform_size;
+    }
+    else if (sign)
+        ::socketley::storage::smb::sign(dialect, signing, key, m.data() + start, n);
+}
+
+std::string connection::crypt_job::done()
+{
     // The room was made for exactly what goes before the message; what is left of it would be sent as bytes.
     if (start < 4)
         return {};
@@ -552,12 +585,37 @@ std::string connection::framed_in_place(work& w)
     m[start - 1] = static_cast<char>(len & 0xff);
     if (start > 4)
         m.erase(0, start - 4);
-    return m;
+    return std::move(m);
 }
 
 void connection::finish(const std::shared_ptr<work>& w)
 {
-    std::string out = w->answer_at ? framed_in_place(*w) : framed_joined(*w);
+    // A large answer is signed or sealed on another thread, so one shard's reads are not bound by one core's AES;
+    // the frame is under way until it is sent, which keeps what a client has queued bounded as before.
+    if (m_offload && w->answer_at && w->went_async.empty() && !w->barrier && !m_ended &&
+        w->answers.front().size() - w->answer_at >= offload_min &&
+        !(w->sealed && w->answer_at < 4 + transform_size))
+    {
+        auto job = std::make_shared<crypt_job>(crypt_of(*w));
+        w->answers.clear();
+        w->answer_at = 0;
+        if (job->seal || job->sign)
+        {
+            auto alive = m_alive;
+            m_offload([job]() { job->run(); }, [this, alive, job, w]()
+            {
+                if (!*alive)
+                    return;
+                w->offloaded = std::make_shared<std::string>(job->done());
+                finish(w);
+            });
+            return;
+        }
+        w->offloaded = std::make_shared<std::string>(job->done());
+    }
+    std::string out = w->offloaded ? std::move(*w->offloaded)
+                      : w->answer_at ? framed_in_place(*w) : framed_joined(*w);
+    w->offloaded.reset();
     w->answers.clear();
     w->answer_at = 0;
     --m_inflight;
