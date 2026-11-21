@@ -8,6 +8,7 @@
 #include "storage_fs.h"
 
 #include <cstring>
+#include <map>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -114,7 +115,7 @@ public:
     {
         m_versioned = versioned;
         if (m_hdr && ::ftruncate(m_fd, static_cast<off_t>(m_hdr)) < 0)
-            m_hash_ok = false;
+            m_stream_ok = false;
     }
     ~storage_staging() override
     {
@@ -173,17 +174,9 @@ public:
             return;
         }
         m_dirty = true;
-        // A write that carries on where the digests are goes into them; any other leaves them to the commit's pass.
-        if (m_under >= 0)
-            m_hash_ok = false;
         written_range(off, end);
-        if (m_hdr && m_hash_ok && off == m_hashed)
-        {
-            feed(keep, data);
-            m_hashed = end;
-        }
-        else if (off != m_hashed)
-            m_hash_ok = false;
+        if (m_hdr && m_stream_ok)
+            feed(keep, off, data);
         ++m_writes_out;
         if (!m_run.m_io.pwrite(m_fd, data.data(), static_cast<uint32_t>(data.size()), m_hdr + off,
             [this, self, keep, n = data.size(), end, cb](int64_t r)
@@ -193,7 +186,7 @@ public:
                 written_one();
                 if (r != static_cast<int64_t>(n))
                 {
-                    m_hash_ok = false;
+                    m_stream_ok = false;
                     cb(r == -ENOSPC || r == -EDQUOT ? fs::fs_err::no_space : fs::fs_err::io);
                     return;
                 }
@@ -202,7 +195,7 @@ public:
             }))
         {
             written_one();
-            m_hash_ok = false;
+            m_stream_ok = false;
             cb(fs::fs_err::io);
         }
     }
@@ -239,8 +232,25 @@ public:
             cb(errno == ENOSPC ? fs::fs_err::no_space : fs::fs_err::io);
             return;
         }
-        if (n != m_hashed)
-            m_hash_ok = false;
+        // A part cut short loses what was hashed of it, and one past the end goes.
+        for (auto it = m_feeds.begin(); it != m_feeds.end();)
+        {
+            const uint64_t start = it->first * drive_part_bytes;
+            if (start >= n)
+            {
+                drop_ahead(it->second);
+                it = m_feeds.erase(it);
+            }
+            else
+            {
+                if (it->second.next > n - start || !it->second.ahead.empty())
+                {
+                    drop_ahead(it->second);
+                    it->second.ok = false;
+                }
+                ++it;
+            }
+        }
         m_size = n;
         m_dirty = true;
         // Bytes of the object cut off are not the file's again: only a whole file it is written into can say so.
@@ -450,7 +460,6 @@ public:
             m_under_meta = o.meta;
             m_prior_known = false;
             m_size = o.meta.size;
-            m_hash_ok = false;
             if (::ftruncate(m_fd, static_cast<off_t>(m_hdr + m_size)) < 0)
             {
                 cb(fs::fs_err::io);
@@ -471,42 +480,25 @@ private:
         std::function<void(fs::fs_err)> cb;
         std::shared_ptr<storage_staging> self;
     };
-    // The digests of the body's parts of drive_part_bytes, fed in order on one lane of the hash pool.
-    struct digests
+    // One part's digests, fed in order from its first byte on one lane of the hash pool; the loop reads them only once
+    // every piece fed has been hashed.
+    struct part_stream
     {
-        std::vector<part_digest>    parts;
-        std::unique_ptr<md5_stream> md5{std::make_unique<md5_stream>()};
-        uint64_t                    crc{0};
-        uint64_t                    len{0};
-
-        void update(const char* p, size_t n)
-        {
-            while (n > 0)
-            {
-                const size_t take = static_cast<size_t>(std::min<uint64_t>(n, drive_part_bytes - len));
-                md5->update(p, take);
-                crc = crc::crc64nvme(p, take, crc);
-                len += take;
-                p += take;
-                n -= take;
-                if (len == drive_part_bytes)
-                {
-                    parts.push_back({md5->finish(), crc});
-                    md5 = std::make_unique<md5_stream>();
-                    crc = 0;
-                    len = 0;
-                }
-            }
-        }
-        // Every part fed, the last one as far as it goes.
-        std::vector<part_digest> all() const
-        {
-            std::vector<part_digest> out = parts;
-            if (len)
-                out.push_back({md5->peek(), crc});
-            return out;
-        }
+        md5_stream md5;
+        uint64_t   crc{0};
     };
+    struct part_feed
+    {
+        std::shared_ptr<part_stream> st;
+        uint64_t next{0};
+        bool     ok{true};
+        // Pieces past `next`, by their offset in the part, with the frame each is in.
+        std::map<uint64_t, std::pair<std::shared_ptr<const void>, std::string_view>> ahead;
+    };
+    // Parts hashed as they come, at most this many a staging (128 GiB of 8 MiB parts), and the bytes of frames held
+    // for pieces that came early; past either, the commit hashes the part.
+    static constexpr size_t   max_feeds       = 16384;
+    static constexpr uint64_t max_ahead_bytes = 64ull << 20;
     // Where some of a staging's bytes are: a descriptor and its offset, or zeros (fd -1).
     struct piece { int fd; uint64_t at; uint64_t from; uint64_t len; };
 
@@ -578,12 +570,71 @@ private:
 
     bool held() const { return m_committing || m_consumed || m_renewing; }
 
-    void feed(const std::shared_ptr<const void>& keep, std::string_view bytes)
+    // The bytes [off, off + size) into the digests of the parts they fall in: a part's bytes are hashed in order from
+    // its first, on a lane of its own, so one file's parts are hashed side by side; a piece that comes ahead of its
+    // part's next byte waits, its frame kept, until the gap is filled (a client's writes in flight arrive a few MiB out
+    // of order), and a piece over bytes already hashed leaves the part to the commit's pass.
+    void feed(const std::shared_ptr<const void>& keep, uint64_t off, std::string_view bytes)
     {
+        while (!bytes.empty())
+        {
+            const uint64_t p = off / drive_part_bytes, in = off % drive_part_bytes;
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(bytes.size(), drive_part_bytes - in));
+            const std::string_view piece = bytes.substr(0, take);
+            off += take;
+            bytes.remove_prefix(take);
+            auto it = m_feeds.find(p);
+            if (it == m_feeds.end())
+            {
+                if (m_feeds.size() >= max_feeds)
+                    continue;
+                it = m_feeds.emplace(p, part_feed{}).first;
+                it->second.st = std::make_shared<part_stream>();
+            }
+            part_feed& f = it->second;
+            if (!f.ok)
+                continue;
+            if (in < f.next || f.ahead.contains(in))
+            {
+                drop_ahead(f);
+                f.ok = false;
+                continue;
+            }
+            if (in > f.next)
+            {
+                if (m_ahead_bytes + take > max_ahead_bytes)
+                {
+                    drop_ahead(f);
+                    f.ok = false;
+                    continue;
+                }
+                m_ahead_bytes += take;
+                f.ahead.emplace(in, std::make_pair(keep, piece));
+                continue;
+            }
+            hash_piece(p, f, keep, piece);
+            // What waited for these bytes follows them.
+            while (!f.ahead.empty() && f.ahead.begin()->first == f.next)
+            {
+                auto [k, v] = std::move(f.ahead.begin()->second);
+                f.ahead.erase(f.ahead.begin());
+                m_ahead_bytes -= v.size();
+                hash_piece(p, f, k, v);
+            }
+        }
+    }
+
+    void hash_piece(uint64_t p, part_feed& f, const std::shared_ptr<const void>& keep, std::string_view piece)
+    {
+        f.next += piece.size();
         ++m_hash_out;
-        auto d = m_digests;
+        auto st = f.st;
         auto self = shared_from_this();
-        m_run.m_hash.submit(m_lane, [d, keep, bytes]() { d->update(bytes.data(), bytes.size()); }, [this, self]()
+        m_run.m_hash.submit(m_lane + static_cast<uint32_t>(p), [st, keep, piece]()
+        {
+            st->md5.update(piece.data(), piece.size());
+            st->crc = crc::crc64nvme(piece.data(), piece.size(), st->crc);
+        }, [this, self]()
         {
             if (--m_hash_out == 0 && m_writes_out == 0 && !m_hashed_then.empty())
             {
@@ -593,6 +644,13 @@ private:
                     t();
             }
         });
+    }
+
+    void drop_ahead(part_feed& f)
+    {
+        for (const auto& [at, kv] : f.ahead)
+            m_ahead_bytes -= kv.second.size();
+        f.ahead.clear();
     }
 
     // `then` once every piece fed is in the digests and every write begun is on the file: a sync does not wait for
@@ -660,16 +718,12 @@ private:
         // No more than drive_max_parts, whatever the size: drive_part_size keeps it so.
         const uint32_t n = static_cast<uint32_t>(drive_part_count(m_size, part));
         auto out = std::make_shared<std::vector<part_digest>>(n);
-        if (m_under < 0 && m_hash_ok && m_hashed == m_size && part == drive_part_bytes)
-        {
-            *out = m_digests->all();
-            if (out->size() == n)
-            {
-                then(fs::fs_err::ok, out, part);
-                return;
-            }
-            out->assign(n, {});
-        }
+        // The parts hashed whole as they were written, from their first byte to their last.
+        auto streamed = std::make_shared<std::vector<std::shared_ptr<part_stream>>>(n);
+        if (m_stream_ok && part == drive_part_bytes)
+            for (const auto& [p, f] : m_feeds)
+                if (p < n && f.ok && f.st && f.next == std::min<uint64_t>(part, m_size - p * part))
+                    (*streamed)[static_cast<size_t>(p)] = f.st;
         std::vector<char> touched(n, 1);
         if (m_under >= 0)
         {
@@ -720,7 +774,9 @@ private:
                 const uint64_t a = uint64_t{i} * part, b = std::min(size, a + part);
                 const bool kept = base && *prior_part == part && i < prior->size() && !touched[i] && b <= usize &&
                                   (b - a == part || under.size == b);
-                if (kept)
+                if (const auto& st = (*streamed)[i])
+                    (*out)[i] = {st->md5.peek(), st->crc};
+                else if (kept)
                     (*out)[i] = (*prior)[i];
                 else if (!hash_pieces((*pieces)[i], (*out)[i]))
                 {
@@ -1128,9 +1184,9 @@ private:
             m_prior_part = m_committed_part;
             m_shrunk = false;
             m_written.clear();
-            m_digests = std::make_shared<digests>();
-            m_hashed = 0;
-            m_hash_ok = false;
+            m_feeds.clear();
+            m_ahead_bytes = 0;
+            m_stream_ok = true;
             m_fd = fd;
             m_tmp = std::move(name);
             m_dropped = false;
@@ -1354,11 +1410,11 @@ private:
     // The room before the bytes, and the meta the commit writes into it.
     uint64_t     m_hdr{0};
     object_meta  m_base;
-    // The digests of the bytes from 0 to m_hashed, good while every write so far carried them on (m_hash_ok).
-    std::shared_ptr<digests> m_digests{std::make_shared<digests>()};
+    // Each part's digests as its bytes come (feed), by part, and whether every write reached the file to be had.
+    std::unordered_map<uint64_t, part_feed> m_feeds;
+    uint64_t     m_ahead_bytes{0};
     uint32_t     m_lane{0};
-    uint64_t     m_hashed{0};
-    bool         m_hash_ok{true};
+    bool         m_stream_ok{true};
     uint32_t     m_hash_out{0};
     uint32_t     m_writes_out{0};
     std::vector<std::function<void()>> m_hashed_then;
