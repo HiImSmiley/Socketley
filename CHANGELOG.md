@@ -59,6 +59,28 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   worker by hundreds of MB. Now at most four sign-ins are under way on one
   connection, each finished within 10 s, a NEGOTIATE or mechanism list over 1 KiB
   is refused, and a connection that has not negotiated in 10 s is closed.
+- **Resolver.** An RRSIG's signer is believed only when it holds the name it
+  signs (an ancestor, a proper one for a DS): an on-path forger naming an
+  unsigned zone as signer had a forged record, a forged NXDOMAIN or a forged
+  DS in a signed zone taken as insecure, and served, where it is bogus.
+  An answer too large for a UDP reply is truncated (TC) however large it is,
+  where one past 4096 bytes was an empty NOERROR, and it is kept: each such
+  question was resolved upstream again. `--recursion local` and a policy
+  view's `local` mean 127.0.0.1 and ::1, not the rest of 127/8, from which a
+  tunnel hands on its visitors from the internet: they were answered as this
+  machine. A resolver has at most 4096 client questions under way a shard (or a
+  quarter of its open-file limit, `SOCKETLEY_DNS_MAX_JOBS`); past them a question
+  is answered at once, stale or SERVFAIL with EDE 14, where a flood of random
+  names at a slow zone held a socket for each. DoH believes X-Forwarded-For
+  only from a process of this user, root or the daemon's account, which the
+  kernel says of the peer's socket: any local user could name an address, and
+  with it another group's views and rules. A resolver's `--rate-limit` table,
+  full, forgets the clients asked least lately, never all of them: a client
+  with a /48 of IPv6 /64s reset every client's limit. A resolver answers ANY
+  itself with RFC 8482's one HINFO record, as a zone's server does, and never
+  asks upstream for it: it was resolved as a type and answered, and kept, empty.
+  `--blocklist` and `--allowlist` refuse an `http://` list: one fetched in the
+  clear is anyone's on the path to rewrite, and one allow rule unblocks all.
 
 ### Added
 
@@ -384,28 +406,6 @@ what they refuse needs a change:
   without CMS and the SIV modes.
 - `socketley update` takes a package name that is only a file name, and
   follows no redirect off https.
-- **Resolver.** An RRSIG's signer is believed only when it holds the name it
-  signs (an ancestor, a proper one for a DS): an on-path forger naming an
-  unsigned zone as signer had a forged record, a forged NXDOMAIN or a forged
-  DS in a signed zone taken as insecure, and served, where it is bogus.
-  An answer too large for a UDP reply is truncated (TC) however large it is,
-  where one past 4096 bytes was an empty NOERROR, and it is kept: each such
-  question was resolved upstream again. `--recursion local` and a policy
-  view's `local` mean 127.0.0.1 and ::1, not the rest of 127/8, from which a
-  tunnel hands on its visitors from the internet: they were answered as this
-  machine. A resolver has at most 4096 client questions under way a shard (or a
-  quarter of its open-file limit, `SOCKETLEY_DNS_MAX_JOBS`); past them a question
-  is answered at once, stale or SERVFAIL with EDE 14, where a flood of random
-  names at a slow zone held a socket for each. DoH believes X-Forwarded-For
-  only from a process of this user, root or the daemon's account, which the
-  kernel says of the peer's socket: any local user could name an address, and
-  with it another group's views and rules. A resolver's `--rate-limit` table,
-  full, forgets the clients asked least lately, never all of them: a client
-  with a /48 of IPv6 /64s reset every client's limit. A resolver answers ANY
-  itself with RFC 8482's one HINFO record, as a zone's server does, and never
-  asks upstream for it: it was resolved as a type and answered, and kept, empty.
-  `--blocklist` and `--allowlist` refuse an `http://` list: one fetched in the
-  clear is anyone's on the path to rewrite, and one allow rule unblocks all.
 
 ### Fixed
 
