@@ -9522,6 +9522,13 @@ and the common flags apply as documented under
 Sets the directory that holds the buckets.
 It is required, is created if it does not exist, and is made absolute against
 the caller's directory.
+Under the systemd unit, which lets the daemon write only under
+.B /var/lib/socketley
+and
+.BR /run/socketley ,
+a directory elsewhere needs
+.B ReadWritePaths=
+in a drop\-in.
 A runtime is one process on one directory or, with
 .BR \-\-shards ,
 several processes that share it.
