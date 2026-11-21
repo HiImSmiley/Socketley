@@ -364,6 +364,8 @@ struct crit
     std::string arg, arg2;
     std::vector<crit> kids;
     std::vector<size_t> set;
+    // FUZZY before a text key (RFC 6203): its words are matched with typos, as the search library forgives them.
+    bool fuzzy{false};
     // The argument read once as a day or a number, rather than for every message it is tried on.
     int64_t day{-1};
     uint64_t num{0};
@@ -436,7 +438,7 @@ static std::string capabilities(const imap_config& cfg)
 {
     std::string c = "IMAP4rev1 IMAP4rev2 LITERAL+ LITERAL- SASL-IR IDLE NAMESPACE UIDPLUS MOVE UNSELECT CHILDREN "
                     "SPECIAL-USE ID ENABLE SEARCHRES "
-                    "CONDSTORE QRESYNC ESEARCH LIST-EXTENDED LIST-STATUS STATUS=SIZE QUOTA QUOTA=RES-STORAGE SORT "
+                    "CONDSTORE QRESYNC ESEARCH SEARCH=FUZZY LIST-EXTENDED LIST-STATUS STATUS=SIZE QUOTA QUOTA=RES-STORAGE SORT "
                     "SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES COMPRESS=DEFLATE MULTIAPPEND UTF8=ACCEPT "
                     "CREATE-SPECIAL-USE BINARY OBJECTID METADATA NOTIFY ACL RIGHTS=texk WITHIN SAVEDATE PREVIEW APPENDLIMIT=" +
                     std::to_string(cfg.max_append);
@@ -2539,6 +2541,14 @@ bool parse_one(const std::vector<std::string>& t, size_t& i, crit& out, int dept
         out.kids.resize(1);
         return parse_one(t, i, out.kids[0], depth + 1);
     }
+    // FUZZY <search-key>: the key that follows, its words forgiven typos; on a key that reads no text it changes nothing.
+    if (k == "FUZZY")
+    {
+        if (!parse_one(t, i, out, depth + 1))
+            return false;
+        out.fuzzy = true;
+        return true;
+    }
     if (k == "OR")
     {
         out.kids.resize(2);
@@ -2571,6 +2581,52 @@ bool parse_one(const std::vector<std::string>& t, size_t& i, crit& out, int dept
 
 namespace
 {
+
+// How near a fuzzy text criterion comes to a message: fuzzy_score() over the texts its key reads.
+int fuzzy_of(const crit& c, std::string_view msg, std::string_view head, const mime::part* root)
+{
+    std::vector<std::string> texts;
+    const std::string_view k = c.key;
+    if (k == "HEADER")
+        header_texts(head, c.arg, texts);
+    else if (k == "BODY" || k == "TEXT")
+    {
+        if (k == "TEXT")
+            header_texts(head, {}, texts);
+        body_texts(msg, root, texts);
+    }
+    else
+        header_texts(head, k, texts);
+    return fuzzy_score(texts, k == "HEADER" ? c.arg2 : c.arg);
+}
+
+bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view msg, std::string_view head,
+             const mime::part* root);
+
+// A found message's relevancy: the least score of the fuzzy criteria it met, the best of an OR's that it met, and 100
+// where nothing in the search was fuzzy.
+int relevancy_of(const crit& c, const imap_message& m, size_t idx, std::string_view msg, std::string_view head,
+                 const mime::part* root)
+{
+    if (c.key == "AND")
+    {
+        int least = 100;
+        for (const auto& k : c.kids)
+            least = std::min(least, relevancy_of(k, m, idx, msg, head, root));
+        return least;
+    }
+    if (c.key == "OR")
+    {
+        int best = 0;
+        for (const auto& k : c.kids)
+            if (matches(k, m, idx, msg, head, root))
+                best = std::max(best, relevancy_of(k, m, idx, msg, head, root));
+        return std::max(best, 1);
+    }
+    if (c.fuzzy && c.key != "NOT")
+        return std::max(1, fuzzy_of(c, msg, head, root));
+    return 100;
+}
 
 // Whether message `m`, number `idx` in the session's view, its bytes `msg`, its header `head` and its structure `root`
 // where a criterion reads decoded text, meets `c`.
@@ -2662,6 +2718,9 @@ bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view 
         return (k == "ON" ? day : sent) == c.day;
     if (k == "SINCE" || k == "SENTSINCE")
         return (k == "SINCE" ? day : sent) >= c.day;
+    if (c.fuzzy && (k == "HEADER" || k == "FROM" || k == "TO" || k == "CC" || k == "BCC" || k == "SUBJECT" ||
+                    k == "BODY" || k == "TEXT"))
+        return fuzzy_of(c, msg, head, root) > 0;
     if (k == "HEADER")
         return header_has(head, c.arg, c.arg2);
     if (k == "FROM" || k == "TO" || k == "CC" || k == "BCC" || k == "SUBJECT")
@@ -2673,9 +2732,12 @@ bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view 
     return false;
 }
 
-// The string a criterion looks for in the message, empty where it looks for none.
+// The string a criterion looks for in the message, empty where it looks for none or looks for its words with typos,
+// which no trigram can rule out.
 std::string_view needle_of(const crit& c)
 {
+    if (c.fuzzy)
+        return {};
     if (c.key == "BODY" || c.key == "TEXT" || c.key == "FROM" || c.key == "TO" || c.key == "CC" || c.key == "BCC" ||
         c.key == "SUBJECT")
         return c.arg;
@@ -2713,8 +2775,8 @@ probe probe_of(const crit& c)
         for (const auto& k : c.kids)
             p.kids.push_back(probe_of(k));
     }
-    // A NOT of what a filter says may be there cannot be ruled out by it.
-    else if (c.key != "NOT")
+    // A NOT of what a filter says may be there cannot be ruled out by it, nor a word forgiven its typos.
+    else if (c.key != "NOT" && !c.fuzzy)
     {
         p.k = probe::kind::grams;
         p.grams = trigrams_of(needle_of(c));
@@ -2830,6 +2892,8 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
         // The EMAILID's hash of the message being read, and whether it had no trigram filter yet.
         uint64_t id{0};
         bool unfiltered{false};
+        // RETURN (RELEVANCY)'s score of each hit, beside it.
+        std::vector<int> scores;
     };
     auto j = std::make_shared<job>();
     j->all = std::move(all);
@@ -2843,12 +2907,13 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
     // A search of headers reads the headers alone; one of the text, the whole message.
     const bool whole = j->all.decoded();
     const bool modseq = asks_modseq(j->all);
+    const bool relevancy = std::find(want.begin(), want.end(), "RELEVANCY") != want.end();
     if (modseq)
         m_condstore = true;
     m_waiting = true;
     auto step = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak = step;
-    *step = [this, j, tag, uid, content, whole, filtering, modseq, esearch, want, weak, alive = m_alive]() {
+    *step = [this, j, tag, uid, content, whole, filtering, modseq, relevancy, esearch, want, weak, alive = m_alive]() {
         auto self = weak.lock();
         if (!*alive || !self)
             return;
@@ -2943,6 +3008,8 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
             }
             if (may && matches(j->all, *m, idx, msg, head, root.get()))
             {
+                if (relevancy)
+                    j->scores.push_back(relevancy_of(j->all, *m, idx, msg, head, root.get()));
                 j->hits.push_back(uid ? m->uid : static_cast<uint32_t>(idx + 1));
                 j->top_modseq = std::max(j->top_modseq, m->modseq);
             }
@@ -2983,6 +3050,14 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
                 out += " COUNT " + std::to_string(j->hits.size());
             if (!j->hits.empty() && asked("ALL"))
                 out += " ALL " + set_text(j->hits);
+            // A score from 1 to 100 for each message found, in the order ALL gives them (RFC 6203 3.3).
+            if (!j->hits.empty() && asked("RELEVANCY"))
+            {
+                out += " RELEVANCY (";
+                for (size_t n = 0; n < j->scores.size(); ++n)
+                    out += (n ? " " : "") + std::to_string(j->scores[n]);
+                out += ")";
+            }
             if (modseq && !j->hits.empty())
                 out += " MODSEQ " + std::to_string(j->top_modseq);
             untagged(out);

@@ -19064,7 +19064,7 @@ The runtime serves the mailboxes of
 over IMAP4rev1, and over IMAP4rev2 (RFC 9051) for a client that enables it.
 It supports LITERAL+, SEARCHRES, SASL\-IR, IDLE, NAMESPACE, UIDPLUS, MOVE,
 UNSELECT, CHILDREN, SPECIAL\-USE, ID, ENABLE, CONDSTORE and QRESYNC, and
-ESEARCH.
+ESEARCH, and SEARCH=FUZZY.
 It also supports LIST\-EXTENDED and LIST\-STATUS, STATUS=SIZE, QUOTA, SORT
 (with DISPLAYFROM and DISPLAYTO), THREAD (ORDEREDSUBJECT, REFERENCES), WITHIN
 (OLDER and YOUNGER), SAVEDATE, PREVIEW and COMPRESS=DEFLATE.
@@ -19118,6 +19118,16 @@ text/csv or text/calendar file among them.
 They read the header both as written and with its encoded words decoded.
 They read the text parts both as written and with their transfer encoding and
 charset undone.
+.PP
+FUZZY before a text key (RFC 6203) looks for its words rather than its string,
+cut and folded as a search runtime folds them, so an accent or a letter's case
+does not matter, and with a search runtime's typo budget: none for a word of
+fewer than five letters, one below nine, two from nine, a first letter other
+than the word's spending one.
+.B RETURN (RELEVANCY)
+scores each message found from 1 to 100, 100 for every word as written and 25
+less for each typo.
+Without FUZZY a search looks for the string as written, as before.
 .PP
 Searches use a filter of each message's trigrams.
 The filter is made when a delivery or an APPEND stores the message.

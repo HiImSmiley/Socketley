@@ -108,6 +108,9 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **IMAP SEARCH=FUZZY** (RFC 6203): `FUZZY` before a text key finds its words with typos forgiven and accents and
+  case folded, as a search runtime does, and `RETURN (RELEVANCY)` scores what it finds; a search without `FUZZY`
+  looks for the string as written, as before.
 - **`socketley search <runtime> <index> [query]`** (or `<runtime> search ...`): an index searched from the command
   line, `--filter`, `--limit` and `--json` as the API takes them; `search-drop` and `search-repair` drop an index or
   rewrite its segments into one, and wait until it is done.

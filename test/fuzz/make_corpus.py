@@ -3526,6 +3526,10 @@ def mailsessions_seeds():
                              b"e UID SEARCH $", b"f SEARCH (OR (SEEN) (UNSEEN DELETED)) BEFORE 1-Jan-2030 SENTON 1-Jan-2024 "
                              b"KEYWORD kw UNKEYWORD kw BODY body BCC x CC x TO u SMALLER 99999 YOUNGER 1 OLDER 1",
                              b"g SEARCH RETURN (PARTIAL 1:2) ALL", b"h SEARCH CHARSET KOI8-R ALL", b"i SEARCH FUZZY FROM a"]),
+        # FUZZY before every text key, under OR and NOT and twice over, and the RELEVANCY it scores (RFC 6203).
+        "imap_search_fuzzy": imap([b"c UID SEARCH RETURN (ALL RELEVANCY) FUZZY SUBJECT reciept",
+                                   b"d SEARCH OR FUZZY TEXT contsoo FUZZY BODY quartely", b"e SEARCH FUZZY FUZZY SUBJECT x",
+                                   b"f SEARCH NOT FUZZY HEADER X-A koln", b"g SEARCH RETURN (RELEVANCY) ALL"]),
         "imap_sort_thread": imap([b"c SORT (REVERSE DATE SUBJECT) UTF-8 ALL", b"d THREAD REFERENCES UTF-8 ALL",
                                   b"e UID THREAD ORDEREDSUBJECT UTF-8 SEEN", b"f UID SORT (ARRIVAL FROM TO CC SIZE "
                                   b"DISPLAYFROM DISPLAYTO) US-ASCII UNDELETED", b"g SORT RETURN (COUNT) (DATE) UTF-8 ALL"],

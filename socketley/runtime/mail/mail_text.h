@@ -34,6 +34,15 @@ std::vector<uint64_t> trigrams_of(std::string_view needle);
 // undone.
 void each_text(std::string_view msg, const mime::part& root,
                const std::function<void(const std::string& text, const mime::part& part)>& take);
+// How near the words of `texts` come to those of `query` (RFC 6203's FUZZY), by Meilisearch's typo budget: none for a
+// word of fewer than five letters, one below nine, two from nine, a first letter other than the word's spending one.
+// 100 when every word is there as written, less for each typo, 0 when a word is not within reach.  Words are cut and
+// folded as the search library cuts them, whatever the script.
+int fuzzy_score(const std::vector<std::string>& texts, std::string_view query);
+// The texts a fuzzy criterion reads: the values of the header fields named `name` (every field where empty), decoded;
+// and the text parts that are no attachment, decoded.
+void header_texts(std::string_view head, std::string_view name, std::vector<std::string>& out);
+void body_texts(std::string_view msg, const mime::part* root, std::vector<std::string>& out);
 // Whether a message whose filter is `filter` may hold the needle whose trigrams are `grams`.
 bool may_hold(std::string_view filter, const std::vector<uint64_t>& grams);
 

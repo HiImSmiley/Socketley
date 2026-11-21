@@ -235,6 +235,7 @@ want fuzz_mail_sessions && build fuzz_mail_sessions "$ROOT/test/fuzz/fuzz_mail_s
     "$ROOT/socketley/runtime/mail/imap_utf7.cpp" "$ROOT/socketley/runtime/mail/mail_compose.cpp" \
     "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/mail_text.cpp" \
     "$ROOT/socketley/runtime/mail/smtp_session.cpp" "$ROOT/socketley/runtime/mail/mail_setup.cpp" \
+    "$ROOT/socketley/shared/search/text.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
     "$ROOT/socketley/shared/util/base64.cpp" -lssl -lcrypto
 want fuzz_mcp && build fuzz_mcp "$ROOT/test/fuzz/fuzz_mcp.cpp" "$ROOT/socketley/runtime/mcp/mcp_protocol.cpp" \
     "$ROOT/socketley/runtime/mcp/mcp_schema.cpp" "$ROOT/socketley/shared/util/regex.cpp"

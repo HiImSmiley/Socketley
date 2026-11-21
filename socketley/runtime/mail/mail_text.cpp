@@ -1,5 +1,9 @@
 #include "mail_text.h"
 
+#include <unordered_set>
+
+#include "../../shared/search/text.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -155,6 +159,119 @@ bool contains_ci(std::string_view hay, std::string_view needle)
             return true;
     }
     return false;
+}
+
+namespace
+{
+
+// A word's code points, for the distance below.
+std::vector<uint32_t> points_of(std::string_view s)
+{
+    std::vector<uint32_t> out;
+    for (size_t i = 0; i < s.size();)
+    {
+        const auto b = static_cast<unsigned char>(s[i]);
+        const size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
+        uint32_t cp = n == 1 ? b : n == 2 ? (b & 0x1fu) : n == 3 ? (b & 0x0fu) : (b & 0x07u);
+        for (size_t k = 1; k < n && i + k < s.size(); ++k)
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3fu);
+        out.push_back(cp);
+        i += n;
+    }
+    return out;
+}
+
+// Restricted Damerau-Levenshtein distance (a transposition is one edit), given up past `most`.
+uint32_t near(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, uint32_t most)
+{
+    const size_t n = a.size(), m = b.size();
+    if ((n > m ? n - m : m - n) > most)
+        return most + 1;
+    std::vector<uint32_t> two((m + 1), 0), one(m + 1), cur(m + 1);
+    for (size_t j = 0; j <= m; ++j)
+        one[j] = static_cast<uint32_t>(j);
+    for (size_t i = 1; i <= n; ++i)
+    {
+        cur[0] = static_cast<uint32_t>(i);
+        uint32_t least = cur[0];
+        for (size_t j = 1; j <= m; ++j)
+        {
+            uint32_t v = std::min({one[j] + 1, cur[j - 1] + 1, one[j - 1] + (a[i - 1] == b[j - 1] ? 0u : 1u)});
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1])
+                v = std::min(v, two[j - 2] + 1);
+            cur[j] = v;
+            least = std::min(least, v);
+        }
+        if (least > most)
+            return most + 1;
+        two.swap(one);
+        one.swap(cur);
+    }
+    return one[m];
+}
+
+}   // namespace
+
+int fuzzy_score(const std::vector<std::string>& texts, std::string_view query)
+{
+    static const socketley::search::text_cutter cutter;
+    std::vector<std::string> wanted;
+    cutter.cut(query, [&](const socketley::search::piece& p) {
+        if (p.kind == socketley::search::piece_kind::word && !p.lemma.empty())
+            wanted.push_back(p.lemma);
+    });
+    if (wanted.empty())
+        return 0;
+    std::unordered_set<std::string> words;
+    for (const auto& t : texts)
+        cutter.cut(t, [&](const socketley::search::piece& p) {
+            if (p.kind == socketley::search::piece_kind::word && !p.lemma.empty())
+                words.insert(p.lemma);
+        });
+    uint32_t typos = 0;
+    for (const auto& w : wanted)
+    {
+        if (words.count(w))
+            continue;
+        const std::vector<uint32_t> a = points_of(w);
+        const uint32_t budget = a.size() < 5 ? 0 : a.size() < 9 ? 1 : 2;
+        uint32_t best = budget + 1;
+        for (const auto& candidate : words)
+        {
+            const std::vector<uint32_t> b = points_of(candidate);
+            if (b.empty())
+                continue;
+            const uint32_t first = b[0] != a[0] ? 1 : 0;
+            if (first > budget)
+                continue;
+            best = std::min(best, near(a, b, budget - first) + first);
+            if (best == 1)
+                break;
+        }
+        if (best > budget)
+            return 0;
+        typos += best;
+    }
+    return static_cast<int>(std::max<int64_t>(1, 100 - 25 * static_cast<int64_t>(typos)));
+}
+
+void header_texts(std::string_view head, std::string_view name, std::vector<std::string>& out)
+{
+    for (const auto& [n, v] : split_headers(head))
+    {
+        std::string_view nn = n;
+        while (!nn.empty() && (nn.back() == ' ' || nn.back() == '\t'))
+            nn.remove_suffix(1);
+        if (!name.empty() && !socketley::ascii::iequals(nn, name))
+            continue;
+        out.push_back(v.find("=?") != std::string_view::npos ? mime::decode_words(v) : std::string(v));
+    }
+}
+
+void body_texts(std::string_view msg, const mime::part* root, std::vector<std::string>& out)
+{
+    if (root)
+        decoded_texts(msg, *root, [&](const std::string& t, const mime::part&) { out.push_back(t); });
 }
 
 bool header_has(std::string_view head, std::string_view name, std::string_view needle)
