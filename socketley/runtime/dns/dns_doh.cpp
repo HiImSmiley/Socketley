@@ -7,7 +7,9 @@
 #include "../../shared/http/http_framing.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/http/status.h"
+#include "../../shared/ipc/daemon_client.h"
 #include "../../shared/net/peer_address.h"
+#include "../../shared/net/peer_uid.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -50,6 +52,21 @@ struct doh_server::conn : socketley::http::server_conn
 {
     // Inside serve(), where an answer found at once is written in order and the loop goes on.
     bool in_serve{false};
+    // Whether the far end is the entrance, or another process of this user, root or the daemon's account, whose
+    // X-Forwarded-For is believed: -1 until a request carries the field, then learnt once for the connection.
+    int8_t forwards{-1};
+
+    // Any local user may connect to a DoH port on 127.0.0.1 and name any address in the field, and with it another
+    // group's views and rules; the peer's own socket says whose process it is (peer_uid.h), as the mailbox's does.
+    bool believes_forwarded()
+    {
+        if (forwards < 0)
+        {
+            uid_t uid = 0;
+            forwards = socketley::local_peer_uid(fd, peer, uid) && socketley::peer_trusted(uid) ? 1 : 0;
+        }
+        return forwards == 1;
+    }
 };
 
 doh_server::doh_server(dns_instance& owner, event_loop& loop, io_handler* handler, resolve_role& role)
@@ -174,7 +191,7 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         // The client is the one the entrance saw, when it is the entrance that asks: 127.0.0.1 or ::1, and not the
         // rest of 127/8, from which a tunnel hands its visitors on, or the socket of --doh unix, which is this user's.
         sockaddr_storage client = c->peer;
-        if (!xff.empty() && (c->peer.ss_family == AF_UNIX || is_entrance_hop(c->peer)))
+        if (!xff.empty() && (c->peer.ss_family == AF_UNIX || is_entrance_hop(c->peer)) && c->believes_forwarded())
             if (sockaddr_storage f; forwarded_client(xff, f))
                 client = f;
         // /dns-query/<id> names a device of the policy.

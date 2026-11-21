@@ -396,7 +396,10 @@ what they refuse needs a change:
   machine. A resolver has at most 4096 client questions under way a shard (or a
   quarter of its open-file limit, `SOCKETLEY_DNS_MAX_JOBS`); past them a question
   is answered at once, stale or SERVFAIL with EDE 14, where a flood of random
-  names at a slow zone held a socket for each.
+  names at a slow zone held a socket for each. DoH believes X-Forwarded-For
+  only from a process of this user, root or the daemon's account, which the
+  kernel says of the peer's socket: any local user could name an address, and
+  with it another group's views and rules.
 
 ### Fixed
 

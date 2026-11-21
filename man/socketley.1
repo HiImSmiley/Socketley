@@ -16148,7 +16148,10 @@ HTTP/3, so
 .BI https:// name /dns\-query
 is the resolver's address for browsers and phones. The client is the address
 the entrance forwards in X\-Forwarded\-For, taken only from a connection of
-this machine (127.0.0.1, ::1 or the socket); a request to
+this machine (127.0.0.1, ::1 or the socket) whose process runs as this user,
+root or the daemon's account, which the kernel says of the peer's own socket:
+another user of the machine is answered as the address it connects from,
+whatever it names; a request to
 .BI /dns\-query/ id
 names a device of the policy (see A resolver's policy); one
 .B \-\-recursion
