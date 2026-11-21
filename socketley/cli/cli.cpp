@@ -767,6 +767,9 @@ int cli_dispatch(int argc, char** argv)
         case fnv1a("dnssec"):
         case fnv1a("verb"):
         case fnv1a("db-query"):
+        case fnv1a("search"):
+        case fnv1a("search-drop"):
+        case fnv1a("search-repair"):
             return cli_forward(argc, argv);
         case fnv1a("metrics"):
             // `socketley metrics query ...` is the runtime named metrics; `metrics <metrics> query` is the older form.

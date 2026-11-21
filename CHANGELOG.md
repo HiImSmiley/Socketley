@@ -108,6 +108,9 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **`socketley search <runtime> <index> [query]`** (or `<runtime> search ...`): an index searched from the command
+  line, `--filter`, `--limit` and `--json` as the API takes them; `search-drop` and `search-repair` drop an index or
+  rewrite its segments into one, and wait until it is done.
 - **`socketley.search`**: a script of any runtime searches and fills a search runtime's indexes —
   `search`, `multi`, `facet_search`, `add`, `update`, `delete` (by ids or a filter), `get`, `settings`, `task` —
   each the Meilisearch API's request, answered as a table or nil, the error's code and its message; a write waits

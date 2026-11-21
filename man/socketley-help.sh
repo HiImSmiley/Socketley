@@ -310,6 +310,7 @@ cli_commands() {
     echo "  rpush lpop rpop lrange sadd srem smembers hset hget hgetall publish"
     echo "  flush memory send ...   db: query backup restore   mqtt: pub sub"
     echo "  sessions kick retained   idp: user login logout ssh-cert ssh-ca"
+    echo "  search: search drop repair"
     echo "  dns: dnssec lookup flush top lists log block allow pause group client"
     echo "  record device   tunnel: invite set list shares revoke   mail: send queue"
     echo "  show flush ... sieve   metrics: query query_range series targets"
@@ -323,6 +324,7 @@ cli_commands() {
     echo -e "  ${BOLD}mail${NC} [<mail>] <verb>, ${BOLD}send${NC} <mail> --to ...: the runtime goes after the command."
     echo -e "  ${BOLD}stream${NC} <stream> <verb>, ${BOLD}stream-check${NC} <stream>: a stream's verbs and its check, as above."
     echo -e "  ${BOLD}verb${NC} <name> <verb> ...: what a runtime's own verbs run as, carried to its worker whole."
+    echo -e "  ${BOLD}search${NC} <search> <index> [query], ${BOLD}search-drop${NC} and ${BOLD}search-repair${NC} <search> <index>: as <search> search|drop|repair."
     echo ""
 
     echo -e "${BOLD}<mail> send --to <address> [--subject ..] [--text ..] [--html f] [--attach f]${NC}"
@@ -4087,6 +4089,7 @@ OTHER
   <mesh> nodes|key|member|peers  a mesh runtime's nodes, pre-auth keys, static members, peers
   db-backup | db-restore         a db runtime to a file, or back from one
   db-query <db> <collection>     the documents a query of a db runtime finds
+  search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair
   mail [<mail>]                  what a mail runtime is and how it does (the name where there are more)
   mail <mail> queue|show|flush   its spool; dns [--check], trace, usage, suppressed, forgive, unsubscribed
   mail <mail> sieve <user> ...   a user's Sieve filters: list, get, put, check, activate

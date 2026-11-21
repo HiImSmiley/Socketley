@@ -47,6 +47,7 @@
 #include "../runtime/db/db_log.h"
 #include "../runtime/db/db_store.h"
 #include "../shared/lua/db_call.h"
+#include "../shared/lua/search_call.h"
 #include "../runtime/idp/idp_run.h"
 #include "../shared/storage/storage_rpc.h"
 #include "../shared/net/dns_feed.h"
@@ -1637,6 +1638,9 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("mail"):          return cmd_mail(conn, pa);
         case fnv1a("db-restore"):    return cmd_db_restore(conn, pa);
         case fnv1a("db-query"):      return cmd_db_query(conn, pa);
+        case fnv1a("search"):        return cmd_search(conn, pa);
+        case fnv1a("search-drop"):
+        case fnv1a("search-repair"): return cmd_search_index(conn, pa);
         case fnv1a("dnssec"):        return cmd_dnssec(conn, pa);
         case fnv1a("tunnel"):        return cmd_tunnel(conn, pa);
         case fnv1a("stream"):        return cmd_stream(conn, pa);
@@ -3719,6 +3723,183 @@ int daemon_handler::cmd_db_query(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     conn->write_buf = socketley::json::written(*body) + "\n";
+    return 0;
+}
+
+namespace
+{
+
+// A path segment percent-encoded, so an index named on the command line reaches no other route.
+std::string search_segment(std::string_view s)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const unsigned char c : s)
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+            out += static_cast<char>(c);
+        else
+        {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    return out;
+}
+
+}   // namespace
+
+int daemon_handler::cmd_search(ipc_connection* conn, const parsed_args& pa)
+{
+    // search <runtime> <index> [query words...] [--filter <f>] [--limit <n>] [--json]
+    if (pa.count < 3)
+    {
+        conn->write_buf = command_usage::line("search");
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    auto* instance = m_manager.get(name);
+    if (!instance || instance->get_type() != runtime_search)
+    {
+        conn->write_buf = "no search runtime named " + std::string(name) + "\n";
+        return 1;
+    }
+    if (instance->get_state() != runtime_running)
+    {
+        conn->write_buf = "runtime is not running: " + std::string(name) + "\n";
+        return 1;
+    }
+    std::string q, filter;
+    std::string limit = "20";
+    bool as_json = false;
+    for (size_t i = 3; i < pa.count; ++i)
+    {
+        const std::string_view a = pa.args[i];
+        if ((a == "--filter" || a == "--limit") && i + 1 < pa.count)
+        {
+            (a == "--filter" ? filter : limit) = std::string(pa.args[++i]);
+            continue;
+        }
+        if (a == "--json" || a == "-j")
+        {
+            as_json = true;
+            continue;
+        }
+        if (a.starts_with("--"))
+        {
+            conn->write_buf = command_usage::line("search");
+            return 1;
+        }
+        if (!q.empty())
+            q += ' ';
+        q += a;
+    }
+    if (limit.empty() || limit.find_first_not_of("0123456789") != std::string::npos)
+    {
+        conn->write_buf = "--limit takes a count of hits\n";
+        return 1;
+    }
+    std::string body = "{\"q\":";
+    socketley::json::quote_into(body, q);
+    if (!filter.empty())
+    {
+        body += ",\"filter\":";
+        socketley::json::quote_into(body, filter);
+    }
+    body += ",\"limit\":" + limit + "}";
+    std::string payload(socketley::search::call_marker);
+    payload += "{\"method\":\"POST\",\"path\":";
+    socketley::json::quote_into(payload, "/indexes/" + search_segment(pa.args[2]) + "/search");
+    payload += ",\"body\":";
+    socketley::json::quote_into(payload, body);
+    payload += "}";
+    std::string reply;
+    if (!ask_worker(conn, name, payload, reply))
+        return 2;
+    socketley::json::jvalue v;
+    const socketley::json::jvalue* status = nullptr;
+    const socketley::json::jvalue* answer = nullptr;
+    if (!socketley::json::json_reader(reply).document(v) || !(status = socketley::json::member(v, "status")) ||
+        !(answer = socketley::json::member(v, "body")))
+    {
+        conn->write_buf = "the search runtime's answer could not be read\n";
+        return 2;
+    }
+    if (status->s != "200")
+    {
+        const socketley::json::jvalue* message = socketley::json::member(*answer, "message");
+        conn->write_buf = (message ? message->s : socketley::json::written(*answer)) + "\n";
+        return 1;
+    }
+    if (as_json)
+    {
+        conn->write_buf = socketley::json::written(*answer) + "\n";
+        return 0;
+    }
+    // A hit a line, as its document, then how many there are in all.
+    std::string out;
+    if (const socketley::json::jvalue* hits = socketley::json::member(*answer, "hits"))
+        for (const auto& h : hits->items)
+            out += socketley::json::written(h) + "\n";
+    const socketley::json::jvalue* total = socketley::json::member(*answer, "estimatedTotalHits");
+    out += (total ? total->s : std::string("0")) + " in all\n";
+    conn->write_buf = std::move(out);
+    return 0;
+}
+
+int daemon_handler::cmd_search_index(ipc_connection* conn, const parsed_args& pa)
+{
+    const std::string_view verb = pa.args[0];
+    if (pa.count != 3)
+    {
+        conn->write_buf = command_usage::line(verb);
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    auto* instance = m_manager.get(name);
+    if (!instance || instance->get_type() != runtime_search)
+    {
+        conn->write_buf = "no search runtime named " + std::string(name) + "\n";
+        return 1;
+    }
+    if (instance->get_state() != runtime_running)
+    {
+        conn->write_buf = "runtime is not running: " + std::string(name) + "\n";
+        return 1;
+    }
+    // Dropped, or compacted: the index's segments rewritten into one, what a repair is for an index whose files the
+    // runtime reads whole; both wait for their task.
+    const bool drop = verb == "search-drop";
+    std::string payload(socketley::search::call_marker);
+    payload += drop ? "{\"method\":\"DELETE\",\"path\":" : "{\"method\":\"POST\",\"path\":";
+    socketley::json::quote_into(payload, "/indexes/" + search_segment(pa.args[2]) + (drop ? "" : "/compact"));
+    payload += ",\"wait\":true}";
+    std::string reply;
+    if (!ask_worker(conn, name, payload, reply, std::chrono::milliseconds(60000)))
+        return 2;
+    socketley::json::jvalue v;
+    const socketley::json::jvalue* answer = nullptr;
+    const socketley::json::jvalue* status = nullptr;
+    if (!socketley::json::json_reader(reply).document(v) || !(status = socketley::json::member(v, "status")) ||
+        !(answer = socketley::json::member(v, "body")))
+    {
+        conn->write_buf = "the search runtime's answer could not be read\n";
+        return 2;
+    }
+    const socketley::json::jvalue* message = socketley::json::member(*answer, "message");
+    if (status->s != "200" && status->s != "202")
+    {
+        conn->write_buf = (message ? message->s : socketley::json::written(*answer)) + "\n";
+        return 1;
+    }
+    // The task done: silent when it succeeded, its error when it failed.
+    const socketley::json::jvalue* st = socketley::json::member(*answer, "status");
+    if (st && st->s == "failed")
+    {
+        const socketley::json::jvalue* err = socketley::json::member(*answer, "error");
+        const socketley::json::jvalue* m = err ? socketley::json::member(*err, "message") : nullptr;
+        conn->write_buf = (m ? m->s : std::string("the task failed")) + "\n";
+        return 1;
+    }
     return 0;
 }
 

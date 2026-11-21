@@ -1726,6 +1726,43 @@ socketley shop query customers '{"where":{"country":"de"},"limit":50}'
 .fi
 .RE
 .TP
+.IB search " search " index " \fR[\fIquery\fR] [\fB\-\-filter \fIf\fR] [\fB\-\-limit \fIn\fR] [\fB\-\-json\fR]"
+Searches an index of a search runtime and prints each hit's document on a
+line, then how many there are in all, 20 hits unless
+.B \-\-limit
+says;
+.B \-\-filter
+takes Meilisearch's filter language, and
+.B \-\-json
+prints the API's whole answer. The same as
+.BI "socketley search " "search index query" .
+.RS
+.PP
+.nf
+socketley find search movies wonder \-\-filter 'genre = Drama' \-\-limit 5
+.fi
+.RE
+.TP
+.IB search " drop " index
+Deletes an index and its documents, and waits until it is gone
+.RB ( search\-drop ).
+.TP
+.IB search " repair " index
+Rewrites an index's segment files into one, and waits until it is done
+.RB ( search\-repair ).
+.TP
+.BI "search " "search index \fR[\fIquery\fR]"
+The same as
+\fIsearch\fB search \fIindex\fR, the search runtime named after the command.
+.TP
+.BI "search\-drop " "search index"
+The same as
+\fIsearch\fB drop \fIindex\fR.
+.TP
+.BI "search\-repair " "search index"
+The same as
+\fIsearch\fB repair \fIindex\fR.
+.TP
 .IB metrics " query \fIpromql\fR [\fB\-\-at \fItime\fR] | query_range \fIpromql\fR [\fB\-\-start\fR] [\fB\-\-end\fR] [\fB\-\-step\fR] | series \fIselector\fR | targets | rules | alerts [\fB\-\-recent\fR] | logs [\fIlogql\fR] [\fB\-\-since\fR] [\fB\-\-limit\fR] | stats [\fB\-\-json\fR]"
 Asks a metrics runtime what it holds, the way Grafana asks its Prometheus API.
 .IP

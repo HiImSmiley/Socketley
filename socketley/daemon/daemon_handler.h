@@ -230,6 +230,10 @@ private:
     int cmd_idp_user(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_backup(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_query(ipc_connection* conn, const parsed_args& pa);
+    // search, search-drop and search-repair: a search runtime's index searched from the command line, dropped, or
+    // its segments rewritten into one; each a request of the API made on its worker, as socketley.search makes them.
+    int cmd_search(ipc_connection* conn, const parsed_args& pa);
+    int cmd_search_index(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_restore(ipc_connection* conn, const parsed_args& pa);
     // One request to a runtime's worker and its answer, waited for here; false with the reason in conn's write_buf.
     bool ask_worker(ipc_connection* conn, std::string_view runtime, std::string_view payload, std::string& reply,
