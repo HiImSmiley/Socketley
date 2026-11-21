@@ -48,6 +48,16 @@ ps, pk = int(sys.argv[1]), int(sys.argv[2]); sys.path.insert(0, sys.argv[3])
 import lib_kafka as k
 def check(name, a, b):
     print(("ok " if a == b else "bad ") + name + ("" if a == b else " -- stream %r, kafka %r" % (a, b)))
+# A broker just started answers its first requests LEADER_NOT_AVAILABLE, NOT_LEADER_OR_FOLLOWER,
+# COORDINATOR_LOAD_IN_PROGRESS or COORDINATOR_NOT_AVAILABLE until it is ready, and clients ask again; so does this.
+RETRIABLE = {5, 6, 14, 15}
+def ready(call, error_of):
+    for _ in range(100):
+        r = call()
+        if error_of(r) not in RETRIABLE:
+            return r
+        time.sleep(0.2)
+    return r
 def scenario(port):
     c = k.Conn(port)
     out = {}
@@ -61,7 +71,8 @@ def scenario(port):
         time.sleep(0.1)
     out["metadata partitions"] = sorted(p for p, _, _ in t["vs"][1])
     out["metadata unknown"] = k.metadata(c, ["nosuch"], 1)[1]["nosuch"][0]
-    out["produce"] = [k.produce(c, "vs", 0, k.batch([(b"k%d" % i, b"v%d" % i, [])]))[1:] for i in range(3)]
+    out["produce"] = [ready(lambda i=i: k.produce(c, "vs", 0, k.batch([(b"k%d" % i, b"v%d" % i, [])])), lambda r: r[1])[1:]
+                      for i in range(3)]
     out["produce bad partition"] = k.produce(c, "vs", 9, k.batch([(None, b"x", [])]))[1]
     bad = bytearray(k.batch([(None, b"x", [])]))
     bad[-1] ^= 1
@@ -71,14 +82,19 @@ def scenario(port):
     out["fetch past end"] = k.fetch(c, "vs", 0, 99)[1][1]
     out["list earliest"] = k.list_offsets(c, "vs", 0, -2)[:2]
     out["list latest"] = k.list_offsets(c, "vs", 0, -1)[:2]
-    e, pid, epoch = k.init_producer_id(c)
+    e, pid, epoch = ready(lambda: k.init_producer_id(c), lambda r: r[0])
     out["init producer"] = (e, epoch)
     ib = k.batch([(b"i", b"once", [])], producer_id=pid, epoch=0, base_seq=0)
     a = k.produce(c, "vs", 1, ib)[1:]
     b = k.produce(c, "vs", 1, ib)[1:]
     out["idempotent retry"] = (a, b)
     out["out of order"] = k.produce(c, "vs", 1, k.batch([(None, b"g", [])], producer_id=pid, epoch=0, base_seq=7))[1]
-    e, node, host, cp = k.find_coordinator(c, "g1")
+    # A broker just started has no coordinator until its offsets topic is made, and says so (15) as clients retry on.
+    for _ in range(100):
+        e, node, host, cp = k.find_coordinator(c, "g1")
+        if e == 0:
+            break
+        time.sleep(0.2)
     cc = k.Conn(cp)
     e1, _, _, _, mid, _ = k.join_group(cc, "g1", "")
     out["join without id"] = e1

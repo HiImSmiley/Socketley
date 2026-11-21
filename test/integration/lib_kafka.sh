@@ -37,8 +37,10 @@ PROPS
     KAFKA_HEAP_OPTS="-Xmx512m" LOG_DIR="$dir/logs" "$KAFKA_HOME/bin/kafka-server-start.sh" "$dir/server.properties" \
         >"$dir/server.log" 2>&1 &
     KAFKA_PID=$!
+    # Up when it takes a connection: Java on an IPv6 stack listens as [::ffff:127.0.0.1], which no grep of ss's
+    # 127.0.0.1:<port> finds.
     for _ in $(seq 1 300); do
-        ss -ltn 2>/dev/null | grep -q "127.0.0.1:$port " && return 0
+        (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && return 0
         kill -0 "$KAFKA_PID" 2>/dev/null || return 1
         sleep 0.1
     done
