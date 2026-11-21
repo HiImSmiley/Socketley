@@ -770,41 +770,9 @@ private:
         auto loaded = std::make_shared<bool>(false);
         auto good = std::make_shared<bool>(true);
         auto self = shared_from_this();
-        m_run.m_hash.submit(m_lane, [=]()
-        {
-            if (dirfd >= 0)
-            {
-                const int fd = ::openat(dirfd, rel.c_str(), O_RDONLY | O_CLOEXEC);
-                if (fd >= 0)
-                {
-                    std::string bytes(static_cast<size_t>(drive_max_parts) * 24 + 256, '\0');
-                    const ssize_t r = ::pread(fd, bytes.data(), bytes.size(), 0);
-                    ::close(fd);
-                    if (r > 0)
-                    {
-                        bytes.resize(static_cast<size_t>(r));
-                        *loaded = decode_part_digests(bytes, under, *prior_part, *prior);
-                    }
-                }
-                if (!*loaded)
-                    prior->clear();
-            }
-            for (uint32_t i = 0; i < n; ++i)
-            {
-                const uint64_t a = uint64_t{i} * part, b = std::min(size, a + part);
-                const bool kept = base && *prior_part == part && i < prior->size() && !touched[i] && b <= usize &&
-                                  (b - a == part || under.size == b);
-                if (const auto& st = (*streamed)[i])
-                    (*out)[i] = {st->md5.peek(), st->crc};
-                else if (kept)
-                    (*out)[i] = (*prior)[i];
-                else if (!hash_pieces((*pieces)[i], (*out)[i]))
-                {
-                    *good = false;
-                    return;
-                }
-            }
-        }, [this, self, then, out, part, load, loaded, prior, prior_part, good]()
+        // The parts' digests kept beside the object, read first when they are not known; then every part neither
+        // streamed nor kept is hashed on a lane of its own, all at once, and the answer comes when the last is done.
+        auto hash_rest = [=, this]()
         {
             if (!*m_alive)
                 return;
@@ -814,8 +782,56 @@ private:
                 m_prior_part = *prior_part;
                 m_prior_known = true;
             }
-            then(*good ? fs::fs_err::ok : fs::fs_err::io, out, part);
-        });
+            auto left = std::make_shared<uint32_t>(1);
+            const auto one_done = [this, self, then, out, part, good, left]()
+            {
+                if (--*left != 0 || !*m_alive)
+                    return;
+                then(*good ? fs::fs_err::ok : fs::fs_err::io, out, part);
+            };
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                const uint64_t a = uint64_t{i} * part, b = std::min(size, a + part);
+                const bool kept = base && *prior_part == part && i < prior->size() && !touched[i] && b <= usize &&
+                                  (b - a == part || under.size == b);
+                if (const auto& st = (*streamed)[i])
+                    (*out)[i] = {st->md5.peek(), st->crc};
+                else if (kept)
+                    (*out)[i] = (*prior)[i];
+                else
+                {
+                    ++*left;
+                    m_run.m_hash.submit(m_lane + i, [pieces, out, good, i]()
+                    {
+                        if (!hash_pieces((*pieces)[i], (*out)[i]))
+                            *good = false;
+                    }, one_done);
+                }
+            }
+            one_done();
+        };
+        if (!load)
+        {
+            hash_rest();
+            return;
+        }
+        m_run.m_hash.submit(m_lane, [dirfd, rel, under, prior, prior_part, loaded]()
+        {
+            const int fd = ::openat(dirfd, rel.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0)
+            {
+                std::string bytes(static_cast<size_t>(drive_max_parts) * 24 + 256, '\0');
+                const ssize_t r = ::pread(fd, bytes.data(), bytes.size(), 0);
+                ::close(fd);
+                if (r > 0)
+                {
+                    bytes.resize(static_cast<size_t>(r));
+                    *loaded = decode_part_digests(bytes, under, *prior_part, *prior);
+                }
+            }
+            if (!*loaded)
+                prior->clear();
+        }, hash_rest);
     }
 
     // What the commit writes into the header: the drive's meta, of these parts.
