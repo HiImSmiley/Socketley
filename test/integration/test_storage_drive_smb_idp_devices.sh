@@ -13,6 +13,8 @@
 #   * the hash shown: `show` printing the field
 #   * a revocation that ends nothing: the open session going on reading
 #   * a revoked password still taken
+#   * logout, passwd or disable that leave a device password standing: the
+#     device of whoever the account was secured against signing in again
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -136,4 +138,18 @@ check "it makes one on the password, shows it once and lists the device" \
 check "and SMB signs alice in by it" "$(smbls "$WPW" | grep -c ' a.txt ')" 1
 check "the account page revokes it" "$("$PY" "$T/page.py" revoke 2>&1)" "revoked 200 True"
 check "and it signs in no more" "$(smbls "$WPW" | grep -c NT_STATUS_LOGON_FAILURE)" 1
+
+# Signing out everywhere, a new password and disabling the account each clear the drive passwords, as they do the
+# app passwords: the devices of whoever it was done against are out, and enable brings none back.
+for how in logout passwd disable; do
+    p=$("$BIN" idp-user auth drive-password alice add "$how" 2>&1)
+    for _ in $(seq 1 30); do [ "$(smbls "$p" | grep -c ' a.txt ')" = 1 ] && break; sleep 0.2; done
+    case $how in
+        logout)  "$BIN" idp-user auth logout alice >/dev/null 2>&1 ;;
+        passwd)  "$BIN" idp-user auth passwd alice --password alicepassword2 >/dev/null 2>&1 ;;
+        disable) "$BIN" idp-user auth disable alice >/dev/null 2>&1; "$BIN" idp-user auth enable alice >/dev/null 2>&1 ;;
+    esac
+    check "$how clears alice's drive passwords" "$("$BIN" idp-user auth drive-password alice list | wc -l)" 0
+    check "and the one made before signs in no more" "$(smbls "$p" | grep -c NT_STATUS_LOGON_FAILURE)" 1
+done
 drive_done

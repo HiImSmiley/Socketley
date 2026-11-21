@@ -3610,8 +3610,10 @@ void idp_run::account_post(const std::shared_ptr<conn>& c, const request& rq)
     c->waiting = true;
     if (rq.path == "/account/everywhere")
     {
-        // Every session, refresh token and app password given before now stops holding, this browser's too.
-        update_account(who->id, {{"revoked_before", std::to_string(wall::now_ms())}, {"app_passwords", ""}},
+        // Every session, refresh token, app password and drive password given before now stops holding, this
+        // browser's too: who signs out everywhere for an attacker's sake shuts the attacker's devices out as well.
+        update_account(who->id, {{"revoked_before", std::to_string(wall::now_ms())}, {"app_passwords", ""},
+                                 {"drive_keys", ""}},
                        [this, weak, rq](bool ok, const std::string& why)
         {
             auto cc = weak.lock();
@@ -3756,9 +3758,11 @@ void idp_run::password_form(const std::shared_ptr<conn>& c, const request& rq, p
                 refused();
                 return;
             }
-            // A new password ends the sessions and app passwords given before it, as a stolen one would want.
+            // A new password ends the sessions, app passwords and drive passwords given before it, as a stolen one
+            // would want.
             update_account(id, {{"password", hash}, {"reset", ""}, {"password_set", std::to_string(wall::now_sec())},
-                                {"revoked_before", std::to_string(wall::now_ms())}, {"app_passwords", ""}},
+                                {"revoked_before", std::to_string(wall::now_ms())}, {"app_passwords", ""},
+                                {"drive_keys", ""}},
                            [this, weak, token, carried_on, id, from_reset](bool ok, const std::string&)
             {
                 auto c3 = weak.lock();
@@ -4388,7 +4392,7 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
             }
             const std::string now = std::to_string(wall::now_sec());
             apply({{"password", std::move(hash)}, {"password_set", now}, {"revoked_before", std::to_string(wall::now_ms())},
-                   {"reset", reset ? "1" : ""}, {"app_passwords", ""}},
+                   {"reset", reset ? "1" : ""}, {"app_passwords", ""}, {"drive_keys", ""}},
                   "");
         });
         return;
@@ -4436,8 +4440,8 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
     }
     if (action == "logout")
     {
-        // Its app passwords too, as signing out everywhere on the account page ends them.
-        apply({{"revoked_before", std::to_string(wall::now_ms())}, {"app_passwords", ""}}, "");
+        // Its app and drive passwords too, as signing out everywhere on the account page ends them.
+        apply({{"revoked_before", std::to_string(wall::now_ms())}, {"app_passwords", ""}, {"drive_keys", ""}}, "");
         return;
     }
     if (action == "remove")
@@ -4799,6 +4803,12 @@ bool idp_run::write_account(const std::string& id, const field_list& fields, std
         }) &&
         std::none_of(set.begin(), set.end(), [](const auto& kv) { return kv.first == "revoked_before"; }))
         set.emplace_back("revoked_before", std::to_string(wall::now_ms()));
+    // Disabled, its app and drive passwords go too, as a sign-out everywhere ends them: enable brings back none, and
+    // the devices of whoever it was disabled against stay out.
+    if (std::any_of(set.begin(), set.end(), [](const auto& kv) { return kv.first == "disabled" && kv.second == "1"; }))
+        for (const char* f : {"app_passwords", "drive_keys"})
+            if (std::none_of(set.begin(), set.end(), [f](const auto& kv) { return kv.first == f; }))
+                set.emplace_back(f, "");
     if (!m_accounts.update(id, set, why))
         return false;
     // Signed out everywhere, disabled, reset, or its groups changed: its SSH certificates end now, not in hours, as one

@@ -17243,8 +17243,8 @@ Turning a second step on or off, and making an app password, ask for the
 password again. Where a second step is on, they also ask for a code. These
 checks count as a sign-in's do, so a session alone can change neither. A second
 step that is on can be replaced only by turning it off. Signing out everywhere,
-and setting a new password, end the account's app passwords along with its
-sessions.
+setting a new password and disabling the account end the account's app and
+device passwords along with its sessions.
 .PP
 A device password
 .RB ( "idp\-user ... drive\-password" )
@@ -17253,9 +17253,11 @@ signs a device in to the network drives of every storage runtime whose
 names this provider. The provider keeps its NT hash, which SMB's NTLMv2 needs and
 which signs in as the password does, so it never leaves the provider: a storage
 sends the client's proof, and is told whether a device's password made it. Signing
-out everywhere, a new password and disabling the account end the devices' open
-sessions; the passwords stay, so a drive connects again by itself, except for a
-disabled account. Revoking one device ends only its own sessions.
+out everywhere, a new password and disabling the account end the device passwords
+with their sessions, as they end the app passwords, so whoever the account was
+secured against keeps no device signed in;
+.B enable
+brings none back. Revoking one device ends only its own.
 .B show
 and the log never hold a hash;
 .B socketley export \-\-full

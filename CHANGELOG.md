@@ -327,6 +327,12 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Changed
 
+- Signing out everywhere, setting a new password and disabling an idp account
+  now end its device passwords for the network drives, as they end its mail app
+  passwords; disabling ends the app passwords too, which it did not. A device of
+  whoever the account was secured against signs in no more, and `enable` brings
+  none back.
+
 - **SMB sessions are signed, and sealed only when asked**: a 3.1.1 session of a
   client that could seal was always sealed, which costs a pass of AES over every
   byte read and written. Now, as Windows Server and Samba do, a session is
