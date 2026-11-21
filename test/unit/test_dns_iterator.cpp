@@ -317,31 +317,75 @@ TEST_CASE("resolver: delegations that point at each other fail, and do not wait 
 TEST_CASE("resolver: a server's records outside its bailiwick are not believed")
 {
     lab l;
-    // ns.liar answers for liar.lab. and adds an address for www.example.lab. it has no say over.
-    l.n.servers["10.0.0.6"] = [](const std::string& q, bool) {
+    // A record as an answer carries it: an owner's wire form, type, class IN, TTL 3600, data.
+    const auto rec = [](const char* owner, uint16_t type, const std::string& data) {
+        std::string w;
+        REQUIRE(name_from_text(owner, {}, w));
+        socketley::bytes::append_be16(w, type);
+        socketley::bytes::append_be16(w, rclass::IN);
+        socketley::bytes::append_be32(w, 3600);
+        socketley::bytes::append_be16(w, static_cast<uint16_t>(data.size()));
+        return w + data;
+    };
+    const auto wire = [](const char* name) {
+        std::string w;
+        REQUIRE(name_from_text(name, {}, w));
+        return w;
+    };
+    // An answer to `q` with these sections, authoritative unless it is a referral.
+    const auto reply = [](const std::string& q, bool aa, const std::vector<std::string>& an,
+                          const std::vector<std::string>& ns, const std::vector<std::string>& ar) {
         std::string m = q.substr(0, header_len);
-        m[2] = static_cast<char>(0x84);
+        m[2] = static_cast<char>(aa ? 0x84 : 0x80);
         m[3] = 0;
-        m[6] = 0;
-        m[7] = 2;
-        m[10] = m[11] = 0;
+        socketley::bytes::store_be16(m.data() + 6, static_cast<uint16_t>(an.size()));
+        socketley::bytes::store_be16(m.data() + 8, static_cast<uint16_t>(ns.size()));
+        socketley::bytes::store_be16(m.data() + 10, static_cast<uint16_t>(ar.size()));
         size_t qend = header_len;
         while (q[qend])
             qend += 1 + static_cast<uint8_t>(q[qend]);
-        qend += 5;
-        m += q.substr(header_len, qend - header_len);
-        // www.liar.lab. A 192.0.2.66, then www.example.lab. A 6.6.6.6.
-        m += std::string("\xc0\x0c\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04\xc0\x00\x02\x42", 16);
-        std::string ex;
-        REQUIRE(name_from_text("www.example.lab.", {}, ex));
-        m += ex + std::string("\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04\x06\x06\x06\x06", 14);
+        m += q.substr(header_len, qend + 5 - header_len);
+        for (const auto* part : {&an, &ns, &ar})
+            for (const std::string& r : *part)
+                m += r;
         return m;
     };
+    const std::string forged = std::string("\x06\x06\x06\x06", 4);
+    // ns.liar answers for liar.lab. and says what it has no say over: www.liar.lab. is a CNAME to www.example.lab.,
+    // whose address it adds, and sub.liar.lab. is delegated to ns1.example.lab., whose address it gives as glue.
+    l.n.servers["10.0.0.6"] = [&](const std::string& q, bool) {
+        std::string lower = q;
+        for (size_t i = header_len; i < lower.size(); ++i)
+            lower[i] = static_cast<char>(socketley::dns::lower(static_cast<uint8_t>(lower[i])));
+        if (lower.find(wire("sub.liar.lab.")) != std::string::npos)
+            return reply(q, false, {}, {rec("sub.liar.lab.", type::NS, wire("ns1.example.lab."))},
+                         {rec("ns1.example.lab.", type::A, std::string("\x0a\x00\x00\x07", 4))});
+        return reply(q, true, {rec("www.liar.lab.", type::CNAME, wire("www.example.lab.")),
+                               rec("www.example.lab.", type::A, forged)},
+                     {}, {});
+    };
+    // 10.0.0.7, where the forged glue points, answers every question with the forged address.
+    l.n.servers["10.0.0.7"] = [&](const std::string& q, bool) {
+        size_t qend = header_len;
+        while (q[qend])
+            qend += 1 + static_cast<uint8_t>(q[qend]);
+        std::string an = std::string("\xc0\x0c\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04", 12) + forged;
+        return reply(q, true, {an}, {}, {});
+    };
     resolver r(l.n, &l.c, l.o);
+
+    // The chain's target is example.lab.'s to say: asked of its server, never taken from the liar.
     const resolution a = l.ask(r, "www.liar.lab.", type::A);
-    CHECK(addresses(a, "www.liar.lab.") == std::vector<std::string>{"192.0.2.66"});
-    const resolution b = l.ask(r, "www.example.lab.", type::A);
-    CHECK(addresses(b, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+    CHECK(addresses(a, "www.liar.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+    CHECK(l.n.asked_of("10.0.0.3") > 0);
+
+    // Glue for a name outside the referring zone is not believed: the forger it names is never asked, and
+    // ns1.example.lab. keeps its own address.
+    const resolution b = l.ask(r, "www.sub.liar.lab.", type::A);
+    CHECK(addresses(b, "www.sub.liar.lab.") != std::vector<std::string>{"6.6.6.6"});
+    CHECK(l.n.asked_of("10.0.0.7") == 0);
+    const resolution c = l.ask(r, "ns1.example.lab.", type::A);
+    CHECK(addresses(c, "ns1.example.lab.") == std::vector<std::string>{"10.0.0.3"});
 }
 
 TEST_CASE("resolver: an answer with the question's case lost, a refusal and silence each move to the next server")
