@@ -5,6 +5,9 @@
 #include "../../socketley/shared/search/search.h"
 
 #include <cstdlib>
+#include <map>
+#include <random>
+#include <set>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -298,6 +301,87 @@ TEST_CASE("an index on disk opens again as it was, segments merged as they pile 
     CHECK(ids(*ix->current(), q("k7 ")) == v{"7"});
     CHECK(ids(*ix->current(), q("common")).size() == 11);
     if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
+}
+
+namespace
+{
+// Restricted Damerau-Levenshtein (adjacent transpositions, each place edited once), the walk's distance.
+uint32_t osa(const std::string& a, const std::string& b)
+{
+    std::vector<std::vector<uint32_t>> d(a.size() + 1, std::vector<uint32_t>(b.size() + 1));
+    for (size_t i = 0; i <= a.size(); ++i)
+        d[i][0] = static_cast<uint32_t>(i);
+    for (size_t j = 0; j <= b.size(); ++j)
+        d[0][j] = static_cast<uint32_t>(j);
+    for (size_t i = 1; i <= a.size(); ++i)
+        for (size_t j = 1; j <= b.size(); ++j)
+        {
+            d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0u : 1u)});
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1])
+                d[i][j] = std::min(d[i][j], d[i - 2][j - 2] + 1);
+        }
+    return d[a.size()][b.size()];
+}
+}   // namespace
+
+TEST_CASE("the typo walk finds exactly the words a naive distance finds, as words and as prefixes")
+{
+    // Small alphabets and short words, so that every query has neighbours at one and two edits.
+    std::mt19937 rng(17);
+    const std::string letters = "abcde";
+    for (int dict = 0; dict < 12; ++dict)
+    {
+        std::set<std::string> words;
+        while (words.size() < 300)
+        {
+            std::string w(1 + rng() % 8, 'a');
+            for (char& ch : w)
+                ch = letters[rng() % letters.size()];
+            words.insert(w);
+        }
+        std::string why;
+        auto ix = search_index::create({}, std::string("id"), why);
+        std::vector<write_op> ops;
+        int id = 0;
+        for (const auto& w : words)
+        {
+            write_op op;
+            const std::string doc = "{\"id\":" + std::to_string(id++) + ",\"t\":\"" + w + "\"}";
+            REQUIRE(socketley::json::json_reader(doc, socketley::json::json_policy{8, true, false, false}).document(op.doc));
+            ops.push_back(std::move(op));
+        }
+        staged_batch st = ix->stage(ops, std::nullopt);
+        built_batch b = ix->build(st);
+        ix->publish(st, b);
+        const segment& seg = *ix->current()->segs.at(0);
+        for (int qn = 0; qn < 40; ++qn)
+        {
+            std::string q(1 + rng() % 9, 'a');
+            for (char& ch : q)
+                ch = letters[rng() % letters.size()];
+            const std::vector<uint32_t> a(q.begin(), q.end());
+            for (const uint32_t max : {1u, 2u})
+                for (const bool prefix : {false, true})
+                {
+                    std::vector<std::pair<const std::string*, uint32_t>> got;
+                    typo_walk_segment(seg, a, max, prefix, got);
+                    std::map<std::string, uint32_t> want, have;
+                    for (const auto& w : seg.words)
+                    {
+                        uint32_t dist = osa(q, w);
+                        if (prefix)
+                            for (size_t k = 0; k <= w.size(); ++k)
+                                dist = std::min(dist, osa(q, w.substr(0, k)));
+                        const int64_t limit = w[0] == q[0] ? int64_t{max} : int64_t{max} - 1;
+                        if (int64_t{dist} <= limit)
+                            want[w] = dist;
+                    }
+                    for (const auto& [w, dist] : got)
+                        have[*w] = dist;
+                    CHECK_MESSAGE(have == want, "query " << q << " max " << max << " prefix " << prefix);
+                }
+        }
+    }
 }
 
 TEST_CASE("a damaged segment file is refused, never read past its end")

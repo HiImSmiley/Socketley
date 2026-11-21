@@ -80,6 +80,12 @@ struct search_error
 };
 
 // One search. False with `err` for a request the index cannot answer (an attribute not sortable, ...).
+// The words of one segment within `max` edits (a transposition one edit) of the query's code points `a`, or of a
+// start of them where `prefix`, in byte order, as (word, distance); a first code point other than the query's spends
+// a typo, as Meilisearch counts.  The typo derivations walk it; exposed for its test against a naive distance.
+void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
+                       std::vector<std::pair<const std::string*, uint32_t>>& out);
+
 bool run_search(const view& v, const search_request& r, search_result& out, search_error& err,
                 const std::string& index_uid);
 

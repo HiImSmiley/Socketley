@@ -571,70 +571,80 @@ uint32_t first_cp(std::string_view s)
 // byte order, as (word, distance).  A word whose first code point is not the query's spends a typo on it, as
 // Meilisearch counts, so only those within `max - 1` are walked into at all.  Each word reuses the rows of the code points it shares with the word walked before
 // it; a start that cannot come within `max` skips every word under it through the segment's common-prefix bytes.
+}   // namespace
+
 void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
                        std::vector<std::pair<const std::string*, uint32_t>>& out)
 {
     const size_t n = a.size(), stride = n + 1, count = seg.words.size();
     if (seg.word_lcp.size() != count)
         return;
-    // rows[d * stride + j]: the distance of the candidate's first d code points to the query's first j.
-    std::vector<uint32_t> rows(stride), best(1);
+    // rows[d * stride + j]: the distance of the candidate's first d code points to the query's first j; best[d]: the
+    // least distance of the query to any of the candidate's first 0..d code points.  Grown only for a longer word.
+    size_t depth = 32;
+    std::vector<uint32_t> rows((depth + 1) * stride), best(depth + 1);
+    std::vector<uint32_t> c(depth);
+    std::vector<size_t> offs(depth + 1, 0);
     for (size_t j = 0; j <= n; ++j)
-        rows[j] = static_cast<uint32_t>(j);
+        rows[j] = std::min<uint32_t>(static_cast<uint32_t>(j), max + 1);
     best[0] = rows[n];
-    // The word's code points and where each starts, decoded only as far as the walk goes into it; the shared
-    // start is the word before's.
-    std::vector<uint32_t> c;
-    std::vector<size_t> offs(1, 0);
-    size_t valid = 0;   // code points of the word walked before whose rows are still in `rows`
+    size_t valid = 0;   // code points of the word walked before whose rows are still good
     size_t i = 0;
     while (i < count)
     {
         const std::string& w = seg.words[i];
         const size_t common = std::min<size_t>(seg.word_lcp[i], valid);
-        c.resize(common);
-        offs.resize(common + 1);
-        const auto decode_next = [&]() {
-            const size_t at = offs.back();
-            if (at >= w.size())
-                return false;
+        size_t decoded = common;
+        size_t pruned = 0;
+        int64_t limit = static_cast<int64_t>(max);
+        if (common > 0 && n > 0 && c[0] != a[0])
+            limit = static_cast<int64_t>(max) - 1;
+        size_t d = common;
+        while (offs[d] < w.size())
+        {
+            ++d;
+            if (d >= depth)
+            {
+                depth *= 2;
+                rows.resize((depth + 1) * stride);
+                best.resize(depth + 1);
+                c.resize(depth);
+                offs.resize(depth + 1);
+            }
+            // The next code point, from where the last ended.
+            const size_t at = offs[d - 1];
             const auto b0 = static_cast<unsigned char>(w[at]);
             const size_t len = b0 < 0x80 ? 1 : (b0 >> 5) == 6 ? 2 : (b0 >> 4) == 14 ? 3 : (b0 >> 3) == 30 ? 4 : 1;
             uint32_t cp = len == 1 ? b0 : len == 2 ? (b0 & 0x1fu) : len == 3 ? (b0 & 0x0fu) : (b0 & 0x07u);
             for (size_t k = 1; k < len && at + k < w.size(); ++k)
                 cp = (cp << 6) | (static_cast<unsigned char>(w[at + k]) & 0x3fu);
-            c.push_back(cp);
-            offs.push_back(at + len);
-            return true;
-        };
-        rows.resize((common + 1) * stride);
-        best.resize(common + 1);
-        size_t pruned = 0;
-        // The reach under this word's first code point, known once it is decoded; -1 for none.
-        int64_t limit = static_cast<int64_t>(max);
-        if (!c.empty() && n > 0 && c[0] != a[0])
-            limit = static_cast<int64_t>(max) - 1;
-        for (size_t d = common + 1; decode_next(); ++d)
-        {
-            if (d == 1 && n > 0 && c[0] != a[0])
-                limit = static_cast<int64_t>(max) - 1;
-            else if (d == 1)
-                limit = static_cast<int64_t>(max);
-            rows.resize((d + 1) * stride);
+            c[d - 1] = cp;
+            offs[d] = at + len;
+            decoded = d;
+            if (d == 1)
+                limit = n > 0 && c[0] != a[0] ? static_cast<int64_t>(max) - 1 : static_cast<int64_t>(max);
+            // Only the cells within `max` of the diagonal can be within reach (Ukkonen): the band is computed,
+            // values held at cap, and a cap written either side of it for the rows after to read.
             uint32_t* row = &rows[d * stride];
-            const uint32_t* up = &rows[(d - 1) * stride];
-            row[0] = static_cast<uint32_t>(d);
-            uint32_t least = row[0];
-            for (size_t j = 1; j <= n; ++j)
+            const uint32_t* up = row - stride;
+            const uint32_t cap = max + 1;
+            const size_t lo = d > max + 1 ? d - max : 1, hi = std::min(n, d + max);
+            row[lo - 1] = lo == 1 ? std::min<uint32_t>(static_cast<uint32_t>(d), cap) : cap;
+            uint32_t least = row[lo - 1];
+            for (size_t j = lo; j <= hi; ++j)
             {
-                const uint32_t sub = up[j - 1] + (c[d - 1] == a[j - 1] ? 0 : 1);
-                uint32_t v = std::min({up[j] + 1, row[j - 1] + 1, sub});
-                if (d >= 2 && j >= 2 && c[d - 1] == a[j - 2] && c[d - 2] == a[j - 1])
-                    v = std::min(v, rows[(d - 2) * stride + j - 2] + 1);
+                const uint32_t sub = up[j - 1] + (cp == a[j - 1] ? 0 : 1);
+                uint32_t v = std::min({up[j] + 1, row[j - 1] + 1, sub, cap});
+                if (d >= 2 && j >= 2 && cp == a[j - 2] && c[d - 2] == a[j - 1])
+                    v = std::min(v, up[j - 2 - stride] + 1);
                 row[j] = v;
                 least = std::min(least, v);
             }
-            best.push_back(std::min(best[d - 1], row[n]));
+            if (hi < n)
+                row[hi + 1] = cap;
+            if (hi + 1 < n)
+                row[hi + 2] = cap;
+            best[d] = std::min(best[d - 1], hi == n ? row[n] : cap);
             if (static_cast<int64_t>(least) > limit)
             {
                 pruned = d;
@@ -646,37 +656,38 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
             // No word starting with these d code points comes closer than now, since a row's least never falls as
             // the word goes on: on to the first that parts from them sooner, past whole blocks of 64 that all share
             // them.  As prefixes, every one of them is as near as the nearest start already was.
-            const size_t d = pruned;
-            const bool under = prefix && static_cast<int64_t>(best[d]) <= limit;
+            const size_t dd = pruned;
+            const bool under = prefix && static_cast<int64_t>(best[dd]) <= limit;
             if (under)
-                out.emplace_back(&w, best[d]);
+                out.emplace_back(&w, best[dd]);
             size_t j = i + 1;
             while (j < count)
             {
-                if (!under && (j & 63) == 0 && j + 64 <= count && seg.lcp_block_min[j >> 6] >= d)
+                if (!under && (j & 63) == 0 && j + 64 <= count && seg.lcp_block_min[j >> 6] >= dd)
                 {
                     j += 64;
                     continue;
                 }
-                if (seg.word_lcp[j] < d)
+                if (seg.word_lcp[j] < dd)
                     break;
                 if (under)
-                    out.emplace_back(&seg.words[j], best[d]);
+                    out.emplace_back(&seg.words[j], best[dd]);
                 ++j;
             }
-            valid = d - 1;
-            rows.resize(d * stride);
-            best.resize(d);
+            valid = dd - 1;
             i = j;
             continue;
         }
-        valid = c.size();
-        const uint32_t dist = prefix ? best[c.size()] : rows[c.size() * stride + n];
+        valid = decoded;
+        const uint32_t dist = prefix ? best[decoded] : decoded + max >= n ? rows[decoded * stride + n] : max + 1;
         if (static_cast<int64_t>(dist) <= limit)
             out.emplace_back(&w, dist);
         ++i;
     }
 }
+
+namespace
+{
 
 // Words within `max` edits of `q` (a transposition one edit), or of a start of them where `prefix`, in byte order
 // over every segment, each once: fn(word, distance) returning false to stop.
