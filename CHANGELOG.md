@@ -108,6 +108,10 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **`socketley.search`**: a script of any runtime searches and fills a search runtime's indexes —
+  `search`, `multi`, `facet_search`, `add`, `update`, `delete` (by ids or a filter), `get`, `settings`, `task` —
+  each the Meilisearch API's request, answered as a table or nil, the error's code and its message; a write waits
+  for its task with `{wait = true}`.
 - **A search runtime** (`socketley create search find --keys file -s`, port 7700):
   full-text search for applications over the Meilisearch API (1.56), so the
   Meilisearch SDKs, InstantSearch through instant-meilisearch and Laravel Scout work

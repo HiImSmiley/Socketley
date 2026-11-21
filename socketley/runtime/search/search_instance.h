@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../shared/ipc/request_channel.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "shared/runtime/retired_runs.h"
 
@@ -15,7 +16,7 @@ namespace socketley::search
 class search_run;
 }
 
-class search_instance : public runtime_instance
+class search_instance : public runtime_instance, public deferred_request_sink
 {
 public:
     explicit search_instance(std::string_view name);
@@ -45,6 +46,10 @@ public:
     uint32_t get_query_timeout_ms() const { return m_query_timeout_ms; }
 
     socketley::search::search_run* run() const { return m_run.get(); }
+
+    // socketley.search's calls, from a script of any runtime, on the request channel.
+    request_sink* as_request_sink() override { return sink_or(this); }
+    bool serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload) override;
 
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;

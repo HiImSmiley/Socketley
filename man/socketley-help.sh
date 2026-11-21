@@ -1119,6 +1119,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        or --anonymous, --origins list, --dir dir,              ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --fsync always|interval|never, --max-packet 100M,       ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --query-timeout 5s                                      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Scripts: socketley.search.search/add/delete/get(\"find\", ...)   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create search find --keys /etc/k -s         ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""

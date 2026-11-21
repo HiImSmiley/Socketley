@@ -62,6 +62,7 @@ void search_run::finish(task& t, std::string details, std::string error)
     if (api_index* ix = t.index_uid.empty() ? nullptr : find_index(t.index_uid))
         ix->updated_ns = t.finished_ns;
     persist_task(t);
+    task_done(t);
 }
 
 void search_run::finish_batch(std::vector<task*>& batch)
@@ -166,6 +167,7 @@ void search_run::schedule()
                     o->ops.clear();
                     o->body.clear();
                     persist_task(*o);
+                    task_done(*o);
                     ++done;
                 }
         // The details as enqueued, the count of what was done put in.

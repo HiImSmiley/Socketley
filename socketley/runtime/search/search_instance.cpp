@@ -1,6 +1,7 @@
 #include "search_instance.h"
 
 #include "search_run.h"
+#include "../../shared/lua/search_call.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/util/logging.h"
 
@@ -29,6 +30,15 @@ std::string search_instance::config_refusal() const
     if (get_shards() > 1)
         return "search: --shards is not served yet; one process holds every index\n";
     return {};
+}
+
+bool search_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
+{
+    // Only what socketley.search sends; any other runtime's request is no call this runtime takes.
+    if (!m_run || !payload.starts_with(socketley::search::call_marker))
+        return false;
+    m_run->call(ticket, payload.substr(socketley::search::call_marker.size()));
+    return true;
 }
 
 void search_instance::on_cqe(struct io_uring_cqe*)

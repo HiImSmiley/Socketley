@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "search_instance.h"
+#include "../../shared/runtime/runtime_manager.h"
 #include "search_json.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/http/http_framing.h"
@@ -419,6 +420,11 @@ bool index_pattern_covers(const std::string& p, const std::string& uid)
 std::optional<api_error> search_run::authenticate(const request& r, const std::string& action, who& w)
 {
     w = who{};
+    if (r.trusted)
+    {
+        w.master = true;
+        return std::nullopt;
+    }
     const bool keys_route = action.rfind("keys.", 0) == 0;
     if (m_owner.get_anonymous() || (m_file_keys.empty() && m_owner.get_keys_path().empty()))
     {
@@ -681,6 +687,99 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         const response out = route(r);
         answer(c, out, !r.origin.empty());
     }
+}
+
+// ---- socketley.search ----
+
+void search_run::call(uint64_t ticket, std::string_view json)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return;
+    const auto reply = [&](int status, const std::string& body) {
+        mgr->requests().complete_deferred(ticket, request_status::ok,
+                                          "{\"status\":" + std::to_string(status) + ",\"body\":" +
+                                              (body.empty() ? std::string("null") : body) + "}");
+    };
+    const auto field = [](const json::jvalue& o, std::string_view name) -> const json::jvalue* {
+        for (const auto& [k, v] : o.members)
+            if (k == name)
+                return &v;
+        return nullptr;
+    };
+    json::jvalue req;
+    const json::jvalue* method = nullptr;
+    const json::jvalue* path = nullptr;
+    if (json::json_reader(json, json::json_policy{8, true, false, true}).document(req))
+    {
+        method = field(req, "method");
+        path = field(req, "path");
+    }
+    if (!method || method->k != json::jvalue::kind::string || !path || path->k != json::jvalue::kind::string ||
+        path->s.empty() || path->s.front() != '/')
+    {
+        reply(400, api_fail("bad_request", "A call names a method and a path.").json());
+        return;
+    }
+    request r;
+    r.trusted = true;
+    r.method = method->s;
+    const size_t q = path->s.find('?');
+    r.path = path->s.substr(0, q);
+    if (q != std::string::npos)
+        r.query = path->s.substr(q + 1);
+    if (const json::jvalue* body = field(req, "body"); body && body->k == json::jvalue::kind::string)
+    {
+        r.body = body->s;
+        r.content_type = "application/json";
+    }
+    size_t at = 0;
+    while (at < r.path.size())
+    {
+        while (at < r.path.size() && r.path[at] == '/')
+            ++at;
+        const size_t end = r.path.find('/', at);
+        if (at < r.path.size())
+            r.parts.push_back(url_decode(r.path.substr(at, end == std::string::npos ? std::string::npos : end - at)));
+        at = end == std::string::npos ? r.path.size() : end;
+    }
+    const response out = route(r);
+    const json::jvalue* wait = field(req, "wait");
+    if (out.status == 202 && wait && wait->k == json::jvalue::kind::boolean && wait->b)
+    {
+        // A write that waits is answered with its task once the task is done, or at once if it already is.
+        json::jvalue enq;
+        if (json::json_reader(out.body, json::json_policy{8, true, false, true}).document(enq))
+            if (const json::jvalue* uid = field(enq, "taskUid"); uid && uid->k == json::jvalue::kind::number)
+            {
+                uint64_t n = 0;
+                std::from_chars(uid->s.data(), uid->s.data() + uid->s.size(), n);
+                const auto it = m_task_by_uid.find(n);
+                if (it != m_task_by_uid.end() && (it->second->status == "enqueued" || it->second->status == "processing"))
+                {
+                    m_task_waiters[n].push_back(ticket);
+                    return;
+                }
+                if (it != m_task_by_uid.end())
+                {
+                    reply(200, task_json(*it->second));
+                    return;
+                }
+            }
+    }
+    reply(out.status, out.body);
+}
+
+void search_run::task_done(const task& t)
+{
+    const auto it = m_task_waiters.find(t.uid);
+    if (it == m_task_waiters.end())
+        return;
+    if (auto* mgr = m_owner.get_runtime_manager())
+        for (const uint64_t ticket : it->second)
+            mgr->requests().complete_deferred(ticket, request_status::ok,
+                                              "{\"status\":200,\"body\":" + task_json(t) + "}");
+    m_task_waiters.erase(it);
 }
 
 // ---- tasks: the log ----

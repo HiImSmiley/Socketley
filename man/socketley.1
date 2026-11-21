@@ -22013,6 +22013,32 @@ The longest one search may take, 1s to 2m, 5s unless given.
 and
 .B \-\-lua
 are refused for now: one process holds every index.
+.PP
+A script of any runtime reaches a search runtime's indexes:
+.nf
+local r, code, why = socketley.search.search("find", "movies", { q = "wonder", filter = "genre = Drama" })
+socketley.search.add("find", "movies", { { id = 1, title = "Wonder" } }, { pk = "id", wait = true })
+socketley.search.update("find", "movies", { { id = 1, year = 2017 } })
+socketley.search.delete("find", "movies", { 1, 2 })
+socketley.search.get("find", "movies", 1)
+socketley.search.facet_search("find", "movies", "genre", "dra")
+socketley.search.multi("find", { { indexUid = "movies", q = "x" } }, { federation = true })
+socketley.search.settings("find", "movies", { filterableAttributes = { "genre" } }, { wait = true })
+socketley.search.task("find", uid)
+.fi
+.PP
+Each is the Meilisearch API's request, its parameters named as there, and
+answers its result as a table, or nil, Meilisearch's error code and its
+message.
+.B delete
+takes ids, or
+.B { filter = ... }
+for the documents a filter matches. A write answers its task once it is
+enqueued, or, with
+.BR "wait = true" ,
+once the task is done. A script is the operator's own code and needs no key.
+Inside a callback that can wait, the call waits; anywhere else the last
+argument is a function that is called with the answer.
 .SH MESH FLAGS
 A
 .B mesh

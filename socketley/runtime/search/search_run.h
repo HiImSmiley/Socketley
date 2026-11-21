@@ -92,6 +92,9 @@ public:
     void on_cqe(struct io_uring_cqe* cqe) override;
     bool drained() const;
     size_t conn_count() const { return m_http.size(); }
+    // A call of socketley.search: a request of the API made by a script, the operator's own code, so with the master
+    // key's reach; answered on `ticket`, a write given "wait" once its task is done.
+    void call(uint64_t ticket, std::string_view json);
     std::string stats() const;
 
 private:
@@ -103,6 +106,7 @@ private:
         bool include_metadata{false};
         std::string acrh;                 // Access-Control-Request-Headers
         bool preflight{false};
+        bool trusted{false};              // socketley.search's, which no key is asked of
     };
     struct response
     {
@@ -148,6 +152,9 @@ private:
     response enqueue(task t, int status = 202);
     std::string index_json(const api_index& ix) const;
     std::string task_json(const task& t) const;
+    // socketley.search's calls waiting for a task to be done, by its uid; answered by task_done().
+    std::unordered_map<uint64_t, std::vector<uint64_t>> m_task_waiters;
+    void task_done(const task& t);
     std::string summary_json(const task& t) const;
     std::string key_json(const api_key& k) const;
     std::string stats_json(const api_index& ix, bool internal = false, bool human = false) const;
