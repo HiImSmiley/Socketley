@@ -559,6 +559,9 @@ struct conn
     // A replication's write, carrying the REPLICA status, by a user the policies let replicate the key.
     bool        replica{false};
     bool        policy_admitted{false};
+    // What the network drive's share the request came through grants its user (fs::grant_*): an action of them that
+    // nothing allows is let in, one a policy denies is not (share_P76 6.3.10).
+    uint8_t     share_grants{0};
     // A missing key is answered AccessDenied, for a requester a policy lets read and not list, as S3 does.
     bool        hide_missing{false};
     // The grants the object's own ACL must give, the bucket's having left the request to them.

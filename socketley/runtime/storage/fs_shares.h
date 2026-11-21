@@ -2,6 +2,7 @@
 // The share file of --shares (share_P76 8.3.2): which shares a storage runtime's network drives offer, each a bucket or
 // a folder of one, in the grammar of the credentials file -- `[name]` begins a share, `setting = value` lines, `#` a
 // comment. Read whole or refused whole, with the line that is wrong.
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,7 +26,13 @@ struct share_rule
     bool browseable{true};
     // The addresses it is offered to; empty for any the listener admits.
     std::vector<ip_block> from;
+    // Users the share lets read, write (and remove), or do anything to its files, beside what IAM and the bucket's
+    // policy let them do and short of what they deny (share_P76 6.3.10); `*` is every signed-in user.
+    std::vector<std::string> read, write, admin;
 };
+
+// What a share grants `user` (an id; empty for a guest), as fs::grant_* bits.
+uint8_t grants_of(const share_rule& r, std::string_view user);
 
 struct share_set
 {

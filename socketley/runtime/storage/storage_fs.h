@@ -54,6 +54,8 @@ private:
     void move_tree(std::shared_ptr<tree_move> t);
     // A request's stand-in for `w`, which the policies judge as they judge an S3 request of that user.
     std::shared_ptr<conn> judge(const fs::who& w);
+    // The same for a request through share `s`, which carries what the share grants its user.
+    std::shared_ptr<conn> judge(const fs::who& w, const fs::share& s);
 
     storage_run& m_run;
     std::unordered_set<std::string> m_short_said;

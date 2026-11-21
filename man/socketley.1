@@ -14835,7 +14835,7 @@ begins a share, then
 lines;
 .B #
 begins a comment. A share is offered to a user who may list its bucket, as a bucket
-is without the file; its settings only narrow that:
+is without the file, or whom it gives a right:
 .RS
 .PP
 .nf
@@ -14848,6 +14848,12 @@ bucket     = verein           # a folder of the bucket verein
 prefix     = scans/
 read_only  = on
 browseable = off              # not listed; reached by its name
+
+[team]
+bucket     = fotos
+prefix     = team/
+read       = ben              # beside what IAM and policies give
+write      = cid, dora
 .fi
 .RE
 .TP
@@ -14876,6 +14882,19 @@ left out of the list a client asks for (NetShareEnum), and still reached by its 
 .B comment
 The text the list shows beside it.
 .TP
+.BR read ", " write ", " admin
+Users, by the names their credentials have, or
+.B *
+for every signed-in user, whom the share lets read and list its files, also write
+and remove them, or do anything to them. A right is given beside what IAM and the
+bucket's policy let the user do, through this share only, and never past a Deny:
+a policy's Deny refuses what a share would give, and S3 is not changed by it.
+.B write
+includes
+.BR read ,
+.B admin
+both.
+.TP
 .B from
 The addresses and blocks it is offered to, such as
 .BR 192.168.1.0/24 ;
@@ -14884,8 +14903,8 @@ Internet.
 .PP
 A share name is up to 80 characters, none of
 .BR "\e / : * ? \(dq < > | [ ]" ,
-and the same in any case. Settings the drives do not act on yet (rights a share
-gives, recycle bins, versions, Time Machine and others) are refused by name, so a
+and the same in any case. Settings the drives do not act on yet (groups in the
+rights, recycle bins, versions, Time Machine and others) are refused by name, so a
 file never seems to do what it does not. The share file
 governs SMB;
 .B /~dav/

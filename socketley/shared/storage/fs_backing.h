@@ -27,6 +27,10 @@ struct who
     std::string protocol;
 };
 
+// What a share's file grants its user beside IAM and the bucket's policy (read: read and list; write: also write and
+// remove; admin: anything), applied to requests through that share only.
+inline constexpr uint8_t grant_read = 1, grant_write = 2, grant_admin = 4;
+
 // A share as a client sees it: its name, the bucket and the key prefix it stands for, and what it lets be done.
 struct share
 {
@@ -38,6 +42,8 @@ struct share
     std::string comment;
     // Shown when a client lists the shares; a hidden one is still reached by its name.
     bool        browseable{true};
+    // What it grants the user it was listed for (grant_*).
+    uint8_t     grants{0};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.

@@ -6,6 +6,7 @@
 #include <string>
 
 #include "../../socketley/runtime/storage/fs_shares.h"
+#include "../../socketley/shared/storage/fs_backing.h"
 
 using socketley::storage::parse_shares;
 using socketley::storage::share_set;
@@ -92,7 +93,7 @@ TEST_CASE("every refusal names its line")
 
 TEST_CASE("a setting this socketley's drives do not act on yet is refused by name, never ignored")
 {
-    CHECK(refusal("[ok]\nwrite = alice\n") == "line 2: write is not taken yet by this socketley's network drives");
+    CHECK(refusal("[ok]\nrecycle = 30d\n") == "line 2: recycle is not taken yet by this socketley's network drives");
     CHECK(refusal("[ok]\nveto = *.exe\n") == "line 2: veto is not taken yet by this socketley's network drives");
     CHECK(refusal("keytab = /etc/k\n") == "line 1: keytab is not taken yet by this socketley's network drives");
 }
@@ -106,4 +107,37 @@ TEST_CASE("from names this machine and private networks only, SMB being served t
     CHECK(refusal("[ok]\nfrom = 0.0.0.0/1\n").starts_with("line 2: from names addresses on the internet"));
     CHECK(refusal("[ok]\nfrom = ::/0\n").starts_with("line 2: from names addresses on the internet"));
     CHECK(refusal("[ok]\nfrom = 100.64.0.0/10, fe80::/64, 169.254.1.0/24\n") == "taken");
+}
+
+TEST_CASE("read, write and admin name users or everyone signed in, each right taking those below it")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("[team]\nread = ben, cid\nwrite = ann\nadmin = dora\n[open]\nread = *\n", s, why));
+    const auto& t = s.shares[0];
+    using socketley::storage::grants_of;
+    namespace fs = socketley::fs;
+    CHECK(grants_of(t, "ben") == fs::grant_read);
+    CHECK(grants_of(t, "ann") == (fs::grant_read | fs::grant_write));
+    CHECK(grants_of(t, "dora") == (fs::grant_read | fs::grant_write | fs::grant_admin));
+    CHECK(grants_of(t, "eve") == 0);
+    CHECK(grants_of(t, "") == 0);
+    CHECK(grants_of(s.shares[1], "eve") == fs::grant_read);
+    // A guest is no signed-in user, even for *.
+    CHECK(grants_of(s.shares[1], "") == 0);
+    CHECK(refusal("[ok]\nread = group:familie\n") == "line 2: read names group:familie: groups are not taken yet; name the users");
+    CHECK(refusal("[ok]\nwrite = ann,,ben\n") == "line 2: write is a list of users, or *, separated by commas");
+}
+
+TEST_CASE("the example share file is one the runtime takes")
+{
+    share_set s;
+    std::string why;
+    // Run from the repository's root, or from bin/<config>/.
+    bool read = socketley::storage::load_shares("examples/storage/shares", s, why);
+    if (!read)
+        read = socketley::storage::load_shares("../../examples/storage/shares", s, why);
+    INFO(why);
+    CHECK(read);
+    CHECK(s.shares.size() == 4);
 }

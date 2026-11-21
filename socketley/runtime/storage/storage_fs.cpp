@@ -1881,6 +1881,13 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
     return c;
 }
 
+std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& s)
+{
+    auto c = judge(w);
+    c->share_grants = c->anonymous ? 0 : s.grants;
+    return c;
+}
+
 const share_set* storage_run::current_shares()
 {
     if (!m_shares.configured())
@@ -1919,13 +1926,16 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     sockaddr_storage peer{};
     const bool addressed = sockaddr_of(w.address, peer);
     const std::vector<bucket_info> all = m_run.m_store.buckets();
+    const std::string_view user = c->anonymous || !c->user ? std::string_view{} : std::string_view(c->user->id);
     for (const share_rule& r : file->shares)
     {
-        // Offered from the addresses it names, of a bucket that is there and the user may list.
+        // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
+        // who may list the bucket.
         if (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer))))
             continue;
         const auto b = std::find_if(all.begin(), all.end(), [&r](const bucket_info& i) { return i.name == r.bucket; });
-        if (b == all.end() || !m_run.lists_bucket(c, *b))
+        const uint8_t grants = grants_of(r, user);
+        if (b == all.end() || (!grants && !m_run.lists_bucket(c, *b)))
             continue;
         fs::share s;
         s.name       = r.name;
@@ -1935,6 +1945,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.guest_ok   = anonymous && r.guest;
         s.comment    = r.comment;
         s.browseable = r.browseable;
+        s.grants     = grants;
         out.push_back(std::move(s));
     }
     return out;
@@ -2023,7 +2034,7 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
         cb(n);
         return;
     }
-    auto c = judge(w);
+    auto c = judge(w, s);
     m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, cb](st r, const object_meta& m)
     {
         if (r == st::ok && !is_delete_marker(m))
@@ -2062,7 +2073,7 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
 void storage_backing::list(const fs::who& w, const fs::share& s, std::string folder, std::string cursor, size_t max,
                            std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb)
 {
-    auto c = judge(w);
+    auto c = judge(w, s);
     if (!m_run.app_lists(c, s.bucket, folder, true))
     {
         cb(fs::fs_err::access, {}, {});
@@ -2123,7 +2134,7 @@ uint64_t storage_backing::watch(const fs::who& w, const fs::share& s, std::strin
                                 std::function<void(const fs::key_change&)> sink, std::function<void()> ready)
 {
     // A folder is watched by whoever may list it.
-    if (!m_run.app_lists(judge(w), s.bucket, folder, true))
+    if (!m_run.app_lists(judge(w, s), s.bucket, folder, true))
         return 0;
     return m_run.watch(s.bucket, std::move(folder), tree, std::move(sink), std::move(ready));
 }
@@ -2148,7 +2159,7 @@ void storage_backing::read(const fs::who& w, const fs::share& s, std::string key
 void storage_backing::read_into(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
                                 char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
 {
-    auto c = judge(w);
+    auto c = judge(w, s);
     m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, off, len, dst, cb](open_result o)
     {
         const auto done = [this, &o, &cb](fs::fs_err e)
@@ -2199,7 +2210,7 @@ void storage_backing::read_into(const fs::who& w, const fs::share& s, std::strin
 void storage_backing::open(const fs::who& w, const fs::share& s, std::string key, fs::open_ask ask,
                            std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb)
 {
-    auto c = judge(w);
+    auto c = judge(w, s);
     const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
                         static_cast<uint64_t>(m_run.m_handle_epoch & 0xFFFF) << 32 | (m_run.m_next_handle++ & 0xFFFFFFFF);
     bytes::writer bw;
@@ -2284,7 +2295,7 @@ void storage_backing::watch_locks(std::weak_ptr<std::function<void()>> fn)
 void storage_backing::stage(const fs::who& w, const fs::share& s, std::string key, bool keep,
                             std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb)
 {
-    auto c = judge(w);
+    auto c = judge(w, s);
     if (!m_run.app_allowed(c, "PUT", s.bucket, key))
     {
         cb(fs::fs_err::access, nullptr);
@@ -2364,7 +2375,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
 
 void storage_backing::make_folder(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb)
 {
-    auto c = judge(w);
+    auto c = judge(w, s);
     if (!m_run.app_allowed(c, "PUT", s.bucket, key))
     {
         cb(fs::fs_err::access);
@@ -2384,7 +2395,7 @@ void storage_backing::make_folder(const fs::who& w, const fs::share& s, std::str
 void storage_backing::remove(const fs::who& w, const fs::share& s, std::string key, bool tree,
                              std::function<void(fs::fs_err)> cb)
 {
-    auto c = judge(w);
+    auto c = judge(w, s);
     if (!m_run.app_allowed(c, "DELETE", s.bucket, key))
     {
         cb(fs::fs_err::access);
@@ -2517,7 +2528,7 @@ void storage_backing::move_tree(std::shared_ptr<tree_move> t)
 void storage_backing::move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
                            std::function<void(fs::fs_err)> cb)
 {
-    auto c = judge(w);
+    auto c = judge(w, s);
     if (!from.empty() && from.back() == '/')
     {
         if (to.empty() || to.back() != '/')

@@ -1,0 +1,45 @@
+# =============================================================================
+# shares - The share file of a storage runtime's network drives (--shares)
+# =============================================================================
+#
+# USAGE:
+#   socketley create storage nas -p 9000 --dir /var/lib/socketley/nas \
+#       --credentials /etc/socketley/nas.creds --smb 445 \
+#       --shares /etc/socketley/shares -s
+#   smbclient -L nas -U AKIA...                     # the shares below, as each user may see them
+#
+# Without --shares every bucket a user may list is a share of its name. With it, the shares are the
+# sections below. The runtime reads this file again within a second of a change; a version it refuses
+# (the log says which line) leaves the shares before it in force.
+#
+# The users named in read, write and admin are the names their credentials have. A right is given
+# beside what IAM and the bucket's policy give, through this share only: a policy's Deny still
+# refuses, and S3 sees no change.
+
+# The family's photos: everyone the bucket's policy lets in, from the home network only.
+[Fotos]
+bucket  = fotos
+comment = Family photos
+from    = 192.168.1.0/24
+
+# A folder of the club's bucket for the scanner's uploads: read-only to the treasurer, written by the
+# scanner's own user, and not listed, so it is reached by its name: \\nas\eingang.
+[eingang]
+bucket     = verein
+prefix     = scans/
+read       = kasse
+write      = scanner
+browseable = off
+
+# The club's documents, which every member may read and the board may change.
+[dokumente]
+bucket = verein
+prefix = dokumente/
+read   = *
+write  = vorstand, kasse
+
+# The public downloads, read-only, which a guest (--anonymous) may reach too.
+[downloads]
+bucket    = public
+read_only = on
+guest     = on

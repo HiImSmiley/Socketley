@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "s3_names.h"
+#include "../../shared/storage/fs_backing.h"
 #include "../../shared/persist/read_file.h"
 
 namespace socketley::storage
@@ -80,7 +81,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "protocols", "read", "write", "admin", "bind_user", "mesh_login", "case", "encrypt", "versions", "recycle",
+    "protocols", "bind_user", "mesh_login", "case", "encrypt", "versions", "recycle",
     "recycle_name", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
     "audit", "av", "squash", "tls_user", "commit_after", "lock_home", "ftp_ports", "keytab"};
 
@@ -153,6 +154,25 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 return fail(key + " is on or off, not " + std::string(value));
             (key == "read_only" ? cur->read_only : key == "guest" ? cur->guest : cur->browseable) = v;
         }
+        else if (key == "read" || key == "write" || key == "admin")
+        {
+            auto& who = key == "read" ? cur->read : key == "write" ? cur->write : cur->admin;
+            who.clear();
+            size_t pos = 0;
+            while (pos <= value.size())
+            {
+                const size_t comma = value.find(',', pos);
+                const std::string_view one = trim(value.substr(pos, comma == std::string_view::npos ? value.size() - pos : comma - pos));
+                if (one.starts_with("group:"))
+                    return fail(key + " names " + std::string(one) + ": groups are not taken yet; name the users");
+                if (one.empty() || one.find_first_of(" \t") != std::string_view::npos)
+                    return fail(key + " is a list of users, or *, separated by commas");
+                who.emplace_back(one);
+                if (comma == std::string_view::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
         else if (key == "from")
         {
             std::string bad;
@@ -167,6 +187,24 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
             return fail(key + " is no share setting");
     }
     return true;
+}
+
+uint8_t grants_of(const share_rule& r, std::string_view user)
+{
+    if (user.empty())
+        return 0;
+    const auto names = [user](const std::vector<std::string>& who)
+    {
+        return std::any_of(who.begin(), who.end(), [user](const std::string& w) { return w == "*" || w == user; });
+    };
+    uint8_t g = 0;
+    if (names(r.read))
+        g |= fs::grant_read;
+    if (names(r.write))
+        g |= fs::grant_read | fs::grant_write;
+    if (names(r.admin))
+        g |= fs::grant_read | fs::grant_write | fs::grant_admin;
+    return g;
 }
 
 bool load_shares(const std::string& path, share_set& out, std::string& why)

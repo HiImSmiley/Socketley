@@ -21,6 +21,36 @@ namespace socketley::storage
 namespace
 {
 
+// Whether a drive share's grants (fs::grant_*) cover `action`: read reads and lists, write also writes and removes the
+// current version, admin anything else the request may be.
+bool share_grants_admit(uint8_t grants, s3_action action)
+{
+    if (grants & fs::grant_admin)
+        return true;
+    switch (action)
+    {
+        case s3_action::get_object:
+        case s3_action::get_object_version:
+        case s3_action::list_bucket:
+        case s3_action::list_bucket_versions:
+        case s3_action::get_object_tagging:
+        case s3_action::get_object_version_tagging:
+        case s3_action::get_object_attributes:
+        case s3_action::get_object_version_attributes:
+        case s3_action::get_object_acl:
+        case s3_action::get_object_version_acl:
+            return grants & fs::grant_read;
+        case s3_action::put_object:
+        case s3_action::delete_object:
+        case s3_action::abort_multipart_upload:
+        case s3_action::put_object_tagging:
+        case s3_action::delete_object_tagging:
+            return grants & fs::grant_write;
+        default:
+            return false;
+    }
+}
+
 // The condition keys of a request as this runtime parsed it.
 class request_context final : public policy_context
 {
@@ -346,6 +376,9 @@ void storage_run::apply_policy(const std::shared_ptr<conn>& c, const request_vie
         if (c->replica)
             dest = policy_effect::allow;
     }
+    // What a drive's share grants its user stands where nothing else allows it, and short of any Deny.
+    if (dest == policy_effect::none && c->share_grants && share_grants_admit(c->share_grants, action))
+        dest = policy_effect::allow;
     // An object's own grants are read where the object is, so a request its bucket does not admit waits for them.
     if (dest == policy_effect::none && !copy_from)
         if (const uint8_t need = object_acl_need(action);
@@ -373,6 +406,10 @@ void storage_run::apply_policy(const std::shared_ptr<conn>& c, const request_vie
             sq.bucket = sb;
             sq.key    = sk;
             src       = judge(sb, sq);
+            // A copy within the share reads its source through it.
+            if (src == policy_effect::none && sb == r.bucket && c->share_grants &&
+                share_grants_admit(c->share_grants, sq.action))
+                src = policy_effect::allow;
         }
         else if (u)
             src = policy_effect::allow;
