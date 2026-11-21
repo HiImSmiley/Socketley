@@ -3246,6 +3246,74 @@ def kafka_seeds():
     out["resp_apiversions_v0"] = bytes([0x80 | 18, 0]) + struct.pack(">hi", 35, 1) + struct.pack(">hhh", 0, 3, 11)
     return out
 
+# Netlink answers as the kernel writes them (fuzz_netlink.cpp): links, addresses, routes, the controller's family
+# id, WireGuard dumps with peers and their allowed addresses, a peer continued in the next message, and errors.
+def nl_align(b):
+    return b + b"\0" * ((4 - len(b) % 4) % 4)
+
+
+def nl_attr(t, v, nested=False):
+    return nl_align(struct.pack("<HH", 4 + len(v), t | (0x8000 if nested else 0)) + v)
+
+
+def nl_msg(t, payload, flags=0, seq=1):
+    return nl_align(struct.pack("<IHHII", 16 + len(payload), t, flags, seq, 0) + payload)
+
+
+def wg_peer(key, ips, endpoint=None, rx=0):
+    a = nl_attr(1, key)
+    if endpoint:
+        a += nl_attr(4, struct.pack("<HH4s8x", 2, 41641, bytes(endpoint)))
+    a += nl_attr(5, struct.pack("<H", 25)) + nl_attr(6, struct.pack("<qq", 1700000000, 5))
+    a += nl_attr(7, struct.pack("<Q", rx)) + nl_attr(8, struct.pack("<Q", rx * 2))
+    allowed = b""
+    for fam, addr, bits in ips:
+        allowed += nl_attr(0, nl_attr(1, struct.pack("<H", fam)) + nl_attr(2, addr) + nl_attr(3, bytes([bits])), True)
+    a += nl_attr(9, allowed, True)
+    return nl_attr(0, a, True)
+
+
+def wg_dump(peers, name=b"sl-home\0", head=True):
+    genl = bytes([0, 1, 0, 0])
+    a = b""
+    if head:
+        a += nl_attr(1, struct.pack("<I", 7)) + nl_attr(2, name) + nl_attr(3, b"\x11" * 32) + nl_attr(4, b"\x22" * 32)
+        a += nl_attr(6, struct.pack("<H", 41641)) + nl_attr(7, struct.pack("<I", 0x5300))
+    a += nl_attr(8, b"".join(peers), True)
+    return nl_msg(30, genl + a, flags=2)
+
+
+def netlink_seeds():
+    v4 = (2, bytes([100, 71, 0, 2]), 32)
+    v6 = (10, bytes.fromhex("fd7a115ca1e0ab120000000000000002"), 128)
+    link = nl_msg(16, struct.pack("<BxHiII", 0, 1, 7, 0x1, 0) + nl_attr(3, b"sl-home\0") + nl_attr(4, struct.pack("<I", 1280)) +
+                  nl_attr(18, nl_attr(1, b"wireguard\0"), True))
+    addr = nl_msg(20, struct.pack("<BBBBI", 2, 32, 0, 0, 7) + nl_attr(1, bytes(v4[1])) + nl_attr(2, bytes(v4[1])))
+    route = nl_msg(24, struct.pack("<BBBBBBBBI", 2, 16, 0, 0, 0, 4, 253, 1, 0) + nl_attr(1, bytes([100, 71, 0, 0])) +
+                   nl_attr(4, struct.pack("<I", 7)) + nl_attr(15, struct.pack("<I", 0x5300)))
+    family = nl_msg(16, bytes([1, 2, 0, 0]) + nl_attr(2, b"wireguard\0") + nl_attr(1, struct.pack("<H", 30)))
+    err = nl_msg(2, struct.pack("<i", -17) + struct.pack("<IHHII", 32, 16, 5, 1, 0) + nl_attr(1, b"File exists\0"),
+                 flags=0x300)
+    done = nl_msg(3, struct.pack("<i", 0), flags=2)
+    one = wg_dump([wg_peer(b"\x33" * 32, [v4, v6], endpoint=[192, 0, 2, 1], rx=1000),
+                   wg_peer(b"\x44" * 32, [(2, bytes([100, 71, 0, 3]), 32)])])
+    first = wg_dump([wg_peer(b"\x55" * 32, [(2, bytes([10, 0, i, 0]), 24) for i in range(4)])])
+    rest = wg_dump([wg_peer(b"\x55" * 32, [(2, bytes([10, 1, i, 0]), 24) for i in range(4)])], head=False)
+    bad_bits = wg_dump([wg_peer(b"\x66" * 32, [(2, bytes([10, 0, 0, 0]), 40)])])
+    return {
+        "link": b"\0" + link,
+        "address_and_route": b"\0" + addr + route,
+        "family": b"\0" + family,
+        "error_ext_ack": b"\0" + err,
+        "wg_dump": b"\x01" + one + done,
+        "wg_dump_continued": b"\x01" + first + rest + done,
+        "wg_dump_separately": b"\0" + first + rest,
+        "wg_bad_cidr": b"\x01" + bad_bits,
+        "cut_message": b"\0" + one[:-3],
+        "everything": b"\x01" + link + addr + route + family + one + err + done,
+    }
+
+
 # Noise IK with cacophony's keys and prologue (fuzz_noise.cpp): its first and second messages, and transport records
 # the fixed handshake's initiator sealed, made with the noiseprotocol package once and kept as bytes.
 NOISE_M1 = bytes.fromhex("ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79440b03ddc7aac5123d06a1b23b71670e32e76c28239a7ca4ac8f784de7e44c1adbfc6e83fef7352a58d9d56157400c0a737b1d171ce368229c7b752ac25b8faf4eca690f6d896f543be02c996ab2b86b76")
@@ -3948,6 +4016,7 @@ def main(argv):
                         ("mail", mail_seeds()),
                         ("tunnelmux", tunnelmux_seeds()),
                         ("noise", noise_seeds()),
+                        ("netlink", netlink_seeds()),
                         ("sshcert", sshcert_seeds()),
                         ("httpcodecs", httpcodecs_seeds()),
                         ("mailsessions", mailsessions_seeds()),
