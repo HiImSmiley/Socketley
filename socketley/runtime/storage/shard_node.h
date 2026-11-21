@@ -18,27 +18,12 @@
 #include "multipart.h"
 #include "object_store.h"
 #include "shard_wire.h"
+#include "../../shared/ipc/shard_call.h"
 
 namespace socketley::storage
 {
 
-class shard_transport
-{
-public:
-    virtual ~shard_transport() = default;
-
-    // `cb` is called exactly once, with ok false when the sibling could not be
-    // reached or did not answer, and otherwise with its reply.
-    virtual void call(uint32_t peer, std::string payload,
-                      std::function<void(bool ok, std::string_view reply)> cb) = 0;
-    // The same for a request its sibling answers at once without asking anything itself (a broadcast of state): one
-    // refused for want of room waits for it instead of failing, which cannot wait on itself.
-    virtual void call_patiently(uint32_t peer, std::string payload,
-                                std::function<void(bool ok, std::string_view reply)> cb)
-    {
-        call(peer, std::move(payload), std::move(cb));
-    }
-};
+using ipc::shard_transport;
 
 // What `stats` says about the crossings, on top of what the store says.
 struct shard_counters

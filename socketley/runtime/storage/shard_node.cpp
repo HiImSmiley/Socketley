@@ -1,5 +1,6 @@
 #include "../../shared/util/byte_codec.h"
 #include "shard_node.h"
+#include "../../shared/ipc/shard_fanout.h"
 
 #include <algorithm>
 #include <bit>
@@ -44,41 +45,15 @@ void shard_node::each_peer(const std::function<std::string(uint32_t)>& make,
                            std::function<void(uint32_t, bool, std::string_view)> one,
                            std::function<void()> done, uint64_t mask)
 {
-    struct state
-    {
-        size_t pending{0};
-        std::function<void(uint32_t, bool, std::string_view)> one;
-        std::function<void()> done;
-    };
-    auto s  = std::make_shared<state>();
-    s->one  = std::move(one);
-    s->done = std::move(done);
-
-    std::vector<uint32_t> peers;
-    for (uint32_t j = 0; j < m_store.shards(); ++j)
-        if (j != m_store.shard() && (mask >> j & 1u))
-            peers.push_back(j);
-    if (peers.empty())
-    {
-        s->done();
-        return;
-    }
-    s->pending = peers.size();
-
-    auto alive = m_alive;
-    for (const uint32_t j : peers)
-    {
-        m_transport.call_patiently(j, make(j), [this, alive, s, j](bool ok, std::string_view reply)
-        {
-            if (!*alive)
-                return;
-            if (!ok)
-                ++m_c.peer_failures;
-            s->one(j, ok, reply);
-            if (--s->pending == 0)
-                s->done();
-        });
-    }
+    ipc::each_peer(m_transport, m_store.shard(), m_store.shards(), mask, make,
+                   [this, alive = m_alive, one = std::move(one)](uint32_t j, bool ok, std::string_view reply) {
+                       if (!*alive)
+                           return;
+                       if (!ok)
+                           ++m_c.peer_failures;
+                       one(j, ok, reply);
+                   },
+                   std::move(done), m_alive);
 }
 
 // ─── Keys ───────────────────────────────────────────────────────────────────

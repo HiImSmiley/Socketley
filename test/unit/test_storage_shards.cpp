@@ -12,6 +12,7 @@
 #include "runtime/storage/shard_owner.h"
 #include "runtime/storage/shard_wire.h"
 #include "shared/loop/event_loop.h"
+#include "shared/ipc/shard_fanout.h"
 #include "shared/loop/file_io.h"
 
 #include <algorithm>
@@ -585,6 +586,64 @@ std::vector<std::string> tmp_files(const std::string& dir, const std::string& bu
 }
 
 }   // namespace
+
+TEST_CASE("each_peer asks every sibling in the mask but itself, tells each answer, and is done once after the last")
+{
+    struct held : socketley::ipc::shard_transport
+    {
+        std::vector<std::pair<uint32_t, std::function<void(bool, std::string_view)>>> out;
+        std::vector<std::string> payloads;
+        bool patient{false};
+        void call(uint32_t peer, std::string payload, std::function<void(bool, std::string_view)> cb) override
+        {
+            payloads.push_back(std::move(payload));
+            out.emplace_back(peer, std::move(cb));
+        }
+        void call_patiently(uint32_t peer, std::string payload, std::function<void(bool, std::string_view)> cb) override
+        {
+            patient = true;
+            call(peer, std::move(payload), std::move(cb));
+        }
+    };
+    const auto make = [](uint32_t j) { return "to" + std::to_string(j); };
+    held t;
+    auto alive = std::make_shared<bool>(true);
+    std::vector<std::string> told;
+    int done = 0;
+    socketley::ipc::each_peer(t, 1, 4, ~uint64_t{0}, make,
+                              [&](uint32_t j, bool ok, std::string_view r) {
+                                  told.push_back(std::to_string(j) + (ok ? "+" : "-") + std::string(r));
+                              },
+                              [&] { ++done; }, alive);
+    REQUIRE(t.out.size() == 3);
+    CHECK(t.payloads == std::vector<std::string>{"to0", "to2", "to3"});
+    CHECK(t.patient);
+    t.out[1].second(false, {});
+    CHECK(done == 0);
+    t.out[0].second(true, "a");
+    t.out[2].second(true, "c");
+    CHECK(done == 1);
+    CHECK(told == std::vector<std::string>{"2-", "0+a", "3+c"});
+    // No sibling in the mask: done at once, nothing asked.
+    held none;
+    int at_once = 0;
+    socketley::ipc::each_peer(none, 0, 4, 1, make, [](uint32_t, bool, std::string_view) {}, [&] { ++at_once; }, alive);
+    CHECK(at_once == 1);
+    CHECK(none.out.empty());
+    // The mask picks; not patiently when asked so.
+    held picked;
+    socketley::ipc::each_peer(picked, 0, 4, 0b100, make, [](uint32_t, bool, std::string_view) {}, [] {}, alive, false);
+    CHECK(picked.payloads == std::vector<std::string>{"to2"});
+    CHECK_FALSE(picked.patient);
+    // Gone before the answer: nothing is told.
+    held late;
+    int told_late = 0;
+    socketley::ipc::each_peer(late, 0, 2, ~uint64_t{0}, make, [&](uint32_t, bool, std::string_view) { ++told_late; },
+                              [&] { ++told_late; }, alive);
+    *alive = false;
+    late.out[0].second(true, "x");
+    CHECK(told_late == 0);
+}
 
 TEST_CASE("the owner of a key is the cache's slot function over bucket/key")
 {
