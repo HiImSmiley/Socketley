@@ -1767,8 +1767,14 @@ int64_t take_for_apply(apply_work& w)
         head.resize(static_cast<size_t>(n));
         d = decode_object_header(head);
     }
-    if (n <= 0 || d.status != header_status::ok || d.key != w.key || !same_version(d.meta, w.base) ||
-        !d.moved_from.empty() || static_cast<uint64_t>(st.st_size) != d.header_len + w.base.size)
+    // A rename whose old name no longer holds this file is settled whatever its slot still says, as a start judges it
+    // (audit S5); one whose old name still does is written anew, so the old name keeps its bytes.
+    struct stat old{};
+    const bool unsettled = !d.moved_from.empty() &&
+                           ::fstatat(w.data_fd, object_rel_path(d.moved_from).c_str(), &old, 0) == 0 &&
+                           old.st_ino == st.st_ino && old.st_dev == st.st_dev;
+    if (n <= 0 || d.status != header_status::ok || d.key != w.key || !same_version(d.meta, w.base) || unsettled ||
+        static_cast<uint64_t>(st.st_size) != d.header_len + w.base.size)
     {
         ::fcntl(fd, F_SETLEASE, F_UNLCK);
         ::close(fd);

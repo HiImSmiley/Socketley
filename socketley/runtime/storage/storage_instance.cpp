@@ -86,14 +86,16 @@ uint16_t storage_instance::smb_port() const
     return n >= 1 && n <= 65535 ? static_cast<uint16_t>(n) : 0;
 }
 
-uint32_t storage_instance::smb_address() const
+std::string storage_instance::smb_host() const
 {
     const std::string where = m_smb.substr(0, m_smb.find(','));
     const size_t colon = where.rfind(':');
     if (colon == std::string::npos)
-        return 0;
-    in_addr a{};
-    return ::inet_pton(AF_INET, where.substr(0, colon).c_str(), &a) == 1 ? a.s_addr : 0;
+        return {};
+    std::string host = where.substr(0, colon);
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']')
+        host = host.substr(1, host.size() - 2);
+    return host;
 }
 
 bool storage_instance::smb_seal() const

@@ -5643,6 +5643,21 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     break;
                 }
                 case runtime_storage:
+                    // --smb is read when the runtime starts, as a stream's settings are (audit S1).
+                    if (pa.hashes[i] == fnv1a("--smb"))
+                    {
+                        if (is_running)
+                        {
+                            restore_edit();
+                            std::cout << "--smb changes a storage runtime when it starts: socketley edit " << name
+                                      << " --smb ... --restart\n";
+                            return 1;
+                        }
+                        result = parse_storage_flags(static_cast<storage_instance*>(instance), pa, i, name);
+                        break;
+                    }
+                    result = -1;
+                    break;
                 case runtime_sync:
                 case runtime_idp:
                 case runtime_db:

@@ -9798,11 +9798,13 @@ It is read at every start. See
 .BI \-\-smb " port" "\fR|\fP" address:port "\fR[\fP" ,seal "\fR]\fP"
 Serves the buckets as network drives over SMB 2.0.2 to 3.1.1 on this port of every
 address of
-.BR \-\-bind ,
-or of the one IPv4 address given, such as
-.B 445
+.B \-\-bind
+(every IPv4 and IPv6 address without it), or of the one address given, IPv6 in
+brackets, such as
+.BR 445 ,
+.B 192.168.1.10:445
 or
-.BR 192.168.1.10:445 .
+.BR [fd00::10]:445 .
 Each bucket the user may list is a share of its name, and
 .B IPC$
 is answered. A user signs in with NTLMv2: the access key is the user name and its
@@ -9824,9 +9826,10 @@ unit gives. A client on an address of the Internet is refused, whatever it liste
 on; SMB belongs on a LAN or a mesh. Each shard
 listens with SO_REUSEPORT.
 .B edit
-does not change it;
-.B import
-does while the runtime is stopped. See
+changes it while the runtime is stopped, or with
+.BR \-\-restart ;
+so does
+.BR import . See
 .BR "Network drives" .
 .TP
 .BI \-\-tiers " file"
@@ -14877,7 +14880,10 @@ only empty.
 Two clients on one file meet the share modes they opened it with, on whichever
 shard each landed: a writer is refused beside a reader that shares only reading.
 A client that has a file open reads it on after another client renames or
-deletes it. The opens of one connection, as a program and Explorer have them,
+deletes it. A rename is made through an open that was granted DELETE, as on
+Windows; one through an open for reading is ACCESS_DENIED. A file that was
+renamed, as an editor's save leaves the file it saves, is committed in place like
+any other. The opens of one connection, as a program and Explorer have them,
 read each other's writes at once, an overwrite emptying the file for all of
 them; another connection reads them once they are committed, on a close, a
 flush, or a second without writing.

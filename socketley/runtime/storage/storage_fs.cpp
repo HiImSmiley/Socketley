@@ -2396,7 +2396,8 @@ bool storage_run::fs_start(std::string& err)
     m_smb = std::make_shared<smb::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns);
     m_smb->set_on_accept([this] { arm_sweep(); });
     std::string why;
-    if (!m_smb->listen(m_owner.smb_address(), port, why))
+    const std::string host = m_owner.smb_host();
+    if (!m_smb->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
     {
         err = "storage: --smb " + std::to_string(port) + ": " + why +
               (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");

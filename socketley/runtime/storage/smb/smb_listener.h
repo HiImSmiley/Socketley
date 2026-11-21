@@ -20,8 +20,9 @@ public:
     listener(event_loop& loop, runtime_instance& rt, fs::backing& store, server_config cfg, size_t max_conns);
     ~listener() override;
 
-    // The port on `addr` (network order), every shard's at once; false with `why` when it cannot be had.
-    bool listen(uint32_t addr, uint16_t port, std::string& why);
+    // The port on `host`, an IPv4 or IPv6 address, or with none on every address of both, every shard's at once;
+    // false with `why` when it cannot be had.
+    bool listen(const std::string& host, uint16_t port, std::string& why);
     void stop();
     void on_cqe(struct io_uring_cqe* cqe) override;
     // Told of each connection taken, so the worker's sweep, which closes the silent ones, runs while there are any.

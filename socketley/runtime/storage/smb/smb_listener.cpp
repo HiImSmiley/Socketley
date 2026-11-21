@@ -60,9 +60,9 @@ void listener::on_cqe(struct io_uring_cqe* cqe)
     m_loop.return_cqe_buf(cqe, req);
 }
 
-bool listener::listen(uint32_t addr, uint16_t port, std::string& why)
+bool listener::listen(const std::string& host, uint16_t port, std::string& why)
 {
-    if (!m_server.listen_tcp(addr, port, true, why))
+    if (!m_server.listen_tcp(host, port, true, false, why))
         return false;
     m_server.start_accepting();
     return true;

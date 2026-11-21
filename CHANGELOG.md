@@ -39,6 +39,9 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   stored 15 MB, and a file being written was held whole in `tmp/` before any check.
   Now every commit is judged against it, and the bytes a file being written holds
   count against it as they are written: past it, STATUS_DISK_FULL.
+- **An SMB rename needs DELETE on the open it is made through**: a rename through
+  an open for reading was taken, so a guest of a bucket anonymous users may write
+  could rename through a read-only open.
 - **SMB passwords can no longer be guessed without limit**: a client could try
   thousands of passwords a second, and SMB was answered to any address. Failed
   sign-ins are now counted by address together on every shard, past ten in a
@@ -59,6 +62,10 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **`--smb` over IPv6, by `--bind`, and on `edit`**: a bare `--smb` port listens on
+  every IPv4 and IPv6 address, or on `--bind`'s; `--smb [fd00::10]:445` names an
+  IPv6 address; and `socketley edit NAME --smb ...` changes a stopped runtime's
+  (or a running one's with `--restart`), where only `import` could.
 - **SMB change notifications**: a client that watches a folder (Explorer, the
   Finder, `inotifywait` on a cifs mount) is told of every file and folder added,
   removed, written again or renamed below it, whether the change came over SMB,

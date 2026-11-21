@@ -107,7 +107,8 @@ public:
     std::string_view get_smb() const { return m_smb; }
     // The port of --smb, 0 for none, and its address in network order, 0 for every one of --bind's.
     uint16_t smb_port() const;
-    uint32_t smb_address() const;
+    // The address --smb names, IPv4 or IPv6 without its brackets; empty for --bind's.
+    std::string smb_host() const;
     // `--smb ...,seal`: every session is sealed, and one that cannot seal is refused.
     bool smb_seal() const;
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.

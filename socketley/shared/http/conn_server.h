@@ -134,8 +134,9 @@ public:
     static bool kernel_sends(const server_conn& c) { return c.ktls == 2; }
     // The port on `addr` (network order), every shard's at once when `shared`; -1 with `why` when it cannot be.
     bool listen_tcp(uint32_t addr, uint16_t port, bool shared, std::string& why);
-    // By a runtime's --bind: its IPv4 address alone, or with none every address of IPv4 and of IPv6 -- each family a
-    // listener of its own, IPv6's V6ONLY -- or, with `loopback`, 127.0.0.1 and ::1. A machine without IPv6 is served
+    // By a runtime's --bind: its IPv4 address alone (or an IPv6 one, which storage's --smb may name), or with none every
+    // address of IPv4 and of IPv6 -- each family a listener of its own, IPv6's V6ONLY -- or, with `loopback`, 127.0.0.1
+    // and ::1. A machine without IPv6 is served
     // over IPv4 and the log says so; false with `why` when IPv4 cannot be bound.
     bool listen_tcp(std::string_view bind, uint16_t port, bool shared, bool loopback, std::string& why);
     // A Unix socket at `path`, made 0660 in place of whatever was there; false with `why` when it cannot be.

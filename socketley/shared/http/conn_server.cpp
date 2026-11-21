@@ -75,12 +75,15 @@ bool conn_server::listen_tcp(std::string_view bind, uint16_t port, bool shared, 
     const std::string b(bind);
     if (!b.empty())
     {
-        if (::inet_pton(AF_INET, b.c_str(), &a4.sin_addr) != 1)
-        {
-            why = "--bind " + b + " is no IPv4 address";
-            return false;
-        }
-        return bind_one(AF_INET, reinterpret_cast<sockaddr*>(&a4), sizeof a4, port, shared, m_listen_fd, why);
+        if (::inet_pton(AF_INET, b.c_str(), &a4.sin_addr) == 1)
+            return bind_one(AF_INET, reinterpret_cast<sockaddr*>(&a4), sizeof a4, port, shared, m_listen_fd, why);
+        sockaddr_in6 one6{};
+        one6.sin6_family = AF_INET6;
+        one6.sin6_port = htons(port);
+        if (::inet_pton(AF_INET6, b.c_str(), &one6.sin6_addr) == 1)
+            return bind_one(AF_INET6, reinterpret_cast<sockaddr*>(&one6), sizeof one6, port, shared, m_listen6_fd, why);
+        why = "--bind " + b + " is no IP address";
+        return false;
     }
     a4.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);
     if (!bind_one(AF_INET, reinterpret_cast<sockaddr*>(&a4), sizeof a4, port, shared, m_listen_fd, why))

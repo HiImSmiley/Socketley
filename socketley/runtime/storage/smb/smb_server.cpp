@@ -27,6 +27,8 @@ constexpr uint32_t access_writes = 0x00000002 | 0x00000004 | 0x00000010 | 0x0000
 constexpr uint32_t access_maximum = 0x02000000;
 // FILE_LIST_DIRECTORY, and the generic rights that hold it.
 constexpr uint32_t access_list_directory = 0x00000001, access_generic_read = 0x80000000, access_generic_all = 0x10000000;
+// DELETE, which a rename needs of the open it is made through (MS-FSA 2.1.5.15.12).
+constexpr uint32_t access_delete = 0x00010000;
 // A listing is read from the store a page at a time.
 constexpr size_t list_page = 1000;
 constexpr uint16_t credits_max = 256;
@@ -2757,6 +2759,12 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             }
             while (!name.empty() && name.front() == '\\')
                 name.erase(0, 1);
+            // The open must have been granted DELETE, whatever the store would let its user do (audit S7).
+            if (!o->writable || !(o->access & (access_delete | access_generic_all | access_maximum)))
+            {
+                r(status::access_denied, {});
+                return;
+            }
             const fs::share* sh = share_of(*o);
             if (!sh)
             {
