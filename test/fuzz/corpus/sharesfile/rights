@@ -1,0 +1,7 @@
+[team]
+bucket = fotos
+prefix = team/
+read = ben, group:leser
+write = cid
+protocols = smb, webdav
+from = 192.168.1.0/24, fd00::/8

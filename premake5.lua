@@ -1673,6 +1673,22 @@ project "fuzz_ntlmssp"
 
     fuzz_target_settings()
 
+project "fuzz_shares_file"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_shares_file.cpp",
+        "socketley/runtime/storage/fs_shares.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_spnego"
     kind "ConsoleApp"
     language "C++"

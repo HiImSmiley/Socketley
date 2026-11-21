@@ -93,6 +93,17 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     std::unordered_set<std::string> names;
     share_rule* cur = nullptr;
     size_t line_no = 0;
+    // A share without `bucket` is the bucket of its name, which must then be one S3 can name: checked at its end.
+    size_t cur_line = 0;
+    bool cur_bucket = false;
+    const auto ended = [&]() -> bool
+    {
+        if (!cur || cur_bucket || valid_bucket_name(cur->bucket))
+            return true;
+        why = "line " + std::to_string(cur_line) + ": the share " + cur->name +
+              " names no bucket, and its name is none (3 to 63 of a-z, 0-9, . and -): give it bucket = ...";
+        return false;
+    };
     const auto fail = [&why, &line_no](std::string what)
     {
         why = "line " + std::to_string(line_no) + ": " + std::move(what);
@@ -118,6 +129,10 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 return fail("\"" + std::string(name) + "\" is no share name: 1 to 80 characters, none of \\ / : * ? \" < > | [ ], not IPC$");
             if (!names.insert(lower(name)).second)
                 return fail("the share " + std::string(name) + " is named twice (share names are the same in any case)");
+            if (!ended())
+                return false;
+            cur_line = line_no;
+            cur_bucket = false;
             out.shares.push_back({});
             cur = &out.shares.back();
             cur->name = std::string(name);
@@ -138,6 +153,7 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
             if (!valid_bucket_name(value))
                 return fail("\"" + std::string(value) + "\" is no bucket name");
             cur->bucket = std::string(value);
+            cur_bucket = true;
         }
         else if (key == "prefix")
         {
@@ -207,7 +223,7 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         else
             return fail(key + " is no share setting");
     }
-    return true;
+    return ended();
 }
 
 uint8_t grants_of(const share_rule& r, std::string_view user, const std::vector<std::string>& groups)

@@ -77,15 +77,18 @@ TEST_CASE("an empty file offers no share")
 
 TEST_CASE("every refusal names its line")
 {
-    CHECK(refusal("[a]\n[A]\n") == "line 2: the share A is named twice (share names are the same in any case)");
+    CHECK(refusal("[abc]\n[ABC]\n") == "line 2: the share ABC is named twice (share names are the same in any case)");
+    CHECK(refusal("[okay]\n[Team Docs]\ncomment = x\n") ==
+          "line 2: the share Team Docs names no bucket, and its name is none (3 to 63 of a-z, 0-9, . and -): give it bucket = ...");
+    CHECK(refusal("[Team Docs]\nbucket = team\n") == "taken");
     CHECK(refusal("bucket = x\n") == "line 1: bucket is no setting before the first [share]");
-    CHECK(refusal("[ok]\nbucket = Not_A_Bucket\n") == "line 2: \"Not_A_Bucket\" is no bucket name");
-    CHECK(refusal("[ok]\nprefix = /scans/\n").starts_with("line 2: prefix is a folder"));
-    CHECK(refusal("[ok]\nprefix = scans\n").starts_with("line 2: prefix is a folder"));
-    CHECK(refusal("[ok]\nread_only = maybe\n") == "line 2: read_only is on or off, not maybe");
-    CHECK(refusal("[ok]\nfrom = 192.168.1.0/33\n").starts_with("line 2: from is a list of addresses"));
-    CHECK(refusal("[ok]\ncolour = blue\n") == "line 2: colour is no share setting");
-    CHECK(refusal("[ok]\njust words\n") == "line 2: a line is [name] or setting = value");
+    CHECK(refusal("[okay]\nbucket = Not_A_Bucket\n") == "line 2: \"Not_A_Bucket\" is no bucket name");
+    CHECK(refusal("[okay]\nprefix = /scans/\n").starts_with("line 2: prefix is a folder"));
+    CHECK(refusal("[okay]\nprefix = scans\n").starts_with("line 2: prefix is a folder"));
+    CHECK(refusal("[okay]\nread_only = maybe\n") == "line 2: read_only is on or off, not maybe");
+    CHECK(refusal("[okay]\nfrom = 192.168.1.0/33\n").starts_with("line 2: from is a list of addresses"));
+    CHECK(refusal("[okay]\ncolour = blue\n") == "line 2: colour is no share setting");
+    CHECK(refusal("[okay]\njust words\n") == "line 2: a line is [name] or setting = value");
     CHECK(refusal("[ok\n") == "line 1: a share begins with [name]");
     CHECK(refusal("[a/b]\n").starts_with("line 1: \"a/b\" is no share name"));
     CHECK(refusal("[IPC$]\n").starts_with("line 1: \"IPC$\" is no share name"));
@@ -93,20 +96,20 @@ TEST_CASE("every refusal names its line")
 
 TEST_CASE("a setting this socketley's drives do not act on yet is refused by name, never ignored")
 {
-    CHECK(refusal("[ok]\nrecycle = 30d\n") == "line 2: recycle is not taken yet by this socketley's network drives");
-    CHECK(refusal("[ok]\nveto = *.exe\n") == "line 2: veto is not taken yet by this socketley's network drives");
+    CHECK(refusal("[okay]\nrecycle = 30d\n") == "line 2: recycle is not taken yet by this socketley's network drives");
+    CHECK(refusal("[okay]\nveto = *.exe\n") == "line 2: veto is not taken yet by this socketley's network drives");
     CHECK(refusal("keytab = /etc/k\n") == "line 1: keytab is not taken yet by this socketley's network drives");
 }
 
 TEST_CASE("from names this machine and private networks only, SMB being served to no one on the internet")
 {
-    CHECK(refusal("[ok]\nfrom = 127.0.0.1, 10.0.0.0/8, 172.16.0.0/12, fd00::/8\n") == "taken");
-    CHECK(refusal("[ok]\nfrom = 0.0.0.0/0\n").starts_with("line 2: from names addresses on the internet"));
-    CHECK(refusal("[ok]\nfrom = 192.168.1.0/24, 8.8.8.8\n").starts_with("line 2: from names addresses on the internet"));
-    CHECK(refusal("[ok]\nfrom = 10.0.0.0/7\n").starts_with("line 2: from names addresses on the internet"));
-    CHECK(refusal("[ok]\nfrom = 0.0.0.0/1\n").starts_with("line 2: from names addresses on the internet"));
-    CHECK(refusal("[ok]\nfrom = ::/0\n").starts_with("line 2: from names addresses on the internet"));
-    CHECK(refusal("[ok]\nfrom = 100.64.0.0/10, fe80::/64, 169.254.1.0/24\n") == "taken");
+    CHECK(refusal("[okay]\nfrom = 127.0.0.1, 10.0.0.0/8, 172.16.0.0/12, fd00::/8\n") == "taken");
+    CHECK(refusal("[okay]\nfrom = 0.0.0.0/0\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[okay]\nfrom = 192.168.1.0/24, 8.8.8.8\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[okay]\nfrom = 10.0.0.0/7\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[okay]\nfrom = 0.0.0.0/1\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[okay]\nfrom = ::/0\n").starts_with("line 2: from names addresses on the internet"));
+    CHECK(refusal("[okay]\nfrom = 100.64.0.0/10, fe80::/64, 169.254.1.0/24\n") == "taken");
 }
 
 TEST_CASE("read, write and admin name users or everyone signed in, each right taking those below it")
@@ -125,8 +128,8 @@ TEST_CASE("read, write and admin name users or everyone signed in, each right ta
     CHECK(grants_of(s.shares[1], "eve") == fs::grant_read);
     // A guest is no signed-in user, even for *.
     CHECK(grants_of(s.shares[1], "") == 0);
-    CHECK(refusal("[ok]\nread = group:\n") == "line 2: read names a group without its name, such as group:familie");
-    CHECK(refusal("[ok]\nwrite = ann,,ben\n") == "line 2: write is a list of users, or *, separated by commas");
+    CHECK(refusal("[okay]\nread = group:\n") == "line 2: read names a group without its name, such as group:familie");
+    CHECK(refusal("[okay]\nwrite = ann,,ben\n") == "line 2: write is a list of users, or *, separated by commas");
 }
 
 TEST_CASE("the example share file is one the runtime takes")
@@ -146,7 +149,7 @@ TEST_CASE("protocols names smb and webdav, both without it, and refuses what thi
 {
     share_set s;
     std::string why;
-    REQUIRE(parse_shares("[a]\n[b]\nprotocols = smb\n[c]\nprotocols = WebDAV, smb\n", s, why));
+    REQUIRE(parse_shares("[aaa]\n[bbb]\nprotocols = smb\n[ccc]\nprotocols = WebDAV, smb\n", s, why));
     using socketley::storage::share_smb;
     using socketley::storage::share_webdav;
     CHECK((s.shares[0].protocols & share_smb));
@@ -161,7 +164,7 @@ TEST_CASE("group:<name> grants the members of an IAM group, and nobody else")
 {
     share_set s;
     std::string why;
-    REQUIRE(parse_shares("[g]\nread = group:familie\nwrite = group:eltern, ann\n", s, why));
+    REQUIRE(parse_shares("[grp]\nread = group:familie\nwrite = group:eltern, ann\n", s, why));
     using socketley::storage::grants_of;
     namespace fs = socketley::fs;
     CHECK(grants_of(s.shares[0], "kid", {"familie"}) == fs::grant_read);
