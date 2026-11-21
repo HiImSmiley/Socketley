@@ -686,6 +686,7 @@ void conn_server::flush(const std::shared_ptr<server_conn>& c)
 {
     if (c->dead || c->wr_pending || c->cn_pending || c->pl_pending)
         return;
+    c->take_queued();
     if (c->ssl)
     {
         if (!tls_ready(c))

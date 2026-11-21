@@ -5,6 +5,7 @@
 // db and idp each kept a copy of this, and a fix to one did not reach the other.
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -54,6 +55,10 @@ struct server_conn
     std::string in_side;
     // What the runtime has answered and is not yet going out; it appends here at any time.
     std::string out;
+    // Whole answers after `out`, each moved into it once it is empty rather than copied onto its end (queue_out): a
+    // runtime whose answers are large (an SMB READ's MiB) copies none of them while a send is in flight.
+    std::deque<std::string> out_more;
+    size_t out_more_bytes{0};
     // What the ring is sending, swapped in from `out`, which nothing touches until it has gone: an append to the
     // buffer a send still reads could move it under the kernel.
     std::string sending;
@@ -73,7 +78,34 @@ struct server_conn
     socketley::read_buffer<16384> rbuf;
 
     // The bytes answered and not yet gone, in flight or after it.
-    size_t unsent() const { return sending.size() - sent + out.size() + tls_out.size(); }
+    size_t unsent() const { return sending.size() - sent + out.size() + out_more_bytes + tls_out.size(); }
+
+    // An answer after every one before it: appended to `out` when it is small and nothing waits in out_more, else
+    // queued whole.
+    void queue_out(std::string s)
+    {
+        if (out_more.empty() && (out.empty() || s.size() < queue_whole_from))
+        {
+            if (out.empty())
+                out = std::move(s);
+            else
+                out += s;
+            return;
+        }
+        out_more_bytes += s.size();
+        out_more.push_back(std::move(s));
+    }
+    // `out` empty, the next whole answer is it.
+    void take_queued()
+    {
+        if (!out.empty() || out_more.empty())
+            return;
+        out = std::move(out_more.front());
+        out_more.pop_front();
+        out_more_bytes -= out.size();
+    }
+    // An answer at least this long is queued whole rather than appended.
+    static constexpr size_t queue_whole_from = 64u << 10;
 
     virtual ~server_conn() = default;
 };

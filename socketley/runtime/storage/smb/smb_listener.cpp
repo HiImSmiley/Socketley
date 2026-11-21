@@ -99,13 +99,10 @@ size_t listener::sessions() const
 namespace
 {
 
-// An answer with nothing queued before it becomes the queue, and is otherwise queued after what is.
+// An answer after what is queued before it, a large one (a READ's) moved rather than copied behind a send in flight.
 void send_out(http::server_conn& c, std::string frame)
 {
-    if (c.out.empty())
-        c.out = std::move(frame);
-    else
-        c.out += frame;
+    c.queue_out(std::move(frame));
 }
 
 }   // namespace
