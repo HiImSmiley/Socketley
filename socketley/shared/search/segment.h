@@ -90,6 +90,9 @@ struct segment
 
     // Primary key -> local number, made by index_keys() once the segment is whole; not written to disk.
     std::unordered_map<std::string, uint32_t> key_local;
+    // Per word, the code points it shares with the word before it (at most 255), and per 64 words the least of
+    // those: what a walk of the words needs to skip every word under a start in a few byte reads.  Made with key_local.
+    std::vector<uint8_t> word_lcp, lcp_block_min;
     void index_keys();
 
     size_t size() const { return ordinals.size(); }

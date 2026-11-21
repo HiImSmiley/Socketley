@@ -1,9 +1,14 @@
 #include "search.h"
 
 #include <algorithm>
+#include <array>
+#include <numeric>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <functional>
 #include <limits>
 #include <map>
@@ -189,6 +194,12 @@ public:
     word_docs(const view& v, const field_rules& f, bool typo_off_numbers)
         : m_v(v), m_f(f), m_typo_off_numbers(typo_off_numbers)
     {
+        m_all_plain = v.fields && v.fields->size() <= f.searchable.size();
+        for (size_t fid = 0; fid < f.searchable.size(); ++fid)
+        {
+            m_all_plain = m_all_plain && f.searchable[fid];
+            m_any_typo_off = m_any_typo_off || (fid < f.typo_off.size() && f.typo_off[fid]);
+        }
     }
 
     const bitmap& docs(const std::string& w, bool normal_only)
@@ -200,12 +211,23 @@ public:
         if (normal_only && m_typo_off_numbers && numeric_word(w))
             return slot.first;
         std::vector<ordinal> hit;
+        // Every field searchable and none out of typos' reach: a word's entries are its documents, in order.
+        const bool plain = m_all_plain && !(normal_only && m_any_typo_off);
         for (size_t i = 0; i < m_v.segs.size(); ++i)
         {
             const segment& s = *m_v.segs[i];
-            const size_t at = s.first_word_at_or_after(w);
-            if (at >= s.words.size() || s.words[at] != w)
+            const int64_t found = word_at(w)[i];
+            if (found < 0)
                 continue;
+            const size_t at = static_cast<size_t>(found);
+            if (plain)
+            {
+                const bitmap& gone = *m_v.deleted[i];
+                for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+                    if (gone.empty() || !gone.contains(s.post_doc[e]))
+                        hit.push_back(s.post_doc[e]);
+                continue;
+            }
             for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
             {
                 bool ok = false;
@@ -218,9 +240,164 @@ public:
                     hit.push_back(s.post_doc[e]);
             }
         }
-        std::sort(hit.begin(), hit.end());
+        if (m_v.segs.size() > 1)
+        {
+            std::sort(hit.begin(), hit.end());
+            hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
+        }
         slot.first = bitmap::from_sorted(hit);
         return slot.first;
+    }
+
+    // Per segment, the words that start with `prefix` and are not it: [first, end) in its dictionary.
+    std::vector<std::pair<size_t, size_t>> prefix_range(const std::string& prefix) const
+    {
+        std::vector<std::pair<size_t, size_t>> out(m_v.segs.size());
+        const std::string past = prefix + '\xff';   // no UTF-8 byte is 0xff, so every word of the prefix is below it
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            size_t lo = s.first_word_at_or_after(prefix);
+            if (lo < s.words.size() && s.words[lo] == prefix)
+                ++lo;
+            out[i] = {lo, std::max(lo, s.first_word_at_or_after(past))};
+        }
+        return out;
+    }
+    // How many distinct words start with `prefix` and are not it, counted no further than `enough`.
+    size_t range_count(const std::string& prefix, size_t enough) const
+    {
+        const auto ranges = prefix_range(prefix);
+        size_t most = 0, sum = 0;
+        for (const auto& [lo, hi] : ranges)
+        {
+            most = std::max(most, hi - lo);
+            sum += hi - lo;
+        }
+        if (ranges.size() <= 1 || most >= enough || sum < enough)
+            return ranges.size() <= 1 ? sum : (most >= enough ? most : sum);
+        std::set<std::string_view> seen;
+        for (size_t i = 0; i < ranges.size() && seen.size() < enough; ++i)
+            for (size_t k = ranges[i].first; k < ranges[i].second && seen.size() < enough; ++k)
+                seen.insert(m_v.segs[i]->words[k]);
+        return seen.size();
+    }
+    // The documents of every word of a prefix range (not the prefix itself), as fn(ordinal), at typo cost 0.
+    template <typename F>
+    void each_range_doc(const std::string& prefix, F&& fn)
+    {
+        const auto ranges = prefix_range(prefix);
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const bitmap& gone = *m_v.deleted[i];
+            for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
+                for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+                {
+                    bool ok = m_all_plain;
+                    for (uint32_t p = s.post_pos[e]; !ok && p < s.post_pos[e + 1]; ++p)
+                    {
+                        const uint16_t fid = pos_fid(s.positions[p]);
+                        ok = fid < m_f.searchable.size() && m_f.searchable[fid];
+                    }
+                    if (ok && (gone.empty() || !gone.contains(s.post_doc[e])))
+                        fn(s.post_doc[e]);
+                }
+        }
+    }
+    // Every position of every word of a prefix range in each live document, as fn(ordinal, position).
+    template <typename F>
+    void each_range_position(const std::string& prefix, F&& fn)
+    {
+        const auto ranges = prefix_range(prefix);
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const bitmap& gone = *m_v.deleted[i];
+            for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
+                for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+                {
+                    const ordinal o = s.post_doc[e];
+                    if (!gone.empty() && gone.contains(o))
+                        continue;
+                    for (uint32_t p = s.post_pos[e]; p < s.post_pos[e + 1]; ++p)
+                    {
+                        const uint16_t fid = pos_fid(s.positions[p]);
+                        if (fid < m_f.searchable.size() && m_f.searchable[fid])
+                            fn(o, s.positions[p]);
+                    }
+                }
+        }
+    }
+
+    // Every (document, place) of `w` through the fields a search reads, sorted; made once a search.
+    const std::vector<std::pair<ordinal, uint32_t>>& pairs(const std::string& w)
+    {
+        auto [it, made] = m_pairs.try_emplace(w);
+        if (made)
+        {
+            auto& v = it->second;
+            each_position(w, [&v](ordinal o, uint32_t pos) { v.emplace_back(o, pos); });
+            if (m_v.segs.size() > 1)
+                std::sort(v.begin(), v.end());
+        }
+        return it->second;
+    }
+
+    // The documents of `w` as docs() finds them, as fn(ordinal), unordered across segments and not kept.
+    template <typename F>
+    void each_doc(const std::string& w, bool normal_only, F&& fn)
+    {
+        if (const auto it = (normal_only ? m_normal : m_all).find(w); it != (normal_only ? m_normal : m_all).end() &&
+                                                                       it->second.second)
+        {
+            it->second.first.each([&fn](uint32_t o) {
+                fn(o);
+                return true;
+            });
+            return;
+        }
+        if (normal_only && m_typo_off_numbers && numeric_word(w))
+            return;
+        const bool plain = m_all_plain && !(normal_only && m_any_typo_off);
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const int64_t found = word_at(w)[i];
+            if (found < 0)
+                continue;
+            const size_t at = static_cast<size_t>(found);
+            const bitmap& gone = *m_v.deleted[i];
+            for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+            {
+                bool ok = plain;
+                for (uint32_t p = s.post_pos[e]; !ok && p < s.post_pos[e + 1]; ++p)
+                {
+                    const uint16_t fid = pos_fid(s.positions[p]);
+                    ok = fid < m_f.searchable.size() && m_f.searchable[fid] && !(normal_only && m_f.typo_off[fid]);
+                }
+                if (ok && (gone.empty() || !gone.contains(s.post_doc[e])))
+                    fn(s.post_doc[e]);
+            }
+        }
+    }
+
+    // A word's place in each segment's dictionary, -1 where it is not, looked up once a search.
+    const std::vector<int64_t>& word_at(const std::string& w)
+    {
+        auto [it, made] = m_word_at.try_emplace(w);
+        if (made)
+        {
+            it->second.resize(m_v.segs.size(), -1);
+            for (size_t i = 0; i < m_v.segs.size(); ++i)
+            {
+                const segment& seg = *m_v.segs[i];
+                const size_t at = seg.first_word_at_or_after(w);
+                if (at < seg.words.size() && seg.words[at] == w)
+                    it->second[i] = static_cast<int64_t>(at);
+            }
+        }
+        return it->second;
     }
 
     // A word's positions in a document, through the fields a search reads.
@@ -230,9 +407,10 @@ public:
         if (!m_v.locate(o, s, l))
             return;
         const segment& seg = *m_v.segs[s];
-        const size_t at = seg.first_word_at_or_after(w);
-        if (at >= seg.words.size() || seg.words[at] != w)
+        const int64_t found = word_at(w)[s];
+        if (found < 0)
             return;
+        const size_t at = static_cast<size_t>(found);
         const auto b = seg.post_doc.begin() + seg.word_post[at], e = seg.post_doc.begin() + seg.word_post[at + 1];
         const auto it = std::lower_bound(b, e, o);
         if (it == e || *it != o)
@@ -243,6 +421,31 @@ public:
             const uint16_t fid = pos_fid(seg.positions[p]);
             if (fid < m_f.searchable.size() && m_f.searchable[fid])
                 out.push_back(seg.positions[p]);
+        }
+    }
+
+    // Every position of `w` in each live document, through the fields a search reads, as fn(ordinal, position).
+    template <typename F>
+    void each_position(const std::string& w, F&& fn)
+    {
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const size_t at = s.first_word_at_or_after(w);
+            if (at >= s.words.size() || s.words[at] != w)
+                continue;
+            for (uint32_t e = s.word_post[at]; e < s.word_post[at + 1]; ++e)
+            {
+                const ordinal o = s.post_doc[e];
+                if (m_v.deleted[i]->contains(o))
+                    continue;
+                for (uint32_t p = s.post_pos[e]; p < s.post_pos[e + 1]; ++p)
+                {
+                    const uint16_t fid = pos_fid(s.positions[p]);
+                    if (fid < m_f.searchable.size() && m_f.searchable[fid])
+                        fn(o, s.positions[p]);
+                }
+            }
         }
     }
 
@@ -269,29 +472,22 @@ public:
                 return;
         }
     }
-    // The first word at or after `from` in any segment, or none.
-    std::optional<std::string> seek(const std::string& from)
-    {
-        std::optional<std::string> best;
-        for (const auto& s : m_v.segs)
-        {
-            const size_t at = s->first_word_at_or_after(from);
-            if (at < s->words.size() && (!best || s->words[at] < *best))
-                best = s->words[at];
-        }
-        return best;
-    }
+
+    const view& view_of() const { return m_v; }
 
 private:
     const view& m_v;
     const field_rules& m_f;
     bool m_typo_off_numbers;
     std::unordered_map<std::string, std::pair<bitmap, bool>> m_all, m_normal;
+    std::unordered_map<std::string, std::vector<int64_t>> m_word_at;
+    bool m_all_plain{false}, m_any_typo_off{false};
+    std::unordered_map<std::string, std::vector<std::pair<ordinal, uint32_t>>> m_pairs;
 };
 
-std::vector<uint32_t> cps_of(std::string_view s)
+void cps_into(std::string_view s, std::vector<uint32_t>& out)
 {
-    std::vector<uint32_t> out;
+    out.clear();
     for (size_t i = 0; i < s.size();)
     {
         const auto b = static_cast<unsigned char>(s[i]);
@@ -302,96 +498,158 @@ std::vector<uint32_t> cps_of(std::string_view s)
         out.push_back(cp);
         i += n;
     }
+}
+
+std::vector<uint32_t> cps_of(std::string_view s)
+{
+    std::vector<uint32_t> out;
+    cps_into(s, out);
     return out;
+}
+
+// The first code point of `s`, 0 for none.
+uint32_t first_cp(std::string_view s)
+{
+    if (s.empty())
+        return 0;
+    const auto b = static_cast<unsigned char>(s[0]);
+    const size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
+    uint32_t cp = n == 1 ? b : n == 2 ? (b & 0x1fu) : n == 3 ? (b & 0x0fu) : (b & 0x07u);
+    for (size_t k = 1; k < n && k < s.size(); ++k)
+        cp = (cp << 6) | (static_cast<unsigned char>(s[k]) & 0x3fu);
+    return cp;
 }
 
 // Words within `max` edits of `q` (a transposition one edit), or of a start of them where `prefix`, in byte order:
 // fn(word, distance) returning false to stop. A walk of the sorted words reusing the rows of the start it shares
 // with the word before, skipping every word below a start that cannot come within `max`.
-template <typename F>
-void typo_walk(word_docs& words, const std::string& q, uint32_t max, bool prefix, F&& fn)
+// The words of one segment within `max` edits of the query code points `a` (of a start of them where `prefix`), in
+// byte order, as (word, distance).  A word whose first code point is not the query's spends a typo on it, as
+// Meilisearch counts, so only those within `max - 1` are walked into at all.  Each word reuses the rows of the code points it shares with the word walked before
+// it; a start that cannot come within `max` skips every word under it through the segment's common-prefix bytes.
+void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
+                       std::vector<std::pair<const std::string*, uint32_t>>& out)
 {
-    const std::vector<uint32_t> a = cps_of(q);
-    const size_t n = a.size();
-    std::vector<std::vector<uint32_t>> rows;   // rows[d] for the candidate's first d code points
-    std::vector<uint32_t> cand;
-    rows.push_back(std::vector<uint32_t>(n + 1));
+    const size_t n = a.size(), stride = n + 1, count = seg.words.size();
+    if (seg.word_lcp.size() != count)
+        return;
+    // rows[d * stride + j]: the distance of the candidate's first d code points to the query's first j.
+    std::vector<uint32_t> rows(stride), best(1);
     for (size_t j = 0; j <= n; ++j)
-        rows[0][j] = static_cast<uint32_t>(j);
-    std::string from;
-    while (true)
+        rows[j] = static_cast<uint32_t>(j);
+    best[0] = rows[n];
+    // The word's code points and where each starts, decoded only as far as the walk goes into it; the shared
+    // start is the word before's.
+    std::vector<uint32_t> c;
+    std::vector<size_t> offs(1, 0);
+    size_t valid = 0;   // code points of the word walked before whose rows are still in `rows`
+    size_t i = 0;
+    while (i < count)
     {
-        const auto next = words.seek(from);
-        if (!next)
-            return;
-        const std::string w = *next;
-        const std::vector<uint32_t> c = cps_of(w);
-        size_t common = 0;
-        while (common < c.size() && common < cand.size() && c[common] == cand[common])
-            ++common;
-        cand = c;
-        rows.resize(common + 1);
-        bool pruned = false;
-        uint32_t best_prefix = rows[common][n];
-        for (size_t d = common + 1; d <= c.size(); ++d)
+        const std::string& w = seg.words[i];
+        const size_t common = std::min<size_t>(seg.word_lcp[i], valid);
+        c.resize(common);
+        offs.resize(common + 1);
+        const auto decode_next = [&]() {
+            const size_t at = offs.back();
+            if (at >= w.size())
+                return false;
+            const auto b0 = static_cast<unsigned char>(w[at]);
+            const size_t len = b0 < 0x80 ? 1 : (b0 >> 5) == 6 ? 2 : (b0 >> 4) == 14 ? 3 : (b0 >> 3) == 30 ? 4 : 1;
+            uint32_t cp = len == 1 ? b0 : len == 2 ? (b0 & 0x1fu) : len == 3 ? (b0 & 0x0fu) : (b0 & 0x07u);
+            for (size_t k = 1; k < len && at + k < w.size(); ++k)
+                cp = (cp << 6) | (static_cast<unsigned char>(w[at + k]) & 0x3fu);
+            c.push_back(cp);
+            offs.push_back(at + len);
+            return true;
+        };
+        rows.resize((common + 1) * stride);
+        best.resize(common + 1);
+        size_t pruned = 0;
+        // The reach under this word's first code point, known once it is decoded; -1 for none.
+        int64_t limit = static_cast<int64_t>(max);
+        if (!c.empty() && n > 0 && c[0] != a[0])
+            limit = static_cast<int64_t>(max) - 1;
+        for (size_t d = common + 1; decode_next(); ++d)
         {
-            std::vector<uint32_t> row(n + 1);
+            if (d == 1 && n > 0 && c[0] != a[0])
+                limit = static_cast<int64_t>(max) - 1;
+            else if (d == 1)
+                limit = static_cast<int64_t>(max);
+            rows.resize((d + 1) * stride);
+            uint32_t* row = &rows[d * stride];
+            const uint32_t* up = &rows[(d - 1) * stride];
             row[0] = static_cast<uint32_t>(d);
             uint32_t least = row[0];
             for (size_t j = 1; j <= n; ++j)
             {
-                const uint32_t sub = rows[d - 1][j - 1] + (c[d - 1] == a[j - 1] ? 0 : 1);
-                uint32_t v = std::min({rows[d - 1][j] + 1, row[j - 1] + 1, sub});
+                const uint32_t sub = up[j - 1] + (c[d - 1] == a[j - 1] ? 0 : 1);
+                uint32_t v = std::min({up[j] + 1, row[j - 1] + 1, sub});
                 if (d >= 2 && j >= 2 && c[d - 1] == a[j - 2] && c[d - 2] == a[j - 1])
-                    v = std::min(v, rows[d - 2][j - 2] + 1);
+                    v = std::min(v, rows[(d - 2) * stride + j - 2] + 1);
                 row[j] = v;
                 least = std::min(least, v);
             }
-            rows.push_back(std::move(row));
-            best_prefix = std::min(best_prefix, rows[d][n]);
-            if (least > max)
+            best.push_back(std::min(best[d - 1], row[n]));
+            if (static_cast<int64_t>(least) > limit)
             {
-                // No word starting with these code points can come within reach: skip past all of them.
-                std::string start;
-                for (size_t k = 0; k < d; ++k)
-                {
-                    const uint32_t cp = c[k];
-                    if (cp < 0x80)
-                        start += static_cast<char>(cp);
-                    else if (cp < 0x800)
-                    {
-                        start += static_cast<char>(0xc0 | (cp >> 6));
-                        start += static_cast<char>(0x80 | (cp & 0x3f));
-                    }
-                    else if (cp < 0x10000)
-                    {
-                        start += static_cast<char>(0xe0 | (cp >> 12));
-                        start += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-                        start += static_cast<char>(0x80 | (cp & 0x3f));
-                    }
-                    else
-                    {
-                        start += static_cast<char>(0xf0 | (cp >> 18));
-                        start += static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
-                        start += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-                        start += static_cast<char>(0x80 | (cp & 0x3f));
-                    }
-                }
-                start += '\xff';
-                from = start;
-                rows.resize(d);
-                cand.resize(d - 1);
-                pruned = true;
+                pruned = d;
                 break;
             }
         }
         if (pruned)
+        {
+            // No word starting with these d code points comes closer than now, since a row's least never falls as
+            // the word goes on: on to the first that parts from them sooner, past whole blocks of 64 that all share
+            // them.  As prefixes, every one of them is as near as the nearest start already was.
+            const size_t d = pruned;
+            const bool under = prefix && static_cast<int64_t>(best[d]) <= limit;
+            if (under)
+                out.emplace_back(&w, best[d]);
+            size_t j = i + 1;
+            while (j < count)
+            {
+                if (!under && (j & 63) == 0 && j + 64 <= count && seg.lcp_block_min[j >> 6] >= d)
+                {
+                    j += 64;
+                    continue;
+                }
+                if (seg.word_lcp[j] < d)
+                    break;
+                if (under)
+                    out.emplace_back(&seg.words[j], best[d]);
+                ++j;
+            }
+            valid = d - 1;
+            rows.resize(d * stride);
+            best.resize(d);
+            i = j;
             continue;
-        const uint32_t dist = prefix ? best_prefix : rows[c.size()][n];
-        if (dist <= max && !fn(w, dist))
+        }
+        valid = c.size();
+        const uint32_t dist = prefix ? best[c.size()] : rows[c.size() * stride + n];
+        if (static_cast<int64_t>(dist) <= limit)
+            out.emplace_back(&w, dist);
+        ++i;
+    }
+}
+
+// Words within `max` edits of `q` (a transposition one edit), or of a start of them where `prefix`, in byte order
+// over every segment, each once: fn(word, distance) returning false to stop.
+template <typename F>
+void typo_walk(word_docs& words, const std::string& q, uint32_t max, bool prefix, F&& fn)
+{
+    const std::vector<uint32_t> a = cps_of(q);
+    std::vector<std::pair<const std::string*, uint32_t>> found;
+    for (const auto& seg : words.view_of().segs)
+        typo_walk_segment(*seg, a, max, prefix, found);
+    std::sort(found.begin(), found.end(), [](const auto& x, const auto& y) { return *x.first < *y.first; });
+    for (size_t k = 0; k < found.size(); ++k)
+    {
+        if (k > 0 && *found[k].first == *found[k - 1].first)
+            continue;
+        if (!fn(*found[k].first, found[k].second))
             return;
-        from = w;
-        from += '\0';
     }
 }
 
@@ -402,6 +660,7 @@ struct deriv
     uint8_t typos{0};
     bool exact{false};                // the word as typed
     bool prefix_of{false};            // a word the typed prefix starts
+    bool range{false};                // every word the typed prefix (words[0]) starts but itself, as one
     bool normal_only{false};          // reached by typos: not in the fields typos stay out of
     std::string typed;                // what the prefix was, for highlighting
 };
@@ -414,17 +673,66 @@ struct node
     uint8_t max_typo{0};
     bool phrase{false};
     std::vector<deriv> derivs;
+    // A term of many words (a short prefix): its documents, positions and per-document ranks are gathered word by
+    // word in one pass, never looked up word by word per document.
+    bool heavy() const { return derivs.size() >= 16 || std::any_of(derivs.begin(), derivs.end(), [](const deriv& d) { return d.range; }); }
+    // Ranked in bulk: heavy, or in so many documents that a pass over its entries costs less than a search for each.
+    bool bulk() const { return heavy() || any.size() >= 2048; }
     bitmap level[3];                 // documents at typo cost 0, 1, 2 (before base)
     bitmap any;
 };
 
 // ---- per-document matching ----
 
+// A document's way through the query: node index and typo level per step, inline, since a query has at most ten
+// terms and a phrase after them.
+struct match_path
+{
+    using step = std::pair<uint32_t, uint8_t>;
+    std::array<step, 16> at{};
+    uint8_t n{0};
+    void push_back(step s)
+    {
+        if (n < at.size())
+            at[n++] = s;
+    }
+    size_t size() const { return n; }
+    const step& operator[](size_t i) const { return at[i]; }
+    const step* begin() const { return at.data(); }
+    const step* end() const { return at.data() + n; }
+    void reverse() { std::reverse(at.begin(), at.begin() + n); }
+};
+
 struct doc_match
 {
     int words_bucket{-1};
     uint32_t typo{0};
-    std::vector<std::pair<uint32_t, uint8_t>> path;   // node index and typo level
+    match_path path;
+};
+
+// An array over the ordinals of a view, zeroed by the allocator only where it is touched.
+struct ordinal_slots
+{
+    struct freer
+    {
+        void operator()(uint32_t* p) const { std::free(p); }
+    };
+    std::unique_ptr<uint32_t, freer> p;
+    size_t n{0};
+    void make(size_t count)
+    {
+        n = count;
+        p.reset(static_cast<uint32_t*>(std::calloc(count ? count : 1, sizeof(uint32_t))));
+    }
+    uint32_t& operator[](ordinal o) { return p.get()[o]; }
+};
+
+// For a term of many words (a short prefix), per document the least field weight and the least distance from the
+// query word's place of any of its words, made in one pass over each word's entries instead of a search per document.
+// Stored plus one, zero for a document none of its words is in; a distance's cost only grows with it.
+struct term_reach
+{
+    ordinal_slots weight, distance;
 };
 
 uint32_t prox_cost(uint32_t pl, uint32_t pr)
@@ -514,6 +822,29 @@ double global_score(const std::vector<score_part>& parts)
 
 // ---- the search ----
 
+// A ranking rule as the per-document code tells it apart, decided once a search and not by name for each document.
+enum class rule_kind : uint8_t
+{
+    words,
+    typo,
+    proximity,
+    attribute_rank,
+    word_position,
+    exactness,
+    other,
+};
+
+rule_kind kind_of(const std::string& rule)
+{
+    return rule == "words"           ? rule_kind::words
+           : rule == "typo"          ? rule_kind::typo
+           : rule == "proximity"     ? rule_kind::proximity
+           : rule == "attributeRank" ? rule_kind::attribute_rank
+           : rule == "wordPosition"  ? rule_kind::word_position
+           : rule == "exactness"     ? rule_kind::exactness
+                                     : rule_kind::other;
+}
+
 class searcher
 {
 public:
@@ -537,7 +868,10 @@ private:
         return 99;
     }
     void positions_of(const node& n, uint8_t level, ordinal o, bool last_word, std::vector<uint32_t>& out);
-    score_part rank_of(const std::string& rule, ordinal o);
+    // A document's rank under one rule; its key and details only where `detail`, for the head of a bucket.
+    score_part rank_of(const std::string& rule, rule_kind kind, ordinal o, bool detail);
+    // Whether a rule ranks every document of this query alike.
+    bool constant_rule(rule_kind kind) const;
     void bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<score_part>& stack);
     void emit(std::vector<ordinal>& docs, std::vector<score_part>& stack);
     std::string render(ordinal o, const std::vector<score_part>& parts);
@@ -557,7 +891,18 @@ private:
     std::vector<uint32_t> m_bucket_words;          // per words bucket, how many query words it matches
     uint32_t m_total_words{0};
     std::vector<std::string> m_rules;
-    std::unordered_map<ordinal, doc_match> m_match;
+    // Each document's match, made once: its place in m_match_pool plus one, by ordinal.
+    ordinal_slots m_match_slot;
+    std::deque<doc_match> m_match_pool;
+    // Per node and typo level of a term of many words, what attributeRank and wordPosition read of each document.
+    std::unordered_map<uint64_t, term_reach> m_reach;
+    const term_reach* reach_of(size_t node_index, uint8_t level);
+    std::vector<uint32_t> m_ps;   // positions, reused by the rules
+    // Per words bucket, the most typos a way through its terms could have; -1 until asked.
+    std::vector<int64_t> m_typo_most;
+    // A term of many words (a short prefix): its positions in every document, sorted, built once word by word, so a
+    // document's are one search away and not a dictionary search for each word.  Keyed by node, typo level and side.
+    std::unordered_map<uint64_t, std::vector<std::pair<ordinal, uint32_t>>> m_pos_tables;
     std::vector<std::pair<ordinal, std::vector<score_part>>> m_out;
     size_t m_need{0};
     size_t m_seen{0};
@@ -607,54 +952,89 @@ void searcher::build_nodes()
         n.derivs.push_back(std::move(d));
     };
     // The documents of a phrase: every word, each right after the one before in one field.
+    // The documents of a phrase: every word, each right after the one before in one field.  Joined word by word:
+    // each word's (document, place) pairs from one pass over its entries, the later words' moved back by how far
+    // they stand from the first, and the sorted lists intersected.
     const auto phrase_docs = [&](const std::vector<std::string>& ws) {
-        bitmap acc;
-        bool first = true;
-        for (const auto& w : ws)
-            if (!w.empty())
+        size_t k0 = 0;
+        while (k0 < ws.size() && ws[k0].empty())
+            ++k0;
+        if (k0 == ws.size())
+            return bitmap();
+        std::vector<std::pair<ordinal, uint32_t>> cur = m_words.pairs(ws[k0]), next;
+        for (size_t k = k0 + 1; k < ws.size() && !cur.empty(); ++k)
+        {
+            if (ws[k].empty())
+                continue;
+            const uint32_t back = static_cast<uint32_t>(k - k0);
+            const auto& theirs = m_words.pairs(ws[k]);
+            next.clear();
+            size_t a = 0, b = 0;
+            while (a < cur.size() && b < theirs.size())
             {
-                acc = first ? m_words.docs(w, false) : acc & m_words.docs(w, false);
-                first = false;
+                const ordinal bd = theirs[b].first;
+                if (pos_at(theirs[b].second) < back)
+                {
+                    ++b;
+                    continue;
+                }
+                const std::pair<ordinal, uint32_t> moved{bd, theirs[b].second - back};
+                if (cur[a] < moved)
+                    ++a;
+                else if (moved < cur[a])
+                    ++b;
+                else
+                {
+                    next.push_back(cur[a]);
+                    ++a;
+                    ++b;
+                }
             }
+            cur.swap(next);
+        }
         std::vector<ordinal> keep;
-        std::vector<uint32_t> p0, pk;
-        acc.each([&](uint32_t o) {
-            p0.clear();
-            size_t k0 = 0;
-            while (k0 < ws.size() && ws[k0].empty())
-                ++k0;
-            m_words.positions(ws[k0], o, p0);
-            bool found = false;
-            for (const uint32_t start : p0)
-            {
-                bool all = true;
-                for (size_t k = k0 + 1; k < ws.size() && all; ++k)
-                {
-                    if (ws[k].empty())
-                        continue;
-                    pk.clear();
-                    m_words.positions(ws[k], o, pk);
-                    const uint32_t want = start + static_cast<uint32_t>(k - k0);
-                    all = std::find(pk.begin(), pk.end(), want) != pk.end();
-                }
-                if (all)
-                {
-                    found = true;
-                    break;
-                }
-            }
-            if (found)
+        for (const auto& [o, pos] : cur)
+            if (keep.empty() || keep.back() != o)
                 keep.push_back(o);
-            return true;
-        });
         return bitmap::from_sorted(keep);
     };
     const auto fill = [&](node& n) {
-        for (const deriv& d : n.derivs)
+        // A term of many words gathers each level's documents in a bit per ordinal, not a union per word.
+        if (n.heavy())
         {
-            const bitmap b = d.words.size() > 1 ? phrase_docs(d.words) : m_words.docs(d.words[0], d.normal_only);
-            n.level[std::min<uint8_t>(d.typos, 2)] |= b;
+            const size_t count = m_v.live.empty() ? 1 : static_cast<size_t>(m_v.live.max()) + 1;
+            std::vector<uint64_t> bits[3];
+            for (const deriv& d : n.derivs)
+            {
+                auto& b = bits[std::min<uint8_t>(d.typos, 2)];
+                if (b.empty())
+                    b.assign((count + 63) / 64, 0);
+                if (d.range)
+                    m_words.each_range_doc(d.words[0], [&b](ordinal o) { b[o >> 6] |= uint64_t{1} << (o & 63); });
+                else if (d.words.size() > 1)
+                    phrase_docs(d.words).each([&b](uint32_t o) {
+                        b[o >> 6] |= uint64_t{1} << (o & 63);
+                        return true;
+                    });
+                else
+                    m_words.each_doc(d.words[0], d.normal_only, [&b](ordinal o) { b[o >> 6] |= uint64_t{1} << (o & 63); });
+            }
+            std::vector<ordinal> list;
+            for (int l = 0; l < 3; ++l)
+            {
+                list.clear();
+                for (size_t k = 0; k < bits[l].size(); ++k)
+                    for (uint64_t x = bits[l][k]; x; x &= x - 1)
+                        list.push_back(static_cast<ordinal>(k * 64 + static_cast<size_t>(__builtin_ctzll(x))));
+                n.level[l] = bitmap::from_sorted(list);
+            }
         }
+        else
+            for (const deriv& d : n.derivs)
+            {
+                const bitmap b = d.words.size() > 1 ? phrase_docs(d.words) : m_words.docs(d.words[0], d.normal_only);
+                n.level[std::min<uint8_t>(d.typos, 2)] |= b;
+            }
         n.level[1] -= n.level[0];
         n.level[2] -= n.level[0] | n.level[1];
         n.any = n.level[0] | n.level[1] | n.level[2];
@@ -664,28 +1044,39 @@ void searcher::build_nodes()
         add_word(n, w, 0, true, false, false, w);
         if (prefix)
         {
-            std::vector<std::string> done;
-            m_words.each_word_from(w, [&](const std::string& c) {
-                if (c.compare(0, w.size(), w) != 0)
-                    return false;
-                if (c != w)
-                    done.push_back(c);
-                return true;
-            });
-            const bool all = w.size() <= 4 && done.size() >= 100;
-            if (!all && done.size() > 1000)
-                done.resize(1000);
-            for (const auto& c : done)
-                add_word(n, c, 0, false, true, false, w);
+            // A short start with many words stands for all of them as one range of the dictionary, as Meilisearch's
+            // prefix database does; another is its first thousand words, each its own.
+            if (w.size() <= 4 && m_words.range_count(w, 100) >= 100)
+            {
+                deriv d;
+                d.words = {w};
+                d.prefix_of = true;
+                d.range = true;
+                d.typed = w;
+                n.derivs.push_back(std::move(d));
+            }
+            else
+            {
+                std::vector<std::string> done;
+                m_words.each_word_from(w, [&](const std::string& c) {
+                    if (c.compare(0, w.size(), w) != 0)
+                        return false;
+                    if (c != w)
+                        done.push_back(c);
+                    return done.size() < 1000;
+                });
+                for (const auto& c : done)
+                    add_word(n, c, 0, false, true, false, w);
+            }
         }
         if (max_typo > 0)
         {
-            const uint32_t first = cps_of(w)[0];
+            const uint32_t first = first_cp(w);
             size_t ones = 0, twos = 0;
             typo_walk(m_words, w, max_typo, prefix, [&](const std::string& c, uint32_t d) {
                 if (d == 0)
                     return true;
-                const bool same_first = cps_of(c)[0] == first;
+                const bool same_first = first_cp(c) == first;
                 if (max_typo == 1)
                 {
                     if (same_first && d == 1 && ones < 150)
@@ -819,14 +1210,14 @@ void searcher::build_nodes()
                 });
             if (mt > 0)
             {
-                const uint32_t first = cps_of(joined)[0];
+                const uint32_t first = first_cp(joined);
                 typo_walk(m_words, joined, mt, prefix, [&](const std::string& c, uint32_t dist) {
                     if (dist == 0)
                         return true;
                     deriv t;
                     t.words = {c};
                     t.normal_only = true;
-                    t.typos = static_cast<uint8_t>(cps_of(c)[0] == first ? dist : 2);
+                    t.typos = static_cast<uint8_t>(first_cp(c) == first ? dist : 2);
                     if (t.typos <= mt)
                         n.derivs.push_back(t);
                     return n.derivs.size() < 200;
@@ -876,10 +1267,14 @@ bitmap searcher::match_set(const std::vector<bool>& active)
 
 doc_match& searcher::match_of(ordinal o)
 {
-    auto [it, made] = m_match.try_emplace(o);
-    doc_match& m = it->second;
-    if (!made)
-        return m;
+    if (!m_match_slot.p)
+        m_match_slot.make(m_v.live.empty() ? 1 : static_cast<size_t>(m_v.live.max()) + 1);
+    uint32_t& slot = m_match_slot[o];
+    if (slot)
+        return m_match_pool[slot - 1];
+    m_match_pool.emplace_back();
+    slot = static_cast<uint32_t>(m_match_pool.size());
+    doc_match& m = m_match_pool.back();
     for (size_t b = 0; b < m_bucket_docs.size(); ++b)
         if (m_bucket_docs[b].contains(o))
         {
@@ -943,47 +1338,112 @@ doc_match& searcher::match_of(ordinal o)
         m.path.push_back({static_cast<uint32_t>(k), l});
         at = m_nodes[static_cast<size_t>(k)].first;
     }
-    std::reverse(m.path.begin(), m.path.end());
+    m.path.reverse();
     return m;
+}
+
+const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
+{
+    const node& nd = m_nodes[node_index];
+    if (!nd.bulk())
+        return nullptr;
+    const uint64_t key = (static_cast<uint64_t>(node_index) << 2) | level;
+    auto [it, made] = m_reach.try_emplace(key);
+    term_reach& r = it->second;
+    if (!made)
+        return &r;
+    const size_t count = m_v.live.empty() ? 1 : static_cast<size_t>(m_v.live.max()) + 1;
+    r.weight.make(count);
+    r.distance.make(count);
+    const uint32_t qpos = m_q.terms[nd.first].pos;
+    for (const deriv& d : nd.derivs)
+    {
+        if (std::min<uint8_t>(d.typos, 2) != level)
+            continue;
+        size_t k = 0;
+        while (d.words[k].empty())
+            ++k;
+        const auto take = [&](ordinal doc, uint32_t pos) {
+            const uint32_t w = m_f.weight[pos_fid(pos)] + 1;
+            uint32_t& kept_w = r.weight[doc];
+            if (!kept_w || w < kept_w)
+                kept_w = w;
+            const uint32_t b = bucketed(pos_at(pos));
+            const uint32_t dist = (b > qpos ? b - qpos : qpos - b) + 1;
+            uint32_t& kept_d = r.distance[doc];
+            if (!kept_d || dist < kept_d)
+                kept_d = dist;
+        };
+        if (d.range)
+            m_words.each_range_position(d.words[0], take);
+        else
+            m_words.each_position(d.words[k], take);
+    }
+    return &r;
 }
 
 void searcher::positions_of(const node& n, uint8_t level, ordinal o, bool last_word, std::vector<uint32_t>& out)
 {
-    for (const deriv& d : n.derivs)
+    // A phrase or split stands where its first or its last word does.
+    const auto word_of = [last_word](const deriv& d) -> const std::string& {
+        size_t k = last_word ? d.words.size() - 1 : 0;
+        while (d.words[k].empty())
+            k = last_word ? k - 1 : k + 1;
+        return d.words[k];
+    };
+    if (n.bulk())
     {
-        if (std::min<uint8_t>(d.typos, 2) != level)
-            continue;
-        if (d.words.size() == 1)
-            m_words.positions(d.words[0], o, out);
-        else
+        const uint64_t key = (static_cast<uint64_t>(&n - m_nodes.data()) << 3) | (uint64_t{level} << 1) | (last_word ? 1u : 0u);
+        auto [it, made] = m_pos_tables.try_emplace(key);
+        auto& t = it->second;
+        if (made)
         {
-            // A phrase or split: where its first or its last word stands.
-            size_t k = last_word ? d.words.size() - 1 : 0;
-            while (d.words[k].empty())
-                k = last_word ? k - 1 : k + 1;
-            m_words.positions(d.words[k], o, out);
+            for (const deriv& d : n.derivs)
+                if (std::min<uint8_t>(d.typos, 2) != level)
+                    continue;
+                else if (d.range)
+                    m_words.each_range_position(d.words[0], [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
+                else
+                    m_words.each_position(word_of(d), [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
+            std::sort(t.begin(), t.end());
         }
+        for (auto at = std::lower_bound(t.begin(), t.end(), std::pair<ordinal, uint32_t>{o, 0}); at != t.end() && at->first == o;
+             ++at)
+            out.push_back(at->second);
+        std::sort(out.begin(), out.end());
+        return;
     }
+    for (const deriv& d : n.derivs)
+        if (std::min<uint8_t>(d.typos, 2) == level)
+            m_words.positions(word_of(d), o, out);
     std::sort(out.begin(), out.end());
 }
 
-score_part searcher::rank_of(const std::string& rule, ordinal o)
+score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o, bool detail)
 {
     score_part p;
-    p.key = rule;
+    if (detail)
+        p.key = rule;
     doc_match& m = match_of(o);
-    const auto& active = m_active.empty() ? std::vector<bool>() : m_active[static_cast<size_t>(std::max(0, m.words_bucket))];
-    if (rule == "words")
+    static const std::vector<bool> none;
+    const std::vector<bool>& active = m_active.empty() ? none : m_active[static_cast<size_t>(std::max(0, m.words_bucket))];
+    if (kind == rule_kind::words)
     {
         const uint32_t got = m_bucket_words.empty() ? 0 : m_bucket_words[static_cast<size_t>(std::max(0, m.words_bucket))];
         p.rank = got;
         p.max_rank = m_total_words;
-        p.json = "\"matchingWords\":" + std::to_string(got) + ",\"maxMatchingWords\":" + std::to_string(m_total_words);
+        if (detail)
+            p.json = "\"matchingWords\":" + std::to_string(got) + ",\"maxMatchingWords\":" + std::to_string(m_total_words);
         return p;
     }
-    if (rule == "typo")
+    if (kind == rule_kind::typo)
     {
-        // The most typos any way through the active terms could have.
+        // The most typos any way through the active terms could have, the same for every document of the bucket.
+        const size_t bucket = static_cast<size_t>(std::max(0, m.words_bucket));
+        if (m_typo_most.size() <= bucket)
+            m_typo_most.resize(bucket + 1, -1);
+        if (m_typo_most[bucket] < 0)
+        {
         const uint32_t n = static_cast<uint32_t>(m_q.terms.size());
         std::vector<int64_t> most(n + 1, -1);
         most[0] = 0;
@@ -1007,14 +1467,17 @@ score_part searcher::rank_of(const std::string& rule, ordinal o)
                     most[nd.last + 1] = std::max(most[nd.last + 1], most[i] + nd.base + nd.max_typo);
             }
         }
-        const uint64_t max_typo = most[n] < 0 ? 0 : static_cast<uint64_t>(most[n]);
+        m_typo_most[bucket] = most[n] < 0 ? 0 : most[n];
+        }
+        const uint64_t max_typo = static_cast<uint64_t>(m_typo_most[bucket]);
         p.max_rank = max_typo + 1;
         p.rank = p.max_rank - std::min<uint64_t>(m.typo, max_typo);
-        p.json = "\"typoCount\":" + std::to_string(std::min<uint64_t>(m.typo, max_typo)) +
+        if (detail)
+            p.json = "\"typoCount\":" + std::to_string(std::min<uint64_t>(m.typo, max_typo)) +
                  ",\"maxTypoCount\":" + std::to_string(max_typo);
         return p;
     }
-    if (rule == "proximity")
+    if (kind == rule_kind::proximity)
     {
         uint64_t cost = 0, pairs = 0;
         std::vector<uint32_t> left, right;
@@ -1051,14 +1514,20 @@ score_part searcher::rank_of(const std::string& rule, ordinal o)
         p.rank = p.max_rank - cost;
         return p;
     }
-    if (rule == "attributeRank")
+    if (kind == rule_kind::attribute_rank)
     {
         uint64_t cost = 0, max = 0;
-        std::vector<uint32_t> ps;
+        std::vector<uint32_t>& ps = m_ps;
         for (const auto& [k, l] : m.path)
         {
             const node& nd = m_nodes[k];
             max += uint64_t{m_f.max_weight} * nd.words;
+            if (const term_reach* r = reach_of(k, l))
+            {
+                const uint32_t w = r->weight.p.get()[o];
+                cost += uint64_t{w ? std::min(w - 1, m_f.max_weight) : m_f.max_weight} * nd.words;
+                continue;
+            }
             ps.clear();
             positions_of(nd, l, o, false, ps);
             uint32_t w = m_f.max_weight;
@@ -1070,14 +1539,28 @@ score_part searcher::rank_of(const std::string& rule, ordinal o)
         p.rank = p.max_rank - std::min(cost, max);
         return p;
     }
-    if (rule == "wordPosition")
+    if (kind == rule_kind::word_position)
     {
         uint64_t cost = 0, max = 0;
-        std::vector<uint32_t> ps;
+        std::vector<uint32_t>& ps = m_ps;
         for (const auto& [k, l] : m.path)
         {
             const node& nd = m_nodes[k];
             max += 10ull * nd.words;
+            if (const term_reach* r = reach_of(k, l))
+            {
+                const uint32_t dist = r->distance.p.get()[o];
+                uint64_t c = 10ull * nd.words;
+                if (dist)
+                {
+                    uint64_t sum = 0;
+                    for (uint32_t i = 0; i < nd.words; ++i)
+                        sum += distance_cost(dist - 1 + i);
+                    c = std::min(c, sum);
+                }
+                cost += c;
+                continue;
+            }
             ps.clear();
             positions_of(nd, l, o, false, ps);
             const uint32_t qpos = m_q.terms[nd.first].pos;
@@ -1097,7 +1580,7 @@ score_part searcher::rank_of(const std::string& rule, ordinal o)
         p.rank = p.max_rank - std::min(cost, max);
         return p;
     }
-    if (rule == "exactness")
+    if (kind == rule_kind::exactness)
     {
         // A field that starts with the query's words, in order and as typed; all of it when its count is theirs.
         std::vector<std::string> exact;
@@ -1159,7 +1642,8 @@ score_part searcher::rank_of(const std::string& rule, ordinal o)
         {
             p.rank = std::strcmp(type, "exactMatch") == 0 ? 3 : 2;
             p.max_rank = 3;
-            p.json = std::string("\"matchType\":\"") + type + "\"";
+            if (detail)
+                p.json = std::string("\"matchType\":\"") + type + "\"";
             return p;
         }
         // How many terms the document holds as typed.
@@ -1178,7 +1662,8 @@ score_part searcher::rank_of(const std::string& rule, ordinal o)
         // ExactAttribute's bucket merged with ExactWords' rank.
         p.rank = (1 - 1) * (all + 1) + got + 1;
         p.max_rank = 3 * (all + 1);
-        p.json = "\"matchType\":\"noExactMatch\",\"matchingWords\":" + std::to_string(got) +
+        if (detail)
+            p.json = "\"matchType\":\"noExactMatch\",\"matchingWords\":" + std::to_string(got) +
                  ",\"maxMatchingWords\":" + std::to_string(all);
         return p;
     }
@@ -1401,9 +1886,9 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
         score_part p;
     };
     std::vector<ranked> all;
-    all.reserve(docs.size());
     if (r.rfind("sort:", 0) == 0)
     {
+        all.reserve(docs.size());
         const sort_spec& sp = m_sorts[std::stoul(r.substr(5))];
         auto& keys = m_sort_keys[r];
         if (keys.empty() && !sp.geo)
@@ -1481,7 +1966,12 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
             }
             all.push_back(std::move(x));
         }
-        std::stable_sort(all.begin(), all.end(), [&](const ranked& a, const ranked& b) {
+        // Sorted by place, so the ranked records themselves never move.
+        std::vector<uint32_t> order(all.size());
+        std::iota(order.begin(), order.end(), 0u);
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) {
+            const ranked& a = all[x];
+            const ranked& b = all[y];
             const auto ka = a.p.sortable.k, kb = b.p.sortable.k;
             const auto group = [](hit::part::kind k) {
                 return k == hit::part::kind::sort_missing ? 2 : k == hit::part::kind::sort_string ? 1 : 0;
@@ -1497,14 +1987,15 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
         size_t i = 0;
         while (i < all.size() && !m_stop && m_out.size() < m_need)
         {
+            const score_part& head = all[order[i]].p;
             size_t j = i + 1;
-            while (j < all.size() && all[j].p.sortable.k == all[i].p.sortable.k &&
-                   all[j].p.sortable.number == all[i].p.sortable.number && all[j].p.sortable.text == all[i].p.sortable.text)
+            while (j < all.size() && all[order[j]].p.sortable.k == head.sortable.k &&
+                   all[order[j]].p.sortable.number == head.sortable.number && all[order[j]].p.sortable.text == head.sortable.text)
                 ++j;
             std::vector<ordinal> group;
             for (size_t k = i; k < j; ++k)
-                group.push_back(all[k].o);
-            stack.push_back(all[i].p);
+                group.push_back(all[order[k]].o);
+            stack.push_back(head);
             bucket_sort(std::move(group), rule + 1, stack);
             stack.pop_back();
             i = j;
@@ -1512,43 +2003,116 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
         return;
     }
     const bool legacy = r == "attribute";
+    const rule_kind kind = kind_of(r);
+    // A rule that ranks every document of this query alike is one bucket, ranked once for its details.
+    if (!legacy && constant_rule(kind))
+    {
+        stack.push_back(rank_of(r, kind, docs.front(), true));
+        bucket_sort(std::move(docs), rule + 1, stack);
+        stack.pop_back();
+        return;
+    }
+    struct lite
+    {
+        ordinal o;
+        uint64_t rank, max_rank;
+    };
+    std::vector<lite> ranks;
+    ranks.reserve(docs.size());
+    // The legacy rule's details are its own per document, two scores; the others' follow from rank and maximum.
+    std::vector<std::string> legacy_json;
     for (const ordinal o : docs)
     {
-        ranked x{o, {}};
         if (legacy)
         {
-            const score_part a = rank_of("attributeRank", o), w = rank_of("wordPosition", o);
-            x.p.key = "attribute";
-            x.p.rank = (a.rank - 1) * w.max_rank + w.rank;
-            x.p.max_rank = a.max_rank * w.max_rank;
+            static const std::string attribute_rank = "attributeRank", word_position = "wordPosition";
+            const score_part a = rank_of(attribute_rank, rule_kind::attribute_rank, o, false),
+                             w = rank_of(word_position, rule_kind::word_position, o, false);
+            ranks.push_back({o, (a.rank - 1) * w.max_rank + w.rank, a.max_rank * w.max_rank});
             const double as = static_cast<double>(a.rank) / static_cast<double>(a.max_rank);
             const double ws = static_cast<double>(w.rank) / static_cast<double>(w.max_rank);
-            x.p.json = "\"attributeRankingOrderScore\":" + fmt_double(as) + ",\"queryWordDistanceScore\":" + fmt_double(ws);
+            legacy_json.push_back("\"attributeRankingOrderScore\":" + fmt_double(as) + ",\"queryWordDistanceScore\":" +
+                                  fmt_double(ws));
         }
         else
-            x.p = rank_of(r, o);
-        all.push_back(std::move(x));
+        {
+            const score_part x = rank_of(r, kind, o, false);
+            ranks.push_back({o, x.rank, x.max_rank});
+        }
     }
-    // Best first: the highest rank; ties keep their order.
-    std::stable_sort(all.begin(), all.end(), [](const ranked& a, const ranked& b) {
-        // Ranks of different maxima compare as scores.
-        return static_cast<double>(a.p.rank) * static_cast<double>(b.p.max_rank) >
-               static_cast<double>(b.p.rank) * static_cast<double>(a.p.max_rank);
-    });
-    size_t i = 0;
-    while (i < all.size() && !m_stop && m_out.size() < m_need)
+    // Best first: the highest rank; ties keep their order.  Sorted by place, so the ranks themselves never move; ranks
+    // of one maximum, small, by counting.
+    std::vector<uint32_t> order(ranks.size());
+    bool one_max = true;
+    for (const lite& x : ranks)
+        one_max = one_max && x.max_rank == ranks.front().max_rank && x.rank <= x.max_rank;
+    if (one_max && ranks.front().max_rank <= 4096)
     {
+        std::vector<uint32_t> at(ranks.front().max_rank + 2, 0);
+        for (const lite& x : ranks)
+            ++at[ranks.front().max_rank - x.rank + 1];
+        for (size_t k = 1; k < at.size(); ++k)
+            at[k] += at[k - 1];
+        for (uint32_t k = 0; k < ranks.size(); ++k)
+            order[at[ranks.front().max_rank - ranks[k].rank]++] = k;
+    }
+    else
+    {
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&ranks](uint32_t x, uint32_t y) {
+        const lite& a = ranks[x];
+        const lite& b = ranks[y];
+        // Ranks of different maxima compare as scores.
+        return static_cast<double>(a.rank) * static_cast<double>(b.max_rank) >
+               static_cast<double>(b.rank) * static_cast<double>(a.max_rank);
+    });
+    }
+    size_t i = 0;
+    while (i < ranks.size() && !m_stop && m_out.size() < m_need)
+    {
+        const lite& head = ranks[order[i]];
         size_t j = i + 1;
-        while (j < all.size() && all[j].p.rank == all[i].p.rank && all[j].p.max_rank == all[i].p.max_rank &&
-               all[j].p.json == all[i].p.json)
+        while (j < ranks.size() && ranks[order[j]].rank == head.rank && ranks[order[j]].max_rank == head.max_rank &&
+               (!legacy || legacy_json[order[j]] == legacy_json[order[i]]))
             ++j;
         std::vector<ordinal> group;
+        group.reserve(j - i);
         for (size_t k = i; k < j; ++k)
-            group.push_back(all[k].o);
-        stack.push_back(all[i].p);
+            group.push_back(ranks[order[k]].o);
+        // The details are the bucket's alone: rendered for its head, where every document ranked without them.
+        if (legacy)
+        {
+            score_part part;
+            part.key = "attribute";
+            part.rank = head.rank;
+            part.max_rank = head.max_rank;
+            part.json = legacy_json[order[i]];
+            stack.push_back(std::move(part));
+        }
+        else
+            stack.push_back(rank_of(r, kind, head.o, true));
         bucket_sort(std::move(group), rule + 1, stack);
         stack.pop_back();
         i = j;
+    }
+}
+
+bool searcher::constant_rule(rule_kind kind) const
+{
+    switch (kind)
+    {
+        case rule_kind::words:
+            return m_bucket_docs.size() <= 1;
+        case rule_kind::typo:
+            // No way through costs a typo: no node is reached by one, nor costs one by being a join.
+            for (const node& nd : m_nodes)
+                if (nd.base != 0 || !nd.level[1].empty() || !nd.level[2].empty())
+                    return false;
+            return true;
+        case rule_kind::proximity:
+            return m_q.terms.size() <= 1;
+        default:
+            return false;
     }
 }
 

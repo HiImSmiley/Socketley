@@ -162,6 +162,30 @@ void segment::index_keys()
     key_local.reserve(keys.size());
     for (uint32_t i = 0; i < keys.size(); ++i)
         key_local.emplace(keys[i], i);
+    word_lcp.assign(words.size(), 0);
+    lcp_block_min.assign((words.size() + 63) / 64, 0);
+    for (size_t i = 1; i < words.size(); ++i)
+    {
+        const std::string& a = words[i - 1];
+        const std::string& b = words[i];
+        size_t bytes = 0;
+        while (bytes < a.size() && bytes < b.size() && a[bytes] == b[bytes])
+            ++bytes;
+        // Back to the start of the code point the two part at, then count the code points before it.
+        while (bytes > 0 && bytes < b.size() && (static_cast<unsigned char>(b[bytes]) & 0xc0) == 0x80)
+            --bytes;
+        size_t cps = 0;
+        for (size_t k = 0; k < bytes; ++k)
+            cps += (static_cast<unsigned char>(b[k]) & 0xc0) != 0x80;
+        word_lcp[i] = static_cast<uint8_t>(std::min<size_t>(cps, 255));
+    }
+    for (size_t blk = 0; blk < lcp_block_min.size(); ++blk)
+    {
+        uint8_t least = 255;
+        for (size_t i = blk * 64; i < std::min(words.size(), blk * 64 + 64); ++i)
+            least = std::min(least, word_lcp[i]);
+        lcp_block_min[blk] = least;
+    }
 }
 
 int64_t segment::local(ordinal o) const
