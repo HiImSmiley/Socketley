@@ -10,10 +10,20 @@ namespace socketley::qr
 namespace
 {
 
-constexpr int max_version = 10;
-// Level M, by version: error correction codewords per block, and blocks.
-constexpr std::array<int, max_version + 1> ecc_per_block{0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26};
-constexpr std::array<int, max_version + 1> blocks{0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5};
+constexpr int max_version = 40;
+// By level (L, M) and version: error correction codewords per block, and blocks (ISO/IEC 18004 table 9).
+constexpr std::array<std::array<int, max_version + 1>, 2> ecc_per_block{{
+    {0,  7,  10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28,
+     28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30},
+    {0,  10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+     26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28},
+}};
+constexpr std::array<std::array<int, max_version + 1>, 2> blocks{{
+    {0, 1,  1,  1,  1,  1,  2,  2,  2,  2,  4,  4,  4,  4,  4,  6,  6,  6,  6,  7,  8,
+     8, 9,  9,  10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25},
+    {0,  1,  1,  1,  2,  2,  4,  4,  4,  5,  5,  5,  8,  9,  9,  10, 10, 11, 13, 14, 16,
+     17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49},
+}};
 
 // The modules left for codewords once the function patterns are drawn.
 int raw_modules(int ver)
@@ -29,9 +39,9 @@ int raw_modules(int ver)
     return n;
 }
 
-int data_codewords(int ver)
+int data_codewords(int lv, int ver)
 {
-    return raw_modules(ver) / 8 - ecc_per_block[ver] * blocks[ver];
+    return raw_modules(ver) / 8 - ecc_per_block[lv][ver] * blocks[lv][ver];
 }
 
 uint8_t gf_mul(uint8_t a, uint8_t b)
@@ -81,9 +91,9 @@ std::vector<uint8_t> rs_remainder(const std::vector<uint8_t>& data, const std::v
 class grid
 {
 public:
-    explicit grid(int ver) : ver(ver), size(ver * 4 + 17), dark(cells(), false), fixed(cells(), false) {}
+    grid(int lv, int ver) : lv(lv), ver(ver), size(ver * 4 + 17), dark(cells(), false), fixed(cells(), false) {}
 
-    const int ver, size;
+    const int lv, ver, size;
     std::vector<bool> dark, fixed;
 
     size_t cells() const { return static_cast<size_t>(size) * static_cast<size_t>(size); }
@@ -117,8 +127,8 @@ public:
 
     void format_bits(int mask)
     {
-        // Level M is 00 in the format's two bits.
-        const int data = mask;
+        // The format's two level bits: L is 01, M is 00.
+        const int data = (lv == 0 ? 1 << 3 : 0) | mask;
         int rem = data;
         for (int i = 0; i < 10; ++i)
             rem = (rem << 1) ^ ((rem >> 9) * 0x537);
@@ -273,12 +283,15 @@ private:
 
 }   // namespace
 
-std::vector<std::vector<bool>> encode(std::string_view text)
+std::vector<std::vector<bool>> encode(std::string_view text, level level_of, int forced_mask)
 {
+    const int lv = level_of == level::low ? 0 : 1;
+    if (text.size() > 4096 || forced_mask > 7)
+        return {};
     int ver = 1;
     // Mode, count (8 bits below version 10, 16 from it), the bytes.
     const auto needed = [&](int v) { return 4 + (v < 10 ? 8 : 16) + static_cast<int>(text.size()) * 8; };
-    while (ver <= max_version && needed(ver) > data_codewords(ver) * 8)
+    while (ver <= max_version && needed(ver) > data_codewords(lv, ver) * 8)
         ++ver;
     if (ver > max_version)
         return {};
@@ -292,7 +305,7 @@ std::vector<std::vector<bool>> encode(std::string_view text)
     push(static_cast<uint32_t>(text.size()), ver < 10 ? 8 : 16);
     for (const char c : text)
         push(static_cast<unsigned char>(c), 8);
-    const size_t capacity = static_cast<size_t>(data_codewords(ver)) * 8;
+    const size_t capacity = static_cast<size_t>(data_codewords(lv, ver)) * 8;
     push(0, static_cast<int>(std::min<size_t>(4, capacity - bits.size())));
     push(0, static_cast<int>((8 - bits.size() % 8) % 8));
     for (uint32_t pad = 0xEC; bits.size() < capacity; pad ^= 0xEC ^ 0x11)
@@ -302,7 +315,7 @@ std::vector<std::vector<bool>> encode(std::string_view text)
         data[i >> 3] = static_cast<uint8_t>(data[i >> 3] | (bits[i] ? 1 << (7 - (i & 7)) : 0));
 
     // The data split into blocks, each with its error correction, and the blocks interleaved byte by byte.
-    const int nblocks = blocks[ver], ecc = ecc_per_block[ver];
+    const int nblocks = blocks[lv][ver], ecc = ecc_per_block[lv][ver];
     const int raw = raw_modules(ver) / 8;
     const int short_blocks = nblocks - raw % nblocks;
     const int short_len = raw / nblocks;
@@ -326,12 +339,12 @@ std::vector<std::vector<bool>> encode(std::string_view text)
             if (i != static_cast<size_t>(short_len - ecc) || j >= static_cast<size_t>(short_blocks))
                 codewords.push_back(parts[j][i]);
 
-    grid g(ver);
+    grid g(lv, ver);
     g.draw_functions();
     g.place(codewords);
-    int best = 0;
+    int best = forced_mask < 0 ? 0 : forced_mask;
     long best_score = -1;
-    for (int m = 0; m < 8; ++m)
+    for (int m = 0; m < 8 && forced_mask < 0; ++m)
     {
         g.apply_mask(m);
         g.format_bits(m);
@@ -353,9 +366,9 @@ std::vector<std::vector<bool>> encode(std::string_view text)
     return out;
 }
 
-std::string svg(std::string_view text)
+std::string svg(std::string_view text, level lv)
 {
-    const auto m = encode(text);
+    const auto m = encode(text, lv);
     if (m.empty())
         return {};
     const std::string side = std::to_string(m.size() + 8);
@@ -369,9 +382,9 @@ std::string svg(std::string_view text)
     return out;
 }
 
-std::string terminal(std::string_view text)
+std::string terminal(std::string_view text, level lv)
 {
-    const auto m = encode(text);
+    const auto m = encode(text, lv);
     if (m.empty())
         return {};
     // A quiet zone of two modules, light like the rest of the light modules.
