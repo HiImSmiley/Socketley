@@ -2060,6 +2060,8 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
         bool                          existed{false};
         bool                          bypass{false};
         change_cause                  cause{change_cause::remove};
+        // The removed file's id, whose streams go with it (but not a rename's old name).
+        uint64_t                      fid{0};
         change_origin                 who;
         delete_condition              cond;
         // The events the removal staged, 0 for none.
@@ -2104,6 +2106,9 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
         encode_delete_record(rec, r->key, static_cast<int64_t>(now_ms()));
         journal_append(*br, rec, nullptr);
         apply_delete(*br, r->key);
+        // Its streams went with the file (8.2.5); a stream left by a crash before this is the scrubber's.
+        if (r->fid)
+            streams_drop(r->bname, r->fid);
         invalidate_siblings(r->bname, r->key, [done, r]() { done(r, st::ok, r->existed); });
     };
 
@@ -2130,6 +2135,8 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
         }
         const auto found = bp->objects.find(rm->key);
         rm->existed = found != bp->objects.end();
+        if (rm->existed && rm->cause != change_cause::renamed && rm->cause != change_cause::heal)
+            rm->fid = file_id_of(found->second, rm->bname, rm->key);
         if (rm->only_if && (!rm->existed || !rm->only_if(found->second)))
         {
             done(rm, st::ok, false);

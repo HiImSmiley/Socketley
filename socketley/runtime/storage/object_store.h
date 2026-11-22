@@ -14,6 +14,10 @@
 //   <dir>/<bucket>/tmp/<random>       a body on its way in; <owner>.apply-<random> a network drive's commit in
 //                                     place, which a start applies again (drive_parts.h)
 //   <dir>/<bucket>/parts/<hash>       the parts' digests of an object a network drive wrote
+//   <dir>/<bucket>/streams/ab/<fid>.<h>  a file's named stream, extended attribute or dead property too large for its
+//                                     header's slot: header (key "<fid>:<name>") + bytes, under the file's id (16 hex,
+//                                     ab its first two) and the first 16 hex of sha256(name); a rename leaves them
+//                                     (object_store_streams.cpp)
 //   <dir>/<bucket>/lifecycle          its LifecycleConfiguration, likewise
 //   <dir>/<bucket>/notification       its NotificationConfiguration, likewise
 //   <dir>/<bucket>/object-lock        its ObjectLockConfiguration, likewise, which is never removed
@@ -432,6 +436,9 @@ enum class change_cause : uint8_t
     lifecycle,
     // A copy the scrub found corrupt taken away for another node's to replace, which nobody is told of.
     heal,
+    // The old name of a renamed file removed once the new one is committed: told as a delete, and the file's streams,
+    // which hang on its id, stay with it.
+    renamed,
 };
 
 // A change to an object, told by the owner of its key to whoever sends its bucket's events and replicates it.
@@ -1098,6 +1105,19 @@ public:
 
     // Where a body's digests are taken when it is big; null takes them in line.
     void set_hash_pool(hash_pool* pool) { m_hash = pool; }
+
+    // ─── The stream area (object_store_streams.cpp) ─────────────────────────
+    // A file's named streams, by its id (file_id_of) and the stream's name: written whole (no_such_key, too_large past
+    // stream_max_bytes, storage_full), read whole, removed, listed; on the thread for blocking calls.
+    static constexpr size_t stream_max_bytes = 64ull << 20;
+    void stream_write(std::string_view bucket, uint64_t fid, std::string name, std::string data,
+                      std::function<void(st)> cb);
+    void stream_read(std::string_view bucket, uint64_t fid, std::string name, std::function<void(st, std::string)> cb);
+    void stream_remove(std::string_view bucket, uint64_t fid, std::string name, std::function<void(st)> cb);
+    void stream_names(std::string_view bucket, uint64_t fid, std::function<void(st, std::vector<std::string>)> cb);
+    // Every stream of the file `fid`, once the file itself is gone; nothing waits for it.
+    void streams_drop(std::string_view bucket, uint64_t fid);
+    static std::string stream_rel_path(uint64_t fid, std::string_view name);
     // Where a call that blocks without an io_uring op runs (a clone, a ranged copy): the runtime's thread for them,
     // asked for when first needed; null from it, or none set, and a copy goes through the loop.
     void set_blocking_pool(std::function<hash_pool*()> pool) { m_blocking = std::move(pool); }
@@ -1404,6 +1424,8 @@ private:
     shard_peers* m_peers{nullptr};
     hash_pool*   m_hash{nullptr};
     std::function<hash_pool*()> m_blocking;
+    // One step of the stream area on the blocking thread (or in line without one), answered on the loop.
+    void stream_job(std::string_view bucket, std::function<st(int bucket_dir)> work, std::function<void(st)> cb);
     std::function<bool(std::string_view)> m_drop_guard;
     std::function<void(const std::string&)> m_forget_listener;
     std::function<void(const std::string&, const std::string&)> m_key_listener;

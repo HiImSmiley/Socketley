@@ -324,7 +324,7 @@ void object_store::move_drop_old(std::shared_ptr<move_state> mv)
                       "\" and is left under its old name too until the next start").c_str());
         }
         move_end(mv, st::ok);
-    }, [moved](const object_meta& m) { return same_version(m, moved); }, change_cause::remove, mv->who);
+    }, [moved](const object_meta& m) { return same_version(m, moved); }, change_cause::renamed, mv->who);
 }
 
 void object_store::move_back(std::shared_ptr<move_state> mv, st why)

@@ -35372,6 +35372,18 @@ write is an io_uring operation. So a slow disk adds latency to the requests
 waiting for it; it does not stop the runtime from answering its other
 connections.
 .PP
+The file calls that have no io_uring operation run on one thread of their own,
+never on the loop and never on the threads that take digests: a clone of a
+file range
+.RB ( FICLONERANGE ),
+a copy in the kernel
+.RB ( copy_file_range ,
+64 MiB at a time), and the small files of a file's named streams. A server-side
+copy within a network drive, a CopyObject and a drive's commit use it. A clone
+on XFS or btrfs takes about the time of its metadata; a copy on ext4 holds that
+thread for as long as the disk needs, and only the requests that wait for it
+wait.
+.PP
 .B "What is NOT on this list, though it was suspected and measured."
 A static file server spends 7.3 per cent of its worker in the kernel clearing
 pages. That looks like allocation churn, but it is not. The same server took
