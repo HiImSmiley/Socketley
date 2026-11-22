@@ -550,6 +550,8 @@ void stream_run::tick()
     pump_fetchers(now);
     check_isr(now);
     watch_nodes(now);
+    pump_releases(now);
+    balance_shards(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -1291,20 +1293,37 @@ bool stream_run::open_partitions(std::string& why)
             if (!here && m_clustered)
                 for (const int32_t rb : replicas_of(t, i))
                     here = here || (led_on_this_node(rb) && shard_of_owner(rb) == m_shard);
-            if (!here && parts[i] && m_clustered)
+            if (!here)
+                m_released.erase({name, static_cast<int32_t>(i)});
+            if (!here && parts[i])
             {
-                // A replica a reassignment took off this shard: its log and files let go.
-                LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": " + name + "/" + std::to_string(i) +
-                          " is no longer kept here; its replica is removed").c_str());
+                // Another shard of this node keeps it now (a move: the directory is the same, only closed here), or
+                // a reassignment took the node's replica away (its files let go).
+                bool on_node = led_on_this_node(t.owners[i]);
+                for (const int32_t rb : replicas_of(t, i))
+                    on_node = on_node || led_on_this_node(rb);
                 if (parts[i]->log)
                 {
-                    parts[i]->log->destroy();
+                    if (on_node)
+                    {
+                        parts[i]->log->close_clean();
+                        parts[i]->log->abandon();
+                    }
+                    else
+                    {
+                        LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": " + name + "/" + std::to_string(i) +
+                                  " is no longer kept on this node; its replica is removed").c_str());
+                        parts[i]->log->destroy();
+                    }
                     m_ring.retire(std::move(parts[i]->log));
                 }
+                for (auto& w : parts[i]->hw_waiters)
+                    w.second(false);
                 parts[i].reset();
                 continue;
             }
-            if (!here || parts[i])
+            // One let go for a move stays closed until the topics name its new shard.
+            if (!here || parts[i] || m_released.contains({name, static_cast<int32_t>(i)}))
                 continue;
             auto p = std::make_unique<partition>();
             p->topic = name;
@@ -1665,6 +1684,14 @@ void stream_run::apply_meta_record(std::string_view rec)
         m_meta_lines[t.name] = topic_store::line_of(t);
         m_topics.put(std::move(t));
     }
+    else if (rec.starts_with("P "))
+    {
+        // The first producer id no block has yet.
+        int64_t n = 0;
+        std::from_chars(rec.data() + 2, rec.data() + rec.size(), n);
+        m_pid_block_next = std::max(m_pid_block_next, n);
+        return;
+    }
     else if (rec.starts_with("B "))
     {
         const size_t eq = rec.find('=', 2);
@@ -1739,6 +1766,8 @@ std::vector<std::string> stream_run::meta_records() const
         out.push_back("T " + topic_store::line_of(t));
     for (const auto& [key, value] : m_topics.broker())
         out.push_back("B " + key + "=" + value);
+    if (m_cluster)
+        out.push_back("P " + std::to_string(m_pid_block_next));
     return out;
 }
 
@@ -2169,8 +2198,47 @@ void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>
     m_offsets->when_durable(a.last + 1, std::move(done));
 }
 
+void stream_run::ask_producer_ids()
+{
+    if (m_pid_asking)
+        return;
+    m_pid_asking = true;
+    ask(0, command(verb::producer_ids), [this, alive = m_alive](bool ok, std::string_view answer) {
+        if (!*alive)
+            return;
+        m_pid_asking = false;
+        int64_t first = -1;
+        if (!ok || std::from_chars(answer.data(), answer.data() + answer.size(), first).ec != std::errc() || first < 0)
+            return;
+        if (m_pid_next >= m_pid_limit)
+        {
+            m_pid_next = first;
+            m_pid_limit = first + 1000;
+        }
+        else
+            m_pid_spare = first;
+    });
+}
+
 int64_t stream_run::next_producer_id()
 {
+    // In a cluster, blocks of a thousand the controller's log hands out, so no two nodes or shards ever give the same
+    // id, even one whose disk was lost; the next one asked for while a fifth of this one is left. -2: none yet, ask
+    // again.
+    if (m_clustered)
+    {
+        if (m_pid_next >= m_pid_limit && m_pid_spare >= 0)
+        {
+            m_pid_next = m_pid_spare;
+            m_pid_limit = m_pid_spare + 1000;
+            m_pid_spare = -1;
+        }
+        if (m_pid_limit - m_pid_next < 200 && m_pid_spare < 0)
+            ask_producer_ids();
+        if (m_pid_next >= m_pid_limit)
+            return -2;
+        return m_pid_next++;
+    }
     // Blocks of a thousand ids written ahead, so an id is never handed out twice across a restart.
     if (m_pid_next >= m_pid_limit)
     {
@@ -2221,11 +2289,13 @@ void stream_run::compact_next(int64_t now_ms)
     m_compacting = true;
     const std::string topic = p->topic;
     const int32_t index = p->index;
+    m_compacting_part = {topic, index};
     m_cleaner.submit(0, [plan] { plan->run(); },
                      [this, alive = m_alive, plan, topic, index] {
                          if (!*alive)
                              return;
                          m_compacting = false;
+                         m_compacting_part = {};
                          if (!plan->ok)
                          {
                              LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": the compaction of " + topic +
@@ -3157,7 +3227,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     // that does not lead it, goes there.
     if (m_cluster && m_shard == 0 && !m_cluster->is_leader() &&
         (static_cast<verb>(v) == verb::topic_create || static_cast<verb>(v) == verb::topic_delete ||
-         static_cast<verb>(v) == verb::topic_alter))
+         static_cast<verb>(v) == verb::topic_alter || static_cast<verb>(v) == verb::producer_ids))
         return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view answer) {
             if (*alive)
                 complete(ticket, answer);
@@ -3167,6 +3237,59 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::topics_changed:
             topics_changed();
             return answer("ok");
+        case verb::partition_release:
+        {
+            std::string topic;
+            uint32_t part = 0;
+            if (!r.bytes(topic, 255) || !r.u32(part))
+                return answer("error: the command is cut off");
+            partition* p = local(topic, static_cast<int32_t>(part));
+            if (!p)
+                return answer("ok");
+            p->releasing = true;
+            p->leader = false;
+            m_releases.push_back({topic, static_cast<int32_t>(part), ticket, wall::now_ms_coarse()});
+            pump_releases(wall::now_ms_coarse());
+            return;
+        }
+        case verb::partition_move:
+        {
+            std::string topic;
+            uint32_t part = 0, to = 0;
+            if (!r.bytes(topic, 255) || !r.u32(part) || !r.u32(to))
+                return answer("error: the command is cut off");
+            move_partition(topic, static_cast<int32_t>(part), to, [this, alive = m_alive, ticket](bool ok, std::string why) {
+                if (*alive)
+                    complete(ticket, ok ? std::string("ok") : "error: " + why);
+            });
+            return;
+        }
+        case verb::shard_load:
+        {
+            std::string out;
+            for (auto& [name, parts] : m_parts)
+                for (auto& p : parts)
+                    if (p && p->log && p->leader)
+                    {
+                        out += name + "\t" + std::to_string(p->index) + "\t" + std::to_string(p->bytes_in) + "\n";
+                        p->bytes_in = 0;
+                    }
+            return answer(out);
+        }
+        case verb::producer_ids:
+        {
+            if (!m_cluster)
+                return answer("error: no cluster");
+            // Claimed at the controller's leader, past every block committed or claimed before, and answered once
+            // the controller holds it.
+            const int64_t first = std::max(m_pid_block_next, m_pid_block_claimed);
+            m_pid_block_claimed = first + 1000;
+            m_cluster->propose("P " + std::to_string(first + 1000), [this, alive = m_alive, ticket, first](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? std::to_string(first) : std::string("error: the controller did not take it"));
+            });
+            return;
+        }
         case verb::kafka:
         {
             // A sibling's client asked what only shard 0 writes; answered here as if it had asked here. Only a shard

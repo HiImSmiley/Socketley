@@ -230,6 +230,8 @@ public:
     // Every segment let go and the log begun again, empty, at `offset` (Kafka's truncateFullyAndStartAt): a follower
     // whose leader's log starts past this one's end. False while a write or a room is in flight, to ask again.
     bool start_at(int64_t offset);
+    // Nothing written, queued or being made room for: the log may be closed and opened by another owner.
+    bool settled() const { return !in_flight() && m_queued.empty() && !m_room; }
     // The active segment sealed now and a new one begun (an empty one stays).
     bool roll(std::string& why);
     struct segment_info

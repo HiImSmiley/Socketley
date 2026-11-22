@@ -1158,6 +1158,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     m_c.records_in += static_cast<uint64_t>(b.record_count);
                     ++m_c.batches_in;
                     m_c.bytes_in += len;
+                    part->bytes_in += len;
                     m_total_bytes += len;
                 }
                 if (first)
@@ -3088,6 +3089,8 @@ bool stream_run::init_producer_id(const std::shared_ptr<kconn>& c, int16_t v, in
         resp.producer_id = pid;
         resp.producer_epoch = 0;
     }
+    else if (pid == -2)
+        resp.error_code = err::coordinator_load_in_progress;
     else
         resp.error_code = err::coordinator_not_available;
     respond(c, 22, v, corr, resp);

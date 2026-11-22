@@ -28,6 +28,9 @@ constexpr int64_t session_timeout_ms = 9000;
 constexpr int64_t heartbeat_every_ms = 2000;
 // leader.imbalance.check.interval.seconds, 300 as Kafka has it.
 constexpr int64_t leader_rebalance_ms = 300000;
+// How often shard 0 looks at the shards' load, and the bytes a round below which no shard counts as busy.
+constexpr int64_t shard_balance_ms = 300000;
+constexpr uint64_t shard_busy_bytes = 64ull << 20;
 }
 
 void stream_run::refresh_roles()
@@ -43,7 +46,7 @@ void stream_run::refresh_roles()
             {
                 const int32_t lb = leader_broker(t->owners[static_cast<size_t>(p->index)]);
                 const bool was = p->leader;
-                p->leader = lb == me;
+                p->leader = !p->releasing && lb == me;
                 p->leader_broker = lb;
                 if (p->leader && !was)
                 {
@@ -587,15 +590,35 @@ int16_t stream_run::reassign_partition(topic_meta& t, size_t p, const std::vecto
     }
     if (!m_clustered)
     {
-        if (target->size() == 1 && leader_broker((*target)[0]) == leader_broker(t.owners[p]))
-            return err::none;
-        why = "one node keeps one replica; a partition moves between shards with socketley <stream> move";
-        return err::invalid_replica_assignment;
+        if (target->size() != 1)
+        {
+            why = "one node keeps one replica of a partition";
+            return err::invalid_replica_assignment;
+        }
+        // Another shard of the node: the partition moves there without a copy.
+        const uint32_t to = shard_of_broker((*target)[0]);
+        if (to != shard_of_owner(t.owners[p]))
+            move_partition(t.name, static_cast<int32_t>(p), to, [this, alive = m_alive, name = t.name, p](bool ok, std::string w) {
+                if (*alive && !ok)
+                    LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + name + "/" + std::to_string(p) +
+                              " did not move: " + w).c_str());
+            });
+        return err::none;
     }
     std::vector<int32_t> add, remove, replicas = *target;
     for (const int32_t b : *target)
         if (!has(original, b))
+        {
+            // A node keeps one directory a partition: a replica on another of its shards is a move, not a copy.
+            for (const int32_t o : original)
+                if (node_of_broker(o) == node_of_broker(b))
+                {
+                    why = "node " + std::to_string(node_of_broker(b)) + " keeps this partition on broker " +
+                          std::to_string(o) + "; it moves between a node's shards with socketley <stream> move";
+                    return err::invalid_replica_assignment;
+                }
             add.push_back(b);
+        }
     for (const int32_t b : original)
         if (!has(*target, b))
         {
@@ -654,6 +677,211 @@ bool stream_run::replica_throttled(const topic_meta& t, int32_t p, int32_t mover
         v.remove_prefix(std::min(comma + 1, v.size()));
     }
     return false;
+}
+
+// ─── shards of one node ─────────────────────────────────────────────────────
+
+void stream_run::move_partition(const std::string& topic, int32_t p, uint32_t to_shard,
+                                std::function<void(bool, std::string)> done)
+{
+    if (m_shard != 0)
+        return done(false, "a move is shard 0's to make");
+    const topic_meta* t = m_topics.find(topic);
+    if (!t || p < 0 || static_cast<size_t>(p) >= t->owners.size())
+        return done(false, "no partition " + topic + "/" + std::to_string(p));
+    if (to_shard >= std::max<uint32_t>(1, m_shards))
+        return done(false, "no shard " + std::to_string(to_shard) + "; the stream has " + std::to_string(m_shards));
+    const int32_t owner = t->owners[static_cast<size_t>(p)];
+    if (!led_on_this_node(owner))
+        return done(false, topic + "/" + std::to_string(p) + " is led by node " + std::to_string(node_of_broker(owner)) +
+                               "; move it there, or reassign its replicas");
+    const uint32_t from = shard_of_owner(owner);
+    if (from == to_shard)
+        return done(true, {});
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::partition_release));
+    w.bytes(topic);
+    w.u32(static_cast<uint32_t>(p));
+    ask(from, w.take(), [this, alive = m_alive, topic, p, to_shard, from, done = std::move(done)](bool ok, std::string_view answer) {
+        if (!*alive)
+            return;
+        if (!ok || answer != "ok")
+            return done(false, ok ? std::string(answer) : "shard " + std::to_string(from) + " did not answer");
+        topic_meta* t = m_topics.find_mut(topic);
+        if (!t || static_cast<size_t>(p) >= t->owners.size())
+            return done(false, "the topic went away");
+        const size_t i = static_cast<size_t>(p);
+        const int32_t old_b = t->owners[i], new_b = broker_of(node_of_broker(old_b), to_shard);
+        // The broker it had among its replicas and in-sync ones is the new one now: the same data, another shard.
+        for (auto* lists : {&t->replicas, &t->isr})
+            if (i < lists->size())
+                std::replace((*lists)[i].begin(), (*lists)[i].end(), old_b, new_b);
+        t->owners[i] = new_b;
+        t->epochs.resize(t->owners.size());
+        t->epochs[i] += 1;
+        LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": " + topic + "/" + std::to_string(p) +
+                  " moves from shard " + std::to_string(from) + " to shard " + std::to_string(to_shard)).c_str());
+        topics_saved();
+        std::string why;
+        if (!open_partitions(why))
+            LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+        when_meta_done([done](bool saved) { done(saved, saved ? std::string() : "the topics could not be saved"); });
+    });
+}
+
+void stream_run::pump_releases(int64_t now_ms)
+{
+    std::erase_if(m_released, [&](const auto& kv) { return now_ms - kv.second > 30000; });
+    for (auto it = m_releases.begin(); it != m_releases.end();)
+    {
+        auto pit = m_parts.find(it->topic);
+        std::unique_ptr<partition>* slot =
+            pit != m_parts.end() && static_cast<size_t>(it->index) < pit->second.size() ? &pit->second[it->index] : nullptr;
+        partition* p = slot ? slot->get() : nullptr;
+        // Its writes finished first, and a compaction of it.
+        const bool busy = p && p->log &&
+                          (!p->log->settled() || (m_compacting && m_compacting_part == std::pair{it->topic, it->index}));
+        if (busy && now_ms - it->since_ms < 60000)
+        {
+            ++it;
+            continue;
+        }
+        if (busy)
+        {
+            p->releasing = false;
+            refresh_roles();
+            complete(it->ticket, "error: its writes or its compaction did not finish in 60 s");
+            it = m_releases.erase(it);
+            continue;
+        }
+        if (p)
+        {
+            // acks=all answers still waiting are told no; the producer sends again to the new shard, which knows
+            // its sequences from the log.
+            for (auto& w : p->hw_waiters)
+                w.second(false);
+            p->hw_waiters.clear();
+            if (p->log)
+            {
+                p->log->close_clean();
+                p->log->abandon();
+                m_ring.retire(std::move(p->log));
+            }
+            slot->reset();
+            m_released[{it->topic, it->index}] = now_ms;
+        }
+        complete(it->ticket, "ok");
+        it = m_releases.erase(it);
+    }
+}
+
+void stream_run::balance_shards(int64_t now_ms)
+{
+    if (m_shard != 0 || m_shards < 2 || m_balancing || m_stopped)
+        return;
+    if (m_last_balance_ms == 0)
+    {
+        m_last_balance_ms = now_ms;
+        return;
+    }
+    if (now_ms - m_last_balance_ms < shard_balance_ms)
+        return;
+    m_last_balance_ms = now_ms;
+    m_balancing = true;
+    struct one
+    {
+        std::string topic;
+        int32_t index;
+        uint64_t bytes;
+    };
+    auto loads = std::make_shared<std::vector<std::vector<one>>>(m_shards);
+    auto left = std::make_shared<uint32_t>(m_shards);
+    for (uint32_t s = 0; s < m_shards; ++s)
+        ask(s, command(verb::shard_load), [this, alive = m_alive, loads, left, s](bool ok, std::string_view a) {
+            if (!*alive)
+                return;
+            for (size_t at = 0; ok && at < a.size();)
+            {
+                const size_t nl = std::min(a.find('\n', at), a.size());
+                const std::string_view line = a.substr(at, nl - at);
+                at = nl + 1;
+                const size_t t1 = line.find('\t'), t2 = line.find('\t', t1 + 1);
+                if (t1 == std::string_view::npos || t2 == std::string_view::npos)
+                    continue;
+                one o{std::string(line.substr(0, t1)), 0, 0};
+                std::from_chars(line.data() + t1 + 1, line.data() + t2, o.index);
+                std::from_chars(line.data() + t2 + 1, line.data() + line.size(), o.bytes);
+                const topic_meta* t = m_topics.find(o.topic);
+                // The daemon's own topics and internal ones stay where they are.
+                if (t && !t->internal && !topic_is_daemons(o.topic))
+                    (*loads)[s].push_back(std::move(o));
+            }
+            if (--*left)
+                return;
+            // The busiest and idlest shards by bytes, and by how many partitions they lead.
+            uint64_t total = 0;
+            uint32_t hot = 0, cold = 0, many = 0, few = 0;
+            std::vector<uint64_t> bytes(loads->size());
+            for (uint32_t i = 0; i < loads->size(); ++i)
+            {
+                for (const auto& o : (*loads)[i])
+                    bytes[i] += o.bytes;
+                total += bytes[i];
+                if (bytes[i] > bytes[hot])
+                    hot = i;
+                if (bytes[i] < bytes[cold])
+                    cold = i;
+                if ((*loads)[i].size() > (*loads)[many].size())
+                    many = i;
+                if ((*loads)[i].size() < (*loads)[few].size())
+                    few = i;
+            }
+            const uint64_t mean = total / loads->size();
+            std::string topic;
+            int32_t index = -1;
+            uint32_t to = 0;
+            if (bytes[hot] > shard_busy_bytes && bytes[hot] > mean + mean / 2 && hot != cold)
+            {
+                // The partition that closes the gap most without passing it.
+                const uint64_t gap = (bytes[hot] - bytes[cold]) / 2;
+                uint64_t best = 0;
+                for (const auto& o : (*loads)[hot])
+                    if (o.bytes <= gap && o.bytes > best && (*loads)[hot].size() > 1)
+                    {
+                        best = o.bytes;
+                        topic = o.topic;
+                        index = o.index;
+                        to = cold;
+                    }
+            }
+            if (index < 0 && (*loads)[many].size() >= (*loads)[few].size() + 2)
+            {
+                // A shard with fewer partitions than another by two (one a --shards change added): the quietest
+                // partition of the fullest goes to it.
+                uint64_t least = UINT64_MAX;
+                for (const auto& o : (*loads)[many])
+                    if (o.bytes < least)
+                    {
+                        least = o.bytes;
+                        topic = o.topic;
+                        index = o.index;
+                        to = few;
+                    }
+            }
+            if (index < 0)
+            {
+                m_balancing = false;
+                return;
+            }
+            move_partition(topic, index, to, [this, alive = m_alive, topic, index](bool moved, std::string why) {
+                if (!*alive)
+                    return;
+                m_balancing = false;
+                if (!moved)
+                    LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + topic + "/" + std::to_string(index) +
+                              " could not move to an idler shard: " + why).c_str());
+            });
+        });
 }
 
 }   // namespace socketley::stream

@@ -48,6 +48,10 @@ enum class verb : uint8_t
     partitions = 34,     // -> a line per partition this shard leads: topic, partition, start, end, bytes, offline
     export_records = 35, // topic, storage runtime, bucket, prefix, from (as consume), to offset (-1 none) -> "<objects> <records>"
     cluster_isr = 36,    // topic, partition, leader broker, n, n brokers -> "ok": a leader's in-sync replicas changed, at shard 0
+    producer_ids = 37,   // -> "<first>": a block of 1000 producer ids, claimed in the controller's log
+    partition_release = 38,   // topic, partition -> "ok": the shard lets the partition go for a move (closed clean)
+    partition_move = 39,      // topic, partition, to shard -> "ok": at shard 0, the partition moved to another shard
+    shard_load = 40,          // -> "<topic>\t<p>\t<bytes>\n" each partition the shard leads, bytes since the last ask
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

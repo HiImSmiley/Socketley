@@ -89,6 +89,9 @@ struct partition
     // In a cluster (P2): whether this shard leads it or follows it as a replica, and the broker that leads it.
     bool leader{true};
     int32_t leader_broker{-1};
+    // Being let go for a move to another shard (no writes taken), and the bytes produced since shard 0 last asked.
+    bool releasing{false};
+    uint64_t bytes_in{0};
     // The replicated high watermark, the least end of the in-sync replicas, which consumers read up to; -1 for a
     // partition of one replica, which reads to its log's.
     int64_t hw{-1};
@@ -658,6 +661,28 @@ private:
     // minutes each partition led elsewhere than its preferred replica given back to it (auto.leader.rebalance).
     void watch_nodes(int64_t now_ms);
     int64_t m_last_rebalance_ms{0};
+    // A partition handed from one shard of this node to another without a copy (its directory is the node's): the
+    // shard leading it lets it go, closed clean, then the topics name the other, which opens it; at shard 0, `done`
+    // once the topics say so.
+    void move_partition(const std::string& topic, int32_t p, uint32_t to_shard, std::function<void(bool, std::string)> done);
+    struct release_wait
+    {
+        std::string topic;
+        int32_t index;
+        uint64_t ticket;
+        int64_t since_ms;
+    };
+    std::vector<release_wait> m_releases;
+    // Partitions this shard let go for a move, not opened again while the topics still name it (30 s at most).
+    std::map<std::pair<std::string, int32_t>, int64_t> m_released;
+    void pump_releases(int64_t now_ms);
+    // Shard 0, every five minutes: the shards' produced bytes asked, and a partition moved from the busiest shard to
+    // the idlest when one carries half again the mean, or when a shard leads two fewer partitions than another (one
+    // --shards added).
+    void balance_shards(int64_t now_ms);
+    int64_t m_last_balance_ms{0};
+    bool m_balancing{false};
+    std::pair<std::string, int32_t> m_compacting_part;
     // ElectLeaders for one partition: `type` 0 its preferred replica, 1 an unclean election where no leader lives;
     // the error Kafka names for it, `t` changed only on none.
     int16_t elect_partition(topic_meta& t, size_t p, int8_t type);
@@ -934,6 +959,13 @@ private:
     uint16_t m_port{9092};
     int64_t m_pid_next{0};
     int64_t m_pid_limit{0};
+    // In a cluster: the block of producer ids this shard hands out and the next one asked for ahead (-1 none); at the
+    // controller, the first id no block has yet (committed) and the first no claim has (its leader's, proposed).
+    int64_t m_pid_spare{-1};
+    bool m_pid_asking{false};
+    int64_t m_pid_block_next{int64_t{1} << 50};
+    int64_t m_pid_block_claimed{0};
+    void ask_producer_ids();
     bool m_stopped{false};
     // The certificate every port presents with --tls, and with --ca the clients' it checks.
     tls_context m_tls;
