@@ -88,6 +88,24 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
 
 bool run_search(const view& v, const search_request& r, search_result& out, search_error& err,
                 const std::string& index_uid);
+// A search of an index kept in partitions, a view each: each searched for the first offset+limit hits, which are
+// merged as a merge across indexes orders them; totals summed and facets counted over every partition's candidates.
+// The candidates are each partition's ordinal o as o * partitions + its place, one bitmap for them all.
+bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
+                search_error& err, const std::string& index_uid);
+
+// What a hit is compared by in a merge, as Meilisearch's weighted_score_values makes it: each run of relevancy ranks
+// as one weighted score, each sort value as itself.
+struct merge_value
+{
+    bool weighted{true};
+    double score{0};
+    hit::part sort;
+};
+std::vector<merge_value> merge_values(const hit& h, double weight);
+// Positive where the first goes before the second, 0 for a tie; the scores are the hits' weighted global scores.
+int compare_merge_values(const std::vector<merge_value>& av, double ascore, const std::vector<merge_value>& bv,
+                         double bscore);
 
 // The values of a facet whose normalized form starts with `query` (with typos by its length), counted in `docs`.
 std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& v, const std::string& facet,

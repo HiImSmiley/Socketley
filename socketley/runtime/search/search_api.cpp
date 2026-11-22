@@ -2019,88 +2019,17 @@ search_run::response search_run::r_multi_search(request& r, who& w)
         std::from_chars(o->s.data(), o->s.data() + o->s.size(), offset);
     if (const jvalue* l = value_at(*federation, "limit"))
         std::from_chars(l->s.data(), l->s.data() + l->s.size(), limit);
-    // What a hit is compared by in the merge, as Meilisearch's weighted_score_values makes it.
-    struct value
-    {
-        bool weighted{true};
-        double score{0};
-        hit::part sort;
-    };
     struct merged
     {
         double score;
         size_t query;
         size_t order;
         std::string json;
-        std::vector<value> values;
+        std::vector<merge_value> values;
     };
-    const auto values_of = [](const hit& h, double weight) {
-        std::vector<value> out;
-        const auto& r = h.parts;
-        size_t i = 0;
-        bool any = false;
-        while (i < r.size())
-        {
-            if (r[i].k == hit::part::kind::rank)
-            {
-                size_t j = i;
-                while (j + 1 < r.size() && r[j + 1].k == hit::part::kind::rank)
-                    ++j;
-                uint64_t rank = 1, max = 1;
-                for (size_t k = i; k <= j; ++k)
-                {
-                    rank = (rank - 1) * r[k].max_rank + r[k].rank;
-                    max *= r[k].max_rank;
-                }
-                out.push_back({true, static_cast<double>(rank) / static_cast<double>(max) * weight, {}});
-                any = true;
-                // The element after a run of ranks is passed over, as Meilisearch's merge passes it over.
-                i = j + 2;
-            }
-            else
-            {
-                out.push_back({false, 0, r[i]});
-                i += 2;
-            }
-        }
-        if (!any)
-            out.push_back({true, weight, {}});
-        return out;
-    };
+    const auto values_of = [](const hit& h, double weight) { return merge_values(h, weight); };
     const auto better = [](const merged& a, const merged& b) {
-        const size_t n = std::min(a.values.size(), b.values.size());
-        for (size_t i = 0; i < n; ++i)
-        {
-            const value& x = a.values[i];
-            const value& y = b.values[i];
-            if (x.weighted && y.weighted)
-            {
-                if (std::fabs(x.score - y.score) <= std::numeric_limits<double>::epsilon())
-                    continue;
-                return x.score > y.score ? 1 : -1;
-            }
-            if (!x.weighted && !y.weighted && x.sort.ascending == y.sort.ascending)
-            {
-                const auto rank_of = [](const hit::part& p) {
-                    return p.k == hit::part::kind::sort_missing ? 0 : p.k == hit::part::kind::sort_string ? 1 : 2;
-                };
-                if (rank_of(x.sort) != rank_of(y.sort))
-                    return rank_of(x.sort) > rank_of(y.sort) ? 1 : -1;
-                if (x.sort.k == hit::part::kind::sort_string && x.sort.text != y.sort.text)
-                    return (x.sort.ascending ? x.sort.text < y.sort.text : x.sort.text > y.sort.text) ? 1 : -1;
-                if (x.sort.k != hit::part::kind::sort_string && x.sort.k != hit::part::kind::sort_missing &&
-                    x.sort.number != y.sort.number)
-                    return (x.sort.ascending ? x.sort.number < y.sort.number : x.sort.number > y.sort.number) ? 1 : -1;
-                continue;
-            }
-            // Kinds that cannot be compared fall back to the weighted global scores.
-            if (std::fabs(a.score - b.score) <= std::numeric_limits<double>::epsilon())
-                return 0;
-            return a.score > b.score ? 1 : -1;
-        }
-        if (a.values.size() != b.values.size())
-            return a.values.size() > b.values.size() ? 1 : -1;
-        return 0;
+        return compare_merge_values(a.values, a.score, b.values, b.score);
     };
     std::vector<merged> all;
     uint64_t total = 0;

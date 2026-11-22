@@ -2728,6 +2728,48 @@ std::string searcher::render(ordinal o, const std::vector<score_part>& parts)
     return out;
 }
 
+// A facet's values put in the order its sortFacetValuesBy asks and cut at maxValuesPerFacet: numbers first, then
+// strings, a string spelled as a number counted with it.
+void order_facet_values(const std::string& name, std::vector<std::pair<std::string, uint64_t>>& nums,
+                        std::vector<std::pair<std::string, uint64_t>>& strs, uint64_t cand_size,
+                        const index_settings& settings, bool have, double lo, double hi, search_result& out)
+{
+    std::string mode = "alpha";
+    if (const auto it = settings.sort_facet_values_by.find(name); it != settings.sort_facet_values_by.end())
+        mode = it->second;
+    else if (const auto star = settings.sort_facet_values_by.find("*"); star != settings.sort_facet_values_by.end())
+        mode = star->second;
+    if (mode == "count" || mode == "sampledCount")
+    {
+        std::stable_sort(nums.begin(), nums.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::stable_sort(strs.begin(), strs.end(), [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : facet_norm(a.first) > facet_norm(b.first);
+        });
+    }
+    else if (cand_size <= 3000)
+        std::sort(nums.begin(), nums.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<std::string, uint64_t>> all;
+    for (auto& n : nums)
+        all.push_back(n);
+    for (auto& s : strs)
+    {
+        bool done = false;
+        for (auto& a : all)
+            if (a.first == s.first)
+            {
+                a.second = s.second;
+                done = true;
+            }
+        if (!done)
+            all.push_back(s);
+    }
+    if (all.size() > settings.max_values_per_facet)
+        all.resize(settings.max_values_per_facet);
+    out.distribution.push_back({name, std::move(all)});
+    if (have)
+        out.stats.push_back({name, {lo, hi}});
+}
+
 void searcher::facets(search_result& out)
 {
     if (m_r.facets.empty())
@@ -2777,40 +2819,69 @@ void searcher::facets(search_result& out)
             if (c)
                 strs.push_back({vals.originals[i], c});
         }
-        std::string mode = "alpha";
-        if (const auto it = m_s.sort_facet_values_by.find(name); it != m_s.sort_facet_values_by.end())
-            mode = it->second;
-        else if (const auto star = m_s.sort_facet_values_by.find("*"); star != m_s.sort_facet_values_by.end())
-            mode = star->second;
-        if (mode == "count" || mode == "sampledCount")
-        {
-            std::stable_sort(nums.begin(), nums.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-            std::stable_sort(strs.begin(), strs.end(), [](const auto& a, const auto& b) {
-                return a.second != b.second ? a.second > b.second : facet_norm(a.first) > facet_norm(b.first);
-            });
-        }
-        else if (cand.size() <= 3000)
-            std::sort(nums.begin(), nums.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        std::vector<std::pair<std::string, uint64_t>> all;
-        for (auto& n : nums)
-            all.push_back(n);
-        for (auto& s : strs)
-        {
-            bool done = false;
-            for (auto& a : all)
-                if (a.first == s.first)
+        order_facet_values(name, nums, strs, cand.size(), m_s, have, lo, hi, out);
+    }
+}
+
+// A search of an index kept in partitions: the facets counted over each partition's candidates, a value's counts
+// summed by its normalized form (the first partition's spelling kept), then ordered and cut as one view's are.
+void count_facets(const std::vector<std::pair<const view*, const bitmap*>>& parts, const search_request& r,
+                  const index_settings& s, search_result& out)
+{
+    if (r.facets.empty() || parts.empty())
+        return;
+    out.has_facets = true;
+    std::vector<std::string> names;
+    for (const auto& [v, cand] : parts)
+        for (const auto& name : v->fields->names())
+            for (const auto& p : r.facets)
+                if ((p == "*" || pattern_matches(p, name)) && std::find(names.begin(), names.end(), name) == names.end())
                 {
-                    a.second = s.second;
-                    done = true;
+                    bool filterable = false;
+                    for (const auto& f : s.filterable)
+                        filterable = filterable || pattern_matches(f.pattern, name);
+                    if (filterable)
+                        names.push_back(name);
                 }
-            if (!done)
-                all.push_back(s);
+    std::sort(names.begin(), names.end());
+    uint64_t cand_size = 0;
+    for (const auto& [v, cand] : parts)
+        cand_size += cand->size();
+    for (const auto& name : names)
+    {
+        std::map<double, uint64_t> numbers;
+        std::map<std::string, std::pair<std::string, uint64_t>> strings;
+        for (const auto& [v, cand] : parts)
+        {
+            const auto vals = v->values_of(name, false);
+            for (size_t i = 0; i < vals.numbers.size(); ++i)
+                if (const uint64_t c = vals.number_docs[i].and_size(*cand))
+                    numbers[vals.numbers[i]] += c;
+            for (size_t i = 0; i < vals.strings.size(); ++i)
+                if (const uint64_t c = vals.string_docs[i].and_size(*cand))
+                {
+                    auto [it, made] = strings.try_emplace(vals.strings[i], vals.originals[i], 0);
+                    it->second.second += c;
+                }
         }
-        if (all.size() > m_s.max_values_per_facet)
-            all.resize(m_s.max_values_per_facet);
-        out.distribution.push_back({name, std::move(all)});
+        std::vector<std::pair<std::string, uint64_t>> nums, strs;
+        double lo = 0, hi = 0;
+        const bool have = !numbers.empty();
         if (have)
-            out.stats.push_back({name, {lo, hi}});
+        {
+            lo = numbers.begin()->first;
+            hi = numbers.rbegin()->first;
+        }
+        for (const auto& [n, c] : numbers)
+        {
+            std::string t = fmt_double(n);
+            if (t.size() > 2 && t.compare(t.size() - 2, 2, ".0") == 0)
+                t.resize(t.size() - 2);
+            nums.push_back({std::move(t), c});
+        }
+        for (auto& [norm, oc] : strings)
+            strs.push_back({oc.first, oc.second});
+        order_facet_values(name, nums, strs, cand_size, s, have, lo, hi, out);
     }
 }
 
@@ -2991,6 +3062,140 @@ bool run_search(const view& v, const search_request& r, search_result& out, sear
     out = search_result{};
     searcher s(v, r, index_uid);
     return s.run(out, err);
+}
+
+std::vector<merge_value> merge_values(const hit& h, double weight)
+{
+    std::vector<merge_value> out;
+    const auto& r = h.parts;
+    size_t i = 0;
+    bool any = false;
+    while (i < r.size())
+    {
+        if (r[i].k == hit::part::kind::rank)
+        {
+            size_t j = i;
+            while (j + 1 < r.size() && r[j + 1].k == hit::part::kind::rank)
+                ++j;
+            uint64_t rank = 1, max = 1;
+            for (size_t k = i; k <= j; ++k)
+            {
+                rank = (rank - 1) * r[k].max_rank + r[k].rank;
+                max *= r[k].max_rank;
+            }
+            out.push_back({true, static_cast<double>(rank) / static_cast<double>(max) * weight, {}});
+            any = true;
+            // The element after a run of ranks is passed over, as Meilisearch's merge passes it over.
+            i = j + 2;
+        }
+        else
+        {
+            out.push_back({false, 0, r[i]});
+            i += 2;
+        }
+    }
+    if (!any)
+        out.push_back({true, weight, {}});
+    return out;
+}
+
+int compare_merge_values(const std::vector<merge_value>& av, double ascore, const std::vector<merge_value>& bv,
+                         double bscore)
+{
+    const size_t n = std::min(av.size(), bv.size());
+    for (size_t i = 0; i < n; ++i)
+    {
+        const merge_value& x = av[i];
+        const merge_value& y = bv[i];
+        if (x.weighted && y.weighted)
+        {
+            if (std::fabs(x.score - y.score) <= std::numeric_limits<double>::epsilon())
+                continue;
+            return x.score > y.score ? 1 : -1;
+        }
+        if (!x.weighted && !y.weighted && x.sort.ascending == y.sort.ascending)
+        {
+            const auto rank_of = [](const hit::part& p) {
+                return p.k == hit::part::kind::sort_missing ? 0 : p.k == hit::part::kind::sort_string ? 1 : 2;
+            };
+            if (rank_of(x.sort) != rank_of(y.sort))
+                return rank_of(x.sort) > rank_of(y.sort) ? 1 : -1;
+            if (x.sort.k == hit::part::kind::sort_string && x.sort.text != y.sort.text)
+                return (x.sort.ascending ? x.sort.text < y.sort.text : x.sort.text > y.sort.text) ? 1 : -1;
+            if (x.sort.k != hit::part::kind::sort_string && x.sort.k != hit::part::kind::sort_missing &&
+                x.sort.number != y.sort.number)
+                return (x.sort.ascending ? x.sort.number < y.sort.number : x.sort.number > y.sort.number) ? 1 : -1;
+            continue;
+        }
+        // Kinds that cannot be compared fall back to the weighted global scores.
+        if (std::fabs(ascore - bscore) <= std::numeric_limits<double>::epsilon())
+            return 0;
+        return ascore > bscore ? 1 : -1;
+    }
+    if (av.size() != bv.size())
+        return av.size() > bv.size() ? 1 : -1;
+    return 0;
+}
+
+bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
+                search_error& err, const std::string& index_uid)
+{
+    if (parts.size() == 1)
+        return run_search(*parts[0], r, out, err, index_uid);
+    out = search_result{};
+    if (parts.empty())
+        return true;
+    const bool page_mode = r.page || r.hits_per_page;
+    const size_t hpp = r.hits_per_page.value_or(20), page = r.page.value_or(1);
+    const size_t offset = page_mode ? (page == 0 ? 0 : (page - 1) * hpp) : r.offset;
+    const size_t limit = page_mode ? (page == 0 ? 0 : hpp) : r.limit;
+    search_request each = r;
+    each.page.reset();
+    each.hits_per_page.reset();
+    each.offset = 0;
+    each.limit = offset + limit;
+    each.facets.clear();
+    struct merged
+    {
+        size_t part, order;
+        hit h;
+        std::vector<merge_value> values;
+    };
+    std::vector<merged> all;
+    std::vector<search_result> results(parts.size());
+    std::vector<uint32_t> cands;
+    const uint32_t n = static_cast<uint32_t>(parts.size());
+    for (uint32_t k = 0; k < n; ++k)
+    {
+        if (!run_search(*parts[k], each, results[k], err, index_uid))
+            return false;
+        out.total += results[k].total;
+        for (size_t i = 0; i < results[k].hits.size(); ++i)
+        {
+            hit& h = results[k].hits[i];
+            auto values = merge_values(h, 1.0);
+            all.push_back({k, i, std::move(h), std::move(values)});
+        }
+        results[k].candidates.each([&](uint32_t o) {
+            cands.push_back(o * n + k);
+            return true;
+        });
+    }
+    std::stable_sort(all.begin(), all.end(), [](const merged& a, const merged& b) {
+        const int c = compare_merge_values(a.values, a.h.score, b.values, b.h.score);
+        if (c != 0)
+            return c > 0;
+        return a.order != b.order ? a.order < b.order : a.part < b.part;
+    });
+    for (size_t i = offset; i < all.size() && i < offset + limit; ++i)
+        out.hits.push_back(std::move(all[i].h));
+    std::sort(cands.begin(), cands.end());
+    out.candidates = bitmap::from_sorted(cands);
+    std::vector<std::pair<const view*, const bitmap*>> counted;
+    for (uint32_t k = 0; k < n; ++k)
+        counted.push_back({parts[k].get(), &results[k].candidates});
+    count_facets(counted, r, *parts[0]->settings, out);
+    return true;
 }
 
 std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& v, const std::string& facet,
