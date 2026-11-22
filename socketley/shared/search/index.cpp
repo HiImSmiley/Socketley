@@ -35,7 +35,8 @@ bool index_settings::cuts_differently(const index_settings& o) const
     return separator_tokens != o.separator_tokens || non_separator_tokens != o.non_separator_tokens ||
            dictionary != o.dictionary || stop_words != o.stop_words || cjk_pairs != o.cjk_pairs ||
            roles.stem != o.roles.stem || roles.decompound != o.roles.decompound ||
-           roles.decompound_dict != o.roles.decompound_dict || roles.embedders != o.roles.embedders;
+           roles.decompound_dict != o.roles.decompound_dict || roles.embedders != o.roles.embedders ||
+           roles.dates != o.roles.dates;
 }
 
 bool pattern_matches(std::string_view pattern, std::string_view name)

@@ -792,7 +792,8 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     }
     for (const auto& [name, value] : patch.members)
     {
-        bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound";
+        bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound" ||
+                     name == "x-socketley-dates";
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
         if (!known)
@@ -807,6 +808,23 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     jvalue next = settings;
     for (const auto& [name, value] : patch.members)
     {
+        // socketley's own: the fields whose ISO 8601 dates are numbers too (an Elasticsearch mapping's date fields).
+        if (name == "x-socketley-dates")
+        {
+            bool strings = value.k == jvalue::kind::array;
+            for (const jvalue& x : value.items)
+                strings = strings && x.k == jvalue::kind::string;
+            if (value.k == jvalue::kind::null || (strings && value.items.empty()))
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-dates"; });
+            else if (strings)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("bad_request", type_error(".x-socketley-dates", "an array of strings", value));
+                return false;
+            }
+            continue;
+        }
         // socketley's own: compounds split into their parts (true), or not (false, null).
         if (name == "x-socketley-decompound")
         {
@@ -965,6 +983,9 @@ index_settings typed_settings(const jvalue& s)
         t.prefix_search = ps->s != "disabled";
     if (const jvalue* st = value_at(s, "x-socketley-stemming"); st && st->k == jvalue::kind::string)
         t.roles.stem = st->s;
+    if (const jvalue* ds = value_at(s, "x-socketley-dates"); ds && ds->k == jvalue::kind::array)
+        for (const jvalue& x : ds->items)
+            t.roles.dates.push_back(x.s);
     if (const jvalue* dc = value_at(s, "x-socketley-decompound"); dc && dc->k == jvalue::kind::boolean)
         t.roles.decompound = dc->b;
     if (const jvalue* em = value_at(s, "embedders"); em && em->k == jvalue::kind::object)

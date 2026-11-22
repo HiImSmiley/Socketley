@@ -1,6 +1,8 @@
 #include "segment.h"
 
+#include "dates.h"
 #include "embedder.h"
+#include "index.h"
 #include "stem.h"
 #include "decompound.h"
 
@@ -557,11 +559,15 @@ private:
                     f.empties.push_back(m_o);
                 else
                     add_string(f, facet_norm(v.s), v.s);
-                // A string that reads as a number is a number to filters and sorting too.
+                // A string that reads as a number is a number to filters and sorting too, and a date in a date field
+                // its milliseconds.
                 double d = 0;
                 const auto r = std::from_chars(v.s.data(), v.s.data() + v.s.size(), d);
                 if (!v.s.empty() && r.ec == std::errc{} && r.ptr == v.s.data() + v.s.size() && std::isfinite(d))
                     f.numbers[d].push_back(m_o);
+                else if (int64_t ms = 0; m_roles && !m_roles->dates.empty() && v.s.size() >= 10 &&
+                                         v.s[4] == '-' && dated(path) && parse_iso_date(v.s, ms))
+                    f.numbers[static_cast<double>(ms)].push_back(m_o);
                 break;
             }
             default: return;
@@ -576,6 +582,14 @@ private:
         }
         const uint32_t start = call(id);
         words(id, text, start);
+    }
+
+    bool dated(const std::string& path) const
+    {
+        for (const std::string& p : m_roles->dates)
+            if (pattern_matches(p, path))
+                return true;
+        return false;
     }
 
     void add_string(builder::facet_build& f, const std::string& norm, const std::string& original)
