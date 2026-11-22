@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -87,6 +88,12 @@ struct resolver_options
     // empty turns validation off, and every answer is then insecure.
     bool validate{true};
     std::vector<std::string> anchors;
+    // Anchors of zones below the root (--trust-anchor): DS data by zone (lower case wire). Such a zone's keys are judged
+    // by these and never by its parent's DS, which may say it is unsigned, or not be there at all.
+    std::map<std::string, std::vector<std::string>> zone_anchors;
+    // Negative trust anchors (RFC 7646): a zone (and every name below it) whose answers are given unvalidated, as
+    // insecure, until the wall clock's second `until` (0 for no end).
+    std::vector<std::pair<std::string, int64_t>> nta;
     // The time signatures are judged at, in seconds since 1970; 0 for the clock's.
     uint32_t fixed_time{0};
 };
@@ -123,6 +130,14 @@ public:
     virtual bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) = 0;
     // `ticket` no longer wanted: whatever it holds is let go and nothing more is reported for it.
     virtual void cancel(uint64_t ticket) = 0;
+    // The root's DNSKEY set, validated by the anchors in force, with its signatures and the set's TTL: where RFC 5011's
+    // state of each key is kept by whoever keeps it.
+    virtual void root_keys(const std::vector<std::string>& keys, const std::vector<std::string>& sigs, uint32_t ttl)
+    {
+        (void)keys;
+        (void)sigs;
+        (void)ttl;
+    }
 };
 
 class resolver
@@ -150,6 +165,10 @@ public:
 
     size_t busy() const { return m_jobs.size(); }
     void set_options(resolver_options o) { m_o = std::move(o); }
+    // The anchors, the zones' anchors and the negative anchors replaced, and every zone's trust found again, as an
+    // anchor added, rolled or taken away changes what each zone's keys are judged by.
+    void set_trust(std::vector<std::string> anchors, std::map<std::string, std::vector<std::string>> zone_anchors,
+                   std::vector<std::pair<std::string, int64_t>> nta);
     const resolver_options& options() const { return m_o; }
 
     struct counters

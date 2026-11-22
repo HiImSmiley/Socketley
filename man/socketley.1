@@ -16436,6 +16436,13 @@ key, so a primary is given
 .BI base64( secret )
 as the key's secret. Read at each transfer, so an edit is in force at the next.
 .TP
+.BI \-\-trust\-anchor " file"
+Trust anchors of its own, a DS or a DNSKEY record a line in zone file form
+.RB ( "example.lab. IN DS 12345 13 2 ..." ):
+the root's beside the built\-in keys, another zone's making it an island of
+trust whose keys are judged by its anchor and never by its parent, which may
+not delegate it at all. Read at start.
+.TP
 .BI \-\-dot " port"
 DNS over TLS (RFC 7858) on this port, usually 853: the same questions as port
 53 over TCP, under TLS 1.2 or 1.3, with ALPN
@@ -17050,6 +17057,39 @@ and the URL as a QR code in the terminal (light modules drawn, for a dark
 background).
 .B show
 says it again.
+.TP
+.B anchors
+The trust anchors in force: the root's keys with their RFC 5011 state
+.RB ( addpend
+with the seconds until it is trusted,
+.BR valid ,
+.B missing
+or
+.BR revoked ),
+the anchors of
+.BR \-\-trust\-anchor ,
+and the negative trust anchors. The root's keys are followed by RFC 5011: a
+new KSK the root signs with is trusted 30 days after it was first seen, one
+that revokes itself (its REVOKE bit and its own signature) is no longer, and one
+gone is kept as missing until it comes back; shard 0 keeps their state in
+.IR state\-dir /dns/ name .resolver/anchors
+and asks for the root's keys again within half their TTL, so a rollover is
+followed by a resolver no client asks through. Counted as
+.BR socketley_dns_trust_anchors {state}.
+.TP
+.BI "nta add " zone " \fR[\fB\-\-for\fR \fIduration\fR] | nta del " zone " | nta list"
+A negative trust anchor (RFC 7646): the zone and every name below it are
+answered unvalidated, as insecure, for an hour unless
+.B \-\-for
+says (a week at most), while a zone whose keys are broken is mended. The
+machine's own zones under a name no parent delegates (the special\-use names,
+.BR lan ,
+.BR home ,
+.BR corp ,
+.BR localdomain ,
+.BR intranet ,
+.BR private )
+are negative trust anchors without being named.
 .TP
 .BI "profile " device " \fR[\fB\-\-dot\fR]"
 A link to the device's Apple configuration profile

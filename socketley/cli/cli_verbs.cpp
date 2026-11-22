@@ -67,6 +67,8 @@ constexpr verb verbs[] = {
      "record add <name> <type> <value> [--ttl <seconds>] [--clients <who>,...] | record del <name> [type [value]] | record list"},
     {"dns", "device", "verb", shape::name_verb_rest, {}, "device add <name> [--group <group>] | device del <name> | device show <name> | device list"},
     {"dns", "profile", "verb", shape::name_verb_rest, {}, "profile <device> [--dot]"},
+    {"dns", "anchors", "verb", shape::name_verb_rest, {}, "anchors"},
+    {"dns", "nta", "verb", shape::name_verb_rest, {}, "nta add <zone> [--for <duration>] | nta del <zone> | nta list"},
     {"tunnel", "invite", "tunnel", shape::name_verb_rest, {}, "invite <agent> [--http ..] [--tcp ..] [--udp ..]"},
     {"tunnel", "set", "tunnel", shape::name_verb_rest, {}, "set <agent> [--http ..] [--tcp ..] [--udp ..]"},
     {"tunnel", "list", "tunnel", shape::name_verb_rest, {}, "list"},

@@ -406,11 +406,15 @@ std::string usage(std::string_view verb)
         return "usage: device add <name> [--group <group>] | device del <name> | device show <name> | device list";
     if (verb == "profile")
         return "usage: profile <device> [--dot]";
+    if (verb == "anchors")
+        return "usage: anchors";
+    if (verb == "nta")
+        return "usage: nta add <zone> [--for <duration>] | nta del <zone> | nta list";
     return {};
 }
 
 constexpr std::string_view shard0_verbs[] = {"lookup", "lists", "log", "block", "allow", "pause",
-                                             "group", "client", "record", "device", "profile"};
+                                             "group", "client", "record", "device", "profile", "anchors", "nta"};
 
 // 128 random bits in the 32 letters and digits of base32 (lower case), 26 of them: a label of a DoT name, a segment of
 // a DoH path, a token of a link. Empty when the system has no randomness to give.
@@ -786,6 +790,76 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
                         return true;
                     },
                     changed);
+            },
+            std::move(done));
+        return true;
+    }
+    if (verb == "anchors")
+    {
+        if (!a.plain.empty() || !a.flags.empty())
+            return refuse("anchors takes nothing"), true;
+        done(anchors_text());
+        return true;
+    }
+    if (verb == "nta")
+    {
+        if (const std::string u = a.unknown({"--for"}); !u.empty())
+            return refuse("nta does not take " + u), true;
+        const std::string sub = a.plain.empty() ? std::string("list") : a.plain[0];
+        if (sub == "list")
+        {
+            std::string out;
+            for (const auto& [zone, until] : m_ntas)
+                out += to_text(zone) + "\tuntil " + std::to_string(until) + "\n";
+            done(out);
+            return true;
+        }
+        if ((sub != "add" && sub != "del") || a.plain.size() != 2)
+            return refuse("nta add or del and a zone"), true;
+        std::string wire;
+        const std::string zone_text = a.plain[1];
+        if (!host_to_wire(zone_text, wire))
+            return refuse("'" + zone_text + "' is not a zone's name"), true;
+        // An hour unless said, a week at most: a negative anchor is a stopgap while a zone's keys are mended (RFC 7646).
+        uint64_t secs = 3600;
+        if (a.has("--for") &&
+            (parse_duration_seconds(a.get("--for"), 7ull * 86400, secs) != duration_parse::ok || secs == 0))
+            return refuse("--for takes how long, at most 7d, as 1h"), true;
+        const std::string path = nta_path();
+        const bool add = sub == "add";
+        const int64_t until = wall::now_sec() + static_cast<int64_t>(secs);
+        off_loop(
+            [path, wire, zone_text, add, until](bool&) -> std::string {
+                std::string text;
+                socketley::read_file(path, text, socketley::read_options{true, size_t(1) << 20, false});
+                std::string out;
+                bool found = false;
+                const int64_t now = wall::now_sec();
+                for (std::string_view rest = text; !rest.empty();)
+                {
+                    const size_t nl = rest.find('\n');
+                    const std::string line(rest.substr(0, nl));
+                    rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+                    std::istringstream w(line);
+                    std::string z, zw;
+                    int64_t u = 0;
+                    if (!(w >> z >> u) || !host_to_wire(z, zw) || (u && u <= now))
+                        continue;   // a line that does not read, or one past its time, is dropped
+                    if (zw == wire)
+                    {
+                        found = true;
+                        continue;
+                    }
+                    out += line + "\n";
+                }
+                if (add)
+                    out += zone_text + " " + std::to_string(until) + "\n";
+                else if (!found)
+                    return "error: no negative trust anchor for " + zone_text + "\n";
+                std::string why;
+                if (!socketley::replace_file(path, out, socketley::durability::data, &why))
+                    return "error: " + why + "\n";
+                return std::string();
             },
             std::move(done));
         return true;

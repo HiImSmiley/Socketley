@@ -131,8 +131,33 @@ void resolver::wake(int64_t now_ms)
     }
 }
 
+void resolver::set_trust(std::vector<std::string> anchors, std::map<std::string, std::vector<std::string>> zone_anchors,
+                         std::vector<std::pair<std::string, int64_t>> nta)
+{
+    m_o.anchors = std::move(anchors);
+    m_o.zone_anchors = std::move(zone_anchors);
+    m_o.nta = std::move(nta);
+    // A zone being found keeps its slot, so the jobs waiting on it are woken; the rest are found again when asked.
+    std::erase_if(m_trust, [](const auto& p) { return !p.second->fetching; });
+}
+
 const resolver::trust* resolver::want_trust(const std::string& zone, uint64_t id, int64_t now_ms)
 {
+    // Under a negative trust anchor: insecure, nothing fetched (RFC 7646).
+    if (!m_o.nta.empty())
+    {
+        const int64_t wall = static_cast<int64_t>(wall_now());
+        for (const auto& [z, until] : m_o.nta)
+            if ((until == 0 || wall < until) && (zone == z || is_subdomain(zone, z)))
+            {
+                static const trust untrusted = [] {
+                    trust t;
+                    t.state = security::insecure;
+                    return t;
+                }();
+                return &untrusted;
+            }
+    }
     auto& slot = m_trust[zone];
     if (!slot)
         slot = std::make_unique<trust>();
@@ -152,7 +177,8 @@ const resolver::trust* resolver::want_trust(const std::string& zone, uint64_t id
         t->fetching = true;
         t->state = security::indeterminate;
         ++m_c.trust_fetches;
-        const bool root = zone.size() == 1;
+        // The root, and a zone of --trust-anchor, start at their keys: their anchors stand where a parent's DS would.
+        const bool root = zone.size() == 1 || m_o.zone_anchors.contains(zone);
         waiter w;
         w.trust_zone = zone;
         w.trust_stage = root ? 2 : 1;
@@ -255,10 +281,15 @@ void resolver::trust_step(const std::string& zone, uint8_t stage, uint8_t rc, co
             else if (r.type == type::RRSIG && r.owner == zone && covered_of(r.rdata) == type::DNSKEY)
                 sigs.push_back(r.rdata);
         }
-        const std::vector<std::string>& ds = zone.size() == 1 ? m_o.anchors : t.ds;
+        const auto anchored = m_o.zone_anchors.find(zone);
+        const std::vector<std::string>& ds = zone.size() == 1                 ? m_o.anchors
+                                             : anchored != m_o.zone_anchors.end() ? anchored->second
+                                                                              : t.ds;
         validation_budget b;
         const verdict v = keys.empty() ? verdict{security::bogus, ede::dnskey_missing}
                                        : validate_dnskeys(zone, keys, sigs, ds, wall_now(), b);
+        if (zone.size() == 1 && v.state == security::secure)
+            m_io.root_keys(keys, sigs, ttl);
         t.state = v.state;
         t.ede = v.ede;
         t.keys = std::move(keys);

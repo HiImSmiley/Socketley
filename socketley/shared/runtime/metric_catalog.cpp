@@ -362,6 +362,9 @@ constexpr family dns_blocked_by_list{"socketley_dns_blocked_by_list_total", kind
 constexpr family dns_blocked_by_group{"socketley_dns_blocked_by_group_total", kind::counter,
                                       "Questions a resolver blocked, by the asking client's group."};
 
+constexpr family dns_trust_anchors{"socketley_dns_trust_anchors", kind::gauge,
+                                   "The root's keys a resolver follows (RFC 5011), by their state."};
+
 constexpr field dns_fields[] = {
     SOCKETLEY_QUIC_FIELDS,
     gauge("zones", "socketley_dns_zones", "Zones a dns runtime serves.", merge::first),
@@ -404,6 +407,8 @@ constexpr field dns_fields[] = {
     counter("blocked", "socketley_dns_blocked_total", "Questions a resolver's lists, script or policy blocked."),
     field{"blocked_list_", dns_blocked_by_list, "list", {}, merge::sum, true},
     field{"blocked_group_", dns_blocked_by_group, "group", {}, merge::sum, true},
+    field{"trust_anchors_", dns_trust_anchors, "state", {}, merge::max, true},
+    gauge("nta", "socketley_dns_negative_trust_anchors", "Zones a resolver gives unvalidated (RFC 7646).", merge::max),
     counter("rate_limited", "socketley_dns_rate_limited_total", "Questions past a client's --rate-limit."),
     counter("resolver_servfail", "socketley_dns_resolver_servfail_total", "Questions a resolver answered SERVFAIL."),
     counter("upstream_queries", "socketley_dns_upstream_queries_total", "Questions a resolver sent upstream."),

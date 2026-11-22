@@ -223,6 +223,7 @@ struct runtime_config
     bool dns_doh_unix = false;
     std::string dns_policy;
     std::string dns_keys;
+    std::string dns_trust_anchor;
 
     // Sync
     std::string sync_dir;

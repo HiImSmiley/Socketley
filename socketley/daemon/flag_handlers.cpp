@@ -1850,6 +1850,20 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_logs_keep(secs);
             return 0;
         }
+        // Trust anchors of its own: DS or DNSKEY lines.
+        case fnv1a("--trust-anchor"):
+        {
+            const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            if (v.empty() || v.front() != '/')
+            {
+                flag_out() << "--trust-anchor requires the absolute path of a file of DS or DNSKEY lines, such as "
+                              "/etc/socketley/anchors\n";
+                return 1;
+            }
+            ++i;
+            dns->set_trust_anchor(v);
+            return 0;
+        }
         // TSIG keys for its rpz:// feeds, `name secret` a line, as every --keys file is written.
         case fnv1a("--keys"):
         {

@@ -168,6 +168,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_policy(cfg.dns_policy);
     if (asked("keys", !cfg.dns_keys.empty()))
         dns.set_keys_path(cfg.dns_keys);
+    if (asked("trust_anchor", !cfg.dns_trust_anchor.empty()))
+        dns.set_trust_anchor(cfg.dns_trust_anchor);
 }
 
 void apply_sync_config(sync_instance& sy, const runtime_config& cfg, bool by_presence)

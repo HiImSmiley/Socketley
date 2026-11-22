@@ -460,6 +460,9 @@ bool resolve_role::start(std::string& why)
     }
     else
         o.anchors = root_anchors();
+    m_base_anchors = o.anchors;
+    if (!load_trust_anchor(why))
+        return false;
 
     // The cache every shard of this runtime shares, the region the daemon made of the whole --maxmemory; a worker
     // the daemon handed none (an older daemon, a region that could not be made) keeps today's own share of it.
@@ -558,6 +561,12 @@ bool resolve_role::start(std::string& why)
         m_policy_path = (std::filesystem::path(m_lists_image).parent_path() / "policy").string();
     load_policy();
     follow_mesh();
+    // What it trusts: the root's keys as RFC 5011 last saw them, the NTAs, --trust-anchor's; the root's keys asked
+    // within the minute, so a key state is begun or brought up to date without waiting for a client.
+    load_5011();
+    load_ntas();
+    apply_trust();
+    m_root_refresh_ms = now_ms() + 60 * 1000;
     if (m_lists_leader)
         load_lists();
     else
@@ -1304,6 +1313,7 @@ void resolve_role::tick()
         }
     follow_edit();
     follow_mesh();
+    follow_trust();
     if (m_lists_leader)
         fetch_lists(false);
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
@@ -2812,6 +2822,16 @@ std::string resolve_role::stats_lines() const
     };
     tops("top_name", m_top_names);
     tops("top_blocked", m_top_blocked);
+    // The root's keys by their RFC 5011 state, for socketley_dns_trust_anchors{state}.
+    {
+        size_t n[4] = {0, 0, 0, 0};
+        for (const auto& k : m_5011)
+            ++n[static_cast<uint8_t>(k.st)];
+        static constexpr const char* names[] = {"addpend", "valid", "missing", "revoked"};
+        for (int i = 0; i < 4; ++i)
+            out << "trust_anchors_" << names[i] << ":" << n[i] << "\n";
+        out << "nta:" << (m_resolver ? m_resolver->options().nta.size() : 0) << "\n";
+    }
     {
         // The counts by index stay until the lists or the policy change, so a copy of the maps takes them.
         auto by_list = m_blocked_by_list;

@@ -139,6 +139,7 @@ public:
     // resolver_transport
     bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) override;
     void cancel(uint64_t ticket) override;
+    void root_keys(const std::vector<std::string>& keys, const std::vector<std::string>& sigs, uint32_t ttl) override;
 
     // A verb of `socketley <name> <verb> ...` (dns_verbs.cpp), answered through `done` once, now or on a later turn;
     // false for no verb of a resolver's.
@@ -283,6 +284,39 @@ private:
         int64_t mtime_ns{0};
         bool operator==(const list_stamp&) const = default;
     };
+    // ─── Trust (dns_trust.cpp) ───
+    // RFC 5011: each root KSK seen, its state and since when (wall seconds); kept by shard 0 in <resolver>/anchors,
+    // read by the others whenever it changes.
+    struct anchor_key
+    {
+        std::string dnskey;   // its data, the REVOKE bit as the key carries it now
+        enum class state : uint8_t { addpend, valid, missing, revoked } st{state::addpend};
+        int64_t since{0};
+    };
+    std::vector<anchor_key> m_5011;
+    list_stamp m_anchors_stamp;
+    // --trust-anchor's root DS (added to the built-in ones) and its zones' DS.
+    std::vector<std::string> m_given_root;
+    std::map<std::string, std::vector<std::string>> m_given_zones;
+    // The root's anchors the runtime started with: the built-in KSKs, or SOCKETLEY_DNS_TRUST_ANCHOR's.
+    std::vector<std::string> m_base_anchors;
+    // Negative trust anchors from <resolver>/nta (the nta verb), and the machine's own undelegated zones.
+    std::vector<std::pair<std::string, int64_t>> m_ntas;
+    list_stamp m_nta_stamp;
+    int64_t m_root_refresh_ms{0};
+    std::string anchors_path() const { return resolver_dir() + "/anchors"; }
+    std::string nta_path() const { return resolver_dir() + "/nta"; }
+    // --trust-anchor read at start; false with why.
+    bool load_trust_anchor(std::string& why);
+    void load_5011();
+    void save_5011() const;
+    void load_ntas();
+    void follow_trust();
+    // The anchors in force given to the resolver: the root's from RFC 5011's valid and missing keys (the built-in and
+    // --trust-anchor's DS until a key set was seen), the zones', and the NTAs with the machine's undelegated zones.
+    void apply_trust();
+    std::string anchors_text() const;
+    static int64_t holddown_s();
     // The mesh runtimes' files as follow_mesh() last read them.
     std::map<std::string, list_stamp> m_mesh_stamps;
     std::string m_lists_from;
