@@ -647,6 +647,28 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
     o += r.body;
 }
 
+std::string_view search_run::api_of(const request& r, bool typesense_key)
+{
+    // As plan 7.5 orders it: Typesense by its header or its paths, Meilisearch by its paths, then Elasticsearch, whose
+    // index names cannot begin with `_` nor be one of Meilisearch's paths.
+    const std::string_view first = r.parts.empty() ? std::string_view() : std::string_view(r.parts[0]);
+    if (typesense_key || first == "collections" || first == "multi_search" || first == "aliases")
+        return "typesense";
+    static constexpr std::string_view meili[] = {"indexes",   "multi-search", "keys",         "tasks",
+                                                  "batches",   "health",       "version",      "stats",
+                                                  "dumps",     "snapshots",    "swap-indexes", "experimental-features",
+                                                  "metrics",   "webhooks"};
+    for (const std::string_view m : meili)
+        if (first == m)
+            return "meilisearch";
+    if (r.parts.empty())
+        return r.method == "GET" || r.method == "HEAD" ? "elasticsearch" : "meilisearch";
+    if ((!first.empty() && first.front() == '_') || (r.parts.size() > 1 && r.parts[1].starts_with('_')) ||
+        (r.parts.size() == 1 && (r.method == "PUT" || r.method == "HEAD" || r.method == "DELETE")))
+        return "elasticsearch";
+    return "meilisearch";
+}
+
 void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
 {
     while (socketley::http::conn_server::takes_more(*c))
@@ -656,6 +678,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         request r;
         bool meta = false;
         bool acrm = false;
+        bool typesense_key = false;
         const int got = socketley::http::take_request(c->in, max_head, m_owner.get_max_packet(), v, refusal,
                                                       [&](std::string_view f, std::string_view value) {
             if (header_name_equals(f, "authorization", 13))
@@ -672,6 +695,8 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 r.acrh.assign(value);
             else if (header_name_equals(f, "x-forwarded-for", 15))
                 r.forwarded_for.assign(value);
+            else if (header_name_equals(f, "x-typesense-api-key", 19))
+                typesense_key = true;
         });
         if (got == 0)
             break;
@@ -737,6 +762,19 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             if (at < r.path.size())
                 r.parts.push_back(url_decode(r.path.substr(at, end == std::string::npos ? std::string::npos : end - at)));
             at = end == std::string::npos ? r.path.size() : end;
+        }
+        // The API the request speaks: one --apis leaves out is not found, one named but not answered yet is 501.
+        if (const std::string_view api = api_of(r, typesense_key); api != "meilisearch")
+        {
+            const std::string list = "," + std::string(m_owner.get_apis()) + ",";
+            response other;
+            other.status = list.find("," + std::string(api) + ",") == std::string::npos ? 404 : 501;
+            if (other.status == 501)
+                other.body = api_fail("not_implemented", "The " + std::string(api) +
+                                                             " API is not answered by this version of socketley.")
+                                 .json();
+            answer(c, other, r.origin);
+            continue;
         }
         const response out = route(r);
         if (out.status == 403 && out.body.find("\"invalid_api_key\"") != std::string::npos)

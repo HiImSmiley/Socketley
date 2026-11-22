@@ -121,6 +121,8 @@ private:
     // The answer, with the CORS lines --origins gives a browser's `origin` (none where it is empty).
     void answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, std::string_view origin);
     response route(request& r);
+    // The API `r` speaks: meilisearch, elasticsearch or typesense.
+    static std::string_view api_of(const request& r, bool typesense_key);
 
     // ---- who asks ----
     struct who
