@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -152,15 +153,24 @@ struct segment
     std::vector<uint8_t> word_lcp, lcp_block_min;
     // For each start of 1 to 4 bytes that 100 words or more begin with (the word equal to it aside), as Meilisearch
     // keeps a prefix database: its documents, ascending, and per document the least position in each field any of
-    // those words stands at, as make_pos().  Made with key_local; a short prefix's documents and its attribute and
-    // word-position ranks read it instead of every position of every word under it.
+    // those words stands at, as make_pos().  A short prefix's documents and its attribute and word-position ranks read
+    // it instead of every position of every word under it.
     struct prefix_summary
     {
         std::vector<ordinal> docs;
         std::vector<uint32_t> off;      // per document its first in `least`, and one past the last at the end
         std::vector<uint32_t> least;
     };
-    std::unordered_map<std::string, prefix_summary> prefixes;
+    // Made the first time a search asks for a start and kept for the next, so a segment no search reads by prefix (an
+    // owner's index with prefix search off) holds none; null for a start that has fewer than 100 words under it.
+    const prefix_summary* prefix_of(std::string_view start) const;
+    struct prefix_cache
+    {
+        std::mutex mu;
+        std::unordered_map<std::string, std::unique_ptr<prefix_summary>> made;
+        size_t bytes{0};
+    };
+    std::shared_ptr<prefix_cache> prefixes{std::make_shared<prefix_cache>()};
     void index_keys();
 
     size_t size() const { return ordinals.size(); }

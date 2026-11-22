@@ -187,57 +187,6 @@ void segment::index_keys()
             least = std::min(least, word_lcp[i]);
         lcp_block_min[blk] = least;
     }
-    prefixes.clear();
-    std::vector<std::pair<ordinal, uint32_t>> found;
-    for (size_t len = 1; len <= 4; ++len)
-        for (size_t i = 0; i < words.size();)
-        {
-            const std::string& w = words[i];
-            if (w.size() < len)
-            {
-                ++i;
-                continue;
-            }
-            const std::string_view key(w.data(), len);
-            size_t j = i + 1;
-            while (j < words.size() && std::string_view(words[j]).substr(0, len) == key)
-                ++j;
-            // A start that ends inside a code point is no query word's; the word that is the start is not under it.
-            const bool whole = w.size() == len || (static_cast<unsigned char>(w[len]) & 0xc0) != 0x80;
-            const size_t from = w.size() == len ? i + 1 : i;
-            if (whole && j - from >= 100)
-            {
-                found.clear();
-                for (size_t k = from; k < j; ++k)
-                    for (uint32_t e = word_post[k]; e < word_post[k + 1]; ++e)
-                    {
-                        // Positions ascend by field, then place: the first of each field is its least.
-                        uint32_t field = 0xffffffffu;
-                        for (uint32_t p = post_pos[e]; p < post_pos[e + 1]; ++p)
-                            if (pos_fid(positions[p]) != field)
-                            {
-                                field = pos_fid(positions[p]);
-                                found.emplace_back(post_doc[e], positions[p]);
-                            }
-                    }
-                std::sort(found.begin(), found.end());
-                prefix_summary& s = prefixes[std::string(key)];
-                for (size_t k = 0; k < found.size(); ++k)
-                {
-                    const auto& [doc, pos] = found[k];
-                    if (s.docs.empty() || s.docs.back() != doc)
-                    {
-                        s.docs.push_back(doc);
-                        s.off.push_back(static_cast<uint32_t>(s.least.size()));
-                    }
-                    else if (pos_fid(s.least.back()) == pos_fid(pos))
-                        continue;
-                    s.least.push_back(pos);
-                }
-                s.off.push_back(static_cast<uint32_t>(s.least.size()));
-            }
-            i = j;
-        }
 }
 
 void grams_of(std::string_view s, std::vector<uint32_t>& out)
@@ -248,6 +197,54 @@ void grams_of(std::string_view s, std::vector<uint32_t>& out)
                                static_cast<unsigned char>(s[i + 2])));
     std::sort(out.begin() + static_cast<ptrdiff_t>(from), out.end());
     out.erase(std::unique(out.begin() + static_cast<ptrdiff_t>(from), out.end()), out.end());
+}
+
+const segment::prefix_summary* segment::prefix_of(std::string_view key) const
+{
+    if (key.empty() || key.size() > 4)
+        return nullptr;
+    std::lock_guard lock(prefixes->mu);
+    auto [it, fresh] = prefixes->made.try_emplace(std::string(key));
+    if (!fresh)
+        return it->second.get();
+    const size_t i = static_cast<size_t>(std::lower_bound(words.begin(), words.end(), key) - words.begin());
+    size_t j = i;
+    while (j < words.size() && std::string_view(words[j]).starts_with(key))
+        ++j;
+    // The word that is the start is not under it.
+    const size_t from = i < words.size() && words[i] == key ? i + 1 : i;
+    if (j < from + 100)
+        return nullptr;
+    std::vector<std::pair<ordinal, uint32_t>> found;
+    for (size_t k = from; k < j; ++k)
+        for (uint32_t e = word_post[k]; e < word_post[k + 1]; ++e)
+        {
+            // Positions ascend by field, then place: the first of each field is its least.
+            uint32_t field = 0xffffffffu;
+            for (uint32_t p = post_pos[e]; p < post_pos[e + 1]; ++p)
+                if (pos_fid(positions[p]) != field)
+                {
+                    field = pos_fid(positions[p]);
+                    found.emplace_back(post_doc[e], positions[p]);
+                }
+        }
+    std::sort(found.begin(), found.end());
+    auto s = std::make_unique<prefix_summary>();
+    for (const auto& [doc, pos] : found)
+    {
+        if (s->docs.empty() || s->docs.back() != doc)
+        {
+            s->docs.push_back(doc);
+            s->off.push_back(static_cast<uint32_t>(s->least.size()));
+        }
+        else if (pos_fid(s->least.back()) == pos_fid(pos))
+            continue;
+        s->least.push_back(pos);
+    }
+    s->off.push_back(static_cast<uint32_t>(s->least.size()));
+    prefixes->bytes += key.size() + 64 + 4 * (s->docs.capacity() + s->off.capacity() + s->least.capacity());
+    it->second = std::move(s);
+    return it->second.get();
 }
 
 void segment::index_runs()
@@ -316,9 +313,10 @@ size_t segment::memory() const
     for (const auto& w : words)
         n += w.capacity() + sizeof(std::string);
     n += word_lcp.capacity() + lcp_block_min.capacity();
-    for (const auto& [key, s] : prefixes)
-        n += key.capacity() + sizeof(std::string) + sizeof(prefix_summary) + 4 * (s.docs.capacity() + s.off.capacity() +
-                                                                                   s.least.capacity());
+    {
+        std::lock_guard lock(prefixes->mu);
+        n += prefixes->bytes;
+    }
     for (const auto& [fid, f] : facets)
     {
         for (size_t i = 0; i < f.strings.size(); ++i)

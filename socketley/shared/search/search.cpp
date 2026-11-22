@@ -293,9 +293,9 @@ public:
         {
             const segment& s = *m_v.segs[i];
             const bitmap& gone = *m_v.deleted[i];
-            if (const auto it = s.prefixes.find(prefix); it != s.prefixes.end())
+            if (const segment::prefix_summary* found = s.prefix_of(prefix))
             {
-                const segment::prefix_summary& sum = it->second;
+                const segment::prefix_summary& sum = *found;
                 for (size_t k = 0; k < sum.docs.size(); ++k)
                     if (gone.empty() || !gone.contains(sum.docs[k]))
                         fn(sum.docs[k], sum.least.data() + sum.off[k], sum.least.data() + sum.off[k + 1]);
