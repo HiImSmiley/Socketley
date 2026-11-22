@@ -1648,10 +1648,51 @@ void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, ui
     }
     session& s = m_sessions.at(sid);
     const fs::share share = s.trees.at(tid).share;
+    const fs::who who = s.who;
     auto alive = m_alive;
-    m_store.version_at(s.who, share, key, at_ms, [this, alive, w, sid, tid, q, key, r](fs::fs_err e,
-                                                                                          fs::version_entry v,
-                                                                                          fs::node n)
+    // A folder as it was: opened as one, its listing what list_at gives at the time.
+    const auto folder = [this, alive, w, sid, tid, q, key, share, at_ms, r]()
+    {
+        const auto si = m_sessions.find(sid);
+        if (si == m_sessions.end() || !si->second.trees.contains(tid))
+        {
+            r(status::network_name_deleted, {});
+            return;
+        }
+        if (q.options & opt_non_directory)
+        {
+            r(status::file_is_a_directory, {});
+            return;
+        }
+        open o;
+        o.id = {m_next_open, m_next_open};
+        ++m_next_open;
+        o.session = sid;
+        o.tree = tid;
+        o.key = !key.empty() && key.back() != '/' ? key + "/" : key;
+        o.directory = true;
+        o.access = q.desired_access;
+        o.at_ms = at_ms;
+        o.n.err = fs::fs_err::ok;
+        o.n.directory = true;
+        o.n.mtime_ms = at_ms;
+        o.n.file_id = fs::default_file_id(share.bucket, o.key);
+        create_resp a;
+        a.action = action_opened;
+        a.basics = basics_of(o.n);
+        a.basics.attributes |= attr_readonly;
+        a.id = o.id;
+        w->last_id = o.id;
+        keep_open(std::move(o));
+        r(status::success, build_create(a));
+    };
+    if (key == share.prefix || (q.options & opt_directory))
+    {
+        folder();
+        return;
+    }
+    m_store.version_at(who, share, key, at_ms, [this, alive, w, sid, tid, q, key, share, who, at_ms, folder, r](
+                                                    fs::fs_err e, fs::version_entry v, fs::node n)
     {
         if (!*alive)
             return;
@@ -1661,9 +1702,28 @@ void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, ui
             r(status::network_name_deleted, {});
             return;
         }
+        // No file of the name then: a folder of it, when anything was kept under it.
+        if (e == fs::fs_err::not_found)
+        {
+            m_store.list_at(who, share, key + "/", at_ms, 1, [alive, folder, r](fs::fs_err le, std::vector<fs::entry> page)
+            {
+                if (!*alive)
+                    return;
+                if (le == fs::fs_err::ok && !page.empty())
+                    folder();
+                else
+                    r(status::object_name_not_found, {});
+            });
+            return;
+        }
         if (e != fs::fs_err::ok)
         {
-            r(e == fs::fs_err::not_found ? status::object_name_not_found : status_of(e), {});
+            r(status_of(e), {});
+            return;
+        }
+        if (q.options & opt_directory)
+        {
+            r(status::not_a_directory, {});
             return;
         }
         open o;
@@ -1674,6 +1734,7 @@ void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, ui
         o.key = key;
         o.access = q.desired_access;
         o.n = n;
+        o.at_ms = at_ms;
         o.version_id = v.id;
         create_resp a;
         a.action = action_opened;
@@ -1702,10 +1763,18 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     tree& t = s.trees.at(tid);
     const bool want_dir = q.options & opt_directory;
     std::string key, path;
-    if (fs::fs_err e = fs::windows_path(q.name, path);
-        e != fs::fs_err::ok || (e = fs::path_to_key(path, '/', t.share.prefix, false, key)) != fs::fs_err::ok)
+    // A "@GMT-..." component anywhere in the path names the time the rest is opened at, as a TWrp context does.
+    int64_t gmt_ms = 0;
+    bool at_gmt = false;
+    fs::fs_err pe = fs::windows_path(q.name, path);
+    if (pe == fs::fs_err::ok)
     {
-        r(status_of(e), {});
+        at_gmt = fs::strip_gmt_token(path, '/', gmt_ms);
+        pe = fs::path_to_key(path, '/', t.share.prefix, false, key);
+    }
+    if (pe != fs::fs_err::ok)
+    {
+        r(status_of(pe), {});
         return;
     }
     const bool ro = t.share.read_only || s.guest;
@@ -1713,6 +1782,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     if (ro && writes)
     {
         r(status::access_denied, {});
+        return;
+    }
+    if (at_gmt)
+    {
+        create_at_time(w, sid, tid, std::move(q), std::move(key), gmt_ms, std::move(r));
         return;
     }
     // A file as it was at a time (Previous Versions, MS-SMB2 2.2.13.2.7): the TWrp context's FILETIME.
@@ -3160,8 +3234,7 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         return;
     }
     auto alive = m_alive;
-    m_store.list(who_of(*o), *sh, o->key, o->list_after, list_page,
-                 [this, alive, vid, q, out = std::move(out), last, first, r](fs::fs_err e, std::vector<fs::entry> page,
+    auto on_page = [this, alive, vid, q, out = std::move(out), last, first, r](fs::fs_err e, std::vector<fs::entry> page,
                                                                             std::string next) mutable
     {
         if (!*alive)
@@ -3187,7 +3260,16 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         p->listing_more = !next.empty();
         p->list_after = std::move(next);
         fill_listing(vid, q, std::move(out), last, first, r);
-    });
+    };
+    // A folder opened at a time is listed as it was then, in one page.
+    if (o->at_ms)
+        m_store.list_at(who_of(*o), *sh, o->key, o->at_ms, 10000,
+                        [on_page = std::move(on_page)](fs::fs_err e, std::vector<fs::entry> page) mutable
+        {
+            on_page(e, std::move(page), {});
+        });
+    else
+        m_store.list(who_of(*o), *sh, o->key, o->list_after, list_page, std::move(on_page));
 }
 
 void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
@@ -3291,6 +3373,12 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
     if (!parse_set_info(msg, q) || !o)
     {
         r(status::invalid_parameter, {});
+        return;
+    }
+    // Nothing of the past is changed.
+    if (o->at_ms)
+    {
+        r(status::media_write_protected, {});
         return;
     }
     if (q.type != info_file)
@@ -3747,8 +3835,325 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
         do_copychunk(o, q, std::move(r));
         return;
     }
-    // No DFS, which a client is told as MS-SMB2 3.3.5.15.2 has it; no other control yet.
+    if (do_file_control(o, q, r))
+        return;
+    // No DFS, which a client is told as MS-SMB2 3.3.5.15.2 has it; no offloaded copy (ODX: a token's read and write),
+    // which a client then copies with COPYCHUNK or itself; no other control.
     r(q.ctl_code == fsctl_dfs_get_referrals ? status::fs_driver_required : status::not_supported, {});
+}
+
+bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
+{
+    switch (q.ctl_code)
+    {
+        case fsctl_srv_enumerate_snapshots: case fsctl_set_sparse: case fsctl_set_zero_data:
+        case fsctl_query_allocated_ranges: case fsctl_get_reparse_point: case fsctl_create_or_get_object_id:
+        case fsctl_get_object_id: case fsctl_get_compression: case fsctl_set_compression: case fsctl_file_level_trim:
+            break;
+        default:
+            return false;
+    }
+    if (!o || o->pipe)
+    {
+        r(o ? status::invalid_device_request : status::file_closed, {});
+        return true;
+    }
+    const fs::share* sh = share_of(*o);
+    if (!sh)
+    {
+        r(status::file_closed, {});
+        return true;
+    }
+    const uint64_t vid = o->id.volatile_id;
+    auto alive = m_alive;
+    const auto changes = [&]() -> bool
+    {
+        if (o->at_ms)
+        {
+            r(status::media_write_protected, {});
+            return false;
+        }
+        if (!o->writable && !(o->access & 0x100))
+        {
+            r(status::access_denied, {});
+            return false;
+        }
+        return true;
+    };
+    switch (q.ctl_code)
+    {
+        // MS-SMB2 3.3.5.15.1: the times the share can be opened at (fs_versions::snapshots), newest first, each a
+        // "@GMT-..." name in UTF-16, the list ended by an empty one; only the counts when it does not fit the answer.
+        case fsctl_srv_enumerate_snapshots:
+        {
+            if (q.max_output < 16)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            const uint32_t room = q.max_output;
+            m_store.snapshots(who_of(*o), *sh, 128, [this, alive, q, room, r](fs::fs_err e, std::vector<int64_t> times)
+            {
+                if (!*alive)
+                    return;
+                if (e == fs::fs_err::access)
+                {
+                    r(status::access_denied, {});
+                    return;
+                }
+                // A share that keeps no versions has none to offer, which is no error.
+                if (e != fs::fs_err::ok)
+                    times.clear();
+                std::string names;
+                for (const int64_t t : times)
+                {
+                    for (const char c : fs::gmt_token(t))
+                    {
+                        names.push_back(c);
+                        names.push_back('\0');
+                    }
+                    names.append(2, '\0');
+                }
+                names.append(2, '\0');
+                const bool fits = 12 + names.size() <= room;
+                std::string out;
+                put32(out, static_cast<uint32_t>(times.size()));
+                put32(out, fits ? static_cast<uint32_t>(times.size()) : 0);
+                put32(out, static_cast<uint32_t>(names.size()));
+                if (fits)
+                    out += names;
+                else
+                    out.append(4, '\0');
+                r(status::success, build_ioctl(q.ctl_code, q.id, out));
+            });
+            return true;
+        }
+        // A file marked sparse or not: kept as its FILE_ATTRIBUTE_SPARSE_FILE; its bytes are what they were either way.
+        case fsctl_set_sparse:
+        {
+            if (o->directory)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            if (!changes())
+                return true;
+            const bool on = q.input.empty() || q.input[0] != 0;
+            constexpr uint32_t sparse = 0x200;
+            uint32_t attrs = (o->n.has_attrs ? o->n.attrs : attr_archive) & ~uint32_t{attr_directory};
+            attrs = on ? attrs | sparse : attrs & ~sparse;
+            if (!attrs)
+                attrs = 0x80;
+            m_store.set_basics(who_of(*o), *sh, o->key, 0, 0, 0, true, attrs,
+                               [this, alive, vid, attrs, q, r](fs::fs_err e)
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok && e != fs::fs_err::not_found)
+                {
+                    r(status_of(e), {});
+                    return;
+                }
+                if (open* p = open_of(vid))
+                {
+                    p->n.has_attrs = true;
+                    p->n.attrs = attrs;
+                }
+                r(status::success, build_ioctl(q.ctl_code, q.id, {}));
+            });
+            return true;
+        }
+        // FILE_ZERO_DATA_INFORMATION: zeros written over [FileOffset, BeyondFinalZero) where the file has bytes; the
+        // file never grows by it.
+        case fsctl_set_zero_data:
+        {
+            if (q.input.size() < 16 || o->directory)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            const uint64_t off = le64(q.input, 0), end = le64(q.input, 8);
+            if (off > end)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            if (o->at_ms || !o->writable)
+            {
+                r(o->at_ms ? status::media_write_protected : status::access_denied, {});
+                return true;
+            }
+            staged(vid, [this, alive, vid, off, end, q, r](uint32_t st)
+            {
+                if (!*alive)
+                    return;
+                open* p = open_of(vid);
+                if (st != status::success || !p)
+                {
+                    r(p ? st : status::file_closed, {});
+                    return;
+                }
+                const uint64_t stop = std::min(end, p->staging->size());
+                if (off >= stop)
+                {
+                    r(status::success, build_ioctl(q.ctl_code, q.id, {}));
+                    return;
+                }
+                if (p->handle && p->handle->blocked(off, stop - off, true))
+                {
+                    r(status::file_lock_conflict, {});
+                    return;
+                }
+                zero_range(vid, off, stop, [this, alive, q, r](fs::fs_err e)
+                {
+                    if (!*alive)
+                        return;
+                    r(e == fs::fs_err::ok ? status::success : status_of(e),
+                      e == fs::fs_err::ok ? build_ioctl(q.ctl_code, q.id, {}) : std::string{});
+                });
+            });
+            return true;
+        }
+        // Every byte of a file is stored: the one range asked for, within its size, is all allocated.
+        case fsctl_query_allocated_ranges:
+        {
+            if (q.input.size() < 16 || o->directory)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            const uint64_t off = le64(q.input, 0), len = le64(q.input, 8);
+            if (off > static_cast<uint64_t>(INT64_MAX) || len > static_cast<uint64_t>(INT64_MAX) - off)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            const uint64_t size = o->staging ? o->staging->size() : o->n.size;
+            const uint64_t stop = std::min(off + len, size);
+            std::string out;
+            if (off < stop)
+            {
+                if (q.max_output < 16)
+                {
+                    r(status::buffer_too_small, {});
+                    return true;
+                }
+                put64(out, off);
+                put64(out, stop - off);
+            }
+            r(status::success, build_ioctl(q.ctl_code, q.id, out));
+            return true;
+        }
+        case fsctl_get_reparse_point:
+            r(status::not_a_reparse_point, {});
+            return true;
+        // FILE_OBJECTID_BUFFER: the file's ID with the share's beside it as its object ID (which the file keeps across
+        // renames as its ID does), the server's GUID as the volume it was born on.
+        case fsctl_create_or_get_object_id:
+        case fsctl_get_object_id:
+        {
+            if (q.max_output < 64)
+            {
+                r(status::buffer_too_small, {});
+                return true;
+            }
+            const uint64_t fid = o->n.file_id ? o->n.file_id : fs::default_file_id(sh->bucket, o->key);
+            std::string out;
+            put64(out, fid);
+            put64(out, fs::default_file_id(sh->bucket, sh->prefix));
+            out.append(reinterpret_cast<const char*>(m_cfg.guid.data()), 16);
+            out.append(out.substr(0, 16));
+            out.append(16, '\0');
+            r(status::success, build_ioctl(q.ctl_code, q.id, out));
+            return true;
+        }
+        // The store compresses by its bucket's setting, below what a client sees: a file reads as not compressed, and
+        // only that may be set.
+        case fsctl_get_compression:
+        {
+            if (q.max_output < 2)
+            {
+                r(status::buffer_too_small, {});
+                return true;
+            }
+            std::string out;
+            put16(out, 0);
+            r(status::success, build_ioctl(q.ctl_code, q.id, out));
+            return true;
+        }
+        case fsctl_set_compression:
+        {
+            if (q.input.size() < 2)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            if (!changes())
+                return true;
+            r(le16(q.input, 0) == 0 ? status::success : status::invalid_device_request,
+              le16(q.input, 0) == 0 ? build_ioctl(q.ctl_code, q.id, {}) : std::string{});
+            return true;
+        }
+        // FILE_LEVEL_TRIM: what a range holds after it is undefined, so it is left as it is and every range counted.
+        case fsctl_file_level_trim:
+        {
+            if (q.input.size() < 8 || o->directory)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            const uint32_t n = le32(q.input, 4);
+            if ((q.input.size() - 8) / 16 < n)
+            {
+                r(status::invalid_parameter, {});
+                return true;
+            }
+            if (!changes())
+                return true;
+            if (q.max_output < 4)
+            {
+                r(status::buffer_too_small, {});
+                return true;
+            }
+            std::string out;
+            put32(out, n);
+            r(status::success, build_ioctl(q.ctl_code, q.id, out));
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// Zeros over [off, end) of an open's staged bytes, a MiB at a time from one buffer all the writes share.
+void connection::zero_range(uint64_t vid, uint64_t off, uint64_t end, std::function<void(fs::fs_err)> done)
+{
+    static const auto zeros = std::make_shared<const std::string>(1u << 20, '\0');
+    open* p = open_of(vid);
+    if (!p)
+    {
+        done(fs::fs_err::stale);
+        return;
+    }
+    if (off >= end)
+    {
+        done(fs::fs_err::ok);
+        return;
+    }
+    const uint64_t n = std::min<uint64_t>(end - off, zeros->size());
+    auto alive = m_alive;
+    write_staged(*p, vid, off, std::string_view(*zeros).substr(0, n), zeros,
+                 [this, alive, vid, off, n, end, done = std::move(done)](fs::fs_err e) mutable
+    {
+        if (!*alive)
+            return;
+        if (e != fs::fs_err::ok)
+        {
+            done(e);
+            return;
+        }
+        zero_range(vid, off + n, end, std::move(done));
+    });
 }
 
 // MS-SMB2 3.3.5.15.6: a copy within the server, chunk by chunk, from the open a resume key names into this one, through

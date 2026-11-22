@@ -84,6 +84,7 @@ inline constexpr uint32_t cancelled               = 0xC0000120;
 inline constexpr uint32_t file_too_large          = 0xC0000904;
 inline constexpr uint32_t file_closed             = 0xC0000128;
 inline constexpr uint32_t invalid_device_state    = 0xC0000184;
+inline constexpr uint32_t not_a_reparse_point     = 0xC0000275;
 inline constexpr uint32_t fs_driver_required      = 0xC000019C;
 inline constexpr uint32_t invalid_lock_range      = 0xC00001A1;
 inline constexpr uint32_t account_locked_out      = 0xC0000234;
@@ -354,7 +355,11 @@ inline constexpr uint32_t fsctl_validate_negotiate_info = 0x00140204, fsctl_pipe
                           fsctl_srv_copychunk_write = 0x001480F2, fsctl_srv_enumerate_snapshots = 0x00144064,
                           fsctl_set_sparse = 0x000900C4, fsctl_query_network_interface_info = 0x001401FC,
                           fsctl_dfs_get_referrals = 0x00060194, fsctl_get_reparse_point = 0x000900A8,
-                          fsctl_create_or_get_object_id = 0x000900C0;
+                          fsctl_create_or_get_object_id = 0x000900C0, fsctl_get_object_id = 0x0009009C,
+                          fsctl_set_zero_data = 0x000980C8, fsctl_query_allocated_ranges = 0x000940CF,
+                          fsctl_get_compression = 0x0009003C, fsctl_set_compression = 0x0009C040,
+                          fsctl_file_level_trim = 0x00098208, fsctl_offload_read = 0x00094264,
+                          fsctl_offload_write = 0x00098268;
 struct ioctl_req
 {
     uint32_t ctl_code{0};

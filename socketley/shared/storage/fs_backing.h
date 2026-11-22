@@ -261,6 +261,15 @@ public:
         (void)w, (void)s, (void)folder;
         cb(fs_err::not_supported, {});
     }
+    // The files and folders of `folder` (a key ending in '/', "" the share's root) as they were at `at_ms`: each key's
+    // newest version made at or before it, unless that is a delete marker (a folder opened at a time, Previous
+    // Versions, a @GMT path). A folder is listed while any version is kept under it.
+    virtual void list_at(const who& w, const share& s, std::string folder, int64_t at_ms, size_t max,
+                         std::function<void(fs_err, std::vector<entry>)> cb)
+    {
+        (void)w, (void)s, (void)folder, (void)at_ms, (void)max;
+        cb(fs_err::not_supported, {});
+    }
     // `version_id` of `key` made its latest again: a delete marker in front of it removed, or its bytes copied over
     // whatever is newer.
     virtual void restore(const who& w, const share& s, std::string key, std::string version_id,

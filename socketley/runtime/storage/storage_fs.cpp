@@ -3150,6 +3150,58 @@ void storage_backing::removed(const fs::who& w, const fs::share& s, std::string 
     walk_versions(m_run, wk);
 }
 
+void storage_backing::list_at(const fs::who& w, const fs::share& s, std::string folder, int64_t at_ms, size_t max,
+                              std::function<void(fs::fs_err, std::vector<fs::entry>)> cb)
+{
+    auto c = judge(w, s);
+    if (folder.empty())
+        folder = s.prefix;
+    if (!m_run.app_lists(c, s.bucket, folder, true) || !m_run.app_allowed(c, "GET", s.bucket, folder, "versions"))
+    {
+        cb(fs::fs_err::access, {});
+        return;
+    }
+    // A key's versions come newest first: the first made at or before the time decides it, the rest are passed by.
+    struct state
+    {
+        std::vector<fs::entry> out;
+        std::string decided;
+    };
+    auto stt = std::make_shared<state>();
+    auto wk = std::make_shared<version_walk>();
+    wk->bucket = s.bucket;
+    wk->q.prefix = folder;
+    wk->q.delimiter = "/";
+    wk->limit = 200000;
+    const std::string bucket = s.bucket;
+    wk->each = [stt, folder, at_ms, max, bucket](const version_item& it)
+    {
+        if (it.prefix)
+        {
+            fs::entry e;
+            e.name = it.key.substr(folder.size(), it.key.size() - folder.size() - 1);
+            e.n.err = fs::fs_err::ok;
+            e.n.directory = true;
+            e.n.file_id = default_file_id(bucket, it.key);
+            if (!e.name.empty())
+                stt->out.push_back(std::move(e));
+            return stt->out.size() < max;
+        }
+        if (it.key == folder || it.key == stt->decided || it.meta.mtime_ms > at_ms)
+            return true;
+        stt->decided = it.key;
+        if (is_delete_marker(it.meta))
+            return true;
+        fs::entry e;
+        e.name = it.key.substr(folder.size());
+        e.n = file_node(bucket, it.key, it.meta);
+        stt->out.push_back(std::move(e));
+        return stt->out.size() < max;
+    };
+    wk->done = [stt, cb](st r) { cb(err_of(r), std::move(stt->out)); };
+    walk_versions(m_run, wk);
+}
+
 void storage_backing::restore(const fs::who& w, const fs::share& s, std::string key, std::string version_id,
                               std::function<void(fs::fs_err)> cb)
 {

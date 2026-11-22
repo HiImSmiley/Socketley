@@ -1,5 +1,6 @@
 #include "fs_names.h"
 
+#include <cstdio>
 #include <vector>
 
 #include "../util/unicode.h"
@@ -201,6 +202,95 @@ bool dos_match(std::string_view pattern, std::string_view name, bool exact)
         if (n[k] == '.')
             m.last_dot = k;
     return m.at(0, 0);
+}
+
+namespace
+{
+
+// Days since 1970-01-01 of a civil date, and back (H. Hinnant's algorithms), so no time zone is ever consulted.
+int64_t days_of_civil(int64_t y, unsigned m, unsigned d)
+{
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+void civil_of_days(int64_t z, int64_t& y, unsigned& m, unsigned& d)
+{
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y = static_cast<int64_t>(yoe) + era * 400 + (m <= 2);
+}
+
+}   // namespace
+
+std::string gmt_token(int64_t ms)
+{
+    if (ms < 0)
+        ms = 0;
+    const int64_t secs = ms / 1000, days = secs / 86400, rem = secs % 86400;
+    int64_t y;
+    unsigned m, d;
+    civil_of_days(days, y, m, d);
+    char b[96];
+    std::snprintf(b, sizeof b, "@GMT-%04lld.%02u.%02u-%02lld.%02lld.%02lld", static_cast<long long>(y), m, d,
+                  static_cast<long long>(rem / 3600), static_cast<long long>(rem / 60 % 60),
+                  static_cast<long long>(rem % 60));
+    return b;
+}
+
+bool parse_gmt_token(std::string_view s, int64_t& ms)
+{
+    // "@GMT-" YYYY "." MM "." DD "-" HH "." MM "." SS: 24 characters, the separators where they belong.
+    static constexpr std::string_view shape = "@GMT-0000.00.00-00.00.00";
+    if (s.size() != shape.size())
+        return false;
+    for (size_t i = 0; i < s.size(); ++i)
+        if (shape[i] == '0' ? (s[i] < '0' || s[i] > '9') : s[i] != shape[i])
+            return false;
+    const auto num = [&](size_t at, size_t n)
+    {
+        unsigned v = 0;
+        for (size_t i = 0; i < n; ++i)
+            v = v * 10 + static_cast<unsigned>(s[at + i] - '0');
+        return v;
+    };
+    const unsigned y = num(5, 4), mo = num(10, 2), d = num(13, 2), h = num(16, 2), mi = num(19, 2), se = num(22, 2);
+    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59)
+        return false;
+    ms = ((days_of_civil(y, mo, d) * 24 + h) * 60 + mi) * 60000 + static_cast<int64_t>(se) * 1000;
+    return true;
+}
+
+bool strip_gmt_token(std::string& path, char sep, int64_t& ms)
+{
+    size_t at = 0;
+    while (at <= path.size())
+    {
+        size_t end = path.find(sep, at);
+        if (end == std::string::npos)
+            end = path.size();
+        if (parse_gmt_token(std::string_view(path).substr(at, end - at), ms))
+        {
+            // The component and one separator beside it go.
+            if (end < path.size())
+                path.erase(at, end - at + 1);
+            else
+                path.erase(at > 0 ? at - 1 : at, end - (at > 0 ? at - 1 : at));
+            return true;
+        }
+        at = end + 1;
+    }
+    return false;
 }
 
 }   // namespace socketley::fs

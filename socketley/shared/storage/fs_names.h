@@ -71,4 +71,12 @@ inline int64_t ms_of_filetime(uint64_t ft)
     return ft <= filetime_epoch ? 0 : static_cast<int64_t>((ft - filetime_epoch) / 10000);
 }
 
+// A snapshot's name as SMB gives it (MS-SMB2 2.2.32.2, "@GMT-YYYY.MM.DD-HH.MM.SS", UTC) for ms since 1970, and back:
+// false for anything not exactly that.
+std::string gmt_token(int64_t ms);
+bool parse_gmt_token(std::string_view s, int64_t& ms);
+// A path's "@GMT-..." component taken out of it (as Samba's and Windows' clients put one anywhere in a path), with the
+// time it names; false, the path as it was, when it has none.
+bool strip_gmt_token(std::string& path, char sep, int64_t& ms);
+
 }   // namespace socketley::fs

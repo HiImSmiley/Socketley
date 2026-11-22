@@ -161,7 +161,8 @@ private:
         uint32_t   writes_out{0};
         // The key FSCTL_SRV_REQUEST_RESUME_KEY gave for it, which names it as a COPYCHUNK's source.
         std::string resume_key;
-        // Opened as it was at a time (a TWrp context, a @GMT path): the version read, never written.
+        // Opened as it was at a time (a TWrp context, a @GMT path): when, and a file's version read; never written.
+        int64_t    at_ms{0};
         std::string version_id;
         bool       committing{false};
         std::vector<std::function<void(uint32_t)>> after_commit;
@@ -347,6 +348,10 @@ private:
     void do_set_info(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     void do_ioctl(open* o, std::string_view msg, reply r);
     void do_copychunk(open* o, const ioctl_req& q, reply r);
+    // The file system controls of a file or folder (snapshots, sparse, zeroing, ranges, object ID, compression, trim);
+    // false for a control it does not know.
+    bool do_file_control(open* o, const ioctl_req& q, reply r);
+    void zero_range(uint64_t vid, uint64_t off, uint64_t end, std::function<void(fs::fs_err)> done);
     // An open's bytes as a READ of them reads them; false when its share is gone.
     bool read_open(open& o, uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> give);
     // Bytes into an open's staging as a WRITE puts them, `done` once they are on it.
