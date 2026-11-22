@@ -641,6 +641,14 @@ private:
             if (m_roles && !m_roles->positions && !m_once.insert(uint64_t{it->second} << 16 | id).second)
                 continue;
             m_b.occ.push_back({it->second, m_o, make_pos(id, pos)});
+            // Its reading beside it, where the dictionary gives one: kana find the word written in kanji.
+            if (!p.reading.empty() && p.reading != p.lemma && p.reading.size() <= max_word_bytes)
+            {
+                auto [ri, rmade] = m_b.word_ids.try_emplace(p.reading, static_cast<uint32_t>(m_b.word_names.size()));
+                if (rmade)
+                    m_b.word_names.push_back(p.reading);
+                m_b.occ.push_back({ri->second, m_o, make_pos(id, pos)});
+            }
             // Its parts beside it, where the index splits compounds: "haus" finds "hausboot".
             if (m_parts)
                 for (const std::string& part : m_parts->split(p.lemma))

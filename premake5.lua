@@ -1997,6 +1997,7 @@ project "fuzz_search_tokenizer"
         "socketley/shared/search/doc_store.cpp",
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }
@@ -2025,6 +2026,7 @@ project "fuzz_search_filter"
         "socketley/shared/search/doc_store.cpp",
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }
@@ -2053,6 +2055,7 @@ project "fuzz_search_query"
         "socketley/shared/search/doc_store.cpp",
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }
@@ -2081,6 +2084,7 @@ project "fuzz_search_segment"
         "socketley/shared/search/doc_store.cpp",
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
     }

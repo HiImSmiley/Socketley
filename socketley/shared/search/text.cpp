@@ -1,5 +1,7 @@
 #include "text.h"
 
+#include "cjk_dict.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -331,7 +333,7 @@ const char* unicode_version()
 
 text_cutter::text_cutter() : text_cutter(text_rules{}) {}
 
-text_cutter::text_cutter(const text_rules& rules) : m_cjk_pairs(rules.cjk_pairs)
+text_cutter::text_cutter(const text_rules& rules) : m_cjk_pairs(rules.cjk_pairs), m_dict(rules.dict)
 {
     const auto hard_text = [](std::string_view s) {
         for (const auto& m : multi_separators)
@@ -447,7 +449,20 @@ void text_cutter::cut_into(std::string_view text, std::vector<piece>& out) const
                     sc = cps[j].sc;
                 ++j;
             }
-            if (sc == cj && m_cjk_pairs)
+            if (m_dict && (sc == cj || sc == hangul || sc == thai))
+            {
+                // A dictionary's words, where the operator named one.
+                std::vector<cjk_word> parts;
+                const size_t from = cps[k].at, to = end_of(j);
+                m_dict->segment(text.substr(from, to - from), parts);
+                for (const cjk_word& w : parts)
+                {
+                    word(from + w.start, from + w.end, sc);
+                    if (!w.reading.empty())
+                        out.back().reading = last_steps(first_steps(decode_all(w.reading)), cj);
+                }
+            }
+            else if (sc == cj && m_cjk_pairs)
             {
                 // Han in pairs, a run of kana a word of its own, as is what else stands in the run.
                 size_t x = k;

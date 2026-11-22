@@ -23,6 +23,7 @@ struct piece
     uint32_t start{0};   // byte offset in the text given
     uint32_t len{0};     // bytes written
     std::string lemma;   // normalized; for a separator its compatibility decomposition
+    std::string reading; // a Japanese word's reading from the dictionary, normalized as a lemma
 };
 
 // The settings of an index that change how its text is cut: Meilisearch's separatorTokens, nonSeparatorTokens,
@@ -35,6 +36,8 @@ struct text_rules
     std::vector<std::string> stop_words;
     // Han in overlapping pairs; off, each run of it is one word.
     bool cjk_pairs{true};
+    // Han, kana, Hangul and Thai cut by a dictionary's words, where the index names one.
+    std::shared_ptr<const class cjk_dict> dict;
 };
 
 class text_cutter
@@ -72,6 +75,7 @@ private:
     bool m_first_byte[256]{};
     std::unordered_set<std::string> m_stop;
     bool m_cjk_pairs{true};
+    std::shared_ptr<const cjk_dict> m_dict;
 };
 
 // Helpers the rest of the library shares.
