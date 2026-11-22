@@ -585,6 +585,31 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             state_told(m_handles.release(id), [answer]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
+        // An open closed by its client, answered with whether it was the last of a delete-pending file (1: the closer
+        // removes it now).
+        case 'c':
+        {
+            uint64_t id = 0;
+            if (!r.u64(id))
+                break;
+            bool remove_now = false;
+            std::vector<std::string> changed = m_handles.release(id, remove_now);
+            state_told(std::move(changed), [answer, remove_now]()
+            {
+                answer(err_reply(fs::fs_err::ok) + std::string(1, remove_now ? '\1' : '\0'));
+            });
+            return;
+        }
+        // A file set to be removed when its last open closes (a disposition), or that no longer is.
+        case 'd':
+        {
+            uint64_t id = 0;
+            bool on = false;
+            if (!r.u64(id) || !r.flag(on))
+                break;
+            answer(err_reply(m_handles.set_delete_pending(id, on)));
+            return;
+        }
         case 'N':
         {
             uint64_t id = 0;

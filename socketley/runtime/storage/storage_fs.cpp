@@ -1931,6 +1931,9 @@ public:
             m_run.m_loop.close_fd(m_fd);
         for (const int fd : m_close_after_reads)
             m_run.m_loop.close_fd(fd);
+        // A handle its client closed told shard 0 already (closing); one dropped otherwise lets go here.
+        if (m_closed)
+            return;
         bytes::writer w;
         w.u64(m_id);
         m_run.handle_op("G" + w.take(), [](fs::fs_err) {});
@@ -2152,6 +2155,30 @@ public:
         });
     }
 
+    void set_delete_pending(bool on, std::function<void(fs::fs_err)> cb) override
+    {
+        bytes::writer w;
+        w.u64(m_id);
+        w.flag(on);
+        m_run.handle_op("d" + w.take(), std::move(cb));
+    }
+
+    void closing(std::function<void(bool, bool)> cb) override
+    {
+        if (m_closed)
+        {
+            cb(false, true);
+            return;
+        }
+        m_closed = true;
+        bytes::writer w;
+        w.u64(m_id);
+        m_run.handle_call("c" + w.take(), [cb = std::move(cb)](fs::fs_err e, std::string_view rest)
+        {
+            cb(e == fs::fs_err::ok && !rest.empty() && rest[0] == '\1', e == fs::fs_err::ok);
+        });
+    }
+
     void written() override
     {
         // Only when this shard knows of another client's cache to break, so a write costs no round trip otherwise.
@@ -2287,6 +2314,8 @@ private:
     object_meta           m_meta;
     // The staging that holds the file of the version this handle reads, when the handle keeps no descriptor of it.
     std::shared_ptr<storage_staging> m_borrowed;
+    // Closed by its client (closing): shard 0 has let go of it already.
+    bool                  m_closed{false};
     // The parts' digests of the version m_digests_of, read for a copy from it (null when the object keeps none).
     bool                  m_digests_tried{false};
     object_meta           m_digests_of;

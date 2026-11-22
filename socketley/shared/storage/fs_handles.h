@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "fs_types.h"
@@ -158,8 +159,14 @@ public:
     // them up first (MS-FSA 2.1.5.15.12, 2.1.4.12's SET_INFORMATION; a batch oplock to none), never the renamer's
     // own (MS-FSA 2.1.4.12.2), fs_err::breaking while that is acknowledged.
     fs_err renaming(std::string_view key, std::string_view mine, int64_t now_ms, std::vector<lease_break>& breaks);
+    // The file open as `id` is delete-pending (on) or no longer (off): until its last open closes, no new open of it is
+    // admitted (fs_err::delete_pending); stale for an id not open.
+    fs_err set_delete_pending(uint64_t id, bool on);
     // Each of these gives back the keys whose locks it changed, which every shard is then told.
     std::vector<std::string> release(uint64_t id);
+    // release(), and whether that was the last open of a delete-pending file, which the closer then removes (the file
+    // is no longer pending in the table either way it ends).
+    std::vector<std::string> release(uint64_t id, bool& remove_now);
     // The open `id` now names `key`, a rename it made, and its locks go with it.
     std::vector<std::string> rename(uint64_t id, std::string_view key);
     // Every open of the shard `shard` (the top 16 bits of an id) from a start before its `epoch` (the next 16), which
@@ -212,6 +219,8 @@ private:
     bool let_go_lease(const std::string& key, std::string_view lease, uint64_t id);
     std::unordered_map<std::string, std::vector<lease>> m_leases;
     bool m_grant_handles{true};
+    // The files to be removed once their last open closes.
+    std::unordered_set<std::string> m_delete_pending;
     // The folders being renamed, each its old and its new prefix.
     std::vector<std::pair<std::string, std::string>> m_tree_moves;
     // The file each lease key is held on, which no other file may be leased under (MS-SMB2 3.3.5.9.8).

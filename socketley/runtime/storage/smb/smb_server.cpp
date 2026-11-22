@@ -134,6 +134,7 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::not_locked:    return status::range_not_locked;
         case fs::fs_err::lease_elsewhere: return status::invalid_parameter;
         case fs::fs_err::too_large:     return status::file_too_large;
+        case fs::fs_err::delete_pending: return status::delete_pending;
         // An I/O that failed is the client's EIO, never a refusal it would read as a missing right.
         case fs::fs_err::io:            return status::unexpected_io_error;
         default:                        return status::access_denied;
@@ -958,9 +959,32 @@ void connection::let_go(open& o)
     const fs::share* sh = share_of(o);
     if (o.pipe || o.directory || !sh)
         return;
-    // As a CLOSE would: removed when it was to be, its writes made the object otherwise. A staging holds itself
-    // through its commit, so neither waits for this connection.
-    if (o.delete_on_close)
+    // As a CLOSE would: removed when it was to be (when this was its last open), its writes made the object
+    // otherwise. A staging holds itself through its commit, so neither waits for this connection.
+    if (o.handle)
+    {
+        const auto hd = o.handle;
+        const bool doc = o.delete_on_close;
+        auto& store = m_store;
+        const fs::who who = who_of(o);
+        const fs::share share = *sh;
+        const std::string key = o.key;
+        const auto close_it = [hd, doc, &store, who, share, key]()
+        {
+            hd->closing([doc, &store, who, share, key](bool remove_now, bool kept)
+            {
+                if (kept ? remove_now : doc)
+                    store.remove(who, share, key, false, [](fs::fs_err) {});
+            });
+        };
+        if (doc)
+            hd->set_delete_pending(true, [close_it](fs::fs_err) { close_it(); });
+        else
+            close_it();
+        if (doc)
+            return;
+    }
+    else if (o.delete_on_close)
     {
         m_store.remove(who_of(o), *sh, o.key, false, [](fs::fs_err) {});
         return;
@@ -2598,23 +2622,51 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
             drop_open(vid);
             r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});
         };
+        const auto remove = [this, alive, vid, done]()
+        {
+            open* p = open_of(vid);
+            const fs::share* sh = p ? share_of(*p) : nullptr;
+            if (!sh)
+            {
+                done(status::file_closed);
+                return;
+            }
+            m_store.remove(who_of(*p), *sh, p->key, false, [alive, done](fs::fs_err e)
+            {
+                if (*alive)
+                    done(e == fs::fs_err::ok ? status::success : status::unexpected_io_error);
+            });
+        };
+        // A file is removed when its last open closes, whichever open it was set to be removed through (MS-FSA
+        // 2.1.5.4): this open's delete-on-close makes it delete-pending, and shard 0 says whether this was the last.
+        if (st == status::success && o->handle && !o->directory)
+        {
+            const auto hd = o->handle;
+            const bool doc = o->delete_on_close;
+            const auto close_it = [alive, hd, doc, done, remove]()
+            {
+                hd->closing([alive, doc, done, remove](bool remove_now, bool kept)
+                {
+                    if (!*alive)
+                        return;
+                    if (kept ? remove_now : doc)
+                        remove();
+                    else
+                        done(status::success);
+                });
+            };
+            if (doc)
+                hd->set_delete_pending(true, [close_it](fs::fs_err) { close_it(); });
+            else
+                close_it();
+            return;
+        }
         if (st != status::success || !o->delete_on_close)
         {
             done(st);
             return;
         }
-        const fs::share* sh = share_of(*o);
-        if (!sh)
-        {
-            done(status::file_closed);
-            return;
-        }
-        m_store.remove(who_of(*o), *sh, o->key, false, [this, alive, done](fs::fs_err e)
-        {
-            if (!*alive)
-                return;
-            done(status_of(e));
-        });
+        remove();
     });
 }
 
@@ -3109,15 +3161,47 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 r(status::info_length_mismatch, {});
                 return;
             }
-            const bool del = q.info_class == fi_disposition ? q.buffer[0] != 0 : (static_cast<uint8_t>(q.buffer[0]) & 1);
+            const uint8_t flags = q.info_class == fi_disposition ? (q.buffer[0] != 0 ? 1 : 0) : static_cast<uint8_t>(q.buffer[0]);
+            const bool del = flags & 1;
+            // FILE_DISPOSITION_POSIX_SEMANTICS (MS-FSCC 2.4.11.2): the name goes now, its opens read on.
+            const bool posix = q.info_class == fi_disposition_ex && (flags & 2);
             if (del && !o->writable)
             {
                 r(status::access_denied, {});
                 return;
             }
+            if (del && posix && !o->directory)
+            {
+                const fs::share* sh = share_of(*o);
+                if (!sh)
+                {
+                    r(status::file_closed, {});
+                    return;
+                }
+                o->delete_on_close = false;
+                // Nothing this open writes is to make the file again at its close.
+                o->dirty = false;
+                m_store.remove(who_of(*o), *sh, o->key, false, [this, alive, r](fs::fs_err e)
+                {
+                    if (*alive)
+                        r(e == fs::fs_err::ok ? status::success : status_of(e),
+                          e == fs::fs_err::ok ? build_set_info() : std::string{});
+                });
+                return;
+            }
             if (!del || !o->directory)
             {
                 o->delete_on_close = del;
+                // The file is delete-pending at once: an open of it from now on is refused (MS-FSA 2.1.5.14.3).
+                if (o->handle && !o->directory)
+                {
+                    o->handle->set_delete_pending(del, [this, alive, r](fs::fs_err)
+                    {
+                        if (*alive)
+                            r(status::success, build_set_info());
+                    });
+                    return;
+                }
                 r(status::success, build_set_info());
                 return;
             }

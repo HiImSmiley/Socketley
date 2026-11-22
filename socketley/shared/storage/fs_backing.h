@@ -151,6 +151,16 @@ public:
     virtual void on_flush(std::function<void(std::function<void()> done)> fn) = 0;
     // A write, a size change or a byte-range lock through this open: every other client's cache of the file ends.
     virtual void written() = 0;
+    // The file is delete-pending (on) or no longer (off): every new open of it is refused until its last open closes
+    // (MS-FSA 2.1.5.14.3). not_supported where the backing keeps no such state, and the caller removes at its close.
+    virtual void set_delete_pending(bool on, std::function<void(fs_err)> cb)
+    {
+        (void)on;
+        cb(fs_err::not_supported);
+    }
+    // The client closed this open: `remove_now` when it was the last open of a delete-pending file, which the caller
+    // then removes; `kept` false where the backing keeps no such state. After this the handle holds nothing.
+    virtual void closing(std::function<void(bool remove_now, bool kept)> cb) { cb(false, false); }
 };
 
 class backing

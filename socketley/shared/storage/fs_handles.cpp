@@ -148,6 +148,8 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, uint32_t uses, uin
 {
     if (moving(key))
         return fs_err::sharing;
+    if (m_delete_pending.contains(std::string(key)))
+        return fs_err::delete_pending;
     uses &= use_all;
     shares &= use_all;
     auto& list = m_opens[std::string(key)];
@@ -196,6 +198,34 @@ std::vector<std::string> handle_table::release(uint64_t id)
             m_opens.erase(it);
     }
     m_keys.erase(k);
+    return changed;
+}
+
+fs_err handle_table::set_delete_pending(uint64_t id, bool on)
+{
+    const auto k = m_keys.find(id);
+    if (k == m_keys.end())
+        return fs_err::stale;
+    if (on)
+        m_delete_pending.insert(k->second);
+    else
+        m_delete_pending.erase(k->second);
+    return fs_err::ok;
+}
+
+std::vector<std::string> handle_table::release(uint64_t id, bool& remove_now)
+{
+    remove_now = false;
+    const auto k = m_keys.find(id);
+    if (k == m_keys.end())
+        return {};
+    const std::string key = k->second;
+    std::vector<std::string> changed = release(id);
+    if (m_delete_pending.contains(key) && !m_opens.contains(key))
+    {
+        m_delete_pending.erase(key);
+        remove_now = true;
+    }
     return changed;
 }
 
@@ -400,6 +430,8 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
 {
     if (moving(key))
         return fs_err::sharing;
+    if (m_delete_pending.contains(std::string(key)))
+        return fs_err::delete_pending;
     const uint32_t uses = ask.uses & use_all, shares = ask.shares & use_all;
     const std::string k(key);
     if (!ask.lease.key.empty())
