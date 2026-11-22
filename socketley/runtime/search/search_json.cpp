@@ -793,7 +793,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     for (const auto& [name, value] : patch.members)
     {
         bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound" ||
-                     name == "x-socketley-dates";
+                     name == "x-socketley-dates" || name == "x-socketley-mapping";
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
         if (!known)
@@ -808,6 +808,20 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     jvalue next = settings;
     for (const auto& [name, value] : patch.members)
     {
+        // socketley's own: an Elasticsearch index's mapping, kept as its client gave it.
+        if (name == "x-socketley-mapping")
+        {
+            if (value.k == jvalue::kind::null)
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-mapping"; });
+            else if (value.k == jvalue::kind::object)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("bad_request", type_error(".x-socketley-mapping", "an object", value));
+                return false;
+            }
+            continue;
+        }
         // socketley's own: the fields whose ISO 8601 dates are numbers too (an Elasticsearch mapping's date fields).
         if (name == "x-socketley-dates")
         {

@@ -1634,8 +1634,16 @@ search_run::response search_run::route_es(request& r)
                     m_es_aliases[al].insert(uid);
                 save_es_meta();
             }
-            return es_wait(r, tasks, [this, r, uid] {
+            return es_wait(r, tasks, [this, r, uid, tasks] {
                 m_es_creating.erase(uid);
+                for (const uint64_t u : tasks)
+                    if (const auto it = m_task_by_uid.find(u); it != m_task_by_uid.end() && it->second->status == "failed")
+                    {
+                        es_error e;
+                        e.type = "illegal_argument_exception";
+                        e.reason = "the index [" + uid + "] could not be made: " + it->second->error;
+                        return es_fail(r, e);
+                    }
                 return es_out(r, 200, "{\"acknowledged\":true,\"shards_acknowledged\":true,\"index\":" + q(uid) + "}");
             });
         }
@@ -2077,6 +2085,12 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         cur = run{};
     };
     std::set<std::string> created_here;
+    // What earlier lines of this bulk wrote or deleted, which later lines see as ES's would.
+    std::map<std::pair<std::string, std::string>, bool> written;
+    const auto exists = [&](const std::string& index, const std::string& key) {
+        const auto it = written.find({index, key});
+        return it != written.end() ? it->second : es_exists(index, key);
+    };
     std::string_view rest = r.body;
     while (!rest.empty())
     {
@@ -2140,7 +2154,8 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         if (it.op == "delete")
         {
             const std::string key = es_key(it.id);
-            const bool had = es_exists(it.index, key);
+            const bool had = exists(it.index, key);
+            written[{it.index, key}] = false;
             it.status = had ? 200 : 404;
             it.result = had ? "deleted" : "not_found";
             if (cur.index != it.index || cur.kind != 2)
@@ -2167,7 +2182,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             std::erase(it.id, '-');
         }
         const std::string key = es_key(it.id);
-        const bool had = es_exists(it.index, key);
+        const bool had = exists(it.index, key);
         int kind = 0;
         if (it.op == "update")
         {
@@ -2232,6 +2247,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             cur.docs += ',';
         write_json(cur.docs, doc);
         ++cur.n;
+        written[{it.index, key}] = true;
         it.status = had ? 200 : 201;
         it.result = had ? "updated" : "created";
         items.push_back(std::move(it));
