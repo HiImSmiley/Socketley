@@ -7,6 +7,7 @@
 #include <filesystem>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -30,6 +31,7 @@
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/uuid.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/settings.h"
@@ -231,6 +233,8 @@ bool stream_run::start(std::string& why)
     m_cleaner.name("stream-clean");
     if (!m_cleaner.attach(m_io))
         m_cleaner.stop();
+    if (m_shard == 0)
+        sweep_doomed();
     m_rooms.name("stream-room");
     if (m_rooms.attach(m_io))
         m_ring.room_runner = [this](std::function<void()> work, std::function<void()> done) {
@@ -1348,6 +1352,36 @@ void stream_run::tell_siblings()
             mgr->requests().post(this, 0, shard_target(m_owner.get_name(), s), payload, request_class::background);
 }
 
+void stream_run::remove_doomed(std::vector<std::string> dirs)
+{
+    if (dirs.empty())
+        return;
+    const auto gone = [dirs] {
+        for (const auto& d : dirs)
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(d, ec);
+        }
+    };
+    if (m_cleaner.enabled())
+        m_cleaner.submit(0, gone, [] {});
+    else
+        gone();
+}
+
+void stream_run::sweep_doomed()
+{
+    std::vector<std::string> dirs;
+    if (DIR* d = ::opendir(m_data_dir.c_str()))
+    {
+        while (const dirent* e = ::readdir(d))
+            if (std::string_view(e->d_name).ends_with("-delete"))
+                dirs.push_back(m_data_dir + "/" + e->d_name);
+        ::closedir(d);
+    }
+    remove_doomed(std::move(dirs));
+}
+
 bool stream_run::partitions_fit(size_t more, std::string& why) const
 {
     size_t total = 0;
@@ -1551,6 +1585,19 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
         return err::unknown_topic_or_partition;
     }
     const size_t n = t->owners.size();
+    // As Kafka deletes: each partition's directory renamed to <topic>-<p>.<id>-delete at once, so the name is free for a
+    // new topic and a crash leaves nothing a start would read as the topic, and removed off the loop after. The other
+    // shards' partitions too: every shard shares the data directory.
+    std::vector<std::string> doomed;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const std::string dir = partition_dir(name, static_cast<int32_t>(i));
+        std::string id = socketley::uuid::text(socketley::uuid::v4());
+        std::erase(id, '-');
+        const std::string to = dir + "." + id + "-delete";
+        if (::rename(dir.c_str(), to.c_str()) == 0)
+            doomed.push_back(to);
+    }
     if (auto it = m_parts.find(std::string(name)); it != m_parts.end())
     {
         for (auto& p : it->second)
@@ -1561,13 +1608,7 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
             }
         m_parts.erase(it);
     }
-    // The other shards' partitions too: every shard shares the data directory.
-    for (size_t i = 0; i < n; ++i)
-    {
-        const std::string dir = partition_dir(name, static_cast<int32_t>(i));
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
+    remove_doomed(std::move(doomed));
     const std::string gone(name);
     m_topics.erase(name);
     if (!m_topics.save(why))

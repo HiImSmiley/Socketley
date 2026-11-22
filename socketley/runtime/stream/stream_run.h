@@ -518,6 +518,9 @@ private:
     void grow_topic(topic_meta& t, int32_t count);
     // Whether `more` partitions fit under the bounds a shard and the runtime hold; `why` when they do not.
     bool partitions_fit(size_t more, std::string& why) const;
+    // Directories of deleted partitions removed off the loop; at start, those a stop left behind.
+    void remove_doomed(std::vector<std::string> dirs);
+    void sweep_doomed();
     // KIP-227: the request's session looked up, made, closed or brought up to date, and `w.req` made to name every
     // partition of it; an error code for the whole fetch when the session or epoch is not one this shard has.
     int16_t open_fetch_session(fetch_wait& w);
