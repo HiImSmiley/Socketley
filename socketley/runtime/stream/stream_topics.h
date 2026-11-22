@@ -44,6 +44,8 @@ std::string config_value_refusal(const config_key& k, std::string_view value);
 struct topic_meta;
 // The codec compression.type names for batches the stream builds itself (none for producer and uncompressed).
 socketley::seglog::codec built_codec(const topic_meta& t);
+// compression.type=uncompressed: a produced compressed batch is kept opened.
+bool compression_is_uncompressed(const topic_meta& t);
 
 struct topic_meta
 {

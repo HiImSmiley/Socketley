@@ -548,6 +548,9 @@ private:
     bool producer_id_allowed(const std::string& principal, int32_t& throttle_ms);
     // Within the new connections its address may open this second.
     bool connection_allowed(const kconn& c);
+    // A produced batch built again with its records compressed by `c` (none: uncompressed), its producer fields
+    // and other attributes kept; null when its records do not read.
+    std::shared_ptr<std::string> repack_batch(const char* batch, const seglog::batch_view& b, seglog::codec c);
     // Whether the runtime the channel stamped on the request being served may do `op` (S10): the daemon and this
     // stream's own shards always, any other as `Runtime:<name>` under --acl; `why` when it may not.
     bool runtime_may(acl_op op, acl_resource kind, std::string_view name, std::string& why) const;

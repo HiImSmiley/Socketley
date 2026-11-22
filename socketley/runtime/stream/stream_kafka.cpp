@@ -1061,7 +1061,16 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 else
                 {
                     seglog::log::appended ap;
-                    const bool ok = acks0 ? part->log->append_copy(std::string(bp, len), now, ap)
+                    // A topic whose compression.type names a codec keeps its batches in it, whatever the producer
+                    // sent: the batch built again (Kafka recompresses the same way), so not written from c->in.
+                    std::shared_ptr<std::string> repacked;
+                    if (const seglog::codec want = built_codec(*tm);
+                        want != seglog::codec::none || compression_is_uncompressed(*tm))
+                        if (want != b.compression())
+                            repacked = repack_batch(bp, b, want);
+                    const bool ok = repacked ? part->log->append(repacked->data(), static_cast<uint32_t>(repacked->size()),
+                                                                 0, now, log_append_time(*tm), repacked, ap)
+                                  : acks0 ? part->log->append_copy(std::string(bp, len), now, ap)
                                           : part->log->append(bp, len, 0, now, log_append_time(*tm), c, ap);
                     if (!ok)
                     {
@@ -2806,6 +2815,31 @@ bool stream_run::delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32
         });
     });
     return false;
+}
+
+std::shared_ptr<std::string> stream_run::repack_batch(const char* batch, const seglog::batch_view& b, seglog::codec c)
+{
+    std::string opened;
+    std::string_view records;
+    const char* why = nullptr;
+    if (!seglog::open_records(batch, b, opened, records, why))
+        return nullptr;
+    seglog::batch_builder out(b.base_ts);
+    bool whole = seglog::for_each_record(batch, b, [&](const seglog::record_view& r) {
+        std::vector<std::pair<std::string_view, std::string_view>> hs;
+        hs.reserve(r.headers.size());
+        for (const auto& h : r.headers)
+            hs.emplace_back(h.key, h.value);
+        out.add(r.timestamp, r.key, r.key_null, r.value, r.value_null, hs);
+    }, records);
+    if (!whole || out.count() != b.record_count)
+        return nullptr;
+    // Everything of the attributes but the codec kept: the timestamp type, transactional, control.
+    const auto attrs = static_cast<int16_t>(b.attributes & ~seglog::attr::codec_mask);
+    auto s = std::make_shared<std::string>(
+        c == seglog::codec::none ? out.finish(attrs, b.producer_id, b.producer_epoch, b.base_sequence)
+                                 : out.finish_packed(c, attrs, b.producer_id, b.producer_epoch, b.base_sequence));
+    return s;
 }
 
 bool stream_run::connection_allowed(const kconn& c)

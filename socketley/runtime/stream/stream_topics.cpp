@@ -51,6 +51,12 @@ const config_key* find_config_key(std::string_view name)
     return nullptr;
 }
 
+bool compression_is_uncompressed(const topic_meta& t)
+{
+    const auto it = t.configs.find("compression.type");
+    return it != t.configs.end() && it->second == "uncompressed";
+}
+
 socketley::seglog::codec built_codec(const topic_meta& t)
 {
     using socketley::seglog::codec;
