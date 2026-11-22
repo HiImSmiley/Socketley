@@ -25,6 +25,7 @@
 #include "../loop/event_loop_definitions.h"
 #include "segment_log_batch.h"
 #include "segment_log_index.h"
+#include "segment_log_retention.h"
 
 namespace socketley::seglog
 {
@@ -91,6 +92,8 @@ public:
     void end_of_turn(int64_t now_ms);
     // A log's read_async come back.
     void read_done(char* p, int res);
+    // `path` removed through the ring, so the loop does not wait on the filesystem's journal; at once when it cannot.
+    void unlink_later(std::string path);
     // Under `interval`, a log written past its last sync: one syncfs a shard covers every such log once the earliest
     // is due (flush.ms), run where the rooms are (room_runner), so a shard of many partitions syncs once, not each.
     void note_unsynced(log* l);

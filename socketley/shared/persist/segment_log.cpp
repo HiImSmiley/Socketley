@@ -86,6 +86,13 @@ bool read_file(const std::string& path, std::string& out)
 
 // ─── ring_owner ─────────────────────────────────────────────────────────────
 
+// A path removed through the ring, kept until the ring answers.
+struct ring_unlink
+{
+    io_request req{};
+    std::string path;
+};
+
 ring_owner::ring_owner(event_loop& loop) : m_loop(loop) {}
 
 ring_owner::~ring_owner()
@@ -101,8 +108,26 @@ void ring_owner::on_cqe(struct io_uring_cqe* cqe)
         return;
     if (req->type == op_file_read)
         return read_done(req->buffer, cqe->res);
+    if (req->type == op_unlink)
+    {
+        delete reinterpret_cast<ring_unlink*>(req->buffer);
+        return;
+    }
     auto* f = reinterpret_cast<log::flight*>(req->buffer);
     f->owner->on_cqe(f, req, cqe->res);
+}
+
+void ring_owner::unlink_later(std::string path)
+{
+    auto* u = new ring_unlink;
+    u->path = std::move(path);
+    u->req.owner = this;
+    u->req.buffer = reinterpret_cast<char*>(u);
+    if (!m_loop.submit_unlinkat(AT_FDCWD, u->path.c_str(), &u->req))
+    {
+        ::unlink(u->path.c_str());
+        delete u;
+    }
 }
 
 void ring_owner::retire(std::unique_ptr<log> l)
@@ -1831,30 +1856,25 @@ void log::retain(int64_t now_ms)
             ::close(it->second.fd);
         // A descriptor kept for a compacted segment (base -1) has no file left to remove.
         if (it->second.base >= 0)
-            ::unlink((path_of(it->second.base, ".log") + ".deleted").c_str());
+            m_ring.unlink_later(path_of(it->second.base, ".log") + ".deleted");
         it = m_doomed.erase(it);
     }
     if (m_offline || m_destroyed)
         return;
-    uint64_t total = bytes();
-    while (m_segs.size() > 1)
+    std::vector<retention_facts> facts;
+    facts.reserve(m_segs.size());
+    for (const auto& s : m_segs)
+        facts.push_back({s.base, s.size, s.max_ts});
+    const size_t n = segments_to_let_go(facts, m_start, m_durable_seg, now_ms, m_opt.retention_ms, m_opt.retention_bytes);
+    for (size_t i = 0; i < n; ++i)
     {
         segment& s = m_segs.front();
-        // Never one the durable end lies in, so what a reader may be handed is never let go under it.
-        if (s.base >= m_durable_seg)
-            break;
         const int64_t next_base = m_segs[1].base;
-        const bool old = m_opt.retention_ms >= 0 && s.max_ts >= 0 && s.max_ts < now_ms - m_opt.retention_ms;
-        const bool big = m_opt.retention_bytes >= 0 && total - s.size >= static_cast<uint64_t>(m_opt.retention_bytes);
-        const bool below = next_base <= m_start;
-        if (!old && !big && !below)
-            break;
         // Renamed now and unlinked later, so a send still reading its descriptor finishes.
         const std::string path = path_of(s.base, ".log");
         if (::rename(path.c_str(), (path + ".deleted").c_str()) != 0) {}
-        ::unlink(path_of(s.base, ".index").c_str());
-        ::unlink(path_of(s.base, ".timeindex").c_str());
-        total -= s.size;
+        m_ring.unlink_later(path_of(s.base, ".index"));
+        m_ring.unlink_later(path_of(s.base, ".timeindex"));
         for (auto& c : m_cursor)
             if (c.second.first == s.base)
                 c = {};
