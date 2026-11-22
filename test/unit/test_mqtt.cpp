@@ -298,6 +298,14 @@ TEST_CASE("the reader refuses what the specification says a receiver must refuse
     // Larger than the limit, refused from its header alone.
     CHECK(take_frame(std::string("\x30\xFF\x7F", 3), 1000, f) == frame_status::too_large);
     CHECK(take_frame(std::string("\x30\x05", 2), 0, f) == frame_status::incomplete);
+    // A Remaining Length that has not all arrived is incomplete, however many of its four bytes are in; four that each
+    // say more follows are malformed, though nothing comes after them.
+    CHECK(take_frame(std::string("\x30\x80", 2), 0, f) == frame_status::incomplete);
+    CHECK(take_frame(std::string("\x30\x80\x80", 3), 0, f) == frame_status::incomplete);
+    CHECK(take_frame(std::string("\x30\x80\x80\x80", 4), 0, f) == frame_status::incomplete);
+    CHECK(take_frame(std::string("\x30\x80\x80\x80\x80", 5), 0, f) == frame_status::malformed);
+    // The largest it can say, 268,435,455, read whole and then refused by the limit.
+    CHECK(take_frame(std::string("\x30\xFF\xFF\xFF\x7F", 5), 1u << 20, f) == frame_status::too_large);
 
     // A QoS 3 PUBLISH, and a QoS 0 one marked as a repeat.
     publish_packet p;

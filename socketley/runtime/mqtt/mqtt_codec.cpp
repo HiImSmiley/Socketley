@@ -1,5 +1,7 @@
 #include "mqtt_codec.h"
 
+#include "../../shared/util/byte_codec.h"
+
 #include <algorithm>
 
 namespace socketley::mqtt
@@ -200,19 +202,14 @@ public:
         m_p += 4;
         return true;
     }
+    // MQTT's Variable Byte Integer: the tree's LEB128 (byte_codec.h), at most four bytes.
     bool varint(uint32_t& v)
     {
-        v = 0;
-        for (int i = 0; i < 4; ++i)
-        {
-            uint8_t b = 0;
-            if (!u8(b))
-                return false;
-            v |= static_cast<uint32_t>(b & 0x7F) << (7 * i);
-            if (!(b & 0x80))
-                return true;
-        }
-        return false;
+        uint64_t got = 0;
+        if (!socketley::bytes::load_uvarint(m_s.data(), m_s.size(), m_p, got, 4))
+            return false;
+        v = static_cast<uint32_t>(got);
+        return true;
     }
     bool binary(std::string& out)
     {
@@ -415,19 +412,12 @@ frame_status take_frame(std::string_view in, uint32_t max_size, frame& out)
     const uint8_t type = first >> 4;
     if (type == 0)
         return frame_status::malformed;
-    uint32_t remaining = 0;
+    // The remaining length, a Variable Byte Integer of at most four bytes: one that has not all arrived is incomplete,
+    // a fourth byte that says more follows is malformed.
+    uint64_t remaining = 0;
     size_t i = 1;
-    for (int k = 0;; ++k)
-    {
-        if (k == 4)
-            return frame_status::malformed;
-        if (i >= in.size())
-            return frame_status::incomplete;
-        const auto b = static_cast<uint8_t>(in[i++]);
-        remaining |= static_cast<uint32_t>(b & 0x7F) << (7 * k);
-        if (!(b & 0x80))
-            break;
-    }
+    if (!socketley::bytes::load_uvarint(in.data(), in.size(), i, remaining, 4))
+        return i - 1 < 4 && i >= in.size() ? frame_status::incomplete : frame_status::malformed;
     const size_t total = i + remaining;
     if (max_size && total > max_size)
         return frame_status::too_large;
@@ -763,19 +753,12 @@ void put_u32(std::string& out, uint32_t v)
 
 void put_varint(std::string& out, uint32_t v)
 {
-    do
-    {
-        uint8_t b = v & 0x7F;
-        v >>= 7;
-        if (v)
-            b |= 0x80;
-        out.push_back(static_cast<char>(b));
-    } while (v);
+    socketley::bytes::append_uvarint(out, v);
 }
 
 size_t varint_size(uint32_t v)
 {
-    return v < 128 ? 1 : v < 16384 ? 2 : v < 2097152 ? 3 : 4;
+    return socketley::bytes::uvarint_size(v);
 }
 
 void put_str(std::string& out, std::string_view s)

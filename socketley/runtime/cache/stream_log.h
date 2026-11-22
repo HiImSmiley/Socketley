@@ -11,6 +11,7 @@
 // ones and a different cut would trim a different count.
 
 #include "../../shared/ipc/cache_command.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/util/nh_hash.h"
 #include <algorithm>
 #include <cerrno>
@@ -925,24 +926,10 @@ private:
         return len < sizeof(std::string) - sizeof(char*) - sizeof(size_t) ? 0 : malloc_chunk_bytes(len + 1);
     }
 
-    static size_t var_len(uint64_t v) { size_t n = 1; while (v >= 0x80) { v >>= 7; ++n; } return n; }
-    static size_t put_var(char* p, uint64_t v)
-    {
-        size_t n = 0;
-        while (v >= 0x80) { p[n++] = static_cast<char>((v & 0x7F) | 0x80); v >>= 7; }
-        p[n++] = static_cast<char>(v);
-        return n;
-    }
-    static uint64_t get_var(const char*& p)
-    {
-        uint64_t v = 0;
-        for (int shift = 0;; shift += 7)
-        {
-            const uint8_t b = static_cast<uint8_t>(*p++);
-            v |= static_cast<uint64_t>(b & 0x7F) << shift;
-            if (!(b & 0x80)) return v;
-        }
-    }
+    // The tree's LEB128 (byte_codec.h), over the blocks' own memory.
+    static size_t var_len(uint64_t v) { return socketley::bytes::uvarint_size(v); }
+    static size_t put_var(char* p, uint64_t v) { return static_cast<size_t>(socketley::bytes::store_uvarint(p, v) - p); }
+    static uint64_t get_var(const char*& p) { return socketley::bytes::take_uvarint(p); }
     static char* put_str(char* w, std::string_view s)
     {
         w += put_var(w, s.size());

@@ -483,6 +483,12 @@ TEST_CASE("a varint is the shortest LEB128, and one that runs out or overflows i
         // Cut short by a byte, it is no varint at all.
         pos = 0;
         CHECK_FALSE(load_uvarint(s.data(), s.size() - 1, pos, back));
+        // In this process's own memory, read back without a bound, ending where it ends.
+        char own[16];
+        char* end = store_uvarint(own, v);
+        const char* at = own;
+        CHECK(take_uvarint(at) == v);
+        CHECK(at == end);
     }
     std::string s;
     append_uvarint(s, 300);
