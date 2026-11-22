@@ -124,18 +124,7 @@ bool in_ranges(const ranges& rs, uint32_t r)
     return false;
 }
 
-struct rnode
-{
-    enum kind_t : uint8_t { empty, lit, cls, any, cat, alt, rep, cap, assertion };
-    kind_t   kind{empty};
-    uint32_t rune{0};
-    bool     fold{false};
-    bool     nl{true};
-    int      min{0}, max{-1};
-    bool     greedy{true};
-    uint32_t idx{0};    // a class's, a group's or an assertion's number
-    std::vector<uint32_t> kids;
-};
+using rnode = regex_node;
 
 struct reflags
 {
@@ -920,6 +909,8 @@ bool regex::compile(std::string_view pattern, std::string& why, syntax dialect, 
     rparser p(pattern, nodes, m_classes, m_names, dialect == syntax::posix_extended, fold);
     if (!p.parse(root, why))
         return false;
+    m_nodes = nodes;
+    m_root = root;
     m_groups = static_cast<int>(m_names.size());
     m_search = search;
     rcompiler c(nodes, m_classes, m_prog);

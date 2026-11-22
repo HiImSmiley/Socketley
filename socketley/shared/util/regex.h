@@ -9,6 +9,21 @@
 namespace socketley
 {
 
+// A node of a compiled pattern's syntax tree, which the regex exports for what reads a pattern rather than runs it
+// (the trigrams every match holds, a term dictionary walked by a pattern).
+struct regex_node
+{
+    enum kind_t : uint8_t { empty, lit, cls, any, cat, alt, rep, cap, assertion };
+    kind_t   kind{empty};
+    uint32_t rune{0};     // a literal's code point
+    bool     fold{false};   // a literal or class taking ASCII letters in either case
+    bool     nl{true};      // `any` matching a newline
+    int      min{0}, max{-1};   // a repetition's bounds, -1 for none
+    bool     greedy{true};
+    uint32_t idx{0};      // a class's, a group's or an assertion's number
+    std::vector<uint32_t> kids;
+};
+
 class regex
 {
 public:
@@ -32,6 +47,11 @@ public:
     int  group_named(std::string_view name) const;
     bool matches_empty() const { return m_matches_empty; }
 
+    // The syntax tree as parsed: its nodes, the root's index, and the classes' ranges (code point pairs, inclusive).
+    const std::vector<regex_node>& ast() const { return m_nodes; }
+    uint32_t ast_root() const { return m_root; }
+    const std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& classes() const { return m_classes; }
+
     struct inst
     {
         uint8_t  op{0};
@@ -51,6 +71,8 @@ private:
     std::vector<inst> m_prog;
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> m_classes;
     std::vector<std::string> m_names;   // by group index, empty for an unnamed one
+    std::vector<regex_node> m_nodes;
+    uint32_t m_root{0};
     int m_groups{1};
     bool m_matches_empty{false};
     bool m_search{false};
