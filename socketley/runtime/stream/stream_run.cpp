@@ -142,6 +142,8 @@ bool stream_run::start(std::string& why)
         return false;
     if (!open_partitions(why) || !open_offsets(why))
         return false;
+    if (m_shard == 0)
+        write_partition_map();
 
     load_meta();
     if (!load_routes(true, &why))
@@ -1186,8 +1188,26 @@ void stream_run::topics_changed()
                     p->log->set_options(log_options(*t, m_defaults));
 }
 
+void stream_run::write_partition_map()
+{
+    socketley::stream::partition_map m;
+    m.shard_count = m_shards ? m_shards : 1;
+    for (const auto& [name, t] : m_topics.all())
+    {
+        socketley::stream::partition_map::topic e{name, {}};
+        for (const int32_t o : t.owners)
+            e.shards.push_back(static_cast<uint32_t>(o < 0 ? 0 : o) % m.shard_count);
+        m.topics.push_back(std::move(e));
+    }
+    std::string why;
+    if (!socketley::replace_file(socketley::stream::partition_map_path(m_state_dir), m.text(), socketley::durability::none,
+                                 &why))
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": the partition map: " + why).c_str());
+}
+
 void stream_run::tell_siblings()
 {
+    write_partition_map();
     auto* mgr = m_owner.get_runtime_manager();
     if (!mgr || m_shards < 2)
         return;

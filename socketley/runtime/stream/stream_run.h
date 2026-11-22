@@ -472,6 +472,9 @@ private:
     // The topics file changed: partitions this shard now leads opened, those it no longer has closed.
     void topics_changed();
     void tell_siblings();
+    // `<state>/partitions`: each topic's partitions and the shard leading each, for other runtimes' processes
+    // (shared/ipc/stream_partition_map.h); written by whichever shard changed the topics, and by shard 0 at start.
+    void write_partition_map();
     void add_partition_dir(partition& p);
     std::string partition_dir(std::string_view topic, int32_t index) const;
     void recover_producer(partition& p, const seglog::batch_view& b);
