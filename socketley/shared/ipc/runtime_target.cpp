@@ -256,6 +256,14 @@ reply_verdict judge_reply(target_kind k, std::string_view reply, std::string& wh
             if (socketley::json::json_reader(reply).document(v))
                 if (const auto* s = socketley::json::member(v, "status"))
                     std::from_chars(s->s.data(), s->s.data() + s->s.size(), status);
+            // A search write that waited comes back as its task, which may have failed.
+            if (status >= 200 && status < 300 && k == target_kind::search)
+                if (const auto* body = socketley::json::member(v, "body"))
+                    if (const auto* ts = socketley::json::member(*body, "status"); ts && ts->s == "failed")
+                    {
+                        why = std::string(reply.substr(0, 300));
+                        return reply_verdict::refused;
+                    }
             if (status >= 200 && status < 300)
                 return reply_verdict::delivered;
             why = std::string(reply.substr(0, 200));

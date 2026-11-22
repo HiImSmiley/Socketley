@@ -63,7 +63,7 @@ bool parse_routes(std::string_view text, std::vector<stream_route>& out, std::st
     rules.kinds = socketley::kind_bit(socketley::target_kind::cache_stream) | socketley::kind_bit(socketley::target_kind::cache_channel) |
                   socketley::kind_bit(socketley::target_kind::db) | socketley::kind_bit(socketley::target_kind::server) |
                   socketley::kind_bit(socketley::target_kind::mqtt) | socketley::kind_bit(socketley::target_kind::webhook) |
-                  socketley::kind_bit(socketley::target_kind::stream);
+                  socketley::kind_bit(socketley::target_kind::stream) | socketley::kind_bit(socketley::target_kind::search);
     rules.placeholders = true;
     while (!text.empty())
     {
@@ -258,6 +258,37 @@ std::string route_request(const stream_route& r, const route_record& rec)
             call += "\",\"path\":";
             json::quote_into(call, "/c/" + t.name + (id.empty() ? "" : "/" + id));
             return call + ",\"body\":" + body + "}";
+        }
+        case target_kind::search:
+        {
+            // A JSON object is the document, its id the record's key where it carries none (its place in the topic
+            // where it has no key); anything else is the record as JSON. The answer waits for the index to hold it.
+            json::jvalue v;
+            if (!json::json_reader(rec.value).document(v) || v.k != json::jvalue::kind::object)
+            {
+                v = json::jvalue{};
+                json::json_reader(record_json(rec)).document(v);
+            }
+            if (!json::member(v, "id"))
+            {
+                json::jvalue id;
+                id.k = json::jvalue::kind::string;
+                id.s = rec.key_null || rec.key.empty()
+                           ? rec.topic + "-" + std::to_string(rec.partition) + "-" + std::to_string(rec.offset)
+                           : rec.key;
+                for (char& c : id.s)
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'))
+                        c = '_';
+                v.members.emplace_back("id", std::move(id));
+            }
+            std::string call(socketley::search::call_marker);
+            call += "{\"method\":\"POST\",\"path\":";
+            json::quote_into(call, "/indexes/" + route_expand(t.name, rec) + "/documents?primaryKey=id");
+            std::string body = "[";
+            json::write_into(body, v);
+            call += ",\"body\":";
+            json::quote_into(call, body + "]");
+            return call + ",\"wait\":true}";
         }
         case target_kind::server:
             return record_json(rec);

@@ -5,9 +5,12 @@
 // end, so the index holds the collection as it is.
 #include "search_run.h"
 
+#include <cctype>
 #include <charconv>
 
 #include "../../shared/ipc/call_markers.h"
+#include "../../shared/ipc/stream_command.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -39,7 +42,7 @@ void search_run::pump_sources()
     const int64_t now = wall_now_ms();
     for (const auto& [uid, line] : m_declared)
     {
-        if (line.source_runtime.empty())
+        if (line.source_runtime.empty() || line.source_stream)
         {
             m_sources.erase(uid);
             continue;
@@ -79,6 +82,7 @@ void search_run::pump_sources()
         if (!s.asking && s.pending.empty() && now >= s.ask_at_ms)
             ask_source(uid, s);
     }
+    pump_stream_sources();
 }
 
 void search_run::ask_source(const std::string& uid, db_source& s)
@@ -108,6 +112,14 @@ void search_run::ask_source(const std::string& uid, db_source& s)
 
 void search_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
+    if (const auto sa = m_stream_asks.find(cookie); sa != m_stream_asks.end())
+    {
+        const auto [uid, part] = sa->second;
+        m_stream_asks.erase(sa);
+        if (!m_stopped)
+            took_stream(uid, part, st, reply);
+        return;
+    }
     const auto it = m_source_asks.find(cookie);
     if (it == m_source_asks.end())
         return;
@@ -333,6 +345,255 @@ void search_run::apply_source(const std::string& uid, db_source& s)
             if (--*left == 0)
                 save();
         });
+}
+
+// ---- source=stream:// ----
+
+void search_run::pump_stream_sources()
+{
+    const int64_t now = wall_now_ms();
+    for (const auto& [uid, line] : m_declared)
+    {
+        if (!line.source_stream || line.source_runtime.empty())
+        {
+            m_stream_sources.erase(uid);
+            continue;
+        }
+        auto it = m_stream_sources.find(uid);
+        if (it != m_stream_sources.end() &&
+            (it->second.runtime != line.source_runtime || it->second.topic != line.source_collection))
+        {
+            m_stream_sources.erase(it);
+            it = m_stream_sources.end();
+        }
+        if (it == m_stream_sources.end())
+        {
+            stream_source s;
+            s.runtime = line.source_runtime;
+            s.topic = line.source_collection;
+            // Where each partition stood, `<partition> <offset>` a line; the topic from its start otherwise.
+            std::string saved;
+            if (socketley::read_file(m_dir + "/sources/" + uid + ".stream", saved))
+                for (size_t at = 0; at < saved.size();)
+                {
+                    const size_t nl = std::min(saved.find('\n', at), saved.size());
+                    const std::string_view l = std::string_view(saved).substr(at, nl - at);
+                    const size_t sp = l.find(' ');
+                    uint32_t p = 0;
+                    int64_t off = 0;
+                    if (sp != std::string_view::npos &&
+                        std::from_chars(l.data(), l.data() + sp, p).ec == std::errc{} &&
+                        std::from_chars(l.data() + sp + 1, l.data() + l.size(), off).ec == std::errc{})
+                        s.next[p] = off;
+                    at = nl + 1;
+                }
+            it = m_stream_sources.emplace(uid, std::move(s)).first;
+        }
+    }
+    std::erase_if(m_stream_sources, [&](const auto& kv) { return !m_declared.count(kv.first); });
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+        return;
+    for (auto& [uid, s] : m_stream_sources)
+    {
+        if (!find_index(uid) || now < s.ask_at_ms)
+            continue;
+        // The topic's partitions first.
+        if (!s.partitions)
+        {
+            if (s.showing)
+                continue;
+            socketley::bytes::writer w(socketley::stream::command_prefix);
+            w.u8(static_cast<uint8_t>(socketley::stream::verb::topic_show));
+            w.bytes(s.topic);
+            const uint64_t cookie = m_next_cookie++;
+            if (!mgr->requests().post(this, cookie, s.runtime, w.take(), request_class::background))
+            {
+                s.state = "no runtime called " + s.runtime + " answers";
+                s.ask_at_ms = now + 1000;
+                continue;
+            }
+            s.showing = true;
+            m_stream_asks.emplace(cookie, std::make_pair(uid, int64_t{-1}));
+            continue;
+        }
+        // A page of each partition not waiting on one, held up to two seconds at its end for what comes next.
+        for (uint32_t p = 0; p < s.partitions; ++p)
+        {
+            if (s.busy.count(p))
+                continue;
+            const auto at = s.next.find(p);
+            socketley::bytes::writer w(socketley::stream::command_prefix);
+            w.u8(static_cast<uint8_t>(socketley::stream::verb::consume));
+            w.bytes(s.topic);
+            w.u32(p);
+            w.bytes(at == s.next.end() ? std::string("earliest") : std::to_string(at->second));
+            w.u32(500);
+            w.u32(2000);
+            const uint64_t cookie = m_next_cookie++;
+            if (!mgr->requests().post(this, cookie, s.runtime, w.take(), request_class::background))
+            {
+                s.state = "no runtime called " + s.runtime + " answers";
+                s.ask_at_ms = now + 1000;
+                break;
+            }
+            s.busy.insert(p);
+            m_stream_asks.emplace(cookie, std::make_pair(uid, int64_t{p}));
+        }
+    }
+}
+
+void search_run::took_stream(const std::string& uid, int64_t part, request_status st, std::string_view reply)
+{
+    auto it = m_stream_sources.find(uid);
+    if (it == m_stream_sources.end())
+        return;
+    stream_source& s = it->second;
+    const int64_t now = wall_now_ms();
+    const auto later = [&](std::string why) {
+        s.state = std::move(why);
+        s.ask_at_ms = now + 1000;
+        if (part >= 0)
+            s.busy.erase(static_cast<uint32_t>(part));
+        else
+            s.showing = false;
+    };
+    if (st != request_status::ok)
+        return later(st == request_status::no_target ? "no runtime called " + s.runtime + " is running"
+                                                     : "the stream " + s.runtime + " did not answer");
+    if (reply.starts_with("error"))
+        return later(s.runtime + ": " + std::string(reply.substr(0, reply.find('\n'))));
+    if (part < 0)
+    {
+        // "topic <name> id <id> partitions <n>" first.
+        const size_t at = reply.find(" partitions ");
+        uint32_t n = 0;
+        if (at == std::string_view::npos ||
+            std::from_chars(reply.data() + at + 12, reply.data() + reply.size(), n).ec != std::errc{} || !n)
+            return later(s.runtime + " did not say how many partitions " + s.topic + " has");
+        s.partitions = n;
+        s.showing = false;
+        s.state = "following " + s.runtime + "/" + s.topic;
+        return;
+    }
+    const uint32_t p = static_cast<uint32_t>(part);
+    socketley::bytes::reader r(reply);
+    uint32_t n = 0;
+    uint64_t next = 0;
+    if (!r.u32(n) || !r.u64(next))
+        return later(s.runtime + " is not a stream");
+    const schema_line* line = declared(uid);
+    const std::string pk = line && !line->pk.empty() ? line->pk : std::string("id");
+    std::string docs;
+    size_t ndocs = 0;
+    std::vector<std::string> gone;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t off = 0, ts = 0;
+        std::string key, value;
+        if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 20) || !r.bytes(value, 64u << 20))
+            break;
+        // An empty value is a tombstone: the document of its key goes.
+        if (value.empty())
+        {
+            if (!key.empty())
+                gone.push_back(key);
+            continue;
+        }
+        json::jvalue d;
+        if (!json::json_reader(value, json::json_policy{64, true, false, false}).document(d) ||
+            d.k != json::jvalue::kind::object)
+        {
+            json::jvalue text;
+            text.k = json::jvalue::kind::string;
+            text.s = value;
+            d = json::jvalue{};
+            d.k = json::jvalue::kind::object;
+            d.members.emplace_back("value", std::move(text));
+        }
+        // The record's key is the document's where it carries none, its place in the topic where it has no key.
+        if (!value_at(d, pk))
+        {
+            json::jvalue id;
+            id.k = json::jvalue::kind::string;
+            id.s = key.empty() ? s.topic + "-" + std::to_string(p) + "-" + std::to_string(off) : key;
+            for (char& c : id.s)
+                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_')
+                    c = '_';
+            d.members.emplace_back(pk, std::move(id));
+        }
+        if (ndocs++)
+            docs += ',';
+        write_json(docs, d);
+    }
+    s.records += n;
+    std::vector<uint64_t> tasks;
+    if (ndocs)
+    {
+        task t;
+        t.index_uid = uid;
+        t.type = "documentAdditionOrUpdate";
+        t.primary_key = pk;
+        t.received = ndocs;
+        t.body = "json , replace acl\n[" + docs + "]";
+        t.details = "{\"receivedDocuments\":" + std::to_string(ndocs) + ",\"indexedDocuments\":null}";
+        enqueue(std::move(t));
+        tasks.push_back(m_next_task - 1);
+    }
+    if (!gone.empty())
+    {
+        task t;
+        t.index_uid = uid;
+        t.type = "documentDeletion";
+        std::string ids = "[";
+        for (size_t i = 0; i < gone.size(); ++i)
+            ids += (i ? "," : "") + jstr(gone[i]);
+        t.body = "ids\n" + ids + "]";
+        t.received = gone.size();
+        t.details = "{\"providedIds\":" + std::to_string(gone.size()) + ",\"deletedDocuments\":null,\"originalFilter\":null}";
+        enqueue(std::move(t));
+        tasks.push_back(m_next_task - 1);
+    }
+    s.state = "following " + s.runtime + "/" + s.topic;
+    const auto advance = [this, uid, p, next = static_cast<int64_t>(next)] {
+        auto at = m_stream_sources.find(uid);
+        if (at == m_stream_sources.end())
+            return;
+        at->second.next[p] = next;
+        at->second.busy.erase(p);
+        save_stream_offsets(uid);
+    };
+    if (tasks.empty())
+    {
+        if (next != static_cast<uint64_t>(s.next.count(p) ? s.next[p] : -1))
+            advance();
+        else
+            s.busy.erase(p);
+        return;
+    }
+    // The page's offset is kept once its tasks are done, so a crash reads it again rather than losing it.
+    auto left = std::make_shared<size_t>(tasks.size());
+    for (const uint64_t u : tasks)
+        m_task_hooks[u].push_back([left, advance](const task&) {
+            if (--*left == 0)
+                advance();
+        });
+}
+
+void search_run::save_stream_offsets(const std::string& uid)
+{
+    const auto it = m_stream_sources.find(uid);
+    if (it == m_stream_sources.end())
+        return;
+    std::string text;
+    for (const auto& [p, off] : it->second.next)
+        text += std::to_string(p) + " " + std::to_string(off) + "\n";
+    const std::string dir = m_dir + "/sources";
+    const std::string path = dir + "/" + uid + ".stream";
+    m_lane.submit(0, [dir, path, text] {
+        ::mkdir(dir.c_str(), 0700);
+        replace_file(path, text, durability::data_and_dir);
+    }, [] {});
 }
 
 }   // namespace socketley::search

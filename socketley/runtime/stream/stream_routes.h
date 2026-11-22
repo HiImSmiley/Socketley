@@ -8,6 +8,7 @@
 //   alerts        mqtt://broker/alerts/%k                             a message on a broker
 //   audit         stream://archive/audit                              a record in another stream's topic
 //   chat          server://chat                                       a line to every client of a server
+//   orders        search://find/orders                                a document of an index, indexed before it counts
 //
 // A topic is a name, a prefix ending in '*', or '*'; %k is the record's key, %t its topic, %p its partition. Each rule
 // reads every partition it matches from where it stood, one record a partition at a time, so a partition's order

@@ -166,12 +166,17 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             {
                 socketley::runtime_target t;
                 std::string why;
-                if (!v.starts_with("db://") ||
-                    !socketley::parse_runtime_target(v, {socketley::kind_bit(socketley::target_kind::db), false, 0}, t, why) ||
-                    t.name.empty())
-                    return fail("source= takes db://<db runtime>/<collection>" + (why.empty() ? std::string() : ": " + why));
+                const bool stream = v.starts_with("stream://");
+                if ((!v.starts_with("db://") && !stream) ||
+                    !socketley::parse_runtime_target(
+                        v, {socketley::kind_bit(stream ? socketley::target_kind::stream : socketley::target_kind::db), false, 0},
+                        t, why) ||
+                    t.name.empty() || t.keyed || t.name.find('%') != std::string::npos)
+                    return fail("source= takes db://<db runtime>/<collection> or stream://<stream runtime>/<topic>" +
+                                (why.empty() ? std::string() : ": " + why));
                 l.source_runtime = t.runtime;
                 l.source_collection = t.name;
+                l.source_stream = stream;
             }
             else if (k == "embedder")
             {

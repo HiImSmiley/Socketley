@@ -497,6 +497,24 @@ private:
     void apply_source(const std::string& uid, db_source& s);
     std::map<std::string, db_source> m_sources;
     std::map<uint64_t, std::string> m_source_asks;
+    // An index following a stream topic (source=stream://, search_sources.cpp): each partition read from where the
+    // index stands, a page at a time, the next asked once the page's tasks are done, where it stands then saved.
+    struct stream_source
+    {
+        std::string runtime, topic;
+        uint32_t partitions{0};
+        std::map<uint32_t, int64_t> next;   // the offset each partition is read from
+        std::set<uint32_t> busy;            // a page asked for or not yet indexed
+        bool showing{false};
+        int64_t ask_at_ms{0};
+        std::string state{"starting"};
+        uint64_t records{0};
+    };
+    std::map<std::string, stream_source> m_stream_sources;
+    std::map<uint64_t, std::pair<std::string, int64_t>> m_stream_asks;   // cookie -> index, partition (-1: its count)
+    void pump_stream_sources();
+    void took_stream(const std::string& uid, int64_t part, request_status st, std::string_view reply);
+    void save_stream_offsets(const std::string& uid);
     uint64_t m_next_cookie{1};
 
     // ---- embedders that compute vectors (search_vectors.cpp) ----

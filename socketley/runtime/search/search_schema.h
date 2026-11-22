@@ -31,8 +31,10 @@ struct schema_line
     uint32_t partitions{0};
     uint64_t max_docs{0};
     uint64_t max_bytes{0};
-    // source=db://<runtime>/<collection>: the db and collection the index follows, its documents the collection's.
+    // source=db://<runtime>/<collection>: the db and collection the index follows, its documents the collection's;
+    // source=stream://<runtime>/<topic>, with source_stream set: the stream and topic, a document a record.
     std::string source_runtime, source_collection;
+    bool source_stream{false};
     // The line as written, which tells a changed line from one read again unchanged.
     std::string text;
 };
