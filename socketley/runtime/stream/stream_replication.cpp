@@ -281,7 +281,6 @@ void stream_run::check_isr(int64_t now_ms)
                 in_sync.push_back(leader_broker(r));
             const std::vector<int32_t> next =
                 isr::next_in_sync(now_ms, replica_lag_ms, p->hw, me, reps, in_sync, followers_of(*p));
-            (void)me;
             if (next == in_sync)
                 continue;
             // The change proposed through shard 0, which holds the controller's link; its record comes back to all.
