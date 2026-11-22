@@ -190,6 +190,17 @@ public:
         const auto held = config_lock();
         return m_dns64;
     }
+    // dnstap (--dnstap): every client question and answer to a file or unix:<socket> a collector listens on.
+    void set_dnstap(std::string_view t)
+    {
+        const auto held = config_lock();
+        m_dnstap = std::string(t);
+    }
+    std::string get_dnstap() const
+    {
+        const auto held = config_lock();
+        return m_dnstap;
+    }
     // mDNS and DNS-SD (--mdns, RFC 6762/6763): .local answered from the link, the machine's services announced.
     void set_mdns(bool on) { m_mdns = on; }
     bool get_mdns() const { return m_mdns; }
@@ -271,6 +282,7 @@ private:
     std::string m_trust_anchor;
     bool m_local_root{false};
     bool m_mdns{false};
+    std::string m_dnstap;
     std::string m_dns64;
     uint16_t    m_doh_port{0};
     bool        m_doh_unix{false};

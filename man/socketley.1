@@ -16526,6 +16526,20 @@ line are not synthesized for, and
 (RFC 7050). Counted as
 .BR dns64_synthesized .
 .TP
+.BI \-\-dnstap " file\fR|\fPunix:socket"
+Every client question and its answer as dnstap (CLIENT_QUERY and
+CLIENT_RESPONSE, the protobuf of dnstap.info in Frame Streams), to a file or
+to the unix socket a collector listens on (golang\-dnstap's
+.BR "dnstap \-u" ,
+the bidirectional handshake), reconnected every two seconds while it is not
+there; what the collector does not take in time is dropped, never waited for.
+A group logged with
+.B log=none
+is not tapped. Counted as
+.B dnstap_frames
+and
+.BR dnstap_dropped .
+.TP
 .B \-\-mdns
 Multicast DNS (RFC 6762) and DNS\-SD (RFC 6763) on the LAN. A client's
 question for a

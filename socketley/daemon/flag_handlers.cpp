@@ -1871,6 +1871,20 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_dns64(v);
             return 0;
         }
+        // dnstap to a file or a collector's socket.
+        case fnv1a("--dnstap"):
+        {
+            const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            if (v.empty() || (v.front() != '/' && !v.starts_with("unix:/")))
+            {
+                flag_out() << "--dnstap requires the absolute path of a file, or unix:<socket> such as "
+                              "unix:/run/dnstap.sock\n";
+                return 1;
+            }
+            ++i;
+            dns->set_dnstap(v);
+            return 0;
+        }
         // mDNS and DNS-SD on the LAN.
         case fnv1a("--mdns"):
             dns->set_mdns(true);

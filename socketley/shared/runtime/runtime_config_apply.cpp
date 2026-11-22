@@ -174,6 +174,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_local_root(cfg.dns_local_root);
     if (asked("mdns", cfg.dns_mdns))
         dns.set_mdns(cfg.dns_mdns);
+    if (asked("dnstap", !cfg.dns_dnstap.empty()))
+        dns.set_dnstap(cfg.dns_dnstap);
     if (asked("dns64", !cfg.dns_dns64.empty()))
         dns.set_dns64(cfg.dns_dns64);
 }

@@ -41,6 +41,7 @@
 #include <netdb.h>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -570,6 +571,12 @@ bool resolve_role::start(std::string& why)
         if (!m_log->open(dir, m_owner.get_name(), static_cast<int64_t>(m_owner.get_logs_keep()), why))
             return false;
     }
+    if (const std::string target = m_owner.get_dnstap(); !target.empty())
+    {
+        m_tap = std::make_unique<dnstap_writer>();
+        if (!m_tap->start(target, std::string(m_owner.get_name()), why))
+            return false;
+    }
     m_lists_image = (socketley_paths::resolve().state_dir / "dns" / (std::string(m_owner.get_name()) + ".resolver") /
                      "lists.image")
                         .string();
@@ -734,6 +741,8 @@ void resolve_role::stop()
         });
     }
     m_stopped = true;
+    if (m_tap)
+        m_tap->stop();
     if (m_neigh)
         m_neigh->close();
     // Its services said goodbye to (TTL 0) before the responder's thread ends.
@@ -1790,6 +1799,22 @@ void resolve_role::set_client(const sockaddr_storage& peer, std::string_view dev
     m_client = peer;
 }
 
+void resolve_role::tap(bool response, const sockaddr_storage& peer, transport via, std::string_view query,
+                       std::string_view answer, int64_t asked_ns)
+{
+    // A group logged with none is not tapped either: dnstap is the query log in another form.
+    if (m_group < m_policy.groups() && m_policy.group(m_group).log == log_level::none)
+        return;
+    const dnstap_writer::proto p = via == transport::tcp   ? dnstap_writer::proto::tcp
+                                   : via == transport::dot ? dnstap_writer::proto::dot
+                                   : via == transport::doh ? dnstap_writer::proto::doh
+                                   : via == transport::doq ? dnstap_writer::proto::doq
+                                                           : dnstap_writer::proto::udp;
+    const int64_t now = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    m_tap->client(response, peer, p, query, answer, asked_ns, now);
+}
+
 bool resolve_role::is_local_name(std::string_view wire)
 {
     static constexpr std::string_view local{"\x05local\x00", 7};
@@ -2077,6 +2102,16 @@ resolve_role::outcome resolve_role::serve(const uint8_t* query, size_t len, cons
         lua_on_answer(q, peer, query, out, cap, is_stream(via), n, o, m_how, 0);
 #endif
     m_to = nullptr;
+    if (m_tap)
+    {
+        // The question now; an answer found later is tapped where it is handed on (resolve()).
+        const std::string_view qs(reinterpret_cast<const char*>(query), len);
+        const int64_t t = static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        tap(false, peer, via, qs, {}, t);
+        if (o == outcome::answered && n > 0)
+            tap(true, peer, via, qs, std::string_view(reinterpret_cast<const char*>(out), n), t);
+    }
     if (o == outcome::answered && n >= 4 && m_log)
         log_line(q, peer, via, out[3] & 0x0F, m_how, 0);
     else if (o == outcome::dropped && m_log && q.qname_len)
@@ -2592,6 +2627,16 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
     query_view q;
     if (read_query(query, len, q) != query_verdict::ok)
         return;
+    // The answer tapped as it is handed on, whichever way it was found.
+    if (m_tap)
+        later = [this, inner = std::move(later), peer, via, whole = std::string(reinterpret_cast<const char*>(query), len),
+                 t = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count())](const uint8_t* m, size_t n) {
+            if (m_tap && n > 0)
+                tap(true, peer, via, whole, std::string_view(reinterpret_cast<const char*>(m), n), t);
+            inner(m, n);
+        };
     // The question kept for the answer, and the client's view of it.
     std::string kept(reinterpret_cast<const char*>(query), q.question_end);
     // A rewritten name is resolved as its target, for the answer made of both; the script's route before the policy's.
@@ -3390,6 +3435,8 @@ std::string resolve_role::stats_lines() const
         << "nxdomain_cut:" << m_c.nxdomain_cut << "\n"
         << "dns64_synthesized:" << m_c.dns64 << "\n"
         << "mdns_answers:" << m_c.mdns << "\n"
+        << "dnstap_frames:" << (m_tap ? m_tap->counted().frames.load() : 0) << "\n"
+        << "dnstap_dropped:" << (m_tap ? m_tap->counted().dropped.load() : 0) << "\n"
         << "local_root_answers:" << m_c.local_root << "\n"
         << "local_root_transfers:" << m_c.root_transfers << "\n"
         << "local_root_serial:" << (m_root_zone ? m_root_zone->serial : 0) << "\n"

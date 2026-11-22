@@ -25,6 +25,7 @@
 #include "../../shared/dns/filter.h"
 #include "../../shared/dns/message.h"
 #include "../../shared/dns/policy.h"
+#include "../../shared/dns/dnstap.h"
 #include "../../shared/dns/query_log.h"
 #include "../../shared/dns/resolver.h"
 #include "../../shared/loop/event_loop.h"
@@ -337,6 +338,10 @@ private:
     // A question to a root server answered from the local zone: true when it was, the answer handed over next turn.
     bool root_answer(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp);
     void hand_root_answers();
+    // ─── dnstap (--dnstap) ───
+    std::unique_ptr<dnstap_writer> m_tap;
+    void tap(bool response, const sockaddr_storage& peer, transport via, std::string_view query, std::string_view answer,
+             int64_t asked_ns);
     // ─── mDNS (--mdns) ───
     // Shard 0's responder, announcing the services the daemon's feed lists; and .local questions asked on the link.
     std::unique_ptr<socketley::mdns::responder> m_mdns;
