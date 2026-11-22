@@ -66,8 +66,13 @@ expect "not-ta of another tag answered" "$(rc 53 "root-key-sentinel-not-ta-$(s5 
 
 # ── the NXDOMAIN cut ────────────────────────────────────────────────────────
 expect "a name that does not exist" "$(rc 53 nope.example.lab A)" "NXDOMAIN"
+# A worker publishes its figures every quarter second; what the first question set going settles first.
+sleep 1.5
 up=$(st rs upstream_queries)
+sleep 1
+expect "nothing more asked meanwhile" "$(st rs upstream_queries)" "$up"
 expect "a name below it: NXDOMAIN" "$(rc 53 a.b.nope.example.lab A)" "NXDOMAIN"
+sleep 0.6
 expect "without asking upstream" "$(st rs upstream_queries)" "$up"
 if [ "$(st rs nxdomain_cut)" -ge 1 ] 2>/dev/null; then ok "counted as nxdomain_cut"; else bad "counted as nxdomain_cut" "$(st rs nxdomain_cut)"; fi
 
@@ -91,11 +96,11 @@ expect "counted as an NTA" "$(st rs nta)" "1"
 sleep 1.5
 "$BIN" rs flush >/dev/null 2>&1
 expect "nta del: SERVFAIL again" "$(rc 53 mail.example.lab A)" "SERVFAIL"
-"$BIN" rs nta add example.lab --for 2s >/dev/null 2>&1
+"$BIN" rs nta add example.lab --for 5s >/dev/null 2>&1
 sleep 1.5
 "$BIN" rs flush >/dev/null 2>&1
 expect "a short NTA in force" "$(rc 53 sip.example.lab A)" "NOERROR"
-sleep 3
+sleep 5
 "$BIN" rs flush >/dev/null 2>&1
 expect "and run out by itself" "$(rc 53 sip.example.lab A)" "SERVFAIL"
 
