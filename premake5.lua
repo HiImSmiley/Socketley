@@ -2633,6 +2633,67 @@ project "fuzz_dns_resolver"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the resolver cache's snapshot and a region laid over with strangers' bytes ───
+
+project "fuzz_dns_cache"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_dns_cache.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/dns/cache.cpp",
+        "socketley/shared/dns/wire.cpp",
+        "socketley/shared/util/crc.cpp"
+    }
+
+    fuzz_target_settings()
+
+-- ─── Fuzz: the block/allow image's reader over bytes it did not build ───
+
+project "fuzz_dns_filter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_dns_filter.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/dns/filter.cpp",
+        "socketley/shared/dns/wire.cpp"
+    }
+
+    fuzz_target_settings()
+
+-- ─── Fuzz: DNSSEC validation of the sets an upstream sends, and its budget ───
+
+project "fuzz_dns_validator"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_dns_validator.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/dns/validator.cpp",
+        "socketley/shared/dns/canonical.cpp",
+        "socketley/shared/dns/message.cpp",
+        "socketley/shared/dns/wire.cpp"
+    }
+    links { "crypto" }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the db runtime's readers of a query, a patch, a document and a schema ───
 
 project "fuzz_db"

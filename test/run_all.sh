@@ -328,6 +328,9 @@ fuzz_corpus_of() {
         fuzz_decoders)       corpus=decoders ;;
         fuzz_doq)            corpus=doq ;;
         fuzz_doh)            corpus=doh ;;
+        fuzz_dns_cache)      corpus=dnscache ;;
+        fuzz_dns_filter)     corpus=dnsfilter ;;
+        fuzz_dns_validator)  corpus=dnsval ;;
         fuzz_quic_endpoint)  corpus=quic ;;
         fuzz_smb2)           corpus=smb2 ;;
         fuzz_smb_server)     corpus=smbserver ;;
