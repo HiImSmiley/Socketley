@@ -722,9 +722,13 @@ void search_run::retire_day_indexes()
     if (!keep || m_shard != 0 || m_stopped || replica())
         return;
     const int64_t now_ms = now_ns() / 1'000'000;
+    // The names first: a deletion can run at once and take its index out of m_indexes.
+    std::vector<std::string> names;
     for (const auto& [uid, ix] : m_indexes)
+        names.push_back(uid);
+    for (const std::string& uid : names)
     {
-        if (uid.size() < 11)
+        if (uid.size() < 11 || !find_index(uid))
             continue;
         const char sep = uid[uid.size() - 11];
         if (sep != '-' && sep != '.' && sep != '_')
