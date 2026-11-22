@@ -592,12 +592,6 @@ struct frame
     const jvalue* value;
 };
 
-const jvalue& nil()
-{
-    static const jvalue n;
-    return n;
-}
-
 jvalue number(double d)
 {
     jvalue j;
@@ -669,7 +663,7 @@ jvalue eval(const expr& e, const std::vector<frame>& scope)
         }
         return {};
     }
-    return held.k != jvalue::kind::null && cur == &held ? held : *cur;
+    return *cur;
 }
 
 void show(const jvalue& v, std::string& out)
