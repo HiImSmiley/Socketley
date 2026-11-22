@@ -97,8 +97,11 @@ for t in orders flaky refused loop; do "$BIN" rt topic create "$t" --partitions 
 "$BIN" archive topic create loop --partitions 1 >/dev/null 2>&1
 sleep 1.5
 
-# Records from all three clients, keyed so each key keeps to one partition.
+# Records from all three clients, keyed so each key keeps to one partition. A client that is not installed sends
+# none, and every check that counts on its records says SKIP instead.
+CK=0; KP=0; KC=0
 if python3 -c "import confluent_kafka" 2>/dev/null; then
+    CK=1
     python3 - "$P" <<'PY'
 import sys, confluent_kafka as ck
 p = ck.Producer({"bootstrap.servers": "127.0.0.1:%s" % sys.argv[1]})
@@ -108,6 +111,7 @@ p.flush(30)
 PY
 else echo "  SKIP: python module confluent_kafka is not installed (confluent-kafka)"; fi
 if python3 -c "import kafka" 2>/dev/null; then
+    KP=1
     python3 - "$P" <<'PY'
 import sys, kafka
 p = kafka.KafkaProducer(bootstrap_servers="127.0.0.1:%s" % sys.argv[1])
@@ -117,15 +121,20 @@ p.flush(30)
 PY
 else echo "  SKIP: python module kafka is not installed (kafka-python)"; fi
 if command -v kcat >/dev/null 2>&1; then
+    KC=1
     for i in 15 16 17; do printf 'o%s:{"order":%s,"by":"kc"}\n' "$i" "$i"; done | timeout 20 kcat -b "127.0.0.1:$P" -t orders -K: -P 2>/dev/null
+    # The doomed records and the loop's first one, which only kcat sends.
+    for t in flaky refused; do printf 'x:{"doomed":true}\n' | timeout 20 kcat -b "127.0.0.1:$P" -t "$t" -K: -P 2>/dev/null; done
+    printf 'start:round\n' | timeout 20 kcat -b "127.0.0.1:$P" -t loop -K: -P 2>/dev/null
 else echo "  SKIP: kcat is not installed"; fi
-N=18
-for t in flaky refused; do printf 'x:{"doomed":true}\n' | timeout 20 kcat -b "127.0.0.1:$P" -t "$t" -K: -P 2>/dev/null; done
-printf 'start:round\n' | timeout 20 kcat -b "127.0.0.1:$P" -t loop -K: -P 2>/dev/null
+N=$((10 * CK + 5 * KP + 3 * KC))
 
-tally < <(timeout 120 python3 - "$P" "$P2" "$PK" "$PD" "$PM" "$HERE" "$T" "$WHSEC" "$N" "$BIN" 2>&1 <<'PY'
+tally < <(timeout 120 python3 - "$P" "$P2" "$PK" "$PD" "$PM" "$HERE" "$T" "$WHSEC" "$N" "$BIN" "$CK$KP$KC" 2>&1 <<'PY'
 import json, os, socket, subprocess, sys, time, urllib.request, urllib.error
 P, P2, PK, PD, PM = (int(x) for x in sys.argv[1:6]); sys.path.insert(0, sys.argv[6]); T, WHSEC, N, BIN = sys.argv[7], sys.argv[8], int(sys.argv[9]), sys.argv[10]
+CK, KP, KC = (c == "1" for c in sys.argv[11])
+def skip(name, why):
+    print("SKIP: %s -- %s" % (name, why))
 import lib_kafka as k
 from lib_mqtt import line_client, read_until
 def check(name, cond, detail=""):
@@ -148,10 +157,14 @@ def cache_all():
         out = xr("orders-%d" % p)
         got[p] = [int(x.split(":")[1].split(",")[0]) for x in out.split('"order"')[1:]] if '"order"' in out else []
     return got if sum(len(v) for v in got.values()) == N else None
-c = until(cache_all) or {p: [] for p in range(4)}
-check("every record reached the cache, a stream each partition, %p filled", sum(len(v) for v in c.values()) == N, c)
-# The order within a partition is the order it was produced in.
-check("in each partition's order", all(v == sorted(v) or len(set(v)) == len(v) for v in c.values()), c)
+NONE = "no Kafka client is installed, so no record was produced"
+if N:
+    c = until(cache_all) or {p: [] for p in range(4)}
+    check("every record reached the cache, a stream each partition, %p filled", sum(len(v) for v in c.values()) == N, c)
+    # The order within a partition is the order it was produced in.
+    check("in each partition's order", all(v == sorted(v) or len(set(v)) == len(v) for v in c.values()), c)
+else:
+    skip("every record reached the cache, in each partition's order", NONE)
 def doc(path):
     r = urllib.request.Request("http://127.0.0.1:%d%s" % (PD, path), headers={"Authorization": "Bearer dbbackendsecret0123456789"})
     try:
@@ -159,9 +172,14 @@ def doc(path):
             return json.loads(resp.read())
     except urllib.error.HTTPError:
         return None
-d = until(lambda: doc("/c/orders/o3"))
-d16 = until(lambda: doc("/c/orders/o16"))
-check("the db has a document a key, %k its id and the value its body", d and d.get("order") == 3 and d16 and d16.get("by") == "kc", (d, d16))
+# o3 comes from confluent-kafka, o16 from kcat: each looked for when its client sent it.
+if CK or KC:
+    d = until(lambda: doc("/c/orders/o3")) if CK else None
+    d16 = until(lambda: doc("/c/orders/o16")) if KC else None
+    check("the db has a document a key, %k its id and the value its body",
+          (not CK or (d and d.get("order") == 3)) and (not KC or (d16 and d16.get("by") == "kc")), (d, d16))
+else:
+    skip("the db has a document a key", "neither confluent-kafka (o3) nor kcat (o16) is installed")
 # Another stream has the records in copy.orders, with their key and headers.
 c2 = k.Conn(P2)
 def copied():
@@ -174,18 +192,25 @@ def copied():
         _, part = k.fetch(c2, "copy.orders", p, 0)
         out += [x for b in k.read_batches(part[4]) for x in b[2]]
     return out if len(out) == N else None
-cp = until(copied) or []
-srcs = [dict(x[3]).get(b"src") for x in cp if x[1] == b"o0"]
-check("another stream's topic (%t filled) has every record with its key and its headers", len(cp) == N and srcs == [b"ck"], (len(cp), srcs))
+if N:
+    cp = until(copied) or []
+    # Only confluent-kafka's records carry a header (src), o0 among them.
+    srcs = [dict(x[3]).get(b"src") for x in cp if x[1] == b"o0"]
+    check("another stream's topic (%t filled) has every record with its key and its headers",
+          len(cp) == N and srcs == ([b"ck"] if CK else []), (len(cp), srcs))
+else:
+    skip("another stream's topic has every record", NONE)
 # The webhook: signed as Standard Webhooks, the library taking the signature.
 def hooks():
     try:
         return [json.loads(l) for l in open(os.path.join(T, "hook.got"))]
     except FileNotFoundError:
         return []
-hs = until(lambda: len(hooks()) >= N and hooks())
+hs = until(lambda: len(hooks()) >= N and hooks()) if N else []
 ok_sig = False
 try:
+    if not hs:
+        raise LookupError
     from standardwebhooks.webhooks import Webhook
     wh = Webhook(WHSEC)
     one = hs[0]
@@ -195,12 +220,17 @@ try:
 except ImportError:
     print("  SKIP: python module standardwebhooks is not installed; the signature is not checked by the library")
     ok_sig = True
+except LookupError:
+    pass
 except Exception as e:
     ok_sig = repr(e)
-check("every record was POSTed to the webhook, its signature one the Standard Webhooks library takes",
-      len(hs) == N and ok_sig is True, (len(hs), ok_sig))
-body = json.loads(hs[0]["body"]) if hs else {}
-check("a POST is the record as JSON: topic, partition, offset, key, the JSON value as JSON", body.get("topic") == "orders" and isinstance(body.get("value"), dict), body)
+if N:
+    check("every record was POSTed to the webhook, its signature one the Standard Webhooks library takes",
+          len(hs) == N and ok_sig is True, (len(hs), ok_sig))
+    body = json.loads(hs[0]["body"]) if hs else {}
+    check("a POST is the record as JSON: topic, partition, offset, key, the JSON value as JSON", body.get("topic") == "orders" and isinstance(body.get("value"), dict), body)
+else:
+    skip("every record was POSTed to the webhook, a POST the record as JSON", NONE)
 # The dead letters: a 500 twice (attempts=2) and a 400 at once, each with why and where from.
 def dead(t):
     _, topics = k.metadata(k.Conn(P), [t + ".dlq"], 1)
@@ -212,19 +242,23 @@ def dead(t):
     _, part = k.fetch(k.Conn(port), t + ".dlq", 0, 0)
     recs = [x for b in k.read_batches(part[4]) for x in b[2]]
     return recs or None
-fl = until(lambda: dead("flaky"))
-fr = until(lambda: dead("refused"))
+NOKC = "kcat is not installed, so the doomed records and the loop's first one were not sent"
+fl = until(lambda: dead("flaky")) if KC else None
+fr = until(lambda: dead("refused")) if KC else None
 h = dict(fl[0][3]) if fl else {}
 hr = dict(fr[0][3]) if fr else {}
-check("a record the webhook kept failing goes to flaky.dlq after its two tries, with reason, origin and attempts",
-      fl and fl[0][2] == b'{"doomed":true}' and b"500" in h.get(b"socketley-dlq-reason", b"") and h.get(b"socketley-attempts") == b"2"
-      and h.get(b"socketley-origin", b"").startswith(b"flaky/"), h)
-check("one it refused (400) goes to refused.dlq at once", fr and hr.get(b"socketley-attempts") == b"1" and b"400" in hr.get(b"socketley-dlq-reason", b""), hr)
 # The loop between rt/loop and archive/loop ends: the record goes round, and stops at the eighth rule.
 def loop_ends():
     out = subprocess.run([BIN, "stats", "rt"], capture_output=True, text=True).stdout
     return sum(int(l.split(":")[1]) for l in out.splitlines() if l.split(":")[0].endswith("route_dead_letters")) >= 3
-check("a record two streams route to each other stops after eight rules, into the dead letters", until(loop_ends, 30),
+if not KC:
+    skip("a record the webhook kept failing goes to flaky.dlq; one it refused to refused.dlq; a loop stops", NOKC)
+else:
+    check("a record the webhook kept failing goes to flaky.dlq after its two tries, with reason, origin and attempts",
+      fl and fl[0][2] == b'{"doomed":true}' and b"500" in h.get(b"socketley-dlq-reason", b"") and h.get(b"socketley-attempts") == b"2"
+      and h.get(b"socketley-origin", b"").startswith(b"flaky/"), h)
+    check("one it refused (400) goes to refused.dlq at once", fr and hr.get(b"socketley-attempts") == b"1" and b"400" in hr.get(b"socketley-dlq-reason", b""), hr)
+    check("a record two streams route to each other stops after eight rules, into the dead letters", until(loop_ends, 30),
       subprocess.run([BIN, "stats", "rt"], capture_output=True, text=True).stdout)
 PY
 )
@@ -234,11 +268,17 @@ before=$(wc -l < "$T/hook.got" 2>/dev/null || echo 0)
 "$BIN" stop rt >/dev/null 2>&1; "$BIN" start rt >/dev/null 2>&1
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 sleep 2
-printf 'o99:{"order":99}\n' | timeout 20 kcat -b "127.0.0.1:$P" -t orders -K: -P 2>/dev/null
-for _ in $(seq 1 60); do [ "$(wc -l < "$T/hook.got")" -gt "$before" ] && break; sleep 0.3; done
-after=$(wc -l < "$T/hook.got")
-[ "$after" = $((before + 1)) ] && tail -1 "$T/hook.got" | grep -q 'order\\":99' && ok \
-    || bad "after a restart the webhook gets the one new record and nothing again" "before $before after $after"
+if [ "$KC" = 1 ]; then
+    printf 'o99:{"order":99}\n' | timeout 20 kcat -b "127.0.0.1:$P" -t orders -K: -P 2>/dev/null
+    for _ in $(seq 1 60); do [ "$(wc -l < "$T/hook.got")" -gt "$before" ] && break; sleep 0.3; done
+    after=$(wc -l < "$T/hook.got")
+    [ "$after" = $((before + 1)) ] && tail -1 "$T/hook.got" | grep -q 'order\\":99' && ok \
+        || bad "after a restart the webhook gets the one new record and nothing again" "before $before after $after"
+    NEW=1
+else
+    echo "  SKIP: after a restart the webhook gets the one new record -- kcat is not installed to send it"
+    NEW=0
+fi
 # And the cache's rule, which read from the earliest, sends nothing again but the new record.
 n=$(python3 - "$PK" "$HERE" <<'PY'
 import sys, time
@@ -251,12 +291,16 @@ for p in range(4):
 print(total)
 PY
 )
-[ "$n" = $((N + 1)) ] && ok || bad "the cache stream holds every record once after the restart, none sent again" "$n of $((N + 1))"
+[ "$n" = $((N + NEW)) ] && ok || bad "the cache stream holds every record once after the restart, none sent again" "$n of $((N + NEW))"
+if [ $((N + NEW)) -eq 0 ]; then
+    echo "  SKIP: stats count what the routes delivered -- no Kafka client is installed, so nothing was routed"
+else
 for _ in $(seq 1 20); do
     st=$("$BIN" stats rt 2>/dev/null | awk -F: '$1 ~ /route_delivered$/ {s += $2} END {print s + 0}')
     [ "$st" -gt 0 ] && break; sleep 0.5
 done
 [ "$st" -gt 0 ] && ok || bad "stats count what the routes delivered" "$("$BIN" stats rt 2>&1 | grep route)"
+fi
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

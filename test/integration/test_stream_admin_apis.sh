@@ -66,7 +66,10 @@ carol_produce() {
     fi
 }
 
+# carol and her write rule are made by kafka-python's arm; the checks after it that count on her say SKIP without it.
+KP=0; CK=0
 if python3 -c "import kafka" 2>/dev/null; then
+    KP=1
     tally < <(timeout 120 python3 - "$B" 2>&1 <<'PY'
 import sys, time
 from kafka.admin import (KafkaAdminClient, UserScramCredentialUpsertion, UserScramCredentialDeletion, ScramMechanism,
@@ -111,7 +114,9 @@ else
     echo "  SKIP: python module kafka is not installed (kafka-python); its admin arm did not run"
 fi
 
-if command -v kcat >/dev/null 2>&1; then
+if [ "$KP" = 0 ]; then
+    echo "  SKIP: kcat signing in as the API user carol -- she is made by kafka-python's arm, which did not run"
+elif command -v kcat >/dev/null 2>&1; then
     carol_produce hello carolpass1 && ok || bad "kcat signs in as carol with SCRAM-SHA-512 and writes, as the API's ACL lets her" "$(cat "$T/kc.err")"
     carol_produce nope wrongpass && bad "kcat with a wrong password for carol is let in" "" || ok
 else
@@ -122,40 +127,47 @@ fi
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 
 if python3 -c "import confluent_kafka" 2>/dev/null; then
-    tally < <(timeout 120 python3 - "$B" "127.0.0.1:$PO" 2>&1 <<'PY'
+    CK=1
+    tally < <(timeout 120 python3 - "$B" "127.0.0.1:$PO" "$KP" 2>&1 <<'PY'
 import sys, time
 from confluent_kafka.admin import (AdminClient, AclBinding, AclBindingFilter, AclOperation, AclPermissionType,
                                    ResourceType, ResourcePatternType, ScramCredentialInfo, ScramMechanism,
                                    UserScramCredentialUpsertion, UserScramCredentialDeletion)
 import confluent_kafka as ck
-B, OPEN = sys.argv[1], sys.argv[2]
+B, OPEN, KP = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + "confluent-kafka " + name + ("" if cond else " -- " + str(detail)))
 conf = {"bootstrap.servers": B, "security.protocol": "SASL_PLAINTEXT", "sasl.mechanism": "SCRAM-SHA-256",
         "sasl.username": "root", "sasl.password": "rootpassword"}
 a = AdminClient(conf)
-d = a.describe_user_scram_credentials(["carol"])["carol"].result(timeout=20)
-check("after a restart, carol's credential is still there", [i.iterations for i in d.scram_credential_infos] == [8192], d)
 f = AclBindingFilter(ResourceType.ANY, None, ResourcePatternType.ANY, "User:carol", None, AclOperation.ANY, AclPermissionType.ANY)
-got = a.describe_acls(f).result(timeout=20)
-check("and her API rule", sorted(str(x.operation).split(".")[-1] for x in got) == ["DESCRIBE", "WRITE"], got)
-def carol_write(password):
-    errs = []
-    p = ck.Producer({"bootstrap.servers": B, "security.protocol": "SASL_PLAINTEXT", "sasl.mechanism": "SCRAM-SHA-512",
-                     "sasl.username": "carol", "sasl.password": password, "message.timeout.ms": 6000,
-                     "error_cb": lambda e: errs.append(str(e))})
-    p.produce("orders", value=b"c", partition=1, on_delivery=lambda e, m: e and errs.append(str(e)))
-    p.flush(10)
-    return errs
-check("carol writes to a partition the other shard leads", carol_write("carolpass1") == [], carol_write("carolpass1"))
-# The file's describe rule cannot go; the API's write rule can, and with it her writes.
-res = a.delete_acls([f])[f].result(timeout=20)
-# The file's rule comes back among the matched with an error of its own, as Kafka answers a rule it cannot delete.
-check("DeleteAcls matches the API's rule", "WRITE" in [str(x.operation).split(".")[-1] for x in res], res)
-time.sleep(0.5)
-check("after which carol's writes are refused", carol_write("carolpass1") != [], "taken")
-got = a.describe_acls(f).result(timeout=20)
-check("and only the file's rule describes", [str(x.operation).split(".")[-1] for x in got] == ["DESCRIBE"], got)
+def carol_checks():
+  d = a.describe_user_scram_credentials(["carol"])["carol"].result(timeout=20)
+  check("after a restart, carol's credential is still there", [i.iterations for i in d.scram_credential_infos] == [8192], d)
+  got = a.describe_acls(f).result(timeout=20)
+  check("and her API rule", sorted(str(x.operation).split(".")[-1] for x in got) == ["DESCRIBE", "WRITE"], got)
+  def carol_write(password):
+      errs = []
+      p = ck.Producer({"bootstrap.servers": B, "security.protocol": "SASL_PLAINTEXT", "sasl.mechanism": "SCRAM-SHA-512",
+                       "sasl.username": "carol", "sasl.password": password, "message.timeout.ms": 6000,
+                       "error_cb": lambda e: errs.append(str(e))})
+      p.produce("orders", value=b"c", partition=1, on_delivery=lambda e, m: e and errs.append(str(e)))
+      p.flush(10)
+      return errs
+  check("carol writes to a partition the other shard leads", carol_write("carolpass1") == [], carol_write("carolpass1"))
+  # The file's describe rule cannot go; the API's write rule can, and with it her writes.
+  res = a.delete_acls([f])[f].result(timeout=20)
+  # The file's rule comes back among the matched with an error of its own, as Kafka answers a rule it cannot delete.
+  check("DeleteAcls matches the API's rule", "WRITE" in [str(x.operation).split(".")[-1] for x in res], res)
+  time.sleep(0.5)
+  check("after which carol's writes are refused", carol_write("carolpass1") != [], "taken")
+  got = a.describe_acls(f).result(timeout=20)
+  check("and only the file's rule describes", [str(x.operation).split(".")[-1] for x in got] == ["DESCRIBE"], got)
+if KP:
+    carol_checks()
+else:
+    print("SKIP: carol's credential and rule after a restart, her writes, DeleteAcls of her rule -- she is made by "
+          "kafka-python's arm, which did not run")
 up = UserScramCredentialUpsertion("erin", ScramCredentialInfo(ScramMechanism.SCRAM_SHA_256, 4096), b"erinpassw0rd")
 fs = a.alter_user_scram_credentials([up])
 check("makes another user", all(fu.result(timeout=20) is None for fu in fs.values()), fs)
@@ -183,10 +195,18 @@ else
 fi
 
 state=$(find "$HOME" "$T" -path '*stream/ad/meta' -type d 2>/dev/null | head -1)
-[ -n "$state" ] && grep -q '^allow User:carol' "$state/acl" 2>/dev/null; acl_kept=$?
-[ -n "$state" ] && grep -q '^carol scram-sha-512=' "$state/scram" 2>/dev/null && ok \
-    || bad "the API's SCRAM user is kept in meta/scram, in the --users file's field form" "$state $(cat "$state/scram" 2>&1)"
-[ "$acl_kept" -ne 0 ] && ok || bad "and the deleted API rule is gone from meta/acl" "$(cat "$state/acl" 2>&1)"
+if [ "$KP" = 1 ]; then
+    [ -n "$state" ] && grep -q '^carol scram-sha-512=' "$state/scram" 2>/dev/null && ok \
+        || bad "the API's SCRAM user is kept in meta/scram, in the --users file's field form" "$state $(cat "$state/scram" 2>&1)"
+else
+    echo "  SKIP: the API's SCRAM user kept in meta/scram -- kafka-python's arm, which makes her, did not run"
+fi
+if [ "$KP" = 1 ] && [ "$CK" = 1 ]; then
+    [ -n "$state" ] && grep -q '^allow User:carol' "$state/acl" 2>/dev/null; acl_kept=$?
+    [ "$acl_kept" -ne 0 ] && ok || bad "and the deleted API rule is gone from meta/acl" "$(cat "$state/acl" 2>&1)"
+else
+    echo "  SKIP: the deleted API rule gone from meta/acl -- it is made by kafka-python's arm and deleted by confluent-kafka's"
+fi
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
