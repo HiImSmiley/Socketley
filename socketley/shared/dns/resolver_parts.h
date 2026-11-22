@@ -85,6 +85,8 @@ struct resolver::job
     bool sent_case{true};
     // A BADCOOKIE was answered by asking the same server again once with its new cookie.
     bool badcookie_retried{false};
+    // Waiting for a slot of its zone (resolver_options::max_per_zone), with no question out.
+    bool slot_waiting{false};
 
     // Validation: a DNSKEY set is judged by its zone's trust, never through it; a finished answer waits for the
     // trust of the zones that sign it.

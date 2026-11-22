@@ -113,12 +113,21 @@ void resolver::settle(job& j, uint8_t rc, std::vector<rr> answer, std::vector<rr
 
 void resolver::wake(int64_t now_ms)
 {
-    while (!m_woken.empty())
+    while (!m_woken.empty() || !m_slot_woken.empty())
     {
-        const uint64_t id = m_woken.back();
-        m_woken.pop_back();
-        if (job* j = find(id); j && j->settling && j->awaiting == 0)
-            evaluate(*j, now_ms);
+        while (!m_woken.empty())
+        {
+            const uint64_t id = m_woken.back();
+            m_woken.pop_back();
+            if (job* j = find(id); j && j->settling && j->awaiting == 0)
+                evaluate(*j, now_ms);
+        }
+        // Questions a zone's slot was freed for, sent now that the call that freed it has unwound.
+        std::vector<uint64_t> slot;
+        slot.swap(m_slot_woken);
+        for (const uint64_t id : slot)
+            if (job* j = find(id); j && !j->ticket && !j->settling)
+                next(*j, now_ms);
     }
 }
 

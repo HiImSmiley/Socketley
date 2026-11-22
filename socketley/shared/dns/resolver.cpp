@@ -549,6 +549,18 @@ void resolver::ns_found(uint64_t parent_id, const std::string& ns_name, const re
 
 bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
 {
+    // A zone with max_per_zone questions out already: this one waits for one of them to end (release()), under its
+    // own deadline, so a flood of names under one zone holds that many sockets and no more.
+    if (!j.recursive && m_o.max_per_zone > 0 && m_slots[j.zone] >= m_o.max_per_zone)
+    {
+        if (!j.slot_waiting)
+        {
+            j.slot_waiting = true;
+            m_slot_wait[j.zone].push_back(j.id);
+            ++m_c.zone_waits;
+        }
+        return true;
+    }
     if (j.b->queries >= m_o.max_queries)
     {
         ++m_c.budget;
@@ -648,12 +660,17 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     j.ticket_deadline = now_ms + ((tcp ? 2 * m_o.attempt_ms : m_o.attempt_ms) << before);
     ++j.servers[si].tries[ai];
     m_by_ticket.emplace(ticket, j.id);
+    if (!j.recursive)
+    {
+        m_slot_of.emplace(ticket, j.zone);
+        ++m_slots[j.zone];
+    }
     ++m_c.queries;
     if (tcp)
         ++m_c.tcp;
     if (!m_io.send(ticket, j.servers[si].addrs[ai], msg, w.size(), tcp))
     {
-        m_by_ticket.erase(ticket);
+        release(ticket);
         j.ticket = 0;
         next(j, now_ms);
         return false;
@@ -667,7 +684,7 @@ void resolver::answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t n
     if (it == m_by_ticket.end())
         return;
     const uint64_t id = it->second;
-    m_by_ticket.erase(it);
+    release(ticket);
     job* j = find(id);
     if (!j || j->ticket != ticket)
         return;
@@ -683,7 +700,7 @@ void resolver::failed(uint64_t ticket, int64_t now_ms)
     if (it == m_by_ticket.end())
         return;
     const uint64_t id = it->second;
-    m_by_ticket.erase(it);
+    release(ticket);
     job* j = find(id);
     if (!j || j->ticket != ticket)
         return;
@@ -692,12 +709,41 @@ void resolver::failed(uint64_t ticket, int64_t now_ms)
     wake(now_ms);
 }
 
+void resolver::release(uint64_t ticket)
+{
+    m_by_ticket.erase(ticket);
+    const auto it = m_slot_of.find(ticket);
+    if (it == m_slot_of.end())
+        return;
+    const std::string zone = std::move(it->second);
+    m_slot_of.erase(it);
+    if (const auto s = m_slots.find(zone); s != m_slots.end() && --s->second <= 0)
+        m_slots.erase(s);
+    // The question that waited longest for this zone goes next; one finished meanwhile is passed over.
+    const auto w = m_slot_wait.find(zone);
+    if (w == m_slot_wait.end())
+        return;
+    while (!w->second.empty())
+    {
+        const uint64_t id = w->second.front();
+        w->second.pop_front();
+        if (job* j = find(id); j && j->slot_waiting)
+        {
+            j->slot_waiting = false;
+            m_slot_woken.push_back(id);
+            break;
+        }
+    }
+    if (w->second.empty())
+        m_slot_wait.erase(w);
+}
+
 void resolver::attempt_failed(job& j, int64_t now_ms)
 {
     if (j.ticket)
     {
         m_io.cancel(j.ticket);
-        m_by_ticket.erase(j.ticket);
+        release(j.ticket);
         j.ticket = 0;
     }
     next(j, now_ms);
@@ -1147,7 +1193,7 @@ void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const s
     if (j.ticket)
     {
         m_io.cancel(j.ticket);
-        m_by_ticket.erase(j.ticket);
+        release(j.ticket);
     }
     m_by_question.erase(j.key);
     m_jobs.erase(j.id);

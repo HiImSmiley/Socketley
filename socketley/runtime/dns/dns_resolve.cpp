@@ -2125,6 +2125,7 @@ std::string resolve_role::stats_lines() const
         << "referrals_followed:" << rc.referrals << "\n"
         << "lame_answers:" << rc.lame << "\n"
         << "lame_skipped:" << rc.lame_skipped << "\n"
+        << "zone_waits:" << rc.zone_waits << "\n"
         << "upstream_edns_fallback:" << rc.edns_fallback << "\n"
         << "upstream_no_0x20:" << rc.no_case << "\n"
         << "upstream_cookie_bad:" << rc.cookie_bad << "\n"
