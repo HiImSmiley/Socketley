@@ -12,6 +12,7 @@
 // Writes and syncs go over the ring: one chain per log per loop turn, its writes linked ahead of one fdatasync, and at
 // most one chain in flight per log, so a sync covers every write before it. A failed write or sync takes the log
 // offline until a restart, since after a failed fsync what the page cache holds is unknown.
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <atomic>
@@ -171,6 +172,11 @@ struct compaction
     int64_t tombstone_horizon_ms{0};
     uint32_t index_interval{4096};
     uint64_t key_budget{128u << 20};
+    // The cleaner's reads and writes kept to this a second (0: as fast as they go), as log.cleaner.io.max.bytes.per.second.
+    uint64_t io_bytes_per_sec{0};
+    void throttle(uint64_t bytes);
+    std::chrono::steady_clock::time_point m_began{};
+    uint64_t m_io{0};
     std::vector<output> out;
     uint64_t bytes_before{0}, bytes_after{0};
     std::string why;
@@ -278,6 +284,10 @@ public:
     std::unique_ptr<compaction> plan_compaction(int64_t now_ms, int64_t delete_retention_ms, int64_t min_lag_ms = 0) const;
     // The cleaned segments swapped in for those that are still as the plan saw them; false when nothing was.
     bool apply_compaction(compaction& c, int64_t now_ms);
+    // The share of the sealed segments' bytes past what the last compaction covered (min.cleanable.dirty.ratio
+    // chooses by it), 0 for a log with nothing sealed.
+    double dirty_ratio() const;
+    int64_t cleaned_to() const { return m_cleaned_to; }
     // Let go by a shard that no longer leads it: what waits is told no, what is queued is not written.
     void abandon();
     // Every segment closed and its directory removed, for a deleted topic.
@@ -376,6 +386,9 @@ private:
     // log's room is made.
     uint64_t m_sync_bytes_avg{0};
     int64_t m_synced{0};
+    // Up to here the log was compacted (the file cleaned-to); what is past it counts as dirty.
+    int64_t m_cleaned_to{0};
+    void set_cleaned_to(int64_t offset);
     // m_recent reaches back to the first batch of the active segment.
     bool m_recent_from_base{true};
     bool m_offline{false};

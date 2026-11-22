@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <thread>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -326,10 +327,21 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
     {
         int64_t b = 0;
         const std::string name = e->d_name;
-        // What a crash left between two steps: a segment let go, or an index half written.
-        if (name.ends_with(".deleted") || name.ends_with(".tmp") || name.ends_with(".cleaned"))
+        // What a crash left between two steps: a segment let go, or an index half written; a cleaned segment whole
+        // and synced (.swap) takes its old one's place, its index rebuilt below.
+        if (name.ends_with(".log.swap"))
+        {
+            const std::string to = m_dir + "/" + name.substr(0, name.size() - 5);
+            const std::string stem = to.substr(0, to.size() - 4);
+            ::unlink((stem + ".index").c_str());
+            ::unlink((stem + ".timeindex").c_str());
+            if (::rename((m_dir + "/" + name).c_str(), to.c_str()) == 0 && parse_base(name.substr(0, name.size() - 5).c_str(), ".log", b) &&
+                std::find(bases.begin(), bases.end(), b) == bases.end())
+                bases.push_back(b);
+        }
+        else if (name.ends_with(".deleted") || name.ends_with(".tmp") || name.ends_with(".cleaned"))
             ::unlink((m_dir + "/" + name).c_str());
-        else if (parse_base(e->d_name, ".log", b))
+        else if (parse_base(e->d_name, ".log", b) && std::find(bases.begin(), bases.end(), b) == bases.end())
             bases.push_back(b);
     }
     ::closedir(d);
@@ -338,6 +350,9 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
     std::string start_text;
     if (read_file(m_dir + "/log-start-offset", start_text))
         m_start = std::strtoll(start_text.c_str(), nullptr, 10);
+    std::string cleaned_text;
+    if (read_file(m_dir + "/cleaned-to", cleaned_text))
+        m_cleaned_to = std::strtoll(cleaned_text.c_str(), nullptr, 10);
 
     for (size_t i = 0; i < bases.size(); ++i)
     {
@@ -1751,11 +1766,15 @@ void compaction::run()
                 return add(p, b.size(), b);
             if (kept == 0)
                 return;
-            // The batch again with the records kept, its base offset, last offset delta and producer as they were;
-            // uncompressed, since what was opened is not compressed again.
+            // The batch again with the records kept, its base offset, last offset delta and producer as they were,
+            // packed again in its codec (zstd, which has no writer here, as lz4).
             std::string nb(p, batch_header);
-            nb[22] = static_cast<char>(static_cast<uint8_t>(nb[22]) & ~attr::codec_mask);
-            nb += records;
+            codec c = b.compression();
+            std::string packed;
+            const bool repack = c != codec::none && compress_records(c, records, packed);
+            nb[22] = static_cast<char>((static_cast<uint8_t>(nb[22]) & ~attr::codec_mask) |
+                                       (repack ? static_cast<uint8_t>(c) : 0));
+            nb += repack ? packed : records;
             store_be32(nb.data() + 8, static_cast<int32_t>(nb.size() - batch_prefix));
             store_be32(nb.data() + 57, kept);
             reseal(nb.data(), static_cast<uint32_t>(nb.size()));
@@ -1784,8 +1803,23 @@ void compaction::run()
         o.size = file.size();
         bytes_after += o.size;
         out.push_back(std::move(o));
+        throttle(s.size + o.size);
     }
     ok = true;
+}
+
+void compaction::throttle(uint64_t bytes)
+{
+    if (io_bytes_per_sec == 0)
+        return;
+    if (m_began.time_since_epoch().count() == 0)
+        m_began = std::chrono::steady_clock::now();
+    m_io += bytes;
+    // As far behind the clock as the bytes say it should be: the cleaner thread sleeps the difference.
+    const auto due = m_began + std::chrono::microseconds(m_io * 1000000 / io_bytes_per_sec);
+    const auto now = std::chrono::steady_clock::now();
+    if (due > now)
+        std::this_thread::sleep_for(due - now);
 }
 
 bool log::apply_compaction(compaction& c, int64_t now_ms)
@@ -1807,12 +1841,20 @@ bool log::apply_compaction(compaction& c, int64_t now_ms)
             continue;
         }
         const std::string path = path_of(o.base, ".log");
+        // A cleaned file is whole and synced; named .swap it is one a start puts in the segment's place, so a crash
+        // between here and the rename below leaves either segment, never neither.
+        const std::string swap = path + ".swap";
+        if (::rename(cleaned.c_str(), swap.c_str()) != 0)
+        {
+            ::unlink(cleaned.c_str());
+            continue;
+        }
         // The old indexes go first, so a crash before the new ones are written leaves none to mislead a start.
         ::unlink(path_of(o.base, ".index").c_str());
         ::unlink(path_of(o.base, ".timeindex").c_str());
-        if (::rename(cleaned.c_str(), path.c_str()) != 0)
+        if (::rename(swap.c_str(), path.c_str()) != 0)
         {
-            ::unlink(cleaned.c_str());
+            ::unlink(swap.c_str());
             continue;
         }
         const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
@@ -1836,8 +1878,19 @@ bool log::apply_compaction(compaction& c, int64_t now_ms)
         any = true;
     }
     if (any)
+    {
         for (auto& cur : m_cursor)
             cur = {};
+        // What this pass covered is clean: every sealed segment it took, up to the next one's base.
+        if (!c.sealed.empty())
+        {
+            int64_t to = c.sealed.back().base;
+            for (size_t i = 0; i + 1 < m_segs.size(); ++i)
+                if (m_segs[i].base == c.sealed.back().base)
+                    to = m_segs[i + 1].base;
+            set_cleaned_to(to);
+        }
+    }
     return any;
 }
 
@@ -1883,6 +1936,34 @@ void log::retain(int64_t now_ms)
         if (m_start < next_base)
             m_start = next_base;
     }
+}
+
+void log::set_cleaned_to(int64_t offset)
+{
+    m_cleaned_to = offset;
+    // Kept across a restart (Kafka's cleaner-offset-checkpoint), so a start does not count the whole log dirty.
+    const std::string path = m_dir + "/cleaned-to";
+    const std::string tmp = path + ".tmp";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return;
+    const bool ok = write_all(fd, std::to_string(offset) + "\n");
+    ::close(fd);
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0)
+        ::unlink(tmp.c_str());
+}
+
+double log::dirty_ratio() const
+{
+    uint64_t clean = 0, dirty = 0;
+    for (size_t i = 0; i + 1 < m_segs.size(); ++i)
+    {
+        const segment& s = m_segs[i];
+        if (s.base >= m_durable_seg)
+            break;
+        (s.base >= m_cleaned_to ? dirty : clean) += s.size;
+    }
+    return clean + dirty == 0 ? 0.0 : static_cast<double>(dirty) / static_cast<double>(clean + dirty);
 }
 
 bool log::delete_before(int64_t offset)

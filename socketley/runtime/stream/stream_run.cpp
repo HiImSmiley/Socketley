@@ -1272,16 +1272,26 @@ void stream_run::compact_next(int64_t now_ms)
 {
     if (m_compacting || m_stopped || !m_cleaner.enabled())
         return;
-    // The partitions of compacted topics in turn, one each pass, so a large one does not starve the rest.
-    std::vector<partition*> candidates;
+    // The partition of a compacted topic whose log is dirtiest, past its topic's min.cleanable.dirty.ratio (0.5, as
+    // Kafka's cleaner chooses): the one most bytes stand to come back from.
+    partition* p = nullptr;
+    double best = -1;
     for (auto& [name, parts] : m_parts)
         if (const topic_meta* t = m_topics.find(name); t && compacted(*t))
-            for (auto& p : parts)
-                if (p && p->log && p->log->segment_count() > 1)
-                    candidates.push_back(p.get());
-    if (candidates.empty())
+        {
+            double min_ratio = 0.5;
+            if (auto it = t->configs.find("min.cleanable.dirty.ratio"); it != t->configs.end())
+                min_ratio = std::strtod(it->second.c_str(), nullptr);
+            for (auto& q : parts)
+                if (q && q->log && q->log->segment_count() > 1)
+                    if (const double r = q->log->dirty_ratio(); r >= min_ratio && r > best)
+                    {
+                        best = r;
+                        p = q.get();
+                    }
+        }
+    if (!p)
         return;
-    partition* p = candidates[m_compact_cursor++ % candidates.size()];
     const topic_meta* t = m_topics.find(p->topic);
     int64_t horizon = 86400000, lag = 0;
     if (auto it = t->configs.find("delete.retention.ms"); it != t->configs.end())
