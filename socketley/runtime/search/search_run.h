@@ -32,6 +32,7 @@
 #include "../../shared/search/index_journal.h"
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
+#include "../stream/stream_cdc.h"
 #include "search_embed.h"
 #include "search_es.h"
 #include "search_lua.h"
@@ -115,7 +116,7 @@ struct task
     bool internal{false};
 };
 
-class search_run : public io_handler, public socketley::http::conn_hooks
+class search_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
 public:
     search_run(search_instance& owner, event_loop& loop);
@@ -337,6 +338,33 @@ private:
     void retire_day_indexes();
     void load_es_meta();
     void save_es_meta();
+
+    // ---- sources (search_sources.cpp): an index following a db collection (--schema source=db://) ----
+    struct db_source
+    {
+        std::string runtime, collection;
+        std::unique_ptr<socketley::stream::cdc_reader> reader;
+        bool asking{false};
+        int64_t ask_at_ms{0};
+        std::string after;
+        uint64_t at{0};
+        std::vector<socketley::stream::db_change> pending;
+        // During a copy (a reset), the keys it brought, so what it did not bring is deleted at its end.
+        bool copying{false};
+        std::set<std::string> seen;
+        uint64_t applied{0};   // the change number the index holds, saved once its tasks are done
+        std::string state{"starting"};
+        uint64_t changes{0};
+    };
+    void on_request_reply(uint64_t cookie, request_status st, std::string_view reply) override;
+    std::string_view request_from() const override;
+    void pump_sources();
+    void ask_source(const std::string& uid, db_source& s);
+    void took_source(const std::string& uid, request_status st, std::string_view reply);
+    void apply_source(const std::string& uid, db_source& s);
+    std::map<std::string, db_source> m_sources;
+    std::map<uint64_t, std::string> m_source_asks;
+    uint64_t m_next_cookie{1};
 
     // ---- embedders that compute vectors (search_vectors.cpp) ----
     // One embedder of an index: what its setting says, the documents asked for and those given up on.

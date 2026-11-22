@@ -1,5 +1,7 @@
 #include "search_schema.h"
 
+#include "../../shared/ipc/runtime_target.h"
+
 #include <algorithm>
 #include <charconv>
 #include <set>
@@ -154,9 +156,35 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                 l.partitions = n;
             }
             else if (k == "source")
-                return fail("source= is not read yet; fill the index through the API or socketley.search");
+            {
+                socketley::runtime_target t;
+                std::string why;
+                if (!v.starts_with("db://") ||
+                    !socketley::parse_runtime_target(v, {socketley::kind_bit(socketley::target_kind::db), false, 0}, t, why) ||
+                    t.name.empty())
+                    return fail("source= takes db://<db runtime>/<collection>" + (why.empty() ? std::string() : ": " + why));
+                l.source_runtime = t.runtime;
+                l.source_collection = t.name;
+            }
             else if (k == "embedder")
-                return fail("embedder= waits for embedders, which are refused for now");
+            {
+                // embedder=ollama:<model>[@<url>] or openAi:<model>@<url> (an OpenAI-compatible server beside it):
+                // the index's embedder `default`, its documents' vectors computed from their searchable fields.
+                const size_t colon = v.find(':');
+                const std::string_view src = v.substr(0, colon);
+                if (colon == std::string_view::npos || (src != "ollama" && src != "openAi"))
+                    return fail("embedder= takes ollama:<model>[@<url>] or openAi:<model>@<url>");
+                std::string_view rest = v.substr(colon + 1);
+                const size_t at = rest.find('@');
+                const std::string_view model = rest.substr(0, at);
+                const std::string_view url = at == std::string_view::npos ? std::string_view() : rest.substr(at + 1);
+                if (model.empty() || (src == "openAi" && url.empty()))
+                    return fail("embedder= takes ollama:<model>[@<url>] or openAi:<model>@<url>");
+                std::string e = "{\"default\":{\"source\":" + json::quote(src) + ",\"model\":" + json::quote(model);
+                if (!url.empty())
+                    e += ",\"url\":" + json::quote(url);
+                add("embedders", e + "}}");
+            }
             else if (k == "max_docs" || k == "max_bytes")
             {
                 uint64_t n = 0;

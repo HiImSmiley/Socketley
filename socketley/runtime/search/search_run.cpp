@@ -521,6 +521,8 @@ void search_run::stop()
         m_notify->stop();
     if (m_embed)
         m_embed->stop();
+    if (auto* mgr = m_owner.get_runtime_manager())
+        mgr->requests().drop_origin(this);
     m_lane.retire(m_loop);
     if (m_query_pool)
         m_query_pool->retire(m_loop);
@@ -548,6 +550,8 @@ void search_run::on_loop_turn()
         m_embed_due = false;
         pump_embeddings();
     }
+    if (!m_stopped && m_shard == 0 && !m_declared.empty())
+        pump_sources();
 }
 
 void search_run::on_cqe(struct io_uring_cqe* cqe)
