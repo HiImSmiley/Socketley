@@ -89,6 +89,12 @@ constexpr family storage_errors{"socketley_storage_errors_total", kind::counter,
 
 constexpr field storage_fields[] = {
     SOCKETLEY_QUIC_FIELDS,
+    gauge("search_indexed", "socketley_storage_search_documents", "Names a storage runtime's name indexes hold."),
+    gauge("search_unready", "socketley_storage_search_unready",
+          "Libraries whose name index does not answer yet, as after a start or a reindex."),
+    counter("search_answered", "socketley_storage_search_answered_total",
+            "Libraries a web search was answered for from the name index."),
+    counter("search_batches", "socketley_storage_search_batches_total", "Batches written to the name indexes."),
     gauge("buckets", "socketley_storage_buckets", "Buckets a storage runtime holds.", merge::first),
     gauge("objects", "socketley_storage_objects", "Objects a storage runtime holds."),
     gauge("bytes", "socketley_storage_bytes_stored", "Object bytes a storage runtime holds."),
@@ -178,6 +184,10 @@ constexpr field storage_fields[] = {
 
 constexpr field mail_fields[] = {
     counter("mail_received", "socketley_mail_received_total", "Messages a mail runtime took."),
+    counter("imap_search_indexed", "socketley_mail_search_documents_indexed_total",
+            "Messages a mail runtime's shards wrote to its users' search indexes."),
+    counter("imap_search_judged", "socketley_mail_search_documents_judged_total",
+            "Messages a search judged by what the index kept rather than by reading them."),
     counter("mail_delivered", "socketley_mail_delivered_total", "Recipients a mail runtime delivered to."),
     counter("mail_deferred", "socketley_mail_deferred_total", "Tries a mail runtime put off."),
     counter("mail_bounced", "socketley_mail_bounced_total", "Recipients a mail runtime failed for good."),
