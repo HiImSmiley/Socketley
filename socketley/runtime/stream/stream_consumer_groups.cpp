@@ -216,6 +216,8 @@ bool group_coordinator::consumer_refresh(consumer_group& cg, const std::map<std:
 
 void group_coordinator::consumer_reassign(group& g)
 {
+    if (on_event)
+        on_event("rebalance", g.id);
     consumer_group& cg = *g.cg;
     ++cg.epoch;
     ++rebalances;
@@ -303,6 +305,8 @@ void group_coordinator::consumer_remove(group& g, const std::string& id)
     std::erase_if(cg.holder, [&](const auto& e) { return e.second == id; });
     cg.members.erase(id);
     cg.target.erase(id);
+    if (on_event && cg.members.empty())
+        on_event("empty", g.id);
     // The topics only it subscribed to are no longer the group's.
     std::erase_if(cg.layout, [&](const auto& e) {
         return std::none_of(cg.members.begin(), cg.members.end(),

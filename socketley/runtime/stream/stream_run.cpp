@@ -31,6 +31,9 @@
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/base64.h"
+#ifndef SOCKETLEY_NO_LUA
+#include "../../shared/lua/lua_context.h"
+#endif
 #include "../../shared/util/uuid.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/logging.h"
@@ -142,6 +145,7 @@ bool stream_run::start(std::string& why)
     m_defaults.flush_ms = static_cast<int64_t>(m_owner.get_fsync_interval_secs()) * 1000;
     m_groups.initial_delay_ms = static_cast<int64_t>(m_owner.get_group_delay_secs()) * 1000;
     m_groups.max_size = max_group_members;
+    m_groups.on_event = [this](std::string_view event, const std::string& group) { tell_script(false, event, group); };
 
     if (!m_topics.load(m_state_dir + "/meta/topics", why))
         return false;
@@ -1519,6 +1523,7 @@ void stream_run::grow_topic(topic_meta& t, int32_t count)
         socketley::json::quote_into(f, t.name);
         f += ",\"partitions\":" + std::to_string(t.owners.size()) + ",\"before\":" + std::to_string(was);
         notify("stream.topic.grown", f);
+        tell_script(true, "altered", t.name);
     }
 }
 
@@ -1674,6 +1679,7 @@ int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
     socketley::json::quote_into(f, name);
     f += ",\"partitions\":" + std::to_string(partitions);
     notify("stream.topic.created", f);
+    tell_script(true, "created", name);
     return err::none;
 }
 
@@ -1719,6 +1725,7 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
     socketley::json::quote_into(f, gone);
     f += ",\"partitions\":" + std::to_string(n);
     notify("stream.topic.deleted", f);
+    tell_script(true, "deleted", gone);
     return err::none;
 }
 
@@ -1998,6 +2005,22 @@ bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer
     return ok;
 }
 
+bool stream_run::runtime_admin_may(acl_op op, acl_resource kind, std::string_view name, std::string& why) const
+{
+    // Topics are made, changed and deleted by the stream's own script, the daemon (its CLI), or a runtime an --acl
+    // names for it; without one no other runtime administers them.
+    const std::string& from = request_channel::serving().from;
+    if (from.empty() || from == m_owner.get_name())
+        return true;
+    if (m_owner.get_acl().empty())
+    {
+        why = "error: Runtime:" + from + " may not change the topics of " + std::string(m_owner.get_name()) +
+              ": only its own script, the daemon or a runtime its --acl allows does";
+        return false;
+    }
+    return runtime_may(op, kind, name, why);
+}
+
 bool stream_run::runtime_may(acl_op op, acl_resource kind, std::string_view name, std::string& why) const
 {
     const std::string& from = request_channel::serving().from;
@@ -2049,8 +2072,10 @@ void stream_run::ask(uint32_t s, std::string payload, sub_done done)
     m_subs.emplace(cookie, std::move(done));
 }
 
-void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from)
+bool stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from)
 {
+    const char* mech = c->sasl == 1 ? "PLAIN" : c->sasl == 2 ? "SCRAM-SHA-256" : c->sasl == 3 ? "SCRAM-SHA-512"
+                     : c->sasl == 4 ? "OAUTHBEARER" : "PLAIN";
     c->authed = true;
     c->admin = from == from_users ? m_users.is_admin(user)
              : from == from_keys  ? m_keys.contains(user) && m_keys.at(user).admin
@@ -2061,6 +2086,55 @@ void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint
     c->sasl = 0;
     c->scram.reset();
     c->bare_sasl = false;
+#ifndef SOCKETLEY_NO_LUA
+    // The stream's script has the last word on a sign-in the credentials allowed: on_auth(principal, mechanism,
+    // peer) returning false refuses it, anything else lets it in.
+    if (lua_context* lua = m_owner.lua(); lua && lua->has_on_auth())
+    {
+        char peer[INET6_ADDRSTRLEN] = {};
+        if (c->peer.ss_family == AF_INET)
+            ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(c->peer).sin_addr, peer, sizeof peer);
+        else if (c->peer.ss_family == AF_INET6)
+            ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(c->peer).sin6_addr, peer, sizeof peer);
+        auto r = lua->raw_on_auth()(c->principal, mech, std::string(peer));
+        if (!r.valid())
+        {
+            sol::error e = r;
+            LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": on_auth failed, the sign-in refused: " + e.what())
+                         .c_str());
+        }
+        if (!r.valid() || (r.get_type() == sol::type::boolean && !r.get<bool>()))
+        {
+            c->authed = false;
+            c->admin = false;
+            c->principal.clear();
+            return false;
+        }
+    }
+#else
+    (void)mech;
+#endif
+    return true;
+}
+
+void stream_run::tell_script(bool topic, std::string_view event, std::string_view name)
+{
+#ifndef SOCKETLEY_NO_LUA
+    lua_context* lua = m_owner.lua();
+    if (!lua || !(topic ? lua->has_on_topic() : lua->has_on_group()))
+        return;
+    auto r = (topic ? lua->raw_on_topic() : lua->raw_on_group())(std::string(event), std::string(name));
+    if (!r.valid())
+    {
+        sol::error e = r;
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + (topic ? "on_topic" : "on_group") + " failed: " +
+                  e.what()).c_str());
+    }
+#else
+    (void)topic;
+    (void)event;
+    (void)name;
+#endif
 }
 
 // Records as the CLI prints them, from `from`: a count, the offset after them, then each one's offset, timestamp, key
@@ -2443,7 +2517,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             std::string conf;
             if (!r.bytes(name, 255) || !r.u32(parts) || !r.bytes(conf, 1u << 16))
                 return answer("error: the command is cut off");
-            if (std::string why; !runtime_may(acl_op::create, acl_resource::topic, name, why))
+            if (std::string why; !runtime_admin_may(acl_op::create, acl_resource::topic, name, why))
                 return answer(why);
             if (m_shard != 0)
             {
@@ -2483,7 +2557,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         {
             if (!r.bytes(name, 255))
                 return answer("error: the command is cut off");
-            if (std::string why; !runtime_may(acl_op::del, acl_resource::topic, name, why))
+            if (std::string why; !runtime_admin_may(acl_op::del, acl_resource::topic, name, why))
                 return answer(why);
             if (m_shard != 0)
             {
@@ -2576,7 +2650,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             std::string conf;
             if (!r.bytes(name, 255) || !r.u32(parts) || !r.bytes(conf, 1u << 16))
                 return answer("error: the command is cut off");
-            if (std::string why; !runtime_may(acl_op::alter, acl_resource::topic, name, why))
+            if (std::string why; !runtime_admin_may(acl_op::alter, acl_resource::topic, name, why))
                 return answer(why);
             if (m_shard != 0)
             {
@@ -2625,6 +2699,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             tm->configs = std::move(next);
             if (parts > tm->owners.size())
                 grow_topic(*tm, static_cast<int32_t>(parts));
+            else
+                tell_script(true, "altered", name);
             topics_saved();
             if (std::string why; !open_partitions(why))
                 LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());

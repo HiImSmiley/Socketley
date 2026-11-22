@@ -201,6 +201,9 @@ public:
     // How long a new group waits for more members before its first generation (group.initial.rebalance.delay.ms).
     int64_t initial_delay_ms{3000};
     size_t max_size{0};
+    // Told when a group begins a rebalance, is left without members ("empty") and is let go ("dead"): a stream's
+    // on_group callback.
+    std::function<void(std::string_view event, const std::string& group)> on_event;
     int32_t min_session_ms{6000};
     int32_t max_session_ms{1800000};
 

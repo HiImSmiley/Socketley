@@ -1856,14 +1856,6 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
         m_manager.remove(name);
         return 1;
     }
-    if (type == runtime_stream && !lua_script.empty())
-    {
-        std::cout << "stream: --lua is refused: the stream runs no script of its own; scripts reach it through "
-                     "socketley.stream\n";
-        m_manager.remove(name);
-        return 1;
-    }
-
     // The script last, because loading snapshots `self` from the instance and
     // because a runtime about to be refused must not have run a line of
     // anybody's script first.

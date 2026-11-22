@@ -233,6 +233,8 @@ void group_coordinator::join(int64_t now_ms, const join_request& r, join_cb cb)
 
 void group_coordinator::prepare_rebalance(group& g, int64_t now_ms, int32_t)
 {
+    if (on_event)
+        on_event("rebalance", g.id);
     // Syncs waiting on the generation now ended are told to join again.
     auto syncs = std::move(g.waiting_sync);
     g.waiting_sync.clear();
@@ -465,6 +467,8 @@ void group_coordinator::remove_member(group& g, const std::string& id, int64_t n
         fn(r);
     }
     drop_member(g, id);
+    if (on_event && memberless(g))
+        on_event("empty", g.id);
     switch (g.state)
     {
         case group_state::stable:
@@ -528,7 +532,11 @@ std::vector<std::tuple<std::string, std::string, int32_t>> group_coordinator::ex
                 if (now_ms - std::max(g.empty_since_ms, c.commit_ms) > retention_ms)
                     out.emplace_back(g.id, topic, p);
         if (g.offsets.empty() && g.pending_ids.empty() && now_ms - g.empty_since_ms > retention_ms)
+        {
+            if (on_event)
+                on_event("dead", g.id);
             it = m_groups.erase(it);
+        }
         else
             ++it;
     }
@@ -633,6 +641,8 @@ int16_t group_coordinator::remove(std::string_view id, std::vector<std::pair<std
     for (const auto& [t, parts] : g.offsets)
         for (const auto& [p, c] : parts)
             offsets_out.emplace_back(t, p);
+    if (on_event)
+        on_event("dead", g.id);
     m_groups.erase(it);
     return err::none;
 }

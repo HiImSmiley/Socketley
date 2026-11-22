@@ -290,6 +290,9 @@ public:
         CB_ON_CLIENT_MESSAGES    = 1ull << 36,
         // A client's read as one view of its bytes, in place of on_messages and on_message.
         CB_ON_READ               = 1ull << 37,
+        // A stream's topics made, changed and deleted, and its consumer groups' rebalances, emptying and end.
+        CB_ON_TOPIC              = 1ull << 38,
+        CB_ON_GROUP              = 1ull << 39,
     };
 
     // Check if context has valid callbacks (bitmask lookup)
@@ -335,6 +338,8 @@ public:
     bool has_on_request()            const { return m_callback_mask & CB_ON_REQUEST; }
     bool has_on_put()                const { return m_callback_mask & CB_ON_PUT; }
     bool has_on_publish()            const { return m_callback_mask & CB_ON_PUBLISH; }
+    bool has_on_topic()              const { return m_callback_mask & CB_ON_TOPIC; }
+    bool has_on_group()              const { return m_callback_mask & CB_ON_GROUP; }
     bool has_on_subscribe()          const { return m_callback_mask & CB_ON_SUBSCRIBE; }
     bool has_on_rcpt()               const { return m_callback_mask & CB_ON_RCPT; }
     // Whether the script declared a non-empty `filters` chain, a mask bit
@@ -406,6 +411,9 @@ public:
     // An mqtt runtime's deciding hooks, run on a coroutine for the same reason.
     sol::protected_function& raw_on_auth()      { return m_on_auth; }
     sol::protected_function& raw_on_publish()   { return m_on_publish; }
+    // A stream's: on_topic(event, topic) and on_group(event, group), told and not asked.
+    sol::protected_function& raw_on_topic()     { return m_on_topic; }
+    sol::protected_function& raw_on_group()     { return m_on_group; }
     sol::protected_function& raw_on_subscribe() { return m_on_subscribe; }
     sol::protected_function& raw_on_rcpt()      { return m_on_rcpt; }
     sol::protected_function& raw_on_connect()   { return m_on_connect; }
@@ -526,6 +534,8 @@ private:
     // build swallows.
     sol::protected_function m_on_auth;
     sol::protected_function m_on_publish;
+    sol::protected_function m_on_topic;
+    sol::protected_function m_on_group;
     sol::protected_function m_on_subscribe;
     sol::protected_function m_on_rcpt;
     sol::protected_function m_on_websocket;
@@ -704,6 +714,8 @@ public:
     bool has_on_expire()         const { return false; }
     bool has_on_auth()           const { return false; }
     bool has_on_publish()        const { return false; }
+    bool has_on_topic()          const { return false; }
+    bool has_on_group()          const { return false; }
     bool has_on_subscribe()      const { return false; }
     bool has_on_rcpt()           const { return false; }
     bool has_on_websocket()      const { return false; }

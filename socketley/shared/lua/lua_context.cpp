@@ -917,6 +917,8 @@ bool lua_context::load_script(std::string_view path, runtime_instance* owner)
     m_on_request            = m_lua["on_request"];
     m_on_put                = m_lua["on_put"];
     m_on_publish            = m_lua["on_publish"];
+    m_on_topic              = m_lua["on_topic"];
+    m_on_group              = m_lua["on_group"];
     m_on_subscribe          = m_lua["on_subscribe"];
     m_on_rcpt               = m_lua["on_rcpt"];
 
@@ -955,6 +957,8 @@ bool lua_context::load_script(std::string_view path, runtime_instance* owner)
     if (m_on_request.valid())            m_callback_mask |= CB_ON_REQUEST;
     if (m_on_put.valid())                m_callback_mask |= CB_ON_PUT;
     if (m_on_publish.valid())            m_callback_mask |= CB_ON_PUBLISH;
+    if (m_on_topic.valid())              m_callback_mask |= CB_ON_TOPIC;
+    if (m_on_group.valid())              m_callback_mask |= CB_ON_GROUP;
     if (m_on_subscribe.valid())          m_callback_mask |= CB_ON_SUBSCRIBE;
     if (m_on_rcpt.valid())               m_callback_mask |= CB_ON_RCPT;
     if (m_on_read.valid())

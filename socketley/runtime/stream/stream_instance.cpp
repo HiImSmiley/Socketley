@@ -32,8 +32,6 @@ std::string stream_instance::config_refusal() const
                                "give --cert and --key\n";
     if (!get_ca_path().empty() && !get_tls())
         return "stream: --ca checks the certificates clients present, which needs --tls\n";
-    if (!get_lua_script_path().empty())
-        return "stream: --lua is refused: the stream runs no script of its own\n";
     if (!m_anonymous && m_users.empty() && m_keys.empty() && get_ca_path().empty() && m_idp.empty())
         return "stream: who may connect is not said: give --users with the accounts SASL signs in, --keys with the keys "
                "PLAIN signs in, --idp for the access "

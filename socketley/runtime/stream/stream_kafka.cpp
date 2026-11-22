@@ -3279,6 +3279,7 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
             {
                 tm->configs = std::move(next);
                 changed = true;
+                tell_script(true, "altered", tm->name);
             }
         }
         results.push_back(res);
@@ -4065,7 +4066,8 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
         if (c->authed && c->principal != "User:" + name)
             return refuse(err::sasl_authentication_failed,
                           "Authentication failed: signing in again must keep the principal (KIP-368)");
-        sign_in(c, name, from_idp);
+        if (!sign_in(c, name, from_idp))
+            return refuse(err::sasl_authentication_failed, "Authentication failed: refused by the stream's script");
         c->session_ends_ms = who.expires > 0 ? who.expires * 1000 : 0;
         // A person's account is asked again every second; a service has none, and its token ends it.
         c->idp_sub = who.service ? std::string() : who.sub;
@@ -4091,7 +4093,8 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
                 missed();
                 return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
             }
-            sign_in(c, std::string(m.user), from_keys);
+            if (!sign_in(c, std::string(m.user), from_keys))
+                return refuse(err::sasl_authentication_failed, "Authentication failed: refused by the stream's script");
             answer(c, err::none, std::string(), std::string());
             return true;
         }
@@ -4106,11 +4109,11 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
             auto cc = weak.lock();
             if (!cc || cc->dead)
                 return;
-            if (*matched && known)
-            {
-                sign_in(cc, user, from_users);
+            if (*matched && known && sign_in(cc, user, from_users))
                 answer(cc, err::none, std::string(), std::string());
-            }
+            else if (*matched && known)
+                answer(cc, err::sasl_authentication_failed, "Authentication failed: refused by the stream's script",
+                       std::string());
             else
             {
                 missed();
@@ -4162,7 +4165,8 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
                                   "mechanism ") + mech);
     }
     const std::string user = c->scram->user();
-    sign_in(c, user, m_users.scram_of(user, c->sasl == 3) || m_users.hash_of(user) ? from_users : from_api);
+    if (!sign_in(c, user, m_users.scram_of(user, c->sasl == 3) || m_users.hash_of(user) ? from_users : from_api))
+        return refuse(err::sasl_authentication_failed, "Authentication failed: refused by the stream's script");
     answer(c, err::none, std::string(), final_msg);
     return true;
 }

@@ -550,6 +550,8 @@ private:
     // Whether the runtime the channel stamped on the request being served may do `op` (S10): the daemon and this
     // stream's own shards always, any other as `Runtime:<name>` under --acl; `why` when it may not.
     bool runtime_may(acl_op op, acl_resource kind, std::string_view name, std::string& why) const;
+    // The same for making, changing and deleting topics, which without --acl no other runtime may.
+    bool runtime_admin_may(acl_op op, acl_resource kind, std::string_view name, std::string& why) const;
     // --topics read again when it changed and the topics made, grown, set or deleted to match; false with `why` when
     // the file is refused, what it declared before then standing.
     bool apply_declared(std::string& why);
@@ -653,7 +655,10 @@ private:
     void load_users(bool first);
     // Where an account stands, which sign_in keeps and the sweep compares.
     static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4;
-    void sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
+    // Signed in as `user`; false when the stream's script's on_auth refused it, the connection then not signed in.
+    bool sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
+    // The stream's own script told: on_topic(event, topic), on_group(event, group).
+    void tell_script(bool topic, std::string_view event, std::string_view name);
     // A fingerprint of what `user`'s line in its table holds now, 0 when it has none.
     uint64_t account_print(std::string_view user, uint8_t from) const;
     void load_keys(bool first);
