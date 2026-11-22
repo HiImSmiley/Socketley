@@ -655,6 +655,35 @@ json::jvalue kept_document(uint64_t hash, std::string_view msg)
     return d;
 }
 
+bool kept_head(std::string_view json_text, std::string& head)
+{
+    // The header is the member after the id, so its string is read alone, up to the quote no backslash escapes.
+    constexpr std::string_view mark = "\"head\":\"";
+    const size_t at = json_text.substr(0, 64).find(mark);
+    if (at == std::string_view::npos)
+        return false;
+    const size_t open = at + mark.size() - 1;
+    size_t close = open + 1;
+    for (; close < json_text.size(); ++close)
+    {
+        if (json_text[close] == '\\')
+            ++close;
+        else if (json_text[close] == '"')
+            break;
+    }
+    if (close >= json_text.size())
+        return false;
+    std::string one = "[";
+    one.append(json_text.substr(open, close - open + 1)).append("]");
+    json::json_policy p;
+    p.check_utf8 = false;
+    json::jvalue v;
+    if (!json::json_reader(one, p).document(v) || v.items.size() != 1 || v.items[0].k != json::jvalue::kind::string)
+        return false;
+    head = std::move(v.items[0].s);
+    return true;
+}
+
 bool kept_doc::read(std::string_view json_text)
 {
     json::json_policy p;

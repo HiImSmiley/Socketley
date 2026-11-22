@@ -3587,6 +3587,8 @@ void imap_session::cmd_order(const std::string& tag, const std::vector<token>& a
         // The EMAILID's hash of the message being read, and whether it had no trigram filter yet.
         uint64_t id{0};
         bool unfiltered{false};
+        // The user's search index as the command began: a message it holds is judged and ordered by what it kept.
+        std::shared_ptr<const mail_search::held> held;
     };
     auto j = std::make_shared<job>();
     j->all = std::move(all);
@@ -3599,6 +3601,14 @@ void imap_session::cmd_order(const std::string& tag, const std::vector<token>& a
         j->sieve = probe_of(j->all);
         m_store.read_text_filters(m_owner);
     }
+    if (read_bytes && !asks_nul(j->all))
+        if (auto h = m_store.search().of(m_owner); h && !h->by_hash.empty())
+        {
+            if (!filtering)
+                j->sieve = probe_of(j->all);
+            probe_index(j->sieve, *h->v);
+            j->held = std::move(h);
+        }
     m_waiting = true;
     auto step = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak = step;
@@ -3623,6 +3633,43 @@ void imap_session::cmd_order(const std::string& tag, const std::vector<token>& a
                 m_hooks.later([self] { (*self)(); });
                 return;
             }
+            // A message the search index holds is judged by it or by what it kept, and ordered by the header it kept.
+            if (j->held && !j->bytes)
+                if (const auto at = j->held->by_hash.find(imap_store::email_hash(m->key)); at != j->held->by_hash.end())
+                {
+                    const search::ordinal o = at->second;
+                    int said = j->all.content() ? decide(j->sieve, *m, idx, o) : matches(j->all, *m, idx, message_text{});
+                    std::string head;
+                    const search::doc_text doc = j->held->v->doc(o);
+                    kept_doc kept;
+                    if (said < 0)
+                    {
+                        if (kept.read(doc))
+                        {
+                            said = matches(j->all, *m, idx, kept.text()) ? 1 : 0;
+                            head = std::string(kept.head);
+                        }
+                    }
+                    else if (said == 1 && !kept_head(doc, head))
+                        said = -1;
+                    if (said >= 0)
+                    {
+                        m_store.search().note_judged();
+                        if (said == 1)
+                        {
+                            imap_order::entry e;
+                            e.number = uid ? m->uid : static_cast<uint32_t>(idx + 1);
+                            e.seq = idx;
+                            e.arrival_ms = m->date_ms;
+                            e.size = m->size;
+                            e.sent_s = m->date_ms / 1000;
+                            imap_order::read(e, head);
+                            j->hits.push_back(std::move(e));
+                        }
+                        ++j->at;
+                        continue;
+                    }
+                }
             // A message its trigram filter rules out is passed without being read; one without a filter is given one.
             if (filtering && !j->bytes)
             {

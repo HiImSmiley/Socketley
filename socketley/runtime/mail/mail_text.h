@@ -96,6 +96,9 @@ struct kept_doc
     bool read(std::string_view json_text);
     message_text text() const { return message_text::kept(head, rest, body); }
 };
+// The header a kept document holds, read without the rest of it; false where the document is not as kept_document()
+// writes it.
+bool kept_head(std::string_view json_text, std::string& head);
 // The document a message whose EMAILID spells `hash` is kept as in its user's search index.
 json::jvalue kept_document(uint64_t hash, std::string_view msg);
 // The settings every user's search index has.
