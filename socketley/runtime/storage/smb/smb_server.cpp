@@ -4066,6 +4066,65 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
     r(status::not_supported, {});
 }
 
+void connection::describe(std::vector<session_view>& sessions, std::vector<open_view>& opens) const
+{
+    for (const auto& [id, s] : m_sessions)
+    {
+        if (!s.valid)
+            continue;
+        session_view v;
+        v.id = id;
+        v.user = s.who.user;
+        v.address = m_peer;
+        v.device = s.who.device;
+        v.guest = s.guest;
+        v.sealed = s.encrypt;
+        v.dialect = m_dialect;
+        v.began_ms = s.began_ms;
+        v.trees = s.trees.size();
+        for (const auto& [vid, o] : m_opens)
+            if (o.session == id)
+                ++v.opens;
+        sessions.push_back(std::move(v));
+    }
+    for (const auto& [vid, o] : m_opens)
+    {
+        const auto s = m_sessions.find(o.session);
+        if (s == m_sessions.end() || o.pipe)
+            continue;
+        open_view v;
+        v.session = o.session;
+        v.user = s->second.who.user;
+        if (const auto t = s->second.trees.find(o.tree); t != s->second.trees.end())
+            v.share = t->second.share.name;
+        v.key = o.key;
+        v.stream = o.stream;
+        v.directory = o.directory;
+        v.writable = o.writable;
+        v.cached = o.cached;
+        opens.push_back(std::move(v));
+    }
+}
+
+bool connection::matches(std::string_view who) const
+{
+    if (who.empty())
+        return false;
+    // The address without its port matches too.
+    const std::string_view host = std::string_view(m_peer).substr(0, m_peer.rfind(':') == std::string::npos
+                                                                         ? m_peer.size() : m_peer.rfind(':'));
+    if (who == m_peer || who == host)
+        return true;
+    for (const auto& [id, s] : m_sessions)
+    {
+        char hex[17];
+        std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(id));
+        if (s.valid && (who == s.who.user || who == hex))
+            return true;
+    }
+    return false;
+}
+
 sid connection::user_sid(std::string_view name) const
 {
     // Every signed-in user (`*`): Authenticated Users.

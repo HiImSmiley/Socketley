@@ -1921,6 +1921,28 @@ A line
 .B {"dropped":n}
 means that n messages were not read in time.
 .TP
+.IB storage " shares"
+Prints the network drives' shares: each name, its bucket and folder, and the
+settings that are not the defaults; without
+.B \-\-shares
+every bucket.
+.TP
+.IB storage " sessions"
+Prints the signed-in SMB sessions of every shard: the shard, the session id,
+the user (or
+.BR (guest) ),
+the client's address, the dialect, whether it is sealed or signed, its open
+files, when it began (UTC) and the device of an idp drive password.
+.TP
+.IB storage " opens"
+Prints the files and folders open over SMB: the session, the user, the share,
+the key (a stream after a colon), r, rw or dir, and the lease (R, W, H).
+.TP
+.IB storage " disconnect " "session id\fR|\fPuser\fR|\fPaddress"
+Ends at once every SMB connection with a session of that id, of that user, or
+from that address (with or without its port), and prints how many. A client
+that still has the password signs in again; revoke it first to keep it out.
+.TP
 .IB mqtt " sessions"
 Prints the broker's sessions, from every shard, as a JSON array.
 Each entry has the client id, the user, whether the client is connected, the

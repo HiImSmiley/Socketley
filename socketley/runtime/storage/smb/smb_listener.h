@@ -44,6 +44,9 @@ public:
     void sweep(int64_t now, int64_t idle_secs);
     size_t connections() const;
     size_t sessions() const;
+    void describe(std::vector<session_view>& sessions, std::vector<open_view>& opens) const;
+    // Every connection with a session that is `who` (connection::matches) ended; how many.
+    size_t disconnect(std::string_view who);
     // The application the runtime's QUIC endpoint speaks SMB by, made on the first ask; never with no QUIC endpoint.
     quic::app& quic_app();
     // Connections closed unanswered because their peer is on the internet.

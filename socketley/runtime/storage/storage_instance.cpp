@@ -22,6 +22,7 @@
 #include "storage_run.h"
 #include "../../shared/ipc/worker_protocol.h"
 #include "smb/smb_flag.h"
+#include "../../shared/ipc/worker_protocol.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/util/logging.h"
@@ -106,6 +107,24 @@ void storage_instance::set_shares(std::string_view f)
     m_shares = std::string(f);
     if (m_run)
         m_run->set_shares_file(m_shares);
+}
+
+bool storage_instance::drive_verb(uint64_t ticket, const worker_proto::verb_call& call)
+{
+    const std::string& v = call.words.front();
+    if (v != "shares" && v != "sessions" && v != "opens" && v != "disconnect")
+        return false;
+    if (call.pass == worker_proto::verb_pass::join)
+    {
+        answer_verb(ticket, socketley::storage::storage_run::drive_verb_join(call.words, call.parts));
+        return true;
+    }
+    std::string part = m_run ? m_run->drive_verb_part(call.words) : std::string();
+    if (call.pass == worker_proto::verb_pass::part)
+        answer_verb(ticket, part);
+    else
+        answer_verb(ticket, socketley::storage::storage_run::drive_verb_join(call.words, {std::move(part)}));
+    return true;
 }
 
 bool storage_instance::smb_seal() const
@@ -814,8 +833,11 @@ size_t reindex_parts(const worker_proto::verb_call& call)
 
 bool storage_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call)
 {
-    if (call.words.empty() || call.words[0] != "reindex")
+    if (call.words.empty())
         return false;
+    // The drives' verbs (shares, sessions, opens, disconnect) beside reindex.
+    if (call.words[0] != "reindex")
+        return drive_verb(ticket, call);
     if (call.words.size() != 1)
     {
         answer_verb(ticket, "error: usage: reindex");

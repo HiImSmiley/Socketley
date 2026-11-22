@@ -27,6 +27,24 @@
 namespace socketley::storage::smb
 {
 
+// What `socketley <storage> sessions` and `opens` show of a connection's sessions and open files.
+struct session_view
+{
+    uint64_t    id{0};
+    std::string user, address, device;
+    bool        guest{false}, sealed{false};
+    uint16_t    dialect{0};
+    uint64_t    began_ms{0};
+    size_t      trees{0}, opens{0};
+};
+struct open_view
+{
+    uint64_t    session{0};
+    std::string user, share, key, stream;
+    bool        directory{false}, writable{false};
+    uint32_t    cached{0};
+};
+
 struct server_config
 {
     // The server's names, as NTLM's CHALLENGE and a share's UNC path give them.
@@ -115,6 +133,12 @@ public:
     size_t opens() const { return m_opens.size(); }
     size_t pending() const { return m_pending.size(); }
     uint16_t dialect() const { return m_dialect; }
+    // Its signed-in sessions and their open files, as the CLI lists them.
+    void describe(std::vector<session_view>& sessions, std::vector<open_view>& opens) const;
+    // Whether a session of it is `who`: its id (hex, as `sessions` prints it), its user or its client's address.
+    bool matches(std::string_view who) const;
+    // Ended at once, as a revocation ends it.
+    void disconnect() { end(); }
 
 private:
     struct tree

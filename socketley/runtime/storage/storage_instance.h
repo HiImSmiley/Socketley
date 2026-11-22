@@ -170,6 +170,8 @@ public:
     std::string stats_lines() const override;
     // `reindex`: the built-in search index made again, every shard its share; `socketley search-reindex <name>`.
     bool run_verb(uint64_t ticket, const worker_proto::verb_call& call) override;
+    // `shares`, `sessions`, `opens`, `disconnect`: the drives' verbs, every shard asked; false for another verb.
+    bool drive_verb(uint64_t ticket, const worker_proto::verb_call& call);
     std::string config_refusal() const override;
     void refresh_cached_limits() override;
 

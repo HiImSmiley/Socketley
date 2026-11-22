@@ -4650,4 +4650,167 @@ bool storage_run::fs_start(std::string& err)
     return true;
 }
 
+// ─── `socketley <storage> shares|sessions|opens|disconnect` ─────────────────
+
+std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
+{
+    const std::string& v = words.front();
+    const std::string shard = std::to_string(m_store.shard());
+    std::string out;
+    const auto row = [&out](std::initializer_list<std::string_view> fields)
+    {
+        bool first = true;
+        for (const std::string_view f : fields)
+        {
+            if (!first)
+                out += '\x1f';
+            first = false;
+            out += f;
+        }
+        out += '\n';
+    };
+    if (v == "shares")
+    {
+        // Shard 0 says them, for every shard reads the same file.
+        if (m_store.shard() != 0)
+            return {};
+        if (const share_set* file = current_shares())
+            for (const share_rule& r : file->shares)
+            {
+                std::string set;
+                const auto add = [&set](std::string_view x)
+                {
+                    set += set.empty() ? "" : " ";
+                    set += x;
+                };
+                if (r.read_only)
+                    add("read_only");
+                if (r.guest)
+                    add("guest");
+                if (!r.browseable)
+                    add("hidden");
+                if (r.case_sensitive)
+                    add("case=sensitive");
+                if (r.recycle_name != "#recycle")
+                    add("recycle_name=" + (r.recycle_name.empty() ? std::string("off") : r.recycle_name));
+                if (r.versions_ms != share_rule{}.versions_ms)
+                    add("versions=" + std::to_string(r.versions_ms / 1000) + "s");
+                if (r.protocols != 0xFF)
+                    add(std::string("protocols=") + ((r.protocols & share_smb) ? "smb" : "") +
+                        ((r.protocols & share_smb) && (r.protocols & share_webdav) ? "," : "") +
+                        ((r.protocols & share_webdav) ? "webdav" : ""));
+                if (!r.from.empty())
+                    add("from=" + std::to_string(r.from.size()) + " blocks");
+                row({r.name, r.bucket, r.prefix.empty() ? "/" : r.prefix, set.empty() ? "-" : set});
+            }
+        else
+            for (const bucket_info& b : m_store.buckets())
+                row({b.name, b.name, "/", "-"});
+        return out;
+    }
+    std::vector<smb::session_view> sessions;
+    std::vector<smb::open_view> opens;
+    if (m_smb)
+        m_smb->describe(sessions, opens);
+    if (v == "sessions")
+    {
+        for (const smb::session_view& x : sessions)
+        {
+            char id[17], since[32] = "-";
+            std::snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(x.id));
+            // began_ms counts from 1601, as FILETIME does.
+            if (const int64_t ms = static_cast<int64_t>(x.began_ms) - 11644473600000LL; ms > 0)
+            {
+                const time_t t = static_cast<time_t>(ms / 1000);
+                tm g{};
+                gmtime_r(&t, &g);
+                std::strftime(since, sizeof since, "%Y-%m-%d %H:%M:%S", &g);
+            }
+            const std::string dialect = std::to_string(x.dialect >> 8) + "." + std::to_string((x.dialect >> 4) & 15) +
+                                        ((x.dialect & 15) ? "." + std::to_string(x.dialect & 15) : "");
+            row({shard, id, x.guest ? "(guest)" : x.user, x.address, dialect, x.sealed ? "sealed" : "signed",
+                 std::to_string(x.opens), since, x.device.empty() ? "-" : x.device});
+        }
+        return out;
+    }
+    if (v == "opens")
+    {
+        for (const smb::open_view& x : opens)
+        {
+            char id[17];
+            std::snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(x.session));
+            std::string lease;
+            if (x.cached & 1)
+                lease += 'R';
+            if (x.cached & 4)
+                lease += 'W';
+            if (x.cached & 2)
+                lease += 'H';
+            row({shard, id, x.user, x.share, x.key + (x.stream.empty() ? "" : ":" + x.stream),
+                 x.directory ? "dir" : x.writable ? "rw" : "r", lease.empty() ? "-" : lease});
+        }
+        return out;
+    }
+    if (v == "disconnect")
+        return std::to_string(words.size() == 2 && m_smb ? m_smb->disconnect(words[1]) : 0);
+    return {};
+}
+
+std::string storage_run::drive_verb_join(const std::vector<std::string>& words, const std::vector<std::string>& parts)
+{
+    const std::string& v = words.front();
+    if (v == "disconnect")
+    {
+        if (words.size() != 2)
+            return "error: disconnect <session id|user|address>";
+        size_t n = 0;
+        for (const std::string& p : parts)
+            n += static_cast<size_t>(std::strtoull(p.c_str(), nullptr, 10));
+        return "disconnected " + std::to_string(n) + (n == 1 ? " connection\n" : " connections\n");
+    }
+    std::vector<std::vector<std::string>> rows;
+    if (v == "shares")
+        rows.push_back({"NAME", "BUCKET", "FOLDER", "SETTINGS"});
+    else if (v == "sessions")
+        rows.push_back({"SHARD", "SESSION", "USER", "ADDRESS", "DIALECT", "SECURITY", "OPENS", "SINCE (UTC)", "DEVICE"});
+    else
+        rows.push_back({"SHARD", "SESSION", "USER", "SHARE", "PATH", "MODE", "LEASE"});
+    for (const std::string& p : parts)
+        for (size_t at = 0; at < p.size();)
+        {
+            const size_t nl = std::min(p.find('\n', at), p.size());
+            std::vector<std::string> fields;
+            for (size_t f = at; f <= nl;)
+            {
+                const size_t sep = std::min(p.find('\x1f', f), nl);
+                fields.emplace_back(p.substr(f, sep - f));
+                f = sep + 1;
+            }
+            rows.push_back(std::move(fields));
+            at = nl + 1;
+        }
+    if (rows.size() == 1)
+        return v == "shares" ? "no shares\n" : v == "sessions" ? "no sessions\n" : "no open files\n";
+    std::vector<size_t> width;
+    for (const auto& r : rows)
+        for (size_t c = 0; c < r.size(); ++c)
+        {
+            if (width.size() <= c)
+                width.push_back(0);
+            width[c] = std::max(width[c], r[c].size());
+        }
+    std::string out;
+    for (const auto& r : rows)
+    {
+        for (size_t c = 0; c < r.size(); ++c)
+        {
+            out += r[c];
+            if (c + 1 < r.size())
+                out.append(width[c] - r[c].size() + 2, ' ');
+        }
+        out += '\n';
+    }
+    return out;
+}
+
 }   // namespace socketley::storage

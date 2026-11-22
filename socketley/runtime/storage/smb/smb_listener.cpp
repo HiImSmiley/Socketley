@@ -392,6 +392,35 @@ size_t listener::sessions() const
     return n;
 }
 
+void listener::describe(std::vector<session_view>& sessions, std::vector<open_view>& opens) const
+{
+    const auto each = [&](const std::shared_ptr<http::server_conn>& c)
+    {
+        const auto* s = static_cast<const conn*>(c.get());
+        if (s->smb && !c->dead)
+            s->smb->describe(sessions, opens);
+    };
+    m_server.for_each(each);
+    if (m_relay)
+        m_relay->for_each(each);
+}
+
+size_t listener::disconnect(std::string_view who)
+{
+    std::vector<std::shared_ptr<http::server_conn>> all;
+    m_server.for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
+    if (m_relay)
+        m_relay->for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
+    size_t n = 0;
+    for (const auto& c : all)
+        if (auto* s = static_cast<conn*>(c.get()); s->smb && !c->dead && s->smb->matches(who))
+        {
+            s->smb->disconnect();
+            ++n;
+        }
+    return n;
+}
+
 namespace
 {
 

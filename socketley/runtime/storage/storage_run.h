@@ -1649,6 +1649,10 @@ public:
     const socketley::watched<share_set>& shares_file() const { return m_shares; }
     // The shares as the file says now, true when there is a file.
     const share_set* current_shares();
+    // `socketley <storage> shares|sessions|opens|disconnect <who>`: this shard's rows (fields split by 0x1f, one a
+    // line; disconnect's a count), and the CLI's answer made of every shard's.
+    std::string drive_verb_part(const std::vector<std::string>& words);
+    static std::string drive_verb_join(const std::vector<std::string>& words, const std::vector<std::string>& parts);
 private:
     socketley::watched<share_set> m_shares;
     uint64_t m_shares_looked{0};
