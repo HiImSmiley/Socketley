@@ -24,6 +24,7 @@
 #include "../loop/event_loop.h"
 #include "../loop/event_loop_definitions.h"
 #include "segment_log_batch.h"
+#include "segment_log_index.h"
 
 namespace socketley::seglog
 {
@@ -35,6 +36,9 @@ struct options
     uint64_t segment_bytes = 1ull << 30;
     int64_t segment_ms = 7ll * 86400 * 1000;
     uint32_t index_interval = 4096;
+    // The active segment's index entries kept in memory at most; the segment rolls when they would be more, as
+    // Kafka's segment.index.bytes rolls it (8 bytes an offset entry, 12 a time entry).
+    uint32_t index_bytes_max = 512u << 10;
     sync_policy sync = sync_policy::always;
     // With `interval`, how often the written end is synced.
     int64_t flush_ms = 1000;
@@ -90,6 +94,8 @@ public:
     std::function<void(std::function<void()> work, std::function<void()> done)> room_runner;
 
     uint64_t fsyncs{0};
+    // Sealed segments' index pages, read on a lookup and kept within their budget (16 MiB).
+    index_pages pages;
     uint64_t rooms{0};
     uint64_t write_errors{0};
     // Appends written from the loop, those left to the ring, and inline ones that took past a millisecond, after
@@ -111,10 +117,12 @@ struct segment
     int64_t max_ts{-1};
     // The first batch's timestamp, from which segment_ms counts.
     int64_t first_ts{-1};
-    // Every index_interval bytes: the offset of a batch, less the base, and its position.
-    std::vector<std::pair<uint32_t, uint32_t>> index;
-    // At each new highest timestamp, at most once an index interval: the timestamp and the batch's offset less base.
-    std::vector<std::pair<int64_t, uint32_t>> tindex;
+    // Every index_interval bytes: the offset of a batch, less the base, and its position; at each new highest
+    // timestamp, at most once an index interval, the timestamp and the batch's offset less base. In memory while the
+    // segment is active, on its files once sealed (segment_log_index.h).
+    segment_index ix;
+    // The index files read at start agreed with the segment, so they need not be written again.
+    bool index_files_ok{false};
     uint64_t since_index{0};
     bool sealed{false};
 };
@@ -266,7 +274,9 @@ private:
     bool scan_active(segment& s, recovered& out, const header_fn& headers, std::string& why);
     bool walk_sealed(segment& s, const header_fn& headers);
     bool open_segment(int64_t base, std::string& why);
-    void seal(segment& s);
+    // Sealed, its room cut and its index files written: true when they were.
+    bool seal(segment& s);
+    bool write_index_files(const segment& s);
     void index_batch(segment& s, const batch_view& b, uint32_t pos);
     void on_cqe(flight* f, io_request* req, int res);
     void flight_done(flight* f);

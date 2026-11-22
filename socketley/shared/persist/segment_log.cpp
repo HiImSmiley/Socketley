@@ -277,8 +277,8 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
                 // A crash before the segment after it was answered for: read as the last, cut where it tears, and
                 // the later ones, of which nothing can have been answered, let go.
                 s.sealed = false;
-                s.index.clear();
-                s.tindex.clear();
+                s.ix.index.clear();
+                s.ix.tindex.clear();
                 s.since_index = 0;
                 s.max_ts = s.first_ts = -1;
                 if (!scan_active(s, out, headers, why))
@@ -295,6 +295,9 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
                 m_segs.push_back(std::move(s));
                 break;
             }
+            // A sealed segment's index lives on its files: written when they were rebuilt, then read a page at a time.
+            if (s.index_files_ok || write_index_files(s))
+                s.ix.to_file();
         }
         m_segs.push_back(std::move(s));
     }
@@ -318,20 +321,20 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
 void log::index_batch(segment& s, const batch_view& b, uint32_t pos)
 {
     const auto rel = static_cast<uint32_t>(b.base_offset - s.base);
-    const bool at_interval = s.index.empty() || s.since_index >= m_opt.index_interval;
+    const bool at_interval = s.ix.index.empty() || s.since_index >= m_opt.index_interval;
     if (at_interval)
     {
-        s.index.emplace_back(rel, pos);
+        s.ix.index.emplace_back(rel, pos);
         s.since_index = 0;
     }
     s.since_index += b.size();
     if (b.max_ts > s.max_ts)
     {
         s.max_ts = b.max_ts;
-        if (at_interval || s.tindex.empty())
-            s.tindex.emplace_back(b.max_ts, rel);
+        if (at_interval || s.ix.tindex.empty())
+            s.ix.tindex.emplace_back(b.max_ts, rel);
         else
-            s.tindex.back() = {b.max_ts, s.tindex.back().second};
+            s.ix.tindex.back() = {b.max_ts, s.ix.tindex.back().second};
     }
     if (s.first_ts < 0)
         s.first_ts = b.max_ts;
@@ -452,21 +455,21 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
         {
             const auto rel = static_cast<uint32_t>(load_be32(idx.data() + i));
             const auto pos = static_cast<uint32_t>(load_be32(idx.data() + i + 4));
-            if (pos >= s.size || (!s.index.empty() && (rel <= s.index.back().first || pos <= s.index.back().second)))
+            if (pos >= s.size || (!s.ix.index.empty() && (rel <= s.ix.index.back().first || pos <= s.ix.index.back().second)))
             {
                 sane = false;
                 break;
             }
-            s.index.emplace_back(rel, pos);
+            s.ix.index.emplace_back(rel, pos);
         }
         for (size_t i = 0; sane && i < tidx.size(); i += 12)
-            s.tindex.emplace_back(load_be64(tidx.data() + i), static_cast<uint32_t>(load_be32(tidx.data() + i + 8)));
+            s.ix.tindex.emplace_back(load_be64(tidx.data() + i), static_cast<uint32_t>(load_be32(tidx.data() + i + 8)));
         if (sane)
         {
-            s.max_ts = s.tindex.empty() ? -1 : s.tindex.back().first;
+            s.max_ts = s.ix.tindex.empty() ? -1 : s.ix.tindex.back().first;
             m_end = std::max(m_end, s.base);
             // The batches after the last indexed one walked to the end, which a room's zeros a crash left may follow.
-            uint64_t pos = s.index.back().second;
+            uint64_t pos = s.ix.index.back().second;
             char h[batch_header];
             while (pos + batch_header <= s.size &&
                    ::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) == static_cast<ssize_t>(batch_header))
@@ -479,10 +482,13 @@ bool log::walk_sealed(segment& s, const header_fn& headers)
             if (pos < s.size && zero_prefix(s.fd, pos) && ::ftruncate(s.fd, static_cast<off_t>(pos)) == 0)
                 s.size = pos;
             if (pos == s.size)
+            {
+                s.index_files_ok = true;
                 return true;
+            }
         }
-        s.index.clear();
-        s.tindex.clear();
+        s.ix.index.clear();
+        s.ix.tindex.clear();
     }
     uint64_t pos = 0;
     char h[batch_header];
@@ -528,25 +534,17 @@ bool log::open_segment(int64_t base, std::string& why)
     return true;
 }
 
-void log::seal(segment& s)
+bool log::seal(segment& s)
 {
     s.sealed = true;
     cut_room(s);
-    std::string idx, tidx;
-    idx.reserve(s.index.size() * 8);
-    char b[12];
-    for (const auto& [rel, pos] : s.index)
-    {
-        store_be32(b, static_cast<int32_t>(rel));
-        store_be32(b + 4, static_cast<int32_t>(pos));
-        idx.append(b, 8);
-    }
-    for (const auto& [ts, rel] : s.tindex)
-    {
-        store_be64(b, ts);
-        store_be32(b + 8, static_cast<int32_t>(rel));
-        tidx.append(b, 12);
-    }
+    return write_index_files(s);
+}
+
+bool log::write_index_files(const segment& s)
+{
+    const std::string idx = encode_index(s.ix.index), tidx = encode_tindex(s.ix.tindex);
+    bool all = true;
     // Written by name and renamed, so a crash leaves the old file or the whole new one; a lost one is rebuilt.
     for (const auto& [ext, text] : {std::pair<const char*, const std::string*>{".index", &idx}, {".timeindex", &tidx}})
     {
@@ -554,12 +552,19 @@ void log::seal(segment& s)
         const std::string tmp = path + ".tmp";
         const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd < 0)
+        {
+            all = false;
             continue;
+        }
         const bool ok = write_all(fd, *text);
         ::close(fd);
         if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0)
+        {
             ::unlink(tmp.c_str());
+            all = false;
+        }
     }
+    return all;
 }
 
 // ─── appending ──────────────────────────────────────────────────────────────
@@ -595,10 +600,13 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
     const bool too_big = active->size > 0 && active->size + len > m_opt.segment_bytes;
     const bool too_old = active->size > 0 && active->first_ts >= 0 && now_ms - active->first_ts >= m_opt.segment_ms;
     const bool too_far = m_end + b.last_offset_delta - active->base > INT32_MAX;
-    if (too_big || too_old || too_far)
+    // An index past what the active segment keeps in memory rolls it, as segment.index.bytes does in Kafka.
+    const bool too_indexed = active->size > 0 && active->ix.memory_bytes() + time_entry_bytes >= m_opt.index_bytes_max;
+    if (too_big || too_old || too_far || too_indexed)
     {
         std::string err;
-        seal(*active);
+        if (seal(*active))
+            active->ix.to_file();
         if (!open_segment(m_end, err))
         {
             go_offline(err);
@@ -1116,9 +1124,8 @@ read_status log::read(int64_t offset, uint32_t max_bytes, span& out)
         const uint64_t limit = readable(si);
         if (!found)
         {
-            auto it = std::upper_bound(s.index.begin(), s.index.end(), static_cast<uint32_t>(std::max<int64_t>(0, offset - s.base)),
-                                       [](uint32_t rel, const std::pair<uint32_t, uint32_t>& e) { return rel < e.first; });
-            pos = it == s.index.begin() ? 0 : std::prev(it)->second;
+            pos = s.ix.position_for(static_cast<uint32_t>(std::max<int64_t>(0, offset - s.base)), m_ring.pages,
+                                    path_of(s.base, ".index"));
         }
         // Forward over the batch headers to the one holding `offset`.
         bool here = false;
@@ -1212,15 +1219,9 @@ int64_t log::offset_for_time(int64_t ts)
         if (s.max_ts < ts)
             continue;
         uint64_t pos = 0;
-        auto it = std::lower_bound(s.tindex.begin(), s.tindex.end(), ts,
-                                   [](const std::pair<int64_t, uint32_t>& e, int64_t t) { return e.first < t; });
-        if (it != s.tindex.begin())
-        {
-            const uint32_t rel = std::prev(it)->second;
-            auto ix = std::upper_bound(s.index.begin(), s.index.end(), rel,
-                                       [](uint32_t r, const std::pair<uint32_t, uint32_t>& e) { return r < e.first; });
-            pos = ix == s.index.begin() ? 0 : std::prev(ix)->second;
-        }
+        uint32_t rel = 0;
+        if (s.ix.before_time(ts, m_ring.pages, path_of(s.base, ".timeindex"), rel))
+            pos = s.ix.position_for(rel, m_ring.pages, path_of(s.base, ".index"));
         const uint64_t limit = readable(si);
         char h[43];
         while (pos + batch_prefix <= limit)
@@ -1243,10 +1244,10 @@ std::pair<int64_t, int64_t> log::max_timestamp() const
 {
     int64_t best = -1, off = -1;
     for (const auto& s : m_segs)
-        if (s.max_ts > best && !s.tindex.empty())
+        if (s.max_ts > best && s.ix.has_time())
         {
             best = s.max_ts;
-            off = s.base + s.tindex.back().second;
+            off = s.base + s.ix.last_time().second;
         }
     return {best, off};
 }
@@ -1495,9 +1496,11 @@ bool log::apply_compaction(compaction& c, int64_t now_ms)
         s->fd = fd;
         s->size = o.size;
         s->max_ts = o.max_ts;
-        s->index = std::move(o.index);
-        s->tindex = std::move(o.tindex);
-        seal(*s);
+        s->ix = {};
+        s->ix.index = std::move(o.index);
+        s->ix.tindex = std::move(o.tindex);
+        if (seal(*s))
+            s->ix.to_file();
         any = true;
     }
     if (any)
