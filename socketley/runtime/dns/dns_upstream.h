@@ -1,6 +1,7 @@
 #pragma once
-// A resolver's encrypted upstreams for --forward: DNS over TLS (tls://, RFC 7858) and DNS over HTTPS (https://,
-// RFC 8484, over HTTP/2 where the server offers it and HTTP/1.1 where it does not). One connection to each, kept and
+// A resolver's upstreams over a stream: DNS over TLS (tls://, RFC 7858), DNS over HTTPS (https://, RFC 8484, over
+// HTTP/2 where the server offers it and HTTP/1.1 where it does not), and plain DNS over TCP to an authority or a
+// forwarder (RFC 7766: kept and pipelined, answers matched by ID, not one connection a question). One connection to each, kept and
 // shared by every question to it at once: a DoT answer found by its ID, a DoH one by its stream or, over HTTP/1.1, by
 // its place in the order. The certificate is checked against the name the target gives after '#'.
 #include <cstdint>
@@ -45,6 +46,8 @@ public:
     struct counters
     {
         uint64_t dot_sent{0}, doh_sent{0}, connects{0}, reused{0}, failed{0}, h2{0}, h1{0};
+        // Plain TCP to authorities and forwarders: questions, and connections opened (the rest were reused).
+        uint64_t tcp_sent{0}, tcp_connects{0};
     };
     const counters& counted() const { return m_c; }
 

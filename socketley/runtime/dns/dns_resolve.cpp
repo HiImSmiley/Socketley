@@ -1826,8 +1826,8 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
         arm_timer();
         return true;
     }
-    if (to.kind != upstream_kind::plain)
-    {
+    // The pool of kept connections: tls://, https://, and plain TCP (RFC 7766, kept and pipelined).
+    const auto pool = [&]() -> upstream_pool& {
         if (!m_up)
             m_up = std::make_unique<upstream_pool>(m_loop, m_handler, [this](uint64_t t, std::string_view msg) {
                 if (m_stopped)
@@ -1847,6 +1847,11 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
                     m_resolver->answer(t, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), now_ms());
                 arm_timer();
             });
+        return *m_up;
+    };
+    if (to.kind != upstream_kind::plain)
+    {
+        pool();
         if (!m_up->send(ticket, to, query, len))
             return false;
         m_tls_sent_ns[ticket] = turn_clock::now_ns();
@@ -1865,6 +1870,16 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
             m_trace->push_back("asked " + std::string(at) + " for " + to_text(qv.name()) + " " + type_text(qv.qtype) +
                                (tcp ? " over TCP" : ""));
         }
+    if (tcp)
+    {
+        // Over TCP, on the server's kept connection: one handshake for every truncated answer it gives, not one each.
+        if (!pool().send(ticket, to, query, len))
+            return false;
+        m_tls_sent_ns[ticket] = turn_clock::now_ns();
+        ++m_c.upstream_sent;
+        arm_timer();
+        return true;
+    }
     auto x = std::make_unique_for_overwrite<exchange>();
     x->ticket = ticket;
     x->sent_ns = turn_clock::now_ns();
@@ -2095,6 +2110,7 @@ std::string resolve_role::stats_lines() const
         << "upstream_failed:" << m_c.upstream_failed << "\n"
         << "upstream_timeouts:" << rc.timeouts << "\n"
         << "upstream_tcp:" << rc.tcp << "\n"
+        << "upstream_tcp_connects:" << (m_up ? m_up->counted().tcp_connects : 0) << "\n"
         << "upstream_mismatched:" << rc.mismatched << "\n"
         << "upstream_dot_sent:" << (m_up ? m_up->counted().dot_sent : 0) << "\n"
         << "upstream_doh_sent:" << (m_up ? m_up->counted().doh_sent : 0) << "\n"

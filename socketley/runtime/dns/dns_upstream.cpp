@@ -8,6 +8,7 @@
 #include "../../shared/util/settings.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
@@ -23,6 +24,9 @@ namespace
 
 // A connection asked nothing for this long is closed; the next question opens another.
 constexpr int64_t idle_ms = 30000;
+// A plain TCP connection to an authority, sooner: servers close theirs after a few seconds (RFC 7766 6.2.3), and one
+// closed under a question costs that question a try.
+constexpr int64_t idle_plain_ms = 10000;
 // What a server may hold this side waiting before it is no server to keep.
 constexpr size_t in_max = 1u << 20;
 
@@ -80,7 +84,8 @@ upstream_pool::link* upstream_pool::link_for(const server& to)
         ++m_c.reused;
         return it->second.get();
     }
-    if (!m_tls_tried)
+    const bool plain = to.kind == upstream_kind::plain;
+    if (!plain && !m_tls_tried)
     {
         m_tls_tried = true;
         // The system's roots, or a test's CA.
@@ -91,7 +96,7 @@ upstream_pool::link* upstream_pool::link_for(const server& to)
         else
             LOG_WARN("dns: no TLS client context, so tls:// and https:// upstreams are not asked");
     }
-    if (!m_tls)
+    if (!plain && !m_tls)
         return nullptr;
     auto l = std::make_unique<link>();
     l->to = to;
@@ -104,17 +109,22 @@ upstream_pool::link* upstream_pool::link_for(const server& to)
         ::close(l->fd);
         return nullptr;
     }
-    l->ssl = m_tls->create_ssl_client(to.name);
-    if (!l->ssl)
+    if (!plain)
     {
-        ::close(l->fd);
-        return nullptr;
+        l->ssl = m_tls->create_ssl_client(to.name);
+        if (!l->ssl)
+        {
+            ::close(l->fd);
+            return nullptr;
+        }
+        if (to.kind == upstream_kind::https)
+            tls_context::offer_alpn(l->ssl, std::string_view("\x02h2\x08http/1.1", 12));
+        else
+            tls_context::offer_alpn(l->ssl, std::string_view("\x03" "dot", 4));
+        ++m_c.connects;
     }
-    if (to.kind == upstream_kind::https)
-        tls_context::offer_alpn(l->ssl, std::string_view("\x02h2\x08http/1.1", 12));
     else
-        tls_context::offer_alpn(l->ssl, std::string_view("\x03" "dot", 4));
-    ++m_c.connects;
+        ++m_c.tcp_connects;
     link* raw = l.get();
     m_links[key] = std::move(l);
     arm_write(*raw);   // writable once connected
@@ -129,11 +139,13 @@ bool upstream_pool::send(uint64_t ticket, const server& to, const uint8_t* query
     if (!l)
         return false;
     const uint16_t id = rd16(query);
-    if (to.kind == upstream_kind::tls && l->by_id.count(id))
+    const bool framed = to.kind == upstream_kind::tls || to.kind == upstream_kind::plain;
+    if (framed && (l->by_id.count(id) || std::any_of(l->waiting.begin(), l->waiting.end(), [&](const auto& w) {
+            return rd16(reinterpret_cast<const uint8_t*>(w.second.data())) == id; })))
         return false;   // another question out on it under the same ID: asked elsewhere
     l->last_ms = 0;
     m_ticket[ticket] = l;
-    (to.kind == upstream_kind::tls ? m_c.dot_sent : m_c.doh_sent) += 1;
+    (to.kind == upstream_kind::tls ? m_c.dot_sent : to.kind == upstream_kind::plain ? m_c.tcp_sent : m_c.doh_sent) += 1;
     std::string q(reinterpret_cast<const char*>(query), len);
     if (!l->handshaken)
     {
@@ -153,7 +165,7 @@ bool upstream_pool::send(uint64_t ticket, const server& to, const uint8_t* query
 
 bool upstream_pool::put(link& l, uint64_t ticket, const std::string& query)
 {
-    if (l.to.kind == upstream_kind::tls)
+    if (l.to.kind == upstream_kind::tls || l.to.kind == upstream_kind::plain)
     {
         l.by_id[rd16(reinterpret_cast<const uint8_t*>(query.data()))] = ticket;
         std::string framed(2, '\0');
@@ -191,6 +203,12 @@ bool upstream_pool::put(link& l, uint64_t ticket, const std::string& query)
 
 bool upstream_pool::write_plain(link& l, std::string_view plain)
 {
+    // Plain TCP: the bytes themselves go out.
+    if (!l.ssl)
+    {
+        l.wire_out.append(plain);
+        return true;
+    }
     for (size_t done = 0; done < plain.size();)
     {
         const int w = tls_context::ssl_write(l.ssl, plain.data() + done,
@@ -206,7 +224,8 @@ bool upstream_pool::flush(link& l)
 {
     if (l.dying)
         return false;
-    tls_context::take_out(l.ssl, l.wire_out);
+    if (l.ssl)
+        tls_context::take_out(l.ssl, l.wire_out);
     while (!l.wire_out.empty())
     {
         const ssize_t n = ::send(l.fd, l.wire_out.data(), l.wire_out.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -257,6 +276,13 @@ void upstream_pool::arm_write(link& l)
 
 bool upstream_pool::handshake(link& l)
 {
+    // Plain TCP has none: connected is ready.
+    if (!l.ssl)
+    {
+        l.handshaken = true;
+        begin(l);
+        return true;
+    }
     const int r = tls_context::do_handshake(l.ssl);
     if (r < 0)
     {
@@ -341,6 +367,11 @@ void upstream_pool::readable(link& l, int res)
         const ssize_t n = ::recv(l.fd, buf, sizeof buf, MSG_DONTWAIT);
         if (n > 0)
         {
+            if (!l.ssl)
+            {
+                take_plain(l, std::string_view(buf, static_cast<size_t>(n)));
+                continue;
+            }
             if (tls_context::bio_write_in(l.ssl, buf, static_cast<int>(n)) < 0)
             {
                 drop(l);
@@ -363,7 +394,7 @@ void upstream_pool::readable(link& l, int res)
         drop(l);
         return;
     }
-    if (l.handshaken)
+    if (l.handshaken && l.ssl)
     {
         std::string plain;
         for (;;)
@@ -393,7 +424,7 @@ void upstream_pool::readable(link& l, int res)
 
 void upstream_pool::take_plain(link& l, std::string_view plain)
 {
-    if (l.to.kind == upstream_kind::tls)
+    if (l.to.kind == upstream_kind::tls || l.to.kind == upstream_kind::plain)
     {
         l.in.append(plain);
         size_t at = 0;
@@ -598,7 +629,7 @@ void upstream_pool::tick(int64_t now_ms)
             l->last_ms = 0;
         else if (l->last_ms == 0)
             l->last_ms = now_ms;
-        else if (now_ms - l->last_ms > idle_ms)
+        else if (now_ms - l->last_ms > (l->ssl ? idle_ms : idle_plain_ms))
             quiet.push_back(l.get());
     }
     for (link* l : quiet)
