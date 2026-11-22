@@ -22,36 +22,10 @@ namespace socketley::stream
 
 const std::vector<config_key>& topic_config_keys()
 {
-    // Kafka 4.4's TopicConfig with its defaults; the ones the broker decides are filled in by config_value().
+    // Kafka 4.4's topic settings with their defaults; the ones the broker decides are filled in by config_value().
     static const std::vector<config_key> keys = {
-        {"cleanup.policy", "delete", config_key::policy},
-        {"compression.type", "producer", config_key::text},
-        {"delete.retention.ms", "86400000", config_key::number},
-        {"file.delete.delay.ms", "60000", config_key::number},
-        {"flush.messages", "9223372036854775807", config_key::number},
-        {"flush.ms", "9223372036854775807", config_key::number},
-        {"follower.replication.throttled.replicas", "", config_key::list},
-        {"index.interval.bytes", "4096", config_key::number},
-        {"leader.replication.throttled.replicas", "", config_key::list},
-        {"local.retention.bytes", "-2", config_key::number},
-        {"local.retention.ms", "-2", config_key::number},
-        {"max.compaction.lag.ms", "9223372036854775807", config_key::number},
-        {"max.message.bytes", "1048588", config_key::number},
-        {"message.timestamp.after.max.ms", "3600000", config_key::number},
-        {"message.timestamp.before.max.ms", "9223372036854775807", config_key::number},
-        {"message.timestamp.type", "CreateTime", config_key::text},
-        {"min.cleanable.dirty.ratio", "0.5", config_key::text},
-        {"min.compaction.lag.ms", "0", config_key::number},
-        {"min.insync.replicas", "1", config_key::number},
-        {"preallocate", "false", config_key::boolean},
-        {"remote.storage.enable", "false", config_key::boolean},
-        {"retention.bytes", "-1", config_key::number},
-        {"retention.ms", "604800000", config_key::number},
-        {"segment.bytes", "1073741824", config_key::number},
-        {"segment.index.bytes", "10485760", config_key::number},
-        {"segment.jitter.ms", "0", config_key::number},
-        {"segment.ms", "604800000", config_key::number},
-        {"unclean.leader.election.enable", "false", config_key::boolean},
+        // Kafka's, generated from its LogConfig (scripts/kafka_topic_configs.sh).
+#include "kafka/kafka_topic_configs.inc"
         // The --web inbox of webhooks for the topic, the broker's own settings beside Kafka's.
         {"inbox", "", config_key::text},
         {"inbox.encoding", "hex", config_key::text},
