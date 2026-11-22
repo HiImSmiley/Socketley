@@ -55,6 +55,8 @@ struct index_settings
     std::optional<uint32_t> search_cutoff_ms;
     // Han and kana cut into pairs.
     bool cjk_pairs{true};
+    // localizedAttributes: each rule's attribute patterns and the locales its fields are written in.
+    std::vector<std::pair<std::vector<std::string>, std::vector<std::string>>> localized;
     // What the owner has each field used for; not a Meilisearch setting, so never written with them.
     field_roles roles;
 

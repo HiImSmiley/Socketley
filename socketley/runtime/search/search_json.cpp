@@ -892,6 +892,18 @@ index_settings typed_settings(const jvalue& s)
         t.facet_search = fs->b;
     if (const jvalue* ps = value_at(s, "prefixSearch"); ps && ps->k == jvalue::kind::string)
         t.prefix_search = ps->s != "disabled";
+    if (const jvalue* la = value_at(s, "localizedAttributes"); la && la->k == jvalue::kind::array)
+        for (const auto& rule : la->items)
+        {
+            std::pair<std::vector<std::string>, std::vector<std::string>> r;
+            if (const jvalue* p = value_at(rule, "attributePatterns"))
+                for (const auto& x : p->items)
+                    r.first.push_back(x.s);
+            if (const jvalue* l = value_at(rule, "locales"))
+                for (const auto& x : l->items)
+                    r.second.push_back(x.s);
+            t.localized.push_back(std::move(r));
+        }
     if (const jvalue* c = value_at(s, "searchCutoffMs"))
     {
         uint64_t n = 0;
