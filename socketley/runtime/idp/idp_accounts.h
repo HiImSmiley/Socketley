@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../shared/persist/durable_journal.h"
 #include "../../shared/persist/mutation_journal.h"
 #include "../../shared/util/transparent_string.h"
 
@@ -61,11 +62,7 @@ public:
     bool open(const std::string& dir, std::string& why);
     // The ring a commit's sync goes through, off the loop, and the loop that closes the journal it may still name;
     // without them the sync is made in the commit.
-    void set_io(file_io* io, event_loop* loop)
-    {
-        m_io = io;
-        m_loop = loop;
-    }
+    void set_io(file_io* io, event_loop* loop) { m_journal.set_io(io, loop); }
     // Runs `then` once every change committed so far is on the disk, with false when the disk refused it -- from then
     // on the store takes no change, its memory being ahead of its disk until a restart replays the journal.
     void when_durable(std::function<void(bool)> then);
@@ -80,8 +77,8 @@ public:
     void close();
 
     // The journal written, by its inode, which a compaction changes; and its length, which every change grows.
-    uint64_t journal_id() const { return m_journal_id; }
-    uint64_t journal_end() const { return m_journal_end; }
+    uint64_t journal_id() const { return m_following ? m_follow_id : m_journal.journal_id(); }
+    uint64_t journal_end() const { return m_journal.journal_end(); }
     // A count every change made or read adds to, so what is derived from the accounts is made again only after one.
     uint64_t changes() const { return m_changes; }
     // The same, added to only by an account made or removed or a field shapes_standing() names.
@@ -119,9 +116,9 @@ public:
     static bool valid_username(std::string_view name);
 
     // The journal's records since the last snapshot, for a test that the snapshot cuts them.
-    uint64_t journal_records() const { return m_journal_records; }
+    uint64_t journal_records() const { return m_following ? m_journal_records : m_journal.records(); }
     // Whether a compaction through the ring is under way, for a test that commits during one.
-    bool compacting() const { return m_compacting; }
+    bool compacting() const { return m_journal.compacting(); }
     // Writes the snapshot now and cuts the journal behind it.
     bool compact(std::string& why);
 
@@ -133,50 +130,28 @@ private:
     void note_standing(const std::string& id);
     void unindex(const account& a);
     bool read_snapshot(const std::string& path, std::string& why);
-    void note_journal();
-    void sync_next();
-    void synced(bool ok);
-    // The snapshot and a fresh journal written through the ring while commits go on, the ones made meanwhile kept in
-    // m_tail to begin the fresh journal with; compact() does the same on the loop, without a ring.
-    struct compaction;
+    // The journal told where its files are and how a snapshot of the accounts is made.
+    void configure_journal();
     std::string snapshot_text() const;
-    void compact_async();
-    void compact_step(const std::shared_ptr<compaction>& job, int step);
-    void compact_done(const std::shared_ptr<compaction>& job, bool ok);
 
     std::string m_dir;
     std::unordered_map<std::string, account, string_hash, string_equal> m_accounts;
     // Usernames lower-cased, to the id they name; and e-mail addresses lower-cased, to the ids holding them.
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_names;
     std::unordered_multimap<std::string, std::string> m_emails;
-    mutation_journal m_journal;
+    // Every change a record, applied at once so the next one sees it and made durable by a group sync through the
+    // ring (mesh L2); folded into a snapshot now and then.
+    durable_journal m_journal;
+    // Records read since the last snapshot; for a follower, what follow() has read of the writer's journal.
     uint64_t m_journal_records{0};
-    uint64_t m_journal_id{0};
-    uint64_t m_journal_end{0};
+    uint64_t m_follow_id{0};
     uint64_t m_changes{0};
     uint64_t m_standing_changes{0};
     std::vector<std::string> m_standing_dirty;
     bool m_standing_all{true};
-    // A commit is applied at once, so the next one sees it, and is made durable by a group sync through the ring:
-    // the changes committed while one is in flight go in the next, and each waiter runs once its own are in one.
-    file_io* m_io{nullptr};
-    event_loop* m_loop{nullptr};
-    // Bumped by close(), so a sync that ends after it finds the store it was made for gone.
-    uint64_t m_gen{0};
-    uint64_t m_committed{0};
-    uint64_t m_synced{0};
-    uint64_t m_syncing_upto{0};
-    uint64_t m_flushed_end{0};
-    bool m_syncing{false};
-    bool m_broken{false};
-    std::vector<std::pair<uint64_t, std::function<void(bool)>>> m_waiting;
-    // A compaction under way: the commits made since it began, and the one durable point its waiters stop at until
-    // the fresh journal that holds them is on the disk -- the old one is unlinked by the rename.
-    bool m_compacting{false};
-    uint64_t m_compact_from{0};
-    uint64_t m_synced_old{0};
-    std::vector<std::string> m_tail;
-    std::shared_ptr<compaction> m_compact_ready;
+    // The snapshot's walk of the table, a bucket at a time.
+    size_t m_walk_bucket{0};
+    size_t m_walk_buckets{0};
     bool m_following{false};
     int m_follow_fd{-1};
     uint64_t m_follow_off{0};

@@ -5400,6 +5400,7 @@ project "test_idp"
     links { "crypto", "dl", "uring:static" }
 
     files { "socketley/shared/util/crc.cpp", "test/unit/test_idp.cpp", "socketley/runtime/idp/idp_logic.cpp", "socketley/runtime/idp/idp_accounts.cpp",
+            "socketley/shared/persist/durable_journal.cpp",
             "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp",
             "socketley/runtime/idp/idp_shard.cpp", "socketley/runtime/idp/idp_ssh_certs.cpp", "socketley/shared/crypto/jws.cpp",
             "socketley/shared/crypto/jwt_verify.cpp", "socketley/shared/http/session_verifier.cpp",
