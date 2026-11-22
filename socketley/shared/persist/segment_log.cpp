@@ -99,6 +99,8 @@ void ring_owner::on_cqe(struct io_uring_cqe* cqe)
     auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
     if (!req || !req->buffer)
         return;
+    if (req->type == op_file_read)
+        return read_done(req->buffer, cqe->res);
     auto* f = reinterpret_cast<log::flight*>(req->buffer);
     f->owner->on_cqe(f, req, cqe->res);
 }
@@ -575,6 +577,230 @@ bool log::append(char* batch, uint32_t len, int32_t leader_epoch, int64_t now_ms
     return queue(batch, len, {}, std::move(keep), now_ms, leader_epoch, log_append_time, out);
 }
 
+bool log::append_as_is(std::string batch, int64_t now_ms, appended& out)
+{
+    const auto len = static_cast<uint32_t>(batch.size());
+    return queue(nullptr, len, std::move(batch), {}, now_ms, 0, false, out, true);
+}
+
+void log::sealed_now(segment& s)
+{
+    if (seal(s))
+        s.ix.to_file();
+    if (m_on_sealed)
+        m_on_sealed(s.base, path_of(s.base, ".log"));
+}
+
+bool log::roll(std::string& why)
+{
+    if (m_offline || m_destroyed || m_segs.empty() || m_segs.back().size == 0)
+        return true;
+    sealed_now(m_segs.back());
+    if (!open_segment(m_end, why))
+    {
+        go_offline(why);
+        return false;
+    }
+    return true;
+}
+
+std::vector<log::segment_info> log::segments() const
+{
+    std::vector<segment_info> out;
+    out.reserve(m_segs.size());
+    for (const auto& s : m_segs)
+        out.push_back({s.base, s.size, s.sealed, s.max_ts, path_of(s.base, ".log")});
+    return out;
+}
+
+bool log::truncate_to(int64_t offset, int64_t& new_end)
+{
+    new_end = m_end;
+    if (m_offline || m_destroyed || in_flight() || !m_queued.empty() || m_room || offset < m_start)
+        return false;
+    if (offset >= m_end)
+        return true;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count() + m_opt.delete_delay_ms;
+    // Whole segments from `offset` on let go (the first is kept, cut below), their descriptors closed after the delay.
+    while (m_segs.size() > 1 && m_segs.back().base >= offset)
+    {
+        segment gone = std::move(m_segs.back());
+        m_segs.pop_back();
+        ::unlink(path_of(gone.base, ".log").c_str());
+        ::unlink(path_of(gone.base, ".index").c_str());
+        ::unlink(path_of(gone.base, ".timeindex").c_str());
+        gone.base = -1;
+        m_doomed.emplace_back(now, std::move(gone));
+    }
+    segment& s = m_segs.back();
+    // The batch holding `offset` goes with what follows it, as Kafka's truncateTo cuts at the batch's start.
+    uint64_t pos = 0, cut = s.size;
+    int64_t end = s.base;
+    char h[batch_header];
+    while (pos + batch_header <= s.size &&
+           ::pread(s.fd, h, batch_header, static_cast<off_t>(pos)) == static_cast<ssize_t>(batch_header))
+    {
+        batch_view b;
+        if (!batch_view::parse_header(h, b))
+            break;
+        if (b.last_offset() >= offset)
+        {
+            cut = pos;
+            break;
+        }
+        end = b.last_offset() + 1;
+        pos += b.size();
+        cut = pos;
+    }
+    if (::ftruncate(s.fd, static_cast<off_t>(cut)) != 0)
+    {
+        go_offline(path_of(s.base, ".log") + ": could not be cut to " + std::to_string(offset) + ": " + std::strerror(errno));
+        return false;
+    }
+    ::unlink(path_of(s.base, ".index").c_str());
+    ::unlink(path_of(s.base, ".timeindex").c_str());
+    // Active again, its index rebuilt in memory from what is left.
+    s.size = cut;
+    s.sealed = false;
+    s.ix = {};
+    s.index_files_ok = false;
+    s.since_index = 0;
+    s.max_ts = s.first_ts = -1;
+    for (uint64_t at = 0; at + batch_header <= cut &&
+                          ::pread(s.fd, h, batch_header, static_cast<off_t>(at)) == static_cast<ssize_t>(batch_header);)
+    {
+        batch_view b;
+        if (!batch_view::parse_header(h, b))
+            break;
+        index_batch(s, b, static_cast<uint32_t>(at));
+        at += b.size();
+    }
+    m_end = std::max(end, s.base);
+    m_written = std::min(m_written, m_end);
+    m_synced = std::min(m_synced, m_end);
+    if (m_durable > m_end)
+    {
+        m_durable = m_end;
+        m_durable_seg = s.base;
+        m_durable_pos = cut;
+    }
+    m_recent.clear();
+    m_recent_from_base = false;
+    for (auto& cur : m_cursor)
+        cur = {};
+    m_alloc = 0;
+    // What waited on offsets now gone is told no.
+    std::erase_if(m_waiters, [&](auto& w) {
+        if (w.first <= m_end)
+            return false;
+        w.second(false);
+        return true;
+    });
+    new_end = m_end;
+    return true;
+}
+
+bool log::replace(int64_t base, const std::string& file, int64_t now_ms, std::string& why)
+{
+    segment* s = nullptr;
+    for (auto& seg : m_segs)
+        if (seg.base == base && seg.sealed)
+            s = &seg;
+    if (!s || m_destroyed || m_offline)
+    {
+        why = "no sealed segment of base " + std::to_string(base);
+        return false;
+    }
+    const std::string path = path_of(base, ".log");
+    ::unlink(path_of(base, ".index").c_str());
+    ::unlink(path_of(base, ".timeindex").c_str());
+    if (::rename(file.c_str(), path.c_str()) != 0)
+    {
+        why = file + " could not take the place of " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    struct stat st{};
+    if (fd < 0 || ::fstat(fd, &st) != 0)
+    {
+        if (fd >= 0)
+            ::close(fd);
+        go_offline(path + " could not be opened after it was replaced: " + std::strerror(errno));
+        return false;
+    }
+    segment old = *s;
+    old.base = -1;
+    m_doomed.emplace_back(now_ms + m_opt.delete_delay_ms, std::move(old));
+    s->fd = fd;
+    s->size = static_cast<uint64_t>(st.st_size);
+    s->ix = {};
+    s->index_files_ok = false;
+    s->since_index = 0;
+    s->max_ts = -1;
+    if (!walk_sealed(*s, {}))
+    {
+        go_offline(path + ": the segment that replaced it does not read whole");
+        return false;
+    }
+    if (s->index_files_ok || write_index_files(*s))
+        s->ix.to_file();
+    for (auto& cur : m_cursor)
+        cur = {};
+    return true;
+}
+
+namespace
+{
+struct async_read
+{
+    io_request req{};
+    int fd{-1};
+    std::string buf;
+    std::function<void(read_status, std::string)> done;
+};
+}   // namespace
+
+void log::read_async(int64_t offset, uint32_t max_bytes, std::function<void(read_status, std::string)> done)
+{
+    span sp;
+    const read_status st = read(offset, max_bytes, sp);
+    if (st != read_status::ok || sp.len == 0)
+        return done(st, {});
+    auto* r = new async_read;
+    r->fd = ::dup(sp.fd);
+    r->buf.resize_and_overwrite(sp.len, [](char*, size_t n) { return n; });
+    r->done = std::move(done);
+    r->req.owner = &m_ring;
+    r->req.buffer = reinterpret_cast<char*>(r);
+    r->req.type = op_file_read;
+    r->req.fd = r->fd;
+    r->req.length = sp.len;
+    if (r->fd < 0 || !m_ring.loop().submit_file_read(r->fd, r->buf.data(), sp.len, sp.pos, &r->req))
+    {
+        // No ring to take it: read here, as read() would have.
+        const bool ok = r->fd >= 0 && ::pread(r->fd, r->buf.data(), sp.len, static_cast<off_t>(sp.pos)) ==
+                                          static_cast<ssize_t>(sp.len);
+        if (r->fd >= 0)
+            ::close(r->fd);
+        auto fn = std::move(r->done);
+        std::string buf = std::move(r->buf);
+        delete r;
+        return fn(ok ? read_status::ok : read_status::offline, ok ? std::move(buf) : std::string());
+    }
+}
+
+void ring_owner::read_done(char* p, int res)
+{
+    auto* r = reinterpret_cast<async_read*>(p);
+    ::close(r->fd);
+    const bool ok = res == static_cast<int>(r->buf.size());
+    auto fn = std::move(r->done);
+    std::string buf = ok ? std::move(r->buf) : std::string();
+    delete r;
+    fn(ok ? read_status::ok : read_status::offline, std::move(buf));
+}
+
 bool log::append_copy(std::string batch, int64_t now_ms, appended& out)
 {
     const auto len = static_cast<uint32_t>(batch.size());
@@ -582,7 +808,7 @@ bool log::append_copy(std::string batch, int64_t now_ms, appended& out)
 }
 
 bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<const void> keep, int64_t now_ms,
-                int32_t epoch, bool append_time, appended& out)
+                int32_t epoch, bool append_time, appended& out, bool as_is)
 {
     if (m_offline || m_destroyed)
         return false;
@@ -595,19 +821,23 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
     const char* why = nullptr;
     if (!batch_view::parse(p.data, len, b, why) || b.size() != len)
         return false;
+    // As another log wrote it: its own offsets, at or past the end (a compacted log's batches leave gaps), and its CRC
+    // whole, since nothing here reseals it.
+    if (as_is && (b.base_offset < m_end || !b.crc_ok(p.data)))
+        return false;
+    const int64_t base = as_is ? b.base_offset : m_end;
 
     segment* active = &m_segs.back();
     const bool too_big = active->size > 0 && active->size + len > m_opt.segment_bytes;
     const bool too_old = active->size > 0 && active->first_ts >= 0 && now_ms - active->first_ts >= m_opt.segment_ms;
-    const bool too_far = m_end + b.last_offset_delta - active->base > INT32_MAX;
+    const bool too_far = base + b.last_offset_delta - active->base > INT32_MAX;
     // An index past what the active segment keeps in memory rolls it, as segment.index.bytes does in Kafka.
     const bool too_indexed = active->size > 0 && active->ix.memory_bytes() + time_entry_bytes >= m_opt.index_bytes_max;
     if (too_big || too_old || too_far || too_indexed)
     {
         std::string err;
-        if (seal(*active))
-            active->ix.to_file();
-        if (!open_segment(m_end, err))
+        sealed_now(*active);
+        if (!open_segment(base, err))
         {
             go_offline(err);
             return false;
@@ -616,9 +846,12 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
     }
 
     // The offsets and the epoch lie before the CRC, so only a stamped time reseals it.
-    store_be64(p.data, m_end);
-    store_be32(p.data + 12, epoch);
-    if (append_time)
+    if (!as_is)
+    {
+        store_be64(p.data, m_end);
+        store_be32(p.data + 12, epoch);
+    }
+    if (append_time && !as_is)
     {
         store_be16(p.data + 21, static_cast<int16_t>(b.attributes | attr::log_append_time));
         store_be64(p.data + 27, now_ms);
@@ -627,14 +860,17 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
         b.attributes = static_cast<int16_t>(b.attributes | attr::log_append_time);
         b.base_ts = b.max_ts = now_ms;
     }
-    b.base_offset = m_end;
-    b.leader_epoch = epoch;
+    if (!as_is)
+    {
+        b.base_offset = m_end;
+        b.leader_epoch = epoch;
+    }
 
     p.fd = active->fd;
     p.pos = active->size;
     index_batch(*active, b, static_cast<uint32_t>(active->size));
     active->size += len;
-    out.base = m_end;
+    out.base = base;
     out.last = b.last_offset();
     m_end = b.last_offset() + 1;
     p.end = m_end;

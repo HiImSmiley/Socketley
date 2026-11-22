@@ -89,6 +89,8 @@ public:
     void want_turn(log* l);
     void forget(log* l);
     void end_of_turn(int64_t now_ms);
+    // A log's read_async come back.
+    void read_done(char* p, int res);
 
     // Where a log's room of zeros is written: `work` run off the loop, `done` back on it; unset, no log makes one.
     std::function<void(std::function<void()> work, std::function<void()> done)> room_runner;
@@ -195,6 +197,32 @@ public:
                 std::shared_ptr<const void> keep, appended& out);
     // The same for bytes the log keeps itself, copied.
     bool append_copy(std::string batch, int64_t now_ms, appended& out);
+    // A batch as another log wrote it (a follower, a mirror): its offsets and epoch kept, its CRC checked, taken when
+    // its base is at or past the end, which then moves past its last offset.
+    bool append_as_is(std::string batch, int64_t now_ms, appended& out);
+    // The log cut back to below `offset`: the batch holding it and all after it let go, as Kafka's truncateTo does (a
+    // follower whose log diverged). False while a write or a room is in flight, the caller to ask again; `new_end`
+    // the end it was cut to, which is at most `offset`.
+    bool truncate_to(int64_t offset, int64_t& new_end);
+    // The active segment sealed now and a new one begun (an empty one stays).
+    bool roll(std::string& why);
+    struct segment_info
+    {
+        int64_t base;
+        uint64_t size;
+        bool sealed;
+        int64_t max_ts;
+        std::string path;
+    };
+    std::vector<segment_info> segments() const;
+    // Told each segment sealed, its base and file, after its index went to its files (tiered storage uploads it).
+    void on_sealed(std::function<void(int64_t base, const std::string& path)> fn) { m_on_sealed = std::move(fn); }
+    // A sealed segment's file replaced by `file` (moved into place): its index rebuilt and written, the old
+    // descriptor closed after delete_delay_ms. False with `why` when there is no such segment or the file will not do.
+    bool replace(int64_t base, const std::string& file, int64_t now_ms, std::string& why);
+    // read(), the bytes then read through the ring into memory: `done` on the loop with them (a TLS send, a reader
+    // with no descriptor to send from, a copy to another node).
+    void read_async(int64_t offset, uint32_t max_bytes, std::function<void(read_status, std::string)> done);
     // `fn(ok)` once every offset below `end` is durable as the log's policy has it, or the log went offline.
     void when_durable(int64_t end, std::function<void(bool)> fn);
     // Submits what this turn appended: called at the end of a loop turn, for a log that asked (ring_owner::want_turn).
@@ -283,7 +311,10 @@ private:
     void go_offline(const std::string& why);
     void answer_waiters();
     bool queue(char* data, uint32_t len, std::string owned, std::shared_ptr<const void> keep, int64_t now_ms,
-               int32_t epoch, bool append_time, appended& out);
+               int32_t epoch, bool append_time, appended& out, bool as_is = false);
+    // Sealed with its index sent to file, and on_sealed told.
+    void sealed_now(segment& s);
+    std::function<void(int64_t base, const std::string& path)> m_on_sealed;
     // The segment holding `offset`, by its base.
     size_t segment_of(int64_t offset) const;
     // How far the segment at `i` may be read: its size, or the durable end's position in it.
