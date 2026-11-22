@@ -420,11 +420,48 @@ bool topic_store::parse_line(std::string_view line, topic_meta& t)
         t.owners.push_back(o);
         i = e + 1;
     }
+    // '@' words are the cluster's: @r= replicas, @i= in-sync replicas, @e= leader epochs, a partition each split by
+    // '/', its brokers by '.'.
+    const auto lists = [](std::string_view v) {
+        std::vector<std::vector<int32_t>> out;
+        for (size_t i = 0; i <= v.size();)
+        {
+            const size_t slash = std::min(v.find('/', i), v.size());
+            std::vector<int32_t> one;
+            for (size_t j = i; j < slash;)
+            {
+                const size_t dot = std::min(v.find('.', j), slash);
+                int32_t b = 0;
+                std::from_chars(v.data() + j, v.data() + dot, b);
+                one.push_back(b);
+                j = dot + 1;
+            }
+            out.push_back(std::move(one));
+            i = slash + 1;
+        }
+        return out;
+    };
     for (size_t i = 4; i < f.size(); ++i)
     {
         if (f[i] == "internal")
         {
             t.internal = true;
+            continue;
+        }
+        if (f[i].starts_with("@r="))
+        {
+            t.replicas = lists(f[i].substr(3));
+            continue;
+        }
+        if (f[i].starts_with("@i="))
+        {
+            t.isr = lists(f[i].substr(3));
+            continue;
+        }
+        if (f[i].starts_with("@e="))
+        {
+            for (const auto& one : lists(f[i].substr(3)))
+                t.epochs.push_back(one.empty() ? 0 : one.front());
             continue;
         }
         const size_t eq = f[i].find('=');
@@ -442,6 +479,25 @@ std::string topic_store::line_of(const topic_meta& t)
         out += (i ? "," : "") + std::to_string(t.owners[i]);
     if (t.internal)
         out += " internal";
+    const auto lists = [&](const char* key, const std::vector<std::vector<int32_t>>& v) {
+        out += std::string(" ") + key;
+        for (size_t p = 0; p < v.size(); ++p)
+        {
+            out += p ? "/" : "";
+            for (size_t j = 0; j < v[p].size(); ++j)
+                out += (j ? "." : "") + std::to_string(v[p][j]);
+        }
+    };
+    if (!t.replicas.empty())
+        lists("@r=", t.replicas);
+    if (!t.isr.empty())
+        lists("@i=", t.isr);
+    if (!t.epochs.empty())
+    {
+        out += " @e=";
+        for (size_t p = 0; p < t.epochs.size(); ++p)
+            out += (p ? "/" : "") + std::to_string(t.epochs[p]);
+    }
     for (const auto& [k, v] : t.configs)
         out += " " + escape(k) + "=" + escape(v);
     return out;

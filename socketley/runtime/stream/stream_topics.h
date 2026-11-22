@@ -51,12 +51,26 @@ struct topic_meta
 {
     std::string name;
     socketley::kafka::uuid id{};
-    // The shard that leads each partition.
+    // The broker that leads each partition (1000 × node + shard; on one node, the shard).
     std::vector<int32_t> owners;
+    // In a cluster (P2): each partition's replicas (the first its preferred leader), its in-sync replicas, and its
+    // leader epoch; empty where a partition has its leader alone at epoch 0, as on one node.
+    std::vector<std::vector<int32_t>> replicas, isr;
+    std::vector<int32_t> epochs;
     // The settings given explicitly; the rest are the broker's.
     std::map<std::string, std::string> configs;
     bool internal{false};
 };
+
+inline std::vector<int32_t> replicas_of(const topic_meta& t, size_t p)
+{
+    return p < t.replicas.size() && !t.replicas[p].empty() ? t.replicas[p] : std::vector<int32_t>{t.owners[p]};
+}
+inline std::vector<int32_t> isr_of(const topic_meta& t, size_t p)
+{
+    return p < t.isr.size() && !t.isr[p].empty() ? t.isr[p] : std::vector<int32_t>{t.owners[p]};
+}
+inline int32_t epoch_of(const topic_meta& t, size_t p) { return p < t.epochs.size() ? t.epochs[p] : 0; }
 
 struct broker_defaults
 {

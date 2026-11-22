@@ -759,9 +759,11 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
             auto& p = e.partitions.emplace_back();
             p.partition_index = static_cast<int32_t>(i);
             p.leader_id = leader_broker(t.owners[i]);
-            p.leader_epoch = 0;
-            p.replica_nodes = {p.leader_id};
-            p.isr_nodes = {p.leader_id};
+            p.leader_epoch = epoch_of(t, i);
+            for (const int32_t b : replicas_of(t, i))
+                p.replica_nodes.push_back(leader_broker(b));
+            for (const int32_t b : isr_of(t, i))
+                p.isr_nodes.push_back(leader_broker(b));
         }
     };
     const bool all = v >= 1 ? q.topics_null : q.topics.empty();
@@ -3029,16 +3031,18 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
             parts = static_cast<int32_t>(t.assignments.size());
             for (const auto& a : t.assignments)
                 for (const int32_t b : a.broker_ids)
-                    if (b < 0 || static_cast<uint32_t>(b) >= m_shards)
+                    if (b < 0 || node_of_broker(b) >= std::max<size_t>(1, m_nodes.nodes.size()) || shard_of_broker(b) >= m_shards)
                     {
                         e = err::invalid_replica_assignment;
                         why = "broker " + std::to_string(b) + " is none of this stream's";
                     }
         }
-        if (!e && t.replication_factor != -1 && t.replication_factor != 1)
+        const size_t node_count = m_nodes.nodes.empty() ? 1 : m_nodes.nodes.size();
+        if (!e && t.replication_factor != -1 && (t.replication_factor < 1 || static_cast<size_t>(t.replication_factor) > node_count))
         {
             e = err::invalid_replication_factor;
-            why = "a stream of one node keeps one replica of each partition";
+            why = "a replication factor of " + std::to_string(t.replication_factor) + " needs as many nodes, and this stream has " +
+                  std::to_string(node_count);
         }
         if (!e && topic_is_daemons(t.name))
         {
@@ -3063,7 +3067,7 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
             why = "the principal may not create " + std::string(t.name);
         }
         if (!e)
-            e = create_topic(t.name, parts, configs, q.validate_only, why);
+            e = create_topic(t.name, parts, configs, q.validate_only, why, t.replication_factor);
         tr.error_code = e;
         if (e)
         {

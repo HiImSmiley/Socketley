@@ -1755,8 +1755,22 @@ void stream_run::grow_topic(topic_meta& t, int32_t count)
 {
     const size_t was = t.owners.size();
     auto load = broker_loads();
+    auto rload = replica_loads();
+    // New partitions as many replicas as the first has.
+    const int32_t rf = t.owners.empty() ? 1 : static_cast<int32_t>(replicas_of(t, 0).size());
     while (static_cast<int32_t>(t.owners.size()) < count)
+    {
         t.owners.push_back(least_loaded(load));
+        if (rf > 1)
+        {
+            t.replicas.resize(t.owners.size() - 1);
+            t.isr.resize(t.owners.size() - 1);
+            t.epochs.resize(t.owners.size() - 1);
+            t.replicas.push_back(place_replicas(t.owners.back(), rf, rload));
+            t.isr.push_back(t.replicas.back());
+            t.epochs.push_back(0);
+        }
+    }
     if (t.owners.size() != was)
     {
         std::string f = "\"topic\":";
@@ -1848,9 +1862,73 @@ bool stream_run::apply_declared(std::string& why)
     return true;
 }
 
-int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
-                                 const std::map<std::string, std::string>& configs, bool validate_only, std::string& why)
+std::map<int32_t, size_t> stream_run::replica_loads() const
 {
+    std::map<int32_t, size_t> load;
+    for (const auto& b : cluster_brokers(nullptr))
+        load[b.id] = 0;
+    for (const auto& [n, t] : m_topics.all())
+        for (size_t p = 0; p < t.owners.size(); ++p)
+            for (const int32_t r : replicas_of(t, p))
+                if (auto it = load.find(leader_broker(r)); it != load.end())
+                    ++it->second;
+    return load;
+}
+
+std::vector<int32_t> stream_run::place_replicas(int32_t leader, int32_t rf, std::map<int32_t, size_t>& load) const
+{
+    std::vector<int32_t> out{leader};
+    std::set<uint32_t> nodes{node_of_broker(leader)};
+    std::set<std::string> racks;
+    const auto rack_of = [&](uint32_t node) -> std::string {
+        for (const auto& n : m_nodes.nodes)
+            if (n.number == node)
+                return n.rack;
+        return {};
+    };
+    racks.insert(rack_of(node_of_broker(leader)));
+    ++load[leader];
+    while (static_cast<int32_t>(out.size()) < rf)
+    {
+        int32_t best = -1;
+        bool best_new_rack = false;
+        size_t best_load = SIZE_MAX;
+        for (const auto& [b, l] : load)
+        {
+            if (nodes.contains(node_of_broker(b)))
+                continue;
+            const std::string rack = rack_of(node_of_broker(b));
+            const bool new_rack = rack.empty() || !racks.contains(rack);
+            if (best < 0 || (new_rack && !best_new_rack) || (new_rack == best_new_rack && l < best_load))
+            {
+                best = b;
+                best_new_rack = new_rack;
+                best_load = l;
+            }
+        }
+        if (best < 0)
+            break;
+        out.push_back(best);
+        nodes.insert(node_of_broker(best));
+        racks.insert(rack_of(node_of_broker(best)));
+        ++load[best];
+    }
+    return out;
+}
+
+int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
+                                 const std::map<std::string, std::string>& configs, bool validate_only, std::string& why,
+                                 int32_t replication)
+{
+    if (replication < 0)
+        replication = static_cast<int32_t>(m_owner.get_replicas());
+    const size_t node_count = m_nodes.nodes.empty() ? 1 : m_nodes.nodes.size();
+    if (replication < 1 || static_cast<size_t>(replication) > node_count)
+    {
+        why = "a replication factor of " + std::to_string(replication) + " needs as many nodes, and this stream has " +
+              std::to_string(node_count);
+        return err::invalid_replication_factor;
+    }
     if (std::string r = topic_store::name_refusal(name); !r.empty())
     {
         why = r;
@@ -1897,8 +1975,17 @@ int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
     t.configs = configs;
     // Each partition to the broker leading the fewest so far: this node's shards, or every node's in a cluster.
     auto load = broker_loads();
+    auto rload = replica_loads();
     for (int32_t i = 0; i < partitions; ++i)
+    {
         t.owners.push_back(least_loaded(load));
+        if (replication > 1)
+        {
+            t.replicas.push_back(place_replicas(t.owners.back(), replication, rload));
+            t.isr.push_back(t.replicas.back());
+            t.epochs.push_back(0);
+        }
+    }
     m_topics.put(std::move(t));
     if (!save_topics(why))
     {

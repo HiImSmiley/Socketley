@@ -529,7 +529,11 @@ private:
     partition* local(std::string_view topic, int32_t index);
     // The topic created with its partitions spread over the shards; an error code, with `why` for the client.
     int16_t create_topic(std::string_view name, int32_t partitions, const std::map<std::string, std::string>& configs,
-                         bool validate_only, std::string& why);
+                         bool validate_only, std::string& why, int32_t replication = -1);
+    // A partition's replicas in a cluster: its leader, then `rf` - 1 brokers on other nodes, a rack not yet used
+    // first, the fewest replicas first; `load` counts each broker's replicas and is moved.
+    std::vector<int32_t> place_replicas(int32_t leader, int32_t rf, std::map<int32_t, size_t>& load) const;
+    std::map<int32_t, size_t> replica_loads() const;
     int16_t delete_topic(std::string_view name, std::string& why);
     // `t`'s partitions grown to `count`, each new one given the shard leading the fewest.
     void grow_topic(topic_meta& t, int32_t count);
