@@ -140,6 +140,36 @@ inline bool is_public_address(const sockaddr* sa)
     return scope_of(sa) == address_scope::global;
 }
 
+// Whether `sa` is where a cloud's instance metadata answers (169.254.0.0/16, AWS's fd00:ec2::254, Alibaba's
+// 100.100.100.200), an IPv4 address an IPv6 one carries looked at in its place: a target an operator names may be in a
+// private network, never there, since what answers there hands out the machine's credentials.
+inline bool is_metadata_address(const sockaddr* sa)
+{
+    const auto v4 = [](const uint8_t* a) {
+        return (a[0] == 169 && a[1] == 254) || (a[0] == 100 && a[1] == 100 && a[2] == 100 && a[3] == 200);
+    };
+    if (sa->sa_family == AF_INET)
+        return v4(reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in*>(sa)->sin_addr));
+    if (sa->sa_family != AF_INET6)
+        return false;
+    const uint8_t* a = reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr.s6_addr;
+    static constexpr uint8_t ec2[16] = {0xfd, 0, 0, 0, 0, 0, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0x02, 0x54};
+    if (std::memcmp(a, ec2, 16) == 0)
+        return true;
+    static constexpr uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (std::memcmp(a, mapped, 12) == 0)
+        return v4(a + 12);
+    const address_block* b = special_block_of(AF_INET6, a);
+    if (b && b->scope == address_scope::embedded)
+    {
+        uint8_t in[4];
+        for (int i = 0; i < 4; ++i)
+            in[i] = static_cast<uint8_t>(a[b->v4_at + i] ^ b->v4_xor);
+        return v4(in);
+    }
+    return false;
+}
+
 // The same for an address as text, where none at all is a unix socket's peer and so on this machine too.
 inline bool is_loopback(std::string_view ip)
 {

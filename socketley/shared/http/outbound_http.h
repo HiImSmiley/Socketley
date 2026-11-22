@@ -118,6 +118,8 @@ public:
     bool busy() const { return m_busy; }
     // Asks for a named host's addresses now, so the first exchange does not wait for them.
     void prime();
+    // Addresses `refuse` names are never connected to: a host that resolves to them alone has none.
+    void refuse_addresses(std::function<bool(const http_endpoint&)> refuse) { m_refuse = std::move(refuse); }
 
     // Starts an exchange, whose end `done` hears exactly once; a host with no address yet is resolved first.
     void exchange(http_request req, std::function<void(http_answer)> done);
@@ -171,6 +173,7 @@ private:
     std::string m_hosts_file;
     std::string m_what;
     std::string m_congestion;
+    std::function<bool(const http_endpoint&)> m_refuse;
     std::unique_ptr<tls_context> m_tls;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 

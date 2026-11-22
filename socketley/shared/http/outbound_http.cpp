@@ -304,6 +304,18 @@ void http_peer::resolved(std::vector<http_endpoint> addrs)
         return;
     // An exchange waiting for the host's first addresses is the one that goes on or ends here.
     const bool waiting = m_busy && m_fd < 0 && m_addrs.empty();
+    if (m_refuse && !addrs.empty())
+    {
+        std::erase_if(addrs, m_refuse);
+        if (addrs.empty())
+        {
+            LOG_WARN((m_what + " names host " + m_target.host +
+                      ", which resolves only to addresses refused to it; nothing is sent there").c_str());
+            if (waiting)
+                finish(false, "the host resolves only to addresses refused to it");
+            return;
+        }
+    }
     if (addrs.empty())
     {
         LOG_WARN((m_what + " names host " + m_target.host +
