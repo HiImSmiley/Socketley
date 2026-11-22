@@ -797,7 +797,7 @@ void stream_run::balance_shards(int64_t now_ms)
     auto loads = std::make_shared<std::vector<std::vector<one>>>(m_shards);
     auto left = std::make_shared<uint32_t>(m_shards);
     for (uint32_t s = 0; s < m_shards; ++s)
-        ask(s, command(verb::shard_load), [this, alive = m_alive, loads, left, s](bool ok, std::string_view a) {
+        ask(s, socketley::stream::command(verb::shard_load), [this, alive = m_alive, loads, left, s](bool ok, std::string_view a) {
             if (!*alive)
                 return;
             for (size_t at = 0; ok && at < a.size();)

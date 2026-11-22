@@ -2203,7 +2203,7 @@ void stream_run::ask_producer_ids()
     if (m_pid_asking)
         return;
     m_pid_asking = true;
-    ask(0, command(verb::producer_ids), [this, alive = m_alive](bool ok, std::string_view answer) {
+    ask(0, socketley::stream::command(verb::producer_ids), [this, alive = m_alive](bool ok, std::string_view answer) {
         if (!*alive)
             return;
         m_pid_asking = false;
