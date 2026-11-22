@@ -429,17 +429,21 @@ int cli_export_full(int argc, char** argv)
     // A metrics runtime's open chunks written to its files and its merges held while the archive is written, so the
     // copy holds every sample and no block is replaced under it; let go again however the export ends.
     std::vector<std::string> held;
+    // A stream's logs likewise: its indexes and checkpoints written, no segment let go and no compaction swapped in.
     for (const auto& r : runtimes)
     {
-        if (r.type != "metrics" || !live.count(r.name))
+        if ((r.type != "metrics" && r.type != "stream") || !live.count(r.name))
             continue;
-        std::string command = "metrics ", answer;
+        std::string command = r.type + " ", answer;
         ipc_frame::append_arg(command, r.name);
         if (ipc_send(command + " checkpoint --hold 900", answer) == 0)
-            held.push_back(r.name);
-        else
+            held.push_back(r.type + " " + r.name);
+        else if (r.type == "metrics")
             std::cout << "the metrics runtime " << r.name << " did not write out what it holds; its last minutes may be "
                       << "missing from the archive\n";
+        else
+            std::cout << "the stream " << r.name << " did not hold its segments; one let go or compacted while the "
+                      << "archive is written may be missing from it\n";
     }
     struct release_held
     {
@@ -448,8 +452,9 @@ int cli_export_full(int argc, char** argv)
         {
             for (const auto& n : names)
             {
-                std::string command = "metrics ", answer;
-                ipc_frame::append_arg(command, n);
+                const size_t sp = n.find(' ');
+                std::string command = n.substr(0, sp + 1), answer;
+                ipc_frame::append_arg(command, n.substr(sp + 1));
                 if (ipc_send(command + " checkpoint --hold 0", answer) != 0) {}
             }
         }

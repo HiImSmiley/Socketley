@@ -650,6 +650,10 @@ private:
     std::unique_ptr<socketley::notifier> m_notify;
     std::vector<std::string> m_notify_names;
     bool m_full_said{false};
+    // export --full's hold: until then no segment is let go and no compaction swapped in, those finished meanwhile
+    // swapped in after.
+    int64_t m_hold_until_ms{0};
+    std::vector<std::function<void()>> m_after_hold;
     bool m_mtls{false};
     // Client quotas, kept by shard 0 in <state>/stream/<name>/meta/quotas and metered by each shard on its own.
     quota_table m_quota;

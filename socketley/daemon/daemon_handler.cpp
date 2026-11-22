@@ -3269,6 +3269,24 @@ void daemon_handler::on_worker_deliver(proxy_supervisor* from,
         LOG_WARN(("a worker's send could not be delivered: " + why).c_str());
 }
 
+runtime_instance* daemon_handler::running_of(ipc_connection* conn, std::string_view name,
+                                             std::optional<runtime_type> type)
+{
+    auto* instance = m_manager.get(name);
+    if (!instance || (type && instance->get_type() != *type))
+    {
+        conn->write_buf = std::string("no ") + (type ? std::string(type_to_string(*type)) + " " : std::string()) +
+                          "runtime named " + std::string(name) + "\n";
+        return nullptr;
+    }
+    if (instance->get_state() != runtime_running)
+    {
+        conn->write_buf = std::string(name) + " is not running\n";
+        return nullptr;
+    }
+    return instance;
+}
+
 bool daemon_handler::ask_worker(ipc_connection* conn, std::string_view runtime, std::string_view payload,
                                 std::string& reply, std::chrono::milliseconds bound, size_t shard)
 {
@@ -3335,17 +3353,9 @@ int daemon_handler::cmd_verb(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     const std::string_view name = pa.args[1];
-    auto* instance = m_manager.get(name);
+    auto* instance = running_of(conn, name, std::nullopt);
     if (!instance)
-    {
-        conn->write_buf = "no runtime named " + std::string(name) + "\n";
         return 1;
-    }
-    if (instance->get_state() != runtime_running)
-    {
-        conn->write_buf = std::string(name) + " is not running\n";
-        return 1;
-    }
     const auto it = m_proxy_workers.find(std::string(name));
     const size_t shards = it == m_proxy_workers.end() ? 0 : it->second.size();
     if (shards == 0)
@@ -3396,17 +3406,9 @@ int daemon_handler::cmd_mail(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     const std::string_view name = pa.args[1];
-    auto* instance = m_manager.get(name);
-    if (!instance || instance->get_type() != runtime_mail)
-    {
-        conn->write_buf = "no mail runtime named " + std::string(name) + "\n";
+    auto* instance = running_of(conn, name, runtime_mail);
+    if (!instance)
         return 1;
-    }
-    if (instance->get_state() != runtime_running)
-    {
-        conn->write_buf = std::string(name) + " is not running\n";
-        return 1;
-    }
     std::string reply;
     if (verb == "mail-send")
     {
@@ -4207,17 +4209,9 @@ int daemon_handler::cmd_mesh(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     const std::string_view name = pa.args[1];
-    auto* instance = m_manager.get(name);
-    if (!instance || instance->get_type() != runtime_mesh)
-    {
-        conn->write_buf = "no mesh runtime named " + std::string(name) + "\n";
+    auto* instance = running_of(conn, name, runtime_mesh);
+    if (!instance)
         return 1;
-    }
-    if (instance->get_state() != runtime_running)
-    {
-        conn->write_buf = std::string(name) + " is not running\n";
-        return 1;
-    }
     // The verb and its words a line each; the worker answers after its registry is on the disk, never after the
     // network, so the daemon's loop waits milliseconds.
     std::string payload(socketley::mesh::call_marker);
@@ -4240,17 +4234,9 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         return 1;
     }
     const std::string_view name = pa.args[1];
-    auto* instance = m_manager.get(name);
-    if (!instance || instance->get_type() != runtime_stream)
-    {
-        conn->write_buf = "no stream runtime named " + std::string(name) + "\n";
+    auto* instance = running_of(conn, name, runtime_stream);
+    if (!instance)
         return 1;
-    }
-    if (instance->get_state() != runtime_running)
-    {
-        conn->write_buf = std::string(name) + " is not running\n";
-        return 1;
-    }
     const size_t shards = std::max<uint32_t>(1, instance->get_shards());
     const std::string_view verb = pa.args[2];
     const auto start = [](sm::verb v) {
@@ -4287,6 +4273,33 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             all += reply;
         }
         conn->write_buf = all;
+        return 0;
+    }
+    // What export --full asks before it copies the files: indexes and checkpoints written on every shard, segments
+    // kept and compactions not swapped in for `hold` seconds; --hold 0 lets go.
+    if (verb == "checkpoint" && (pa.count == 3 || (pa.count == 5 && pa.args[3] == "--hold")))
+    {
+        uint32_t hold = 0;
+        if (pa.count == 5)
+        {
+            const std::string_view h = pa.args[4];
+            const auto r = std::from_chars(h.data(), h.data() + h.size(), hold);
+            if (r.ec != std::errc() || r.ptr != h.data() + h.size() || hold > 86400)
+            {
+                conn->write_buf = "--hold requires seconds from 0 to 86400\n";
+                return 1;
+            }
+        }
+        for (size_t s = 0; s < shards; ++s)
+        {
+            auto w = start(sm::verb::checkpoint);
+            w.u32(hold);
+            if (!ask(s, w.take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+        }
+        conn->write_buf = "ok\n";
         return 0;
     }
     if (verb == "lag" && pa.count <= 4)

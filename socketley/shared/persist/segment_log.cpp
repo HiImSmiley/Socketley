@@ -2110,6 +2110,16 @@ void log::destroy()
         fn(false);
 }
 
+void log::checkpoint()
+{
+    if (m_segs.empty() || m_destroyed || m_offline)
+        return;
+    write_index_files(m_segs.back());
+    // Below the durable end every byte was synced under `always`; under the others a recovery point would claim more.
+    if (m_opt.sync == sync_policy::always)
+        set_recovery_point(m_durable);
+}
+
 void log::close_clean()
 {
     if (!m_segs.empty() && !m_destroyed)

@@ -31,6 +31,7 @@ enum class verb : uint8_t
     lag_all = 16,        // group or "" -> lag's lines from every shard, each end from the shard that leads it
     ends = 17,           // -> "topic\tpartition\tend" a line, for the partitions this shard leads
     spans = 18,          // wait ms, then topic, partition, offset, max bytes each -> where each one's records lie
+    checkpoint = 19,     // hold seconds -> "ok": checkpoints written, retention and compaction swaps held that long
 };
 
 inline std::string command(verb v)

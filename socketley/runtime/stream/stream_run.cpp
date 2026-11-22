@@ -473,7 +473,15 @@ void stream_run::tick()
             if (p && p->log)
                 total += p->log->bytes();
     m_total_bytes = total;
-    if (now - m_last_retain_ms >= retain_every_ms)
+    if (m_hold_until_ms && now >= m_hold_until_ms)
+    {
+        m_hold_until_ms = 0;
+        auto after = std::move(m_after_hold);
+        m_after_hold.clear();
+        for (auto& f : after)
+            f();
+    }
+    if (!m_hold_until_ms && now - m_last_retain_ms >= retain_every_ms)
     {
         m_last_retain_ms = now;
         for (auto& [name, parts] : m_parts)
@@ -1595,18 +1603,25 @@ void stream_run::compact_next(int64_t now_ms)
                          if (!*alive)
                              return;
                          m_compacting = false;
-                         partition* q = local(topic, index);
                          if (!plan->ok)
                          {
                              LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": the compaction of " + topic +
                                        "/" + std::to_string(index) + " stopped: " + plan->why).c_str());
                              return;
                          }
-                         if (q && q->log && q->log->apply_compaction(*plan, wall::now_ms_coarse()))
-                         {
-                             ++m_compactions;
-                             m_compacted_bytes += plan->bytes_before - std::min(plan->bytes_before, plan->bytes_after);
-                         }
+                         auto swap = [this, plan, topic, index] {
+                             partition* q = local(topic, index);
+                             if (q && q->log && q->log->apply_compaction(*plan, wall::now_ms_coarse()))
+                             {
+                                 ++m_compactions;
+                                 m_compacted_bytes +=
+                                     plan->bytes_before - std::min(plan->bytes_before, plan->bytes_after);
+                             }
+                         };
+                         if (m_hold_until_ms)
+                             m_after_hold.push_back(std::move(swap));
+                         else
+                             swap();
                      });
 }
 
@@ -2201,6 +2216,27 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         }
         case verb::ends:
             return answer(end_lines());
+        case verb::checkpoint:
+        {
+            uint32_t hold = 0;
+            if (!r.u32(hold) || hold > 86400)
+                return answer("error: the command is cut off");
+            for (auto& [name, parts] : m_parts)
+                for (auto& p : parts)
+                    if (p && p->log)
+                        p->log->checkpoint();
+            const int64_t now = wall::now_ms_coarse();
+            m_hold_until_ms = hold ? now + static_cast<int64_t>(hold) * 1000 : 0;
+            // Released at once: what waited goes now.
+            if (!hold)
+            {
+                auto after = std::move(m_after_hold);
+                m_after_hold.clear();
+                for (auto& f : after)
+                    f();
+            }
+            return answer("ok");
+        }
         case verb::lag_all:
         {
             std::string only;

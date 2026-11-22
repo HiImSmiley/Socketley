@@ -301,6 +301,9 @@ public:
     void destroy();
     // A clean stop: the indexes of the active segment written.
     void close_clean();
+    // For a copy taken while it runs (export --full): the active segment's indexes and the recovery point written,
+    // nothing synced that the policy did not sync already.
+    void checkpoint();
 
     // Bytes read through blocking pread because the page cache did not have them.
     uint64_t cold_reads() const { return m_cold_reads; }

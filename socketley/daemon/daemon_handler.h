@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <map>
 #include <set>
 #include <string>
@@ -239,6 +240,9 @@ private:
     int cmd_search_index(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_restore(ipc_connection* conn, const parsed_args& pa);
     // One request to a runtime's worker and its answer, waited for here; false with the reason in conn's write_buf.
+    // The runtime `name` a verb is for, running and of `type` when one is given; nullptr with the answer in `conn`
+    // ("no stream runtime named x", "x is not running") when it is not.
+    runtime_instance* running_of(ipc_connection* conn, std::string_view name, std::optional<runtime_type> type);
     bool ask_worker(ipc_connection* conn, std::string_view runtime, std::string_view payload, std::string& reply,
                     std::chrono::milliseconds bound = std::chrono::milliseconds(4000), size_t shard = 0);
     // mqtt-pub, mqtt-sessions, mqtt-kick, mqtt-retained and mqtt-tap, which ask a broker's shards.
