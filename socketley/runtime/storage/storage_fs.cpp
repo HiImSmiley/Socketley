@@ -4108,6 +4108,15 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
                            std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb)
 {
     auto c = judge(w, s);
+    // A WebDAV client's lock is a share mode to every other protocol: an open that would write or remove what it
+    // covers is refused, a lock's token being nothing a drive's client can give (the table is the same on every shard).
+    if ((ask.uses & (fs::use_write | fs::use_delete)) && w.protocol != "webdav" && m_run.m_locks.size() &&
+        m_run.m_locks.may_change(s.bucket, key, ask.directory, (ask.uses & fs::use_delete) != 0, {},
+                                 m_run.lock_principal(*c), static_cast<int64_t>(m_run.m_store.now_ms())) != fs::fs_err::ok)
+    {
+        cb(fs::fs_err::lock_conflict, nullptr, {});
+        return;
+    }
     const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
                         static_cast<uint64_t>(m_run.m_handle_epoch & 0xFFFF) << 32 | (m_run.m_next_handle++ & 0xFFFFFFFF);
     bytes::writer bw;

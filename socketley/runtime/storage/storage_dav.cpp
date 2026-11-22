@@ -756,8 +756,61 @@ void storage_run::dav_put(const std::shared_ptr<conn>& c, std::string bucket, st
     dav_put_now(c, std::move(bucket), std::move(key));
 }
 
+void storage_run::dav_drive_gate(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key,
+                                 bool remove, std::function<void(const std::shared_ptr<conn>&)> then)
+{
+    if (!m_fs_backing || key.empty() || key.back() == '/')
+    {
+        then(c);
+        return;
+    }
+    const phase was = c->ph;
+    c->ph = phase::hook_wait;
+    fs::share sh;
+    sh.name = bucket;
+    sh.bucket = bucket;
+    fs::who w;
+    w.protocol = "webdav";
+    fs::open_ask ask;
+    ask.uses = remove ? fs::use_delete : fs::use_write;
+    ask.shares = fs::use_all;
+    ask.overwrite = !remove;
+    std::weak_ptr<conn> weak = c;
+    m_fs_backing->open(w, sh, key, ask, [this, weak, was, then = std::move(then)](fs::fs_err e,
+                                                                                std::shared_ptr<fs::handle> h,
+                                                                                fs::open_got)
+    {
+        // The open is let go at once: it was asked only for what the table says and for the breaks it makes.
+        if (h)
+            h->closing([](bool, bool) {});
+        h.reset();
+        auto cc = weak.lock();
+        if (!cc || cc->dead || cc->ph != phase::hook_wait)
+            return;
+        cc->ph = was;
+        if (e == fs::fs_err::sharing || e == fs::fs_err::delete_pending)
+        {
+            // The body is not read, so the connection cannot be reused.
+            cc->req.keep_alive = false;
+            app_reply(cc, 423, "A network drive's client has the file open and does not share it.\n");
+            return;
+        }
+        then(cc);
+    });
+}
+
 void storage_run::dav_put_now(const std::shared_ptr<conn>& c, std::string bucket, std::string key)
 {
+    if (m_fs_backing && c->drive_gated != c->req.request_id)
+    {
+        c->drive_gated = c->req.request_id;
+        dav_drive_gate(c, bucket, key, false, [this, bucket, key](const std::shared_ptr<conn>& cc)
+        {
+            dav_put_now(cc, bucket, key);
+        });
+        return;
+    }
+    c->drive_gated.clear();
     // WebDAV clients count an upload as 201 Created and read an S3 200 as neither that nor 204.
     c->on_answer = [this](const std::shared_ptr<conn>& cc, response& resp)
     {
@@ -1050,6 +1103,13 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
         {
             if (!dav_may_change(cc, b, k, false, true))
                 return;
+            if (m_fs_backing && cc->drive_gated != cc->req.request_id)
+            {
+                cc->drive_gated = cc->req.request_id;
+                dav_drive_gate(cc, b, k, true, [this](const std::shared_ptr<conn>& c2) { dav_body(c2); });
+                return;
+            }
+            cc->drive_gated.clear();
             cc->on_answer = [this, b, k](const std::shared_ptr<conn>& c2, response& resp)
             {
                 if (resp.status != 204)

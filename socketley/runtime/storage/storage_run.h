@@ -575,6 +575,8 @@ struct conn
     // nothing allows is let in, one a policy denies is not (share_P76 6.3.10); only on the share's bucket, under its
     // folder, so a request through one share reaches nothing else by its rights.
     uint8_t     share_grants{0};
+    // The request whose WebDAV change has been through the drives' open table (dav_drive_gate) and goes on.
+    std::string drive_gated;
     std::string share_bucket, share_prefix;
     // The share a WebDAV request's path named, whose folder it is in and whose names its answers give.
     std::shared_ptr<const dav_view> dav_share;
@@ -1092,6 +1094,11 @@ public:
     // A file's PUT through the drive, once its locks let it, and then down the S3 path as it arrives.
     void dav_put(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
     void dav_put_now(const std::shared_ptr<conn>& c, std::string bucket, std::string key);
+    // A WebDAV change of a file asked of the drives' open table first (fs_handles), as an open that writes (or
+    // removes) and lets others do anything: refused (423) where an SMB client's share mode denies it, and every SMB
+    // lease that caches the file broken before it lands. `then` goes on with the request.
+    void dav_drive_gate(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key, bool remove,
+                        std::function<void(const std::shared_ptr<conn>&)> then);
     // The drive's locks, in storage_dav_locks.cpp. Whether the request may change `path` (with `tree`, all under a
     // folder; with `binding`, its name in its folder) by its If header and the locks; false after answering it. The If
     // header is judged where `path` is the request's own (RFC 4918 10.4.1); a Destination only gives its tokens.
