@@ -2378,6 +2378,56 @@ void stream_run::tell_lag(const std::string& group, const std::string& topic, in
 #endif
 }
 
+int32_t stream_run::ask_on_produce(const std::string& topic, const char* batch, const seglog::batch_view& b,
+                                   std::string_view records, std::string& why)
+{
+#ifndef SOCKETLEY_NO_LUA
+    lua_context* lua = m_owner.lua();
+    if (!lua || !lua->has_on_produce())
+        return -2;
+    sol::state& S = lua->state();
+    sol::table list = S.create_table(b.record_count, 0);
+    int i = 0;
+    seglog::for_each_record(batch, b, [&](const seglog::record_view& rec) {
+        sol::table t = S.create_table(0, 5);
+        if (!rec.key_null)
+            t["key"] = std::string(rec.key);
+        if (!rec.value_null)
+            t["value"] = std::string(rec.value);
+        t["timestamp"] = rec.timestamp;
+        sol::table hs = S.create_table(0, static_cast<int>(rec.headers.size()));
+        for (const auto& h : rec.headers)
+            hs[std::string(h.key)] = std::string(h.value);
+        t["headers"] = hs;
+        list[++i] = t;
+    }, records);
+    auto r = lua->raw_on_produce()(topic, list);
+    if (!r.valid())
+    {
+        sol::error e = r;
+        why = std::string("on_produce failed: ") + e.what();
+        return -1;
+    }
+    if (r.get_type() == sol::type::boolean)
+        return r.get<bool>() ? -2 : -1;
+    if (r.get_type() == sol::type::table)
+    {
+        sol::table bad = r;
+        int32_t first = INT32_MAX;
+        for (const auto& kv : bad)
+            if (kv.second.get_type() == sol::type::number)
+                first = std::min(first, static_cast<int32_t>(kv.second.as<double>()) - 1);
+        if (r.return_count() > 1 && r.get_type(1) == sol::type::string)
+            why = r.get<std::string>(1);
+        return first == INT32_MAX ? -2 : std::max(0, first);
+    }
+    return -2;
+#else
+    (void)topic; (void)batch; (void)b; (void)records; (void)why;
+    return -2;
+#endif
+}
+
 void stream_run::tell_partition(std::string_view event, const std::string& topic, int32_t part)
 {
     std::string f = "\"event\":";

@@ -622,6 +622,10 @@ private:
     // The script's on_lag(group, topic, partition, lag, lag_ms) and on_partition(event, topic, partition).
     void tell_lag(const std::string& group, const std::string& topic, int32_t part, int64_t lag, int64_t lag_ms);
     void tell_partition(std::string_view event, const std::string& topic, int32_t part);
+    // A validate=lua topic's batch given to the script's on_produce(topic, records): -2 when it takes them all, -1
+    // when it refuses the batch, or the index of the first record it refuses; `why` its reason when it gave one.
+    int32_t ask_on_produce(const std::string& topic, const char* batch, const seglog::batch_view& b,
+                           std::string_view records, std::string& why);
     // Requests by API key, errors answered by API and code, and bytes in and out by topic: the labelled families of
     // the metrics catalog (S11), each written as a prefixed key of the stats text.
     std::array<uint64_t, 128> m_api_requests{};

@@ -1039,6 +1039,22 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     pr.error_message = "a compacted topic takes only records with a key";
                     break;
                 }
+                // A validate=lua topic's records go by the stream script's on_produce first (Kafka has nothing like it;
+                // the records are opened for it, so it is a topic's choice).
+                if (auto vit = tm->configs.find("validate"); vit != tm->configs.end() && vit->second == "lua")
+                {
+                    std::string why_lua;
+                    if (const int32_t refused = ask_on_produce(tm->name, data + at, b, records, why_lua); refused != -2)
+                    {
+                        e = err::invalid_record;
+                        op->keep.push_back(std::make_shared<std::string>(
+                            why_lua.empty() ? std::string("the stream's on_produce refused the batch") : why_lua));
+                        pr.error_message = *op->keep.back();
+                        if (refused >= 0)
+                            pr.record_errors.push_back({refused, {}, true});
+                        break;
+                    }
+                }
                 if (bad_ts_index >= 0)
                 {
                     e = err::invalid_timestamp;

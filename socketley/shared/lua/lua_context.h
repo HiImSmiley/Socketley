@@ -295,6 +295,7 @@ public:
         CB_ON_GROUP              = 1ull << 39,
         CB_ON_LAG                = 1ull << 40,
         CB_ON_PARTITION          = 1ull << 41,
+        CB_ON_PRODUCE            = 1ull << 42,
     };
 
     // Check if context has valid callbacks (bitmask lookup)
@@ -344,6 +345,7 @@ public:
     bool has_on_group()              const { return m_callback_mask & CB_ON_GROUP; }
     bool has_on_lag()                const { return m_callback_mask & CB_ON_LAG; }
     bool has_on_partition()          const { return m_callback_mask & CB_ON_PARTITION; }
+    bool has_on_produce()            const { return m_callback_mask & CB_ON_PRODUCE; }
     bool has_on_subscribe()          const { return m_callback_mask & CB_ON_SUBSCRIBE; }
     bool has_on_rcpt()               const { return m_callback_mask & CB_ON_RCPT; }
     // Whether the script declared a non-empty `filters` chain, a mask bit
@@ -420,6 +422,7 @@ public:
     sol::protected_function& raw_on_group()     { return m_on_group; }
     sol::protected_function& raw_on_lag()       { return m_on_lag; }
     sol::protected_function& raw_on_partition() { return m_on_partition; }
+    sol::protected_function& raw_on_produce()   { return m_on_produce; }
     sol::protected_function& raw_on_subscribe() { return m_on_subscribe; }
     sol::protected_function& raw_on_rcpt()      { return m_on_rcpt; }
     sol::protected_function& raw_on_connect()   { return m_on_connect; }
@@ -544,6 +547,7 @@ private:
     sol::protected_function m_on_group;
     sol::protected_function m_on_lag;
     sol::protected_function m_on_partition;
+    sol::protected_function m_on_produce;
     sol::protected_function m_on_subscribe;
     sol::protected_function m_on_rcpt;
     sol::protected_function m_on_websocket;
@@ -726,6 +730,7 @@ public:
     bool has_on_group()          const { return false; }
     bool has_on_lag()            const { return false; }
     bool has_on_partition()      const { return false; }
+    bool has_on_produce()        const { return false; }
     bool has_on_subscribe()      const { return false; }
     bool has_on_rcpt()           const { return false; }
     bool has_on_websocket()      const { return false; }

@@ -42,6 +42,8 @@ const std::vector<config_key>& topic_config_keys()
         // How far behind, in milliseconds of record time, a group may fall on this topic before its script's on_lag
         // and the --notify-targets hear of it; 0 for never.
         {"lag.alert.ms", "0", config_key::number},
+        // lua: each produced batch's records are given to the stream script's on_produce(topic, records) first.
+        {"validate", "", config_key::text},
     };
     return keys;
 }
@@ -261,6 +263,8 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
             if (std::string_view(k.name) == "compression.type" && value != "producer" && value != "uncompressed" &&
                 value != "gzip" && value != "snappy" && value != "lz4" && value != "zstd")
                 return "compression.type is producer, uncompressed, gzip, snappy, lz4 or zstd";
+            if (std::string_view(k.name) == "validate" && !value.empty() && value != "lua")
+                return "validate is lua, or empty";
             if (std::string_view(k.name) == "inbox" && !value.empty() && value != "standard" && value != "hmac")
                 return "inbox is standard (Standard Webhooks) or hmac";
             if (std::string_view(k.name) == "source" && !value.empty() && !value.starts_with("http://") &&
