@@ -28,6 +28,7 @@
 #include "../../shared/persist/watched_file.h"
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/search/index.h"
+#include "../../shared/search/index_journal.h"
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
 #include "search_lua.h"
@@ -67,6 +68,9 @@ struct api_index
     std::shared_ptr<const view> view_of_key(std::string_view key) const;
     uint64_t documents() const;
     size_t memory() const;
+    // With one shard: the batches not yet in a segment file, each answered once its record is synced (8.3.3).
+    std::unique_ptr<index_journal> journal;
+    int64_t last_write_ns{0};
     // The settings as Meilisearch renders them, and as the library reads them.
     std::string settings_json;
     // The experimental foreignKeys setting, kept as given.
@@ -222,6 +226,11 @@ private:
     bool open_parts(api_index& a, std::optional<std::string> pk, bool create, std::string& why);
     // The settings every partition takes, from what the first open one keeps.
     void take_settings(api_index& a);
+    // The index's journal opened and what it holds replayed into RAM segments (one shard, one partition only).
+    bool attach_journal(api_index& a, std::string& why);
+    // The index's RAM segments written as one segment file once past the bounds (or `now`), the journal moved on;
+    // `then` after, on the loop.
+    void flush_index(const std::string& uid, bool now, std::function<void()> then);
     uint32_t m_shard{0}, m_nshards{1};
 
     // ---- shards (search_parts.cpp) ----

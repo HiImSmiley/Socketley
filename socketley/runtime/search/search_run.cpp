@@ -101,6 +101,96 @@ bool search_run::open_parts(api_index& a, std::optional<std::string> pk, bool cr
     return true;
 }
 
+void search_run::flush_index(const std::string& uid, bool now, std::function<void()> then)
+{
+    api_index* ix = find_index(uid);
+    if (!ix || !ix->journal || ix->parts.empty() || !ix->parts[0])
+    {
+        then();
+        return;
+    }
+    index* lib = ix->parts[0].get();
+    // Flushed past 100,000 documents or 64 MiB in RAM segments (8.3.3), or when asked.
+    if (!now && lib->ram_docs() < 100000 && lib->ram_bytes() < (64u << 20))
+    {
+        then();
+        return;
+    }
+    std::string why;
+    if (!ix->journal->rotate(why))
+    {
+        LOG_WARN(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + why).c_str());
+        then();
+        return;
+    }
+    const uint64_t gen = ix->journal->generation();
+    auto out = std::make_shared<std::optional<built_batch>>();
+    m_lane.submit(0, [lib, out, gen] { *out = lib->flush(gen); }, [this, uid, lib, out, gen, then]() {
+        api_index* still = find_index(uid);
+        if (still && !still->parts.empty() && still->parts[0].get() == lib && still->journal)
+        {
+            if (*out && (*out)->ok)
+                lib->publish_flush(**out);
+            else if (*out)
+                LOG_WARN(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + (*out)->error).c_str());
+            // The generations before this one are in a segment file now, or held nothing a segment lacks.
+            if (!*out || (*out)->ok)
+                still->journal->drop_before(gen);
+            lib->collect();
+        }
+        then();
+    });
+}
+
+bool search_run::attach_journal(api_index& a, std::string& why)
+{
+    if (m_nshards > 1 || a.partitions != 1 || a.parts.empty() || !a.parts[0] || !a.writes[0])
+        return true;
+    index* lib = a.parts[0].get();
+    a.journal = std::make_unique<index_journal>();
+    bool bad = false;
+    const bool opened = a.journal->open(index_dir(a.uid), lib->journal_from(), &m_io, &m_loop, [&](journal_batch& b) {
+        // Each batch made again as it was first made, a filter read from its text into the parts it was then.
+        std::vector<write_op> ops;
+        for (write_op& op : b.ops)
+        {
+            if (op.k != write_op::kind::remove_filter)
+            {
+                ops.push_back(std::move(op));
+                continue;
+            }
+            if (op.filter_text.empty())
+                continue;
+            jvalue f;
+            json::json_reader(op.filter_text, json::json_policy{32, false, false, true}).document(f);
+            std::vector<filter_node> fs;
+            api_error err;
+            if (read_filter(f, fs, err, "invalid_document_filter"))
+                for (auto& node : fs)
+                {
+                    write_op each;
+                    each.k = write_op::kind::remove_filter;
+                    each.filter = std::move(node);
+                    ops.push_back(std::move(each));
+                }
+        }
+        b.ops = std::move(ops);
+        staged_batch staged = lib->stage(b.ops, b.pk);
+        if (b.force_pk && b.pk)
+            staged.primary_key = b.pk;
+        if (!staged.error.empty())
+            return;
+        built_batch built = lib->build(staged, true);
+        if (!built.ok)
+            bad = true;
+        else
+            lib->publish(staged, built);
+    }, why);
+    if (opened && bad)
+        why = "a batch of the journal could not be made again";
+    return opened && !bad;
+}
+
 void search_run::take_settings(api_index& a)
 {
     jvalue s = default_settings();
@@ -324,6 +414,11 @@ bool search_run::start(std::string& why)
                     continue;
                 }
                 take_settings(*a);
+                if (!attach_journal(*a, err))
+                {
+                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + err).c_str());
+                    continue;
+                }
                 m_indexes[uid] = std::move(a);
             }
     }
@@ -452,6 +547,19 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
             for (auto& p : ix->parts)
                 if (p)
                     p->collect();
+        // An index written to nothing for 30 s has its RAM segments written out, one index a tick.
+        if (!m_busy)
+            for (auto& [uid, ix] : m_indexes)
+                if (ix->journal && ix->parts[0] && ix->parts[0]->ram_docs() > 0 &&
+                    now_ns() - ix->last_write_ns > 30'000'000'000LL)
+                {
+                    m_busy = true;
+                    flush_index(uid, true, [this] {
+                        m_busy = false;
+                        schedule();
+                    });
+                    break;
+                }
         // Each index's bytes on disk, walked here once a tick rather than at each look at the stats.
         m_fig.disk.clear();
         for (const auto& [uid, ix] : m_indexes)

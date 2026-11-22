@@ -14,6 +14,7 @@
 #include "search_json.h"
 #include "../../shared/loop/blocking_write.h"
 #include "../../shared/persist/replaced_file.h"
+#include "../../shared/util/logging.h"
 
 namespace socketley::search
 {
@@ -29,7 +30,7 @@ api_index* search_run::make_index(const std::string& uid, std::optional<std::str
     a->partitions = m_nshards;
     if (const schema_line* d = declared(uid); d && d->partitions)
         a->partitions = d->partitions;
-    if (!open_parts(*a, pk, true, why) || !a->current())
+    if (!open_parts(*a, pk, true, why) || !a->current() || !attach_journal(*a, why))
     {
         if (why.empty())
             why = "the index `" + uid + "` could not be made";
@@ -494,6 +495,9 @@ void search_run::run_batch(std::vector<task*> batch)
                             s = parsed;
                         write_json(entry->settings_json, s);
                         entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                        // The journal moved with the directory; what it holds is made again here.
+                        if (!attach_journal(*entry, why))
+                            LOG_WARN(("search: index " + n + ": " + why).c_str());
                         m_indexes[n] = std::move(entry);
                     }
                 }
@@ -751,6 +755,99 @@ void search_run::run_batch(std::vector<task*> batch)
                         settings_text, std::move(filter_text), fail_all, done_all);
         return;
     }
+    // With one shard, documents are answered once their journal record is synced, held in a RAM segment until a
+    // flush writes the segment file (8.3.3).
+    if (ix->journal && (head.type == "documentAdditionOrUpdate" || head.type == "documentDeletion"))
+    {
+        journal_batch jb;
+        jb.pk = pk_hint;
+        jb.ops = ops;
+        bool first_filter = true;
+        for (write_op& op : jb.ops)
+            if (op.k == write_op::kind::remove_filter)
+            {
+                op.filter_text = first_filter ? filter_text : std::string();
+                first_filter = false;
+            }
+        std::string why;
+        if (!ix->journal->append(jb, why))
+        {
+            fail_all(batch, api_fail("io_error", why));
+            return;
+        }
+        auto staged = std::make_shared<staged_batch>(ix->parts[0]->stage(ops, pk_hint, settings, settings_text));
+        if (!staged->error.empty())
+        {
+            if (batch.size() > 1)
+            {
+                // One task's fault fails only that task: the batch is tried again a task at a time.
+                for (size_t i = 1; i < batch.size(); ++i)
+                {
+                    batch[i]->status = "enqueued";
+                    batch[i]->batch.reset();
+                    batch[i]->started_ns = 0;
+                }
+                batch.resize(1);
+                m_batches[*head.batch].tasks.resize(1);
+                run_batch(std::move(batch));
+                return;
+            }
+            fail_all(batch, api_fail(staged->error_code, staged->error));
+            return;
+        }
+        index* lib = ix->parts[0].get();
+        auto built = std::make_shared<built_batch>();
+        auto b = std::make_shared<std::vector<task*>>(batch);
+        m_lane.submit(0, [lib, staged, built] { *built = lib->build(*staged, true); },
+                      [this, b, staged, built, uid, lib, done_all, fail_all]() mutable {
+            api_index* ix = find_index(uid);
+            if (!ix || ix->parts.empty() || ix->parts[0].get() != lib || !ix->journal)
+            {
+                fail_all(*b, api_fail("index_not_found", "Index `" + uid + "` not found."));
+                return;
+            }
+            if (!built->ok)
+            {
+                fail_all(*b, api_fail("io_error", built->error));
+                return;
+            }
+            // Seen by searches once durable, so nothing a crash would lose is ever found.
+            ix->journal->when_durable([this, b, staged, built, uid, lib, done_all, fail_all](bool ok) mutable {
+                api_index* ix = find_index(uid);
+                if (!ix || ix->parts.empty() || ix->parts[0].get() != lib)
+                {
+                    fail_all(*b, api_fail("index_not_found", "Index `" + uid + "` not found."));
+                    return;
+                }
+                if (!ok)
+                {
+                    fail_all(*b, api_fail("io_error", "the index's journal could not be synced"));
+                    return;
+                }
+                lib->publish(*staged, *built);
+                ix->last_write_ns = now_ns();
+                for (task* t : *b)
+                {
+                    std::string d = t->details;
+                    if (t->type == "documentAdditionOrUpdate")
+                    {
+                        const std::string slot = "\"indexedDocuments\":null";
+                        if (const size_t at = d.find(slot); at != std::string::npos)
+                            d.replace(at, slot.size(), "\"indexedDocuments\":" + std::to_string(t->received));
+                    }
+                    else if (t->type == "documentDeletion")
+                    {
+                        const std::string slot = "\"deletedDocuments\":null";
+                        if (const size_t at = d.find(slot); at != std::string::npos)
+                            d.replace(at, slot.size(), "\"deletedDocuments\":" + std::to_string(staged->deleted));
+                    }
+                    finish(*t, d, {});
+                }
+                flush_index(uid, false, [b, done_all]() mutable { done_all(*b); });
+            });
+        });
+        return;
+    }
     // Staged on the loop, built on the lane, published here.
     auto staged = std::make_shared<staged_batch>(ix->parts[0]->stage(ops, pk_hint, settings, settings_text));
     // An index with no document takes a new primary key; one with documents was refused above.
@@ -846,6 +943,8 @@ void search_run::run_batch(std::vector<task*> batch)
                         s = parsed;
                     write_json(entry->settings_json, s);
                     entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                    if (!attach_journal(*entry, why))
+                        LOG_WARN(("search: index " + rename_to + ": " + why).c_str());
                     m_indexes[rename_to] = std::move(entry);
                 }
                 done_all(*b);
