@@ -347,6 +347,20 @@ void apply_search_config(search_instance& se, const runtime_config& cfg, bool by
         se.set_max_packet(cfg.search_max_packet);
     if (asked("query_timeout", cfg.search_query_timeout_ms != 5000))
         se.set_query_timeout_ms(cfg.search_query_timeout_ms);
+    if (asked("apis", cfg.search_apis != "meilisearch"))
+        se.set_apis(cfg.search_apis.empty() ? std::string("meilisearch") : cfg.search_apis);
+    if (asked("cache", cfg.search_cache != (256ull << 20)))
+        se.set_cache_bytes(cfg.search_cache);
+    if (asked("max_bytes", cfg.search_max_bytes > 0))
+        se.set_max_bytes(cfg.search_max_bytes);
+    if (asked("notify_targets", !cfg.search_notify_targets.empty()))
+        se.set_notify_targets(cfg.search_notify_targets);
+    if (asked("schema", !cfg.search_schema.empty()))
+        se.set_schema_path(cfg.search_schema);
+    if (asked("idp", !cfg.idp.empty()))
+        se.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        se.set_idp_audience(cfg.idp_audience);
 }
 
 void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_presence)

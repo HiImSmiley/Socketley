@@ -5,6 +5,7 @@
 #include "../../shared/lua/search_call.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/search/doc_store.h"
 
 search_instance::search_instance(std::string_view name) : runtime_instance(runtime_search, name) {}
 
@@ -24,6 +25,14 @@ std::string search_instance::config_refusal() const
                "--anonymous for a port only this machine reaches\n";
     if (m_anonymous && !m_keys.empty())
         return "search: --anonymous lets anyone ask, so it does not go with --keys\n";
+    if (m_anonymous && !m_idp.empty())
+        return "search: --anonymous lets anyone ask, so it does not go with --idp\n";
+    if (m_apis.find("meilisearch") == std::string::npos)
+        return "search: --apis must name meilisearch; elasticsearch and typesense are not answered yet\n";
+    if (!m_notify_targets.empty() && m_notify_targets.front() != '/')
+        return "search: --notify-targets requires the absolute path of a file with one target a line: name url\n";
+    if (!m_schema.empty() && m_schema.front() != '/')
+        return "search: --schema requires the absolute path of a file with one index a line: name access field...\n";
     if (!m_dir.empty() && m_dir.front() != '/')
         return "search: --dir requires the absolute path of the directory the indexes are kept in\n";
     if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(m_fsync, m))
@@ -73,6 +82,12 @@ bool search_instance::runs_drained()
 
 void search_instance::on_loop_turn()
 {
+    // --cache, applied when it changes, so an edit takes effect without a restart.
+    if (m_cache_applied != m_cache_bytes)
+    {
+        socketley::search::set_doc_cache_bytes(m_cache_bytes);
+        m_cache_applied = m_cache_bytes;
+    }
     m_graveyard.reap();
     if (m_run)
         m_run->on_loop_turn();

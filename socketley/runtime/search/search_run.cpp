@@ -66,7 +66,9 @@ bool search_run::start(std::string& why)
 {
     m_dir = m_owner.data_dir();
     make_dirs(m_dir + "/indexes");
-    m_origins = socketley::http::cors::origins::parse(m_owner.get_origins().empty() ? "*" : m_owner.get_origins());
+    m_origins_text = std::string(m_owner.get_origins());
+    m_origins = socketley::http::cors::origins::parse(m_origins_text.empty() ? "*" : m_origins_text);
+    m_origins_read = true;
     if (!m_owner.get_keys_path().empty() && !reload_keys(why))
         return false;
     // The indexes as the last run left them.
@@ -202,6 +204,13 @@ bool search_run::drained() const
 
 void search_run::on_loop_turn()
 {
+    // --origins, read again when an edit changed it.
+    if (m_origins_text != m_owner.get_origins() || !m_origins_read)
+    {
+        m_origins_text = std::string(m_owner.get_origins());
+        m_origins = socketley::http::cors::origins::parse(m_origins_text.empty() ? "*" : m_origins_text);
+        m_origins_read = true;
+    }
     m_http.on_loop_turn();
 }
 
@@ -598,7 +607,7 @@ std::optional<api_error> search_run::may_index(const who& w, const std::string& 
 
 // ---- HTTP ----
 
-void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, bool cors)
+void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, std::string_view origin)
 {
     if (r.status >= 400)
         ++m_owner.m_stat_refused;
@@ -608,8 +617,9 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
         o += "Content-Type: application/json\r\n";
     o += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
     o += "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n";
-    if (cors)
-        o += "Access-Control-Allow-Origin: *\r\n";
+    if (!origin.empty())
+        if (const auto a = socketley::http::cors::decide(m_origins, origin, false); a.allowed)
+            o += a.headers;
     o += r.extra;
     if (!c->keep_alive)
         o += "Connection: close\r\n";
@@ -640,6 +650,8 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 acrm = true;
             else if (header_name_equals(f, "access-control-request-headers", 30))
                 r.acrh.assign(value);
+            else if (header_name_equals(f, "x-forwarded-for", 15))
+                r.forwarded_for.assign(value);
         });
         if (got == 0)
             break;
@@ -653,7 +665,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                                     "The provided payload reached the size limit. The maximum accepted payload size is " +
                                         std::to_string(m_owner.get_max_packet() / 1000000) + " MB.")
                                .json();
-            answer(c, bad, true);
+            answer(c, bad, {});
             break;
         }
         r.method = std::string(v.method);
@@ -663,6 +675,15 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         r.include_metadata = meta;
         c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
+        // A page of an origin --origins does not name is refused, its preflight as well.
+        if (!r.origin.empty() && !socketley::http::cors::decide(m_origins, r.origin, false).allowed)
+        {
+            response no;
+            no.status = 403;
+            no.body = api_fail("invalid_request", "The origin `" + r.origin + "` may not call this server.").json();
+            answer(c, no, r.origin);
+            continue;
+        }
         // A browser's preflight is answered before any key is asked for.
         if (r.method == "OPTIONS" && acrm)
         {
@@ -671,7 +692,20 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                       "Access-Control-Max-Age: 86400\r\n";
             if (!r.acrh.empty())
                 p.extra += "Access-Control-Allow-Headers: " + r.acrh + "\r\n";
-            answer(c, p, true);
+            answer(c, p, r.origin);
+            continue;
+        }
+        // A wrong key is a guess at one of --keys, so a client that guessed too often waits before it shows another.
+        const std::string from = m_owner.get_keys_path().empty() || r.authorization.empty()
+                                     ? std::string()
+                                     : socketley::http::key_bar::client(c->peer, r.forwarded_for);
+        if (const int64_t left = m_wrong_keys.barred_for(from))
+        {
+            response wait;
+            wait.status = 429;
+            wait.body = api_fail("too_many_requests", "Too many wrong API keys from this address.").json();
+            wait.extra = "Retry-After: " + std::to_string(left) + "\r\n";
+            answer(c, wait, r.origin);
             continue;
         }
         size_t at = 0;
@@ -685,7 +719,9 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             at = end == std::string::npos ? r.path.size() : end;
         }
         const response out = route(r);
-        answer(c, out, !r.origin.empty());
+        if (out.status == 403 && out.body.find("\"invalid_api_key\"") != std::string::npos)
+            m_wrong_keys.missed(from);
+        answer(c, out, r.origin);
     }
 }
 

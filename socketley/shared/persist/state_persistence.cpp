@@ -1024,6 +1024,13 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.search_fsync = std::string(se->get_fsync());
             cfg.search_max_packet = se->get_max_packet();
             cfg.search_query_timeout_ms = se->get_query_timeout_ms();
+            cfg.search_apis = std::string(se->get_apis());
+            cfg.search_cache = se->get_cache_bytes();
+            cfg.search_max_bytes = se->get_max_bytes();
+            cfg.search_notify_targets = std::string(se->get_notify_targets());
+            cfg.search_schema = std::string(se->get_schema_path());
+            cfg.idp = std::string(se->get_idp());
+            cfg.idp_audience = std::string(se->get_idp_audience());
             break;
         }
         case runtime_mesh:
@@ -1691,6 +1698,19 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             append_str_field("fsync", cfg.search_fsync);
             append_int_field("max_packet", cfg.search_max_packet);
             append_int_field("query_timeout", cfg.search_query_timeout_ms / 1000);
+            if (cfg.search_apis != "meilisearch")
+                append_str_field("apis", cfg.search_apis);
+            append_int_field("cache", cfg.search_cache);
+            if (cfg.search_max_bytes > 0)
+                append_int_field("max_bytes", cfg.search_max_bytes);
+            if (!cfg.search_notify_targets.empty())
+                append_str_field("notify_targets", cfg.search_notify_targets);
+            if (!cfg.search_schema.empty())
+                append_str_field("schema", cfg.search_schema);
+            if (!cfg.idp.empty())
+                append_str_field("idp", cfg.idp);
+            if (!cfg.idp_audience.empty())
+                append_str_field("idp_audience", cfg.idp_audience);
             break;
         case runtime_mesh:
             append_str_field("mode", cfg.mesh_mode ? "node" : "control");
@@ -2225,6 +2245,15 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
                 cfg.search_fsync = "always";
             cfg.search_max_packet = json_get_size(d, "max_packet", 100ull * 1024 * 1024);
             cfg.search_query_timeout_ms = json_get_uint32(d, "query_timeout", 5) * 1000;
+            cfg.search_apis = json_get_string(d, "apis");
+            if (cfg.search_apis.empty())
+                cfg.search_apis = "meilisearch";
+            cfg.search_cache = json_get_size(d, "cache", 256ull << 20);
+            cfg.search_max_bytes = json_get_size(d, "max_bytes", 0);
+            cfg.search_notify_targets = json_get_string(d, "notify_targets");
+            cfg.search_schema = json_get_string(d, "schema");
+            cfg.idp = json_get_string(d, "idp");
+            cfg.idp_audience = json_get_string(d, "idp_audience");
             break;
         case runtime_mesh:
             cfg.mesh_mode = json_get_word(d, "mode", {"control", "node"}) == "node" ? 1 : 0;

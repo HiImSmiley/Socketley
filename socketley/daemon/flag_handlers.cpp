@@ -2532,8 +2532,73 @@ int parse_mcp_flags(mcp_instance* mc, const parsed_args& pa, size_t& i, std::str
 int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    // An idp's tokens as tenant tokens, read by the helper db and stream read them with.
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { se->set_idp(v); }, [&](std::string_view v) { se->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
     switch (pa.hashes[i])
     {
+        // The APIs the port answers in, each request's told apart by its path (plan 7.5).
+        case fnv1a("--apis"):
+        {
+            bool ok = !next.empty();
+            for (size_t at = 0; ok && at <= next.size();)
+            {
+                const size_t comma = std::min(next.find(',', at), next.size());
+                const std::string_view w = next.substr(at, comma - at);
+                ok = w == "meilisearch" || w == "elasticsearch" || w == "typesense";
+                at = comma + 1;
+            }
+            if (!ok)
+            {
+                flag_out() << "--apis requires a list of meilisearch, elasticsearch and typesense\n";
+                return 1;
+            }
+            se->set_apis(pa.args[++i]);
+            return 0;
+        }
+        // The documents opened from disk kept in memory, as db's --cache is what it last read.
+        case fnv1a("--cache"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(next, bytes) || bytes < (1u << 20) || bytes > (1ull << 40))
+            {
+                flag_out() << "--cache requires a size from 1M to 1T, such as 256M\n";
+                return 1;
+            }
+            ++i;
+            se->set_cache_bytes(bytes);
+            return 0;
+        }
+        case fnv1a("--max-bytes"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(next, bytes) || bytes < (1u << 20))
+            {
+                flag_out() << "--max-bytes requires a size of 1M or more, such as 10G\n";
+                return 1;
+            }
+            ++i;
+            se->set_max_bytes(bytes);
+            return 0;
+        }
+        case fnv1a("--notify-targets"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--notify-targets requires the absolute path of a file with one target a line: name url\n";
+                return 1;
+            }
+            se->set_notify_targets(pa.args[++i]);
+            return 0;
+        case fnv1a("--schema"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--schema requires the absolute path of a file with one index a line: name access field...\n";
+                return 1;
+            }
+            se->set_schema_path(pa.args[++i]);
+            return 0;
         // The keys that may ask, `name secret [admin]` a line, an admin key Meilisearch's master key.
         case fnv1a("--keys"):
             if (next.empty() || next.front() != '/')

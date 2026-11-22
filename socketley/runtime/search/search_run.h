@@ -101,7 +101,7 @@ private:
     // ---- HTTP ----
     struct request
     {
-        std::string method, path, query, body, content_type, authorization, origin;
+        std::string method, path, query, body, content_type, authorization, origin, forwarded_for;
         std::vector<std::string> parts;   // the path split at '/'
         bool include_metadata{false};
         std::string acrh;                 // Access-Control-Request-Headers
@@ -117,7 +117,8 @@ private:
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
-    void answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, bool cors);
+    // The answer, with the CORS lines --origins gives a browser's `origin` (none where it is empty).
+    void answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, std::string_view origin);
     response route(request& r);
 
     // ---- who asks ----
@@ -211,6 +212,8 @@ private:
     int64_t m_keys_mtime{-1}, m_keys_checked{-1};
     socketley::http::key_bar m_wrong_keys;
     socketley::http::cors::origins m_origins;
+    std::string m_origins_text;
+    bool m_origins_read{false};
     std::map<std::string, bool> m_features;
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;

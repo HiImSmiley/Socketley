@@ -52,6 +52,26 @@ public:
     // The longest a search may take (--query-timeout), in milliseconds; searchCutoffMs stays below it.
     void set_query_timeout_ms(uint32_t ms) { m_query_timeout_ms = ms; }
     uint32_t get_query_timeout_ms() const { return m_query_timeout_ms; }
+    // The search APIs the port speaks (--apis), comma-separated: meilisearch, elasticsearch, typesense.
+    void set_apis(std::string_view list) { m_apis = std::string(list); }
+    std::string_view get_apis() const { return m_apis; }
+    // The documents opened from disk a worker keeps in memory (--cache), in bytes.
+    void set_cache_bytes(uint64_t n) { m_cache_bytes = n; }
+    uint64_t get_cache_bytes() const { return m_cache_bytes; }
+    // The most every index may take on the disk together (--max-bytes); 0 for no bound.
+    void set_max_bytes(uint64_t n) { m_max_bytes = n; }
+    uint64_t get_max_bytes() const { return m_max_bytes; }
+    // Who is told of each task that ends, and of the bound reached (--notify-targets).
+    void set_notify_targets(std::string_view p) { m_notify_targets = std::string(p); }
+    std::string_view get_notify_targets() const { return m_notify_targets; }
+    // The idp runtime whose tokens act as tenant tokens (--idp), and the clients whose tokens it takes (--idp-audience).
+    void set_idp(std::string_view n) { m_idp = std::string(n); }
+    std::string_view get_idp() const { return m_idp; }
+    void set_idp_audience(std::string_view a) { m_idp_audience = std::string(a); }
+    std::string_view get_idp_audience() const { return m_idp_audience; }
+    // The indexes declared in a file (--schema), one a line; read again when it changes.
+    void set_schema_path(std::string_view p) { m_schema = std::string(p); }
+    std::string_view get_schema_path() const { return m_schema; }
 
     socketley::search::search_run* run() const { return m_run.get(); }
 
@@ -81,6 +101,12 @@ private:
     std::string m_fsync{"always"};
     uint64_t m_max_packet{100ull * 1024 * 1024};
     uint32_t m_query_timeout_ms{5000};
+    std::string m_apis{"meilisearch"};
+    uint64_t m_cache_bytes{256ull << 20}, m_cache_applied{0};
+    uint64_t m_max_bytes{0};
+    std::string m_notify_targets;
+    std::string m_idp, m_idp_audience;
+    std::string m_schema;
 
     std::unique_ptr<socketley::search::search_run> m_run;
     socketley::retired_runs<socketley::search::search_run> m_graveyard;
