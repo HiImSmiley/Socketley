@@ -96,6 +96,10 @@ public:
     bool get_no_cluster() const { return m_no_cluster; }
 
     std::string data_dir() const;
+    // For a fuzzer or a unit test that drives the run through stream_run::serve_local(): no port is listened on.
+    void set_serve_without_ports(bool on) { m_no_ports = on; }
+    bool serves_without_ports() const { return m_no_ports; }
+    socketley::stream::stream_run* run() { return m_run ? m_run.get() : nullptr; }
 
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
@@ -136,6 +140,7 @@ private:
     uint32_t m_max_packet{100u << 20};
     uint64_t m_max_bytes{0};
     bool m_no_cluster{false};
+    bool m_no_ports{false};
 
     // The run, and those torn down that the ring still owes completions.
     socketley::run_holder<socketley::stream::stream_run> m_run;

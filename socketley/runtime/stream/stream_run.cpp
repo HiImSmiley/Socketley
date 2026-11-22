@@ -245,6 +245,12 @@ bool stream_run::start(std::string& why)
     else
         m_rooms.stop();
     m_loop.register_owner(this);
+    // A run driven by serve_local() alone (a fuzzer, a unit test) listens on nothing.
+    if (m_owner.serves_without_ports())
+    {
+        arm_tick();
+        return true;
+    }
     if (!m_boot.listen_tcp(m_owner.get_bind_address(), m_port, m_shards > 1, false, why))
         return false;
     if (m_one_broker && m_shard == 0)
@@ -281,6 +287,24 @@ bool stream_run::start(std::string& why)
     m_boot.start_accepting();
     arm_tick();
     return true;
+}
+
+void stream_run::serve_local(std::string frame, std::function<void(std::string_view)> done, std::string principal,
+                             bool admin)
+{
+    // A connection without a socket, signed in as `principal`: the request is answered through on_done, as a
+    // sibling's forwarded one is, so the whole of the protocol runs with no port and no peer.
+    auto c = std::make_shared<kconn>();
+    c->authed = true;
+    c->principal = std::move(principal);
+    c->admin = admin;
+    c->loopback = true;
+    c->in = std::move(frame);
+    c->on_done = [done = std::move(done)](bool, std::string_view out) { done(out); };
+    if (handle(c, c->in))
+        deliver(c);
+    else
+        m_inbound.insert(c);
 }
 
 void stream_run::stop()

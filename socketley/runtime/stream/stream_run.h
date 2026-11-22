@@ -310,6 +310,11 @@ public:
     ~stream_run() override;
 
     bool start(std::string& why);
+    // One Kafka request frame (its length prefix included) answered with no socket: `done` gets the answer's bytes,
+    // empty for a request that is answered with nothing (acks=0) or ends the connection. A fuzzer and a unit test
+    // drive the protocol through this, the run started with stream_instance::set_serve_without_ports().
+    void serve_local(std::string frame, std::function<void(std::string_view)> done,
+                     std::string principal = "User:ANONYMOUS", bool admin = true);
     void stop();
     void on_loop_turn();
     void on_cqe(struct io_uring_cqe* cqe) override;
