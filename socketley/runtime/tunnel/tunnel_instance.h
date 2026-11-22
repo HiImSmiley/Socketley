@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "../../shared/runtime/runtime_instance.h"
-#include "../../shared/runtime/retired_runs.h"
+#include "../../shared/runtime/run_holder.h"
 
 namespace socketley::tunnel
 {
@@ -76,6 +76,6 @@ private:
     std::string m_idp;
     std::string m_idp_audience;
 
-    std::unique_ptr<socketley::tunnel::tunnel_run> m_run;
-    socketley::retired_runs<socketley::tunnel::tunnel_run> m_graveyard;
+    // The run, and those torn down that the ring still owes completions.
+    socketley::run_holder<socketley::tunnel::tunnel_run> m_run;
 };

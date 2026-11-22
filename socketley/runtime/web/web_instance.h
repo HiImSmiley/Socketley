@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "../../shared/runtime/runtime_instance.h"
-#include "shared/runtime/retired_runs.h"
+#include "shared/runtime/run_holder.h"
 
 namespace socketley::web
 {
@@ -83,7 +83,6 @@ private:
     std::string m_backend;
     std::string m_fastcgi_root;
 
-    std::unique_ptr<socketley::web::web_run> m_run;
-    // Runs stopped but still owed completions by the ring.
-    socketley::retired_runs<socketley::web::web_run> m_graveyard;
+    // The run, and those torn down that the ring still owes completions.
+    socketley::run_holder<socketley::web::web_run> m_run;
 };

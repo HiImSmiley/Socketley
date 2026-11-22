@@ -47,33 +47,22 @@ void web_instance::on_cqe(struct io_uring_cqe*)
 
 bool web_instance::setup(event_loop& loop)
 {
-    auto run = std::make_unique<socketley::web::web_run>(*this, loop);
-    std::string why;
-    if (!run->start(why))
-    {
-        LOG_ERROR(("web " + std::string(get_name()) + ": " + why).c_str());
-        m_graveyard.retire(std::move(run));
-        return false;
-    }
-    m_run = std::move(run);
-    return true;
+    return m_run.setup("web", *this, loop);
 }
 
 void web_instance::teardown(event_loop&)
 {
-    m_graveyard.retire(std::move(m_run));
+    m_run.teardown();
 }
 
 bool web_instance::runs_drained()
 {
-    return m_graveyard.drain();
+    return m_run.drained();
 }
 
 void web_instance::on_loop_turn()
 {
-    m_graveyard.reap();
-    if (m_run)
-        m_run->on_loop_turn();
+    m_run.on_loop_turn();
 }
 
 size_t web_instance::get_connection_count() const
