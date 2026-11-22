@@ -385,6 +385,8 @@ struct runtime_config
     std::string mail_domains;
     std::string mail_hostname;
     bool mail_no_reply = false;
+    // --search off; on, the default, is not written.
+    bool mail_search_off = false;
     std::string mail_storage;
     std::string mail_users;
     std::string mail_relay;

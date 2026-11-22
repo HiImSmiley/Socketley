@@ -19904,7 +19904,10 @@ Each user's messages are also kept in a search index of their own, in
 .IB state /mail/ name .imap/ user .search/ .
 It holds what a search reads of each message: the header, the values of
 Subject, From, To, Cc and Bcc, the text parts as written and decoded, their
-words, every trigram of them and every stretch of letters and digits.
+words and every stretch of letters and digits; the text itself stays on disk,
+read in compressed blocks when a search checks it
+.RB ( SOCKETLEY_SEARCH_DOC_CACHE
+bounds the blocks kept in memory).
 One shard writes a user's index, the one the user's name hashes to.
 It adds the messages the user's folders gained and drops those they lost, a
 delivery, an APPEND, a COPY or an expunge alike, within a second while the user
@@ -19915,11 +19918,15 @@ SEARCH and JMAP's Email/query judge a message the index holds by what it kept,
 without reading the message from the storage, and give the same answers.
 A string of letters and digits is answered by the stretches of them the index
 holds for each field, the named headers among them, without reading anything it
-kept; any other string is looked up by its trigrams and checked on what was kept.
+kept; any other string is looked up by the stretches between its separators and
+checked on what was kept.
 FUZZY BODY is answered by the words of the text parts and their typos, its
 RELEVANCY score among them.
 A message the index does not hold yet, or one over 64 MiB, is searched as
 before.
+.B \-\-search off
+keeps the runtime from making and reading the indexes: every search reads the
+messages it judges, as before them.
 .PP
 A user's
 .B mail_quota

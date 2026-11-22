@@ -1973,6 +1973,8 @@ flags_options() {
     echo "│                        │ mailboxes                           │"
     echo "│ --tls [--cert --key]   │ STARTTLS and TLS ports; with --dns  │"
     echo "│                        │ and no --cert, the entrance's cert  │"
+    echo "│ --search on|off        │ Each user's search index (on)       │"
+    echo "│                        │ SEARCH and JMAP read; off reads mail│"
     echo "│ --no-reply             │ Send from no-reply@ and learn       │"
     echo "│                        │ bounces                             │"
     echo "│ --max-size <size>      │ Largest message taken (25M)         │"

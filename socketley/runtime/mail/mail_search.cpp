@@ -102,7 +102,7 @@ std::shared_ptr<const mail_search::held> mail_search::hold(std::shared_ptr<const
 
 std::shared_ptr<const mail_search::held> mail_search::of(const std::string& name)
 {
-    if (!indexing())
+    if (!indexing() || !m_run.owner().get_search_index())
         return nullptr;
     user& u = m_users[name];
     u.used_ms = wall::now_ms_coarse();
@@ -195,7 +195,7 @@ void mail_search::refresh(const std::string& name, user& u)
 
 void mail_search::tick(int64_t now_ms)
 {
-    if (!indexing())
+    if (!indexing() || !m_run.owner().get_search_index())
         return;
     // A user no search asked for a while is let go, unless this shard is bringing its index up to its folders.
     for (auto it = m_users.begin(); it != m_users.end();)

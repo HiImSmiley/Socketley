@@ -240,7 +240,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   answered by the index alone, FUZZY BODY with its RELEVANCY score too; other
   strings are looked up by trigrams and checked on the text the index kept. One
   shard writes each user's index and fills in mailboxes made before it; the
-  answers are the ones reading the messages gives.
+  answers are the ones reading the messages gives. `--search off` keeps a runtime from
+  making and reading them. The documents' text stays on disk in compressed blocks, at most
+  `SOCKETLEY_SEARCH_DOC_CACHE` MiB of them (64) held in memory per process.
 - **IMAP SEARCH=FUZZY** (RFC 6203): `FUZZY` before a text key finds its words with typos forgiven and accents and
   case folded, as a search runtime does, and `RETURN (RELEVANCY)` scores what it finds; a search without `FUZZY`
   looks for the string as written, as before.

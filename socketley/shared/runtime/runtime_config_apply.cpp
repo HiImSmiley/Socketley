@@ -526,6 +526,8 @@ void apply_mail_config(mail_instance& ml, const runtime_config& cfg, bool by_pre
         ml.set_hostname(cfg.mail_hostname);
     if (asked("no_reply", cfg.mail_no_reply))
         ml.set_no_reply(cfg.mail_no_reply);
+    if (asked("search", cfg.mail_search_off))
+        ml.set_search_index(!cfg.mail_search_off);
     if (asked("idp", !cfg.idp.empty()))
         ml.set_idp(cfg.idp);
     if (asked("idp_audience", !cfg.idp_audience.empty()))

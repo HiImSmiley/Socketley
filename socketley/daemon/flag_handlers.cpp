@@ -3213,6 +3213,14 @@ int parse_mail_flags(mail_instance* ml, const parsed_args& pa, size_t& i, std::s
         case fnv1a("--no-reply"):
             ml->set_no_reply(true);
             return 0;
+        case fnv1a("--search"):
+            if (next != "on" && next != "off")
+            {
+                flag_out() << "--search requires on or off\n";
+                return 1;
+            }
+            ml->set_search_index(pa.args[++i] == "on");
+            return 0;
         // The storage runtime and bucket the mailboxes are kept in.
         case fnv1a("--storage"):
             return runtime("--storage requires a storage runtime of this daemon, as name or name/bucket\n",

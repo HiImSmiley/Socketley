@@ -1159,6 +1159,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mail_domains = std::string(ml->get_mail_domains());
             cfg.mail_hostname = std::string(ml->get_hostname());
             cfg.mail_no_reply = ml->get_no_reply();
+            cfg.mail_search_off = !ml->get_search_index();
             cfg.idp = std::string(ml->get_idp());
             cfg.idp_audience = std::string(ml->get_idp_audience());
             cfg.mail_storage = std::string(ml->get_storage());
@@ -1885,6 +1886,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("hostname", cfg.mail_hostname);
             if (cfg.mail_no_reply)
                 append_bool_field("no_reply", true);
+            if (cfg.mail_search_off)
+                append_str_field("search", "off");
             if (!cfg.idp.empty())
                 append_str_field("idp", cfg.idp);
             if (!cfg.idp_audience.empty())
@@ -2343,6 +2346,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.mail_domains = json_get_string(d, "mail_domain");
             cfg.mail_hostname = json_get_string(d, "hostname");
             cfg.mail_no_reply = json_get_bool(d, "no_reply");
+            cfg.mail_search_off = json_get_string(d, "search") == "off";
             cfg.idp = json_get_string(d, "idp");
             cfg.idp_audience = json_get_string(d, "idp_audience");
             cfg.mail_storage = json_get_string(d, "storage");
