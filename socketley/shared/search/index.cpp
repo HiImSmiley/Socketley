@@ -34,7 +34,8 @@ bool index_settings::cuts_differently(const index_settings& o) const
 {
     return separator_tokens != o.separator_tokens || non_separator_tokens != o.non_separator_tokens ||
            dictionary != o.dictionary || stop_words != o.stop_words || cjk_pairs != o.cjk_pairs ||
-           roles.stem != o.roles.stem;
+           roles.stem != o.roles.stem || roles.decompound != o.roles.decompound ||
+           roles.decompound_dict != o.roles.decompound_dict;
 }
 
 bool pattern_matches(std::string_view pattern, std::string_view name)
@@ -1092,8 +1093,23 @@ built_batch index::build(staged_batch& staged, bool ram) const
     const auto cutter = !staged.rebuild && staged.settings == m_view->settings
                             ? m_view->cutter
                             : std::make_shared<text_cutter>(staged.settings->text());
+    // The words the index holds already, by documents, which decompounding weighs its splits by.
+    const auto held = m_view;
+    const std::function<uint64_t(std::string_view)> vocabulary = [held](std::string_view w) -> uint64_t {
+        uint64_t n = 0;
+        for (const auto& seg : held->segs)
+        {
+            const auto it = std::lower_bound(seg->words.begin(), seg->words.end(), w);
+            if (it != seg->words.end() && *it == w)
+            {
+                const size_t k = static_cast<size_t>(it - seg->words.begin());
+                n += seg->word_post[k + 1] - seg->word_post[k];
+            }
+        }
+        return n;
+    };
     auto seg = build_segment(staged.docs, staged.rebuild ? std::vector<ordinal>{} : staged.tombstones, staged.fields,
-                             *cutter, &staged.settings->roles);
+                             *cutter, &staged.settings->roles, vocabulary);
     seg->index_keys();
     b.seg_id = m_next_seg.fetch_add(1);
     std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;

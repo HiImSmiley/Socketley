@@ -139,6 +139,13 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                     return fail("stemming= takes on or off");
                 stem_on = v == "on";
             }
+            else if (k == "decompound")
+            {
+                if (v != "on" && v != "off")
+                    return fail("decompound= takes on or off");
+                if (v == "on")
+                    add("x-socketley-decompound", "true");
+            }
             else if (k == "partitions")
             {
                 uint32_t n = 0;
@@ -164,7 +171,7 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             }
             else
                 return fail("`" + std::string(k) +
-                            "` is not a key: pk, search, filter, facets, sort, distinct, lang, typo, stemming, "
+                            "` is not a key: pk, search, filter, facets, sort, distinct, lang, typo, stemming, decompound, "
                             "partitions, source, embedder, max_docs, max_bytes");
         }
         // Stemming in the line's first language, which Snowball (or a light stemmer) must know.

@@ -5,6 +5,7 @@
 // free one when it is first written, kept when it is replaced. Within a segment documents stand in ordinal order.
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -80,6 +81,10 @@ struct field_roles
     std::vector<std::string> grams, runs;
     // A language: each word is also indexed by its stem, as "\x01" + the stem, at the word's position.
     std::string stem;
+    // Compounds also indexed by their parts, at the compound's position; the parts limited to a dictionary file's
+    // words where one is named.
+    bool decompound{false};
+    std::string decompound_dict;
     // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
     bool positions{true};
     // A document whose stored form would pass this many bytes is indexed whole but stored as {"_cut":true}; 0 for no
@@ -199,9 +204,11 @@ struct staged_doc
     std::string key;
     jvalue doc;
 };
+// `vocabulary` gives how many documents of the index already hold a word, for decompounding.
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
                                        field_map& fields, const text_cutter& cutter,
-                                       const field_roles* roles = nullptr);
+                                       const field_roles* roles = nullptr,
+                                       const std::function<uint64_t(std::string_view)>& vocabulary = {});
 // Several segments made into one, in order, the documents in `drop` and those each later one deletes left out; their
 // text written to `sink` where given, else held in the segment.
 std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,

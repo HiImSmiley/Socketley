@@ -752,7 +752,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     }
     for (const auto& [name, value] : patch.members)
     {
-        bool known = name == tenant_filter_setting || name == "x-socketley-stemming";
+        bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound";
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
         if (!known)
@@ -767,6 +767,20 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     jvalue next = settings;
     for (const auto& [name, value] : patch.members)
     {
+        // socketley's own: compounds split into their parts (true), or not (false, null).
+        if (name == "x-socketley-decompound")
+        {
+            if (value.k == jvalue::kind::null || (value.k == jvalue::kind::boolean && !value.b))
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-decompound"; });
+            else if (value.k == jvalue::kind::boolean)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("invalid_settings_decompound", type_error(".x-socketley-decompound", "a boolean", value));
+                return false;
+            }
+            continue;
+        }
         // socketley's own: a stemming language (ISO 639) or null for none, shown only once set.
         if (name == "x-socketley-stemming")
         {
@@ -911,6 +925,8 @@ index_settings typed_settings(const jvalue& s)
         t.prefix_search = ps->s != "disabled";
     if (const jvalue* st = value_at(s, "x-socketley-stemming"); st && st->k == jvalue::kind::string)
         t.roles.stem = st->s;
+    if (const jvalue* dc = value_at(s, "x-socketley-decompound"); dc && dc->k == jvalue::kind::boolean)
+        t.roles.decompound = dc->b;
     if (const jvalue* la = value_at(s, "localizedAttributes"); la && la->k == jvalue::kind::array)
         for (const auto& rule : la->items)
         {

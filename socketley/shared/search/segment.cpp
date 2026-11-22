@@ -1,5 +1,6 @@
 #include "segment.h"
 #include "stem.h"
+#include "decompound.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -375,8 +376,8 @@ class flattener
 {
 public:
     flattener(builder& b, field_map& fields, const text_cutter& cutter, ordinal o, const field_roles* roles,
-              const stemmer* stems = nullptr)
-        : m_b(b), m_fields(fields), m_cutter(cutter), m_o(o), m_roles(roles), m_stemmer(stems)
+              const stemmer* stems = nullptr, const decompounder* parts = nullptr)
+        : m_b(b), m_fields(fields), m_cutter(cutter), m_o(o), m_roles(roles), m_stemmer(stems), m_parts(parts)
     {
     }
 
@@ -617,6 +618,15 @@ private:
             if (m_roles && !m_roles->positions && !m_once.insert(uint64_t{it->second} << 16 | id).second)
                 continue;
             m_b.occ.push_back({it->second, m_o, make_pos(id, pos)});
+            // Its parts beside it, where the index splits compounds: "haus" finds "hausboot".
+            if (m_parts)
+                for (const std::string& part : m_parts->split(p.lemma))
+                {
+                    auto [pi, pmade] = m_b.word_ids.try_emplace(part, static_cast<uint32_t>(m_b.word_names.size()));
+                    if (pmade)
+                        m_b.word_names.push_back(part);
+                    m_b.occ.push_back({pi->second, m_o, make_pos(id, pos)});
+                }
             // Its stem beside it, where the index stems: a search finds the word by its other forms.
             if (m_stemmer && m_stemmer->active())
             {
@@ -643,6 +653,7 @@ private:
     std::vector<piece> m_pieces;
     const field_roles* m_roles;
     const stemmer* m_stemmer;
+    const decompounder* m_parts;
     std::vector<uint32_t> m_grams;
     std::vector<uint32_t> m_runs;
     bool m_cut{false};
@@ -695,7 +706,8 @@ bool coordinate(const jvalue* v, double& out)
 }   // namespace
 
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
-                                       field_map& fields, const text_cutter& cutter, const field_roles* roles)
+                                       field_map& fields, const text_cutter& cutter, const field_roles* roles,
+                                       const std::function<uint64_t(std::string_view)>& vocabulary)
 {
     std::sort(docs.begin(), docs.end(), [](const staged_doc& a, const staged_doc& b) { return a.o < b.o; });
     auto seg = std::make_shared<segment>();
@@ -706,6 +718,42 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
     std::unique_ptr<stemmer> stems;
     if (roles && !roles->stem.empty())
         stems = std::make_unique<stemmer>(roles->stem);
+    // Compounds split by the words the index holds and the batch holds, each counted once a document.
+    std::unordered_map<std::string, uint64_t> batch_words;
+    std::unique_ptr<decompounder> parts;
+    if (roles && roles->decompound)
+    {
+        std::vector<piece> ps;
+        std::unordered_set<std::string> mine;
+        const std::function<void(const jvalue&)> walk = [&](const jvalue& v) {
+            if (v.k == jvalue::kind::string)
+            {
+                ps.clear();
+                cutter.cut_into(v.s, ps);
+                for (const piece& p : ps)
+                    if (p.kind == piece_kind::word && !p.lemma.empty())
+                        mine.insert(p.lemma);
+            }
+            for (const auto& [k, x] : v.members)
+                walk(x);
+            for (const auto& x : v.items)
+                walk(x);
+        };
+        for (const staged_doc& d : docs)
+        {
+            mine.clear();
+            walk(d.doc);
+            for (const std::string& w : mine)
+                ++batch_words[w];
+        }
+        parts = std::make_unique<decompounder>([&](std::string_view w) -> uint64_t {
+            const auto it = batch_words.find(std::string(w));
+            return (it == batch_words.end() ? 0 : it->second) + (vocabulary ? vocabulary(w) : 0);
+        });
+        std::string why;
+        if (!roles->decompound_dict.empty())
+            parts->load_dictionary(roles->decompound_dict, why);
+    }
     for (staged_doc& d : docs)
     {
         seg->ordinals.push_back(d.o);
@@ -715,7 +763,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         if (roles && roles->doc_limit && text.size() > roles->doc_limit)
             text = "{\"_cut\":true}";
         seg->docs.push_back(std::move(text));
-        flattener f(b, fields, cutter, d.o, roles, stems.get());
+        flattener f(b, fields, cutter, d.o, roles, stems.get(), parts.get());
         f.document(d.doc);
         seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
         seg->field_words.insert(seg->field_words.end(), f.m_field_words.begin(), f.m_field_words.end());
