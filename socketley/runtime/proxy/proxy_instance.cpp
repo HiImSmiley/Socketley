@@ -2613,8 +2613,11 @@ void proxy_instance::teardown(event_loop& /*loop*/)
     m_open.clear();
     m_kept.clear();
     m_kept_bytes = 0;
-    // The DoH mailbox's socket and its waits go with the run.
+    // The DoH mailbox's socket and its waits go with the run, and the streams' kept descriptors.
     doh_close();
+    for (const int fd : m_stream_fds)
+        close_tracked(fd);
+    m_stream_fds.clear();
     // The file reads go with the run, and the next one starts a pump of its own.
     if (m_files && m_loop)
     {
@@ -8320,10 +8323,47 @@ void proxy_instance::end_client_read(proxy_client_connection* conn)
     }
 }
 
+// A placeholder descriptor for an HTTP/2 or /3 stream's slot: one a stream before it gave back, or a new one.
+int proxy_instance::take_stream_fd()
+{
+    if (!m_stream_fds.empty())
+    {
+        const int fd = m_stream_fds.back();
+        m_stream_fds.pop_back();
+        return fd;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= MAX_FDS)
+    {
+        close_tracked(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void proxy_instance::give_stream_fd(int fd)
+{
+    if (fd < 0)
+        return;
+    // A stream's descriptor was never connected and never had an operation of its own, so it is as good as new for the
+    // next stream; past the bound a burst left, it goes back to the kernel.
+    if (m_stream_fds.size() < stream_fds_kept)
+        m_stream_fds.push_back(fd);
+    else
+        close_tracked(fd);
+}
+
 // The client's descriptor given back: reset when what it was owed stopped moving, and otherwise through orderly_close,
 // so the kernel keeps none of its answer back.
 void proxy_instance::close_client_fd(proxy_client_connection* conn, int fd)
 {
+    // A stream of an HTTP/2 or /3 session: its descriptor is a placeholder for its slot, kept for the next stream
+    // rather than made and closed again for each, two system calls and an orderly close a request saved.
+    if (conn->h2_parent != nullptr || conn->h3s != nullptr)
+    {
+        give_stream_fd(fd);
+        return;
+    }
     event_loop* lp = m_loop ? m_loop : m_retired_loop;
     if (conn->reset_on_close || lp == nullptr)
     {

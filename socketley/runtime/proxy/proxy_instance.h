@@ -1491,6 +1491,11 @@ private:
     // The `doh` lines of the table, the connections to the mailboxes, and the requests waiting on one by their ticket.
     std::unordered_map<std::string, entrance_doh, string_hash, string_equal> m_entrance_doh;
     std::unique_ptr<proxy_doh_pump> m_doh_pump;
+    // The placeholder descriptors of HTTP/2 and /3 streams, kept for the next stream rather than closed (take_stream_fd).
+    static constexpr size_t stream_fds_kept = 4096;
+    std::vector<int> m_stream_fds;
+    int take_stream_fd();
+    void give_stream_fd(int fd);
     std::vector<doh_link> m_doh_links;
     bool m_doh_sweep_armed{false};
     uint32_t m_doh_next_ticket{0};

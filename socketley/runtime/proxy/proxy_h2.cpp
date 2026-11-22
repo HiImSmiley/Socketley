@@ -203,17 +203,13 @@ proxy_client_connection* proxy_instance::h2_make_stream(proxy_client_connection*
 {
     // A descriptor of its own, unconnected, so the slot and the lifetime are a client's and nothing above has to
     // know this one carries no bytes.
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAX_FDS)
-    {
-        if (fd >= 0)
-            close_tracked(fd);
+    const int fd = take_stream_fd();
+    if (fd < 0)
         return nullptr;
-    }
     auto owned = client_pool_acquire(fd);
     if (!owned)
     {
-        close_tracked(fd);
+        give_stream_fd(fd);
         return nullptr;
     }
     proxy_client_connection* child = owned.get();

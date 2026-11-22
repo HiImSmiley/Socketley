@@ -155,17 +155,13 @@ void proxy_instance::h3_count(socketley::h3::event e)
 // same slot table as every other client.
 uint64_t proxy_instance::h3_make_stream(socketley::h3::stream& st)
 {
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAX_FDS)
-    {
-        if (fd >= 0)
-            close_tracked(fd);
+    const int fd = take_stream_fd();
+    if (fd < 0)
         return 0;
-    }
     auto owned = client_pool_acquire(fd);
     if (!owned)
     {
-        close_tracked(fd);
+        give_stream_fd(fd);
         return 0;
     }
     proxy_client_connection* child = owned.get();
