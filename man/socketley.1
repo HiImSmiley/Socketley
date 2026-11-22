@@ -15831,7 +15831,8 @@ compression
 .RB ( socketley_storage_compressed_ *),
 tiers
 .RB ( socketley_storage_tier_ *),
-and lifecycle, multipart, media and fsyncs.
+lifecycle, multipart, media and fsyncs, and the name index
+.RB ( socketley_storage_search_ *).
 Every other
 .B stats
 figure is exported as
@@ -15847,7 +15848,11 @@ A mail runtime's figures are
 .BR _bounced_total ,
 .BR _stored_total ,
 .BR _quarantined_total ,
-.B _auth_failed_total
+.BR _auth_failed_total ,
+the search index's
+.B socketley_mail_search_documents_indexed_total
+and
+.B _judged_total
 and the gauges
 .B socketley_mail_queued
 and
