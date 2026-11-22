@@ -2,9 +2,14 @@
 // A few helper threads that run the digests of a body, so a loop that moves
 // bytes is not also the one core that hashes them.
 //
-// A caller submits work under a lane: the work of one lane runs in order on one
-// thread, so a digest that is fed piece by piece is only ever touched by one
-// thread at a time.  When a piece of work is done its completion is queued for
+// A caller submits work under a lane: the work of one lane runs in order, on one
+// thread at a time, so a digest that is fed piece by piece is only ever touched
+// by one thread at a time.  Any thread that is free takes the next lane with work
+// waiting, one piece at a time: a lane is not bound to a thread, so a lane busy
+// with one connection's frames never holds up another's digest while a thread
+// idles.  (Bound by lane % threads, one thread of three carried a connection's
+// AES and its third of a 10 GiB file's MD5, and the commit waited 5.7 s on it
+// while the other two had finished: share_P76 W2.)  When a piece of work is done its completion is queued for
 // the loop, and an eventfd says so: the loop reads that descriptor through its
 // ring and calls drain(), which runs the completions on the loop's own thread.
 // Nothing here touches the loop from a helper thread but the eventfd write.
@@ -41,12 +46,15 @@ public:
 
     // Zero threads means nothing is ever queued: enabled() is false and
     // submit() runs the work and its completion in line, until stop().
-    explicit hash_pool(unsigned threads) : m_lanes(threads)
+    explicit hash_pool(unsigned threads) : m_threads(threads), m_strands(threads ? threads * strands_per_thread : 0)
     {
         if (threads)
             m_wake = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (m_wake < 0)
-            m_lanes.clear();
+        {
+            m_threads = 0;
+            m_strands.clear();
+        }
     }
 
     ~hash_pool()
@@ -59,8 +67,8 @@ public:
     hash_pool(const hash_pool&)            = delete;
     hash_pool& operator=(const hash_pool&) = delete;
 
-    bool     enabled() const { return !m_lanes.empty() && !m_stopped; }
-    unsigned threads() const { return static_cast<unsigned>(m_lanes.size()); }
+    bool     enabled() const { return m_threads != 0 && !m_stopped; }
+    unsigned threads() const { return m_threads; }
 
     // The name its threads show in /proc and top -H, at most 15 characters, set before the first submission.
     void name(std::string_view n) { m_name.assign(n.substr(0, 15)); }
@@ -110,7 +118,7 @@ public:
     {
         if (m_stopped)
             return;
-        if (m_lanes.empty())
+        if (m_threads == 0)
         {
             w();
             done();
@@ -122,12 +130,22 @@ public:
         if (m_need_arm && m_io)
             arm();
         ++m_submitted;
-        lane& l = m_lanes[lane_no % m_lanes.size()];
+        const uint32_t sn = lane_no % static_cast<uint32_t>(m_strands.size());
+        bool wake_one = false;
         {
-            std::lock_guard<std::mutex> g(l.mu);
-            l.q.push_back({std::move(w), std::move(done)});
+            std::lock_guard<std::mutex> g(m_mu);
+            strand& st = m_strands[sn];
+            st.q.push_back({std::move(w), std::move(done)});
+            // A strand that is waiting or running already is taken up again when its piece is done.
+            if (!st.active)
+            {
+                st.active = true;
+                m_ready.push_back(sn);
+                wake_one = true;
+            }
         }
-        l.cv.notify_one();
+        if (wake_one)
+            m_cv.notify_one();
     }
 
     // Queues `done` for drain() from any thread, for work that finishes what other work was submitted for.
@@ -162,19 +180,17 @@ public:
         if (m_stopped)
             return;
         m_stopped = true;
-        for (lane& l : m_lanes)
         {
-            {
-                std::lock_guard<std::mutex> g(l.mu);
-                l.quit = true;
-            }
-            l.cv.notify_all();
+            std::lock_guard<std::mutex> g(m_mu);
+            m_quit = true;
         }
-        for (lane& l : m_lanes)
-            if (l.th.joinable())
-                l.th.join();
-        for (lane& l : m_lanes)
-            l.q.clear();
+        m_cv.notify_all();
+        for (std::thread& t : m_th)
+            if (t.joinable())
+                t.join();
+        for (strand& st : m_strands)
+            st.q.clear();
+        m_ready.clear();
         std::lock_guard<std::mutex> g(m_done_mu);
         m_done.clear();
     }
@@ -186,14 +202,14 @@ private:
         completion done;
     };
 
-    struct lane
+    // A lane's queue, `active` while it is in the ready queue or one thread runs its piece: never two at once.
+    struct strand
     {
-        std::mutex              mu;
-        std::condition_variable cv;
-        std::deque<item>        q;
-        std::thread             th;
-        bool                    quit{false};
+        std::deque<item> q;
+        bool             active{false};
     };
+    // Lanes past this many per thread share a strand, which only puts them in one order.
+    static constexpr unsigned strands_per_thread = 16;
 
     bool arm()
     {
@@ -215,29 +231,48 @@ private:
     void start()
     {
         m_started = true;
-        for (lane& l : m_lanes)
+        for (unsigned i = 0; i < m_threads; ++i)
         {
-            l.th = std::thread([this, &l] { run(l); });
+            m_th.emplace_back([this] { run(); });
             if (!m_name.empty())
-                ::pthread_setname_np(l.th.native_handle(), m_name.c_str());
+                ::pthread_setname_np(m_th.back().native_handle(), m_name.c_str());
         }
     }
 
-    void run(lane& l)
+    // One piece of the first ready strand, its completion queued, then the strand back at the end of the ready queue
+    // while it has more: strands take turns, and each runs in order.
+    void run()
     {
         for (;;)
         {
             item it;
+            uint32_t sn = 0;
             {
-                std::unique_lock<std::mutex> g(l.mu);
-                l.cv.wait(g, [&] { return l.quit || !l.q.empty(); });
-                if (l.quit)
+                std::unique_lock<std::mutex> g(m_mu);
+                m_cv.wait(g, [&] { return m_quit || !m_ready.empty(); });
+                if (m_quit)
                     return;
-                it = std::move(l.q.front());
-                l.q.pop_front();
+                sn = m_ready.front();
+                m_ready.pop_front();
+                it = std::move(m_strands[sn].q.front());
+                m_strands[sn].q.pop_front();
             }
             it.w();
             post_done(std::move(it.done));
+            bool more = false;
+            {
+                std::lock_guard<std::mutex> g(m_mu);
+                strand& st = m_strands[sn];
+                if (st.q.empty())
+                    st.active = false;
+                else
+                {
+                    m_ready.push_back(sn);
+                    more = true;
+                }
+            }
+            if (more)
+                m_cv.notify_one();
         }
     }
 
@@ -249,7 +284,13 @@ private:
         }
     }
 
-    std::vector<lane>       m_lanes;
+    unsigned                m_threads{0};
+    std::vector<strand>     m_strands;
+    std::deque<uint32_t>    m_ready;
+    std::mutex              m_mu;
+    std::condition_variable m_cv;
+    bool                    m_quit{false};
+    std::vector<std::thread> m_th;
     std::string             m_name;
     int                     m_wake{-1};
     bool                    m_started{false};
