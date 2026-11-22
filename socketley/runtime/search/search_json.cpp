@@ -664,6 +664,36 @@ bool merge_object(const std::string& key, jvalue& cur, const jvalue& v, std::str
         err = api_fail(code, type_error(at, "an object", v));
         return false;
     }
+    // Embedders are named by the index: each one checked as a whole, set, replaced by a patch's fields, or removed by
+    // null.
+    if (key == "embedders")
+    {
+        jvalue next = cur;
+        for (const auto& [name, value] : v.members)
+        {
+            if (value.k == jvalue::kind::null)
+            {
+                std::erase_if(next.members, [&](const auto& m) { return m.first == name; });
+                continue;
+            }
+            jvalue merged = value;
+            if (const jvalue* had = value_at(next, name); had && had->k == jvalue::kind::object && value.k == jvalue::kind::object)
+            {
+                merged = *had;
+                for (const auto& [f, x] : value.members)
+                    set_member(merged, f, x);
+            }
+            jvalue one;
+            one.k = jvalue::kind::object;
+            one.members.emplace_back(name, merged);
+            jvalue checked;
+            if (!setting_value(key, one, at, checked, err))
+                return false;
+            set_member(next, name, merged);
+        }
+        cur = std::move(next);
+        return true;
+    }
     const jvalue defaults = [&] {
         jvalue d = default_settings();
         return *field_of(d, key);
