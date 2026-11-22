@@ -839,7 +839,14 @@ void log::flight_done(flight* f)
         m_durable = done->end;
     }
     if (synced)
+    {
+        // The bytes this sync covered, its flight's writes (under always each flight syncs its own).
+        uint64_t covered = 0;
+        for (const pending& w : done->writes)
+            covered += w.len;
+        m_sync_bytes_avg = m_sync_bytes_avg ? (m_sync_bytes_avg * 7 + covered) / 8 : covered;
         m_synced = done->end;
+    }
     (void)f;
     if (m_destroyed)
     {
@@ -872,6 +879,9 @@ void log::plan_room()
 {
     if (m_room || m_room_failed || !m_ring.room_runner || m_opt.room_bytes == 0 || m_opt.sync != sync_policy::always ||
         m_segs.empty() || m_offline || m_destroyed)
+        return;
+    // Syncs of large writes: the zeros would cost more than the allocation they spare.
+    if (m_sync_bytes_avg > m_opt.room_sync_bytes_max)
         return;
     segment& s = m_segs.back();
     if (s.sealed || s.size < m_opt.room_after || m_alloc >= m_opt.segment_bytes ||

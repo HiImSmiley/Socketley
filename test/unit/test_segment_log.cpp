@@ -401,6 +401,31 @@ TEST_CASE("a log written under always is given a room of zeros, and batches sync
     CHECK(file_size(file) == l->bytes());
 }
 
+TEST_CASE("a log whose syncs carry large writes makes no rooms: the zeros would cost more than they spare")
+{
+    tmpdir d;
+    harness h;
+    room_runner rooms;
+    rooms.attach(*h.ring);
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", room_options(), rec, why);
+    REQUIRE(l);
+    // Ten batches of 300 KiB, each synced on its own: three of the test's rooms of 1 MiB, had each been made.
+    std::vector<std::string> vals;
+    for (int i = 0; i < 10; ++i)
+    {
+        vals.push_back("big" + std::to_string(i) + std::string(300 << 10, 'a' + i));
+        sl::log::appended out;
+        REQUIRE(l->append_copy(batch_of({vals.back()}), 0, out));
+        h.settle(*l);
+        rooms.finish();
+    }
+    // At most the room planned before the first sync said how large they are.
+    CHECK(h.ring->rooms <= 1);
+    CHECK(read_values(*l, 0) == vals);
+}
+
 TEST_CASE("a start after a crash cuts the room's zeros, counts nothing torn, and appends right behind the batches")
 {
     tmpdir d;

@@ -43,6 +43,10 @@ struct options
     // The room of zeros made ahead at a time, once the segment holds room_after bytes; 0 makes none.
     uint64_t room_bytes = 8u << 20;
     uint64_t room_after = 1u << 20;
+    // Rooms only for a log whose syncs carry less than this on average: a sync into written space spares the
+    // filesystem an allocation, which is much of a small sync's cost and little of a large one's, while the zeros are
+    // every byte written twice.
+    uint64_t room_sync_bytes_max = 256u << 10;
 };
 
 // Where bytes of the log lie: `len` bytes of `fd` at `pos`, the descriptor valid until the log's next retain() after
@@ -309,6 +313,8 @@ private:
     std::pair<int64_t, std::pair<int64_t, uint64_t>> m_cursor[8]{};
     unsigned m_cursor_next{0};
     int64_t m_last_sync_ms{0};
+    // Bytes a sync covered, as a moving average of the last few (an eighth each), which decides whether rooms are made.
+    uint64_t m_sync_bytes_avg{0};
     int64_t m_synced{0};
     // m_recent reaches back to the first batch of the active segment.
     bool m_recent_from_base{true};
