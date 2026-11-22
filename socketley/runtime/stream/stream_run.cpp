@@ -177,15 +177,12 @@ bool stream_run::start(std::string& why)
         // A cluster's topics are the controller's: its log, applied here as it commits, is what this node holds.
         m_cluster = std::make_unique<stream_cluster>(*this, m_loop, m_nodes);
         m_cluster->on_record = [this](std::string_view rec) { apply_meta_record(rec); };
-        m_cluster->records_now = [this] {
-            std::vector<std::string> out;
-            for (const auto& [name, t] : m_topics.all())
-                out.push_back("T " + topic_store::line_of(t));
-            return out;
-        };
+        m_cluster->records_now = [this] { return meta_records(); };
         m_cluster->on_snapshot = [this](const std::vector<std::string>& records) {
             for (const auto& [name, t] : std::map<std::string, topic_meta>(m_topics.all()))
                 m_topics.erase(name);
+            for (const auto& [key, value] : std::map<std::string, std::string>(m_topics.broker()))
+                m_topics.set_broker(key, {});
             m_meta_lines.clear();
             for (const auto& rec : records)
                 apply_meta_record(rec);
@@ -1294,6 +1291,19 @@ bool stream_run::open_partitions(std::string& why)
             if (!here && m_clustered)
                 for (const int32_t rb : replicas_of(t, i))
                     here = here || (led_on_this_node(rb) && shard_of_owner(rb) == m_shard);
+            if (!here && parts[i] && m_clustered)
+            {
+                // A replica a reassignment took off this shard: its log and files let go.
+                LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": " + name + "/" + std::to_string(i) +
+                          " is no longer kept here; its replica is removed").c_str());
+                if (parts[i]->log)
+                {
+                    parts[i]->log->destroy();
+                    m_ring.retire(std::move(parts[i]->log));
+                }
+                parts[i].reset();
+                continue;
+            }
             if (!here || parts[i])
                 continue;
             auto p = std::make_unique<partition>();
@@ -1606,6 +1616,9 @@ bool stream_run::open_meta(std::string& why)
         }
         else if (rec.starts_with("D "))
             replayed.erase(rec.substr(2));
+        else if (rec.starts_with("B "))
+            if (const size_t eq = rec.find('=', 2); eq != std::string_view::npos)
+                replayed.set_broker(std::string(rec.substr(2, eq - 2)), std::string(rec.substr(eq + 1)));
     };
     // Opened before the ring serves this run: what start writes is synced inline, the ring taken after.
     if (!m_meta.open(m_state_dir + "/meta/journal", "stream-meta-1", nullptr, apply, why))
@@ -1619,6 +1632,12 @@ bool stream_run::open_meta(std::string& why)
         if (!any)
             records.push_back("T " + line);
         m_meta_lines[name] = std::move(line);
+    }
+    for (const auto& [key, value] : m_topics.broker())
+    {
+        if (!any)
+            records.push_back("B " + key + "=" + value);
+        m_meta_lines[std::string(meta_broker_key) + key] = key + "=" + value;
     }
     if (!records.empty() && !m_meta.commit(records, why))
         return false;
@@ -1645,6 +1664,18 @@ void stream_run::apply_meta_record(std::string_view rec)
             return;
         m_meta_lines[t.name] = topic_store::line_of(t);
         m_topics.put(std::move(t));
+    }
+    else if (rec.starts_with("B "))
+    {
+        const size_t eq = rec.find('=', 2);
+        if (eq == std::string_view::npos)
+            return;
+        const std::string key(rec.substr(2, eq - 2)), value(rec.substr(eq + 1));
+        if (value.empty())
+            m_meta_lines.erase(std::string(meta_broker_key) + key);
+        else
+            m_meta_lines[std::string(meta_broker_key) + key] = key + "=" + value;
+        m_topics.set_broker(key, value);
     }
     else if (rec.starts_with("D "))
     {
@@ -1675,24 +1706,50 @@ void stream_run::apply_meta_record(std::string_view rec)
     tell_siblings();
 }
 
+std::vector<std::string> stream_run::meta_changes(std::map<std::string, std::string>& now) const
+{
+    std::vector<std::string> records;
+    for (const auto& [name, t] : m_topics.all())
+    {
+        std::string line = topic_store::line_of(t);
+        if (auto it = m_meta_lines.find(name); it == m_meta_lines.end() || it->second != line)
+            records.push_back("T " + line);
+        now.emplace(name, std::move(line));
+    }
+    for (const auto& [key, value] : m_topics.broker())
+    {
+        std::string line = key + "=" + value;
+        const std::string at = std::string(meta_broker_key) + key;
+        if (auto it = m_meta_lines.find(at); it == m_meta_lines.end() || it->second != line)
+            records.push_back("B " + line);
+        now.emplace(at, std::move(line));
+    }
+    for (const auto& [name, line] : m_meta_lines)
+        if (!now.contains(name))
+            records.push_back(name.starts_with(meta_broker_key) ? "B " + name.substr(meta_broker_key.size()) + "="
+                                                                : "D " + name);
+    return records;
+}
+
+std::vector<std::string> stream_run::meta_records() const
+{
+    std::vector<std::string> out;
+    out.reserve(m_topics.all().size() + m_topics.broker().size());
+    for (const auto& [name, t] : m_topics.all())
+        out.push_back("T " + topic_store::line_of(t));
+    for (const auto& [key, value] : m_topics.broker())
+        out.push_back("B " + key + "=" + value);
+    return out;
+}
+
 bool stream_run::save_topics(std::string& why)
 {
     if (m_cluster)
     {
         // The records of what changed proposed to the controller; the topics as committed come back through
         // apply_meta_record on every node, this one included.
-        std::vector<std::string> records;
         std::map<std::string, std::string> now;
-        for (const auto& [name, t] : m_topics.all())
-        {
-            std::string line = topic_store::line_of(t);
-            if (auto it = m_meta_lines.find(name); it == m_meta_lines.end() || it->second != line)
-                records.push_back("T " + line);
-            now.emplace(name, std::move(line));
-        }
-        for (const auto& [name, line] : m_meta_lines)
-            if (!now.contains(name))
-                records.push_back("D " + name);
+        std::vector<std::string> records = meta_changes(now);
         for (auto& rec : records)
         {
             ++m_meta_inflight;
@@ -1715,29 +1772,15 @@ bool stream_run::save_topics(std::string& why)
     }
     if (!m_meta.is_open())
         return m_topics.save(why);
-    std::vector<std::string> records;
     std::map<std::string, std::string> now;
-    for (const auto& [name, t] : m_topics.all())
-    {
-        std::string line = topic_store::line_of(t);
-        if (auto it = m_meta_lines.find(name); it == m_meta_lines.end() || it->second != line)
-            records.push_back("T " + line);
-        now.emplace(name, std::move(line));
-    }
-    for (const auto& [name, line] : m_meta_lines)
-        if (!now.contains(name))
-            records.push_back("D " + name);
+    const std::vector<std::string> records = meta_changes(now);
     if (!records.empty() && !m_meta.commit(records, why))
         return false;
     m_meta_lines = std::move(now);
     // Rewritten as a snapshot once it holds many more records than topics.
     if (m_meta.records() > 2 * m_meta_lines.size() + 1000)
     {
-        std::vector<std::string> snap;
-        snap.reserve(m_meta_lines.size());
-        for (const auto& [name, line] : m_meta_lines)
-            snap.push_back("T " + line);
-        m_meta.compact(snap);
+        m_meta.compact(meta_records());
     }
     return m_topics.save(why, socketley::durability::none);
 }
@@ -3662,6 +3705,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 if (next.replicas[i].empty())
                     next.replicas[i] = replicas_of(*t, i);
             next.isr[part] = isr;
+            // A reassignment whose added replicas are now all in sync is made whole in the same record.
+            finish_reassignment(next, part);
             m_cluster->propose("T " + topic_store::line_of(next), [this, alive = m_alive, ticket](bool ok) {
                 if (*alive)
                     complete(ticket, ok ? "ok" : "error: the controller did not take it");

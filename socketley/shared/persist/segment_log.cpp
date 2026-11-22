@@ -788,6 +788,48 @@ std::vector<log::segment_info> log::segments() const
     return out;
 }
 
+bool log::start_at(int64_t offset)
+{
+    if (m_offline || m_destroyed || in_flight() || !m_queued.empty() || m_room || offset < 0)
+        return false;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count() + m_opt.delete_delay_ms;
+    while (!m_segs.empty())
+    {
+        segment gone = std::move(m_segs.back());
+        m_segs.pop_back();
+        ::unlink(path_of(gone.base, ".log").c_str());
+        ::unlink(path_of(gone.base, ".index").c_str());
+        ::unlink(path_of(gone.base, ".timeindex").c_str());
+        gone.base = -1;
+        m_doomed.emplace_back(now, std::move(gone));
+    }
+    std::string why;
+    if (!open_segment(offset, why))
+    {
+        go_offline(why);
+        return false;
+    }
+    m_start = m_end = m_written = m_synced = m_durable = offset;
+    m_durable_seg = offset;
+    m_durable_pos = 0;
+    m_recent.clear();
+    m_recent_from_base = true;
+    for (auto& cur : m_cursor)
+        cur = {};
+    std::erase_if(m_waiters, [&](auto& w) {
+        w.second(false);
+        return true;
+    });
+    m_epochs.truncate_from_end(0);
+    write_file_atomic(m_dir + "/leader-epoch-checkpoint", m_epochs.text(), true);
+    write_file_atomic(m_dir + "/log-start-offset", std::to_string(offset) + "\n", true);
+    prune_snapshots(m_dir, -1, 0);
+    m_recovery_point = offset;
+    write_file_atomic(m_dir + "/recovery-point-offset-checkpoint", checkpoint_text({{offset}}), false);
+    return true;
+}
+
 bool log::truncate_to(int64_t offset, int64_t& new_end)
 {
     new_end = m_end;

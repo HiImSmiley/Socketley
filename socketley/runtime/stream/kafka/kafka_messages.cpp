@@ -592,6 +592,327 @@ void AlterConfigsResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool AlterPartitionReassignmentsRequest::ReassignablePartition::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        replicas_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        replicas.clear();
+        if (n > 0)
+        {
+            replicas.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                replicas.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterPartitionReassignmentsRequest::ReassignablePartition::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    if (replicas_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(replicas.size())) : w.count(static_cast<int32_t>(replicas.size()));
+        for (const auto& e : replicas)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterPartitionReassignmentsRequest::ReassignableTopic::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterPartitionReassignmentsRequest::ReassignableTopic::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterPartitionReassignmentsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    timeout_ms = r.i32();
+    if (v >= 1)
+    {
+        allow_replication_factor_change = r.i8() != 0;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterPartitionReassignmentsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(timeout_ms);
+    if (v >= 1)
+    {
+        w.i8(allow_replication_factor_change ? 1 : 0);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterPartitionReassignmentsResponse::ReassignablePartitionResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterPartitionReassignmentsResponse::ReassignablePartitionResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterPartitionReassignmentsResponse::ReassignableTopicResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterPartitionReassignmentsResponse::ReassignableTopicResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool AlterPartitionReassignmentsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    if (v >= 1)
+    {
+        allow_replication_factor_change = r.i8() != 0;
+    }
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        responses.clear();
+        if (n > 0)
+        {
+            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!responses.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void AlterPartitionReassignmentsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    if (v >= 1)
+    {
+        w.i8(allow_replication_factor_change ? 1 : 0);
+    }
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(responses.size())) : w.count(static_cast<int32_t>(responses.size()));
+        for (const auto& e : responses)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool AlterUserScramCredentialsRequest::ScramCredentialDeletion::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -6531,6 +6852,268 @@ void DescribeUserScramCredentialsResponse::encode(writer& w, int16_t v) const
     }
 }
 
+bool ElectLeadersRequest::TopicPartitions::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic = s;
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partitions.push_back(r.i32());
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ElectLeadersRequest::TopicPartitions::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(topic, false) : w.string(topic, false);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            w.i32(e);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ElectLeadersRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    if (v >= 1)
+    {
+        election_type = r.i8();
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        topic_partitions_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        topic_partitions.clear();
+        if (n > 0)
+        {
+            topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topic_partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    timeout_ms = r.i32();
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ElectLeadersRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    if (v >= 1)
+    {
+        w.i8(election_type);
+    }
+    if (topic_partitions_null)
+        (v >= 2) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(topic_partitions.size())) : w.count(static_cast<int32_t>(topic_partitions.size()));
+        for (const auto& e : topic_partitions)
+            e.encode(w, v);
+    }
+    w.i32(timeout_ms);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ElectLeadersResponse::PartitionResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_id = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ElectLeadersResponse::PartitionResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_id);
+    w.i16(error_code);
+    (v >= 2) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ElectLeadersResponse::ReplicaElectionResult::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        topic = s;
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partition_result.clear();
+        if (n > 0)
+        {
+            partition_result.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partition_result.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ElectLeadersResponse::ReplicaElectionResult::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (v >= 2) ? w.compact_string(topic, false) : w.string(topic, false);
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(partition_result.size())) : w.count(static_cast<int32_t>(partition_result.size()));
+        for (const auto& e : partition_result)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ElectLeadersResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    if (v >= 1)
+    {
+        error_code = r.i16();
+    }
+    {
+        const int32_t n = (v >= 2) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        replica_election_results.clear();
+        if (n > 0)
+        {
+            replica_election_results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!replica_election_results.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (v >= 2)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ElectLeadersResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    if (v >= 1)
+    {
+        w.i16(error_code);
+    }
+    {
+        (v >= 2) ? w.compact_count(static_cast<int32_t>(replica_election_results.size())) : w.count(static_cast<int32_t>(replica_election_results.size()));
+        for (const auto& e : replica_election_results)
+            e.encode(w, v);
+    }
+    if (v >= 2)
+    {
+        w.uvarint(0);
+    }
+}
+
 bool FetchRequest::ReplicaState::decode(reader& r, int16_t v)
 {
     (void)v;
@@ -9365,6 +9948,309 @@ void ListOffsetsResponse::encode(writer& w, int16_t v) const
             e.encode(w, v);
     }
     if (v >= 6)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListPartitionReassignmentsRequest::ListPartitionReassignmentsTopics::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partition_indexes.clear();
+        if (n > 0)
+        {
+            partition_indexes.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                partition_indexes.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListPartitionReassignmentsRequest::ListPartitionReassignmentsTopics::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partition_indexes.size())) : w.count(static_cast<int32_t>(partition_indexes.size()));
+        for (const auto& e : partition_indexes)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListPartitionReassignmentsRequest::decode(reader& r, int16_t v)
+{
+    (void)v;
+    timeout_ms = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        topics_null = n < 0;
+        if (n < 0 && !(true))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListPartitionReassignmentsRequest::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(timeout_ms);
+    if (topics_null)
+        (true) ? w.compact_count(-1) : w.count(-1);
+    else
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListPartitionReassignmentsResponse::OngoingPartitionReassignment::decode(reader& r, int16_t v)
+{
+    (void)v;
+    partition_index = r.i32();
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        replicas.clear();
+        if (n > 0)
+        {
+            replicas.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                replicas.push_back(r.i32());
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        adding_replicas.clear();
+        if (n > 0)
+        {
+            adding_replicas.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                adding_replicas.push_back(r.i32());
+            }
+        }
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        removing_replicas.clear();
+        if (n > 0)
+        {
+            removing_replicas.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                removing_replicas.push_back(r.i32());
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListPartitionReassignmentsResponse::OngoingPartitionReassignment::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(partition_index);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(replicas.size())) : w.count(static_cast<int32_t>(replicas.size()));
+        for (const auto& e : replicas)
+            w.i32(e);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(adding_replicas.size())) : w.count(static_cast<int32_t>(adding_replicas.size()));
+        for (const auto& e : adding_replicas)
+            w.i32(e);
+    }
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(removing_replicas.size())) : w.count(static_cast<int32_t>(removing_replicas.size()));
+        for (const auto& e : removing_replicas)
+            w.i32(e);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListPartitionReassignmentsResponse::OngoingTopicReassignment::decode(reader& r, int16_t v)
+{
+    (void)v;
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(false))
+            return false;
+        name = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        partitions.clear();
+        if (n > 0)
+        {
+            partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!partitions.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListPartitionReassignmentsResponse::OngoingTopicReassignment::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    (true) ? w.compact_string(name, false) : w.string(name, false);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(partitions.size())) : w.count(static_cast<int32_t>(partitions.size()));
+        for (const auto& e : partitions)
+            e.encode(w, v);
+    }
+    if (true)
+    {
+        w.uvarint(0);
+    }
+}
+
+bool ListPartitionReassignmentsResponse::decode(reader& r, int16_t v)
+{
+    (void)v;
+    throttle_time_ms = r.i32();
+    error_code = r.i16();
+    {
+        bool is_null = false;
+        std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
+        if (is_null && !(true))
+            return false;
+        error_message_null = is_null;
+        error_message = s;
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        topics.clear();
+        if (n > 0)
+        {
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (int32_t i = 0; i < n && r.ok(); ++i)
+            {
+                if (!topics.emplace_back().decode(r, v))
+                    return false;
+            }
+        }
+    }
+    if (true)
+    {
+        const uint32_t tags = r.tag_count();
+        for (uint32_t t = 0; t < tags && r.ok(); ++t)
+        {
+            const uint32_t tag = r.uvarint32();
+            reader tr = r.sub(r.uvarint32());
+            (void)tag;
+            (void)tr;
+        }
+    }
+    return r.ok();
+}
+
+void ListPartitionReassignmentsResponse::encode(writer& w, int16_t v) const
+{
+    (void)v;
+    w.i32(throttle_time_ms);
+    w.i16(error_code);
+    (true) ? w.compact_string(error_message, error_message_null) : w.string(error_message, error_message_null);
+    {
+        (true) ? w.compact_count(static_cast<int32_t>(topics.size())) : w.count(static_cast<int32_t>(topics.size()));
+        for (const auto& e : topics)
+            e.encode(w, v);
+    }
+    if (true)
     {
         w.uvarint(0);
     }

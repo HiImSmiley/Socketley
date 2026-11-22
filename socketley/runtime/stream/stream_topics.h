@@ -58,6 +58,10 @@ struct topic_meta
     // leader epoch; empty where a partition has its leader alone at epoch 0, as on one node.
     std::vector<std::vector<int32_t>> replicas, isr;
     std::vector<int32_t> epochs;
+    // A reassignment under way (AlterPartitionReassignments): the replicas each partition gains and loses; while it
+    // runs `replicas` holds the target's followed by those it loses, and once every one it gains is in sync the
+    // ones it loses leave (Kafka's adding and removing replicas). Empty where none runs.
+    std::vector<std::vector<int32_t>> adding, removing;
     // The settings given explicitly; the rest are the broker's.
     std::map<std::string, std::string> configs;
     bool internal{false};
@@ -72,6 +76,33 @@ inline std::vector<int32_t> isr_of(const topic_meta& t, size_t p)
     return p < t.isr.size() && !t.isr[p].empty() ? t.isr[p] : std::vector<int32_t>{t.owners[p]};
 }
 inline int32_t epoch_of(const topic_meta& t, size_t p) { return p < t.epochs.size() ? t.epochs[p] : 0; }
+inline std::vector<int32_t> adding_of(const topic_meta& t, size_t p)
+{
+    return p < t.adding.size() ? t.adding[p] : std::vector<int32_t>{};
+}
+inline std::vector<int32_t> removing_of(const topic_meta& t, size_t p)
+{
+    return p < t.removing.size() ? t.removing[p] : std::vector<int32_t>{};
+}
+// The cluster's lists made as long as the partitions, each empty one filled with what the default says, before one of
+// them is set.
+inline void fill_cluster_lists(topic_meta& t)
+{
+    const size_t n = t.owners.size();
+    t.replicas.resize(n);
+    t.isr.resize(n);
+    t.epochs.resize(n);
+    t.adding.resize(n);
+    t.removing.resize(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (t.replicas[i].empty())
+            t.replicas[i] = {t.owners[i]};
+        if (t.isr[i].empty())
+            t.isr[i] = {t.owners[i]};
+    }
+}
+inline bool reassigning(const topic_meta& t, size_t p) { return !adding_of(t, p).empty() || !removing_of(t, p).empty(); }
 // min.insync.replicas: the in-sync replicas acks=all needs, 1 unless the topic says more.
 inline int64_t min_insync(const topic_meta& t)
 {
@@ -119,6 +150,16 @@ public:
     const topic_meta* find(const socketley::kafka::uuid& id) const;
     topic_meta* find_mut(std::string_view name);
     const std::map<std::string, topic_meta>& all() const { return m_topics; }
+    // The broker's settings a client changed (leader.replication.throttled.rate and the follower's), kept with the
+    // topics as `broker <key>=<value>` lines so every shard and node reads the same.
+    const std::map<std::string, std::string>& broker() const { return m_broker; }
+    void set_broker(const std::string& key, std::string value)
+    {
+        if (value.empty())
+            m_broker.erase(key);
+        else
+            m_broker[key] = std::move(value);
+    }
     void put(topic_meta t)
     {
         std::string n = t.name;
@@ -150,6 +191,7 @@ public:
 private:
     std::string m_path;
     std::map<std::string, topic_meta> m_topics;
+    std::map<std::string, std::string> m_broker;
     uint64_t m_generation{next_generation()};
 };
 

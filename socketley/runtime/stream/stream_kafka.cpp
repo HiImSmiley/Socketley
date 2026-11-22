@@ -75,8 +75,11 @@ constexpr api_range served[] = {
     {35, 1, 4},   // DescribeLogDirs
     {36, 0, 2},   // SaslAuthenticate
     {37, 0, 3},   // CreatePartitions
+    {43, 0, 2},   // ElectLeaders
     {42, 0, 2},   // DeleteGroups
     {44, 0, 1},   // IncrementalAlterConfigs
+    {45, 0, 1},   // AlterPartitionReassignments
+    {46, 0, 0},   // ListPartitionReassignments
     {47, 0, 0},   // OffsetDelete
     {60, 0, 1},   // DescribeCluster
     {48, 0, 1},   // DescribeClientQuotas
@@ -208,7 +211,7 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     // In a cluster, what changes topics is answered at the controller's node: from shard 0 of any other, the request
     // goes there whole and its answer comes back as this broker's.
     if (m_cluster && m_shard == 0 && !c->from_node && !m_cluster->is_leader() &&
-        (api == 19 || api == 20 || api == 33 || api == 37 || api == 44))
+        (api == 19 || api == 20 || api == 33 || api == 37 || api == 43 || api == 44 || api == 45 || api == 46))
     {
         std::weak_ptr<kconn> weak = c;
         m_cluster->ask_controller(*c, std::string(frame), [this, alive = m_alive, weak](bool ok, std::string_view reply) {
@@ -232,7 +235,8 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     // the shard the client asked (one a sibling passed on is said there).
     switch (c->forwarded ? -1 : api)
     {
-        case 19: case 20: case 21: case 30: case 31: case 33: case 37: case 42: case 44: case 47: case 49: case 51:
+        case 19: case 20: case 21: case 30: case 31: case 33: case 37: case 42: case 43: case 44: case 45: case 47:
+        case 49: case 51:
             for (const auto& s : k::api_specs)
                 if (s.key == api)
                     audit(std::string("request.") + s.name, "cluster", true);
@@ -288,6 +292,9 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 68: return consumer_group_heartbeat(c, v, corr, r);
         case 69: return consumer_group_describe(c, v, corr, r);
         case 75: return describe_topic_partitions(c, v, corr, r);
+        case 43: return elect_leaders(c, v, corr, r);
+        case 45: return alter_reassignments(c, v, corr, r);
+        case 46: return list_reassignments(c, v, corr, r);
         default: break;
     }
     if (!c->forwarded)
@@ -1402,12 +1409,28 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
             pd.log_start_offset = log.start();
             if (remaining <= 0 && total > 0)
                 continue;
-            const int64_t cap = std::min<int64_t>(std::max(0, fp.partition_max_bytes), remaining > 0 ? remaining : 0);
+            int64_t cap = std::min<int64_t>(std::max(0, fp.partition_max_bytes), remaining > 0 ? remaining : 0);
+            // leader.replication.throttled.rate: a throttled replica gets what the bucket holds, nothing while empty.
+            bool throttled = false;
+            if (from_replica)
+                if (const double rate = throttle_rate("leader.replication.throttled.rate");
+                    rate > 0 && replica_throttled(*tm, fp.partition, replica, broker_id(m_shard),
+                                                  "leader.replication.throttled.replicas"))
+                {
+                    const double room = m_leader_throttle.room(now_ms_, rate);
+                    if (room < 1)
+                        continue;
+                    cap = std::min<int64_t>(cap, static_cast<int64_t>(room));
+                    throttled = true;
+                }
             seglog::span s;
             switch (log.read(fp.fetch_offset, static_cast<uint32_t>(cap), s))
             {
                 case seglog::read_status::out_of_range:
                     pd.error_code = err::offset_out_of_range;
+                    // A follower told where this log starts, so one behind it begins there.
+                    if (from_replica)
+                        pd.log_start_offset = log.start();
                     w.has_error = true;
                     continue;
                 case seglog::read_status::offline:
@@ -1433,6 +1456,8 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
                 pd.records.len = s.len;
                 total += s.len;
                 remaining -= s.len;
+                if (throttled)
+                    m_leader_throttle.tokens -= s.len;
             }
         }
     }
@@ -3397,6 +3422,19 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
                 cr.config_source = 4;
                 cr.documentation_null = true;
             }
+            // The throttles a client sets (DYNAMIC_DEFAULT_BROKER_CONFIG), or Kafka's default of none.
+            for (const char* name : {"leader.replication.throttled.rate", "follower.replication.throttled.rate"})
+            {
+                if (!wanted(name))
+                    continue;
+                const auto it = m_topics.broker().find(name);
+                auto& cr = rr.configs.emplace_back();
+                cr.name = name;
+                cr.value = keep.emplace_back(it == m_topics.broker().end() ? "9223372036854775807" : it->second);
+                cr.config_type = 5;
+                cr.config_source = it == m_topics.broker().end() ? 5 : 3;
+                cr.documentation_null = true;
+            }
         }
         else
             rr.error_code = err::invalid_request;
@@ -3473,6 +3511,44 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
         results.push_back(res);
     };
+    // The broker settings a client may change: the replication throttles, kept for the whole cluster whichever broker
+    // the request names (each op: 0 set, 1 delete).
+    const auto broker_apply = [&](std::string_view name, bool validate_only,
+                                  const std::vector<std::tuple<std::string, std::string, int8_t>>& ops) {
+        one res{4, name, err::none, {}};
+        std::string why;
+        if (!administers(*c, acl_op::alter_configs, acl_resource::cluster, "kafka-cluster"))
+            res.error = err::cluster_authorization_failed;
+        else
+            for (const auto& [key, value, op] : ops)
+            {
+                if (key != "leader.replication.throttled.rate" && key != "follower.replication.throttled.rate")
+                    why = key + " is the runtime's flag or not one this broker has: change flags with socketley edit";
+                else if (op == 0)
+                {
+                    int64_t n = -1;
+                    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+                    if (ec != std::errc() || ptr != value.data() + value.size() || n < 0)
+                        why = key + " takes bytes a second, a whole number of at least 0";
+                }
+                else if (op != 1)
+                    why = "APPEND and SUBTRACT take a list setting, and " + key + " is none";
+                if (!why.empty())
+                    break;
+            }
+        if (res.error == err::none && !why.empty())
+        {
+            res.error = err::invalid_config;
+            res.message = keep.emplace_back(why);
+        }
+        else if (res.error == err::none && !validate_only)
+        {
+            for (const auto& [key, value, op] : ops)
+                m_topics.set_broker(key, op == 0 && value != "0" ? value : std::string());
+            changed = true;
+        }
+        results.push_back(res);
+    };
     const auto check = [](const std::string& key, const std::string& value, std::string& why) {
         const config_key* ck = find_config_key(key);
         if (!ck)
@@ -3489,6 +3565,15 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         if (!q.decode(r, v))
             return bad_request(c);
         for (const auto& res : q.resources)
+            if (res.resource_type == 4)
+            {
+                std::vector<std::tuple<std::string, std::string, int8_t>> ops;
+                for (const auto& cf : res.configs)
+                    ops.emplace_back(std::string(cf.name), std::string(cf.value_null ? std::string_view() : cf.value),
+                                     cf.config_operation);
+                broker_apply(res.resource_name, q.validate_only, ops);
+            }
+            else
             apply(res.resource_type, res.resource_name, q.validate_only,
                   [&](std::map<std::string, std::string>& next, std::string& why) {
                       for (const auto& cf : res.configs)
@@ -3529,6 +3614,18 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
     if (!q.decode(r, v))
         return bad_request(c);
     for (const auto& res : q.resources)
+        if (res.resource_type == 4)
+        {
+            // A whole new set: the throttles it does not name are let go.
+            std::vector<std::tuple<std::string, std::string, int8_t>> ops;
+            for (const char* key : {"leader.replication.throttled.rate", "follower.replication.throttled.rate"})
+                ops.emplace_back(key, std::string(), int8_t{1});
+            for (const auto& cf : res.configs)
+                ops.emplace_back(std::string(cf.name), std::string(cf.value_null ? std::string_view() : cf.value),
+                                 cf.value_null ? int8_t{1} : int8_t{0});
+            broker_apply(res.resource_name, q.validate_only, ops);
+        }
+        else
         apply(res.resource_type, res.resource_name, q.validate_only,
               [&](std::map<std::string, std::string>& next, std::string& why) {
                   for (const auto& cf : res.configs)
@@ -4387,6 +4484,158 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
     if (!sign_in(c, user, m_users.scram_of(user, c->sasl == 3) || m_users.hash_of(user) ? from_users : from_api))
         return refuse(err::sasl_authentication_failed, "Authentication failed: refused by the stream's script");
     answer(c, err::none, std::string(), final_msg);
+    return true;
+}
+
+// ─── leaders and reassignments (P2) ─────────────────────────────────────────
+
+bool stream_run::elect_leaders(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::ElectLeadersRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::ElectLeadersResponse resp;
+    const bool allowed = administers(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster");
+    const int8_t type = v >= 1 ? q.election_type : 0;
+    bool changed = false;
+    if (!allowed && v >= 1)
+        resp.error_code = err::cluster_authorization_failed;
+    else if (q.topic_partitions_null)
+    {
+        // Every partition: only those an election was needed for are named, as Kafka answers.
+        for (const auto& [name, tc] : m_topics.all())
+        {
+            topic_meta* tm = m_topics.find_mut(name);
+            k::ElectLeadersResponse::ReplicaElectionResult* tr = nullptr;
+            for (size_t i = 0; i < tm->owners.size(); ++i)
+            {
+                const int16_t e = allowed ? elect_partition(*tm, i, type) : err::cluster_authorization_failed;
+                if (e == err::election_not_needed)
+                    continue;
+                changed = changed || e == err::none;
+                if (!tr)
+                {
+                    tr = &resp.replica_election_results.emplace_back();
+                    tr->topic = tm->name;
+                }
+                tr->partition_result.push_back({static_cast<int32_t>(i), e, {}, true});
+            }
+        }
+    }
+    else
+        for (const auto& t : q.topic_partitions)
+        {
+            auto& tr = resp.replica_election_results.emplace_back();
+            tr.topic = t.topic;
+            topic_meta* tm = m_topics.find_mut(t.topic);
+            for (const int32_t p : t.partitions)
+            {
+                int16_t e = err::cluster_authorization_failed;
+                if (!allowed) {}
+                else if (!tm || p < 0 || static_cast<size_t>(p) >= tm->owners.size())
+                    e = err::unknown_topic_or_partition;
+                else
+                    e = elect_partition(*tm, static_cast<size_t>(p), type);
+                changed = changed || e == err::none;
+                tr.partition_result.push_back({p, e, {}, true});
+            }
+        }
+    if (changed)
+        topics_saved();
+    return answer_after_meta(c, 43, v, corr, std::move(resp), {});
+}
+
+bool stream_run::alter_reassignments(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    if (m_shard != 0 && !c->forwarded)
+        return forward(c, m_frame);
+    k::AlterPartitionReassignmentsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::AlterPartitionReassignmentsResponse resp;
+    resp.allow_replication_factor_change = q.allow_replication_factor_change;
+    resp.error_message_null = true;
+    std::deque<std::string> keep;
+    if (!administers(*c, acl_op::alter, acl_resource::cluster, "kafka-cluster"))
+    {
+        resp.error_code = err::cluster_authorization_failed;
+        respond(c, 45, v, corr, resp);
+        return true;
+    }
+    const bool allow_rf = v < 1 || q.allow_replication_factor_change;
+    bool changed = false;
+    for (const auto& t : q.topics)
+    {
+        auto& tr = resp.responses.emplace_back();
+        tr.name = t.name;
+        topic_meta* tm = m_topics.find_mut(t.name);
+        for (const auto& p : t.partitions)
+        {
+            auto& pr = tr.partitions.emplace_back();
+            pr.partition_index = p.partition_index;
+            pr.error_message_null = true;
+            std::string why;
+            if (!tm || p.partition_index < 0 || static_cast<size_t>(p.partition_index) >= tm->owners.size())
+                pr.error_code = err::unknown_topic_or_partition;
+            else
+                pr.error_code = reassign_partition(*tm, static_cast<size_t>(p.partition_index),
+                                                   p.replicas_null ? nullptr : &p.replicas, allow_rf, why, changed);
+            if (!why.empty())
+            {
+                pr.error_message = keep.emplace_back(std::move(why));
+                pr.error_message_null = false;
+            }
+        }
+    }
+    if (changed)
+        topics_saved();
+    return answer_after_meta(c, 45, v, corr, std::move(resp), std::move(keep));
+}
+
+bool stream_run::list_reassignments(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
+{
+    k::ListPartitionReassignmentsRequest q;
+    if (!q.decode(r, v))
+        return bad_request(c);
+    k::ListPartitionReassignmentsResponse resp;
+    resp.error_message_null = true;
+    if (!administers(*c, acl_op::describe, acl_resource::cluster, "kafka-cluster"))
+    {
+        resp.error_code = err::cluster_authorization_failed;
+        respond(c, 46, v, corr, resp);
+        return true;
+    }
+    const auto one = [&](const topic_meta& t, size_t p, k::ListPartitionReassignmentsResponse::OngoingTopicReassignment*& tr) {
+        if (!reassigning(t, p))
+            return;
+        if (!tr)
+        {
+            tr = &resp.topics.emplace_back();
+            tr->name = t.name;
+        }
+        tr->partitions.push_back({static_cast<int32_t>(p), replicas_of(t, p), adding_of(t, p), removing_of(t, p)});
+    };
+    if (q.topics_null)
+        for (const auto& [name, t] : m_topics.all())
+        {
+            k::ListPartitionReassignmentsResponse::OngoingTopicReassignment* tr = nullptr;
+            for (size_t i = 0; i < t.owners.size(); ++i)
+                one(t, i, tr);
+        }
+    else
+        for (const auto& t : q.topics)
+        {
+            const topic_meta* tm = m_topics.find(t.name);
+            if (!tm)
+                continue;
+            k::ListPartitionReassignmentsResponse::OngoingTopicReassignment* tr = nullptr;
+            for (const int32_t p : t.partition_indexes)
+                if (p >= 0 && static_cast<size_t>(p) < tm->owners.size())
+                    one(*tm, static_cast<size_t>(p), tr);
+        }
+    respond(c, 46, v, corr, resp);
     return true;
 }
 

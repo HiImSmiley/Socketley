@@ -420,8 +420,8 @@ bool topic_store::parse_line(std::string_view line, topic_meta& t)
         t.owners.push_back(o);
         i = e + 1;
     }
-    // '@' words are the cluster's: @r= replicas, @i= in-sync replicas, @e= leader epochs, a partition each split by
-    // '/', its brokers by '.'.
+    // '@' words are the cluster's: @r= replicas, @i= in-sync replicas, @e= leader epochs, @a= and @x= the replicas a
+    // reassignment adds and removes, a partition each split by '/', its brokers by '.'.
     const auto lists = [](std::string_view v) {
         std::vector<std::vector<int32_t>> out;
         for (size_t i = 0; i <= v.size();)
@@ -458,6 +458,16 @@ bool topic_store::parse_line(std::string_view line, topic_meta& t)
             t.isr = lists(f[i].substr(3));
             continue;
         }
+        if (f[i].starts_with("@a="))
+        {
+            t.adding = lists(f[i].substr(3));
+            continue;
+        }
+        if (f[i].starts_with("@x="))
+        {
+            t.removing = lists(f[i].substr(3));
+            continue;
+        }
         if (f[i].starts_with("@e="))
         {
             for (const auto& one : lists(f[i].substr(3)))
@@ -492,6 +502,10 @@ std::string topic_store::line_of(const topic_meta& t)
         lists("@r=", t.replicas);
     if (!t.isr.empty())
         lists("@i=", t.isr);
+    if (std::any_of(t.adding.begin(), t.adding.end(), [](const auto& v) { return !v.empty(); }))
+        lists("@a=", t.adding);
+    if (std::any_of(t.removing.begin(), t.removing.end(), [](const auto& v) { return !v.empty(); }))
+        lists("@x=", t.removing);
     if (!t.epochs.empty())
     {
         out += " @e=";
@@ -507,6 +521,7 @@ bool topic_store::load(const std::string& path, std::string& why)
 {
     m_path = path;
     m_topics.clear();
+    m_broker.clear();
     m_generation = next_generation();
     std::string text;
     if (!socketley::read_file(path, text))
@@ -524,6 +539,13 @@ bool topic_store::load(const std::string& path, std::string& why)
             nl = text.size();
         std::string_view line(text.data() + at, nl - at);
         at = nl + 1;
+        if (line.starts_with("broker "))
+        {
+            const std::string_view kv = line.substr(7);
+            if (const size_t eq = kv.find('='); eq != std::string_view::npos && eq > 0)
+                m_broker[std::string(kv.substr(0, eq))] = std::string(kv.substr(eq + 1));
+            continue;
+        }
         topic_meta t;
         if (parse_line(line, t))
         {
@@ -539,6 +561,8 @@ bool topic_store::save(std::string& why, socketley::durability sync) const
     std::string out;
     for (const auto& [name, t] : m_topics)
         out += line_of(t) + "\n";
+    for (const auto& [k, v] : m_broker)
+        out += "broker " + k + "=" + v + "\n";
     return socketley::replace_file(m_path, out, sync, &why);
 }
 

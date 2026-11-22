@@ -8,6 +8,7 @@
 //
 // Under --no-cluster every shard answers as broker 0 on -p: what another shard leads is asked of it as a Kafka request
 // of its own, and a fetch has the leading shard name the span of its file, which this shard then sends by sendfile.
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -515,6 +516,9 @@ private:
     bool describe_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_producers(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_topic_partitions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool elect_leaders(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool alter_reassignments(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool list_reassignments(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_acls(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool describe_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
     bool alter_client_quotas(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
@@ -650,8 +654,44 @@ private:
     void advance_hw(partition& p);
     // A leader's in-sync replicas shrunk or grown, proposed through shard 0 to the controller.
     void check_isr(int64_t now_ms);
-    // The controller's leader: nodes silent past the session fenced, their partitions given new leaders.
+    // The controller's leader: nodes silent past the session fenced, their partitions given new leaders; every five
+    // minutes each partition led elsewhere than its preferred replica given back to it (auto.leader.rebalance).
     void watch_nodes(int64_t now_ms);
+    int64_t m_last_rebalance_ms{0};
+    // ElectLeaders for one partition: `type` 0 its preferred replica, 1 an unclean election where no leader lives;
+    // the error Kafka names for it, `t` changed only on none.
+    int16_t elect_partition(topic_meta& t, size_t p, int8_t type);
+    // A reassignment of one partition to `target` (null: the one under way cancelled); the error, `why` its words,
+    // `changed` when `t` was.
+    int16_t reassign_partition(topic_meta& t, size_t p, const std::vector<int32_t>* target, bool allow_rf,
+                               std::string& why, bool& changed);
+    // A reassignment whose added replicas are all in sync made whole: the removed ones leave, the leader moves when
+    // it was one of them. False when it is not yet done.
+    bool finish_reassignment(topic_meta& t, size_t p);
+    // A broker id the cluster has (as Metadata names it).
+    bool broker_known(int32_t b) const;
+    // leader.replication.throttled.rate and follower.replication.throttled.rate: the bytes a second this shard
+    // serves to, and fetches as, a replica of a throttled partition (listed in the topic's
+    // *.replication.throttled.replicas, or one a reassignment adds).
+    struct byte_bucket
+    {
+        double tokens{0};
+        int64_t at_ms{-1};
+        // What may go now under `rate` bytes a second, a second's worth at most held.
+        double room(int64_t now_ms, double rate)
+        {
+            if (at_ms < 0)
+                tokens = rate;
+            else
+                tokens = std::min(rate, tokens + rate * static_cast<double>(now_ms - at_ms) / 1000.0);
+            at_ms = now_ms;
+            return tokens;
+        }
+    };
+    byte_bucket m_leader_throttle, m_follower_throttle;
+    double throttle_rate(const char* key) const;
+    // Whether `mover`'s copy of partition `p` is throttled: one a reassignment adds, or `listed` named in `key`.
+    bool replica_throttled(const topic_meta& t, int32_t p, int32_t mover, int32_t listed, const char* key) const;
     // Shard 0's node link and controller, in a cluster.
     std::unique_ptr<stream_cluster> m_cluster;
     // A client's request another node's shard 0 handed this one (the controller's node), its answer to `done`.
@@ -900,6 +940,12 @@ private:
     socketley::meta_journal m_meta;
     // Each topic's line as the journal last has it, so a save writes only what changed.
     std::map<std::string, std::string> m_meta_lines;
+    // A broker setting's place among m_meta_lines; no topic name holds a ':'.
+    static constexpr std::string_view meta_broker_key = "broker:";
+    // The records that bring the journal or the controller from m_meta_lines to the topics and broker settings now,
+    // `now` the lines they leave; and every record that makes the metadata whole, for a snapshot.
+    std::vector<std::string> meta_changes(std::map<std::string, std::string>& now) const;
+    std::vector<std::string> meta_records() const;
     // --topics, as last read.
     socketley::watched<std::vector<declared_topic>> m_declared;
     uint64_t m_declared_reads{0};

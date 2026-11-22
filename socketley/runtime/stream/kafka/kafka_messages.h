@@ -124,6 +124,66 @@ struct AlterConfigsResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct AlterPartitionReassignmentsRequest
+{
+    static constexpr int16_t api_key = 45;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct ReassignablePartition
+    {
+        int32_t partition_index{0};
+        std::vector<int32_t> replicas{};
+        bool replicas_null{true};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ReassignableTopic
+    {
+        std::string_view name{};
+        std::vector<ReassignablePartition> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t timeout_ms{60000};
+    bool allow_replication_factor_change{true};
+    std::vector<ReassignableTopic> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct AlterPartitionReassignmentsResponse
+{
+    static constexpr int16_t api_key = 45;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 1;
+    static constexpr int16_t first_flexible = 0;
+    struct ReassignablePartitionResponse
+    {
+        int32_t partition_index{0};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ReassignableTopicResponse
+    {
+        std::string_view name{};
+        std::vector<ReassignablePartitionResponse> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    bool allow_replication_factor_change{true};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{false};
+    std::vector<ReassignableTopicResponse> responses{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct AlterUserScramCredentialsRequest
 {
     static constexpr int16_t api_key = 51;
@@ -1244,6 +1304,56 @@ struct DescribeUserScramCredentialsResponse
     void encode(writer& w, int16_t v) const;
 };
 
+struct ElectLeadersRequest
+{
+    static constexpr int16_t api_key = 43;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    struct TopicPartitions
+    {
+        std::string_view topic{};
+        std::vector<int32_t> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int8_t election_type{0};
+    std::vector<TopicPartitions> topic_partitions{};
+    bool topic_partitions_null{false};
+    int32_t timeout_ms{60000};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ElectLeadersResponse
+{
+    static constexpr int16_t api_key = 43;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 2;
+    static constexpr int16_t first_flexible = 2;
+    struct PartitionResult
+    {
+        int32_t partition_id{0};
+        int16_t error_code{0};
+        std::string_view error_message{};
+        bool error_message_null{false};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct ReplicaElectionResult
+    {
+        std::string_view topic{};
+        std::vector<PartitionResult> partition_result{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::vector<ReplicaElectionResult> replica_election_results{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
 struct FetchRequest
 {
     static constexpr int16_t api_key = 1;
@@ -1730,6 +1840,57 @@ struct ListOffsetsResponse
     };
     int32_t throttle_time_ms{0};
     std::vector<ListOffsetsTopicResponse> topics{};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ListPartitionReassignmentsRequest
+{
+    static constexpr int16_t api_key = 46;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct ListPartitionReassignmentsTopics
+    {
+        std::string_view name{};
+        std::vector<int32_t> partition_indexes{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t timeout_ms{60000};
+    std::vector<ListPartitionReassignmentsTopics> topics{};
+    bool topics_null{true};
+    bool decode(reader& r, int16_t v);
+    void encode(writer& w, int16_t v) const;
+};
+
+struct ListPartitionReassignmentsResponse
+{
+    static constexpr int16_t api_key = 46;
+    static constexpr int16_t min_version = 0;
+    static constexpr int16_t max_version = 0;
+    static constexpr int16_t first_flexible = 0;
+    struct OngoingPartitionReassignment
+    {
+        int32_t partition_index{0};
+        std::vector<int32_t> replicas{};
+        std::vector<int32_t> adding_replicas{};
+        std::vector<int32_t> removing_replicas{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    struct OngoingTopicReassignment
+    {
+        std::string_view name{};
+        std::vector<OngoingPartitionReassignment> partitions{};
+        bool decode(reader& r, int16_t v);
+        void encode(writer& w, int16_t v) const;
+    };
+    int32_t throttle_time_ms{0};
+    int16_t error_code{0};
+    std::string_view error_message{};
+    bool error_message_null{false};
+    std::vector<OngoingTopicReassignment> topics{};
     bool decode(reader& r, int16_t v);
     void encode(writer& w, int16_t v) const;
 };
@@ -2324,7 +2485,10 @@ inline constexpr api_spec api_specs[] = {
     {36, "SaslAuthenticate", 0, 2, 2},
     {37, "CreatePartitions", 0, 3, 2},
     {42, "DeleteGroups", 0, 3, 2},
+    {43, "ElectLeaders", 0, 2, 2},
     {44, "IncrementalAlterConfigs", 0, 1, 1},
+    {45, "AlterPartitionReassignments", 0, 1, 0},
+    {46, "ListPartitionReassignments", 0, 0, 0},
     {47, "OffsetDelete", 0, 0, -1},
     {48, "DescribeClientQuotas", 0, 1, 1},
     {49, "AlterClientQuotas", 0, 1, 1},

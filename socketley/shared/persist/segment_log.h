@@ -227,6 +227,9 @@ public:
     // follower whose log diverged). False while a write or a room is in flight, the caller to ask again; `new_end`
     // the end it was cut to, which is at most `offset`.
     bool truncate_to(int64_t offset, int64_t& new_end);
+    // Every segment let go and the log begun again, empty, at `offset` (Kafka's truncateFullyAndStartAt): a follower
+    // whose leader's log starts past this one's end. False while a write or a room is in flight, to ask again.
+    bool start_at(int64_t offset);
     // The active segment sealed now and a new one begun (an empty one stays).
     bool roll(std::string& why);
     struct segment_info
