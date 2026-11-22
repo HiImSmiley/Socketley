@@ -5855,6 +5855,16 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
             tn_r->set_idp_audience(before.idp_audience);
         }
     };
+    // A type that reads its settings when it starts takes a changed one through a restart, and says so for any flag of
+    // its own rather than changing what a running one would not look at again.
+    const auto refused_at_start = [&](std::string_view noun, std::string_view flag) {
+        if (!is_running || !runtime_schema::offered(flag, instance->get_type()))
+            return false;
+        restore_edit();
+        std::cout << flag << " changes " << noun << " when it starts: socketley edit " << name << " " << flag
+                  << " ... --restart\n";
+        return true;
+    };
 
     for (size_t i = 2; i < pa.count; ++i)
     {
@@ -5942,68 +5952,38 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     break;
                 case runtime_tunnel:
                     // A tunnel reads its own settings when it starts, so a running one takes them through a restart.
-                    if (is_running && runtime_schema::offered(pa.args[i], type))
-                    {
-                        restore_edit();
-                        std::cout << pa.args[i] << " changes a tunnel when it starts: socketley edit " << name << " "
-                                  << pa.args[i] << " ... --restart\n";
+                    if (refused_at_start("a tunnel", pa.args[i]))
                         return 1;
-                    }
                     result = parse_tunnel_flags(static_cast<tunnel_instance*>(instance), pa, i, name);
                     break;
                 case runtime_metrics:
                     // A metrics runtime reads its own settings when it starts, as a tunnel does.
-                    if (is_running && runtime_schema::offered(pa.args[i], type))
-                    {
-                        restore_edit();
-                        std::cout << pa.args[i] << " changes a metrics runtime when it starts: socketley edit " << name
-                                  << " " << pa.args[i] << " ... --restart\n";
+                    if (refused_at_start("a metrics runtime", pa.args[i]))
                         return 1;
-                    }
                     result = parse_metrics_flags(static_cast<metrics_instance*>(instance), pa, i, name);
                     break;
                 case runtime_web:
                     // A web runtime reads its own settings when it starts, as a tunnel does.
-                    if (is_running && runtime_schema::offered(pa.args[i], type))
-                    {
-                        restore_edit();
-                        std::cout << pa.args[i] << " changes a web runtime when it starts: socketley edit " << name
-                                  << " " << pa.args[i] << " ... --restart\n";
+                    if (refused_at_start("a web runtime", pa.args[i]))
                         return 1;
-                    }
                     result = parse_web_flags(static_cast<web_instance*>(instance), pa, i, name);
                     break;
                 case runtime_stream:
                     // A stream reads its own settings when it starts, as a tunnel does.
-                    if (is_running && runtime_schema::offered(pa.args[i], type))
-                    {
-                        restore_edit();
-                        std::cout << pa.args[i] << " changes a stream when it starts: socketley edit " << name << " "
-                                  << pa.args[i] << " ... --restart\n";
+                    if (refused_at_start("a stream", pa.args[i]))
                         return 1;
-                    }
                     result = parse_stream_flags(static_cast<stream_instance*>(instance), pa, i, name);
                     break;
                 case runtime_search:
                     // A search runtime reads its own settings when it starts, as a tunnel does.
-                    if (is_running && runtime_schema::offered(pa.args[i], type))
-                    {
-                        restore_edit();
-                        std::cout << pa.args[i] << " changes a search runtime when it starts: socketley edit " << name
-                                  << " " << pa.args[i] << " ... --restart\n";
+                    if (refused_at_start("a search runtime", pa.args[i]))
                         return 1;
-                    }
                     result = parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
                     break;
                 case runtime_mesh:
                     // A mesh runtime reads its own settings when it starts, as a tunnel does.
-                    if (is_running && runtime_schema::offered(pa.args[i], type))
-                    {
-                        restore_edit();
-                        std::cout << pa.args[i] << " changes a mesh runtime when it starts: socketley edit " << name
-                                  << " " << pa.args[i] << " ... --restart\n";
+                    if (refused_at_start("a mesh runtime", pa.args[i]))
                         return 1;
-                    }
                     result = parse_mesh_flags(static_cast<mesh_instance*>(instance), pa, i, name);
                     break;
                 default:

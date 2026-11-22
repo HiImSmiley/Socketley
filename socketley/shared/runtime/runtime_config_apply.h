@@ -99,6 +99,10 @@ inline constexpr std::string_view live_config_keys[] = {
     "backend_timeout", "retry_count", "retry_all", "max_bytes", "blocklist", "allowlist", "block_answer", "policy",
     "logs_keep", "keys"};
 
+// The types that read every setting of their own when they start, so a running one takes none of the keys above and
+// `edit` refuses its flags with --restart named (daemon_handler's edit).
+inline constexpr std::string_view start_only_types[] = {"tunnel", "metrics", "web", "stream", "search", "mesh"};
+
 // A server's own fields. An upstream whose port is no port is said into `refusal` and the rest left unapplied when
 // one is given, and logged and skipped when not, since a restore has nobody to refuse to.
 bool apply_server_config(server_instance& srv, const runtime_config& cfg, bool by_presence = false,

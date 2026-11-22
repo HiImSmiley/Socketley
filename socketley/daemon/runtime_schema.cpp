@@ -738,6 +738,14 @@ const std::string& json()
             f3 = false;
             socketley::json::quote_into(o, k);
         }
+        o += "],\"start_only\":[";
+        bool f4 = true;
+        for (std::string_view t : start_only_types)
+        {
+            o += f4 ? "" : ",";
+            f4 = false;
+            socketley::json::quote_into(o, t);
+        }
         o += "]}";
         return o;
     }();

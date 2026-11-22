@@ -254,7 +254,14 @@ bool stream_run::start(std::string& why)
             m_own->use_kernel_tls(kernel_tls_min);
         }
         if (!m_own->listen_tcp(m_owner.get_bind_address(), broker_port(m_shard), false, false, why))
+        {
+            // A stream of N shards takes -p and the N ports after it, which a user who gave -p alone may not expect.
+            why = "port " + std::to_string(broker_port(m_shard)) + ", shard " + std::to_string(m_shard) +
+                  "'s broker (a stream of " + std::to_string(m_shards) + " shards takes ports " +
+                  std::to_string(m_port) + "-" + std::to_string(m_port + m_shards) + ", or -p alone with --no-cluster): " +
+                  why;
             return false;
+        }
         m_own->start_accepting();
     }
     if (const uint16_t web = m_owner.get_web_port())

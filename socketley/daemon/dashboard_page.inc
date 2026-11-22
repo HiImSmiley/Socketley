@@ -890,7 +890,7 @@ async function editDlg(r) {
       running ? el('span', { class: 'chip', style: 'font-size:10.5px;margin-left:6px;padding:1px 7px', title: 'A running runtime is stopped to be renamed', text: 'restart' }) : null),
     nameIn, el('div', { class: 'h', text: 'Letters, digits, - _ and ., up to 128, not beginning with a dot.' })));
   let renamed = '';
-  const LIVE = new Set((schema && schema.live) || []);
+  const LIVE = new Set(((schema && schema.start_only) || []).includes(r.type) ? [] : (schema && schema.live) || []);
   const raw = el('textarea', { class: 'inp', spellcheck: 'false' }); raw.value = JSON.stringify(conf, null, 2);
   const rawBox = el('div', { hidden: true }, el('p', { class: 'mut', style: 'font-size:12.5px', text: 'The whole configuration as import takes it. What a running runtime cannot change while it runs is refused: stop it first.' }), raw);
   let rawOn = false;
@@ -1182,7 +1182,7 @@ async function tunnelDlg(r) {
 function form(type, conf, editing, running) {
   const box = el('div');
   // What a running runtime takes at once; the rest of an edit waits for its next start, and says so.
-  const LIVE = new Set((schema && schema.live) || []);
+  const LIVE = new Set(((schema && schema.start_only) || []).includes(type) ? [] : (schema && schema.live) || []);
   const vals = new Map();
   const sections = new Map();
   // A tunnel being edited is an edge or an agent already, and the other's fields are ones it refuses.
