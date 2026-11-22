@@ -706,9 +706,24 @@ async function domains() {
   if (d.zones.length) {
     C.append(el('section', { class: 'sec' }, el('h2', {}, el('span', { class: 'hb' }, ico('dns')), el('span', { text: 'Zones' }), el('span', { class: 'n', text: String(d.zones.length) }))));
     const T = el('table', { class: 'mtbl' });
-    T.append(el('tr', {}, el('th', { text: 'Zone' }), el('th', { text: 'Served by' }), el('th', { text: 'Serial' }), el('th')));
+    T.append(el('tr', {}, el('th', { text: 'Zone' }), el('th', { text: 'Served by' }), el('th', { text: 'Serial' }), el('th', { text: 'Checked from outside' }), el('th')));
+    // Each runtime's self-check (socketley <ns> check, every 15 minutes): zone_check_<check>_<zone> lines of its stats.
+    const checks = {};
+    for (const n of [...new Set(d.zones.map(z => z.runtime))]) {
+      let st; try { st = await run('stats', n); } catch (e) { continue; }
+      for (const l of (st.out || '').split('\n')) {
+        const m = /^zone_check_(delegation|ns|glue|ds|chain|serial|signatures)_(.+):(\d)$/.exec(l);
+        if (m) (checks[m[2]] = checks[m[2]] || []).push([m[1], m[3] === '1']);
+      }
+    }
+    if (view.at !== 'dom') return;
+    const chipsOf = z => {
+      const cs = checks[(z.origin || '').replace(/\.$/, '')];
+      if (!cs) return el('span', { class: 'mut', style: 'font-size:12px', text: 'not checked yet' });
+      return el('span', {}, ...cs.map(([c, ok]) => el('span', { class: ok ? 'ok2' : 'bad2', style: 'font-size:12px;margin-right:8px', title: ok ? c + ': good' : c + ': failing (socketley ' + z.runtime + ' check says why)', text: (ok ? '✓ ' : '✗ ') + c })));
+    };
     for (const z of d.zones) T.append(el('tr', {}, el('td', { class: 'w' }, el('b', { text: z.origin || z.path }), z.error ? el('div', { class: 'bad2', style: 'font-size:12px', text: z.error }) : null),
-      el('td', {}, rtLink(z.runtime)), el('td', { class: 'mut num', text: String(z.serial || '—') }),
+      el('td', {}, rtLink(z.runtime)), el('td', { class: 'mut num', text: String(z.serial || '—') }), el('td', {}, chipsOf(z)),
       el('td', { class: 'r' }, me && me.user ? btn('edit', 'Edit records', () => zoneDlg(z), 'sm') : null)));
     C.append(T);
   }
