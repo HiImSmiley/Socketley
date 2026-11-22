@@ -2065,7 +2065,8 @@ void stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint
 
 // Records as the CLI prints them, from `from`: a count, the offset after them, then each one's offset, timestamp, key
 // and value as bytes; compressed batches opened.
-std::string stream_run::consume_records(partition& part, int64_t from, uint32_t count, uint32_t& n, int64_t& next)
+std::string stream_run::consume_records(partition& part, int64_t from, uint32_t count, uint32_t& n, int64_t& next,
+                                        bool headers)
 {
     partition* p = &part;
     socketley::bytes::writer w;
@@ -2097,6 +2098,15 @@ std::string stream_run::consume_records(partition& part, int64_t from, uint32_t 
                 one.u64(static_cast<uint64_t>(rec.timestamp));
                 one.bytes(rec.key);
                 one.bytes(rec.value);
+                if (headers)
+                {
+                    one.u32(static_cast<uint32_t>(rec.headers.size()));
+                    for (const auto& hv : rec.headers)
+                    {
+                        one.bytes(hv.key);
+                        one.bytes(hv.value);
+                    }
+                }
                 body += one.take();
                 ++n;
             }, bad_open);
@@ -2680,11 +2690,14 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                     off = std::clamp(off, p->log->start(), p->log->high_watermark());
                 }
             }
-            uint32_t wait_ms = 0, hold_ms = 0;
+            uint32_t wait_ms = 0, hold_ms = 0, flags = 0;
             if (r.left() >= 4)
                 r.u32(wait_ms);
             if (r.left() >= 4)
                 r.u32(hold_ms);
+            // Bit 0: each record's headers after its value (the CLI's --print headers and --format json).
+            if (r.left() >= 4)
+                r.u32(flags);
             // A script's subscription asks again later for what its function would not take: answered no sooner.
             if (hold_ms > 0)
             {
@@ -2694,7 +2707,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             }
             uint32_t n = 0;
             int64_t next = off;
-            std::string out = consume_records(*p, off, count, n, next);
+            std::string out = consume_records(*p, off, count, n, next, flags & 1);
             // A script's subscription waits at the end for what comes next, up to ten seconds, which the channel's
             // parked deadline of thirty is well past.
             if (n == 0 && wait_ms > 0 && off >= p->log->high_watermark())

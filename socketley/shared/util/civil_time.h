@@ -3,6 +3,7 @@
 // its time zone lock: a time's fields and back, ISO 8601 read, and the times a command line names. Lifted from the
 // storage runtime's S3 names, where the over ten copies in the tree came from.
 #include <charconv>
+#include <cstdio>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -124,6 +125,16 @@ inline bool parse_iso8601(std::string_view s, int64_t& ms, bool& midnight)
     ms = secs * 1000;
     midnight = secs % 86400 == 0 && zero_fraction;
     return true;
+}
+
+// 2006-01-02T15:04:05.000Z of a time in UTC ms.
+inline std::string iso8601_of(int64_t ms)
+{
+    const utc_fields f = utc_of(ms);
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%04lld-%02u-%02uT%02u:%02u:%02u.%03uZ", static_cast<long long>(f.year), f.month,
+                  f.day, f.hour, f.minute, f.second, f.milli);
+    return buf;
 }
 
 // A time as a person types it on a command line, in UTC ms: an ISO date or date and time (2026-11-01,

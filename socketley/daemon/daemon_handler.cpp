@@ -8,6 +8,7 @@
 #include "../shared/util/random_id.h"
 #include "../shared/runtime/type_registry.h"
 #include "../shared/runtime/stats_text.h"
+#include "../shared/util/civil_time.h"
 #include "../shared/loop/event_loop.h"
 #include "../shared/net/scoped_fd.h"
 #include "../shared/runtime/process_identity.h"
@@ -4537,14 +4538,39 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
     if (verb == "consume" && pa.count >= 4)
     {
         const std::string topic(pa.args[3]);
-        std::string from = "earliest";
-        bool json = false;
+        std::string from = "earliest", group;
+        bool json = false, cursor = false;
         uint32_t partition = UINT32_MAX, count = 100;
+        // --to: an offset each partition stops before, or a time no record at or past is printed.
+        int64_t to_offset = -1, to_time = -1;
+        // --print key,headers,offset,time: what raw output puts before each value, tab-separated.
+        bool print_key = false, print_headers = false, print_offset = false, print_time = false;
+        // The CLI's --follow goes on where it left off: partition:offset pairs, and a cursor line asked back.
+        std::map<uint32_t, int64_t> at;
+        const int64_t now_ms = socketley::wall::now_ms();
+        // earliest, latest, an offset, how long ago (1h), or a time (2026-11-01, 03:00, -1h): as the shard reads it.
+        const auto when = [&](const std::string& v, std::string& to) {
+            uint64_t secs = 0;
+            int64_t ms = 0;
+            if (v == "earliest" || v == "latest" || std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+                to = v;
+            else if (parse_duration_seconds(v, 100ull * 365 * 86400, secs) == duration_parse::ok)
+                to = "@" + std::to_string(now_ms - static_cast<int64_t>(secs) * 1000);
+            else if (socketley::civil::parse_when(v, now_ms, ms))
+                to = "@" + std::to_string(ms);
+            else
+                return false;
+            return true;
+        };
         for (size_t i = 4; i < pa.count; ++i)
         {
             const std::string_view f = pa.args[i];
+            if (f == "--cursor")
+            {
+                cursor = true;
+                continue;
+            }
             const std::string v = f.starts_with("--") ? value_of(i) : std::string();
-            uint64_t secs = 0;
             if (f == "--partition" && std::from_chars(v.data(), v.data() + v.size(), partition).ec == std::errc() && !v.empty())
                 continue;
             if (f == "--count" && std::from_chars(v.data(), v.data() + v.size(), count).ec == std::errc() && !v.empty())
@@ -4554,24 +4580,107 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 json = v == "json";
                 continue;
             }
+            if (f == "--group" && !v.empty())
+            {
+                group = v;
+                continue;
+            }
             if (f == "--from" && !v.empty())
             {
-                if (v == "earliest" || v == "latest" || std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
-                    from = v;
-                else if (parse_duration_seconds(v, 100ull * 365 * 86400, secs) == duration_parse::ok)
-                    from = "@" + std::to_string(socketley::wall::now_ms() - static_cast<int64_t>(secs) * 1000);
-                else
+                if (!when(v, from))
                 {
-                    conn->write_buf = "--from requires earliest, latest, an offset or how long ago, as 1h\n";
+                    conn->write_buf = "--from requires earliest, latest, an offset, how long ago (1h) or a time "
+                                      "(2026-11-01, 2026-11-01T03:00, 03:00, -1h)\n";
                     return 1;
+                }
+                continue;
+            }
+            if (f == "--to" && !v.empty())
+            {
+                std::string t;
+                if (!when(v, t) || t == "earliest")
+                {
+                    conn->write_buf = "--to requires latest, an offset, how long ago or a time\n";
+                    return 1;
+                }
+                if (t == "latest")
+                    to_time = now_ms;
+                else if (t.front() == '@')
+                    to_time = std::strtoll(t.c_str() + 1, nullptr, 10);
+                else
+                    to_offset = std::strtoll(t.c_str(), nullptr, 10);
+                continue;
+            }
+            if (f == "--print" && !v.empty())
+            {
+                for (std::string_view rest = v; !rest.empty();)
+                {
+                    const size_t comma = rest.find(',');
+                    const std::string_view w = rest.substr(0, comma);
+                    rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+                    if (w == "key") print_key = true;
+                    else if (w == "headers") print_headers = true;
+                    else if (w == "offset") print_offset = true;
+                    else if (w == "time") print_time = true;
+                    else
+                    {
+                        conn->write_buf = "--print takes key, headers, offset and time, comma-separated\n";
+                        return 1;
+                    }
+                }
+                continue;
+            }
+            if (f == "--from-offsets" && !v.empty())
+            {
+                for (std::string_view rest = v; !rest.empty();)
+                {
+                    const size_t comma = rest.find(',');
+                    const std::string_view w = rest.substr(0, comma);
+                    rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+                    uint32_t pp = 0;
+                    int64_t oo = 0;
+                    const size_t colon = w.find(':');
+                    if (colon == std::string_view::npos ||
+                        std::from_chars(w.data(), w.data() + colon, pp).ec != std::errc() ||
+                        std::from_chars(w.data() + colon + 1, w.data() + w.size(), oo).ec != std::errc())
+                        return told("error: --from-offsets is partition:offset pairs");
+                    at[pp] = oo;
                 }
                 continue;
             }
             conn->write_buf = command_usage::line("stream");
             return 1;
         }
+        // A group's reading goes on from what it committed, and commits what was printed.
+        std::map<uint32_t, int64_t> committed;
+        if (!group.empty())
+        {
+            auto w = start(sm::verb::lag_all);
+            w.bytes(group);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            for (size_t i = 0; i < reply.size();)
+            {
+                const size_t nl = std::min(reply.find('\n', i), reply.size());
+                const std::string line = reply.substr(i, nl - i);
+                i = nl + 1;
+                std::vector<std::string> f;
+                for (size_t j = 0; j <= line.size();)
+                {
+                    const size_t tab = std::min(line.find('\t', j), line.size());
+                    f.push_back(line.substr(j, tab - j));
+                    j = tab + 1;
+                }
+                if (f.size() >= 4 && f[1] == topic)
+                    committed[static_cast<uint32_t>(std::strtoul(f[2].c_str(), nullptr, 10))] =
+                        std::strtoll(f[3].c_str(), nullptr, 10);
+            }
+        }
+        const bool headers = print_headers || json;
         std::string out;
+        std::map<uint32_t, int64_t> next_of;
         uint32_t got = 0;
+        bool all_done = true;
         for (uint32_t p = partition == UINT32_MAX ? 0 : partition; got < count; ++p)
         {
             auto where = start(sm::verb::where);
@@ -4589,11 +4698,27 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                     break;
                 return told(reply);
             }
+            std::string start_at = from;
+            if (auto it = at.find(part); it != at.end())
+                start_at = std::to_string(it->second);
+            else if (auto c = committed.find(part); c != committed.end() && c->second >= 0)
+                start_at = std::to_string(c->second);
+            if (to_offset >= 0 && !start_at.empty() && start_at.front() != '@' && start_at != "earliest" &&
+                start_at != "latest" && std::strtoll(start_at.c_str(), nullptr, 10) >= to_offset)
+            {
+                next_of[part] = std::strtoll(start_at.c_str(), nullptr, 10);
+                if (partition != UINT32_MAX)
+                    break;
+                continue;
+            }
             auto w = start(sm::verb::consume);
             w.bytes(topic);
             w.u32(part);
-            w.bytes(from);
+            w.bytes(start_at);
             w.u32(count - got);
+            w.u32(0);   // no wait
+            w.u32(0);   // no hold
+            w.u32(headers ? 1u : 0u);
             if (!ask(shard, w.take(), reply))
                 return 2;
             if (reply.starts_with("error: "))
@@ -4603,22 +4728,100 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             uint64_t next = 0;
             if (!r.u32(n) || !r.u64(next))
                 return told("error: the records did not arrive whole");
+            int64_t last_printed = -1;
+            bool stopped = false;
             for (uint32_t k = 0; k < n; ++k)
             {
                 uint64_t off = 0, ts = 0;
                 std::string key, value;
+                std::vector<std::pair<std::string, std::string>> hs;
                 if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 30) || !r.bytes(value, 1u << 30))
                     return told("error: the records did not arrive whole");
+                if (headers)
+                {
+                    uint32_t hn = 0;
+                    if (!r.u32(hn))
+                        return told("error: the records did not arrive whole");
+                    for (uint32_t j = 0; j < hn; ++j)
+                    {
+                        std::string hk, hv;
+                        if (!r.bytes(hk, 1u << 20) || !r.bytes(hv, 1u << 30))
+                            return told("error: the records did not arrive whole");
+                        hs.emplace_back(std::move(hk), std::move(hv));
+                    }
+                }
+                if ((to_offset >= 0 && static_cast<int64_t>(off) >= to_offset) ||
+                    (to_time >= 0 && static_cast<int64_t>(ts) >= to_time))
+                {
+                    stopped = true;
+                    break;
+                }
                 if (json)
+                {
                     out += "{\"partition\":" + std::to_string(part) + ",\"offset\":" + std::to_string(off) +
                            ",\"timestamp\":" + std::to_string(static_cast<int64_t>(ts)) + ",\"key\":" +
-                           socketley::json::quote(key) + ",\"value\":" + socketley::json::quote(value) + "}\n";
+                           socketley::json::quote(key) + ",\"headers\":{";
+                    for (size_t j = 0; j < hs.size(); ++j)
+                        out += (j ? "," : "") + socketley::json::quote(hs[j].first) + ":" + socketley::json::quote(hs[j].second);
+                    out += "},\"value\":" + socketley::json::quote(value) + "}\n";
+                }
                 else
+                {
+                    if (print_offset)
+                        out += std::to_string(part) + ":" + std::to_string(off) + "\t";
+                    if (print_time)
+                        out += socketley::civil::iso8601_of(static_cast<int64_t>(ts)) + "\t";
+                    if (print_key)
+                        out += key + "\t";
+                    if (print_headers)
+                    {
+                        for (size_t j = 0; j < hs.size(); ++j)
+                            out += (j ? "," : "") + hs[j].first + "=" + hs[j].second;
+                        out += "\t";
+                    }
                     out += value + "\n";
+                }
+                last_printed = static_cast<int64_t>(off);
                 ++got;
+            }
+            const int64_t resume = stopped ? (last_printed >= 0 ? last_printed + 1 : static_cast<int64_t>(next))
+                                           : static_cast<int64_t>(next);
+            next_of[part] = resume;
+            if (!stopped)
+                all_done = false;
+            // What was printed for a group is committed, as a consumer of it commits after it has the records.
+            if (!group.empty() && last_printed >= 0)
+            {
+                auto cw = start(sm::verb::commit);
+                cw.bytes(group);
+                cw.bytes(topic);
+                cw.u32(part);
+                cw.u64(static_cast<uint64_t>(last_printed + 1));
+                cw.bytes("");
+                if (!ask(0, cw.take(), reply))
+                    return 2;
+                if (reply.starts_with("error: "))
+                    return told(reply);
             }
             if (partition != UINT32_MAX)
                 break;
+        }
+        // The CLI's --follow asks again from here: a line it takes off, never printed.
+        if (cursor)
+        {
+            out += "\x1e";
+            if ((to_offset >= 0 || to_time >= 0) && all_done)
+                out += "done";
+            else
+            {
+                bool first = true;
+                for (const auto& [pp, oo] : next_of)
+                {
+                    out += (first ? "" : ",") + std::to_string(pp) + ":" + std::to_string(oo);
+                    first = false;
+                }
+            }
+            out += "\n";
         }
         conn->write_buf = std::move(out);
         return 0;

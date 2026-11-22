@@ -601,7 +601,10 @@ private:
     bool m_disk_low{false};
     uint64_t m_lag_sum{0}, m_lag_max{0}, m_lag_partitions{0};
     uint32_t coordinator_shard(std::string_view group) const;
-    std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next);
+    // Up to `count` records from `from`: u32 n, u64 next, then each u64 offset, u64 timestamp, bytes key, bytes value,
+    // and with `headers` a u32 count and each header's key and value after it.
+    std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next,
+                                bool headers = false);
     void wake_consumes(partition& p);
     void expire_consumes(int64_t now);
     std::string lag_lines(std::string_view group);
