@@ -29,6 +29,7 @@
 #include "stream_routes.h"
 #include "stream_cdc.h"
 #include "../../shared/http/outbound_http.h"
+#include "../../shared/http/notifier.h"
 #include "../../shared/net/reconnect_policy.h"
 #include "stream_scram.h"
 #include "stream_topics.h"
@@ -481,6 +482,8 @@ private:
     // `<state>/partitions`: each topic's partitions and the shard leading each, for other runtimes' processes
     // (shared/ipc/stream_partition_map.h); written by whichever shard changed the topics, and by shard 0 at start.
     void write_partition_map();
+    // One of the stream's own events to every --notify-targets target: `event` and the JSON fields after it.
+    void notify(std::string_view event, std::string_view fields);
     void add_partition_dir(partition& p);
     std::string partition_dir(std::string_view topic, int32_t index) const;
     void recover_producer(partition& p, const seglog::batch_view& b);
@@ -643,6 +646,10 @@ private:
     // --topics, as last read.
     socketley::watched<std::vector<declared_topic>> m_declared;
     uint64_t m_declared_reads{0};
+    // --notify-targets: the outbox and its targets' names; whether this shard said its logs are full.
+    std::unique_ptr<socketley::notifier> m_notify;
+    std::vector<std::string> m_notify_names;
+    bool m_full_said{false};
     bool m_mtls{false};
     // Client quotas, kept by shard 0 in <state>/stream/<name>/meta/quotas and metered by each shard on its own.
     quota_table m_quota;

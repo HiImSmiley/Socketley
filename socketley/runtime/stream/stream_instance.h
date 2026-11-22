@@ -70,6 +70,9 @@ public:
     // Partitions of a topic created without saying how many (--partitions).
     void set_partitions(uint32_t n) { m_partitions = n; }
     uint32_t get_partitions() const { return m_partitions; }
+    // Who is told of the stream's own events: topics made, grown and deleted, the logs full (--notify-targets).
+    void set_notify_targets(std::string_view path) { m_notify = std::string(path); }
+    std::string_view get_notify_targets() const { return m_notify; }
     // The dns runtime whose entrance's certificate the Kafka ports present under --tls without --cert (--dns).
     void set_dns(std::string_view rt) { m_dns = std::string(rt); }
     std::string_view get_dns() const { return m_dns; }
@@ -127,6 +130,7 @@ private:
     uint32_t m_partitions{1};
     uint32_t m_replicas{1};
     std::string m_dns;
+    std::string m_notify;
     std::string m_topics;
     bool m_auto_create{false};
     uint32_t m_max_packet{100u << 20};

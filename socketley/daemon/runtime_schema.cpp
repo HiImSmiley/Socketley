@@ -252,6 +252,7 @@ constexpr row rows[] = {
     {"--partitions", "L", "int", "Partitions", "Partitions of a topic made without saying how many.", "Stream", {}, "6"},
     {"--cluster", "L", "switch", "A broker per shard", "Each shard a broker on a port of its own after -p (the default above one shard).", "Stream"},
     {"--no-cluster", "L", "switch", "One broker", "Every shard answers as one broker on -p, passing on what another shard leads.", "Stream"},
+    {"--notify-targets", "L", "path", "Event targets", "Who is told of the stream's own events (a topic made, grown or deleted, the logs full): webhooks and other runtimes, one `name url` per line.", "Stream", {}, "/etc/socketley/stream.targets"},
     {"--dns", "L", "text", "DNS runtime", "The dns runtime whose entrance's certificate the Kafka ports present under --tls when no --cert is given.", "Stream", {}, "ns"},
     {"--replicas", "L", "int", "Replicas", "Copies of a topic made without saying how many; 1 on a stream of one node.", "Stream", {}, "1"},
     {"--topics", "L", "path", "Declared topics", "A file of topics, `topic <name> [setting=value …]` a line, made and changed to match at start and whenever it changes; a topic goes only with the word delete.", "Stream", {}, "/etc/socketley/stream.topics"},

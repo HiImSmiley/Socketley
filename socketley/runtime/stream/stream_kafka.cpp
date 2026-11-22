@@ -882,6 +882,13 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 e = err::policy_violation;
                 pr.error_message = "the stream holds its --max-bytes";
                 pr.error_message_null = false;
+                if (!m_full_said)
+                {
+                    m_full_said = true;
+                    notify("stream.storage.full", "\"shard\":" + std::to_string(m_shard) + ",\"bytes\":" +
+                                                      std::to_string(m_total_bytes) + ",\"max_bytes\":" +
+                                                      std::to_string(m_owner.get_max_bytes()));
+                }
             }
             if (e)
             {

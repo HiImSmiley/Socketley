@@ -318,6 +318,7 @@ struct runtime_config
     uint32_t stream_partitions = 1;
     uint32_t stream_replicas = 1;
     std::string stream_dns;
+    std::string stream_notify;
     std::string stream_topics;
     bool stream_auto_create = false;
     uint32_t stream_max_packet = 100u << 20;

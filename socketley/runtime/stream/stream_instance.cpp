@@ -65,6 +65,8 @@ std::string stream_instance::config_refusal() const
     if (m_replicas > 1)
         return "stream: --replicas " + std::to_string(m_replicas) +
                " needs as many nodes, and a stream without --nodes is one: every topic has one copy\n";
+    if (!m_notify.empty() && m_notify.front() != '/')
+        return "stream: --notify-targets requires the absolute path of a file of `name url` lines\n";
     if (!m_topics.empty() && m_topics.front() != '/')
         return "stream: --topics requires the absolute path of a file of declared topics, `topic <name> [setting=value …]` a line\n";
     if (m_partitions < 1 || m_partitions > 10000)

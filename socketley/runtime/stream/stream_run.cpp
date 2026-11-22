@@ -27,6 +27,7 @@
 #include "../../shared/runtime/stats_text.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/persist/segment_log_codec.h"
+#include "../../shared/json/json_escape.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/logging.h"
@@ -142,6 +143,19 @@ bool stream_run::start(std::string& why)
         return false;
     if (!open_partitions(why) || !open_offsets(why))
         return false;
+    if (const std::string path(m_owner.get_notify_targets()); !path.empty())
+    {
+        std::vector<socketley::notify_target> targets;
+        if (!socketley::load_notify_targets(path, targets, why))
+            return false;
+        for (const auto& t : targets)
+            m_notify_names.push_back(t.name);
+        m_notify = std::make_unique<socketley::notifier>(m_loop, m_io, this, "stream " + std::string(m_owner.get_name()));
+        m_notify->set_targets(std::move(targets));
+        m_notify->set_runtimes(m_owner.get_runtime_manager(), std::string(m_owner.get_name()));
+        if (!m_notify->open(m_state_dir, ".notify", m_shard, [](std::string_view) { return true; }, why))
+            return false;
+    }
     if (m_shard == 0)
     {
         if (const std::string_view t = m_owner.get_topics(); !t.empty())
@@ -277,6 +291,8 @@ void stream_run::stop()
         m_own->stop();
     if (m_web)
         m_web->stop();
+    if (m_notify)
+        m_notify->stop();
     for (auto& [name, parts] : m_parts)
         for (auto& p : parts)
             if (p && p->log)
@@ -301,6 +317,11 @@ void stream_run::on_cqe(struct io_uring_cqe* cqe)
     if (file_io::owns_type(req->type))
     {
         m_io.on_cqe(cqe);
+        return;
+    }
+    if (m_notify && m_notify->owns(req))
+    {
+        m_notify->on_timer();
         return;
     }
     if (m_boot.on_cqe(req, cqe))
@@ -404,6 +425,14 @@ void stream_run::tick()
         if (!m_owner.get_acl().empty())
             load_acl(false);
         load_meta();
+        // Full said once, and freed said once the logs are a tenth below the bound again.
+        if (m_full_said && m_total_bytes < m_owner.get_max_bytes() / 10 * 9)
+        {
+            m_full_said = false;
+            notify("stream.storage.freed", "\"shard\":" + std::to_string(m_shard) + ",\"bytes\":" +
+                                               std::to_string(m_total_bytes) + ",\"max_bytes\":" +
+                                               std::to_string(m_owner.get_max_bytes()));
+        }
         if (m_shard == 0)
             if (std::string why; !apply_declared(why))
                 LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why + "; the topics stay as they are").c_str());
@@ -1216,6 +1245,25 @@ void stream_run::write_partition_map()
         LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": the partition map: " + why).c_str());
 }
 
+void stream_run::notify(std::string_view event, std::string_view fields)
+{
+    if (!m_notify)
+        return;
+    std::string j = "{\"event\":";
+    socketley::json::quote_into(j, event);
+    j += ",\"stream\":";
+    socketley::json::quote_into(j, m_owner.get_name());
+    j += ",\"time\":" + std::to_string(wall::now_ms());
+    if (!fields.empty())
+    {
+        j += ',';
+        j += fields;
+    }
+    j += '}';
+    for (const auto& n : m_notify_names)
+        m_notify->add(n, j, "stream/" + std::string(m_owner.get_name()));
+}
+
 void stream_run::tell_siblings()
 {
     write_partition_map();
@@ -1230,6 +1278,7 @@ void stream_run::tell_siblings()
 
 void stream_run::grow_topic(topic_meta& t, int32_t count)
 {
+    const size_t was = t.owners.size();
     std::vector<size_t> load(m_shards ? m_shards : 1, 0);
     for (const auto& [n, other] : m_topics.all())
         for (const int32_t o : other.owners)
@@ -1239,6 +1288,13 @@ void stream_run::grow_topic(topic_meta& t, int32_t count)
         const size_t s = static_cast<size_t>(std::min_element(load.begin(), load.end()) - load.begin());
         t.owners.push_back(static_cast<int32_t>(s));
         ++load[s];
+    }
+    if (t.owners.size() != was)
+    {
+        std::string f = "\"topic\":";
+        socketley::json::quote_into(f, t.name);
+        f += ",\"partitions\":" + std::to_string(t.owners.size()) + ",\"before\":" + std::to_string(was);
+        notify("stream.topic.grown", f);
     }
 }
 
@@ -1383,6 +1439,10 @@ int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
     if (!open_partitions(why))
         LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
     tell_siblings();
+    std::string f = "\"topic\":";
+    socketley::json::quote_into(f, name);
+    f += ",\"partitions\":" + std::to_string(partitions);
+    notify("stream.topic.created", f);
     return err::none;
 }
 
@@ -1412,10 +1472,15 @@ int16_t stream_run::delete_topic(std::string_view name, std::string& why)
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+    const std::string gone(name);
     m_topics.erase(name);
     if (!m_topics.save(why))
         return err::unknown_server_error;
     tell_siblings();
+    std::string f = "\"topic\":";
+    socketley::json::quote_into(f, gone);
+    f += ",\"partitions\":" + std::to_string(n);
+    notify("stream.topic.deleted", f);
     return err::none;
 }
 

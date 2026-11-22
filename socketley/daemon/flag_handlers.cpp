@@ -2909,6 +2909,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             sm->set_partitions(static_cast<uint32_t>(n));
             return 0;
         }
+        // Who is told of the stream's own events, `name url` a line, as storage's and mail's --notify-targets.
+        case fnv1a("--notify-targets"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--notify-targets requires the absolute path of a file of `name url` lines\n";
+                return 1;
+            }
+            sm->set_notify_targets(pa.args[++i]);
+            return 0;
         // The dns runtime whose entrance's certificate --tls presents when no --cert is given, as mail's --dns.
         case fnv1a("--dns"):
             if (next.empty() || next.find(' ') != std::string_view::npos || next.find('/') != std::string_view::npos)
