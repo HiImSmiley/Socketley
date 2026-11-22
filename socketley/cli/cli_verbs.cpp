@@ -8,6 +8,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <thread>
 #include <string>
@@ -120,8 +121,16 @@ constexpr verb verbs[] = {
      "consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<time>] [--to <offset>|<time>] [--group <g>] "
      "[--count <n>] [--follow] [--format raw|json] [--print key,headers,offset,time]"},
     {"stream", "tail", "stream", shape::name_verb_rest, {}, "tail <topic> [--partition <n>] [--format raw|json]"},
-    {"stream", "acl", "stream", shape::name_verb_rest, {}, "acl list"},
+    {"stream", "acl", "stream", shape::name_verb_rest, {}, "acl list | add <rule> | remove <rule>"},
     {"stream", "routes", "stream", shape::name_verb_rest, {}, "routes"},
+    {"stream", "records", "stream", shape::name_verb_rest, {}, "records delete <topic>/<partition> --before <offset>"},
+    {"stream", "user", "stream", shape::name_verb_rest, {}, "user add <name> | del <name> | list"},
+    {"stream", "partitions", "stream", shape::name_verb_rest, {}, "partitions [--offline]"},
+    {"stream", "replay", "stream", shape::name_verb_rest, {},
+     "replay <topic> --from <position> [--to <position>] --into <topic>"},
+    {"stream", "export", "stream", shape::name_verb_rest, {},
+     "export <topic> --to <storage>/<bucket>[/<prefix>] [--from <position>] [--to-offset <n>]"},
+    {"stream", "import", "stream", shape::name_verb_rest, {}, "import <file.ndjson> --into <topic>"},
     {"stream", "route", "stream", shape::name_verb_rest, {}, "route retry <n>"},
     {"stream", "dlq", "stream", shape::name_verb_rest, {}, "dlq <topic> list | replay [--to <topic>]"},
     {"stream", "verify", "stream", shape::name_verb_rest, {}, "verify [topic]"},
@@ -305,11 +314,11 @@ int follow_stream(const std::string& name, int argc, char** argv, bool tail)
 
 // `socketley <stream> produce <topic> [flags]` with no value: each line of stdin a record, its value as it stands or,
 // with --format json, an object's "key", "value" and "headers" ({"k":"v",...}).
-int produce_lines(const std::string& name, int argc, char** argv)
+int produce_lines(const std::string& name, int argc, char** argv, std::istream& in = std::cin, bool json_in = false)
 {
     const std::string topic = argv[3];
     std::vector<std::string> flags;
-    bool json = false;
+    bool json = json_in;
     for (int i = 4; i < argc; ++i)
     {
         const std::string_view f = argv[i];
@@ -321,7 +330,7 @@ int produce_lines(const std::string& name, int argc, char** argv)
         flags.emplace_back(f);
     }
     long long sent = 0;
-    for (std::string line; std::getline(std::cin, line);)
+    for (std::string line; std::getline(in, line);)
     {
         std::string command = "stream";
         ipc_frame::append_arg(command += ' ', name);
@@ -415,6 +424,30 @@ int cli_runtime_verb(int argc, char** argv)
         return argc >= 3 ? cli_runtime_action(argc, argv) : (std::cout << "unknown command or runtime: " << name << "\n", 1);
     if (word == "help" || word == "--help" || word == "-h")
         return help(name, type), 0;
+    // A user's password read here, never from the command line, and the account made with it.
+    if (type == "stream" && word == "user" && argc == 5 && (std::string_view(argv[3]) == "add" || std::string_view(argv[3]) == "set"))
+    {
+        std::string pw;
+        if (!cli_read_secret("password: ", pw) || pw.empty())
+        {
+            std::cout << "no password given\n";
+            return 1;
+        }
+        return run({argv[0], "stream", name, "user", "set", argv[4], pw});
+    }
+    // An NDJSON file as `export` writes it (or kcat -J's): each line's key, value and headers produced again.
+    if (type == "stream" && word == "import" && argc == 6 && std::string_view(argv[4]) == "--into")
+    {
+        std::ifstream f(argv[3]);
+        if (!f)
+        {
+            std::cout << argv[3] << " cannot be read\n";
+            return 1;
+        }
+        std::string topic = argv[5];
+        char* av[] = {argv[0], argv[1], const_cast<char*>("produce"), topic.data(), nullptr};
+        return produce_lines(name, 4, av, f, true);
+    }
     // A value left out is each line of stdin, when stdin is no terminal.
     if (type == "stream" && word == "produce" && argc >= 4 && !isatty(STDIN_FILENO))
     {

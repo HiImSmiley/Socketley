@@ -4771,6 +4771,267 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         conn->write_buf = replay ? "sent again: " + std::to_string(sent) + "\n" : out;
         return 0;
     }
+    // DeleteRecords from the CLI: the partition's log starts at the offset.
+    if (verb == "records" && pa.count == 7 && pa.args[3] == "delete" && pa.args[5] == "--before")
+    {
+        const std::string_view tp = pa.args[4];
+        const size_t slash = tp.rfind('/');
+        uint32_t part = 0;
+        uint64_t offset = 0;
+        const std::string_view o = pa.args[6];
+        if (slash == std::string_view::npos ||
+            std::from_chars(tp.data() + slash + 1, tp.data() + tp.size(), part).ec != std::errc() ||
+            std::from_chars(o.data(), o.data() + o.size(), offset).ec != std::errc())
+        {
+            conn->write_buf = "records delete <topic>/<partition> --before <offset>\n";
+            return 1;
+        }
+        auto w = start(sm::verb::records_delete);
+        w.bytes(tp.substr(0, slash));
+        w.u32(part);
+        w.u64(offset);
+        if (!ask(0, w.take(), reply))
+            return 2;
+        return reply == "ok" ? 0 : told(reply);
+    }
+    // A rule as --acl writes it, kept with the API's rules (CreateAcls/DeleteAcls), or taken away.
+    if (verb == "acl" && pa.count >= 5 && (pa.args[3] == "add" || pa.args[3] == "remove"))
+    {
+        std::string line;
+        for (size_t i = 4; i < pa.count; ++i)
+            line += (i > 4 ? " " : "") + std::string(pa.args[i]);
+        auto w = start(pa.args[3] == "add" ? sm::verb::acl_add : sm::verb::acl_remove);
+        w.bytes(line);
+        if (!ask(0, w.take(), reply))
+            return 2;
+        return reply == "ok" ? 0 : told(reply);
+    }
+    // SCRAM accounts in the stream's metadata, as AlterUserScramCredentials keeps them.
+    if (verb == "user" && pa.count >= 4)
+    {
+        const std::string_view sub = pa.args[3];
+        if (sub == "list" && pa.count == 4)
+        {
+            if (!ask(0, start(sm::verb::user_list).take(), reply))
+                return 2;
+            return told(reply);
+        }
+        if ((sub == "set" || sub == "add") && pa.count == 6)
+        {
+            auto w = start(sm::verb::user_set);
+            w.bytes(pa.args[4]);
+            w.bytes(pa.args[5]);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return reply == "ok" ? 0 : told(reply);
+        }
+        if (sub == "del" && pa.count == 5)
+        {
+            auto w = start(sm::verb::user_del);
+            w.bytes(pa.args[4]);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return reply == "ok" ? 0 : told(reply);
+        }
+        conn->write_buf = "user add <name> | del <name> | list\n";
+        return 1;
+    }
+    // Every partition: its leading shard, start, end, bytes and whether a write error took it offline.
+    if (verb == "partitions" && pa.count <= 4)
+    {
+        const bool offline_only = pa.count == 4 && pa.args[3] == "--offline";
+        std::string out = "TOPIC\tPARTITION\tSHARD\tSTART\tEND\tBYTES\tSTATE\n";
+        for (size_t s = 0; s < shards; ++s)
+        {
+            if (!ask(s, start(sm::verb::partitions).take(), reply))
+                return 2;
+            for (size_t i = 0; i < reply.size();)
+            {
+                const size_t nl = std::min(reply.find('\n', i), reply.size());
+                const std::string line = reply.substr(i, nl - i);
+                i = nl + 1;
+                if (!line.empty() && (!offline_only || line.ends_with("\toffline")))
+                    out += line + "\n";
+            }
+        }
+        conn->write_buf = out;
+        return 0;
+    }
+    // A range of a topic copied into another, to process it again: each record with its key and headers.
+    if (verb == "replay" && pa.count >= 6)
+    {
+        const std::string topic(pa.args[3]);
+        std::string from = "earliest", into;
+        int64_t to_offset = -1, to_time = -1;
+        const int64_t now_ms = socketley::wall::now_ms();
+        for (size_t i = 4; i < pa.count; ++i)
+        {
+            const std::string_view f = pa.args[i];
+            const std::string v = value_of(i);
+            int64_t ms = 0;
+            uint64_t secs = 0;
+            if (f == "--into" && !v.empty())
+                into = v;
+            else if ((f == "--from" || f == "--to") && !v.empty())
+            {
+                std::string pos;
+                if (v == "earliest" || v == "latest" || std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+                    pos = v;
+                else if (parse_duration_seconds(v, 100ull * 365 * 86400, secs) == duration_parse::ok)
+                    pos = "@" + std::to_string(now_ms - static_cast<int64_t>(secs) * 1000);
+                else if (socketley::civil::parse_when(v, now_ms, ms))
+                    pos = "@" + std::to_string(ms);
+                else
+                {
+                    conn->write_buf = std::string(f) + " requires earliest, latest, an offset or a time\n";
+                    return 1;
+                }
+                if (f == "--from")
+                    from = pos;
+                else if (pos.front() == '@')
+                    to_time = std::strtoll(pos.c_str() + 1, nullptr, 10);
+                else if (pos != "latest")
+                    to_offset = std::strtoll(pos.c_str(), nullptr, 10);
+            }
+            else
+            {
+                conn->write_buf = "replay <topic> --from <position> [--to <position>] --into <topic>\n";
+                return 1;
+            }
+        }
+        if (into.empty() || into == topic)
+        {
+            conn->write_buf = "replay needs --into, another topic\n";
+            return 1;
+        }
+        uint64_t copied = 0;
+        for (uint32_t p = 0;; ++p)
+        {
+            auto where = start(sm::verb::where);
+            where.bytes(topic);
+            where.u32(p);
+            where.bytes("");
+            where.flag(false);
+            if (!ask(0, where.take(), reply))
+                return 2;
+            uint32_t part = 0, shard = 0;
+            if (reply.starts_with("error: ") || std::sscanf(reply.c_str(), "%u %u", &part, &shard) != 2 || shard >= shards)
+            {
+                if (p > 0)
+                    break;
+                return told(reply);
+            }
+            std::string pos = from;
+            bool more = true;
+            while (more)
+            {
+                auto w = start(sm::verb::consume);
+                w.bytes(topic);
+                w.u32(part);
+                w.bytes(pos);
+                w.u32(500);
+                w.u32(0);
+                w.u32(0);
+                w.u32(1);
+                if (!ask(shard, w.take(), reply))
+                    return 2;
+                if (reply.starts_with("error: "))
+                    return told(reply);
+                socketley::bytes::reader r(reply);
+                uint32_t n = 0;
+                uint64_t next = 0;
+                if (!r.u32(n) || !r.u64(next))
+                    return told("error: the records did not arrive whole");
+                if (n == 0)
+                    break;
+                for (uint32_t k = 0; k < n && more; ++k)
+                {
+                    uint64_t off = 0, ts = 0;
+                    std::string key, value, lines;
+                    uint32_t hn = 0;
+                    if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 30) || !r.bytes(value, 1u << 30) || !r.u32(hn))
+                        return told("error: the records did not arrive whole");
+                    for (uint32_t j = 0; j < hn; ++j)
+                    {
+                        std::string hk, hv;
+                        if (!r.bytes(hk, 1u << 20) || !r.bytes(hv, 1u << 30))
+                            return told("error: the records did not arrive whole");
+                        if (hk.find_first_of("=\n") == std::string::npos && hv.find('\n') == std::string::npos)
+                            lines += hk + "=" + hv + "\n";
+                    }
+                    if ((to_offset >= 0 && static_cast<int64_t>(off) >= to_offset) ||
+                        (to_time >= 0 && static_cast<int64_t>(ts) >= to_time))
+                    {
+                        more = false;
+                        break;
+                    }
+                    if (!ask(0, sm::publish_request(into, key, key.empty(), value, lines), reply))
+                        return 2;
+                    if (reply.starts_with("error: "))
+                        return told(reply);
+                    ++copied;
+                }
+                pos = std::to_string(next);
+            }
+        }
+        conn->write_buf = "copied " + std::to_string(copied) + " records into " + into + "\n";
+        return 0;
+    }
+    // A topic's records as NDJSON objects in a storage runtime's bucket, each shard its own partitions'.
+    if (verb == "export" && pa.count >= 6 && pa.args[4] == "--to")
+    {
+        const std::string topic(pa.args[3]);
+        const std::string_view dest = pa.args[5];
+        const size_t s1 = dest.find('/'), s2 = s1 == std::string_view::npos ? s1 : dest.find('/', s1 + 1);
+        if (s1 == std::string_view::npos || s1 == 0)
+        {
+            conn->write_buf = "export <topic> --to <storage>/<bucket>[/<prefix>] [--from <position>] [--to-offset <n>]\n";
+            return 1;
+        }
+        const std::string storage(dest.substr(0, s1));
+        const std::string bucket(dest.substr(s1 + 1, s2 == std::string_view::npos ? std::string_view::npos : s2 - s1 - 1));
+        std::string prefix = s2 == std::string_view::npos ? std::string() : std::string(dest.substr(s2 + 1));
+        if (!prefix.empty() && !prefix.ends_with('/'))
+            prefix += '/';
+        std::string from = "earliest";
+        int64_t to = -1;
+        for (size_t i = 6; i < pa.count; ++i)
+        {
+            const std::string v = value_of(i);
+            if (pa.args[i - 1] == "--from" && !v.empty())
+                from = v;
+            else if (pa.args[i - 1] == "--to-offset" && !v.empty())
+                to = std::strtoll(v.c_str(), nullptr, 10);
+            else
+            {
+                conn->write_buf = "export <topic> --to <storage>/<bucket>[/<prefix>] [--from <position>] [--to-offset <n>]\n";
+                return 1;
+            }
+        }
+        uint64_t objects = 0, records = 0;
+        for (size_t s = 0; s < shards; ++s)
+        {
+            auto w = start(sm::verb::export_records);
+            w.bytes(topic);
+            w.bytes(storage);
+            w.bytes(bucket);
+            w.bytes(prefix);
+            w.bytes(from);
+            w.u64(static_cast<uint64_t>(to));
+            if (!ask(s, w.take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+            unsigned long long o = 0, rc = 0;
+            if (std::sscanf(reply.c_str(), "%llu %llu", &o, &rc) == 2)
+            {
+                objects += o;
+                records += rc;
+            }
+        }
+        conn->write_buf = std::to_string(records) + " records in " + std::to_string(objects) + " objects\n";
+        return 0;
+    }
     if (verb == "acl" && pa.count == 4 && pa.args[3] == "list")
     {
         if (!ask(0, start(sm::verb::acl_list).take(), reply))
