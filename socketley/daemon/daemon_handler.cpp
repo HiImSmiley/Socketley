@@ -5858,7 +5858,14 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                         result = -1;
                         break;
                     }
-                    if (is_running)
+                    // The lists, the block answer, the policy file and the query log's keep are read after the
+                    // resolver started and reach its shards with the config push below; the rest is bound or sized
+                    // when it starts.
+                    static constexpr uint32_t live_flags[] = {fnv1a("--blocklist"), fnv1a("--allowlist"),
+                                                              fnv1a("--block-answer"), fnv1a("--logs-keep"),
+                                                              fnv1a("--policy")};
+                    if (is_running &&
+                        std::find(std::begin(live_flags), std::end(live_flags), pa.hashes[i]) == std::end(live_flags))
                     {
                         restore_edit();
                         std::cout << pa.args[i] << " changes a resolver when it starts: socketley edit " << name

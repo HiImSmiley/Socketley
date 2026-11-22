@@ -737,6 +737,21 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
     if (rt.get_type() == runtime_client)
         static_cast<client_instance&>(rt).set_connections(static_cast<uint32_t>(std::max(cfg.connections, 1)));
 
+    // A resolver takes what it reads after setup: its lists (compiled again when their flags change), the answer a
+    // blocked name gets, the policy file, the query log's keep and the rate limit, each followed on its next tick.
+    // Unconditional as write_file is: the document is whole, so an empty list is one the operator took away. What
+    // it binds, listens on or sizes at start (ports, --recursion, --forward, --maxmemory, --logs) waits for a restart.
+    if (rt.get_type() == runtime_dns)
+    {
+        auto& dns = static_cast<dns_instance&>(rt);
+        dns.set_blocklist(cfg.dns_blocklist);
+        dns.set_allowlist(cfg.dns_allowlist);
+        dns.set_block_answer(cfg.dns_block_answer.empty() ? std::string_view("null")
+                                                          : std::string_view(cfg.dns_block_answer));
+        dns.set_policy(cfg.dns_policy);
+        dns.set_logs_keep(cfg.dns_logs_keep);
+    }
+
     // A storage quota is read at each put, so it moves under a serving runtime.
     if (rt.get_type() == runtime_storage)
         static_cast<storage_instance&>(rt).set_max_bytes(cfg.storage_max_bytes);

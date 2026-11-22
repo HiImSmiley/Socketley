@@ -125,6 +125,9 @@ public:
     bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
     // Once a second, from the runtime's tick.
     void tick();
+    // What `edit` may change under a running resolver taken from the runtime's fields: the block answer, the policy
+    // file, the query log's keep and the rate limit (the lists follow their flags in lists_changed()).
+    void follow_edit();
     std::string stats_lines() const;
     // The socketley_quic_* figures of the client endpoints quic:// and h3:// forwarders are dialled from.
     socketley::quic::counters quic_counted() const;
@@ -299,6 +302,12 @@ private:
 
     rate_table m_rates{1u << 16};
     double m_rate{0};
+    // What an `edit` of a running resolver changes, as it was when this shard last took it: the block answer's text,
+    // the policy flag, the query log's keep and the rate limit. follow_edit() compares them once a second.
+    std::string m_block_from;
+    std::string m_policy_from;
+    uint64_t m_keep_from{0};
+    double m_rate_from{0};
 
     std::unordered_map<uint64_t, std::unique_ptr<exchange>> m_exchanges;
     // Each request in the ring, by the exchange it belongs to (0 for the timer).

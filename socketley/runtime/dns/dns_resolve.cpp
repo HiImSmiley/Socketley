@@ -374,6 +374,7 @@ bool resolve_role::start(std::string& why)
         why = "--block-answer requires null, nxdomain, nodata, refused or an address";
         return false;
     }
+    m_block_from = std::string(m_owner.get_block_answer());
 
     resolver_options o;
     const uint16_t port = settings::number<uint16_t>("SOCKETLEY_DNS_UPSTREAM_PORT").value_or(53);
@@ -519,6 +520,8 @@ bool resolve_role::start(std::string& why)
         m_cookie_k1 = k[1] | 1;
     }
     m_rate = m_owner.get_rate_limit() > 0 ? std::max(1.0, m_owner.get_rate_limit() / shards) : 0;
+    m_rate_from = m_owner.get_rate_limit();
+    m_keep_from = m_owner.get_logs_keep();
     if (m_owner.get_logs())
     {
         // A directory a shard, so no two processes write one file; private, since what a household asks is theirs.
@@ -538,7 +541,8 @@ bool resolve_role::start(std::string& why)
     std::error_code lists_ec;
     std::filesystem::create_directories(std::filesystem::path(m_lists_image).parent_path(), lists_ec);
     m_lists_leader = std::max<uint32_t>(m_owner.get_shards(), 1) == 1 || m_owner.get_shard_index() == 0;
-    m_policy_path = m_owner.get_policy();
+    m_policy_from = m_owner.get_policy();
+    m_policy_path = m_policy_from;
     if (m_policy_path.empty())
         m_policy_path = (std::filesystem::path(m_lists_image).parent_path() / "policy").string();
     load_policy();
@@ -1106,6 +1110,35 @@ std::vector<forward_rule> resolve_role::with_machine_zones(std::vector<forward_r
     return rules;
 }
 
+void resolve_role::follow_edit()
+{
+    // An answer the edit could not have stored (the daemon parses it first) keeps the one in force.
+    if (const std::string_view b = m_owner.get_block_answer(); b != m_block_from)
+    {
+        if (block_answer ba; parse_block_answer(b, ba))
+            m_block = ba;
+        m_block_from = std::string(b);
+    }
+    if (std::string p = m_owner.get_policy(); p != m_policy_from)
+    {
+        m_policy_from = p;
+        m_policy_path = p.empty() ? (std::filesystem::path(m_lists_image).parent_path() / "policy").string() : p;
+        load_policy();
+    }
+    if (const uint64_t keep = m_owner.get_logs_keep(); keep != m_keep_from)
+    {
+        m_keep_from = keep;
+        if (m_log)
+            m_log->set_keep(static_cast<int64_t>(keep));
+    }
+    if (const double r = m_owner.get_rate_limit(); r != m_rate_from)
+    {
+        m_rate_from = r;
+        const uint32_t shards = std::max<uint32_t>(m_owner.get_shards(), 1);
+        m_rate = r > 0 ? std::max(1.0, r / shards) : 0;
+    }
+}
+
 void resolve_role::tick()
 {
     finish_jobs();
@@ -1119,6 +1152,7 @@ void resolve_role::tick()
             m_resolver->set_options(std::move(o));
             ++m_c.machine_zones_read;
         }
+    follow_edit();
     if (m_lists_leader)
         fetch_lists(false);
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))

@@ -96,7 +96,8 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg);
 inline constexpr std::string_view live_config_keys[] = {
     "max_connections", "rate_limit", "global_rate_limit", "idle_timeout", "write_buffer", "read_buffer", "write_file",
     "strategy", "health_interval", "health_path", "health_threshold", "circuit_threshold", "circuit_timeout",
-    "backend_timeout", "retry_count", "retry_all", "max_bytes"};
+    "backend_timeout", "retry_count", "retry_all", "max_bytes", "blocklist", "allowlist", "block_answer", "policy",
+    "logs_keep"};
 
 // A server's own fields. An upstream whose port is no port is said into `refusal` and the rest left unapplied when
 // one is given, and logged and skipped when not, since a restore has nobody to refuse to.

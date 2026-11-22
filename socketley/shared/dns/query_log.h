@@ -26,6 +26,8 @@ public:
     // with why.
     bool open(const std::string& dir, std::string_view runtime, int64_t keep_s, std::string& why);
     bool is_open() const { return m_dir.size() > 0; }
+    // How long a day's file is kept, changed under a running log (an `edit --logs-keep`); the next daily sweep uses it.
+    void set_keep(int64_t keep_s) { m_keep_ms = keep_s * 1000; }
 
     // One line, written at the next flush.
     void add(int64_t wall_ms, std::string_view text);
