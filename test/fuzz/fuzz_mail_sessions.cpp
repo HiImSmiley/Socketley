@@ -238,6 +238,16 @@ std::string imap_store::email_id(std::string_view key)
     return out;
 }
 
+std::string imap_store::thread_id(const imap_message& m)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    const uint64_t h = m.thread ? m.thread : email_hash(m.key) | 1;
+    std::string out(17, 'T');
+    for (size_t i = 1; i < 17; ++i)
+        out[i] = hex[(h >> (64 - 4 * i)) & 15];
+    return out;
+}
+
 uint64_t imap_store::thread_of(std::string_view header, std::string_view key)
 {
     const std::string root = imap_order::thread_root(header);
