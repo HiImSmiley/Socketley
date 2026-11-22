@@ -622,7 +622,7 @@ void notifier::start_runtime(lane& l, const pending& ev)
         if (doc.size() > 1 && doc.front() == '{' && doc.find("\"id\":") == std::string::npos)
             doc.insert(1, "\"id\":\"" + std::to_string(ev.id) + "\"" + (doc.size() > 2 ? "," : ""));
         cmd = std::string(socketley::search::call_marker) + "{\"method\":\"POST\",\"path\":\"/indexes/" + t.topic +
-              "/documents\",\"body\":";
+              "/documents?primaryKey=id\",\"body\":";
         socketley::json::quote_into(cmd, "[" + doc + "]");
         cmd += "}";
     }
