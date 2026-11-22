@@ -4965,12 +4965,27 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                     r(status::file_lock_conflict, {});
                     return;
                 }
-                zero_range(vid, off, stop, [this, alive, q, r](fs::fs_err e)
+                const auto answer = [this, alive, q, r](fs::fs_err e)
                 {
                     if (!*alive)
                         return;
                     r(e == fs::fs_err::ok ? status::success : status_of(e),
                       e == fs::fs_err::ok ? build_ioctl(q.ctl_code, q.id, {}) : std::string{});
+                };
+                // A hole where the file can hold one (PUNCH_HOLE in the staging), zeros written where it cannot.
+                p->dirty = true;
+                ++p->writes;
+                p->last_write_ms = m_now() / 10000;
+                if (p->handle)
+                    p->handle->written();
+                p->staging->zero(off, stop - off, [this, alive, vid, off, stop, answer](fs::fs_err e)
+                {
+                    if (!*alive)
+                        return;
+                    if (e == fs::fs_err::not_supported)
+                        zero_range(vid, off, stop, answer);
+                    else
+                        answer(e);
                 });
             });
             return true;
@@ -4991,18 +5006,41 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
             }
             const uint64_t size = o->staging ? o->staging->size() : o->n.size;
             const uint64_t stop = std::min(off + len, size);
-            std::string out;
-            if (off < stop)
+            // The file's data ranges by SEEK_DATA/SEEK_HOLE (the staging's, else the object's); all of it where they
+            // cannot be told. As many as fit, BUFFER_OVERFLOW when not all did (MS-FSCC 2.3.39).
+            const uint32_t room = q.max_output;
+            auto answer = [this, alive, q, off, stop, room, r](fs::fs_err e, std::vector<std::pair<uint64_t, uint64_t>> v)
             {
-                if (q.max_output < 16)
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok)
+                {
+                    v.clear();
+                    if (off < stop)
+                        v.emplace_back(off, stop - off);
+                }
+                std::string out;
+                size_t n = 0;
+                for (; n < v.size() && out.size() + 16 <= room; ++n)
+                {
+                    put64(out, v[n].first);
+                    put64(out, v[n].second);
+                }
+                if (n < v.size() && n == 0)
                 {
                     r(status::buffer_too_small, {});
-                    return true;
+                    return;
                 }
-                put64(out, off);
-                put64(out, stop - off);
-            }
-            r(status::success, build_ioctl(q.ctl_code, q.id, out));
+                r(n < v.size() ? status::buffer_overflow : status::success, build_ioctl(q.ctl_code, q.id, out));
+            };
+            if (off >= stop)
+                answer(fs::fs_err::ok, {});
+            else if (o->staging)
+                o->staging->allocated(off, stop - off, std::move(answer));
+            else if (o->version_id.empty() && o->stream.empty())
+                m_store.allocated(who_of(*o), *sh, o->key, off, stop - off, std::move(answer));
+            else
+                answer(fs::fs_err::not_supported, {});
             return true;
         }
         case fsctl_get_reparse_point:

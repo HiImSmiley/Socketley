@@ -155,6 +155,21 @@ public:
     virtual void commit(std::function<void(fs_err)> cb) = 0;
     // Committed and not written since: what it holds is the key's object, which a reader reads from the store.
     virtual bool settled() const { return false; }
+    // [off, off + len), within the size, made a hole that reads zeros (FSCTL_SET_ZERO_DATA, NFS DEALLOCATE);
+    // not_supported where the file cannot hold one, which the caller then writes zeros over.
+    virtual void zero(uint64_t off, uint64_t len, std::function<void(fs_err)> cb)
+    {
+        (void)off, (void)len;
+        cb(fs_err::not_supported);
+    }
+    // The ranges of [off, off + len) that hold data, the rest holes (FSCTL_QUERY_ALLOCATED_RANGES, SEEK_DATA);
+    // not_supported where they cannot be told, which the caller answers as all data.
+    virtual void allocated(uint64_t off, uint64_t len,
+                           std::function<void(fs_err, std::vector<std::pair<uint64_t, uint64_t>>)> cb)
+    {
+        (void)off, (void)len;
+        cb(fs_err::not_supported, {});
+    }
 };
 
 // A key held open: its share modes against every other open of it until the handle goes, and its bytes as they were
@@ -289,6 +304,13 @@ public:
     virtual void rights(const who& w, const share& s, std::string key, std::function<void(fs_err, rights_view)> cb)
     {
         (void)w, (void)s, (void)key;
+        cb(fs_err::not_supported, {});
+    }
+    // A committed file's data ranges, as staging::allocated tells a staging's.
+    virtual void allocated(const who& w, const share& s, std::string key, uint64_t off, uint64_t len,
+                           std::function<void(fs_err, std::vector<std::pair<uint64_t, uint64_t>>)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)off, (void)len;
         cb(fs_err::not_supported, {});
     }
     // Every version of `key` removed, so nothing of it is left to restore: a delete in the recycle view. Only a file

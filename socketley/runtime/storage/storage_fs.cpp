@@ -112,6 +112,32 @@ uint64_t id_of(std::string_view bucket, std::string_view key)
     return default_file_id(bucket, key);
 }
 
+// The data ranges of [start, stop) of `fd`, as offsets from `base`, by SEEK_DATA/SEEK_HOLE; false where the file
+// system cannot tell (the caller then says all of it is data).
+bool data_ranges(int fd, uint64_t base, uint64_t start, uint64_t stop, std::vector<std::pair<uint64_t, uint64_t>>& out)
+{
+    uint64_t pos = start;
+    while (pos < stop)
+    {
+        const off_t d = ::lseek(fd, static_cast<off_t>(pos), SEEK_DATA);
+        if (d < 0)
+        {
+            if (errno == ENXIO)
+                break;
+            return false;
+        }
+        if (static_cast<uint64_t>(d) >= stop)
+            break;
+        off_t h = ::lseek(fd, d, SEEK_HOLE);
+        if (h < 0)
+            return false;
+        const uint64_t e = std::min<uint64_t>(static_cast<uint64_t>(h), stop);
+        out.emplace_back(static_cast<uint64_t>(d) - base, e - static_cast<uint64_t>(d));
+        pos = e;
+    }
+    return true;
+}
+
 fs::node file_node(std::string_view bucket, std::string_view key, const object_meta& m)
 {
     fs::node n;
@@ -201,6 +227,70 @@ public:
 
     uint64_t size() const override { return m_size; }
     void set_writer(std::string user) { m_writer = std::move(user); }
+
+    void zero(uint64_t off, uint64_t len, std::function<void(fs::fs_err)> cb) override
+    {
+        if (m_failing)
+        {
+            cb(fs::fs_err::io);
+            return;
+        }
+        if (held())
+        {
+            m_held.push_back([this, off, len, cb = std::move(cb)]() mutable { zero(off, len, cb); });
+            renew_if_consumed();
+            return;
+        }
+        // Never past the size: a hole is no growth.
+        const uint64_t end = off < m_size ? off + std::min(len, m_size - off) : off;
+        if (off >= end)
+        {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        auto self = shared_from_this();
+        m_dirty = true;
+        // The range is this file's now (a hole in it), whatever lay below it in the object.
+        written_range(off, end);
+        const uint64_t first_part = off / drive_part_bytes, last_part = (end - 1) / drive_part_bytes;
+        for (uint64_t p = first_part; p <= last_part; ++p)
+        {
+            part_track& t = m_parts[p];
+            ++t.writes;
+            ++t.gen;
+            t.copy_bad = true;
+        }
+        ++m_writes_out;
+        if (!m_run.m_io.fallocate(m_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, m_hdr + off, end - off,
+                                  [this, self, first_part, last_part, cb](int64_t r)
+            {
+                if (!*m_alive)
+                    return;
+                parts_written(first_part, last_part, true);
+                written_one();
+                cb(r == 0 ? fs::fs_err::ok : r == -EOPNOTSUPP ? fs::fs_err::not_supported
+                   : r == -ENOSPC ? fs::fs_err::no_space : fs::fs_err::io);
+            }))
+        {
+            parts_written(first_part, last_part, true);
+            written_one();
+            cb(fs::fs_err::io);
+        }
+    }
+
+    void allocated(uint64_t off, uint64_t len,
+                   std::function<void(fs::fs_err, std::vector<std::pair<uint64_t, uint64_t>>)> cb) override
+    {
+        // Told only where every byte is this file's: over an object, what lies below is the object's file.
+        std::vector<std::pair<uint64_t, uint64_t>> out;
+        const uint64_t end = off < m_size ? off + std::min(len, m_size - off) : off;
+        if (m_under >= 0 || m_lent || !data_ranges(m_fd, m_hdr, m_hdr + off, m_hdr + end, out))
+        {
+            cb(fs::fs_err::not_supported, {});
+            return;
+        }
+        cb(fs::fs_err::ok, std::move(out));
+    }
     void set_versions(int64_t ms) { m_versions_ms = ms; }
 
     // `versions`: the version this commit made replaces the one before it when the same writer made that one, through
@@ -3245,6 +3335,42 @@ void storage_backing::rights(const fs::who& w, const fs::share& s, std::string k
                 break;
             }
     cb(fs::fs_err::ok, std::move(v));
+}
+
+void storage_backing::allocated(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint64_t len,
+                                std::function<void(fs::fs_err, std::vector<std::pair<uint64_t, uint64_t>>)> cb)
+{
+    auto c = judge(w, s);
+    m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, off, len, cb](open_result o)
+    {
+        const auto done = [this, &o](fs::fs_err e, std::vector<std::pair<uint64_t, uint64_t>> v,
+                                     const std::function<void(fs::fs_err, std::vector<std::pair<uint64_t, uint64_t>>)>& f)
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            f(e, std::move(v));
+        };
+        if (o.status != st::ok)
+        {
+            done(err_of(o.status), {}, cb);
+            return;
+        }
+        if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &o.meta))
+        {
+            done(fs::fs_err::access, {}, cb);
+            return;
+        }
+        // An object stored as it reads: its file's holes are its own.
+        std::vector<std::pair<uint64_t, uint64_t>> out;
+        const uint64_t end = off < o.meta.size ? off + std::min(len, o.meta.size - off) : off;
+        if (o.fd < 0 || is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta) ||
+            !data_ranges(o.fd, o.data_off, o.data_off + off, o.data_off + end, out))
+        {
+            done(fs::fs_err::not_supported, {}, cb);
+            return;
+        }
+        done(fs::fs_err::ok, std::move(out), cb);
+    });
 }
 
 void storage_backing::purge(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb)
