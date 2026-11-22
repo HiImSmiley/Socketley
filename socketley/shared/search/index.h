@@ -152,6 +152,12 @@ struct built_batch
     std::string error;
 };
 
+// The primary key a batch takes where its index has none and the write names none: the one field of its first document
+// whose name ends in `id`; false with Meilisearch's code and message where there is no such field or more than one.
+bool infer_primary_key(const std::vector<write_op>& ops, std::string& out, std::string& code, std::string& why);
+// The partition of `partitions` a document of key `key` (as key_text() writes it) lives in.
+uint32_t partition_of(std::string_view key, uint32_t partitions);
+
 class index
 {
 public:

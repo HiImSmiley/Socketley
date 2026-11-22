@@ -14,6 +14,7 @@
 #include "../json/json_escape.h"
 #include "../persist/read_file.h"
 #include "../persist/replaced_file.h"
+#include "../util/xxhash.h"
 
 namespace socketley::search
 {
@@ -813,6 +814,48 @@ void index::adopt_settings(std::shared_ptr<const index_settings> settings)
     republish(v.segs, m_seg_ids, v.fields, std::move(settings), v.settings_text, v.primary_key);
 }
 
+bool infer_primary_key(const std::vector<write_op>& ops, std::string& out, std::string& code, std::string& why)
+{
+    for (const write_op& op : ops)
+        if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
+        {
+            std::vector<std::string> found;
+            for (const auto& [name, value] : op.doc.members)
+            {
+                const std::string l = lower_ascii(name);
+                if (l.size() >= 2 && l.compare(l.size() - 2, 2, "id") == 0)
+                    found.push_back(name);
+            }
+            std::sort(found.begin(), found.end());
+            if (found.empty())
+            {
+                code = "index_primary_key_no_candidate_found";
+                why = "The primary key inference failed as the engine did not find any field ending with `id` in its "
+                      "name. Please specify the primary key manually using the `primaryKey` query parameter.";
+                return false;
+            }
+            if (found.size() > 1)
+            {
+                std::string list;
+                for (size_t i = 0; i < found.size(); ++i)
+                    list += (i ? " and '" : "'") + found[i] + "'";
+                code = "index_primary_key_multiple_candidates_found";
+                why = "The primary key inference failed as the engine found " + std::to_string(found.size()) +
+                      " fields ending with `id` in their names: " + list +
+                      ". Please specify the primary key manually using the `primaryKey` query parameter.";
+                return false;
+            }
+            out = found[0];
+            return true;
+        }
+    return false;
+}
+
+uint32_t partition_of(std::string_view key, uint32_t partitions)
+{
+    return partitions <= 1 ? 0 : static_cast<uint32_t>(socketley::xxhash::xxh64(key.data(), key.size()) % partitions);
+}
+
 staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string> pk_hint,
                           std::shared_ptr<const index_settings> settings, std::optional<std::string> settings_text) const
 {
@@ -836,35 +879,17 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
     if (!out.primary_key && pk_hint)
         out.primary_key = pk_hint;
     if (!out.primary_key)
-        for (const write_op& op : ops)
-            if (op.k == write_op::kind::replace || op.k == write_op::kind::update)
-            {
-                std::vector<std::string> found;
-                for (const auto& [name, value] : op.doc.members)
-                {
-                    const std::string l = lower_ascii(name);
-                    if (l.size() >= 2 && l.compare(l.size() - 2, 2, "id") == 0)
-                        found.push_back(name);
-                }
-                std::sort(found.begin(), found.end());
-                if (found.empty())
-                    return fail("index_primary_key_no_candidate_found",
-                                "The primary key inference failed as the engine did not find any field ending with "
-                                "`id` in its name. Please specify the primary key manually using the `primaryKey` "
-                                "query parameter.");
-                if (found.size() > 1)
-                {
-                    std::string list;
-                    for (size_t i = 0; i < found.size(); ++i)
-                        list += (i ? " and '" : "'") + found[i] + "'";
-                    return fail("index_primary_key_multiple_candidates_found",
-                                "The primary key inference failed as the engine found " +
-                                    std::to_string(found.size()) + " fields ending with `id` in their names: " + list +
-                                    ". Please specify the primary key manually using the `primaryKey` query parameter.");
-                }
-                out.primary_key = found[0];
-                break;
-            }
+    {
+        std::string pk, code, why;
+        if (!infer_primary_key(ops, pk, code, why))
+        {
+            // A batch with no document to take it from keeps none.
+            if (!code.empty())
+                return fail(std::move(code), std::move(why));
+        }
+        else
+            out.primary_key = std::move(pk);
+    }
 
     // The batch's view of each key it touches: its ordinal and, while it lives, its document.
     struct state
