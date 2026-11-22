@@ -1112,6 +1112,15 @@ public:
     std::vector<std::string> folded_keys(std::string_view bucket, std::string_view folded);
     // A key's folding: NFC and Unicode's simple case folding, the key itself when it is no UTF-8.
     static std::string fold_key(std::string_view key);
+    // What this shard holds of `bucket`, of the bucket owner's buckets and of the store, beside the limits each is held
+    // to in all (not this shard's share of them; 0 for none): what the file layer's free space is made from.
+    struct space_report
+    {
+        uint64_t bucket_bytes{0}, bucket_limit{0};
+        uint64_t owner_bytes{0}, owner_limit{0};
+        uint64_t store_bytes{0}, store_limit{0};
+    };
+    space_report space_of(std::string_view bucket) const;
     // This shard's key of `bucket` whose file has the id `fid`, empty for none.
     std::string key_of_id(std::string_view bucket, uint64_t fid);
     // The changes this shard made under `folder` of `bucket` since it started ("" the root, else ending in '/').

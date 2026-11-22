@@ -431,6 +431,29 @@ st object_store::quota_room(const bucket& b, uint64_t add, uint64_t held, bool g
     return st::ok;
 }
 
+object_store::space_report object_store::space_of(std::string_view bucket_name) const
+{
+    space_report r;
+    r.store_bytes = m_totals.bytes + m_reserved;
+    r.store_limit = m_opts.max_bytes;
+    const auto it = m_buckets.find(bucket_name);
+    if (it == m_buckets.end())
+        return r;
+    const bucket& b = *it->second;
+    r.bucket_bytes = b.bytes;
+    if (b.quota)
+        r.bucket_limit = b.quota->max_bytes;
+    if (m_owner_quota)
+        if (const uint64_t uq = m_owner_quota(b.owner); uq)
+        {
+            r.owner_limit = uq;
+            for (const auto& [n, bp] : m_buckets)
+                if (bp->owner == b.owner)
+                    r.owner_bytes += bp->bytes;
+        }
+    return r;
+}
+
 uint64_t object_store::quota() const
 {
     if (m_opts.nshards <= 1)

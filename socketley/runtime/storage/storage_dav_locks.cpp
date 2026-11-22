@@ -313,6 +313,24 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             reply(true, {});
             return;
         }
+        // What this shard holds of a bucket, its owner's buckets and the store, for a drive's free space.
+        case 'q':
+        {
+            bytes::reader r(body.substr(1));
+            std::string bucket;
+            if (!r.bytes(bucket, 255))
+            {
+                reply(false, {});
+                return;
+            }
+            const object_store::space_report sp = m_store.space_of(bucket);
+            bytes::writer w;
+            w.u64(sp.bucket_bytes);
+            w.u64(sp.owner_bytes);
+            w.u64(sp.store_bytes);
+            reply(true, w.take());
+            return;
+        }
         // A folder's change value: this shard's count of changes under it, and when this shard started.
         case 'g':
         {

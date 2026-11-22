@@ -4064,14 +4064,53 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
     });
 }
 
-void storage_backing::space(const fs::who&, const fs::share&, std::function<void(uint64_t, uint64_t)> cb)
+void storage_backing::space(const fs::who&, const fs::share& s, std::function<void(uint64_t, uint64_t)> cb)
 {
-    // The disk under --dir; a bucket's quota, which is counted per shard, is not told yet.
-    struct statvfs v{};
-    if (::statvfs(m_run.m_store.options().dir.c_str(), &v) == 0)
-        cb(static_cast<uint64_t>(v.f_blocks) * v.f_frsize, static_cast<uint64_t>(v.f_bavail) * v.f_frsize);
-    else
-        cb(0, 0);
+    // The tightest of the bucket's quota, its owner's, --max-bytes and the disk under --dir: the size the smallest
+    // limit allows, and what is left of each, the least of them (share_P76 6.5, Quota-Anzeige). Every shard holds its
+    // share of a limit, so the use is summed over all of them; a file that would pass its own shard's share is
+    // refused there all the same.
+    auto sum = std::make_shared<object_store::space_report>(m_run.m_store.space_of(s.bucket));
+    const std::string dir = m_run.m_store.options().dir;
+    const auto give = [sum, dir, cb]()
+    {
+        struct statvfs v{};
+        uint64_t total = 0, free = 0;
+        if (::statvfs(dir.c_str(), &v) == 0)
+        {
+            total = static_cast<uint64_t>(v.f_blocks) * v.f_frsize;
+            free  = static_cast<uint64_t>(v.f_bavail) * v.f_frsize;
+        }
+        const auto limit = [&](uint64_t lim, uint64_t used)
+        {
+            if (!lim)
+                return;
+            total = total ? std::min(total, lim) : lim;
+            free  = std::min(free, lim > used ? lim - used : 0);
+        };
+        limit(sum->bucket_limit, sum->bucket_bytes);
+        limit(sum->owner_limit, sum->owner_bytes);
+        limit(sum->store_limit, sum->store_bytes);
+        cb(total, std::min(free, total));
+    };
+    if (m_run.m_store.shards() <= 1)
+    {
+        give();
+        return;
+    }
+    bytes::writer q;
+    q.bytes(s.bucket);
+    m_run.node().fs_each("q" + q.take(), [sum](uint32_t, bool ok, std::string_view reply)
+    {
+        bytes::reader r(reply);
+        uint64_t b = 0, o = 0, st = 0;
+        if (ok && r.u64(b) && r.u64(o) && r.u64(st))
+        {
+            sum->bucket_bytes += b;
+            sum->owner_bytes += o;
+            sum->store_bytes += st;
+        }
+    }, give);
 }
 
 // ─── The port ───────────────────────────────────────────────────────────────
