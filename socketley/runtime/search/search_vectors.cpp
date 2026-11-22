@@ -161,7 +161,8 @@ void search_run::pump_index(const std::string& uid, api_index& ix)
         if (!role || !role->tmpl || role->fingerprint != c.fingerprint())
             continue;
         const auto pk = views.front()->primary_key;
-        while (st.flying < 2)
+        // A failure answered at once (a URL that cannot be sent to) pauses the embedder here, not only on the next pump.
+        while (st.flying < 2 && std::chrono::steady_clock::now() >= st.quiet_until)
         {
             const auto have = with_vectors_of(ix, name);
             const size_t most = st.one_by_one ? 1 : std::min<size_t>(c.batch_limit(), 128);

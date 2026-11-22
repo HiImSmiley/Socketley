@@ -2942,7 +2942,15 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
                 patch.members.erase(it);
                 break;
             }
+    // Checked against the settings the patch will be merged into, so a patch of one embedder's field is checked with
+    // the rest of that embedder.
     jvalue check = default_settings();
+    if (ix)
+    {
+        jvalue now;
+        if (json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(now))
+            check = std::move(now);
+    }
     api_error err;
     if (!merge_settings(check, patch, key, err))
         return fail(err);
