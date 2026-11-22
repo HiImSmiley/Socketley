@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <dirent.h>
 #include <cerrno>
+#include <sys/stat.h>
 #include <charconv>
 #include <cstdlib>
 #include <shared_mutex>
@@ -3058,6 +3059,25 @@ hash_pool* storage_run::blocking_pool()
         }
     }
     return m_blocking_attached && m_blocking.enabled() ? &m_blocking : nullptr;
+}
+
+
+void storage_run::audit(const fs::who& w, fs::audit_record r)
+{
+    r.ms = static_cast<int64_t>(m_store.now_ms());
+    auto line = std::make_shared<std::string>(fs::audit_line(w, r));
+    const std::string dir = m_store.options().dir + "/.fs";
+    const std::string path = dir + "/audit." + std::to_string(m_store.shard());
+    const auto write = [line, dir, path]()
+    {
+        if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+            return;
+        if (!fs::audit_append(path, *line)) {}
+    };
+    if (hash_pool* p = blocking_pool())
+        p->submit(0, write, [] {});
+    else
+        write();
 }
 
 }   // namespace socketley::storage

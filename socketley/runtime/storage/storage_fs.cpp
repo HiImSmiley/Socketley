@@ -2853,6 +2853,10 @@ void storage_backing::may_sign_in(const fs::who& w, std::function<void(int64_t)>
 
 void storage_backing::signed_in(const fs::who& w, bool held)
 {
+    fs::audit_record ar;
+    ar.action = held ? "signin" : "signin_refused";
+    ar.result = held ? "ok" : "access";
+    m_run.audit(w, std::move(ar));
     std::string body = signin_body('J', w);
     body += held ? '\1' : '\0';
     m_run.handle_call(std::move(body), [](fs::fs_err, std::string_view) {});
@@ -3847,13 +3851,20 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
         cb(fs::fs_err::access);
         return;
     }
-    const auto gone = [this, s, key, cb]()
+    const auto gone = [this, w, s, key, cb]()
     {
-        m_run.m_store.remove_version(s.bucket, key, {}, [this, s, key, cb](remove_result rr)
+        m_run.m_store.remove_version(s.bucket, key, {}, [this, w, s, key, cb](remove_result rr)
         {
             if (rr.status == st::ok && rr.existed)
                 m_run.notify_delete(s.bucket, key);
-            cb(rr.status == st::ok ? fs::fs_err::ok : err_of(rr.status));
+            const fs::fs_err e = rr.status == st::ok ? fs::fs_err::ok : err_of(rr.status);
+            fs::audit_record ar;
+            ar.action = "remove";
+            ar.share = s.name;
+            ar.key = key;
+            ar.result = fs::name_of(e);
+            m_run.audit(w, std::move(ar));
+            cb(e);
         });
     };
     if (key.empty() || key.back() != '/')
@@ -3976,6 +3987,18 @@ void storage_backing::move_tree(std::shared_ptr<tree_move> t)
 void storage_backing::move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
                            std::function<void(fs::fs_err)> cb)
 {
+    // Every rename, of a file or a folder, done or refused, into the audit ring as it is answered.
+    cb = [this, w, s, from, to, inner = std::move(cb)](fs::fs_err e)
+    {
+        fs::audit_record ar;
+        ar.action = "rename";
+        ar.share = s.name;
+        ar.key = from;
+        ar.to = to;
+        ar.result = fs::name_of(e);
+        m_run.audit(w, std::move(ar));
+        inner(e);
+    };
     auto c = judge(w, s);
     if (!from.empty() && from.back() == '/')
     {

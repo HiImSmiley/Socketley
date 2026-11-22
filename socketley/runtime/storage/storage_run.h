@@ -27,6 +27,7 @@
 #include "../../shared/net/read_buffer.h"
 #include "../../shared/net/failure_bar.h"
 #include "sync_runners.h"
+#include "../../shared/storage/fs_audit.h"
 #include "body_reader.h"
 #include "exif.h"
 #include "bucket_policy.h"
@@ -707,6 +708,8 @@ public:
     // The blocking-call thread (m_blocking), attached on first use; null where it cannot be waited for, and the caller
     // then takes its fallback through the loop's ring.
     hash_pool* blocking_pool();
+    // A file-layer action into this shard's audit ring (fs_audit.h), appended on the blocking-call thread.
+    void audit(const fs::who& w, fs::audit_record r);
     shard_node& node() { return m_node; }
     file_io& io() { return m_io; }
     // An authenticator the run keeps for as long as it lives, because a
