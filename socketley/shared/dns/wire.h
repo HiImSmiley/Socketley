@@ -45,6 +45,8 @@ inline constexpr size_t max_name     = 255;
 inline constexpr size_t max_label    = 63;
 // What an answer over UDP is kept within when the query offered more: the size DNS Flag Day 2020 settled on, which
 // fits one packet on every path without fragments, since fragments are what an off-path forger aims at.
+// The EDNS option a socketley runtime names itself in to daemon.resolver's mailbox (local/experimental use, RFC 6891 9).
+inline constexpr uint16_t opt_runtime = 65001;
 inline constexpr uint16_t udp_payload = 1232;
 inline constexpr size_t max_message  = 65535;
 

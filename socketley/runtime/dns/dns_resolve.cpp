@@ -46,6 +46,36 @@ namespace socketley::dns
 namespace
 {
 
+// The runtime a question from daemon.resolver's mailbox names itself as (opt_runtime in its OPT): printable bytes
+// only, at most 63; empty for none.
+std::string_view runtime_option(const uint8_t* q, size_t len)
+{
+    record_reader rd(q, len);
+    record_view v;
+    while (rd.next(v))
+    {
+        if (v.type != type::OPT)
+            continue;
+        for (size_t at = v.rdata_at; at + 4 <= v.rdata_at + v.rdlen && at + 4 <= len;)
+        {
+            const uint16_t code = rd16(q + at), olen = rd16(q + at + 2);
+            if (at + 4 + olen > v.rdata_at + v.rdlen || at + 4 + olen > len)
+                break;
+            if (code == opt_runtime && olen > 0 && olen <= 63)
+            {
+                const std::string_view name(reinterpret_cast<const char*>(q + at + 4), olen);
+                for (const char c : name)
+                    if (c <= 0x20 || c >= 0x7F)
+                        return {};
+                return name;
+            }
+            at += 4 + olen;
+        }
+        break;
+    }
+    return {};
+}
+
 constexpr uint32_t blocked_ttl = 10;
 constexpr uint32_t local_ttl = 300;
 
@@ -614,9 +644,16 @@ void resolve_role::mailbox_done(int res)
         return;
     }
     const sockaddr_un from = m_box_from;
-    // The mailbox is this machine: admitted as local, its answers as large as TCP's, never cut short.
+    // The mailbox is this machine: admitted as local, its answers as large as TCP's, never cut short. The runtime that
+    // asked names itself in an option (dns_client, opt_runtime): carried as the peer's path to the query log, which
+    // gives it as the client. Only this user's processes reach the mailbox, so the name is theirs to give.
     sockaddr_storage peer{};
     peer.ss_family = AF_UNIX;
+    if (const std::string_view rt = runtime_option(m_box_buf, static_cast<size_t>(res)); !rt.empty())
+    {
+        auto& un = reinterpret_cast<sockaddr_un&>(peer);
+        std::memcpy(un.sun_path, rt.data(), std::min(rt.size(), sizeof un.sun_path - 1));
+    }
     const auto reply = [fd = m_box_fd, from, from_len](const uint8_t* m, size_t n) {
         if (fd >= 0 && n > 0 &&
             ::sendto(fd, m, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&from), from_len) < 0) {}
@@ -1432,8 +1469,10 @@ void resolve_role::log_line(const query_view& q, const sockaddr_storage& peer, t
     const log_level level = m_policy.group(m_group < m_policy.groups() ? m_group : 0).log;
     if (level == log_level::none)
         return;
-    char client[INET6_ADDRSTRLEN] = "unix";
-    if (peer.ss_family == AF_INET)
+    char client[80] = "unix";
+    if (peer.ss_family == AF_UNIX && reinterpret_cast<const sockaddr_un&>(peer).sun_path[0])
+        std::snprintf(client, sizeof client, "runtime:%.63s", reinterpret_cast<const sockaddr_un&>(peer).sun_path);
+    else if (peer.ss_family == AF_INET)
         ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(peer).sin_addr, client, sizeof client);
     else if (peer.ss_family == AF_INET6)
         ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr, client, sizeof client);

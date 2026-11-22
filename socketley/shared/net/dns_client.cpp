@@ -32,6 +32,25 @@ namespace socketley
 namespace
 {
 
+// This process's runtime, as the daemon names it to each worker (SOCKETLEY_NAME), at most 63 bytes; empty without.
+std::string_view runtime_name()
+{
+    static const std::string name = [] {
+        const char* n = std::getenv("SOCKETLEY_NAME");
+        std::string v = n ? n : "";
+        if (v.size() > 63)
+            v.resize(63);
+        return v;
+    }();
+    return name;
+}
+
+}   // namespace
+
+
+namespace
+{
+
 // The test aid SOCKETLEY_RESOLV_CONF names another, so a test can point the resolver at a server of its own.
 const char* resolv_conf()
 {
@@ -321,7 +340,7 @@ bool dns_client::send(job& j)
         // An identifier anyone could guess is what an off-path forger needs, so without the kernel's there is no question.
         if (!random_bytes(&q.id, sizeof q.id))
             return false;
-        uint8_t msg[dns::header_len + 260 + 4 + 11]{};
+        uint8_t msg[dns::header_len + 260 + 4 + 11 + 4 + 64]{};
         dns::wr16(msg, q.id);
         msg[2] = 0x01;   // recursion desired
         // AD asked of a validating resolver, which says so without the signatures DO would bring (RFC 6840 5.7).
@@ -338,6 +357,17 @@ bool dns_client::send(job& j)
         dns::wr16(msg + len + 1, dns::type::OPT);
         dns::wr16(msg + len + 3, dns::udp_payload);
         len += 11;
+        // To daemon.resolver's mailbox, the name of the runtime asking (an option of the local range, RFC 6891 9),
+        // which its query log gives as the client in place of "unix".
+        if (server.addr.ss_family == AF_UNIX)
+            if (const std::string_view rt = runtime_name(); !rt.empty())
+            {
+                dns::wr16(msg + len, dns::opt_runtime);
+                dns::wr16(msg + len + 2, static_cast<uint16_t>(rt.size()));
+                std::memcpy(msg + len + 4, rt.data(), rt.size());
+                dns::wr16(msg + len - 2, static_cast<uint16_t>(4 + rt.size()));
+                len += 4 + rt.size();
+            }
         // One a full socket buffer kept is answered by the deadline as a lost one is.
         if (::send(q.fd, msg, len, MSG_DONTWAIT) < 0 && errno != EAGAIN) {}
         ++m_c.sent;
