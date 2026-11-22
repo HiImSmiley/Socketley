@@ -2,7 +2,7 @@
 // Compounds split into the words they are made of, so "Haus" finds "Hausboot" and "Boot" finds it too: Koehn and
 // Knight's method over the words an index already holds -- of every way to cut the word into known parts (with the
 // linking elements German puts between them: s, es, n, en, er, e), the one whose parts' frequencies have the highest
-// geometric mean wins, and the word stays whole where it is commoner than any split.  An optional dictionary limits
+// geometric mean wins, and the word stays whole where it is commoner than every split.  An optional dictionary limits
 // the parts to the words it lists.
 #include <cstddef>
 #include <cstdint>

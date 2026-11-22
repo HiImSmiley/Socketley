@@ -81,7 +81,9 @@ std::vector<std::string> decompounder::split(std::string_view word) const
             for (const uint64_t f : freqs)
                 log_sum += std::log(static_cast<double>(f));
             const double score = std::exp(log_sum / static_cast<double>(freqs.size()));
-            if (score > best.score)
+            // A split as common as the word itself is taken: the word stays indexed whole beside its parts, so a tie
+            // only adds what its parts find.
+            if (best.parts.empty() ? score >= best.score : score > best.score)
                 best = {score, parts};
             return;
         }
