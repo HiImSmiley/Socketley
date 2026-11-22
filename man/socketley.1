@@ -23045,7 +23045,11 @@ over an index, a list or a pattern, with
 filtering,
 .BR highlight ,
 .BR aggs ,
-scroll and point in time. The Query DSL:
+.B retriever
+.RB ( standard ,
+.BR knn ,
+.B rrf
+fusing their ranked lists by reciprocal rank), scroll and point in time. The Query DSL:
 .BR match ,
 .BR match_phrase ,
 .BR match_phrase_prefix ,
