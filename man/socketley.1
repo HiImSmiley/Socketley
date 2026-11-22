@@ -16290,7 +16290,30 @@ rewrite, and one allow rule unblocks everything): shard 0 fetches it into
 and asks for it again a day after it last did, with the ETag it was given, so
 a list that did not change is answered 304 and not sent again; a fetch that
 fails is tried again within the hour, and the copy before it stays in force.
-The list is compiled from the copy as from a file.
+The list is compiled from the copy as from a file. A source
+.BI rpz:// primary / zone
+.RB [ ?key=\fIname\fR [ &alg=hmac\-sha512 ]]
+is a Response Policy Zone: shard 0 transfers it whole (AXFR over TCP, signed
+with TSIG under the key of
+.B \-\-keys
+it names, whose secret's bytes are the HMAC key; HMAC\-SHA256 unless
+.B alg=
+says otherwise), again after the zone's SOA refresh (a minute at least, the
+lists' period at most), and takes its QNAME triggers as rules: a name, or
+.BI *. name
+for the names below it, with CNAME
+.B .
+(NXDOMAIN),
+.B *.
+(NODATA),
+.B rpz\-passthru.
+(allowed),
+.B rpz\-drop.
+(no answer),
+.B rpz\-tcp\-only.
+(an empty truncated answer over UDP), or A and AAAA records (answered with
+them, only from a feed the policy trusts). IP, NSDNAME, NSIP and client IP
+triggers and a CNAME to another name are counted and not taken.
 .B lists \-\-update
 fetches every URL now. A line is a hosts line
 (an address, then names; each name itself), a name (itself),
@@ -16392,6 +16415,18 @@ How long a day's file is kept after the day, at least 1h. Default: 7d.
 .BI \-\-policy " file"
 The resolver's policy: groups of clients, the names it answers itself, and how
 each group is logged (see A resolver's policy).
+.TP
+.BI \-\-keys " file"
+TSIG keys for its
+.B rpz://
+feeds,
+.B "name secret"
+a line (with
+.B admin
+taken and not used), the secret 16 characters at least and its bytes the HMAC
+key, so a primary is given
+.BI base64( secret )
+as the key's secret. Read at each transfer, so an edit is in force at the next.
 .TP
 .BI \-\-dot " port"
 DNS over TLS (RFC 7858) on this port, usually 853: the same questions as port

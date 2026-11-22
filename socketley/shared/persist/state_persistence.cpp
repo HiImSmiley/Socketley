@@ -940,6 +940,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.dns_doh = d->get_doh_port();
             cfg.dns_doh_unix = d->get_doh_unix();
             cfg.dns_policy = d->get_policy();
+            cfg.dns_keys = d->get_keys_path();
             break;
         }
         case runtime_sync:
@@ -1572,6 +1573,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("doh_unix", true);
             if (!cfg.dns_policy.empty())
                 append_str_field("policy", cfg.dns_policy);
+            if (!cfg.dns_keys.empty())
+                append_str_field("keys", cfg.dns_keys);
             break;
         case runtime_sync:
             append_str_field("mode", sync_mode_name(static_cast<sync_mode>(cfg.mode)));
@@ -2119,6 +2122,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.dns_doh = static_cast<uint16_t>(std::min<uint64_t>(json_get_size(d, "doh", 0), 65535));
             cfg.dns_doh_unix = json_get_bool(d, "doh_unix");
             cfg.dns_policy = json_get_string(d, "policy");
+            cfg.dns_keys = json_get_string(d, "keys");
             break;
         case runtime_sync:
         {

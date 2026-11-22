@@ -5851,7 +5851,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                         fnv1a("--recursion"), fnv1a("--forward"), fnv1a("--blocklist"), fnv1a("--allowlist"),
                         fnv1a("--block-answer"), fnv1a("--maxmemory"), fnv1a("--logs"), fnv1a("--no-logs"),
                         fnv1a("--logs-keep"), fnv1a("--dot"), fnv1a("--doh"),
-                        fnv1a("--policy")};
+                        fnv1a("--policy"), fnv1a("--keys")};
                     if (std::find(std::begin(resolver_flags), std::end(resolver_flags), pa.hashes[i]) ==
                         std::end(resolver_flags))
                     {
@@ -5863,7 +5863,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     // when it starts.
                     static constexpr uint32_t live_flags[] = {fnv1a("--blocklist"), fnv1a("--allowlist"),
                                                               fnv1a("--block-answer"), fnv1a("--logs-keep"),
-                                                              fnv1a("--policy")};
+                                                              fnv1a("--policy"), fnv1a("--keys")};
                     if (is_running &&
                         std::find(std::begin(live_flags), std::end(live_flags), pa.hashes[i]) == std::end(live_flags))
                     {

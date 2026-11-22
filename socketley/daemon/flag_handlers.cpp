@@ -1792,7 +1792,7 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             const char* flag = block ? "--blocklist" : "--allowlist";
             if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].starts_with('-'))
             {
-                flag_out() << flag << " requires lists of names, as files or https:// addresses, comma-separated\n";
+                flag_out() << flag << " requires lists of names, as files, https:// addresses or rpz:// feeds, comma-separated\n";
                 return 1;
             }
             // A list fetched in the clear is anyone's on the path to rewrite, and an allow rule wins over every block.
@@ -1848,6 +1848,19 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
                                "--logs-keep requires how long log lines are kept, at least 1h, as 14d\n", secs))
                 return 1;
             dns->set_logs_keep(secs);
+            return 0;
+        }
+        // TSIG keys for its rpz:// feeds, `name secret` a line, as every --keys file is written.
+        case fnv1a("--keys"):
+        {
+            const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            if (v.empty() || v.front() != '/')
+            {
+                flag_out() << "--keys requires the absolute path of a file with one key a line: name secret\n";
+                return 1;
+            }
+            ++i;
+            dns->set_keys_path(v);
             return 0;
         }
         // The resolver's policy file: groups, clients and the names it answers itself.

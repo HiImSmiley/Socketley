@@ -166,6 +166,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_doh_unix(cfg.dns_doh_unix);
     if (asked("policy", !cfg.dns_policy.empty()))
         dns.set_policy(cfg.dns_policy);
+    if (asked("keys", !cfg.dns_keys.empty()))
+        dns.set_keys_path(cfg.dns_keys);
 }
 
 void apply_sync_config(sync_instance& sy, const runtime_config& cfg, bool by_presence)
@@ -750,6 +752,8 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
                                                           : std::string_view(cfg.dns_block_answer));
         dns.set_policy(cfg.dns_policy);
         dns.set_logs_keep(cfg.dns_logs_keep);
+        // Read at each transfer, so an edit is in force at the next.
+        dns.set_keys_path(cfg.dns_keys);
     }
 
     // A storage quota is read at each put, so it moves under a serving runtime.

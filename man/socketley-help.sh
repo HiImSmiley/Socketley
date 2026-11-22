@@ -1821,6 +1821,7 @@ flags_options() {
     echo "│ --logs / --no-logs     │ A line a question (resolver: on)    │"
     echo "│ --logs-keep <dur>      │ How long a day's file stays (7d)    │"
     echo "│ --policy <file>        │ Groups, clients, names of its own   │"
+    echo "│ --keys <file>          │ TSIG keys of its rpz:// feeds       │"
     echo "│ --dot <port>           │ DNS over TLS (853), needs --tls     │"
     echo "│ --doq <port>           │ DNS over QUIC (853/udp), needs --tls│"
     echo "│ --doh <port|unix>      │ /dns-query on 127.0.0.1, --domain   │"

@@ -197,6 +197,11 @@ std::string rewrite_of(std::string_view v)
         return "refused";
     if (is(v, "NOERROR"))
         return "nodata";
+    // An RPZ feed's actions (rpz.h): no answer, and an answer that sends the client to TCP.
+    if (is(v, "DROP"))
+        return "drop";
+    if (is(v, "TCP-ONLY"))
+        return "tcp-only";
     const auto parts = split(v, ';');
     if (parts.size() == 3 && is(parts[0], "NOERROR") &&
         ((is(parts[1], "A") && addr(parts[2], AF_INET)) || (is(parts[1], "AAAA") && addr(parts[2], AF_INET6))))
@@ -340,7 +345,14 @@ verdict_of_text parse_rule(std::string_view r, filter_parsed& p)
             n.remove_suffix(1);
         if (n.empty() || n.find_first_of("^$/|") != std::string_view::npos)
             return verdict_of_text::unsupported;
-        if (n.find('*') != std::string_view::npos)
+        // `*.name` (and `||*.name^`) is every name below the name, as a plain line says it.
+        if (n.starts_with("*.") && n.find('*', 1) == std::string_view::npos)
+        {
+            if (!host_to_wire(n.substr(2), p.name))
+                return verdict_of_text::invalid;
+            p.scope = filter_rule::below;
+        }
+        else if (n.find('*') != std::string_view::npos)
         {
             std::string lower;
             for (const char c : n)
@@ -476,7 +488,7 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
             const bool allow = exception || allowing;
             // An address is a redirect; an rcode only blocks.
             if (!trusted && !p.rewrite.empty() && p.rewrite != "nxdomain" && p.rewrite != "refused" &&
-                p.rewrite != "nodata")
+                p.rewrite != "nodata" && p.rewrite != "drop" && p.rewrite != "tcp-only")
             {
                 const size_t mod = r.rfind("dnsrewrite=");
                 ++out.untrusted_rewrites;

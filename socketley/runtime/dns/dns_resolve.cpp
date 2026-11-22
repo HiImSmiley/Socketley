@@ -1,6 +1,7 @@
 #include "dns_resolve.h"
 #include "dns_instance.h"
 
+#include "../../shared/dns/rpz.h"
 #include "../../shared/dns/special_use.h"
 #include "../../shared/dns/svcb.h"
 #include "../../shared/dns/text.h"
@@ -23,6 +24,7 @@
 #include "../../shared/util/hex.h"
 #include "../../shared/loop/turn_clock.h"
 #include "../../shared/crypto/jws.h"
+#include "../../shared/crypto/service_keys.h"
 #include "../../shared/http/https_client.h"
 #include "../../shared/persist/paths.h"
 
@@ -30,6 +32,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -875,7 +878,8 @@ void resolve_role::load_lists()
             m_list_stamps.push_back(stamp_of({}));
             continue;
         }
-        if (src.starts_with("https://"))
+        // An RPZ feed, transferred from its primary, is a list fetched as well.
+        if (src.starts_with("https://") || src.starts_with("rpz://"))
         {
             list_fetch f;
             f.url = src;
@@ -1027,6 +1031,100 @@ int64_t resolve_role::list_refresh_ms()
     return settings::number<int64_t>("SOCKETLEY_DNS_LIST_REFRESH").value_or(86400) * 1000;
 }
 
+namespace
+{
+
+// An rpz:// feed transferred and written as a list: rpz://host[:port]/zone[?key=name[&alg=hmac-sha512]], the key one of
+// --keys, its secret's bytes the HMAC key. The status said, and the period until the next transfer (the zone's SOA
+// refresh, between a minute and the lists' period) in `refresh_ms`.
+bool fetch_rpz(const std::string& url, const std::string& path, const std::string& keys_path, std::string& status,
+               int64_t& refresh_ms)
+{
+    std::string_view rest = std::string_view(url).substr(6);
+    const size_t q = rest.find('?');
+    const std::string_view params = q == std::string_view::npos ? std::string_view{} : rest.substr(q + 1);
+    rest = rest.substr(0, q);
+    const size_t slash = rest.find('/');
+    if (slash == std::string_view::npos || slash + 1 >= rest.size())
+        return status = "error: rpz:// names a primary and a zone, as rpz://192.0.2.1/rpz.example", false;
+    const std::string_view host = rest.substr(0, slash), zone_text = rest.substr(slash + 1);
+    std::string zone;
+    if (!name_from_text(std::string(zone_text) + (zone_text.ends_with('.') ? "" : "."), {}, zone))
+        return status = "error: '" + std::string(zone_text) + "' is not a zone's name", false;
+    server primary;
+    if (!parse_address(host, 53, primary))
+    {
+        // A name, looked up here, off the loop.
+        std::string h(host);
+        std::string port = "53";
+        if (const size_t colon = h.rfind(':'); colon != std::string::npos && h.find(':') == colon)
+        {
+            port = h.substr(colon + 1);
+            h.resize(colon);
+        }
+        addrinfo hints{};
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        if (::getaddrinfo(h.c_str(), port.c_str(), &hints, &res) != 0 || !res)
+            return status = "error: the primary " + h + " has no address", false;
+        std::memcpy(&primary.addr, res->ai_addr, std::min<size_t>(res->ai_addrlen, sizeof primary.addr));
+        ::freeaddrinfo(res);
+    }
+    tsig::key key;
+    bool keyed = false;
+    for (std::string_view p = params; !p.empty();)
+    {
+        const size_t amp = p.find('&');
+        const std::string_view kv = p.substr(0, amp);
+        p = amp == std::string_view::npos ? std::string_view{} : p.substr(amp + 1);
+        const size_t eq = kv.find('=');
+        const std::string_view k = kv.substr(0, eq), v = eq == std::string_view::npos ? std::string_view{} : kv.substr(eq + 1);
+        if (k == "key" && !v.empty())
+        {
+            std::string text, why;
+            std::vector<socketley::service_key> keys;
+            if (keys_path.empty())
+                return status = "error: rpz:// names key " + std::string(v) + ", and the runtime has no --keys", false;
+            if (!socketley::read_file(keys_path, text, socketley::read_options{true, size_t(1) << 20, false}) ||
+                !socketley::parse_service_keys(text, 16, keys, why))
+                return status = "error: " + keys_path + (why.empty() ? " cannot be read" : ": " + why), false;
+            const socketley::service_key* found = nullptr;
+            for (const auto& x : keys)
+                if (x.name == v)
+                    found = &x;
+            if (!found || !name_from_text(std::string(v) + ".", {}, key.name))
+                return status = "error: no key " + std::string(v) + " in " + keys_path, false;
+            key.secret = found->secret;
+            keyed = true;
+        }
+        else if (k == "alg")
+        {
+            if (!tsig::algorithm_of(v, key.alg))
+                return status = "error: alg= is hmac-sha256 or hmac-sha512, not '" + std::string(v) + "'", false;
+        }
+        else
+            return status = "error: rpz:// takes key= and alg=, not '" + std::string(kv) + "'", false;
+    }
+    std::vector<xfr::record> records;
+    std::string why;
+    if (!xfr::axfr(primary.addr, zone, keyed ? &key : nullptr, xfr::limits{}, records, why))
+        return status = "error: " + why, false;
+    uint32_t serial = 0, refresh = 0;
+    for (const auto& r : records)
+        if (r.type == type::SOA && r.owner == zone && xfr::soa_numbers(r, serial, refresh))
+            break;
+    rpz::counts c;
+    const std::string list = rpz::to_list(zone, records, c);
+    if (!socketley::replace_file(path, list, socketley::durability::data, &why))
+        return status = "error: " + why, false;
+    refresh_ms = std::clamp<int64_t>(int64_t(refresh) * 1000, 60 * 1000, std::max<int64_t>(60 * 1000, refresh_ms));
+    status = "transferred, serial " + std::to_string(serial) + ", " + std::to_string(c.rules) + " rules" +
+             (c.unsupported ? ", " + std::to_string(c.unsupported) + " records not taken" : std::string());
+    return true;
+}
+
+}   // namespace
+
 void resolve_role::fetch_lists(bool now)
 {
     if (!m_lists_leader || m_fetch_busy || m_fetches.empty())
@@ -1037,11 +1135,13 @@ void resolve_role::fetch_lists(bool now)
         size_t at;
         std::string url, path, status;
         bool ok{false};
+        // An RPZ feed's own period, from its SOA; 0 for the lists' period.
+        int64_t refresh_ms{0};
     };
     auto items = std::make_shared<std::vector<item>>();
     for (size_t i = 0; i < m_fetches.size(); ++i)
         if (now || m_fetches[i].next_ms <= t)
-            items->push_back({i, m_fetches[i].url, m_fetches[i].path, {}, false});
+            items->push_back({i, m_fetches[i].url, m_fetches[i].path, {}, false, 0});
     if (items->empty())
         return;
     m_fetch_busy = true;
@@ -1050,11 +1150,17 @@ void resolve_role::fetch_lists(bool now)
     // The CA a test names for its upstreams, its list server's too; the system's roots otherwise.
     const char* ca = settings::text("SOCKETLEY_DNS_UPSTREAM_CA");
     off_loop(
-        [items, ca = std::string(ca ? ca : "")](bool&) {
+        [items, ca = std::string(ca ? ca : ""), keys_path = m_owner.get_keys_path()](bool&) {
             std::error_code ec;
             for (item& it : *items)
             {
                 std::filesystem::create_directories(std::filesystem::path(it.path).parent_path(), ec);
+                if (it.url.starts_with("rpz://"))
+                {
+                    it.refresh_ms = list_refresh_ms();
+                    it.ok = fetch_rpz(it.url, it.path, keys_path, it.status, it.refresh_ms);
+                    continue;
+                }
                 https_client::client c;
                 std::string err, etag;
                 if (!c.init(err, ca))
@@ -1110,7 +1216,7 @@ void resolve_role::fetch_lists(bool now)
                 f.status = it.status;
                 f.asked_ms = wall::now_ms();
                 // A source that failed is asked again within the hour, sooner if the period is shorter.
-                f.next_ms = t + (it.ok ? every : std::min<int64_t>(every, 3600 * 1000));
+                f.next_ms = t + (it.ok ? (it.refresh_ms > 0 ? it.refresh_ms : every) : std::min<int64_t>(every, 3600 * 1000));
                 if (!it.ok)
                     LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + it.url + ": " + it.status).c_str());
             }
@@ -1499,7 +1605,18 @@ size_t resolve_role::block_with(const query_view& q, const uint8_t* query, std::
     block_answer ba = m_block;
     if (const std::string& g = m_policy.group(m_group < m_policy.groups() ? m_group : 0).block_answer; !g.empty())
         parse_block_answer(g, ba);
-    if (!m_block_rewrite.empty())
+    // An RPZ feed's TCP-only: an empty answer with TC, so the client asks again over TCP, where it is let by.
+    if (m_block_rewrite == "tcp-only")
+    {
+        const size_t n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+        if (n > 2)
+            out[2] |= 0x02;
+        return n;
+    }
+    // A DROP found after the question was sent upstream has an answer owed to it, so it is refused instead.
+    if (m_block_rewrite == "drop")
+        ba.what = block_answer::kind::refused;
+    else if (!m_block_rewrite.empty())
         parse_block_answer(m_block_rewrite, ba);
     static constexpr uint8_t zeros[16]{};
     switch (ba.what)
@@ -1925,11 +2042,17 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         n = local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
         return outcome::answered;
     }
-    if (char why[160]; blocked(q.name(), why, q.qtype))
+    if (char why[160]; blocked(q.name(), why, q.qtype) && !(tcp && m_block_rewrite == "tcp-only"))
     {
         count_blocked();
         m_how = "blocked";
         m_top_blocked.add(q.name());
+        // An RPZ feed's DROP: no answer at all, as the client would see a server that is not there.
+        if (m_block_rewrite == "drop")
+        {
+            m_how = "dropped";
+            return outcome::dropped;
+        }
         n = block_with(q, query, why, out, cap, tcp);
         return outcome::answered;
     }
@@ -1964,7 +2087,7 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
             char why[160];
             while (rr.next(r) && r.section == 0)
                 if (r.type == type::CNAME && expand_rdata(out, got, r.type, r.rdata_at, r.rdlen, target) &&
-                    blocked(target, why, q.qtype))
+                    blocked(target, why, q.qtype) && !(tcp && m_block_rewrite == "tcp-only"))
                 {
                     count_blocked();
                     m_how = "blocked";
@@ -2053,7 +2176,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
             char why[160];
             if (m_filter.attached() || m_policy.rules())
                 for (const std::string& name : r.chain)
-                    if (blocked(name, why, q.qtype))
+                    if (blocked(name, why, q.qtype) && !(tcp && m_block_rewrite == "tcp-only"))
                     {
                         count_blocked();
                         how = "blocked";

@@ -156,6 +156,7 @@ constexpr row rows[] = {
     {"--recursion", "D", "list", "Resolve for", "Who may have names outside its zones resolved: local, lan, addresses and blocks. Without it, it resolves nothing.", "Resolver", {}, "lan"},
     {"--blocklist", "D", "list", "Block lists", "Files of names it answers 0.0.0.0 for: hosts, one domain a line, ||name^.", "Resolver", {}, "/etc/socketley/lists/ads.txt"},
     {"--allowlist", "D", "list", "Allow lists", "Files of names never blocked, whatever a block list says.", "Resolver", {}, "/etc/socketley/lists/ok.txt"},
+    {"--keys", "D", "path", "TSIG keys", "Keys its rpz:// feeds are transferred with (TSIG), name and secret a line.", "Resolver", {}, "/etc/socketley/dns.keys"},
     {"--policy", "D", "path", "Policy", "Its groups, clients and the names it answers itself (default: in its state).", "Resolver", {}, "/etc/socketley/home.policy"},
     {"--dot", "D", "int", "DNS over TLS", "A port where it answers over TLS (RFC 7858), under --tls's certificate.", "Resolver", {}, "853"},
     {"--doq", "D", "int", "DNS over QUIC", "A UDP port where it answers over QUIC (RFC 9250), under --tls's certificate.", "Resolver", {}, "853"},

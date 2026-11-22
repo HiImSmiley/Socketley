@@ -156,6 +156,17 @@ public:
         const auto held = config_lock();
         return m_policy;
     }
+    // TSIG keys (--keys): `name secret [admin]` a line, the secret's bytes the HMAC key; an rpz:// feed names one.
+    void set_keys_path(std::string_view path)
+    {
+        const auto held = config_lock();
+        m_keys_path = std::string(path);
+    }
+    std::string get_keys_path() const
+    {
+        const auto held = config_lock();
+        return m_keys_path;
+    }
     void set_dot_port(uint16_t port) { m_dot_port = port; }
     uint16_t get_dot_port() const { return m_dot_port; }
     // DNS over QUIC (RFC 9250) on this UDP port, under --tls's certificate as --dot; 0 for none.
@@ -227,6 +238,7 @@ private:
     uint16_t    m_dot_port{0};
     uint16_t    m_doq_port{0};
     std::string m_policy;
+    std::string m_keys_path;
     uint16_t    m_doh_port{0};
     bool        m_doh_unix{false};
 
