@@ -5,6 +5,7 @@
 // off the loop: stage() decides what changes (on the loop), build() makes the segment and writes it and the manifest
 // to disk (anywhere), publish() makes it what new views see (on the loop, after build).
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -149,6 +150,7 @@ struct built_batch
 {
     std::shared_ptr<const segment> seg;
     std::vector<size_t> merged;        // the segments of the view the new one replaces, when it is a merge
+    std::vector<std::shared_ptr<const segment>> sources;   // the same segments, which a later view is searched for
     uint64_t seg_id{0};
     std::string manifest;
     // Built in memory alone, its documents inline: no file until a flush writes it with the others.
@@ -208,8 +210,15 @@ public:
     // Makes a built batch what new views see.
     void publish(staged_batch& staged, built_batch& built);
     // A merge of the smallest neighbouring segments when there are too many, or nothing; blocking like build().
-    std::optional<built_batch> plan_merge() const;
-    void publish_merge(built_batch& built);
+    // With `write_manifest` false only the merged segment's files are written: a merge on a lane of its own leaves the
+    // manifest to the owner, who writes it from the view the merge is published into.
+    std::optional<built_batch> plan_merge(bool write_manifest = true) const;
+    // The manifest of the view as it is, and that text written as the manifest (blocking).
+    std::string current_manifest() const;
+    bool store_manifest(const std::string& text, std::string& why) const;
+    // The merge put in place of its sources where they still stand side by side; false where the view moved on (a
+    // flush or a rebuild took them), the merge's files then taken away.
+    bool publish_merge(built_batch& built);
     // Deletes the files of segments no view holds any more.
     void collect();
 
@@ -234,7 +243,8 @@ private:
     options m_opts;
     std::shared_ptr<const view> m_view;
     std::vector<uint64_t> m_seg_ids;
-    uint64_t m_next_seg{1};
+    // Taken by each segment built, merged or flushed on the lane, never twice, whatever the loop publishes meanwhile.
+    mutable std::atomic<uint64_t> m_next_seg{1};
     std::unordered_map<std::string, ordinal> m_keys;   // primary key -> ordinal of the live document
     std::vector<uint64_t> m_retired;                    // segment files to delete once unused
     std::vector<std::weak_ptr<const segment>> m_retired_segs;

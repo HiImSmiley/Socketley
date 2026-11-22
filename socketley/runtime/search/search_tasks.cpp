@@ -955,13 +955,13 @@ void search_run::run_batch(std::vector<task*> batch)
             });
             return;
         }
-        // Too many segments: the smallest neighbours merged before the next batch.
+        // The tasks are answered (finish() above); too many segments are merged before the next batch starts, which
+        // keeps every change to the index's segments on the loop in the order the lane made them.
         m_lane.submit(0, [lib, merge] { *merge = lib->plan_merge(); }, [this, b, merge, lib, uid, done_all]() mutable {
             api_index* still = find_index(uid);
             const bool same = still && !still->parts.empty() && still->parts[0].get() == lib;
-            if (same && *merge && (*merge)->ok)
+            if (same && *merge && (*merge)->ok && lib->publish_merge(**merge))
             {
-                lib->publish_merge(**merge);
                 // What the merge wrote: the new segment and its documents' file.
                 ++m_fig.merges;
                 const std::string seg = index_dir(uid) + "/seg-" + std::to_string((*merge)->seg_id);

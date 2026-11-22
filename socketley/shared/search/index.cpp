@@ -748,7 +748,8 @@ bool index::load(std::string& why)
             return false;
         }
         seg->index_keys();
-        m_next_seg = std::max(m_next_seg, id + 1);
+        if (m_next_seg.load() < id + 1)
+            m_next_seg.store(id + 1);
         list.push_back(std::move(seg));
         ids.push_back(id);
     }
@@ -1093,7 +1094,7 @@ built_batch index::build(staged_batch& staged, bool ram) const
     auto seg = build_segment(staged.docs, staged.rebuild ? std::vector<ordinal>{} : staged.tombstones, staged.fields,
                              *cutter, &staged.settings->roles);
     seg->index_keys();
-    b.seg_id = m_next_seg;
+    b.seg_id = m_next_seg.fetch_add(1);
     std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;
     if (!seg->ordinals.empty() || !seg->tombstones.empty())
         ids.push_back(b.seg_id);
@@ -1141,7 +1142,6 @@ void index::publish(staged_batch& staged, built_batch& built)
     {
         segs.push_back(built.seg);
         ids.push_back(built.seg_id);
-        m_next_seg = built.seg_id + 1;
         if (built.ram)
             m_ram_ids.push_back(built.seg_id);
     }
@@ -1155,29 +1155,49 @@ void index::publish(staged_batch& staged, built_batch& built)
               staged.settings_text, staged.primary_key);
 }
 
-std::optional<built_batch> index::plan_merge() const
+std::string index::current_manifest() const
+{
+    return manifest_text(m_seg_ids, *m_view->fields, m_view->settings_text, m_view->primary_key);
+}
+
+bool index::store_manifest(const std::string& text, std::string& why) const
+{
+    return write_file("MANIFEST", text, why);
+}
+
+std::optional<built_batch> index::plan_merge(bool write_manifest) const
 {
     const view& v = *m_view;
     if (v.segs.size() <= m_opts.max_segments)
         return std::nullopt;
-    // The window of four neighbours holding the fewest documents.
-    const size_t width = std::min<size_t>(4, v.segs.size());
-    size_t best = 0, best_docs = SIZE_MAX;
-    for (size_t i = 0; i + width <= v.segs.size(); ++i)
+    // A tiered choice: the run of neighbouring disk segments of like size (the largest at most four times the
+    // smallest) that costs least per segment taken away, up to ten at once; past twice the bound any run of the
+    // smallest, so the count comes down whatever the sizes.
+    const bool any_size = v.segs.size() > 2 * m_opts.max_segments;
+    size_t best = 0, best_docs = SIZE_MAX, width = 0;
+    double best_cost = 0;
+    for (size_t i = 0; i < v.segs.size(); ++i)
     {
-        size_t n = 0;
-        // A RAM segment is the flush's to write, not a merge's.
-        bool ram = false;
-        for (size_t k = i; k < i + width; ++k)
-            ram = ram || std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end();
-        if (ram)
-            continue;
-        for (size_t k = i; k < i + width; ++k)
-            n += v.segs[k]->size();
-        if (n < best_docs)
+        size_t n = 0, lo = SIZE_MAX, hi = 0;
+        for (size_t w = 1; w <= 10 && i + w <= v.segs.size(); ++w)
         {
-            best_docs = n;
-            best = i;
+            const size_t k = i + w - 1;
+            if (std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end())
+                break;
+            const size_t sz = std::max<size_t>(v.segs[k]->size(), 1);
+            n += sz;
+            lo = std::min(lo, sz);
+            hi = std::max(hi, sz);
+            if (w < 2 || (!any_size && hi > 4 * lo))
+                continue;
+            const double cost = static_cast<double>(n) / static_cast<double>(w - 1);
+            if (best_docs == SIZE_MAX || cost < best_cost)
+            {
+                best_cost = cost;
+                best_docs = n;
+                best = i;
+                width = w;
+            }
         }
     }
     if (best_docs == SIZE_MAX)
@@ -1188,7 +1208,7 @@ std::optional<built_batch> index::plan_merge() const
     for (size_t k = best; k < best + width; ++k)
         gone.push_back(*v.deleted[k]);
     built_batch b;
-    b.seg_id = m_next_seg;
+    b.seg_id = m_next_seg.fetch_add(1);
     // On disk, the merged documents go straight into their file, never all held at once.
     replaced_writer docs_file;
     std::optional<doc_writer> sink;
@@ -1216,7 +1236,10 @@ std::optional<built_batch> index::plan_merge() const
     }
     merged->index_keys();
     for (size_t k = best; k < best + width; ++k)
+    {
         b.merged.push_back(k);
+        b.sources.push_back(v.segs[k]);
+    }
     std::vector<uint64_t> ids;
     for (size_t k = 0; k < m_seg_ids.size(); ++k)
     {
@@ -1230,7 +1253,8 @@ std::optional<built_batch> index::plan_merge() const
     {
         std::string bytes;
         merged->write(bytes);
-        if (!write_file(seg_name(b.seg_id), bytes, b.error) || !write_file("MANIFEST", b.manifest, b.error))
+        if (!write_file(seg_name(b.seg_id), bytes, b.error) ||
+            (write_manifest && !write_file("MANIFEST", b.manifest, b.error)))
             b.ok = false;
         else if (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error))
             b.ok = false;
@@ -1275,7 +1299,7 @@ std::optional<built_batch> index::flush(uint64_t journal_from) const
     for (size_t k = first; k < v.segs.size(); ++k)
         gone.push_back(*v.deleted[k]);
     built_batch b;
-    b.seg_id = m_next_seg;
+    b.seg_id = m_next_seg.fetch_add(1);
     replaced_writer docs_file;
     if (!docs_file.open(m_opts.dir + "/" + seg_name(b.seg_id) + ".d"))
     {
@@ -1322,32 +1346,51 @@ void index::publish_flush(built_batch& built)
     std::vector<uint64_t> ids(m_seg_ids.begin(), m_seg_ids.begin() + static_cast<ptrdiff_t>(first));
     segs.push_back(built.seg);
     ids.push_back(built.seg_id);
-    m_next_seg = built.seg_id + 1;
     m_ram_ids.clear();
     m_journal_from = m_pending_journal;
     republish(std::move(segs), std::move(ids), v.fields, v.settings, v.settings_text, v.primary_key);
 }
 
-void index::publish_merge(built_batch& built)
+bool index::publish_merge(built_batch& built)
 {
     const view& v = *m_view;
+    // The sources found again, side by side, in the view as it is now.
+    size_t first = v.segs.size();
+    for (size_t k = 0; k < v.segs.size(); ++k)
+        if (v.segs[k] == built.sources.front())
+        {
+            first = k;
+            break;
+        }
+    bool same = first + built.sources.size() <= v.segs.size();
+    for (size_t i = 0; same && i < built.sources.size(); ++i)
+        same = v.segs[first + i] == built.sources[i];
+    if (!same)
+    {
+        if (!m_opts.dir.empty())
+        {
+            ::unlink((m_opts.dir + "/" + seg_name(built.seg_id)).c_str());
+            ::unlink((m_opts.dir + "/" + seg_name(built.seg_id) + ".d").c_str());
+        }
+        return false;
+    }
     std::vector<std::shared_ptr<const segment>> segs;
     std::vector<uint64_t> ids;
     for (size_t k = 0; k < v.segs.size(); ++k)
     {
-        if (k == built.merged.front())
+        if (k == first)
         {
             segs.push_back(built.seg);
             ids.push_back(built.seg_id);
         }
-        if (std::find(built.merged.begin(), built.merged.end(), k) == built.merged.end())
+        if (k < first || k >= first + built.sources.size())
         {
             segs.push_back(v.segs[k]);
             ids.push_back(m_seg_ids[k]);
         }
     }
-    m_next_seg = built.seg_id + 1;
     republish(std::move(segs), std::move(ids), v.fields, v.settings, v.settings_text, v.primary_key);
+    return true;
 }
 
 void index::collect()

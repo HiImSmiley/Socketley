@@ -104,9 +104,8 @@ void search_run::apply_part(const std::string& uid, uint32_t k, std::vector<writ
             api_index* now = find_index(uid);
             if (now && k < now->parts.size() && now->parts[k].get() == lib)
             {
-                if (*merge && (*merge)->ok)
+                if (*merge && (*merge)->ok && lib->publish_merge(**merge))
                 {
-                    lib->publish_merge(**merge);
                     ++m_fig.merges;
                     const std::string seg = dir + "/seg-" + std::to_string((*merge)->seg_id);
                     for (const std::string& f : {seg, seg + ".d"})
