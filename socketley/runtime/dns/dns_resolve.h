@@ -167,6 +167,7 @@ public:
         uint64_t rebinding{0};
         // Names answered NXDOMAIN because an ancestor's NXDOMAIN is cached (RFC 8020).
         uint64_t nxdomain_cut{0};
+        uint64_t health_checks{0}, health_failed{0};
         // Questions to the root's servers answered from the local root zone, and its transfers.
         uint64_t local_root{0}, root_transfers{0};
         // AAAA answers made of A records under --dns64.
@@ -375,6 +376,20 @@ private:
     std::vector<synced> m_synced;
     std::string m_synced_from;      // the policy path and list flags m_synced was made for
     void follow_cluster();
+    // ─── Health for anycast (dns_health.cpp) ───
+    // Shard 0 asks the root's SOA through the resolver every health_every_ms (the cache is not asked); two answers in
+    // a row make the node up, three failures down. The state goes to <resolver>/health (a script that has BIRD or FRR
+    // announce the anycast address reads it) and to the `healthy` series; a stop makes it down first.
+    static constexpr int64_t health_every_ms = 10000;
+    bool m_healthy{false};
+    bool m_health_asked{false};
+    int m_health_good{0}, m_health_bad{0};
+    int64_t m_health_next_ms{0}, m_health_since_s{0};
+    std::string m_health_reason{"not checked yet"};
+    void follow_health();
+    void health_answer(bool ok, std::string reason);
+    void write_health() const;
+    std::string health_path() const { return resolver_dir() + "/health"; }
     // An event for daemon.events, retained under dns/<name>/<sub> (shard 0's to tell).
     void event(std::string_view sub, std::string json) const;
     // ─── Trust (dns_trust.cpp) ───

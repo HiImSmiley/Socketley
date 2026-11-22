@@ -16586,6 +16586,42 @@ Counted as
 and
 .BR local_root_serial .
 .TP
+.B Health for anycast
+Shard 0 of every resolver asks the root's SOA through its own resolver every
+ten seconds (its cache not asked) and writes what it found to
+.IR state\-dir /dns/ name .resolver/health ,
+replaced whole:
+.B up
+or
+.B down
+on the first line, then
+.BR since ,
+.B checked
+(Unix seconds) and
+.BR reason .
+Two answers in a row (NOERROR or NXDOMAIN) make it up, three failures in a
+row down; a stopping runtime writes down before it lets go of its sockets.
+The same state is the series
+.BR socketley_dns_healthy ,
+the
+.B healthy
+stats line, and a daemon.events note under
+.BI dns/ name /health
+at each change. BGP stays with BIRD or FRR: a script of theirs announces the
+anycast address while the file says up, for instance for BIRD 2 a loop of
+.RS
+.nf
+grep \-qx up /var/lib/socketley/dns/home.resolver/health \\
+  && birdc enable anycast || birdc disable anycast
+.fi
+.RE
+.IP
+and for FRR the same test around
+.BR "vtysh \-c 'conf t' \-c 'router bgp 65000' \-c 'network 192.0.2.53/32'"
+and its
+.B no
+form.
+.TP
 .B \-\-dot\-probe
 Opportunistic privacy to authoritative servers (RFC 9539): a server not tried
 yet is probed on port 853 with the same question over TLS beside its question
@@ -30065,7 +30101,22 @@ for a policy rule) and
 by
 .B group
 (the asking client's group from the policy file, or
-.BR default )
+.BR default ),
+and
+.B socketley_dns_healthy
+(1 while the resolver's own question to the root answers; see
+.BR "Health for anycast" )
+with
+.B socketley_dns_health_checks_total
+and
+.BR socketley_dns_health_failed_total ,
+and of
+.BR \-\-dot\-probe :
+.BR socketley_dns_authority_dot_probes_total ,
+.BR socketley_dns_authority_dot_probe_ok_total ,
+.B socketley_dns_authority_dot_queries_total
+and
+.B socketley_dns_authority_dot_failed_total
 .IP \(bu 2
 .BR socketley_quic_ *,
 of every runtime with a QUIC endpoint \(em a storage runtime's and an

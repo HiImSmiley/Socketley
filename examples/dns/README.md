@@ -10,6 +10,7 @@ validating resolver as well. See `man socketley`, "DNS FLAGS" and "Resolving".
 | `resolve-and-serve.sh` | A zone of its own and a resolver for the LAN on one machine |
 | `vps-own-resolver.lua` | A server that asks itself: a validating resolver on loopback for every runtime of the daemon (`daemon.resolver`) |
 | `split-horizon.lua` | One name, two answers: the public zone outside, the LAN's view from the resolver's policy inside |
+| `anycast-health.sh` | Several nodes on one anycast address: BIRD or FRR announces it only while this node's resolver answers (its health file) |
 
 ## Lists people publish
 

@@ -743,6 +743,14 @@ void resolve_role::stop()
                 LOG_WARN(("dns: the cache's snapshot " + path + " could not be written").c_str());
         });
     }
+    // Down before the sockets go, so a BGP daemon withdraws the route while this node still answers.
+    if (!m_stopped && m_lists_leader && m_health_since_s)
+    {
+        m_healthy = false;
+        m_health_reason = "stopping";
+        m_health_since_s = wall::now_sec();
+        write_health();
+    }
     m_stopped = true;
     if (m_tap)
         m_tap->stop();
@@ -1366,6 +1374,7 @@ void resolve_role::tick()
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
         load_policy();
     flush_log();
+    follow_health();
     if (!m_dot_probes.empty())
         expire_probes();
     if (m_up)
@@ -3569,6 +3578,10 @@ std::string resolve_role::stats_lines() const
         for (const auto& [k, v] : by_group)
             out << "blocked_group_" << k << ":" << v << "\n";
     }
+    if (m_lists_leader && m_health_since_s)
+        out << "healthy:" << (m_healthy ? 1 : 0) << "\n"
+            << "health_checks:" << m_c.health_checks << "\n"
+            << "health_failed:" << m_c.health_failed << "\n";
     return out.str();
 }
 
