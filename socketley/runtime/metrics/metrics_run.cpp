@@ -122,7 +122,7 @@ bool metrics_run::start(std::string& why)
     {
         m_keys.set_path(keys);
         if (!m_keys.refresh([](auto& out, std::string_view text, std::string& w) {
-                return socketley::db::parse_keys(text, out, w);
+                return socketley::parse_service_keys(text, 16, out, w);
             }, why))
             return false;
     }
@@ -580,16 +580,15 @@ bool metrics_run::admitted(const request& rq, bool& admin)
         m_keys_checked = now;
         std::string why;
         if (!m_keys.refresh([](auto& out, std::string_view text, std::string& w) {
-                return socketley::db::parse_keys(text, out, w);
+                return socketley::parse_service_keys(text, 16, out, w);
             }, why))
             LOG_ERROR(("metrics " + std::string(m_owner.get_name()) + ": " + why + "; the keys before are kept").c_str());
     }
     std::string_view cred;
     if (http_auth_credentials(rq.authorization, "bearer", cred))
     {
-        for (const auto& k : m_keys.value())
-            if (socketley::crypto::secure_equal(k.secret, cred))
-                return true;
+        if (socketley::find_key_by_secret(m_keys.value(), cred))
+            return true;
         socketley::idp::session_verifier::who w;
         const bool taken = m_idp.check_bearer(cred, w);
         admin = taken && w.admin;
@@ -606,10 +605,7 @@ bool metrics_run::admitted(const request& rq, bool& admin)
             return false;
         const std::string_view user = std::string_view(plain).substr(0, colon);
         const std::string_view pass = std::string_view(plain).substr(colon + 1);
-        bool ok = false;
-        for (const auto& k : m_keys.value())
-            ok |= k.name == user && socketley::crypto::secure_equal(k.secret, pass);
-        return ok;
+        return socketley::find_key(m_keys.value(), user, pass) != nullptr;
     }
     socketley::idp::session_verifier::who w;
     const bool taken = !rq.cookie.empty() && m_idp.check(rq.cookie, w);

@@ -1,4 +1,5 @@
 #include "service_keys.h"
+#include "mac.h"
 
 namespace socketley
 {
@@ -27,15 +28,44 @@ bool parse_service_keys(std::string_view text, size_t min_secret, std::vector<se
         }
         if (words.empty())
             continue;
-        if (words.size() < 2 || words.size() > 3 || words[1].size() < min_secret || (words.size() == 3 && words[2] != "admin"))
+        const std::string at = "line " + std::to_string(n) + ": ";
+        if (words.size() < 2 || words.size() > 3 || (words.size() == 3 && words[2] != "admin"))
         {
-            why = "line " + std::to_string(n) + " is no `name secret [admin]` with a secret of " + std::to_string(min_secret) +
-                  " characters or more";
+            why = at + "a key is its name, its secret, and admin or nothing";
             return false;
         }
+        if (words[1].size() < min_secret)
+        {
+            why = at + "the secret of " + std::string(words[0]) + " is shorter than " + std::to_string(min_secret) +
+                  " characters";
+            return false;
+        }
+        for (const auto& k : out)
+            if (k.name == words[0])
+            {
+                why = at + std::string(words[0]) + " is named twice";
+                return false;
+            }
         out.push_back(service_key{std::string(words[0]), std::string(words[1]), words.size() == 3});
     }
     return true;
+}
+
+const service_key* find_key_by_secret(const std::vector<service_key>& keys, std::string_view secret)
+{
+    const service_key* found = nullptr;
+    for (const auto& k : keys)
+        if (crypto::secure_equal(k.secret, secret) && !found)
+            found = &k;
+    return found;
+}
+
+const service_key* find_key(const std::vector<service_key>& keys, std::string_view name, std::string_view secret)
+{
+    for (const auto& k : keys)
+        if (k.name == name)
+            return crypto::secure_equal(k.secret, secret) ? &k : nullptr;
+    return nullptr;
 }
 
 }   // namespace socketley

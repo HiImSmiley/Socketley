@@ -22,7 +22,7 @@
 #include "metrics_rules.h"
 #include "metrics_scrape.h"
 #include "metrics_store.h"
-#include "../db/db_schema.h"
+#include "../../shared/crypto/service_keys.h"
 #include "../../shared/http/session_verifier.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/key_bar.h"
@@ -167,7 +167,7 @@ private:
     // This machine's name, which a notification of an alert over its own series begins with.
     std::string m_host;
     socketley::idp::session_verifier m_idp;
-    socketley::watched<std::vector<socketley::db::service_key>> m_keys;
+    socketley::watched<std::vector<socketley::service_key>> m_keys;
     int64_t m_keys_checked{0};
     socketley::http::key_bar m_wrong_keys;
 

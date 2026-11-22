@@ -166,34 +166,4 @@ bool parse_schema(std::string_view text, schema& out, std::string& why)
     return true;
 }
 
-bool parse_keys(std::string_view text, std::vector<service_key>& out, std::string& why)
-{
-    std::vector<service_key> keys;
-    const bool ok = each_line(text, [&](size_t line_no, const std::vector<std::string_view>& w) {
-        const std::string at = "line " + std::to_string(line_no) + ": ";
-        if (w.size() != 2)
-        {
-            why = at + "a key is its name and its secret";
-            return false;
-        }
-        if (w[1].size() < 16)
-        {
-            why = at + "the secret of " + std::string(w[0]) + " is shorter than 16 characters";
-            return false;
-        }
-        for (const auto& k : keys)
-            if (k.name == w[0])
-            {
-                why = at + std::string(w[0]) + " is named twice";
-                return false;
-            }
-        keys.push_back({std::string(w[0]), std::string(w[1])});
-        return true;
-    });
-    if (!ok)
-        return false;
-    out = std::move(keys);
-    return true;
-}
-
 }   // namespace socketley::db

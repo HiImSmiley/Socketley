@@ -1355,9 +1355,7 @@ void db_run::end_lapsed_feeds()
             holds = m_idp.holds(c->who.sub, c->rests_on.signed_in_ms, c->rests_on.sid, admin);
         }
         else if (c->who.kind == principal::key)
-            holds = std::any_of(m_keys.begin(), m_keys.end(), [&](const service_key& k) {
-                return k.name == c->who.sub && crypto::secure_equal(k.secret, c->rests_on.secret);
-            });
+            holds = socketley::find_key(m_keys, c->who.sub, c->rests_on.secret) != nullptr;
         if (!holds)
             gone.push_back(c);
     }
@@ -1381,14 +1379,13 @@ bool db_run::who_of(const request& rq, principal& who, bool& by_cookie, std::str
             refusal = "Authorization takes Bearer and a key's secret or the provider's access token";
             return false;
         }
-        for (const auto& k : m_keys)
-            if (crypto::secure_equal(k.secret, token))
-            {
-                who = principal{principal::key, k.name};
-                if (why_in)
-                    why_in->secret = k.secret;
-                return true;
-            }
+        if (const service_key* k = socketley::find_key_by_secret(m_keys, token))
+        {
+            who = principal{principal::key, k->name};
+            if (why_in)
+                why_in->secret = k->secret;
+            return true;
+        }
         socketley::idp::session_verifier::who w;
         if (m_idp.check_bearer(token, w))
         {

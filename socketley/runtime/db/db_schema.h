@@ -8,6 +8,7 @@
 //   sessions      owner    ttl:expires_at
 //
 // A collection the file does not name is private: only a key reaches it.
+#include "../../shared/crypto/service_keys.h"
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -56,13 +57,13 @@ bool valid_id(std::string_view id);
 
 bool parse_schema(std::string_view text, schema& out, std::string& why);
 
-struct service_key
-{
-    std::string name;
-    std::string secret;
-};
+// A --keys file is the one every runtime reads (shared/crypto/service_keys.h).
+using socketley::service_key;
 
-// `name secret` a line; a secret is at least 16 characters, since it is the whole of what a key proves.
-bool parse_keys(std::string_view text, std::vector<service_key>& out, std::string& why);
+// `name secret [admin]` a line; a secret is at least 16 characters, since it is the whole of what a key proves.
+inline bool parse_keys(std::string_view text, std::vector<service_key>& out, std::string& why)
+{
+    return socketley::parse_service_keys(text, 16, out, why);
+}
 
 }   // namespace socketley::db
