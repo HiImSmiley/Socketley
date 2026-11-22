@@ -940,7 +940,10 @@ local function search_unit(name)
             "socketley/shared/util/lz4.cpp",
             "socketley/shared/util/unicode.cpp",
             "socketley/shared/util/crc.cpp",
+            "socketley/shared/util/regex.cpp",
         }
+        -- The journal is the runtime's, on the ring; these tests and fuzzers have none.
+        removefiles { "socketley/shared/search/index_journal.cpp" }
         filter "configurations:Debug"
             defines { "DEBUG" }
             symbols "On"
@@ -2276,8 +2279,10 @@ project "fuzz_mail_sessions"
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp"
+        "socketley/shared/util/base64.cpp",
+        "socketley/shared/util/regex.cpp"
     }
+    removefiles { "socketley/shared/search/index_journal.cpp" }
     links(tls_libs())
 
     fuzz_target_settings()
