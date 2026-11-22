@@ -374,6 +374,49 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   (PENDING) for the acknowledgment up to 35 s. A folder with a file open under it
   is not renamed (ACCESS_DENIED), as on Windows. An open now also reads what another shard's open
   of the file wrote, committed for it before it is answered.
+- A running resolver takes `socketley edit` of `--blocklist`, `--allowlist`, `--block-answer`, `--policy` and
+  `--logs-keep` without a restart; `/metrics` counts what was blocked by list and by group
+  (`socketley_dns_blocked_by_list_total{list}`, `_by_group_total{group}`).
+- `--doh <port>` with `--tls` and no entrance serves DoH on its own TLS; `/resolve?name=&type=` and
+  `/dns-query?name=` answer DoH's JSON form. A resolver answers DDR (`_dns.resolver.arpa` SVCB, RFC 9462) with its
+  DoT and DoH, and `socketley <dns> profile <device> [--dot]` gives an iPhone or Mac a one-time link to its
+  `.mobileconfig`.
+- Lists take AdGuard's DNS modifiers (`$important`, `$dnstype=`, `$client=`, `$ctag=`, `$denyallow=`, `$badfilter`,
+  `$dnsrewrite=`), `*` patterns and `/regular expressions/`, and `@ip`, `@client`, `@nsdname` and `@nsip` rules; a
+  Response Policy Zone is a list source too (`rpz://<primary>/<zone>?key=`, by AXFR with TSIG from `--keys`), its
+  QNAME, rpz-ip, rpz-client-ip, rpz-nsdname and rpz-nsip triggers taken. A list rewrites only when the policy says
+  `trust <list>`.
+- The policy takes `private` (answers of public names pointing into private networks refused), per group
+  `forward=`, `rebinding=block` and `aaaa=off`, `dns64-exclude`, `ecs` and `client <mac>` (a client known by its MAC
+  address through the kernel's neighbour table); `--recursion mesh` and the mesh's names answered from a mesh
+  runtime's state.
+- DNSSEC trust kept as RFC 5011 says for each root key, `--trust-anchor <file>` for anchors of its own, negative trust
+  anchors (`nta` verb, and automatically for undelegated names of this machine), the `anchors` verb, the root's key
+  sentinel (RFC 8509), key-tag reports (RFC 8145) and NXDOMAIN cut (RFC 8020).
+- `--local-root` keeps a copy of the root zone (RFC 8806), transferred daily and checked by its ZONEMD (RFC 8976).
+- `--dns64 [prefix]` synthesizes AAAA from A (RFC 6147, `ipv4only.arpa`), and the client's network goes to the
+  zones' servers for a group with `ecs` (RFC 7871).
+- `socketley <dns> cache <name>`, `check [zone]` (a zone's delegation, NS, glue, DS, chain, serials and signatures
+  checked from outside every 15 minutes, `socketley_dns_zone_check_*`, on the dashboard's Domains), and `stats`.
+- An authoritative zone takes RFC 2136 UPDATE signed with TSIG from `--keys`, and its answers carry cookies and
+  Extended DNS Errors.
+- Metrics' LogQL reads a resolver's query log (`{job="socketley-dns"}`); a cache hit is timed from 1 µs; daemon.events
+  gets a resolver's list, anchor and zone check changes; a cluster's resolvers keep their policy and local lists
+  alike through the cluster directory; a script's `on_query` may wait (`socketley.dns.resolve` inside it), and
+  `socketley.dns.stats()`; `sdk/examples/basic/home_resolver.cpp` and Lua examples under `examples/dns`.
+- `--mdns`: `.local` names asked on the link for unicast clients (RFC 6762 5.1), and this machine's name and its
+  runtimes' services (`_webdav._tcp`, `_smb._tcp`, `_mqtt._tcp`, `_http._tcp`) announced by DNS-SD.
+- Every runtime's stub reads `daemon.resolver`'s cache in shared memory, read-only, before it asks the resolver.
+- The query log is a segment log (the record batches of `stream`), kept by time; `--dnstap <file|unix:socket>`
+  writes every client question and answer as dnstap.
+- An authoritative zone answers an HTTPS record (`alpn="h3,h2"` with address hints) for each runtime name it publishes.
+- `--dot-probe`: authoritative servers probed on port 853 and asked over TLS where that answers (RFC 9539), the
+  state kept per server and a failure damped for a day.
+- A resolver writes its health for anycast to `<state>/dns/<name>.resolver/health` and `socketley_dns_healthy` (its
+  own question to the root every ten seconds, with hysteresis; down when it stops); `examples/dns/anycast-health.sh`
+  has BIRD or FRR announce the address by it.
+- `shared/net/quic_streams`: raw QUIC streams for an application (bytes, acknowledgments, flow control and
+  backpressure per stream); SMB over QUIC runs on it.
 
 ### Changed
 
