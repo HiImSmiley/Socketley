@@ -23,6 +23,7 @@
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/net/peer_address.h"
+#include "../../shared/util/random_id.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/runtime/runtime_manager.h"
@@ -1292,6 +1293,166 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
     return total;
 }
 
+void fetch_session::rebuild()
+{
+    view.clear();
+    for (const auto& e : parts)
+    {
+        if (view.empty() || view.back().topic != e.topic)
+        {
+            auto& t = view.emplace_back();
+            t.topic = e.topic;
+            t.topic_id = e.topic_id;
+        }
+        auto& fp = view.back().partitions.emplace_back();
+        fp.partition = e.partition;
+        fp.fetch_offset = e.fetch_offset;
+        fp.partition_max_bytes = e.max_bytes;
+        fp.current_leader_epoch = e.current_leader_epoch;
+    }
+}
+
+int16_t stream_run::open_fetch_session(fetch_wait& w)
+{
+    k::FetchRequest& q = w.req;
+    const int16_t v = w.version;
+    const int32_t sid = q.session_id, ep = q.session_epoch;
+    const int64_t now = wall::now_ms_coarse();
+    // A session unused for two minutes is let go (min.incremental.fetch.session.eviction.ms).
+    std::erase_if(m_sessions, [&](const auto& kv) { return now - kv.second->last_used_ms > 120000; });
+    // The partitions a request names, as the session keeps them: the name and the id both, whichever it gave.
+    const auto entry_of = [&](const k::FetchRequest::FetchTopic& t, const k::FetchRequest::FetchPartition& fp,
+                              fetch_session::entry& e) {
+        const topic_meta* tm = v >= 13 ? m_topics.find(t.topic_id) : m_topics.find(t.topic);
+        e.topic = tm ? tm->name : std::string(t.topic);
+        e.topic_id = tm ? tm->id : t.topic_id;
+        e.partition = fp.partition;
+        e.max_bytes = fp.partition_max_bytes;
+        e.fetch_offset = fp.fetch_offset;
+        e.current_leader_epoch = fp.current_leader_epoch;
+    };
+    bool make = false;
+    if (sid == 0)
+    {
+        if (ep == -1)
+            return err::none;   // a fetch without a session, as before KIP-227
+        if (ep != 0)
+            return err::invalid_fetch_session_epoch;
+        make = true;
+    }
+    else if (ep == -1 || ep == 0)
+    {
+        // Closed by the client; a new one made in its place when the epoch is 0.
+        m_sessions.erase(sid);
+        if (ep == -1)
+            return err::none;
+        make = true;
+    }
+    if (make)
+    {
+        if (m_sessions.size() >= max_fetch_sessions)
+        {
+            // The least recently used gives way, as Kafka's cache evicts.
+            auto oldest = m_sessions.begin();
+            for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it)
+                if (it->second->last_used_ms < oldest->second->last_used_ms)
+                    oldest = it;
+            m_sessions.erase(oldest);
+        }
+        auto s = std::make_shared<fetch_session>();
+        do
+        {
+            uint32_t r = 0;
+            socketley::random_bytes(reinterpret_cast<uint8_t*>(&r), sizeof r);
+            s->id = static_cast<int32_t>(r & 0x7fffffffu);
+        } while (s->id == 0 || m_sessions.contains(s->id));
+        for (const auto& t : q.topics)
+            for (const auto& fp : t.partitions)
+                entry_of(t, fp, s->parts.emplace_back());
+        std::stable_sort(s->parts.begin(), s->parts.end(),
+                         [](const auto& a, const auto& b) { return a.topic < b.topic; });
+        s->last_used_ms = now;
+        s->rebuild();
+        q.topics = s->view;
+        m_sessions[s->id] = s;
+        w.session = std::move(s);
+        w.session_full = true;
+        return err::none;
+    }
+    auto it = m_sessions.find(sid);
+    if (it == m_sessions.end())
+        return err::fetch_session_id_not_found;
+    fetch_session& s = *it->second;
+    if (s.epoch != ep)
+        return err::invalid_fetch_session_epoch;
+    // What the request names is added or brought up to date; what it forgets is let go.
+    for (const auto& t : q.topics)
+        for (const auto& fp : t.partitions)
+        {
+            fetch_session::entry e;
+            entry_of(t, fp, e);
+            auto at = std::find_if(s.parts.begin(), s.parts.end(), [&](const auto& x) {
+                return x.topic == e.topic && x.partition == e.partition;
+            });
+            if (at == s.parts.end())
+                s.parts.push_back(std::move(e));
+            else
+            {
+                at->fetch_offset = e.fetch_offset;
+                at->max_bytes = e.max_bytes;
+                at->current_leader_epoch = e.current_leader_epoch;
+            }
+        }
+    for (const auto& f : q.forgotten_topics_data)
+    {
+        const topic_meta* tm = v >= 13 ? m_topics.find(f.topic_id) : m_topics.find(f.topic);
+        const std::string name = tm ? tm->name : std::string(f.topic);
+        for (const int32_t p : f.partitions)
+            std::erase_if(s.parts, [&](const auto& x) { return x.topic == name && x.partition == p; });
+    }
+    std::stable_sort(s.parts.begin(), s.parts.end(), [](const auto& a, const auto& b) { return a.topic < b.topic; });
+    s.last_used_ms = now;
+    s.rebuild();
+    q.topics = s.view;
+    q.forgotten_topics_data.clear();
+    w.session = it->second;
+    w.session_full = false;
+    return err::none;
+}
+
+void stream_run::close_fetch_answer(fetch_wait& w, k::FetchResponse& resp)
+{
+    if (!w.session)
+        return;
+    fetch_session& s = *w.session;
+    resp.session_id = s.id;
+    s.epoch = s.epoch == INT32_MAX ? 1 : s.epoch + 1;
+    s.last_used_ms = wall::now_ms_coarse();
+    for (auto& tr : resp.responses)
+    {
+        std::string name(tr.topic);
+        if (name.empty())
+            if (const topic_meta* tm = m_topics.find(tr.topic_id))
+                name = tm->name;
+        std::erase_if(tr.partitions, [&](const k::FetchResponse::PartitionData& pd) {
+            auto at = std::find_if(s.parts.begin(), s.parts.end(), [&](const auto& x) {
+                return x.topic == name && x.partition == pd.partition_index;
+            });
+            const bool changed = at == s.parts.end() || pd.error_code != 0 || pd.records.len > 0 ||
+                                 !pd.records.mem.empty() || at->hw != pd.high_watermark ||
+                                 at->start != pd.log_start_offset;
+            if (at != s.parts.end())
+            {
+                at->hw = pd.high_watermark;
+                at->start = pd.log_start_offset;
+            }
+            return !w.session_full && !changed;
+        });
+    }
+    if (!w.session_full)
+        std::erase_if(resp.responses, [](const auto& tr) { return tr.partitions.empty(); });
+}
+
 void stream_run::answer_fetch(const std::shared_ptr<fetch_wait>& w)
 {
     if (w->done)
@@ -1302,6 +1463,7 @@ void stream_run::answer_fetch(const std::shared_ptr<fetch_wait>& w)
         return;
     k::FetchResponse resp;
     fill_fetch(*w, resp);
+    close_fetch_answer(*w, resp);
     respond(c, 1, w->version, w->correlation, resp);
     finish(c);
 }
@@ -1327,10 +1489,9 @@ bool stream_run::fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
     if (!w->req.decode(r, v))
         return bad_request(c);
     k::FetchResponse resp;
-    // No fetch session is made (KIP-227 lets a broker answer session id 0), so a client sends whole fetches.
-    if (v >= 7 && w->req.session_id != 0)
+    if (const int16_t e = v >= 7 ? open_fetch_session(*w) : err::none; e != err::none)
     {
-        resp.error_code = err::fetch_session_id_not_found;
+        resp.error_code = e;
         respond(c, 1, v, corr, resp);
         return true;
     }
@@ -1354,6 +1515,7 @@ bool stream_run::fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
     const size_t got = fill_fetch(*w, resp);
     if (got >= static_cast<size_t>(std::max(0, w->req.min_bytes)) || w->req.max_wait_ms <= 0 || w->has_error)
     {
+        close_fetch_answer(*w, resp);
         respond(c, 1, v, corr, resp);
         return true;
     }
@@ -1371,6 +1533,7 @@ bool stream_run::fetch(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
                 answer_fetch(ww);
         }))
     {
+        close_fetch_answer(*w, resp);
         respond(c, 1, v, corr, resp);
         return true;
     }
@@ -1559,6 +1722,7 @@ void stream_run::finish_gather(const std::shared_ptr<fetch_gather>& g)
     for (const auto& [key, got] : *g->w->remote)
         if (got.fd >= 0)
             m_c.relayed_bytes += got.len;
+    close_fetch_answer(*g->w, resp);
     respond(c, 1, g->w->version, g->w->correlation, resp);
     finish(c);
 }

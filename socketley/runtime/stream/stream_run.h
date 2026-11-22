@@ -222,6 +222,31 @@ struct part_got
     }
 };
 
+// A fetch session (KIP-227): the partitions a consumer fetches and what it was last told of each, so its next fetch
+// names only what changed on its side and is answered only with what changed on ours.
+struct fetch_session
+{
+    int32_t id{0};
+    // The epoch the next incremental fetch must carry.
+    int32_t epoch{1};
+    int64_t last_used_ms{0};
+    struct entry
+    {
+        std::string topic;
+        socketley::kafka::uuid topic_id{};
+        int32_t partition{0};
+        int32_t max_bytes{0};
+        int64_t fetch_offset{0};
+        int32_t current_leader_epoch{-1};
+        // What the last answer said of it; -2 before any, so a partition new to the session is answered once.
+        int64_t hw{-2}, start{-2};
+    };
+    std::vector<entry> parts;
+    // The session's partitions as a request's topics, viewing `parts`' names: built again after each change.
+    std::vector<socketley::kafka::FetchRequest::FetchTopic> view;
+    void rebuild();
+};
+
 struct fetch_wait
 {
     std::weak_ptr<kconn> conn;
@@ -238,6 +263,10 @@ struct fetch_wait
     std::shared_ptr<std::map<std::pair<uint32_t, uint32_t>, part_got>> remote;
     // Woken by records or its deadline without a fetch of its own to answer: a sibling's ask, or a gathered fetch.
     std::function<void()> on_wake;
+    // Its fetch session, whose partitions `req` was made to name; `full` when the answer names every one (a session
+    // just made), else only those that changed.
+    std::shared_ptr<fetch_session> session;
+    bool session_full{false};
 };
 
 // A fetch under --no-cluster naming partitions other shards lead: their spans asked of them once at once, and when
@@ -269,6 +298,7 @@ inline constexpr size_t max_group_members = 1000;
 inline constexpr uint32_t max_producer_ids_per_minute = 100;
 inline constexpr uint32_t max_connections_per_second = 50;
 inline constexpr uint64_t min_free_disk_bytes = 256ull << 20;
+inline constexpr size_t max_fetch_sessions = 1000;
 
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
@@ -488,6 +518,12 @@ private:
     void grow_topic(topic_meta& t, int32_t count);
     // Whether `more` partitions fit under the bounds a shard and the runtime hold; `why` when they do not.
     bool partitions_fit(size_t more, std::string& why) const;
+    // KIP-227: the request's session looked up, made, closed or brought up to date, and `w.req` made to name every
+    // partition of it; an error code for the whole fetch when the session or epoch is not one this shard has.
+    int16_t open_fetch_session(fetch_wait& w);
+    // The answer cut to what changed for an incremental fetch, the session told what was said, and its id set.
+    void close_fetch_answer(fetch_wait& w, socketley::kafka::FetchResponse& resp);
+    std::unordered_map<int32_t, std::shared_ptr<fetch_session>> m_sessions;
     // A new producer id for `principal` within its 100 a minute; false with how long it is to wait.
     bool producer_id_allowed(const std::string& principal, int32_t& throttle_ms);
     // Within the new connections its address may open this second.
