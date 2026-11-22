@@ -80,6 +80,10 @@ struct field_roles
     std::vector<std::string> grams, runs;
     // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
     bool positions{true};
+    // A document whose stored form would pass this many bytes is indexed whole but stored as {"_cut":true}; 0 for no
+    // bound.  Such a document cannot be updated or cut again from what was stored, so an owner that sets it replaces
+    // its documents whole and keeps its text rules.
+    size_t doc_limit{0};
 };
 
 struct segment

@@ -80,6 +80,8 @@ private:
         std::vector<search::write_op> batch;
         size_t reading{0};
         bool reconciling{false};
+        // The batch holds a message past the size read alone, so it is written before anything joins it.
+        bool batch_big{false};
         // The trigram filters of the user's messages taken away, once the index held every one.
         bool filters_gone{false};
     };

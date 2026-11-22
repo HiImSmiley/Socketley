@@ -23,6 +23,7 @@ namespace
 {
 
 // Past this many bytes a message is left to the search that reads it, as its parse would hold the pool too long.
+// A message past this is read last, one at a time and alone in its batch, so the writer holds one such at once.
 constexpr uint64_t most_bytes = 64ull << 20;
 // How many messages one pass of the writer adds before it writes them, and reads from the bucket at once.
 constexpr size_t batch_docs = 256;
@@ -321,9 +322,17 @@ bool mail_search::reconcile(const std::string& name, user& u)
             u.batch.push_back(std::move(op));
         }
     u.todo.clear();
+    std::vector<std::pair<std::string, uint64_t>> big;
     for (auto& [hash, km] : want)
-        if (!h.by_hash.count(hash) && !u.unreadable.count(hash) && km.second <= most_bytes)
-            u.todo.emplace_back(std::move(km.first), km.second);
+        if (!h.by_hash.count(hash) && !u.unreadable.count(hash))
+        {
+            if (km.second <= most_bytes)
+                u.todo.emplace_back(std::move(km.first), km.second);
+            else
+                big.emplace_back(std::move(km.first), km.second);
+        }
+    for (auto& b : big)
+        u.todo.push_back(std::move(b));
     u.stamp = stamp;
     if (u.todo.empty() && u.batch.empty())
         return false;
@@ -337,13 +346,16 @@ void mail_search::read_more(const std::string& name)
     user& u = m_users[name];
     while (u.reading < reads_at_once && !u.todo.empty() && u.batch.size() + u.reading < batch_docs)
     {
+        // A large one waits until nothing else is read or waiting to be written, and nothing joins its batch.
+        if (u.batch_big || (u.todo.front().second > most_bytes && (u.reading > 0 || !u.batch.empty())))
+            break;
         auto [key, size] = std::move(u.todo.front());
         u.todo.pop_front();
         ++u.reading;
         const uint64_t hash = imap_store::email_hash(key);
         m_store.body(
             key, size,
-            [this, name, hash, alive = m_alive](std::shared_ptr<const std::string> bytes) {
+            [this, name, hash, big = size > most_bytes, alive = m_alive](std::shared_ptr<const std::string> bytes) {
                 if (!*alive)
                     return;
                 if (!bytes || bytes->empty())
@@ -356,10 +368,11 @@ void mail_search::read_more(const std::string& name)
                 auto doc = std::make_shared<json::jvalue>();
                 m_run.pool().submit(
                     m_run.cpu_lane(), [doc, bytes, hash] { *doc = kept_document(hash, *bytes); },
-                    [this, name, doc, alive] {
+                    [this, name, doc, big, alive] {
                         if (!*alive)
                             return;
                         user& u = m_users[name];
+                        u.batch_big = u.batch_big || big;
                         search::write_op op;
                         op.k = search::write_op::kind::replace;
                         op.doc = std::move(*doc);
@@ -370,7 +383,8 @@ void mail_search::read_more(const std::string& name)
             },
             false, false);
     }
-    if (u.reading == 0 && !u.busy && (u.todo.empty() || u.batch.size() >= batch_docs))
+    const bool big_next = !u.todo.empty() && u.todo.front().second > most_bytes && !u.batch.empty();
+    if (u.reading == 0 && !u.busy && (u.todo.empty() || u.batch.size() >= batch_docs || u.batch_big || big_next))
         commit(name, u);
 }
 
@@ -396,6 +410,7 @@ void mail_search::commit(const std::string& name, user& u)
         j->added += op.k == search::write_op::kind::replace;
     j->staged = u.ix->stage(u.batch, std::string("id"), kept_settings());
     u.batch.clear();
+    u.batch_big = false;
     j->ix = std::move(u.ix);
     u.busy = true;
     m_run.pool().submit(

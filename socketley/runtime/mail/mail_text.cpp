@@ -591,6 +591,8 @@ std::shared_ptr<const search::index_settings> kept_settings()
         x->roles.runs = {"head", "rest", "dh", "body", "seam", "subject", "from", "to", "cc", "bcc"};
         // FUZZY asks only whether a word stands in a field, so a word keeps one position per field.
         x->roles.positions = false;
+        // A message whose kept text passes 8 MiB is indexed whole and its text read from the bucket when a check needs it.
+        x->roles.doc_limit = 8u << 20;
         return x;
     }();
     return s;
@@ -692,7 +694,9 @@ bool kept_doc::read(std::string_view json_text)
         return false;
     bool same = false;
     for (const auto& [n, v] : doc.members)
-        if (n == "head")
+        if (n == "_cut")
+            return false;
+        else if (n == "head")
             head = v.s;
         else if (n == "rest")
             rest = v.s;

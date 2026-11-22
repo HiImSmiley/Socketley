@@ -692,6 +692,8 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         seg->keys.push_back(d.key);
         std::string text;
         write_json(text, d.doc);
+        if (roles && roles->doc_limit && text.size() > roles->doc_limit)
+            text = "{\"_cut\":true}";
         seg->docs.push_back(std::move(text));
         flattener f(b, fields, cutter, d.o, roles);
         f.document(d.doc);
