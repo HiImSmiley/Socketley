@@ -1032,7 +1032,7 @@ void db_run::reload_files(std::string& why)
             std::vector<service_key> keys;
             if (!read_whole_file(path, text))
                 err = path + " cannot be read";
-            else if (!parse_keys(text, keys, err))
+            else if (!socketley::parse_service_keys(text, 16, keys, err))
                 err = path + " " + err;
             else
                 m_keys = std::move(keys);

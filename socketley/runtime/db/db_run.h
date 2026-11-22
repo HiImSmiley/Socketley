@@ -35,6 +35,7 @@
 #include "../../shared/loop/file_io.h"
 #include "../../shared/ipc/request_channel.h"
 #include "../../shared/persist/file_stamp.h"
+#include "../../shared/crypto/service_keys.h"
 
 class db_instance;
 
