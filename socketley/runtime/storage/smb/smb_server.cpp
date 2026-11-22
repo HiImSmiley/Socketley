@@ -2927,8 +2927,15 @@ void connection::tick()
     const uint64_t now = m_now() / 10000;
     std::vector<uint64_t> due;
     for (const auto& [vid, o] : m_opens)
-        if (o.dirty && !o.committing && o.staging && o.writes_out == 0 && now >= o.last_write_ms + 1000)
+    {
+        if (!o.dirty || o.committing || !o.staging || o.writes_out != 0)
+            continue;
+        // The share's `commit_after` (a second without it).
+        const fs::share* sh = share_of(o);
+        const uint64_t quiet = sh ? static_cast<uint64_t>(sh->commit_after_ms) : 1000;
+        if (now >= o.last_write_ms + quiet)
             due.push_back(vid);
+    }
     for (const uint64_t vid : due)
         commit(vid, [](uint32_t) {});
     // A sign-in not finished in its time is given up, and a connection that has not negotiated in it is ended.

@@ -15735,6 +15735,15 @@ saved all day still gets a version per window. Kept per shard and in memory: a
 restart, or saves landing on two shards, make a version each.
 .B off
 (the null version) is refused, as this release does not take it.
+.TP
+.B commit_after
+How long a file open for writing stays quiet before its writes are committed
+while the client still holds it open, from
+.B 100ms
+to
+.BR 1h ;
+.B 1s
+without it. A close commits at once.
 .PP
 Previous Versions: a folder's handle lists the times the share changed at (up to
 128, spread over the span) and a file's the times of its own versions, each an

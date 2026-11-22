@@ -57,6 +57,8 @@ struct share
     bool        guest_writes{false};
     // `versions`: a user's commits of a file within this long make one version (0 every commit its own).
     int64_t     versions_ms{0};
+    // `commit_after`: the quiet that commits a file still open for writing.
+    int64_t     commit_after_ms{1000};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.

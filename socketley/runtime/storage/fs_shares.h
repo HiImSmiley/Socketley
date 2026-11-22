@@ -33,6 +33,9 @@ struct share_rule
     // `versions = 10m`: in a bucket that keeps versions, a commit by the user who made the latest version less than
     // this long ago replaces that version rather than adding one; 0 adds every one.
     int64_t versions_ms{10 * 60 * 1000};
+    // `commit_after`: how long a file open for writing stays quiet before its writes are committed while it is still
+    // open (a close commits at once).
+    int64_t commit_after_ms{1000};
     // The addresses it is offered to; empty for any the listener admits.
     std::vector<ip_block> from;
     // Users the share lets read, write (and remove), or do anything to its files, beside what IAM and the bucket's

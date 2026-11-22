@@ -82,7 +82,7 @@ bool block_is_private(const ip_block& b)
 // not.
 constexpr std::string_view not_yet[] = {
     "bind_user", "mesh_login", "encrypt", "recycle", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
-    "audit", "av", "squash", "tls_user", "commit_after", "lock_home", "ftp_ports", "keytab"};
+    "audit", "av", "squash", "tls_user", "lock_home", "ftp_ports", "keytab"};
 
 }   // namespace
 
@@ -162,6 +162,19 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "comment")
             cur->comment = std::string(value);
+        else if (key == "commit_after")
+        {
+            // 100ms to 1h: ms, s or m.
+            int64_t n = 0;
+            size_t i = 0;
+            while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 10000000)
+                n = n * 10 + (value[i++] - '0');
+            const std::string_view unit = value.substr(i);
+            const int64_t ms = unit == "ms" ? n : unit == "s" ? n * 1000 : unit == "m" ? n * 60000 : -1;
+            if (i == 0 || ms < 100 || ms > 3600000)
+                return fail("commit_after is a time from 100ms to 1h, such as 2s, not " + std::string(value));
+            cur->commit_after_ms = ms;
+        }
         else if (key == "versions")
         {
             // A duration: a number and s, m, h or d; 0 for every commit its own version. `off` (the null version, for

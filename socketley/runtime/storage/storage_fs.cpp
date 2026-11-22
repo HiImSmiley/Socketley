@@ -2915,6 +2915,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.guest_ok   = guest_share;
         s.guest_writes = guest_share && std::find(r.write.begin(), r.write.end(), "*") != r.write.end();
         s.versions_ms = r.versions_ms;
+        s.commit_after_ms = r.commit_after_ms;
         s.comment    = r.comment;
         s.browseable = r.browseable;
         s.grants     = grants;
