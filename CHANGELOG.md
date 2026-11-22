@@ -278,7 +278,7 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `_msearch`, scroll and point in time with the Query DSL (match, phrase, multi_match, query_string, bool, term(s),
   range with date math, prefix, wildcard, regexp, fuzzy, dis_max, boosting, function_score, knn) scored by BM25,
   and aggregations (terms, ranges, histograms, date_histogram, stats, cardinality, top_hits); Basic, ApiKey and
-  Bearer over `--keys`; `_reindex`, `_analyze`, `retriever` with `rrf`, knn over `dense_vector`, `geo_point` queries, `if_seq_no` and
+  Bearer over `--keys`; `_reindex`, `_analyze`, `retriever` with `rrf`, `collapse`, the term `suggest`, knn over `dense_vector`, `geo_point` queries, `if_seq_no` and
   external versions. `--keep 14d` deletes indexes named by a day once that day is older.
   A `--schema` line's `source=db://<db>/<collection>` makes the index follow that collection (live changes, a
   saved cursor, a reset's leftovers deleted); `embedder=ollama:<model>` gives it an embedder.

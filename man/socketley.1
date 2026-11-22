@@ -23049,7 +23049,12 @@ filtering,
 .RB ( standard ,
 .BR knn ,
 .B rrf
-fusing their ranked lists by reciprocal rank), scroll and point in time. The Query DSL:
+fusing their ranked lists by reciprocal rank),
+.B collapse
+(the first hit of each value of a field),
+.B suggest
+(term: words within two edits that live documents hold), scroll and point in
+time. The Query DSL:
 .BR match ,
 .BR match_phrase ,
 .BR match_phrase_prefix ,
@@ -23190,10 +23195,7 @@ index's own cutting does are refused by name rather than replaced; scores are
 BM25 as Lucene's but idf is a partition's own; there are no scripts, ingest
 pipelines, snapshots, ILM (use
 .BR \-\-keep ),
-SQL,
-.BR collapse ,
-.B suggest
-or
+SQL or
 .B _geo_distance
 sorting; a write is visible once its task is done
 .RB ( refresh=wait_for
