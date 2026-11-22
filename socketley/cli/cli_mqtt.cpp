@@ -16,6 +16,7 @@
 
 #include "../daemon/ipc_client.h"
 #include "../shared/crypto/password_hash.h"
+#include "../shared/crypto/password_writer.h"
 #include "../shared/crypto/sasl.h"
 #include "../shared/ipc/ipc_framing.h"
 #include "../shared/persist/read_file.h"
@@ -190,18 +191,13 @@ int cli_mqtt_passwd(int argc, char** argv)
     const bool make_admin = argc == 5 && std::string_view(argv[4]) == "--admin";
     if (argc != 4 && !remove && !make_admin)
     {
-        std::cerr << command_usage::line("mqtt-passwd");
+        std::cerr << command_usage::line(std::string_view(argv[1]) == "stream-passwd" ? "stream-passwd" : "mqtt-passwd");
         return 1;
     }
     const std::string path = cli_caller_path("--users", argv[2]);
     const std::string_view user = argv[3];
-    if (user.empty() || user.find_first_of(": \t\r\n#") != std::string_view::npos)
-    {
-        std::cout << "a user name may not be empty or hold ':', '#' or whitespace\n";
-        return 1;
-    }
-    std::string text, why;
-    if (!socketley::read_file(path, text, {.missing_ok = true, .max_bytes = 64u << 20}, &why))
+    std::string why = socketley::user_name_refusal(user);
+    if (!why.empty())
     {
         std::cout << why << "\n";
         return 1;
@@ -220,54 +216,19 @@ int cli_mqtt_passwd(int argc, char** argv)
             std::cout << "the passwords differ\n";
             return 1;
         }
-        const std::string hash = socketley::crypto::password_hash(pw);
-        if (hash.empty())
+        // The SCRAM credentials of the same password beside the hash, which a stream's SASL takes and mqtt and mail
+        // pass over.
+        line = socketley::user_line(user, pw, why);
+        if (line.empty())
         {
-            std::cout << "no random salt could be drawn\n";
+            std::cout << why << "\n";
             return 2;
         }
-        // The SCRAM credentials of the same password beside it, which a stream's SASL takes and mqtt and mail pass over.
-        std::string salt256(16, '\0'), salt512(16, '\0');
-        if (!socketley::random_bytes(salt256.data(), salt256.size()) || !socketley::random_bytes(salt512.data(), salt512.size()))
-        {
-            std::cout << "no random salt could be drawn\n";
-            return 2;
-        }
-        line = std::string(user) + ":" + hash + " scram-sha-256=" +
-               socketley::sasl::scram_text(socketley::sasl::scram_make(socketley::sasl::scram_hash::sha256, pw, salt256)) +
-               " scram-sha-512=" +
-               socketley::sasl::scram_text(socketley::sasl::scram_make(socketley::sasl::scram_hash::sha512, pw, salt512));
     }
-    // Every other line kept as it was, the user's own replaced where it stood, an admin's still an admin's.
-    std::string out;
-    bool found = false;
-    std::istringstream in(text);
-    for (std::string l; std::getline(in, l);)
-    {
-        const size_t colon = l.find(':');
-        if (colon != std::string::npos && std::string_view(l).substr(0, colon) == user && !l.starts_with('#'))
-        {
-            found = true;
-            const bool was_admin = (" " + l + " ").find(" admin ") != std::string::npos;
-            if (!remove)
-                out += line + (make_admin || was_admin ? " admin" : "") + "\n";
-            continue;
-        }
-        out += l + "\n";
-    }
-    if (!remove && !found)
-        line += make_admin ? " admin" : "";
-    if (remove && !found)
-    {
-        std::cout << "no user " << user << " in " << path << "\n";
-        return 1;
-    }
-    if (!found)
-        out += line + "\n";
-    if (!socketley::replace_file(path, out, socketley::durability::data_and_dir, &why, 0600))
+    if (!socketley::set_user_line(path, user, line, make_admin, why))
     {
         std::cout << why << "\n";
-        return 2;
+        return remove ? 1 : 2;
     }
     return 0;
 }
