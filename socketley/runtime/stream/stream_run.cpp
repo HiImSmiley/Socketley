@@ -2666,7 +2666,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                         *result += which + " " + path + ": unreadable\n";
                         continue;
                     }
-                    size_t at = 0, bad = 0, n = 0;
+                    size_t at = 0, n = 0;
                     while (at < data.size() && data.find_first_not_of('\0', at) != std::string::npos)
                     {
                         seglog::batch_view b;
@@ -2679,7 +2679,6 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                         ++n;
                         if (!b.crc_ok(data.data() + at))
                         {
-                            ++bad;
                             *result += which + " " + path + ": the batch at offset " + std::to_string(b.base_offset) +
                                        " fails its CRC\n";
                         }
