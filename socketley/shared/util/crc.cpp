@@ -6,6 +6,11 @@
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_acle.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 
 namespace socketley::crc
 {
@@ -14,11 +19,11 @@ namespace
 {
 
 #if defined(__x86_64__)
-// SSE4.2's crc32 instruction computes the Castagnoli polynomial eight bytes a step.
+// SSE4.2's crc32 instruction computes the Castagnoli polynomial eight bytes a step, on the register as it stands.
 __attribute__((target("sse4.2")))
-uint32_t crc32c_sse42(const unsigned char* p, size_t len, uint32_t crc)
+uint32_t crc32c_sse42_register(uint32_t reg, const unsigned char* p, size_t len)
 {
-    uint64_t c = static_cast<uint32_t>(~crc);
+    uint64_t c = reg;
     while (len >= 8)
     {
         uint64_t v;
@@ -30,7 +35,12 @@ uint32_t crc32c_sse42(const unsigned char* p, size_t len, uint32_t crc)
     uint32_t c32 = static_cast<uint32_t>(c);
     while (len--)
         c32 = __builtin_ia32_crc32qi(c32, *p++);
-    return ~c32;
+    return c32;
+}
+
+uint32_t crc32c_sse42(const unsigned char* p, size_t len, uint32_t crc)
+{
+    return ~crc32c_sse42_register(~crc, p, len);
 }
 #endif
 
@@ -58,6 +68,7 @@ uint64_t crc32_bytes(uint64_t crc, const unsigned char* p, size_t n)
 {
     return crc32_register(static_cast<uint32_t>(crc), p, n);
 }
+
 
 uint64_t crc64_bytes(uint64_t crc, const unsigned char* p, size_t n)
 {
@@ -178,6 +189,87 @@ struct crc_field
     uint64_t combine(uint64_t a, uint64_t b, uint64_t len_b) const { return mul(xpow2n(len_b, 3), a) ^ b; }
 };
 
+#if defined(__x86_64__)
+// One stream of the crc32c instruction waits on the step before it (three cycles on x86), so three
+// run side by side over three blocks of a length and are joined: the register after A, B, C is that after A shifted
+// past B and C, xor that after B (from 0) shifted past C, xor that after C (from 0). A shift past n bytes multiplies
+// by x^(8n) mod P, done as one carry-less multiply by x^(8n - 33) and one crc32c of the product: a carry-less product
+// of two reflected values lands one degree high, and the instruction multiplies by x^32.
+struct crc32c_block
+{
+    size_t   len;
+    uint64_t past1, past2;  // x^(8 len - 33), x^(16 len - 33) mod P
+};
+
+const std::array<crc32c_block, 3>& crc32c_blocks()
+{
+    static const std::array<crc32c_block, 3> blocks = [] {
+        const crc_field f{crc32c_poly, 32};
+        std::array<crc32c_block, 3> b{};
+        const size_t lens[3] = {4096, 512, 128};
+        for (size_t i = 0; i < 3; ++i)
+            b[i] = {lens[i], f.xpow2n(8 * lens[i] - 33, 0), f.xpow2n(16 * lens[i] - 33, 0)};
+        return b;
+    }();
+    return blocks;
+}
+
+__attribute__((target("sse4.2,pclmul")))
+inline uint32_t x86_shift(uint32_t c, uint64_t key)
+{
+    const __m128i prod = _mm_clmulepi64_si128(_mm_cvtsi32_si128(static_cast<int>(c)),
+                                              _mm_cvtsi64_si128(static_cast<long long>(key)), 0x00);
+    return static_cast<uint32_t>(_mm_crc32_u64(0, static_cast<uint64_t>(_mm_cvtsi128_si64(prod))));
+}
+
+__attribute__((target("sse4.2,pclmul")))
+uint32_t crc32c_x86_3_register(uint32_t c, const unsigned char* p, size_t len)
+{
+    for (const crc32c_block& k : crc32c_blocks())
+        while (len >= 3 * k.len)
+        {
+            uint64_t a = c, b = 0, d = 0;
+            const unsigned char* q1 = p + k.len;
+            const unsigned char* q2 = p + 2 * k.len;
+            for (size_t i = 0; i < k.len; i += 8)
+            {
+                uint64_t va, vb, vd;
+                std::memcpy(&va, p + i, 8);
+                std::memcpy(&vb, q1 + i, 8);
+                std::memcpy(&vd, q2 + i, 8);
+                a = _mm_crc32_u64(a, va);
+                b = _mm_crc32_u64(b, vb);
+                d = _mm_crc32_u64(d, vd);
+            }
+            c = x86_shift(static_cast<uint32_t>(a), k.past2) ^ x86_shift(static_cast<uint32_t>(b), k.past1) ^
+                static_cast<uint32_t>(d);
+            p += 3 * k.len;
+            len -= 3 * k.len;
+        }
+    return crc32c_sse42_register(c, p, len);
+}
+#endif
+
+#if defined(__aarch64__)
+// ARMv8's crc32c instructions, eight bytes a step on the register as it stands.
+__attribute__((target("+crc")))
+uint32_t crc32c_arm_register(uint32_t c, const unsigned char* p, size_t len)
+{
+    while (len >= 8)
+    {
+        uint64_t v;
+        std::memcpy(&v, p, 8);
+        c = __crc32cd(c, v);
+        p += 8;
+        len -= 8;
+    }
+    while (len--)
+        c = __crc32cb(c, *p++);
+    return c;
+}
+
+#endif
+
 } // namespace
 
 uint32_t crc32(const void* p, size_t n, uint32_t crc)
@@ -208,9 +300,18 @@ uint64_t crc64nvme_combine(uint64_t a, uint64_t b, uint64_t len_b)
 uint32_t crc32c(const void* data, size_t len, uint32_t crc)
 {
 #if defined(__x86_64__)
+    // Three streams where PCLMUL can join them, from three of the smallest blocks; one below that.
+    static const bool three = __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.2");
+    if (three && len >= 3 * 128)
+        return ~crc32c_x86_3_register(~crc, static_cast<const unsigned char*>(data), len);
     static const bool hw = __builtin_cpu_supports("sse4.2");
     if (hw)
         return crc32c_sse42(static_cast<const unsigned char*>(data), len, crc);
+#elif defined(__aarch64__)
+    // arm64 is no performance target: the instruction where the CPU says it has it, one stream, the floor armv8-a.
+    static const bool hw = getauxval(AT_HWCAP) & HWCAP_CRC32;
+    if (hw)
+        return ~crc32c_arm_register(~crc, static_cast<const unsigned char*>(data), len);
 #endif
     return ~detail::sliced(detail::castagnoli, ~crc, data, len);
 }

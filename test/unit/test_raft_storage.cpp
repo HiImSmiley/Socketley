@@ -88,7 +88,8 @@ TEST_CASE("crc32c is the Castagnoli polynomial")
 
 TEST_CASE("crc32c agrees with a bitwise reference at every length, offset and seed")
 {
-    // Both paths step eight bytes at a time, so their tails and odd starts are what a single vector does not reach.
+    // Every path ends in single bytes, so the tails and odd starts are what a single vector does not reach; and the fold
+    // takes over at a length, on both sides of which it must agree.
     auto reference = [](const unsigned char* p, size_t n, uint32_t crc) {
         crc = ~crc;
         while (n--)
@@ -107,7 +108,9 @@ TEST_CASE("crc32c agrees with a bitwise reference at every length, offset and se
         b = static_cast<unsigned char>(x);
     }
     for (size_t off = 0; off < 16; ++off)
-        for (size_t n : { 0u, 1u, 7u, 8u, 9u, 15u, 16u, 17u, 63u, 64u, 65u, 1000u, 4096u })
+        // From 384 bytes three streams run over blocks of 4096, 512 and 128 bytes, joined by PCLMUL, one stream after.
+        for (size_t n : { 0u, 1u, 7u, 8u, 9u, 15u, 16u, 17u, 63u, 64u, 65u, 127u, 128u, 129u, 255u, 256u, 257u, 271u,
+                          383u, 384u, 1000u, 2047u, 2048u, 2049u, 4096u })
         {
             const uint32_t seed = static_cast<uint32_t>(off * 2654435761u + n);
             const uint32_t want = reference(buf.data() + off, n, seed);
