@@ -36,6 +36,7 @@
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
 #include "../stream/stream_cdc.h"
+#include "search_archive.h"
 #include "search_embed.h"
 #include "search_es.h"
 #include "search_lua.h"
@@ -429,6 +430,47 @@ private:
     bool replica() const;
     // A write a replica refuses: 403 naming where to make it; nullopt for a read.
     std::optional<response> replica_refusal(const request& r, bool typesense);
+
+    // ---- the archive (search_tiers.cpp): each index's files copied to --archive once it is quiet; with --keep an old
+    // day index is kept there alone and read back when a request names it; --scrub reads every segment file back ----
+    std::unique_ptr<archive_bucket> m_bucket;
+    struct archived_part
+    {
+        uint64_t generation{0};
+        std::vector<std::string> files;   // what the copy of this generation holds, its MANIFEST last
+    };
+    std::map<std::string, archived_part> m_archived;   // by "<uid>/<partition>"
+    std::set<std::string> m_in_bucket;                 // "<uid>/<partition>/<file>" put already
+    struct frozen_index
+    {
+        uint32_t partitions{1};
+        int64_t created_ns{0};
+    };
+    std::map<std::string, frozen_index> m_frozen;
+    std::map<std::string, int64_t> m_restored;   // an index read back, when; --keep leaves it a day
+    std::set<std::string> m_freeze_wanted;
+    std::string m_archiving, m_restoring;
+    bool m_archive_said{false};
+    uint64_t m_frozen_count{0}, m_restored_count{0};
+    void setup_archive();
+    void archive_tick();
+    void archive_part(const std::string& uid, uint32_t k);
+    bool archived_whole(const api_index& ix) const;
+    bool freeze(const std::string& uid);
+    std::optional<response> frozen_answer(const request& r, bool typesense);
+    void restore(const std::string& uid);
+    void save_archived();
+    void load_archived();
+    struct scrub_file
+    {
+        std::string path, archive_key;
+    };
+    std::deque<scrub_file> m_scrub_left;
+    int64_t m_scrub_next_ns{0};
+    bool m_scrubbing{false};
+    std::set<std::string> m_scrub_said;
+    uint64_t m_scrubbed{0}, m_scrub_errors{0}, m_scrub_repaired{0};
+    void scrub_tick();
 
     // ---- sources (search_sources.cpp): an index following a db collection (--schema source=db://) ----
     struct db_source

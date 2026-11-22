@@ -1028,6 +1028,9 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.search_keep_s = se->get_keep_s();
             cfg.search_replicate = std::string(se->get_replicate());
             cfg.search_replicate_key = std::string(se->get_replicate_key());
+            cfg.search_archive = std::string(se->get_archive());
+            cfg.search_archive_credentials = std::string(se->get_archive_credentials());
+            cfg.search_scrub_s = se->get_scrub_s();
             cfg.search_cache = se->get_cache_bytes();
             cfg.search_max_bytes = se->get_max_bytes();
             cfg.search_notify_targets = std::string(se->get_notify_targets());
@@ -1709,6 +1712,12 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("replicate", cfg.search_replicate);
             if (!cfg.search_replicate_key.empty())
                 append_str_field("replicate_key", cfg.search_replicate_key);
+            if (!cfg.search_archive.empty())
+                append_str_field("archive", cfg.search_archive);
+            if (!cfg.search_archive_credentials.empty())
+                append_str_field("archive_credentials", cfg.search_archive_credentials);
+            if (cfg.search_scrub_s)
+                append_int_field("scrub", cfg.search_scrub_s);
             append_int_field("cache", cfg.search_cache);
             if (cfg.search_max_bytes > 0)
                 append_int_field("max_bytes", cfg.search_max_bytes);
@@ -2260,6 +2269,9 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.search_keep_s = static_cast<int64_t>(json_get_uint32(d, "keep", 0));
             cfg.search_replicate = json_get_string(d, "replicate");
             cfg.search_replicate_key = json_get_string(d, "replicate_key");
+            cfg.search_archive = json_get_string(d, "archive");
+            cfg.search_archive_credentials = json_get_string(d, "archive_credentials");
+            cfg.search_scrub_s = static_cast<int64_t>(json_get_uint32(d, "scrub", 0));
             cfg.search_cache = json_get_size(d, "cache", 256ull << 20);
             cfg.search_max_bytes = json_get_size(d, "max_bytes", 0);
             cfg.search_notify_targets = json_get_string(d, "notify_targets");

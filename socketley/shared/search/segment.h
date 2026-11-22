@@ -237,6 +237,8 @@ struct segment
     // On-disk form, and back; false for bytes that are not a whole segment.
     void write(std::string& out) const;
     static bool read(std::string_view in, segment& out);
+    // Whether a segment file's or its vectors file's bytes hold the checksum they were written with.
+    static bool check_file(std::string_view in);
 };
 
 // The documents of one batch, each with its ordinal, made into a segment. `fields` is the index's map, added to.

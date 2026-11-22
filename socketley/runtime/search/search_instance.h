@@ -60,6 +60,14 @@ public:
     std::string_view get_replicate() const { return m_replicate; }
     void set_replicate_key(std::string_view path) { m_replicate_key = std::string(path); }
     std::string_view get_replicate_key() const { return m_replicate_key; }
+    // The S3 bucket the indexes' files are copied to (--archive) and the file of its keys (--archive-credentials).
+    void set_archive(std::string_view u) { m_archive = std::string(u); }
+    std::string_view get_archive() const { return m_archive; }
+    void set_archive_credentials(std::string_view p) { m_archive_credentials = std::string(p); }
+    std::string_view get_archive_credentials() const { return m_archive_credentials; }
+    // How long a pass reading every segment file back takes (--scrub), in seconds; 0 never.
+    void set_scrub_s(int64_t s) { m_scrub_s = s; }
+    int64_t get_scrub_s() const { return m_scrub_s; }
     uint32_t get_query_timeout_ms() const { return m_query_timeout_ms; }
     // The search APIs the port speaks (--apis), comma-separated: meilisearch, elasticsearch, typesense.
     void set_apis(std::string_view list) { m_apis = std::string(list); }
@@ -112,6 +120,8 @@ private:
     uint32_t m_query_timeout_ms{5000};
     int64_t m_keep_s{0};
     std::string m_replicate, m_replicate_key;
+    std::string m_archive, m_archive_credentials;
+    int64_t m_scrub_s{0};
     std::string m_apis{"meilisearch,elasticsearch"};
     uint64_t m_cache_bytes{256ull << 20}, m_cache_applied{0};
     uint64_t m_max_bytes{0};

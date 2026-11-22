@@ -355,6 +355,12 @@ void apply_search_config(search_instance& se, const runtime_config& cfg, bool by
         se.set_replicate(cfg.search_replicate);
     if (asked("replicate_key", !cfg.search_replicate_key.empty()))
         se.set_replicate_key(cfg.search_replicate_key);
+    if (asked("archive", !cfg.search_archive.empty()))
+        se.set_archive(cfg.search_archive);
+    if (asked("archive_credentials", !cfg.search_archive_credentials.empty()))
+        se.set_archive_credentials(cfg.search_archive_credentials);
+    if (asked("scrub", cfg.search_scrub_s != 0))
+        se.set_scrub_s(cfg.search_scrub_s);
     if (asked("cache", cfg.search_cache != (256ull << 20)))
         se.set_cache_bytes(cfg.search_cache);
     if (asked("max_bytes", cfg.search_max_bytes > 0))

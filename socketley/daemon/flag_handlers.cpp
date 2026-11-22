@@ -2691,6 +2691,38 @@ int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, st
             }
             se->set_replicate_key(pa.args[++i]);
             return 0;
+        // The bucket the indexes' files are kept in, a metrics runtime's names and form.
+        case fnv1a("--archive"):
+        {
+            socketley::http_target t;
+            std::string why;
+            if (next.empty() || !socketley::parse_http_url(next, t, why) || t.path.size() < 2)
+            {
+                flag_out() << "--archive requires the S3 bucket the indexes' files are copied to, as http[s]://host/bucket[/prefix]"
+                          << (why.empty() ? "" : ": " + why) << "\n";
+                return 1;
+            }
+            se->set_archive(next);
+            ++i;
+            return 0;
+        }
+        case fnv1a("--archive-credentials"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--archive-credentials requires the absolute path of a file of the bucket's access_key and secret_key\n";
+                return 1;
+            }
+            se->set_archive_credentials(pa.args[++i]);
+            return 0;
+        // Every segment file read back and checked once in this long, as a storage's --scrub.
+        case fnv1a("--scrub"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 1, uint64_t{10} * 365 * 86400, "--scrub requires a duration such as 7d or 30d\n", secs))
+                return 1;
+            se->set_scrub_s(static_cast<int64_t>(secs));
+            return 0;
+        }
         default:
             return -1;
     }

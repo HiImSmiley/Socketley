@@ -1574,6 +1574,16 @@ void segment::write(std::string& out) const
     bytes::append32(out, crc::crc32c(std::string_view(out).substr(body)));
 }
 
+bool segment::check_file(std::string_view in)
+{
+    if (in.size() < 12)
+        return false;
+    if (std::memcmp(in.data(), seg_magic, 8) != 0 && std::memcmp(in.data(), seg_magic2, 8) != 0 &&
+        in.substr(0, 8) != "SKLVEC01")
+        return false;
+    return bytes::load32(in.data() + in.size() - 4) == crc::crc32c(in.substr(8, in.size() - 12));
+}
+
 bool segment::read(std::string_view in, segment& out)
 {
     out = segment{};

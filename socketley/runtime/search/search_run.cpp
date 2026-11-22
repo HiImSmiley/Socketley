@@ -497,6 +497,7 @@ bool search_run::start(std::string& why)
         m_lane.stop();
     load_es_meta();
     load_ts_meta();
+    setup_archive();
     m_embed = std::make_unique<embed_service>(m_loop, m_io, this, "search " + std::string(m_owner.get_name()));
     m_embed_due = true;
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
@@ -526,6 +527,8 @@ void search_run::stop()
     if (auto* mgr = m_owner.get_runtime_manager())
         mgr->requests().drop_origin(this);
     stop_replica();
+    if (m_bucket)
+        m_bucket->stop();
     m_lane.retire(m_loop);
     if (m_query_pool)
         m_query_pool->retire(m_loop);
@@ -590,6 +593,8 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         m_http.sweep(wall::now_sec_coarse(), idle_secs);
         ping_task_streams();
         ping_replicas();
+        archive_tick();
+        scrub_tick();
         for (auto& [uid, ix] : m_indexes)
             for (auto& p : ix->parts)
                 if (p)
@@ -737,7 +742,18 @@ void search_run::retire_day_indexes()
                               (t->status == "enqueued" || t->status == "processing"));
         if (going)
             continue;
-        LOG_INFO(("search " + std::string(m_owner.get_name()) + ": index " + uid + " is past --keep and goes").c_str());
+        // With --archive the index is kept in the bucket alone, once its copy there is whole; one read back stays a day.
+        if (m_bucket && m_nshards == 1)
+        {
+            if (const auto r = m_restored.find(uid); r != m_restored.end() && now_ns() - r->second < 86'400'000'000'000LL)
+                continue;
+            if (!freeze(uid))
+                continue;
+            LOG_INFO(("search " + std::string(m_owner.get_name()) + ": index " + uid +
+                      " is past --keep and is kept in the archive alone").c_str());
+        }
+        else
+            LOG_INFO(("search " + std::string(m_owner.get_name()) + ": index " + uid + " is past --keep and goes").c_str());
         es_delete_index(uid);
     }
 }
@@ -806,6 +822,23 @@ std::string search_run::stats() const
         line("replica_resets", "", m_replica_resets);
     }
     line("replica_streams", "", m_replica_streams.size());
+    if (m_bucket)
+    {
+        const auto& b = m_bucket->fig();
+        line("archive_files_put", "", b.put);
+        line("archive_bytes_put", "", b.put_bytes);
+        line("archive_files_got", "", b.got);
+        line("archive_failures", "", b.failures);
+        line("archive_frozen_indexes", "", m_frozen.size());
+        line("archive_frozen", "", m_frozen_count);
+        line("archive_restored", "", m_restored_count);
+    }
+    if (m_owner.get_scrub_s())
+    {
+        line("scrub_files", "", m_scrubbed);
+        line("scrub_errors", "", m_scrub_errors);
+        line("scrub_repaired", "", m_scrub_repaired);
+    }
     for (const auto& [k, v] : m_fig.ops)
         line("op_", k, v);
     for (const auto& [k, v] : m_fig.apis)
@@ -1491,6 +1524,12 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         if (auto no = replica_refusal(r, typesense_key))
         {
             answer(c, *no, r.origin);
+            continue;
+        }
+        // An index kept in the archive alone is read back when a request names it.
+        if (auto later = frozen_answer(r, typesense_key))
+        {
+            answer(c, *later, r.origin);
             continue;
         }
         // The stream a replica follows, to an admin key, from shard 0, which keeps the tasks.
