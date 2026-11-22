@@ -70,6 +70,9 @@ public:
     // Partitions of a topic created without saying how many (--partitions).
     void set_partitions(uint32_t n) { m_partitions = n; }
     uint32_t get_partitions() const { return m_partitions; }
+    // The dns runtime whose entrance's certificate the Kafka ports present under --tls without --cert (--dns).
+    void set_dns(std::string_view rt) { m_dns = std::string(rt); }
+    std::string_view get_dns() const { return m_dns; }
     // The replication factor of a topic created without saying (--replicas); 1 on a stream of one node.
     void set_replicas(uint32_t n) { m_replicas = n; }
     uint32_t get_replicas() const { return m_replicas; }
@@ -123,6 +126,7 @@ private:
     uint32_t m_group_delay{3};
     uint32_t m_partitions{1};
     uint32_t m_replicas{1};
+    std::string m_dns;
     std::string m_topics;
     bool m_auto_create{false};
     uint32_t m_max_packet{100u << 20};

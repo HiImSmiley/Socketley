@@ -1782,6 +1782,7 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
     // keeps the runtime from being created at all.
     entrance_cert::entrance_default(instance);
     entrance_cert::mail_default(m_manager, instance);
+    entrance_cert::stream_default(m_manager, instance);
     entrance_cert::dns_default(instance);
     if (const std::string msg = instance_tls_refusal(instance); !msg.empty())
     {
@@ -6058,6 +6059,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
 
     entrance_cert::entrance_default(instance);
     entrance_cert::mail_default(m_manager, instance);
+    entrance_cert::stream_default(m_manager, instance);
     entrance_cert::dns_default(instance);
     if (const std::string msg = instance_tls_refusal(instance); !msg.empty())
     {

@@ -5,6 +5,9 @@
 #include "../crypto/cert_keeper.h"
 #include "../../runtime/dns/dns_instance.h"
 #include "../../runtime/mail/mail_instance.h"
+#ifndef SOCKETLEY_WITHOUT_STREAM
+#include "../../runtime/stream/stream_instance.h"
+#endif
 
 namespace entrance_cert
 {
@@ -39,6 +42,20 @@ void mail_default(runtime_manager& manager, runtime_instance* inst)
         return;
     if (const std::string entrance = of_dns(manager, static_cast<mail_instance*>(inst)->get_dns()); !entrance.empty())
         take(*inst, entrance);
+}
+
+void stream_default(runtime_manager& manager, runtime_instance* inst)
+{
+#ifndef SOCKETLEY_WITHOUT_STREAM
+    if (!inst || inst->get_type() != runtime_stream || !inst->get_tls() || !inst->get_cert_path().empty() ||
+        !inst->get_key_path().empty())
+        return;
+    if (const std::string entrance = of_dns(manager, static_cast<stream_instance*>(inst)->get_dns()); !entrance.empty())
+        take(*inst, entrance);
+#else
+    (void)manager;
+    (void)inst;
+#endif
 }
 
 void dns_default(runtime_instance* inst)

@@ -2909,6 +2909,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             sm->set_partitions(static_cast<uint32_t>(n));
             return 0;
         }
+        // The dns runtime whose entrance's certificate --tls presents when no --cert is given, as mail's --dns.
+        case fnv1a("--dns"):
+            if (next.empty() || next.find(' ') != std::string_view::npos || next.find('/') != std::string_view::npos)
+            {
+                flag_out() << "--dns requires the name of a dns runtime of this daemon\n";
+                return 1;
+            }
+            sm->set_dns(pa.args[++i]);
+            return 0;
         // The replication factor of a topic made without saying, Kafka's default.replication.factor.
         case fnv1a("--replicas"):
         {

@@ -26,7 +26,10 @@ std::string stream_instance::config_refusal() const
         return "stream: --listen is refused: a Kafka client finds a broker by host and port in the metadata, and a Unix "
                "path is none\n";
     if (get_tls() && (get_cert_path().empty() || get_key_path().empty()))
-        return "stream: --tls requires --cert and --key, the certificate the brokers present\n";
+        return m_dns.empty() ? "stream: --tls requires --cert and --key, the certificate the brokers present, or --dns, "
+                               "whose entrance's certificate they then present\n"
+                             : "stream: --dns " + m_dns + " has no entrance whose certificate --tls could present; "
+                               "give --cert and --key\n";
     if (!get_ca_path().empty() && !get_tls())
         return "stream: --ca checks the certificates clients present, which needs --tls\n";
     if (!get_lua_script_path().empty())

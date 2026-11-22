@@ -23,6 +23,9 @@ void entrance_default(runtime_instance* inst);
 // A mail runtime asked for --tls with no certificate of its own takes its dns runtime's entrance's.
 void mail_default(runtime_manager& manager, runtime_instance* inst);
 
+// A stream asked for --tls with no certificate of its own takes its --dns runtime's entrance's, as mail does.
+void stream_default(runtime_manager& manager, runtime_instance* inst);
+
 // A dns runtime asked for --tls (DoT) with no certificate of its own takes its entrance's: --proxy's, or the one
 // made with its zones; a resolver with neither has none to take.
 void dns_default(runtime_instance* inst);
