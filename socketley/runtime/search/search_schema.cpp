@@ -1,0 +1,174 @@
+#include "search_schema.h"
+
+#include <algorithm>
+#include <charconv>
+#include <set>
+
+#include "search_json.h"
+#include "../../shared/json/json_escape.h"
+#include "../../shared/util/size_suffix.h"
+
+namespace socketley::search
+{
+
+namespace
+{
+
+std::vector<std::string_view> words_of(std::string_view line)
+{
+    std::vector<std::string_view> out;
+    size_t at = 0;
+    while (at < line.size())
+    {
+        while (at < line.size() && (line[at] == ' ' || line[at] == '\t'))
+            ++at;
+        size_t end = at;
+        while (end < line.size() && line[end] != ' ' && line[end] != '\t')
+            ++end;
+        if (end > at)
+            out.push_back(line.substr(at, end - at));
+        at = end;
+    }
+    return out;
+}
+
+// A comma-separated list as a JSON array of strings, its empty items left out.
+std::string list_json(std::string_view v)
+{
+    std::string out = "[";
+    size_t at = 0;
+    while (at <= v.size())
+    {
+        const size_t comma = std::min(v.find(',', at), v.size());
+        if (comma > at)
+        {
+            if (out.size() > 1)
+                out += ',';
+            json::quote_into(out, v.substr(at, comma - at));
+        }
+        at = comma + 1;
+    }
+    return out + "]";
+}
+
+bool access_of(std::string_view w, index_access& out)
+{
+    static constexpr std::pair<std::string_view, index_access> words[] = {
+        {"private", index_access::private_}, {"owner", index_access::owner},     {"shared", index_access::shared},
+        {"public", index_access::public_},   {"catalog", index_access::catalog},
+    };
+    for (const auto& [name, a] : words)
+        if (w == name)
+        {
+            out = a;
+            return true;
+        }
+    return false;
+}
+
+}   // namespace
+
+bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
+{
+    std::set<std::string, std::less<>> seen;
+    size_t number = 0;
+    for (size_t at = 0; at <= text.size();)
+    {
+        const size_t nl = std::min(text.find('\n', at), text.size());
+        std::string_view line = text.substr(at, nl - at);
+        at = nl + 1;
+        ++number;
+        if (const size_t hash = line.find('#'); hash != std::string_view::npos)
+            line = line.substr(0, hash);
+        const auto w = words_of(line);
+        if (w.empty())
+            continue;
+        const auto fail = [&](std::string what) {
+            why = "line " + std::to_string(number) + ": " + what;
+            return false;
+        };
+        schema_line l;
+        l.uid = std::string(w[0]);
+        if (!index_uid_valid(l.uid))
+            return fail("`" + l.uid + "` is not an index uid: letters, digits, - and _, at most 512 bytes");
+        if (w.size() < 2 || !access_of(w[1], l.access))
+            return fail("an index names its access next: private, owner, shared, public or catalog");
+        if (!seen.insert(l.uid).second)
+            return fail("the index `" + l.uid + "` is named twice");
+        std::string filter, facets, settings;
+        const auto add = [&](std::string_view name, const std::string& value) {
+            if (!settings.empty())
+                settings += ',';
+            json::quote_into(settings, name);
+            settings += ':' + value;
+        };
+        for (size_t i = 2; i < w.size(); ++i)
+        {
+            const size_t eq = w[i].find('=');
+            if (eq == std::string_view::npos || eq == 0 || eq + 1 == w[i].size())
+                return fail("`" + std::string(w[i]) + "` is not key=value");
+            const std::string_view k = w[i].substr(0, eq), v = w[i].substr(eq + 1);
+            if (k == "pk")
+                l.pk = std::string(v);
+            else if (k == "search")
+                add("searchableAttributes", list_json(v));
+            else if (k == "filter")
+                filter = std::string(v);
+            else if (k == "facets")
+                facets = std::string(v);
+            else if (k == "sort")
+                add("sortableAttributes", list_json(v));
+            else if (k == "distinct")
+                add("distinctAttribute", json::quote(v));
+            else if (k == "lang")
+                add("localizedAttributes", "[{\"attributePatterns\":[\"*\"],\"locales\":" + list_json(v) + "}]");
+            else if (k == "typo")
+            {
+                if (v != "on" && v != "off")
+                    return fail("typo= takes on or off");
+                add("typoTolerance", std::string("{\"enabled\":") + (v == "on" ? "true" : "false") + "}");
+            }
+            else if (k == "stemming")
+            {
+                // Words are not stemmed yet, which is what stemming=off asks for.
+                if (v != "off")
+                    return fail(v == "on" ? "stemming=on waits for the analyzer; words are not stemmed yet"
+                                          : "stemming= takes on or off");
+            }
+            else if (k == "partitions")
+            {
+                if (v != "1")
+                    return fail("partitions= other than 1 waits for --shards; one process holds every index");
+            }
+            else if (k == "source")
+                return fail("source= is not read yet; fill the index through the API or socketley.search");
+            else if (k == "embedder")
+                return fail("embedder= waits for embedders, which are refused for now");
+            else if (k == "max_docs" || k == "max_bytes")
+            {
+                uint64_t n = 0;
+                size_t bytes = 0;
+                const bool good = k == "max_docs"
+                                      ? std::from_chars(v.data(), v.data() + v.size(), n).ec == std::errc{} &&
+                                            n > 0
+                                      : parse_size_suffix(v, bytes) && bytes > 0;
+                if (!good)
+                    return fail(std::string(k) + (k == "max_docs" ? "= takes a count above 0" : "= takes a size such as 10G"));
+                (k == "max_docs" ? l.max_docs : l.max_bytes) = k == "max_docs" ? n : bytes;
+            }
+            else
+                return fail("`" + std::string(k) +
+                            "` is not a key: pk, search, filter, facets, sort, distinct, lang, typo, stemming, "
+                            "partitions, source, embedder, max_docs, max_bytes");
+        }
+        // A facet is filtered by, as in Meilisearch: facets= names filterable attributes too.
+        if (!filter.empty() || !facets.empty())
+            add("filterableAttributes", list_json(filter + (filter.empty() || facets.empty() ? "" : ",") + facets));
+        l.settings = "{" + settings + "}";
+        l.text = std::string(line);
+        out.push_back(std::move(l));
+    }
+    return true;
+}
+
+}   // namespace socketley::search

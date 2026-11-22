@@ -1,0 +1,43 @@
+#pragma once
+// --schema: the indexes a file declares, one a line `<index> <access> [key=value ...]`, '#' starting a comment.  The
+// access is one of db's words (private, owner, shared, public, catalog); the keys set the index's primary key, its
+// settings and its bounds.  A reread is reconciled: an index a new line names is made, a changed line's settings are
+// applied as a task, and a line taken out deletes nothing.
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace socketley::search
+{
+
+enum class index_access : uint8_t
+{
+    private_,   // keys alone, and idp tokens held to the index's tenantFilter
+    owner,      // as private, until documents carry their owner's token (_acl)
+    shared,     // every account of --idp searches it whole
+    public_,    // anyone searches it, with no key
+    catalog,    // as public
+};
+
+struct schema_line
+{
+    std::string uid;
+    index_access access{index_access::private_};
+    std::string pk;
+    // The settings the line sets, as a settings object's JSON; "{}" when it sets none.
+    std::string settings{"{}"};
+    uint64_t max_docs{0};
+    uint64_t max_bytes{0};
+    // The line as written, which tells a changed line from one read again unchanged.
+    std::string text;
+};
+using schema_lines = std::vector<schema_line>;
+
+// The lines of `text`; false with `why` naming the first line that is not one, or an index named twice.
+bool parse_schema(std::string_view text, schema_lines& out, std::string& why);
+
+// Whether anyone, with no key, may search an index of `access`.
+inline bool open_to_anyone(index_access a) { return a == index_access::public_ || a == index_access::catalog; }
+
+}   // namespace socketley::search

@@ -253,6 +253,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `no_space_left_on_device`; `--notify-targets` is told `task.succeeded`, `task.failed` and `quota.reached`.
   `--idp` lets an idp's accounts search with their access tokens, each held to the index's
   `x-socketley-tenantFilter` with the account put in.
+  `--schema` declares indexes a line each (`movies public pk=id search=title filter=genre`), made and
+  their settings applied when the file changes; `public` and `catalog` indexes answer searches with no key.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search <runtime> <index> [query]`** (or `<runtime> search ...`): an index searched from the command

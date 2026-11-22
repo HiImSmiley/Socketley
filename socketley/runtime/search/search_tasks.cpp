@@ -335,6 +335,28 @@ void search_run::run_batch(std::vector<task*> batch)
         }
     }
 
+    // A line of --schema bounds its index: documents added once it holds max_docs or takes max_bytes fail.
+    if (const schema_line* d = declared(uid); d && head.type == "documentAdditionOrUpdate")
+        if (const api_index* ix = find_index(uid))
+        {
+            const uint64_t docs = ix->ix->current()->size();
+            const uint64_t held = d->max_bytes ? file_bytes_under(index_dir(uid)) : 0;
+            if ((d->max_docs && docs >= d->max_docs) || (d->max_bytes && held >= d->max_bytes))
+            {
+                const std::string why = d->max_docs && docs >= d->max_docs
+                                            ? "the index holds " + std::to_string(docs) + " documents of max_docs " +
+                                                  std::to_string(d->max_docs)
+                                            : "the index takes " + std::to_string(held) + " bytes of max_bytes " +
+                                                  std::to_string(d->max_bytes);
+                notify_event("quota.reached", uid, "\"maxDocs\":" + std::to_string(d->max_docs) +
+                                                       ",\"maxBytes\":" + std::to_string(d->max_bytes));
+                fail_all(batch, api_fail("no_space_left_on_device",
+                                         "There was no space left on the device to perform the action: " + why +
+                                             " in --schema."));
+                return;
+            }
+        }
+
     if (head.type == "dumpCreation" || head.type == "snapshotCreation")
     {
         // A dump: each index's documents, settings and metadata, as the layout inside Meilisearch's v6 archive.

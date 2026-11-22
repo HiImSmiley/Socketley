@@ -1654,7 +1654,9 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
     const auto v = ix->ix->current();
     const index_settings& s = *v->settings;
     // An idp token's search is held to the index's tenantFilter, which may_index() found set.
-    if (w.idp)
+    const schema_line* decl = declared(uid);
+    const bool whole = decl && (decl->access == index_access::shared || open_to_anyone(decl->access));
+    if (w.idp && !(whole && ix->tenant_filter.empty()))
     {
         if (ix->tenant_filter.empty())
         {

@@ -22931,6 +22931,52 @@ never sees it. An account is in no group yet. With
 .B \-\-idp
 alone, no key is given and only searches are answered.
 .TP
+.BI "\-\-schema " file
+The indexes it holds whatever the API does, absolute, one a line:
+.IR index " " access " [" key = value " ...],"
+with # starting a comment. The access is one of db's words:
+.B private
+(keys, and idp accounts held to the index's tenantFilter; an index made
+through the API is private),
+.B owner
+(as private for now),
+.B shared
+(every account of
+.B \-\-idp
+searches it whole),
+.B public
+and
+.B catalog
+(anyone searches it, with no key). The keys:
+.BR pk= ,
+.B search=
+(searchable fields, by weight),
+.BR filter= ,
+.BR facets= ,
+.BR sort= ,
+.BR distinct= ,
+.B lang=
+(locales),
+.BR typo=on|off ,
+.B max_docs=
+and
+.B max_bytes=
+(writes fail past them); lists are comma\-separated.
+.BR stemming=off ,
+.B partitions=1
+are taken;
+.BR source= ,
+.B embedder=
+and other partitions are refused for now. Read again when it changes: an
+index a new line names is made, a changed line's settings are applied as a
+task, and a line taken out deletes nothing. A file that is not one is
+refused at start, and after a change keeps what was read before.
+.PP
+.nf
+movies public pk=id search=title,overview filter=genre facets=year sort=year
+mail   private pk=id max_docs=1000000 max_bytes=10G
+.fi
+.TP
 .BI "\-\-origins " list
 The web origins a browser may call it from, comma\-separated, or * (any), which
 is what it answers unless given, as Meilisearch does. A request from an origin

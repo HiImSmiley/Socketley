@@ -22,9 +22,11 @@
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/loop/hash_pool.h"
+#include "../../shared/persist/watched_file.h"
 #include "../../shared/search/index.h"
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
+#include "search_schema.h"
 
 class search_instance;
 
@@ -140,8 +142,13 @@ private:
         // An access token of --idp: it searches an index whose x-socketley-tenantFilter it is held to.
         bool idp{false};
         socketley::idp::session_verifier::who account;
+        // A search with no key that holds: it reaches the indexes --schema makes public, and is told `refusal` at
+        // any other.
+        bool anyone{false};
+        api_error refusal;
     };
     std::optional<api_error> authenticate(const request& r, const std::string& action, who& w);
+    std::optional<api_error> authenticate_key(const request& r, const std::string& action, who& w);
     std::optional<api_error> may_index(const who& w, const std::string& uid, bool search);
     bool reload_keys(std::string& why);
     std::string master_key() const;
@@ -235,6 +242,13 @@ private:
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
 
+    // --schema as last read, and the lines reconciled, by index.
+    socketley::watched<schema_lines> m_schema;
+    std::map<std::string, schema_line, std::less<>> m_declared;
+    // Indexes made and settings applied for the lines of --schema that are new or changed since the last read.
+    void reconcile_schema();
+    const schema_line* declared(std::string_view uid) const;
+    bool any_open_index() const;
     // The sign-ins of --idp, whose access tokens search as tenant tokens.
     socketley::idp::session_verifier m_idp;
     // Tasks done and the bound reached, told to the targets of --notify-targets.

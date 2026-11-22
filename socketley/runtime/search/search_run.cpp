@@ -32,6 +32,12 @@ constexpr size_t max_conns = 4096;
 constexpr size_t max_head = 64 * 1024;
 constexpr int64_t idle_secs = 300;
 
+// --schema's lines, in the order watched<> hands them.
+bool read_schema(socketley::search::schema_lines& out, const std::string& text, std::string& why)
+{
+    return socketley::search::parse_schema(text, out, why);
+}
+
 void make_dirs(const std::string& path)
 {
     for (size_t i = 1; i <= path.size(); ++i)
@@ -185,6 +191,12 @@ bool search_run::start(std::string& why)
             return false;
     }
     load_tasks();
+    if (const std::string path(m_owner.get_schema_path()); !path.empty())
+    {
+        m_schema.set_path(path);
+        if (!m_schema.refresh(read_schema, why))
+            return false;
+    }
     m_log_fd = ::open((m_dir + "/tasks.log").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (m_log_fd < 0)
     {
@@ -198,6 +210,9 @@ bool search_run::start(std::string& why)
         return false;
     m_loop.register_owner(this);
     m_http.start_accepting();
+    // Once the log is open and the lane runs, so the tasks --schema adds are kept and done.
+    if (m_schema.configured())
+        reconcile_schema();
     schedule();
     return true;
 }
@@ -250,6 +265,12 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         m_http.sweep(wall::now_sec_coarse(), idle_secs);
         for (auto& [uid, ix] : m_indexes)
             ix->ix->collect();
+        if (m_schema.configured())
+        {
+            if (std::string why; !m_schema.refresh(read_schema, why))
+                LOG_WARN(("search " + std::string(m_owner.get_name()) + ": --schema " + why).c_str());
+            reconcile_schema();
+        }
         arm_tick();
         return;
     }
@@ -451,6 +472,78 @@ bool index_pattern_covers(const std::string& p, const std::string& uid)
 
 std::optional<api_error> search_run::authenticate(const request& r, const std::string& action, who& w)
 {
+    auto e = authenticate_key(r, action, w);
+    // A search that shows no key that holds still reaches an index --schema made public.
+    if (e && action == "search" && any_open_index())
+    {
+        w = who{};
+        w.anyone = true;
+        w.refusal = *e;
+        return std::nullopt;
+    }
+    return e;
+}
+
+const schema_line* search_run::declared(std::string_view uid) const
+{
+    const auto it = m_declared.find(uid);
+    return it == m_declared.end() ? nullptr : &it->second;
+}
+
+bool search_run::any_open_index() const
+{
+    return std::any_of(m_declared.begin(), m_declared.end(),
+                       [](const auto& d) { return open_to_anyone(d.second.access); });
+}
+
+void search_run::reconcile_schema()
+{
+    std::map<std::string, schema_line, std::less<>> next;
+    for (const schema_line& l : m_schema.value())
+    {
+        const schema_line* prev = declared(l.uid);
+        if (!prev || prev->text != l.text)
+        {
+            api_index* ix = find_index(l.uid);
+            if (!ix)
+            {
+                task t;
+                t.type = "indexCreation";
+                t.index_uid = l.uid;
+                if (!l.pk.empty())
+                    t.primary_key = l.pk;
+                t.details = "{\"primaryKey\":" + (t.primary_key ? jstr(*t.primary_key) : std::string("null")) + "}";
+                enqueue(std::move(t));
+            }
+            // The settings applied only where they change something, so a restart adds no task.
+            bool changes = l.settings != "{}";
+            if (changes && ix)
+            {
+                jvalue now, patch;
+                json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(now);
+                json::json_reader(l.settings, json::json_policy{64, true, false, false}).document(patch);
+                api_error err;
+                std::string before, after;
+                write_json(before, now);
+                changes = merge_settings(now, patch, "", err) && (write_json(after, now), after != before);
+            }
+            if (changes)
+            {
+                task t;
+                t.type = "settingsUpdate";
+                t.index_uid = l.uid;
+                t.body = "\n" + l.settings;
+                t.details = l.settings;
+                enqueue(std::move(t));
+            }
+        }
+        next.emplace(l.uid, l);
+    }
+    m_declared = std::move(next);
+}
+
+std::optional<api_error> search_run::authenticate_key(const request& r, const std::string& action, who& w)
+{
     w = who{};
     if (r.trusted)
     {
@@ -638,9 +731,18 @@ std::optional<api_error> search_run::tenant_token(std::string_view token, who& w
 std::optional<api_error> search_run::may_index(const who& w, const std::string& uid, bool search)
 {
     (void)search;
+    if (w.anyone)
+    {
+        if (const schema_line* d = declared(uid); d && open_to_anyone(d->access))
+            return std::nullopt;
+        return w.refusal;
+    }
     if (w.idp)
     {
         const api_index* ix = find_index(uid);
+        const schema_line* d = declared(uid);
+        if (d && (d->access == index_access::shared || open_to_anyone(d->access)))
+            return std::nullopt;
         if (ix && ix->tenant_filter.empty())
             return api_fail("invalid_api_key", "The index `" + uid + "` has no `" + std::string(tenant_filter_setting) +
                                                    "`, so an idp token cannot search it.");
