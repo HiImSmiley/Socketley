@@ -1792,7 +1792,7 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             const char* flag = block ? "--blocklist" : "--allowlist";
             if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].starts_with('-'))
             {
-                flag_out() << flag << " requires files of names, comma-separated\n";
+                flag_out() << flag << " requires lists of names, as files or https:// addresses, comma-separated\n";
                 return 1;
             }
             // A list fetched in the clear is anyone's on the path to rewrite, and an allow rule wins over every block.

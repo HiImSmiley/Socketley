@@ -29530,7 +29530,18 @@ by
 (answers made from a secure zone's validated NSEC, NSEC3 and wildcard
 records) with
 .B socketley_dns_denial_records
-(what is kept of them)
+(what is kept of them), and
+.B socketley_dns_blocked_by_list_total
+by
+.B list
+(the last segment of the list's file or address, or
+.B policy
+for a policy rule) and
+.B socketley_dns_blocked_by_group_total
+by
+.B group
+(the asking client's group from the policy file, or
+.BR default )
 .IP \(bu 2
 .BR socketley_quic_ *,
 of every runtime with a QUIC endpoint \(em a storage runtime's and an

@@ -355,6 +355,13 @@ constexpr family dns_upstream_by_transport{"socketley_dns_upstream_queries_by_tr
 constexpr family dns_ede{"socketley_dns_ede_total", kind::counter,
                          "Answers a resolver gave with an extended DNS error (RFC 8914), by its code."};
 
+// Labelled by what is known only at run time, the rest of a prefixed key: a list's file or address cut to its last
+// segment, a policy group's name ("policy" and "default" for a policy rule and a client in no group).
+constexpr family dns_blocked_by_list{"socketley_dns_blocked_by_list_total", kind::counter,
+                                     "Questions a resolver blocked, by the list (or the policy) that named them."};
+constexpr family dns_blocked_by_group{"socketley_dns_blocked_by_group_total", kind::counter,
+                                      "Questions a resolver blocked, by the asking client's group."};
+
 constexpr field dns_fields[] = {
     SOCKETLEY_QUIC_FIELDS,
     gauge("zones", "socketley_dns_zones", "Zones a dns runtime serves.", merge::first),
@@ -395,6 +402,8 @@ constexpr field dns_fields[] = {
     member("cache_prefetch", dns_cache_lookups, "result", "prefetch"),
     gauge("cache_bytes", "socketley_dns_cache_bytes", "Bytes of answers a resolver's cache holds.", merge::max),
     counter("blocked", "socketley_dns_blocked_total", "Questions a resolver's lists, script or policy blocked."),
+    field{"blocked_list_", dns_blocked_by_list, "list", {}, merge::sum, true},
+    field{"blocked_group_", dns_blocked_by_group, "group", {}, merge::sum, true},
     counter("rate_limited", "socketley_dns_rate_limited_total", "Questions past a client's --rate-limit."),
     counter("resolver_servfail", "socketley_dns_resolver_servfail_total", "Questions a resolver answered SERVFAIL."),
     counter("upstream_queries", "socketley_dns_upstream_queries_total", "Questions a resolver sent upstream."),

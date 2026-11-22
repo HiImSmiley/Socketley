@@ -281,6 +281,9 @@ private:
     // Whether `name` is blocked for that client, with why: the policy's allow and deny, then the lists, none while
     // its group is paused.
     bool blocked(std::string_view name, char (&why)[160]) const;
+    // A blocked answer counted: in all, by the list or the policy that blocked it (the last blocked() said which),
+    // and by the asking client's group.
+    void count_blocked();
     // An alias the policy rewrites the question to, answered as a CNAME and the target's records.
     size_t compose_rewrite(const query_view& q, const uint8_t* query, std::string_view target, const resolution& r,
                            uint8_t* out, size_t cap, bool tcp) const;
@@ -340,6 +343,20 @@ private:
 
     top_k m_top_names{256};
     top_k m_top_blocked{256};
+    // What blocked() last blocked by: a list's index into m_list_names, or -1 for the policy.
+    mutable int64_t m_block_source{-1};
+    // Blocked answers by list (its file or address cut to a label: blocked_list_<label>) and by group
+    // (blocked_group_<name>). Counted by index while the lists and the policy stand (the last slot of each is the
+    // policy rule / the client in no group), and folded into the by-label maps when either is replaced, so a count
+    // outlives a recompile; at most max_blocked_keys labels each.
+    static constexpr size_t max_blocked_keys = 256;
+    std::vector<uint64_t> m_blocked_list_n;
+    std::vector<uint64_t> m_blocked_group_n;
+    std::unordered_map<std::string, uint64_t> m_blocked_by_list;
+    std::unordered_map<std::string, uint64_t> m_blocked_by_group;
+    // The counts by index added into `into` by label, with the names of the lists and the policy now in force.
+    void fold_blocked_lists(std::unordered_map<std::string, uint64_t>& into) const;
+    void fold_blocked_groups(std::unordered_map<std::string, uint64_t>& into) const;
     top_k m_top_clients{256};
 
     // Each upstream exchange from the question sent to its answer, and each question the cache did not have from the

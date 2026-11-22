@@ -794,6 +794,8 @@ void resolve_role::follow_lists()
         {
             m_filter = filter_view{};
             m_image.clear();
+            fold_blocked_lists(m_blocked_by_list);
+            m_blocked_list_n.clear();
             m_list_names.clear();
         }
         return;
@@ -817,6 +819,8 @@ void resolve_role::follow_lists()
         return;
     m_image = std::move(bytes_kept);
     if (!m_filter.attach(m_image)) {}
+    fold_blocked_lists(m_blocked_by_list);
+    m_blocked_list_n.clear();
     m_list_names = std::move(names);
 }
 
@@ -831,6 +835,8 @@ void resolve_role::load_lists()
         // The last list taken away: nothing blocked from now on.
         m_filter = filter_view{};
         m_image.clear();
+        fold_blocked_lists(m_blocked_by_list);
+        m_blocked_list_n.clear();
         m_list_names.clear();
         m_list_state.clear();
         m_fetches.clear();
@@ -949,6 +955,8 @@ void resolve_role::load_policy()
                   "; the policy before it stays").c_str());
         return;
     }
+    fold_blocked_groups(m_blocked_by_group);
+    m_blocked_group_n.clear();
     m_policy = std::move(next);
     if (!text.empty())
         LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": policy of " + std::to_string(m_policy.groups()) +
@@ -1175,6 +1183,8 @@ void resolve_role::tick()
         {
             m_image = std::move(m_build->image);
             if (!m_filter.attach(m_image)) {}   // the same bytes that just read back
+            fold_blocked_lists(m_blocked_by_list);
+            m_blocked_list_n.clear();
             m_list_names = std::move(m_build->names);
             ++m_c.list_compiles;
             m_list_state = std::move(m_build->states);
@@ -1457,6 +1467,7 @@ bool resolve_role::blocked(std::string_view name, char (&why)[160]) const
         if (r->allow)
             return false;
         std::snprintf(why, sizeof why, "blocked by the policy, line %d", r->line);
+        m_block_source = -1;
         return true;
     }
     if (!m_filter.attached())
@@ -1466,7 +1477,73 @@ bool resolve_role::blocked(std::string_view name, char (&why)[160]) const
         return false;
     const std::string list = fv.list < m_list_names.size() ? m_list_names[fv.list] : std::string("a list");
     std::snprintf(why, sizeof why, "blocked by %s line %u", list.c_str(), fv.line);
+    m_block_source = static_cast<int64_t>(fv.list);
     return true;
+}
+
+namespace
+{
+
+// A list's file or address, or a group's name, as the rest of a stats key: the last path segment, letters, digits,
+// '.', '_' and '-' kept and the rest '_', at most 48 bytes -- a key holds no ':' or space, and the label stays short.
+std::string blocked_label(std::string_view s)
+{
+    while (!s.empty() && s.back() == '/')
+        s.remove_suffix(1);
+    if (const size_t slash = s.rfind('/'); slash != std::string_view::npos)
+        s.remove_prefix(slash + 1);
+    std::string k;
+    for (const char c : s.substr(0, 48))
+        k.push_back((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                            c == '-'
+                        ? c
+                        : '_');
+    return k.empty() ? std::string("unnamed") : k;
+}
+
+void add_in(std::unordered_map<std::string, uint64_t>& by, std::string key, uint64_t n, size_t cap)
+{
+    if (n == 0)
+        return;
+    if (const auto it = by.find(key); it != by.end())
+        it->second += n;
+    else if (by.size() < cap)
+        by.emplace(std::move(key), n);
+    else
+        by["other"] += n;
+}
+
+}   // namespace
+
+void resolve_role::count_blocked()
+{
+    ++m_c.blocked;
+    // Index by index: the last slot is the policy's rule, or the client in no group.
+    const size_t lists = m_list_names.size();
+    const size_t li = m_block_source < 0 || static_cast<size_t>(m_block_source) >= lists ? lists
+                                                                                        : static_cast<size_t>(m_block_source);
+    if (m_blocked_list_n.size() < lists + 1)
+        m_blocked_list_n.resize(lists + 1);
+    ++m_blocked_list_n[li];
+    const size_t groups = m_policy.groups();
+    const size_t gi = m_group < groups ? m_group : groups;
+    if (m_blocked_group_n.size() < groups + 1)
+        m_blocked_group_n.resize(groups + 1);
+    ++m_blocked_group_n[gi];
+}
+
+void resolve_role::fold_blocked_lists(std::unordered_map<std::string, uint64_t>& into) const
+{
+    for (size_t i = 0; i < m_blocked_list_n.size(); ++i)
+        add_in(into, i < m_list_names.size() ? blocked_label(m_list_names[i]) : std::string("policy"),
+               m_blocked_list_n[i], max_blocked_keys);
+}
+
+void resolve_role::fold_blocked_groups(std::unordered_map<std::string, uint64_t>& into) const
+{
+    for (size_t i = 0; i < m_blocked_group_n.size(); ++i)
+        add_in(into, i < m_policy.groups() ? blocked_label(m_policy.group(i).name) : std::string("default"),
+               m_blocked_group_n[i], max_blocked_keys);
 }
 
 size_t resolve_role::compose_rewrite(const query_view& q, const uint8_t* query, std::string_view target,
@@ -1700,7 +1777,7 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
     }
     if (char why[160]; blocked(q.name(), why))
     {
-        ++m_c.blocked;
+        count_blocked();
         m_how = "blocked";
         m_top_blocked.add(q.name());
         n = block_with(q, query, why, out, cap, tcp);
@@ -1739,7 +1816,7 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
                 if (r.type == type::CNAME && expand_rdata(out, got, r.type, r.rdata_at, r.rdlen, target) &&
                     blocked(target, why))
                 {
-                    ++m_c.blocked;
+                    count_blocked();
                     m_how = "blocked";
                     n = block_with(q, query, why, out, cap, tcp);
                     break;
@@ -1828,7 +1905,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 for (const std::string& name : r.chain)
                     if (blocked(name, why))
                     {
-                        ++m_c.blocked;
+                        count_blocked();
                         how = "blocked";
                         out_len = block_with(q, qb, why, buf.data(), buf.size(), tcp);
                         hand_on();
@@ -2252,6 +2329,17 @@ std::string resolve_role::stats_lines() const
     };
     tops("top_name", m_top_names);
     tops("top_blocked", m_top_blocked);
+    {
+        // The counts by index stay until the lists or the policy change, so a copy of the maps takes them.
+        auto by_list = m_blocked_by_list;
+        auto by_group = m_blocked_by_group;
+        fold_blocked_lists(by_list);
+        fold_blocked_groups(by_group);
+        for (const auto& [k, v] : by_list)
+            out << "blocked_list_" << k << ":" << v << "\n";
+        for (const auto& [k, v] : by_group)
+            out << "blocked_group_" << k << ":" << v << "\n";
+    }
     return out.str();
 }
 
