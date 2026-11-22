@@ -26,6 +26,8 @@
 // modifiers, a pattern or a regular expression is carried as its text after the table (the extension), read and its
 // expression compiled by each shard as it attaches the image; one of a name's own is still found through the table,
 // whose entry then points into the extension, and only patterns and expressions are tried one by one.
+#include <sys/socket.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -89,7 +91,7 @@ private:
 struct filter_context
 {
     uint16_t qtype{0};
-    const struct sockaddr_storage* client{nullptr};
+    const ::sockaddr_storage* client{nullptr};
     std::string_view group;    // the client's policy group
     std::string_view device;   // the device the client named, if any
 };
