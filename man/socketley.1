@@ -22922,8 +22922,134 @@ are the master key: an admin key may do everything,
 included, and the keys made there are derived from the first admin key as
 Meilisearch derives them from its master key, so the SDKs' default search and
 admin keys and their tenant tokens work. A key of the file that is not admin
-searches and reads every index. The Elasticsearch and Typesense APIs come
-later.
+searches and reads every index. The Typesense API comes later.
+.PP
+.B ELASTICSEARCH.
+The same port answers Elasticsearch's clients (the official ones of version
+7.14 to 9, Gitea, Mastodon, Fluent Bit, Vector, Grafana):
+.B GET /
+names the version a client's
+.B compatible\-with
+asks for (8 unless it asks) and every answer carries
+.BR "X\-Elastic\-Product: Elasticsearch" .
+Served: the cluster's health and state,
+.BR _nodes ,
+.BR _license ,
+.B _cat/indices
+and
+.BR _cat/health ;
+indexes made with
+.B mappings
+(kept with the index; a
+.B date
+field's ISO dates are numbers too, for ranges, sorting and histograms; an
+index made by its first document takes ISO strings anywhere as dates),
+.BR _mapping ,
+.BR _settings ,
+aliases and index templates (applied to indexes made by a write);
+.BR _doc ,
+.BR _create ,
+.B _update
+(doc, upsert, doc_as_upsert),
+.BR _source ,
+.B _bulk
+(an error per item),
+.BR _mget ,
+.B _delete_by_query
+and
+.BR _update_by_query ;
+.BR _search ,
+.B _count
+and
+.B _msearch
+over an index, a list or a pattern, with
+.BR query ,
+.BR from ,
+.BR size ,
+.BR sort ,
+.BR search_after ,
+.BR post_filter ,
+.BR min_score ,
+.BR track_total_hits ,
+.B _source
+filtering,
+.BR highlight ,
+.BR aggs ,
+scroll and point in time. The Query DSL:
+.BR match ,
+.BR match_phrase ,
+.BR match_phrase_prefix ,
+.BR match_bool_prefix ,
+.BR multi_match ,
+.BR query_string ,
+.BR simple_query_string ,
+.BR bool ,
+.BR term ,
+.BR terms ,
+.BR ids ,
+.BR exists ,
+.B range
+(date math such as
+.BR now\-1d/d ),
+.BR prefix ,
+.BR wildcard ,
+.BR regexp ,
+.BR fuzzy ,
+.BR constant_score ,
+.BR dis_max ,
+.BR boosting ,
+.B function_score
+(weight, field_value_factor, gauss, exp, linear, random_score),
+.B nested
+and
+.BR knn ,
+scored by BM25 per field as Lucene scores. Aggregations:
+.BR terms ,
+.BR filter ,
+.BR filters ,
+.BR range ,
+.BR date_range ,
+.BR histogram ,
+.B date_histogram
+(calendar or fixed intervals, offset time zones),
+.BR min ,
+.BR max ,
+.BR avg ,
+.BR sum ,
+.BR value_count ,
+.BR stats ,
+.B cardinality
+(exact),
+.BR missing ,
+.B global
+and
+.BR top_hits ,
+nested four deep. A write is a task;
+.B refresh=true
+or
+.B wait_for
+answers once it is done. Keys: Basic
+.RI ( name : secret
+of
+.BR \-\-keys ,
+only from this machine or the entrance, since it would cross the network
+readable),
+.B ApiKey
+(base64 of
+.IR id : key )
+and
+.BR Bearer ,
+each with the reach the key has in the Meilisearch API. Not served: scripts
+of any kind (Painless,
+.BR script_score ),
+ingest pipelines, snapshots, ILM, SQL and the security API beyond
+.BR _security/_authenticate ;
+an analyzer, tokenizer or filter the index's own cutting cannot be is refused
+with its name, and geo queries are refused for now. A
+.B keyword
+compares as Meilisearch's facets do, regardless of case, and time zones are
+offsets such as
+.BR +01:00 .
 .PP
 Semantic and hybrid search take the vectors documents bring: an embedder of
 source
@@ -23237,8 +23363,10 @@ The search APIs its port speaks, comma\-separated:
 .B elasticsearch
 and
 .BR typesense ;
+.B meilisearch,elasticsearch
+unless given;
 .B meilisearch
-unless given, and always named. Each request is judged by what it is: the
+always named. Each request is judged by what it is: the
 .B X\-TYPESENSE\-API\-KEY
 header or the paths
 .BR /collections ,

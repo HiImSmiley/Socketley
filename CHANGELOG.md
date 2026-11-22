@@ -273,6 +273,12 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   index's own words.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
   `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
+  The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with
+  mappings, aliases and templates; `_doc`, `_bulk`, `_mget`, `_update`, `_delete_by_query`; `_search`, `_count`,
+  `_msearch`, scroll and point in time with the Query DSL (match, phrase, multi_match, query_string, bool, term(s),
+  range with date math, prefix, wildcard, regexp, fuzzy, dis_max, boosting, function_score, knn) scored by BM25,
+  and aggregations (terms, ranges, histograms, date_histogram, stats, cardinality, top_hits); Basic, ApiKey and
+  Bearer over `--keys`.
   Embedders that compute vectors over HTTP: `openAi` (and every service speaking its API), `ollama` and `rest`
   (Text Embeddings Inference among them), with `documentTemplate` (a part of Liquid). Documents are found by their
   words at once and get their vectors after, in batches with retries and a cache by text; a changed document or
