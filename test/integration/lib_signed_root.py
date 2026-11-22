@@ -107,6 +107,9 @@ def answer(wire):
     # A delegation above the name: a referral.
     for cut in [n for n in z.nodes if n != dns.name.root]:
         node = z.nodes[cut]
+        # The DS of a cut is the parent's to answer (RFC 4035 3.1.4.1), not a referral.
+        if qn == cut and qt == dns.rdatatype.DS:
+            continue
         if node.get_rdataset(dns.rdataclass.IN, dns.rdatatype.NS) is not None and qn.is_subdomain(cut):
             r.authority += rrsets(z, cut, node, dns.rdatatype.NS, False)
             if do:
@@ -125,7 +128,11 @@ def answer(wire):
     if got:
         r.answer += got
     else:
+        # NODATA: the SOA, and the name's NSEC with its signature, which proves the type absent.
         r.authority.append(dns.rrset.from_rdata_list(dns.name.root, soa.ttl, soa))
+        if do:
+            r.authority += rrsets(z, dns.name.root, z.nodes[dns.name.root], dns.rdatatype.SOA, True)[1:]
+            r.authority += rrsets(z, qn, node, dns.rdatatype.NSEC, True)
     return r
 
 def axfr():
