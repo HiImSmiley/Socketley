@@ -23654,6 +23654,43 @@ or
 (unless given): past it the whole index goes, as the daily indexes of
 Fluent Bit and Vector roll over without ILM.
 .TP
+.BI "\-\-replicate " url
+Makes the runtime a copy of the search runtime at
+.I url
+(http or https), as a db's
+.BR \-\-replicate :
+it follows that runtime's
+.B /~replicate
+stream, with the admin key in
+.BR \-\-replicate\-key ,
+and runs every write that succeeded there as a task of its own, in the same
+order. A new copy, one of another source, or one behind tasks the source has
+since deleted is first sent every index's settings and documents. The source's
+id and the last task taken are kept in
+.IB dir /replica ,
+so a restart of either side goes on where it stopped. A copy answers
+searches, the task and index lists and its own
+.BR /keys ;
+it refuses every write with 403 and a
+.B Location
+of the same path at the source, in the shape of the API asked. Each side
+indexes for itself, so a copy's embedders embed its documents again, and an
+index's
+.B source=
+in
+.B \-\-schema
+is followed by the source alone. Removing
+.B \-\-replicate
+.RB ( "import \-\-restart" )
+makes the copy a search runtime of its own. With
+.BR \-\-shards ,
+shard 0 answers the stream and the others answer 503 to connect again.
+.TP
+.BI "\-\-replicate\-key " file
+A file whose first line is an admin key of the runtime
+.B \-\-replicate
+names.
+.TP
 .BI "\-\-cache " size
 The documents read from the indexes' files kept in memory, the most recently
 used first; 64M unless given, 1M to 1T. Applied when an edit changes it.

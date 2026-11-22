@@ -275,6 +275,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   runtime's `dictionaries` directory (jieba, MeCab's IPADIC, UniDic or mecab-ko-dic CSV, or a word list), a
   Japanese word's reading beside it (`とうきょう` finds `東京`); `segmentation=` in a `--schema` line, and
   `kuromoji`, `nori` or `smartcn` in an Elasticsearch analysis, name one too.
+  `--replicate url` with `--replicate-key file` makes a search runtime a copy of another, as a db's: it follows
+  the source's `/~replicate` stream of the writes that succeeded, in task order, takes every index whole first where
+  it must, answers searches, and refuses writes with 403 and the source's `Location`.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
   `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with
