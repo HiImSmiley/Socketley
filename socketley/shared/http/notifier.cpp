@@ -614,7 +614,25 @@ void notifier::start_runtime(lane& l, const pending& ev)
     else if (t.k == notify_target::kind::mail)
         cmd = socketley::mail::command_send(mail_of(t, ev.json, ev.sub));
     else if (t.k == notify_target::kind::stream)
-        cmd = socketley::stream::publish_request(t.topic, ev.sub, ev.sub.empty(), ev.json, "content-type=application/json\n");
+    {
+        // The daemon's events on a stream: each runtime's state as a compacted table keyed by its name, and each
+        // alert's as one keyed by the alert, a cleared one a tombstone; the rest as they come.
+        std::string_view topic = t.topic, key = ev.sub;
+        if (topic == "socketley.events" && ev.sub.starts_with("runtimes/") && ev.sub.ends_with("/state") &&
+            ev.sub.size() > 15)
+        {
+            topic = "socketley.runtimes";
+            key = std::string_view(ev.sub).substr(9, ev.sub.size() - 15);
+        }
+        else if (topic == "socketley.events" && ev.sub.starts_with("alerts/"))
+        {
+            topic = "socketley.alerts";
+            key = std::string_view(ev.sub).substr(7);
+        }
+        const bool tombstone = topic != t.topic && ev.json.empty();
+        cmd = socketley::stream::publish_request(topic, key, key.empty(), ev.json, "content-type=application/json\n",
+                                                 tombstone);
+    }
     else if (t.k == notify_target::kind::search)
     {
         // A search index takes the event as a document, keyed by its id where it carries none.

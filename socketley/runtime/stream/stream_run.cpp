@@ -2849,7 +2849,11 @@ void stream_run::publish(uint64_t ticket, std::string_view payload)
         if (m_shard != 0)
             return relay(0, std::string(payload));
         std::string why;
-        if (create_topic(topic, -1, {}, false, why) != err::none)
+        // The daemon's tables of runtimes and alerts keep the newest record of each: compacted.
+        std::map<std::string, std::string> configs;
+        if (topic == "socketley.runtimes" || topic == "socketley.alerts")
+            configs["cleanup.policy"] = "compact";
+        if (create_topic(topic, -1, configs, false, why) != err::none)
             return answer("error: " + why);
         t = m_topics.find(topic);
         if (!t)
