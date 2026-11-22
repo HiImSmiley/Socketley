@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <tuple>
 
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/peer_address.h"
@@ -699,6 +700,103 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
                            const std::map<std::string, std::string>& params, es_result& out, es_error& err,
                            const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit)
 {
+    // A retriever (ES 8.14): standard and knn are a query and a knn search; rrf fuses the ranked lists of the ones it
+    // holds by reciprocal rank, each hit scored the sum of 1 / (rank_constant + its rank) over the lists it is in.
+    if (const jvalue* ret = es_at(body, "retriever"))
+    {
+        if (ret->k != jvalue::kind::object || ret->members.size() != 1)
+        {
+            err = es_error{400, "parsing_exception", "[retriever] takes one of standard, knn and rrf"};
+            return false;
+        }
+        const auto& [kind, spec] = ret->members[0];
+        jvalue next;
+        next.k = jvalue::kind::object;
+        for (const auto& [k, v] : body.members)
+            if (k != "retriever" && k != "query" && k != "knn")
+                next.members.emplace_back(k, v);
+        if (kind == "standard")
+        {
+            const jvalue* q = es_at(spec, "query");
+            const jvalue* f = es_at(spec, "filter");
+            if (q && f)
+            {
+                jvalue b;
+                b.k = jvalue::kind::object;
+                b.members.emplace_back("must", *q);
+                b.members.emplace_back("filter", *f);
+                jvalue wrap;
+                wrap.k = jvalue::kind::object;
+                wrap.members.emplace_back("bool", b);
+                next.members.emplace_back("query", wrap);
+            }
+            else if (q || f)
+                next.members.emplace_back("query", *(q ? q : f));
+            return es_search(targets, next, params, out, err, pit);
+        }
+        if (kind == "knn")
+        {
+            next.members.emplace_back("knn", spec);
+            return es_search(targets, next, params, out, err, pit);
+        }
+        if (kind != "rrf")
+        {
+            err = es_error{400, "parsing_exception", "unknown retriever [" + kind + "]"};
+            return false;
+        }
+        const jvalue* subs = es_at(spec, "retrievers");
+        if (!subs || subs->k != jvalue::kind::array || subs->items.empty())
+        {
+            err = es_error{400, "parsing_exception", "[rrf] requires [retrievers]"};
+            return false;
+        }
+        const size_t window = es_at(spec, "rank_window_size")
+                                  ? static_cast<size_t>(std::atol(text_of(*es_at(spec, "rank_window_size")).c_str()))
+                                  : 10;
+        const double k = es_at(spec, "rank_constant") ? std::atof(text_of(*es_at(spec, "rank_constant")).c_str()) : 60.0;
+        std::map<std::tuple<api_index*, const view*, ordinal>, std::pair<double, es_hit>> fused;
+        for (const jvalue& sub : subs->items)
+        {
+            jvalue one;
+            one.k = jvalue::kind::object;
+            one.members.emplace_back("retriever", sub);
+            jvalue size;
+            size.k = jvalue::kind::number;
+            size.s = std::to_string(std::max<size_t>(window, 1));
+            one.members.emplace_back("size", size);
+            es_result r;
+            if (!es_search(targets, one, params, r, err, pit))
+                return false;
+            for (size_t rank = 0; rank < r.hits.size(); ++rank)
+            {
+                es_hit& h = r.hits[rank];
+                auto& slot = fused[{h.ix, h.v.get(), h.o}];
+                slot.first += 1.0 / (k + static_cast<double>(rank + 1));
+                if (!slot.second.ix)
+                    slot.second = std::move(h);
+            }
+        }
+        out.hits.clear();
+        for (auto& [key, sh] : fused)
+        {
+            es_hit h = std::move(sh.second);
+            h.score = sh.first;
+            h.keys.assign(1, es_sort_value{true, true, h.score, {}});
+            out.hits.push_back(std::move(h));
+        }
+        std::stable_sort(out.hits.begin(), out.hits.end(), [](const es_hit& a, const es_hit& b) {
+            if (a.score != b.score)
+                return a.score > b.score;
+            return a.ix->uid != b.ix->uid ? a.ix->uid < b.ix->uid : a.o < b.o;
+        });
+        out.total = out.hits.size();
+        out.from = es_at(body, "from") ? static_cast<size_t>(std::atol(text_of(*es_at(body, "from")).c_str())) : 0;
+        out.size = es_at(body, "size") ? static_cast<size_t>(std::atol(text_of(*es_at(body, "size")).c_str())) : 10;
+        out.sorted_by_score = true;
+        out.sorts = {es_sort{"_score", true, false, {}}};
+        out.max_score = out.hits.empty() ? 0 : out.hits.front().score;
+        return true;
+    }
     const int64_t now = wall_ms();
     const jvalue* query = es_at(body, "query");
     const jvalue* post = es_at(body, "post_filter");
