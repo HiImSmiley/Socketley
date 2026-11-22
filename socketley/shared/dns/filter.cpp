@@ -32,6 +32,11 @@ struct filter_parsed
     std::vector<std::string> tags, not_tags;       // $ctag
     std::vector<std::string> denyallow;            // wire forms
     std::string rewrite;                           // as parse_block_answer reads it
+    // What the rule is matched against: the question's name (0), an address in the answer (1, an answer-IP rule or
+    // RPZ's rpz-ip), the client's address (2, rpz-client-ip), a name server's name (3, rpz-nsdname) or address (4,
+    // rpz-nsip). 1, 2 and 4 hold their block in `block`, 3 its name in `name` and `scope`.
+    uint8_t trigger{0};
+    ip_block block;
     std::string mods;                              // the modifiers as written, without badfilter, for $badfilter
 };
 
@@ -304,6 +309,16 @@ verdict_of_text parse_mods(std::string_view text, filter_parsed& p)
 // A rule's text after "@@": its pattern and modifiers.
 verdict_of_text parse_rule(std::string_view r, filter_parsed& p)
 {
+    // An RPZ feed's other triggers, as rpz.cpp writes them.
+    static constexpr std::pair<std::string_view, uint8_t> triggers[] = {
+        {"@ip ", 1}, {"@client ", 2}, {"@nsdname ", 3}, {"@nsip ", 4}};
+    for (const auto& [prefix, t] : triggers)
+        if (r.starts_with(prefix))
+        {
+            p.trigger = t;
+            r.remove_prefix(prefix.size());
+            break;
+        }
     std::string_view pattern = r, mods;
     if (r.size() >= 2 && r.front() == '/')
     {
@@ -343,6 +358,20 @@ verdict_of_text parse_rule(std::string_view r, filter_parsed& p)
             n.remove_suffix(1);
         while (!n.empty() && n.back() == '.')
             n.remove_suffix(1);
+        // An address or a block: answers that hold one (AdGuard's ||1.2.3.4^), or an RPZ address trigger.
+        if (p.trigger != 3 && (p.trigger != 0 || n.find_first_of("/:") != std::string_view::npos ||
+                               (!n.empty() && n.find_first_not_of("0123456789.") == std::string_view::npos)))
+        {
+            if (!ip_block::parse(n, p.block))
+                return p.trigger ? verdict_of_text::invalid : verdict_of_text::unsupported;
+            if (p.trigger == 0)
+                p.trigger = 1;
+            p.pattern.assign(pattern);
+            if (!mods.empty())
+                if (const verdict_of_text v = parse_mods(mods, p); v != verdict_of_text::ok)
+                    return v;
+            return verdict_of_text::ok;
+        }
         if (n.empty() || n.find_first_of("^$/|") != std::string_view::npos)
             return verdict_of_text::unsupported;
         // `*.name` (and `||*.name^`) is every name below the name, as a plain line says it.
@@ -468,7 +497,8 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
         // a path, element hiding or a browser's modifier is not DNS's.
         const bool exception = line.starts_with("@@");
         const std::string_view r = exception ? line.substr(2) : line;
-        const bool adblock = exception || r.starts_with("|") || r.front() == '/' || r.find('$') != std::string_view::npos;
+        const bool adblock = exception || r.starts_with("|") || r.front() == '/' || r.front() == '@' ||
+                             r.find('$') != std::string_view::npos;
         if (line.find("##") != std::string_view::npos || line.find("#@#") != std::string_view::npos ||
             line.find("#$#") != std::string_view::npos)
         {
@@ -518,10 +548,11 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
             if (p.important)
                 kind |= filter_rule::important;
             // A name's rule with nothing but $important needs no text: the table says it all.
-            const bool plain = !p.regex && !p.wildcard && p.types.empty() && p.not_types.empty() && p.blocks.empty() &&
+            const bool plain = p.trigger == 0 && !p.regex && !p.wildcard && p.types.empty() && p.not_types.empty() && p.blocks.empty() &&
                                p.not_blocks.empty() && p.names.empty() && p.not_names.empty() && p.tags.empty() &&
                                p.not_tags.empty() && p.denyallow.empty() && p.rewrite.empty();
-            rule nr{p.name, list, kind, p.scope, line_no, {}};
+            // A trigger other than the question's name is found by a walk of its own, never through the name table.
+            rule nr{p.trigger ? std::string() : p.name, list, kind, p.scope, line_no, {}};
             if (!plain)
             {
                 nr.ext = rule_text.empty() ? std::string(r) : std::move(rule_text);
@@ -660,7 +691,7 @@ bool filter_view::attach(std::string_view bytes)
         return false;
     // The extension read whole before the view takes the image: a rule that does not read refuses all of it.
     auto ext = std::make_shared<std::vector<ext_rule>>();
-    std::vector<uint32_t> scan;
+    std::vector<uint32_t> scan, answer_ip, client_ip, nsdname, nsip;
     std::string_view e = bytes.substr(sizeof h + (size_t(1) << h.bits) * sizeof(slot));
     ext->reserve(h.ext_count);
     for (uint32_t i = 0; i < h.ext_count; ++i)
@@ -679,6 +710,12 @@ bool filter_view::attach(std::string_view bytes)
         e.remove_prefix(10 + len);
         if (parse_rule(text, x.p) != verdict_of_text::ok)
             return false;
+        if (x.p.trigger)
+        {
+            (x.p.trigger == 1 ? answer_ip : x.p.trigger == 2 ? client_ip : x.p.trigger == 3 ? nsdname : nsip).push_back(i);
+            ext->push_back(std::move(x));
+            continue;
+        }
         x.scan = x.p.regex || x.p.wildcard;
         if (x.scan)
         {
@@ -698,6 +735,10 @@ bool filter_view::attach(std::string_view bytes)
     m_k1 = h.k1;
     m_ext = std::move(ext);
     m_scan = std::move(scan);
+    m_answer_ip = std::move(answer_ip);
+    m_client_ip = std::move(client_ip);
+    m_nsdname = std::move(nsdname);
+    m_nsip = std::move(nsip);
     return true;
 }
 
@@ -844,6 +885,44 @@ filter_view::verdict filter_view::check(std::string_view wire, const filter_cont
             if (best_rank == 4)
                 break;
         }
+    }
+    return best;
+}
+
+filter_view::verdict filter_view::check_trigger(const std::vector<uint32_t>& rules, const sockaddr* addr,
+                                                 std::string_view name, const filter_context* ctx) const
+{
+    verdict best;
+    int best_rank = 0;
+    if (!m_ext)
+        return best;
+    for (const uint32_t i : rules)
+    {
+        const ext_rule& x = (*m_ext)[i];
+        const int rank = rank_of(x.kind);
+        if (rank <= best_rank)
+            continue;
+        bool hit = false;
+        if (addr)
+            hit = x.p.block.contains(addr);
+        else if (!name.empty())
+        {
+            // A name server's name, by the rule's scope.
+            const bool is = name == x.p.name;
+            const bool under = !is && name.size() > x.p.name.size() &&
+                               name.substr(name.size() - x.p.name.size()) == x.p.name;
+            hit = x.p.scope == filter_rule::exact ? is
+                  : x.p.scope == filter_rule::below ? under
+                                                    : (is || under);
+        }
+        if (!hit || !applies(x.p, name, ctx))
+            continue;
+        best_rank = rank;
+        const bool allow = (x.kind & filter_rule::kind_mask) == filter_rule::allow;
+        best = verdict{allow ? verdict_kind::allowed : verdict_kind::blocked, x.list, x.line,
+                       (x.kind & filter_rule::important) != 0, allow ? std::string_view{} : std::string_view(x.p.rewrite)};
+        if (best_rank == 4)
+            break;
     }
     return best;
 }

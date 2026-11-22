@@ -124,9 +124,33 @@ public:
     // $dnstype, $client or $ctag does not apply.
     verdict check(std::string_view wire, const filter_context* ctx = nullptr) const;
 
+    // The triggers other than the question's name: an address in the answer (answer-IP rules, rpz-ip), the client's
+    // (rpz-client-ip), a name server's name (rpz-nsdname, lower case wire) or address (rpz-nsip).
+    verdict check_answer_ip(const sockaddr* a, const filter_context* ctx = nullptr) const
+    {
+        return check_trigger(m_answer_ip, a, {}, ctx);
+    }
+    verdict check_client(const sockaddr* a, const filter_context* ctx = nullptr) const
+    {
+        return check_trigger(m_client_ip, a, {}, ctx);
+    }
+    verdict check_nsdname(std::string_view ns, const filter_context* ctx = nullptr) const
+    {
+        return check_trigger(m_nsdname, nullptr, ns, ctx);
+    }
+    verdict check_nsip(const sockaddr* a, const filter_context* ctx = nullptr) const
+    {
+        return check_trigger(m_nsip, a, {}, ctx);
+    }
+    bool has_answer_ip() const { return !m_answer_ip.empty(); }
+    bool has_client_ip() const { return !m_client_ip.empty(); }
+    bool has_ns_triggers() const { return !m_nsdname.empty() || !m_nsip.empty(); }
+
     struct ext_rule;
 
 private:
+    verdict check_trigger(const std::vector<uint32_t>& rules, const sockaddr* addr, std::string_view name,
+                          const filter_context* ctx) const;
     const uint8_t* m_table{nullptr};
     uint64_t m_mask{0};
     uint64_t m_rules{0};
@@ -135,6 +159,7 @@ private:
     std::shared_ptr<const std::vector<ext_rule>> m_ext;
     // Of them, the patterns and expressions, tried in turn.
     std::vector<uint32_t> m_scan;
+    std::vector<uint32_t> m_answer_ip, m_client_ip, m_nsdname, m_nsip;
 };
 
 // The kinds and scopes a rule has in the image.

@@ -269,6 +269,12 @@ private:
     // The EDNS Client Subnet a question is asked with (the policy's ecs zones, a public client's /24 or /56), empty
     // for none.
     std::string client_subnet(std::string_view qname, const sockaddr_storage& peer) const;
+    // The lists' triggers beyond the name (filter.h, RPZ): an address in the answer `ans` (answer-IP rules, rpz-ip),
+    // and the name servers of the closest delegation the cache holds (rpz-nsdname, rpz-nsip); true when one blocks,
+    // with why, its rewrite in m_block_rewrite.
+    bool answer_blocked(const query_view& q, const uint8_t* ans, size_t n, char (&why)[160]);
+    // The client's address (rpz-client-ip).
+    bool client_blocked(const sockaddr_storage& peer, uint16_t qtype, char (&why)[160]);
     // RFC 8020: an ancestor of the name is in the cache as NXDOMAIN.
     bool nxdomain_above(const query_view& q);
     // RFC 8509: a validated sentinel name whose key tag says otherwise than the anchors in force -> SERVFAIL.

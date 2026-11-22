@@ -16349,8 +16349,17 @@ for the names below it, with CNAME
 (no answer),
 .B rpz\-tcp\-only.
 (an empty truncated answer over UDP), or A and AAAA records (answered with
-them, only from a feed the policy trusts). IP, NSDNAME, NSIP and client IP
-triggers and a CNAME to another name are counted and not taken.
+them, only from a feed the policy trusts); and its other triggers with the same
+actions:
+.B rpz\-ip
+(an address the answer holds),
+.B rpz\-client\-ip
+(the asking client's address),
+.B rpz\-nsdname
+and
+.B rpz\-nsip
+(a name server of the closest delegation the cache holds, by name or by
+address). A CNAME to another name is counted and not taken.
 .B lists \-\-update
 fetches every URL now. A line is a hosts line
 (an address, then names; each name itself), a name (itself),
@@ -16360,7 +16369,11 @@ fetches every URL now. A line is a hosts line
 (the name and every name below it), a pattern
 .RB ( ||ad*.example^ ,
 .B *
-any run of characters), or a regular expression
+any run of characters), an address or a block
+.RB ( ||192.0.2.9^ ,
+.BR 198.51.100.0/24$important :
+an answer that holds one is blocked, AdGuard's answer filter), or a regular
+expression
 .RB ( /^ads?[0-9]*\e./ ,
 RE2 syntax in linear time, searched in the name), each allowing with
 .B @@

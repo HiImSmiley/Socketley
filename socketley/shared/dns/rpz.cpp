@@ -48,6 +48,62 @@ bool below(std::string_view name, std::string_view zone)
     return false;
 }
 
+// An address trigger's owner, "<bits>.<the address's labels, last first>" (IPv6's "zz" for its run of zeros), as
+// "address/bits"; empty when it does not read.
+std::string address_of(std::string_view rel)
+{
+    std::vector<std::string_view> labels;
+    for (std::string_view rest = rel; !rest.empty();)
+    {
+        const size_t dot = rest.find('.');
+        labels.push_back(rest.substr(0, dot));
+        rest = dot == std::string_view::npos ? std::string_view{} : rest.substr(dot + 1);
+    }
+    if (labels.size() < 2)
+        return {};
+    const std::string_view bits = labels[0];
+    std::string addr;
+    if (labels.size() == 5)
+    {
+        for (size_t i = labels.size() - 1; i >= 1; --i)
+            addr += std::string(labels[i]) + (i > 1 ? "." : "");
+    }
+    else
+    {
+        for (size_t i = labels.size() - 1; i >= 1; --i)
+            addr += (labels[i] == "zz" ? std::string() : std::string(labels[i])) + (i > 1 ? ":" : "");
+        // "zz" stands for ::, a run the colons around it already give one of.
+        if (const size_t z = addr.find(":::"); z != std::string::npos)
+            addr.replace(z, 3, "::");
+        if (addr.starts_with(":") && !addr.starts_with("::"))
+            addr.insert(0, ":");
+        if (addr.ends_with(":") && !addr.ends_with("::"))
+            addr += ":";
+    }
+    return addr + "/" + std::string(bits);
+}
+
+// What a trigger owner is in a list's line: "@ip a/b", "@client a/b", "@nsip a/b", "@nsdname |name^" or a name's
+// own pattern; empty for one that does not read.
+std::string trigger_pattern(const std::string& rel)
+{
+    const auto strip = [&](std::string_view suffix) { return rel.substr(0, rel.size() - suffix.size() - 1); };
+    if (ends_in_label(rel, "rpz-client-ip"))
+        return address_of(strip("rpz-client-ip")).empty() ? std::string() : "@client " + address_of(strip("rpz-client-ip"));
+    if (ends_in_label(rel, "rpz-nsip"))
+        return address_of(strip("rpz-nsip")).empty() ? std::string() : "@nsip " + address_of(strip("rpz-nsip"));
+    if (ends_in_label(rel, "rpz-ip"))
+        return address_of(strip("rpz-ip")).empty() ? std::string() : "@ip " + address_of(strip("rpz-ip"));
+    if (ends_in_label(rel, "rpz-nsdname"))
+    {
+        const std::string n = strip("rpz-nsdname");
+        if (n.empty())
+            return {};
+        return "@nsdname " + (n.starts_with("*.") ? n : "|" + n + "^");
+    }
+    return rel.starts_with("*.") ? rel : "|" + rel + "^";
+}
+
 struct owner_rules
 {
     std::string action;            // the CNAME action's rule suffix, or empty
@@ -68,8 +124,10 @@ std::string to_list(std::string_view origin, const std::vector<xfr::record>& rec
         if (!below(r.owner, origin))
             continue;   // the apex (SOA, NS) and anything outside the zone
         const std::string rel = dotted(std::string_view(r.owner).substr(0, r.owner.size() - origin.size()));
-        if (ends_in_label(rel, "rpz-ip") || ends_in_label(rel, "rpz-nsdname") || ends_in_label(rel, "rpz-nsip") ||
-            ends_in_label(rel, "rpz-client-ip"))
+        // An address or name-server trigger whose owner does not read is not taken.
+        if ((ends_in_label(rel, "rpz-ip") || ends_in_label(rel, "rpz-client-ip") || ends_in_label(rel, "rpz-nsip") ||
+             ends_in_label(rel, "rpz-nsdname")) &&
+            trigger_pattern(rel).empty())
         {
             ++c.unsupported;
             continue;
@@ -117,8 +175,8 @@ std::string to_list(std::string_view origin, const std::vector<xfr::record>& rec
     for (const std::string& rel : order)
     {
         const owner_rules& o = by[rel];
-        // `*.name` is every name below it; a name alone is itself.
-        const std::string pattern = rel.starts_with("*.") ? rel : "|" + rel + "^";
+        // `*.name` is every name below it; a name alone is itself; a trigger of another kind its own line's head.
+        const std::string pattern = trigger_pattern(rel);
         c.unsupported += o.extra;
         if (o.allow)
         {

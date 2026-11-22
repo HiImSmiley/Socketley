@@ -2337,7 +2337,8 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         n = local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
         return outcome::answered;
     }
-    if (char why[160]; blocked(q.name(), why, q.qtype) && !(tcp && m_block_rewrite == "tcp-only"))
+    if (char why[160]; (blocked(q.name(), why, q.qtype) || client_blocked(peer, q.qtype, why)) &&
+                       !(tcp && m_block_rewrite == "tcp-only"))
     {
         count_blocked();
         m_how = "blocked";
@@ -2408,6 +2409,12 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
             m_how = "sentinel";
             n = local_answer(q, query, rcode::SERVFAIL, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
         }
+        else if (char why[160]; m_how == std::string_view("hit") && answer_blocked(q, out, n, why))
+        {
+            count_blocked();
+            m_how = "blocked";
+            n = block_with(q, query, why, out, cap, tcp);
+        }
         return outcome::answered;
     }
     // RFC 8020: a name whose ancestor is known not to exist does not exist either, and is not asked about.
@@ -2420,6 +2427,112 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
     }
     ++m_c.misses;
     return outcome::miss;
+}
+
+bool resolve_role::client_blocked(const sockaddr_storage& peer, uint16_t qtype, char (&why)[160])
+{
+    if (!m_filter.attached() || !m_filter.has_client_ip() || (peer.ss_family != AF_INET && peer.ss_family != AF_INET6))
+        return false;
+    filter_context ctx;
+    ctx.qtype = qtype;
+    ctx.client = &peer;
+    const filter_view::verdict fv = m_filter.check_client(reinterpret_cast<const sockaddr*>(&peer), &ctx);
+    if (fv.what != filter_view::verdict_kind::blocked)
+        return false;
+    const std::string list = fv.list < m_list_names.size() ? m_list_names[fv.list] : std::string("a list");
+    std::snprintf(why, sizeof why, "the client blocked by %s line %u", list.c_str(), fv.line);
+    m_block_source = static_cast<int64_t>(fv.list);
+    m_block_rewrite.assign(fv.rewrite);
+    return true;
+}
+
+bool resolve_role::answer_blocked(const query_view& q, const uint8_t* ans, size_t n, char (&why)[160])
+{
+    if (!m_filter.attached() || n < header_len || (!m_filter.has_answer_ip() && !m_filter.has_ns_triggers()))
+        return false;
+    filter_context ctx;
+    ctx.qtype = q.qtype;
+    ctx.client = m_client.ss_family ? &m_client : nullptr;
+    const auto say = [&](const filter_view::verdict& fv, const char* what) {
+        const std::string list = fv.list < m_list_names.size() ? m_list_names[fv.list] : std::string("a list");
+        std::snprintf(why, sizeof why, "%s blocked by %s line %u", what, list.c_str(), fv.line);
+        m_block_source = static_cast<int64_t>(fv.list);
+        m_block_rewrite.assign(fv.rewrite);
+        return true;
+    };
+    const auto addr_of = [](uint16_t type, const uint8_t* rd, sockaddr_storage& a) {
+        a = sockaddr_storage{};
+        if (type == type::A)
+        {
+            auto& v4 = reinterpret_cast<sockaddr_in&>(a);
+            v4.sin_family = AF_INET;
+            std::memcpy(&v4.sin_addr, rd, 4);
+        }
+        else
+        {
+            auto& v6 = reinterpret_cast<sockaddr_in6&>(a);
+            v6.sin6_family = AF_INET6;
+            std::memcpy(&v6.sin6_addr, rd, 16);
+        }
+    };
+    if (m_filter.has_answer_ip())
+    {
+        record_reader rr(ans, n);
+        record_view r;
+        while (rr.next(r) && r.section == 0)
+            if ((r.type == type::A && r.rdlen == 4) || (r.type == type::AAAA && r.rdlen == 16))
+            {
+                sockaddr_storage a;
+                addr_of(r.type, rr.rdata(r), a);
+                if (const auto fv = m_filter.check_answer_ip(reinterpret_cast<const sockaddr*>(&a), &ctx);
+                    fv.what == filter_view::verdict_kind::blocked)
+                    return say(fv, "an address of the answer");
+            }
+    }
+    if (!m_filter.has_ns_triggers())
+        return false;
+    // The closest delegation the cache holds: its NS names in the authority section, their addresses beneath.
+    uint8_t buf[4096];
+    const std::string_view name = q.name();
+    for (size_t at = 0; at < name.size();)
+    {
+        const std::string_view zone = name.substr(at);
+        cache::hit_info info;
+        std::memset(buf, 0, header_len);
+        const size_t got = m_cache.lookup(cache::key{zone, type::NS, rclass::IN, 0, 0, cache::kind::delegation}, buf,
+                                          header_len, sizeof buf, cache::now(), info, true);
+        if (got)
+        {
+            wr16(buf + 6, info.an);
+            wr16(buf + 8, info.ns);
+            wr16(buf + 10, info.ar);
+            record_reader rr(buf, got);
+            record_view r;
+            while (rr.next(r))
+            {
+                if (r.type == type::NS)
+                {
+                    std::string ns;
+                    if (expand_rdata(buf, got, r.type, r.rdata_at, r.rdlen, ns))
+                        if (const auto fv = m_filter.check_nsdname(ns, &ctx); fv.what == filter_view::verdict_kind::blocked)
+                            return say(fv, "a name server of the zone");
+                }
+                else if ((r.type == type::A && r.rdlen == 4) || (r.type == type::AAAA && r.rdlen == 16))
+                {
+                    sockaddr_storage a;
+                    addr_of(r.type, rr.rdata(r), a);
+                    if (const auto fv = m_filter.check_nsip(reinterpret_cast<const sockaddr*>(&a), &ctx);
+                        fv.what == filter_view::verdict_kind::blocked)
+                        return say(fv, "a name server's address");
+                }
+            }
+            return false;
+        }
+        if (name[at] == 0)
+            break;
+        at += 1 + static_cast<uint8_t>(name[at]);
+    }
+    return false;
 }
 
 bool resolve_role::nxdomain_above(const query_view& q)
@@ -2608,6 +2721,12 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 how = "rebinding";
                 out_len = local_answer(q, qb, rcode::NOERROR, 0, nullptr, 0, 0, ede::filtered,
                                        "a public name answered with a private address", buf.data(), buf.size(), tcp);
+            }
+            else if (char why2[160]; answer_blocked(q, buf.data(), out_len, why2))
+            {
+                count_blocked();
+                how = "blocked";
+                out_len = block_with(q, qb, why2, buf.data(), buf.size(), tcp);
             }
             else if (r.rcode == rcode::NOERROR && dns64_wanted(q) && !has_aaaa(buf.data(), out_len))
             {
