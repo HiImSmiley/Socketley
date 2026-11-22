@@ -1871,6 +1871,10 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_dns64(v);
             return 0;
         }
+        // mDNS and DNS-SD on the LAN.
+        case fnv1a("--mdns"):
+            dns->set_mdns(true);
+            return 0;
         // A copy of the root zone of its own (RFC 8806).
         case fnv1a("--local-root"):
             dns->set_local_root(true);

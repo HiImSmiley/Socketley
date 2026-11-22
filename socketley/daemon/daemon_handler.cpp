@@ -1051,6 +1051,8 @@ static void publish_dns_names(runtime_manager& manager)
 {
     std::vector<std::string> names;
     std::string zones;
+    // What the running runtimes offer the LAN, for a dns runtime with --mdns to announce (DNS-SD).
+    std::string services;
     std::vector<std::pair<std::string, std::string>> tables;
     {
         std::shared_lock lock(manager.mutex);
@@ -1065,6 +1067,23 @@ static void publish_dns_names(runtime_manager& manager)
             for (const auto& d : inst->get_acme_domains())
                 if (std::string why; dns_feed::valid_name(d, why))
                     names.push_back(runtime_names::normal(d));
+        }
+        for (const runtime_instance* r : all)
+        {
+            if (r->get_state() != runtime_running || r->get_port() == 0)
+                continue;
+            const std::string n(r->get_name());
+            const std::string p = std::to_string(r->get_port());
+            if (r->get_type() == runtime_mqtt)
+                services += n + " _mqtt._tcp " + p + "\n";
+            else if (r->get_type() == runtime_web)
+                services += n + " _http._tcp " + p + "\n";
+            else if (r->get_type() == runtime_storage)
+            {
+                services += n + " _webdav._tcp " + p + "\n";
+                if (const uint16_t smb = static_cast<const storage_instance*>(r)->smb_port())
+                    services += n + " _smb._tcp " + std::to_string(smb) + "\n";
+            }
         }
         // Every entrance's table, built while the runtimes cannot change under it.
         for (const runtime_instance* r : all)
@@ -1126,6 +1145,8 @@ static void publish_dns_names(runtime_manager& manager)
             LOG_WARN(("the routes of entrance " + entrance + " could not be written").c_str());
     }
     dns_feed::remove_routes_except(entrances);
+    if (!dns_feed::write_services(services))
+        LOG_WARN(("the services for mDNS could not be written to " + dns_feed::dir()).c_str());
     static bool warned = false;
     if (!dns_feed::write_names(names) && !warned)
     {
@@ -5852,7 +5873,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                         fnv1a("--block-answer"), fnv1a("--maxmemory"), fnv1a("--logs"), fnv1a("--no-logs"),
                         fnv1a("--logs-keep"), fnv1a("--dot"), fnv1a("--doh"),
                         fnv1a("--policy"), fnv1a("--keys"), fnv1a("--trust-anchor"), fnv1a("--local-root"),
-                        fnv1a("--dns64")};
+                        fnv1a("--dns64"), fnv1a("--mdns")};
                     if (std::find(std::begin(resolver_flags), std::end(resolver_flags), pa.hashes[i]) ==
                         std::end(resolver_flags))
                     {

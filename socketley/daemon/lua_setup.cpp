@@ -161,6 +161,7 @@ constexpr config_key config_keys[] = {
     { "doh",                "--doh",                key_kind::scalar  },
     { "trust_anchor",       "--trust-anchor",       key_kind::text    },
     { "local_root",         "--local-root",         key_kind::boolean },
+    { "mdns",               "--mdns",               key_kind::boolean },
     { "dns64",              "--dns64",              key_kind::text    },
     { "proxy_port",         "--proxy-port",         key_kind::integer },
 

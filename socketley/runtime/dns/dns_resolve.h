@@ -29,6 +29,7 @@
 #include "../../shared/dns/resolver.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/net/ip_block.h"
+#include "../../shared/net/mdns.h"
 #include "../../shared/net/nl_channel.h"
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/runtime/latency_histogram.h"
@@ -168,6 +169,8 @@ public:
         uint64_t local_root{0}, root_transfers{0};
         // AAAA answers made of A records under --dns64.
         uint64_t dns64{0};
+        // .local questions answered from the link (--mdns).
+        uint64_t mdns{0};
     };
     const counters& counted() const { return m_c; }
     std::string resolver_dir() const;
@@ -328,6 +331,14 @@ private:
     // A question to a root server answered from the local zone: true when it was, the answer handed over next turn.
     bool root_answer(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp);
     void hand_root_answers();
+    // ─── mDNS (--mdns) ───
+    // Shard 0's responder, announcing the services the daemon's feed lists; and .local questions asked on the link.
+    std::unique_ptr<socketley::mdns::responder> m_mdns;
+    list_stamp m_services_stamp;
+    void follow_services();
+    static bool is_local_name(std::string_view wire);
+    void mdns_resolve(const query_view& q, const std::string& kept, const sockaddr_storage& peer, transport via,
+                      later_fn later);
     // ─── Clients by MAC ───
     // The kernel's neighbour tables (ARP, NDP), read every 10 s while the policy names a MAC, so a client line
     // `client aa:bb:cc:dd:ee:ff kids` finds the device whatever address its lease gave it: address bytes -> MAC.

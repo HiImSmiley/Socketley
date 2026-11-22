@@ -736,6 +736,9 @@ void resolve_role::stop()
     m_stopped = true;
     if (m_neigh)
         m_neigh->close();
+    // Its services said goodbye to (TTL 0) before the responder's thread ends.
+    if (m_mdns)
+        m_mdns->stop();
     if (m_up)
         m_up->stop();
     if (m_doq_up)
@@ -1341,6 +1344,7 @@ void resolve_role::tick()
         }
     follow_edit();
     follow_neighbours();
+    follow_services();
     follow_mesh();
     follow_trust();
     follow_root();
@@ -1786,6 +1790,120 @@ void resolve_role::set_client(const sockaddr_storage& peer, std::string_view dev
     m_client = peer;
 }
 
+bool resolve_role::is_local_name(std::string_view wire)
+{
+    static constexpr std::string_view local{"\x05local\x00", 7};
+    if (wire.size() < local.size() || wire.substr(wire.size() - local.size()) != local)
+        return false;
+    // On a label's start.
+    for (size_t at = 0; at < wire.size() && wire[at];)
+    {
+        if (wire.size() - at == local.size())
+            return at > 0;
+        at += 1 + static_cast<uint8_t>(wire[at]);
+    }
+    return false;
+}
+
+void resolve_role::follow_services()
+{
+    if (!m_owner.get_mdns() || !m_lists_leader)
+        return;
+    if (!m_mdns)
+    {
+        char h[256] = {};
+        std::string host = ::gethostname(h, sizeof h - 1) == 0 ? std::string(h) : std::string("socketley");
+        host = host.substr(0, host.find('.'));
+        m_mdns = std::make_unique<socketley::mdns::responder>();
+        std::string why;
+        if (!m_mdns->start(host, why))
+        {
+            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": --mdns announces nothing: " + why).c_str());
+            m_mdns.reset();
+            return;
+        }
+        m_services_stamp = list_stamp{};
+    }
+    const list_stamp st = stamp_of(dns_feed::services_path());
+    if (st == m_services_stamp)
+        return;
+    m_services_stamp = st;
+    // "<runtime> <_type._tcp> <port>" lines, each announced as "<runtime> on <host>".
+    char h[256] = {};
+    std::string host = ::gethostname(h, sizeof h - 1) == 0 ? std::string(h) : std::string("socketley");
+    host = host.substr(0, host.find('.'));
+    std::vector<socketley::mdns::service> list;
+    std::istringstream in(dns_feed::read_services());
+    for (std::string line; std::getline(in, line);)
+    {
+        std::istringstream w(line);
+        socketley::mdns::service s;
+        std::string rt;
+        unsigned port = 0;
+        if (!(w >> rt >> s.type >> port) || port == 0 || port > 65535 || !s.type.starts_with("_"))
+            continue;
+        s.instance = rt + " on " + host;
+        s.port = static_cast<uint16_t>(port);
+        list.push_back(std::move(s));
+    }
+    m_mdns->set_services(std::move(list));
+}
+
+void resolve_role::mdns_resolve(const query_view& q, const std::string& kept, const sockaddr_storage& peer,
+                                transport via, later_fn later)
+{
+    // One-shot (RFC 6762 5.1), off the loop: it waits up to a second for the link.
+    auto recs = std::make_shared<std::vector<socketley::mdns::record>>();
+    const std::string name(q.name());
+    const uint16_t qtype = q.qtype;
+    off_loop(
+        [recs, name, qtype](bool&) {
+            socketley::mdns::one_shot(name, qtype, 1000, *recs);
+            return std::string();
+        },
+        [this, recs, q, kept, peer, via, later = std::move(later), asked = now_ms()](std::string) {
+            if (m_stopped)
+                return;
+            const bool tcp = is_stream(via);
+            std::vector<uint8_t> out(tcp ? max_message : 4096);
+            std::memcpy(out.data(), kept.data(), q.question_end);
+            finish_header(q, out.data(), recs->empty() ? rcode::NXDOMAIN : rcode::NOERROR, false);
+            size_t at = q.question_end;
+            uint16_t count = 0;
+            for (const auto& r : *recs)
+            {
+                const bool same = r.owner == q.name();
+                const size_t need = (same ? 2 : r.owner.size()) + 10 + r.rdata.size();
+                if (at + need > out.size())
+                    break;
+                if (same)
+                {
+                    wr16(out.data() + at, 0xC00C);
+                    at += 2;
+                }
+                else
+                {
+                    std::memcpy(out.data() + at, r.owner.data(), r.owner.size());
+                    at += r.owner.size();
+                }
+                wr16(out.data() + at, r.type);
+                wr16(out.data() + at + 2, rclass::IN);
+                wr32(out.data() + at + 4, r.ttl);
+                wr16(out.data() + at + 8, static_cast<uint16_t>(r.rdata.size()));
+                std::memcpy(out.data() + at + 10, r.rdata.data(), r.rdata.size());
+                at += 10 + r.rdata.size();
+                ++count;
+            }
+            wr16(out.data() + 6, count);
+            wr16(out.data() + 8, 0);
+            const size_t n = finish_answer(q, out.data(), at, out.size(), tcp, ede::none, {});
+            ++m_c.mdns;
+            if (m_log && n >= 4)
+                log_line(q, peer, via, out[3] & 0x0F, "mdns", now_ms() - asked);
+            later(out.data(), n);
+        });
+}
+
 void resolve_role::follow_neighbours()
 {
     if (!m_policy.has_macs() || m_neigh_busy || now_ms() < m_neigh_next_ms)
@@ -2109,6 +2227,13 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
     else if (peer.ss_family == AF_INET6)
         m_top_clients.add({reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr), 16});
 
+    // A .local name is the link's: asked there with --mdns (resolve()), else no such name as below.
+    if (m_owner.get_mdns() && is_local_name(q.name()))
+    {
+        m_how = "mdns";
+        ++m_c.misses;
+        return outcome::miss;
+    }
     // Names answered here and never asked about.
     m_how = "local";
     // The members of this machine's mesh networks, under their network's domain (an .internal one most often, which
@@ -2358,6 +2483,11 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
     std::string kept(reinterpret_cast<const char*>(query), q.question_end);
     // A rewritten name is resolved as its target, for the answer made of both; the script's route before the policy's.
     set_client(peer, device);
+    if (m_owner.get_mdns() && is_local_name(q.name()))
+    {
+        mdns_resolve(q, kept, peer, via, std::move(later));
+        return;
+    }
 #ifndef SOCKETLEY_NO_LUA
     // on_query waits: the question goes on when it returns.
     if (m_script_wait && m_script_wait->id == q.id && m_script_wait->qname == q.name())
@@ -3140,6 +3270,7 @@ std::string resolve_role::stats_lines() const
         << "rebinding_withheld:" << m_c.rebinding << "\n"
         << "nxdomain_cut:" << m_c.nxdomain_cut << "\n"
         << "dns64_synthesized:" << m_c.dns64 << "\n"
+        << "mdns_answers:" << m_c.mdns << "\n"
         << "local_root_answers:" << m_c.local_root << "\n"
         << "local_root_transfers:" << m_c.root_transfers << "\n"
         << "local_root_serial:" << (m_root_zone ? m_root_zone->serial : 0) << "\n"

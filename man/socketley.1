@@ -16507,6 +16507,37 @@ line are not synthesized for, and
 (RFC 7050). Counted as
 .BR dns64_synthesized .
 .TP
+.B \-\-mdns
+Multicast DNS (RFC 6762) and DNS\-SD (RFC 6763) on the LAN. A client's
+question for a
+.B .local
+name is asked on the link as a one\-shot query and answered with what a device
+there says (TTLs of 10 s), so a phone or a PC without mDNS finds
+.B printer.local
+or
+.BR esp\-kitchen.local ;
+without an answer within a second it is NXDOMAIN, as every
+.B .local
+name is without the flag. Shard 0 also answers and announces this machine's
+name
+.RI ( host .local,
+its LAN addresses) and the services of its running runtimes the daemon lists
+.RI ( state\-dir /.dns/services ):
+a storage runtime's WebDAV
+.RB ( _webdav._tcp )
+and SMB
+.RB ( _smb._tcp ),
+an mqtt runtime
+.RB ( _mqtt._tcp )
+and a web runtime
+.RB ( _http._tcp ),
+each as
+.RI \(dq runtime " on " host \(dq,
+and says goodbye to them when it stops. A packet to port 5353 is taken only
+with an IP TTL of 255 from a private or link\-local address, and nothing is
+carried from one interface to another. IPv4 alone. Counted as
+.BR mdns_answers .
+.TP
 .B \-\-local\-root
 A copy of the root zone of its own (RFC 8806): shard 0 transfers it once a day
 from the root's transfer servers (the ICANN ones, then b, c, d, f, g and k),

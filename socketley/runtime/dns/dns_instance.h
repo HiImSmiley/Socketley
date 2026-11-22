@@ -190,6 +190,9 @@ public:
         const auto held = config_lock();
         return m_dns64;
     }
+    // mDNS and DNS-SD (--mdns, RFC 6762/6763): .local answered from the link, the machine's services announced.
+    void set_mdns(bool on) { m_mdns = on; }
+    bool get_mdns() const { return m_mdns; }
     // A copy of the root zone of its own (--local-root, RFC 8806), so the root's servers are not asked.
     void set_local_root(bool on) { m_local_root = on; }
     bool get_local_root() const { return m_local_root; }
@@ -267,6 +270,7 @@ private:
     std::string m_keys_path;
     std::string m_trust_anchor;
     bool m_local_root{false};
+    bool m_mdns{false};
     std::string m_dns64;
     uint16_t    m_doh_port{0};
     bool        m_doh_unix{false};

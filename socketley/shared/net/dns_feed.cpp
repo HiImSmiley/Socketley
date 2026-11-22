@@ -238,6 +238,27 @@ void remove_routes_except(const std::vector<std::string>& entrances)
     });
 }
 
+std::string services_path()
+{
+    return dir() + "/services";
+}
+
+bool write_services(std::string_view text)
+{
+    const std::string path = services_path();
+    struct stat st{};
+    const bool there = ::stat(path.c_str(), &st) == 0;
+    if ((there && read_file(path) == text) || (!there && text.empty()))
+        return true;
+    // Not a change any zone is reached by: the directory's time and the serials stay.
+    return write_atomic(path, std::string(text));
+}
+
+std::string read_services()
+{
+    return read_file(services_path());
+}
+
 bool write_records(std::string_view runtime, std::string_view text)
 {
     std::string safe;

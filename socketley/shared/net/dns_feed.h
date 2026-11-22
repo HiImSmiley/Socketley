@@ -10,6 +10,8 @@
 //                    the addresses it listens on
 //   acme-<token>     one line, "<name> <value>": an ACME DNS-01 answer, written by `socketley acme issue` while a CA
 //                    checks it and removed after; served as the TXT record of _acme-challenge.<name>
+//   services         "<runtime> <_type._tcp> <port>" lines: what a running runtime offers on the LAN, which a dns
+//                    runtime with --mdns announces over DNS-SD (storage's WebDAV and SMB, mqtt, web)
 //   records-<rt>     master-file lines with absolute owners, a runtime's records for the zones they fall in: a mail
 //                    runtime's MX, SPF, DKIM and DMARC; the zone file wins where it names the type at the name
 //
@@ -49,6 +51,11 @@ bool write_routes(std::string_view entrance, std::string_view table);
 void remove_routes_except(const std::vector<std::string>& entrances);
 // The file entrance `name` reads.
 std::string routes_path(std::string_view entrance);
+
+// The services lines, rewritten only when they change; and read back.
+bool write_services(std::string_view text);
+std::string read_services();
+std::string services_path();
 
 // A runtime's records, rewritten only when they change; removed when `text` is empty.
 bool write_records(std::string_view runtime, std::string_view text);

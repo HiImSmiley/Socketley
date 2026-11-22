@@ -1826,6 +1826,7 @@ flags_options() {
     echo "│ --trust-anchor <file>  │ DS/DNSKEY anchors of its own        │"
     echo "│ --local-root           │ The root zone of its own (RFC 8806) │"
     echo "│ --dns64 [prefix]       │ AAAA made of A (64:ff9b::/96)       │"
+    echo "│ --mdns                 │ .local from the link, DNS-SD        │"
     echo "│ --dot <port>           │ DNS over TLS (853), needs --tls     │"
     echo "│ --doq <port>           │ DNS over QUIC (853/udp), needs --tls│"
     echo "│ --doh <port|unix>      │ /dns-query on 127.0.0.1, --domain   │"
