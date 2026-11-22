@@ -518,6 +518,8 @@ function actions(r) {
       ? { icon: 'users', label: 'Agents', full: true, fn: () => tunnelDlg(r) } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'Topics', full: true, fn: () => streamDlg(r, 'topics') } : null,
     r.type === 'stream' && on ? { icon: 'users', label: 'Groups', full: true, fn: () => streamDlg(r, 'groups') } : null,
+    r.type === 'stream' && on ? { icon: 'stream', label: 'ACLs', full: true, fn: () => streamText(r, ['acl', 'list'], 'Access rules of ' + r.name, 'No rule: without --acl a signed-in client reads, writes and makes topics, and only admins administer.') } : null,
+    r.type === 'stream' && on ? { icon: 'stream', label: 'Routes', full: true, fn: () => streamText(r, ['routes'], 'Routes of ' + r.name, 'No --routes rule.') } : null,
     r.type === 'dns' && on && shown && shown.name === n && shown.conf && (shown.conf.recursion || shown.conf.forward)
       ? { icon: 'dns', label: 'Resolver', full: true, fn: () => resolverDlg(r) } : null,
     { icon: 'edit', label: 'Edit', full: true, fn: () => editDlg(r) },
@@ -956,14 +958,67 @@ async function editDlg(r) {
 async function streamDlg(r, what) {
   const body = el('div');
   const L = modal((what === 'topics' ? 'Topics of ' : 'Consumer groups of ') + r.name, [body],
-    [el('span', { style: 'flex:1' }), btn(null, 'Close', () => L.close())], true);
+    [el('span', { style: 'flex:1' }), what === 'topics' ? btn(null, 'New topic…', () => newTopic(), '') : null,
+     btn(null, 'Close', () => L.close())], true);
   const fields = line => { const [name, ...kv] = line.split(' '); const o = { name }; for (const p of kv) { const i = p.indexOf('='); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); else o.state = p; } return o; };
   const ms = v => { const n = +v; if (!(n >= 0)) return 'forever'; const d = n / 86400000; return d >= 1 ? (Math.round(d * 10) / 10) + ' d' : Math.round(n / 3600000) + ' h'; };
   const bytes = v => { let n = +v || 0, u = 0; while (n >= 1024 && u < 4) { n /= 1024; u++; } return (Math.round(n * 10) / 10) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][u]; };
+  const KEEPS = [['1d', '1 day'], ['7d', '7 days'], ['30d', '30 days'], ['1y', '1 year'], ['forever', 'forever']];
+  const keepSel = () => el('select', { class: 'inp' }, ...KEEPS.map(([v, t]) => el('option', { value: v, text: t })));
+  const reopen = () => { L.close(); streamDlg(r, what); };
+  // A topic's page: what `topic show` says, and its partitions grown or its retention changed.
+  const alterTopic = name => {
+    const parts = el('input', { class: 'inp', type: 'number', min: '1', placeholder: 'as they are' }), keep = keepSel();
+    keep.prepend(el('option', { value: '', text: 'as it is', selected: true }));
+    const M = modal('Change ' + name, [el('div', { class: 'form' },
+      el('label', { class: 'fld2' }, el('span', { text: 'Partitions (only more)' }), parts),
+      el('label', { class: 'fld2' }, el('span', { text: 'Keep records' }), keep))],
+      [el('span', { style: 'flex:1' }), btn(null, 'Cancel', () => M.close()), btn(null, 'Change', async () => {
+        const args = ['stream', r.name, 'topic', 'alter', name];
+        if (parts.value) args.push('--partitions', parts.value);
+        if (keep.value) args.push('--config', 'retention.ms=' + ({ '1d': 86400000, '7d': 604800000, '30d': 2592000000, '1y': 31536000000, forever: -1 })[keep.value]);
+        if (await act(args, name + ' changed')) { M.close(); reopen(); }
+      }, 'pri')], true);
+  };
+  // A group's offsets set back or on, shown first as kafka-consumer-groups.sh --reset-offsets shows them.
+  const resetGroup = name => {
+    const topic = el('input', { class: 'inp', placeholder: 'topic' }), to = el('input', { class: 'inp', placeholder: 'earliest, latest, an offset, 2026-11-01, 03:00, -1h' });
+    const out = el('pre', { style: 'font-family:var(--mono);font-size:12px;white-space:pre-wrap;margin:8px 0 0' });
+    const go = async exec => {
+      const args = ['stream', r.name, 'group', 'reset', name, '--topic', topic.value.trim(), '--to', to.value.trim() || 'earliest'];
+      if (exec) args.push('--execute');
+      const x = await run(...args);
+      out.textContent = (x.out || '').trim();
+      if (exec && !x.code) toast(name + ' reset');
+    };
+    const M = modal('Reset ' + name, [el('div', { class: 'form' },
+      el('label', { class: 'fld2' }, el('span', { text: 'Topic' }), topic),
+      el('label', { class: 'fld2' }, el('span', { text: 'To' }), to)), out],
+      [el('span', { style: 'flex:1' }), btn(null, 'Close', () => M.close()), btn(null, 'Dry run', () => go(false), ''),
+       btn(null, 'Reset', () => go(true), 'pri')], true);
+  };
   const detail = async (verb, name) => {
     const x = await run('stream', r.name, ...verb, name);
     const pre = el('pre', { style: 'font-family:var(--mono);font-size:12px;white-space:pre-wrap;margin:0', text: (x.out || '').trim() || 'Nothing to say.' });
-    const D = modal(name, [pre], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => D.close())], true);
+    const more = verb[0] === 'topic' ? btn(null, 'Change…', () => { D.close(); alterTopic(name); }, '')
+                                     : btn(null, 'Reset offsets…', () => { D.close(); resetGroup(name); }, '');
+    const D = modal(name, [pre], [el('span', { style: 'flex:1' }), more, btn(null, 'Close', () => D.close())], true);
+  };
+  // A topic made here: its name, partitions and how long it keeps records.
+  const newTopic = () => {
+    const name = el('input', { class: 'inp', placeholder: 'orders' }), parts = el('input', { class: 'inp', type: 'number', min: '1', value: '1' });
+    const keep = keepSel(), compact = el('input', { type: 'checkbox' });
+    keep.value = '7d';
+    const M = modal('New topic', [el('div', { class: 'form' },
+      el('label', { class: 'fld2' }, el('span', { text: 'Name' }), name),
+      el('label', { class: 'fld2' }, el('span', { text: 'Partitions' }), parts),
+      el('label', { class: 'fld2' }, el('span', { text: 'Keep records' }), keep),
+      el('label', { class: 'fld2' }, el('span', { text: 'Compact (keep the newest record of each key)' }), compact))],
+      [el('span', { style: 'flex:1' }), btn(null, 'Cancel', () => M.close()), btn(null, 'Make', async () => {
+        const args = ['stream', r.name, 'topic', 'create', name.value.trim(), '--partitions', parts.value || '1', '--keep', keep.value];
+        if (compact.checked) args.push('--compact');
+        if (await act(args, name.value.trim() + ' made')) { M.close(); reopen(); }
+      }, 'pri')], true);
   };
   const x = await run('stream', r.name, what);
   const rows = x.code ? [] : (x.out || '').split('\n').filter(Boolean).map(fields);
@@ -984,6 +1039,13 @@ async function streamDlg(r, what) {
     if (!rows.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: '4', text: x.code ? (x.out || 'The groups could not be read').trim() : 'No consumer group has joined or committed yet.' })));
   }
   body.append(T);
+}
+
+// A stream verb's text, read only: its ACL rules or its routes.
+async function streamText(r, verb, title, empty) {
+  const x = await run('stream', r.name, ...verb);
+  const pre = el('pre', { style: 'font-family:var(--mono);font-size:12px;white-space:pre-wrap;margin:0', text: (x.out || '').trim() || empty });
+  const D = modal(title, [pre], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => D.close())], true);
 }
 
 // ─── a resolver ─────────────────────────────────────────────────────────────
