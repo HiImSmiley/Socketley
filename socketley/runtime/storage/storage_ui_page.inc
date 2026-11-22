@@ -155,6 +155,9 @@ select.inp.sm{line-height:30px}
 .hero .stats{display:flex;gap:8px;flex-wrap:wrap}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid var(--line);font-size:12.5px;color:#d5d9e6}
 .chip .i{width:14px;height:14px}
+.facets{display:flex;flex-wrap:wrap;gap:6px;margin:-6px 0 12px}
+.facets .chip{cursor:pointer}
+.facets .chip.on{background:var(--acc,#5b7cfa);border-color:transparent;color:#fff}
 .hero .acts{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
 
 /* sections and cards */
@@ -925,22 +928,40 @@ function setView(v) { view = v; store.set('skl-view', v); crumbs(); render(); }
 $('#sort').onchange = () => { sortBy = $('#sort').value; store.set('skl-sort', sortBy); render(); };
 // The box filters the folder open at once, and from two characters on also asks every library, a moment after the
 // last key.
-let searchT = 0, found = null, foundFor = '';
+let searchT = 0, found = null, foundFor = '', facetType = '', facetAge = '';
+// The search over every library, with the type and age chosen among its facets.
+async function runSearch(q) {
+  try {
+    let u = '/~ui/search?q=' + encodeURIComponent(q);
+    if (facetType) u += '&type=' + encodeURIComponent(facetType);
+    if (facetAge) u += '&modified=' + encodeURIComponent(facetAge);
+    const r = await api('GET', u);
+    if (!r.ok || q !== query) return;
+    found = await r.json(); foundFor = q;
+    render();
+  } catch (e) {}
+}
 $('#q').oninput = () => {
   query = $('#q').value.trim().toLowerCase();
   clearTimeout(searchT);
-  if (query.length < 2) { found = null; render(); return; }
+  if (query.length < 2) { found = null; facetType = facetAge = ''; render(); return; }
   render();
   const q = query;
-  searchT = setTimeout(async () => {
-    try {
-      const r = await api('GET', '/~ui/search?q=' + encodeURIComponent(q));
-      if (!r.ok || q !== query) return;
-      found = await r.json(); foundFor = q;
-      render();
-    } catch (e) {}
-  }, 300);
+  searchT = setTimeout(() => runSearch(q), 300);
 };
+// A row of facet values, each with its count; the one chosen is shown pressed, and a press again lets it go.
+function facetRow(name, values, chosen, choose) {
+  const row = el('div', { class: 'facets' });
+  const labels = { image: 'Images', video: 'Videos', audio: 'Audio', pdf: 'PDF', text: 'Text', archive: 'Archives',
+    document: 'Documents', other: 'Other', day: 'Today', week: 'This week', month: 'This month', year: 'This year',
+    older: 'Older' };
+  for (const [v, n] of Object.entries(values || {})) {
+    const b = el('button', { class: 'chip' + (chosen === v ? ' on' : ''), text: (labels[v] || v) + ' ' + n });
+    b.onclick = () => { choose(chosen === v ? '' : v); runSearch(query); };
+    row.append(b);
+  }
+  return row.childNodes.length ? row : null;
+}
 function searchSection() {
   if (!found || foundFor !== query || !query) return null;
   const here = path.join('/') + (path.length ? '/' : '');
@@ -961,7 +982,12 @@ function searchSection() {
   }
   if (!list.length) B.append(el('tr', {}, el('td', { class: 'mut', text: 'Nothing elsewhere is called like that.' })));
   T.append(B);
-  return el('section', { class: 'sec' }, el('h2', {}, el('span', { class: 'hb' }, ico('search')), el('span', { text: 'In all libraries' }), el('span', { class: 'n', text: String(list.length) + (found.more ? '+' : '') })), T);
+  const sec = el('section', { class: 'sec' }, el('h2', {}, el('span', { class: 'hb' }, ico('search')), el('span', { text: 'In all libraries' }), el('span', { class: 'n', text: String(list.length) + (found.more ? '+' : '') })));
+  const f = found.facets || {};
+  for (const row of [facetRow('type', f.type, facetType, v => { facetType = v; }), facetRow('modified', f.modified, facetAge, v => { facetAge = v; })])
+    if (row) sec.append(row);
+  sec.append(T);
+  return sec;
 }
 $('#menuB').append(ico('menu')); $('#menuB').onclick = () => $('#side').classList.toggle('open');
 // The mark and the name lead home, as the Home entry below them does.

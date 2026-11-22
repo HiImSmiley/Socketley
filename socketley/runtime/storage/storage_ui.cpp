@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <cctype>
+#include <map>
 #include <set>
 #include <chrono>
 #include <cmath>
@@ -1273,6 +1275,37 @@ void storage_run::ui_access_body(const std::shared_ptr<conn>& c)
 // letters, in every library the user lists or the one named: folders first, at most 200, each file only where the user
 // may read it. A library every shard's name index answers for is searched there, each shard its own keys, and merged
 // in key order; any other is listed whole, up to the bound an application lists to, one after the other.
+namespace
+{
+
+// What a file is, for the search's type facet: by its content type, else by its name's extension.
+std::string search_family(std::string_view type, std::string_view key)
+{
+    const std::string_view major = type.substr(0, type.find('/'));
+    if (major == "image" || major == "video" || major == "audio")
+        return std::string(major);
+    if (type == "application/pdf")
+        return "pdf";
+    if (major == "text")
+        return "text";
+    const size_t dot = key.rfind('.');
+    std::string ext(dot == std::string_view::npos ? std::string_view() : key.substr(dot + 1));
+    for (char& ch : ext)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    static const std::pair<std::string_view, std::string_view> by_ext[] = {
+        {"jpg", "image"}, {"jpeg", "image"}, {"png", "image"}, {"gif", "image"}, {"webp", "image"}, {"heic", "image"},
+        {"mp4", "video"}, {"mov", "video"}, {"mkv", "video"}, {"webm", "video"}, {"mp3", "audio"}, {"flac", "audio"},
+        {"wav", "audio"}, {"m4a", "audio"}, {"pdf", "pdf"}, {"txt", "text"}, {"md", "text"}, {"csv", "text"},
+        {"zip", "archive"}, {"tar", "archive"}, {"gz", "archive"}, {"7z", "archive"}, {"doc", "document"},
+        {"docx", "document"}, {"odt", "document"}, {"xls", "document"}, {"xlsx", "document"}, {"pptx", "document"}};
+    for (const auto& [e, f] : by_ext)
+        if (ext == e)
+            return std::string(f);
+    return "other";
+}
+
+}   // namespace
+
 void storage_run::ui_search(const std::shared_ptr<conn>& c)
 {
     s3_request& r = c->req;
@@ -1311,9 +1344,17 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
         std::vector<std::vector<name_hits>> answers;
         bool        unanswered{false};
         size_t      waiting{0};
+        // Facets over the files found and checked: each counted where the other one's filter lets it, so a type
+        // chosen still shows the other types (and ages) to choose.
+        std::string type_filter, age_filter;
+        std::map<std::string, size_t> types, ages;
+        int64_t     now_ms{0};
     };
     auto h = std::make_shared<hunt>();
     h->q = q;
+    h->type_filter = std::string(r.get_query("type"));
+    h->age_filter = std::string(r.get_query("modified"));
+    h->now_ms = socketley::wall::now_ms();
     const std::string only(r.get_query("bucket"));
     for (const bucket_info& b : m_store.buckets())
         if ((only.empty() || b.name == only) && lists_bucket(c, b))
@@ -1321,6 +1362,9 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
     constexpr size_t limit = 200;
     const auto add_folder = [](hunt& h, const std::string& bucket, std::string_view path)
     {
+        // A folder has no type nor age, so a facet chosen leaves the folders out.
+        if (!h.type_filter.empty() || !h.age_filter.empty())
+            return;
         if (!h.seen.insert(bucket + "/" + std::string(path)).second)
             return;
         h.folders += h.folders.empty() ? "{\"bucket\":" : ",{\"bucket\":";
@@ -1332,6 +1376,18 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
     };
     const auto add_file = [](hunt& h, const std::string& bucket, const std::string& key, const object_meta& m)
     {
+        const std::string type = search_family(m.content_type.str(), key);
+        const int64_t age = h.now_ms - static_cast<int64_t>(m.mtime_ms);
+        const char* when = age < 86400000LL ? "day" : age < 7 * 86400000LL ? "week" : age < 31 * 86400000LL ? "month"
+                         : age < 366 * 86400000LL ? "year" : "older";
+        const bool type_ok = h.type_filter.empty() || h.type_filter == type;
+        const bool age_ok = h.age_filter.empty() || h.age_filter == when;
+        if (age_ok)
+            ++h.types[type];
+        if (type_ok)
+            ++h.ages[when];
+        if (!type_ok || !age_ok)
+            return;
         h.files += h.files.empty() ? "{\"bucket\":" : ",{\"bucket\":";
         socketley::json::quote_into(h.files, bucket);
         h.files += ",\"key\":";
@@ -1406,7 +1462,25 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
             std::string o = "{\"results\":[" + h->folders;
             if (!h->folders.empty() && !h->files.empty())
                 o += ",";
-            o += h->files + "],\"more\":";
+            o += h->files + "],\"facets\":{\"type\":{";
+            bool first = true;
+            for (const auto& [k, n] : h->types)
+            {
+                o += first ? "" : ",";
+                first = false;
+                socketley::json::quote_into(o, k);
+                o += ":" + std::to_string(n);
+            }
+            o += "},\"modified\":{";
+            first = true;
+            for (const auto& [k, n] : h->ages)
+            {
+                o += first ? "" : ",";
+                first = false;
+                socketley::json::quote_into(o, k);
+                o += ":" + std::to_string(n);
+            }
+            o += "}},\"more\":";
             o += h->more || h->found >= limit ? "true}" : "false}";
             app_reply(cc, 200, std::move(o), "application/json");
             return;

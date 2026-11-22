@@ -210,6 +210,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   clone that shares the source's blocks, and a part copied whole keeps the source's
   digests, so the copy reads no byte back.
 
+- **Facets in the web interface's search**: the files found are counted by type (images, videos, audio, PDF, text,
+  archives, documents) and by age (today, this week, month, year, older), each over what the user may read; a
+  chip filters by it (`/~ui/search?q=..&type=..&modified=..`).
 - **A name index per storage library and shard** (`<dir>/.search/<bucket>/<shard>/`): the web
   interface's search asks every shard at once and each answers from its own keys' names, by
   trigrams, where it listed every library whole. The shard that owns a key writes it as it
