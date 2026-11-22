@@ -26,6 +26,8 @@
 #include "storage_instance.h"
 #include "storage_run.h"
 #include "smb/smb_listener.h"
+#include "../idp/idp_kerberos.h"
+#include "../../shared/util/wall_clock.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/util/hex.h"
@@ -2980,6 +2982,99 @@ void storage_backing::check_ntlm(const fs::who& w, const ntlm::authenticate& a, 
     });
 }
 
+bool storage_backing::kerberos_ready()
+{
+    const std::string idp(m_run.m_owner.get_idp());
+    if (idp.empty())
+        return false;
+    const int64_t now = socketley::wall::now_ms();
+    if (m_krb && now - m_krb_checked_ms < 60000)
+        return true;
+    m_krb_checked_ms = now;
+    struct stat sb{};
+    const std::string path = socketley::idp::idp_keytab_path(idp);
+    if (::stat(path.c_str(), &sb) != 0)
+    {
+        m_krb.reset();
+        return false;
+    }
+    const int64_t mtime = static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000000000 + sb.st_mtim.tv_nsec;
+    if (m_krb && mtime == m_krb_mtime)
+        return true;
+    std::vector<krb5::keytab_entry> keys;
+    if (!socketley::idp::read_idp_keytab(idp, keys))
+    {
+        m_krb.reset();
+        return false;
+    }
+    m_krb_mtime = mtime;
+    if (m_krb)
+        m_krb->set_keys(std::move(keys));
+    else
+        m_krb = std::make_unique<krb5::acceptor>(std::move(keys), [](int64_t& s, int32_t& us)
+        {
+            const int64_t ms = socketley::wall::now_ms();
+            s = ms / 1000;
+            us = static_cast<int32_t>((ms % 1000) * 1000);
+        });
+    return true;
+}
+
+void storage_backing::accept_kerberos(const fs::who& w, std::string token, std::function<void(fs::kerberos_check)> cb)
+{
+    (void)w;
+    fs::kerberos_check out;
+    if (!kerberos_ready())
+    {
+        cb(std::move(out));
+        return;
+    }
+    krb5::accepted a;
+    std::string why;
+    if (!m_krb->accept(token, a, out.error_token, why) || a.client.names.size() != 1)
+    {
+        LOG_INFO(("storage: a Kerberos sign-in refused: " + (why.empty() ? std::string("a principal of several names") : why)).c_str());
+        cb(std::move(out));
+        return;
+    }
+    // The account behind the principal, asked of the idp, which says whether it may still sign in.
+    const std::string user = a.client.names.front();
+    const std::string principal = user + "@" + a.crealm;
+    std::string payload(socketley::idp::command_marker);
+    payload += "kerberos\n" + user;
+    m_run.m_transport.ask(std::string(m_run.m_owner.get_idp()), std::move(payload),
+                          [a, principal, cb = std::move(cb)](bool ok, std::string_view reply) mutable
+    {
+        fs::kerberos_check c;
+        // ok <account id> TAB <ms> TAB <username>
+        if (ok && reply.starts_with("ok "))
+        {
+            std::vector<std::string_view> f;
+            for (std::string_view rest = reply.substr(3);;)
+            {
+                const size_t tab = rest.find('\t');
+                f.push_back(rest.substr(0, tab));
+                if (tab == std::string_view::npos)
+                    break;
+                rest = rest.substr(tab + 1);
+            }
+            int64_t ms = 0;
+            if (f.size() == 3 && !f[0].empty() && !f[2].empty() &&
+                std::from_chars(f[1].data(), f[1].data() + f[1].size(), ms).ec == std::errc{})
+            {
+                c.ok = true;
+                c.account = std::string(f[0]);
+                c.issued_ms = ms;
+                c.username = std::string(f[2]);
+                c.principal = principal;
+                c.key = a.session.bytes;
+                c.answer = a.ap_rep;
+            }
+        }
+        cb(std::move(c));
+    });
+}
+
 bool storage_backing::still_signed_in(const fs::who& w)
 {
     if (w.account.empty())
@@ -4776,6 +4871,8 @@ std::string storage_run::drive_stats()
         line("share_smb_login_ok_guest", c->logins_guest_ok);
         line("share_smb_login_fail_ntlm", c->logins_ntlm_fail);
         line("share_smb_login_fail_guest", c->logins_guest_fail);
+        line("share_smb_login_ok_kerberos", c->logins_kerberos_ok);
+        line("share_smb_login_fail_kerberos", c->logins_kerberos_fail);
         line("share_breaks_open", c->breaks);
     }
     line("share_commits_ok", m_c.drive_commits_ok);

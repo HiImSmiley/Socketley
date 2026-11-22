@@ -2282,6 +2282,21 @@ int parse_idp_flags(idp_instance* ip, const parsed_args& pa, size_t& i, std::str
             ++i;
             return 0;
         }
+        // A Kerberos KDC of the realm of the first --domain, over UDP and TCP on this port.
+        case fnv1a("--kerberos"):
+        {
+            uint32_t p = 0;
+            const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), p);
+            if (v.empty() || ec != std::errc{} || end != v.data() + v.size() || p < 1 || p > 65535)
+            {
+                flag_out() << "--kerberos requires a port from 1 to 65535, such as 88\n";
+                return 1;
+            }
+            ip->set_kerberos_port(static_cast<uint16_t>(p));
+            ++i;
+            return 0;
+        }
         default:
             return -1;
     }

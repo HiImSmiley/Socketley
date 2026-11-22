@@ -226,6 +226,8 @@ void apply_idp_config(idp_instance& ip, const runtime_config& cfg, bool by_prese
         ip.set_search_builtin(cfg.idp_search_builtin);
     if (asked("search_runtime", !cfg.idp_search_runtime.empty()))
         ip.set_search_runtime(cfg.idp_search_runtime);
+    if (asked("kerberos", cfg.idp_kerberos != 0))
+        ip.set_kerberos_port(cfg.idp_kerberos);
 }
 
 void apply_tunnel_config(tunnel_instance& tn, const runtime_config& cfg, bool by_presence)

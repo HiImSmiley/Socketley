@@ -18,6 +18,7 @@
 #include "idp_accounts.h"
 #include "idp_people.h"
 #include "idp_feed.h"
+#include "idp_kerberos.h"
 #include "idp_logic.h"
 #include "idp_ssh_certs.h"
 #include "idp_shard.h"
@@ -332,6 +333,8 @@ private:
     event_loop& m_loop;
     file_io m_io;
     socketley::http::conn_server m_http;
+    // --kerberos: the realm's KDC, on the writing shard.
+    std::unique_ptr<kdc_service> m_kdc;
     // A thread a core the process may run on, up to four, as each sign-in's scrypt is one core's milliseconds.
     hash_pool m_hash;
     // Password checks waiting for a hashing thread, which takes up to four at once.

@@ -1317,7 +1317,7 @@ void connection::do_smb1_negotiate(bool any, reply r)
     a.security_mode = security_signing_enabled | security_signing_required;
     a.capabilities  = cap_large_mtu;
     a.system_time   = m_now();
-    a.security_blob = spnego::server_init({spnego::oid_ntlmssp});
+    a.security_blob = offered_mechs();
     header h;
     h.command = static_cast<uint16_t>(cmd::negotiate);
     h.flags   = flag_response;
@@ -1357,7 +1357,7 @@ void connection::do_negotiate(std::string_view msg, reply r)
     a.server_guid   = m_cfg.guid;
     a.capabilities  = cap_large_mtu | (d >= dialect_210 ? cap_leasing : 0);
     a.system_time   = m_now();
-    a.security_blob = spnego::server_init({spnego::oid_ntlmssp});
+    a.security_blob = offered_mechs();
     if (d >= dialect_300 && m_cfg.encrypt && (d == dialect_311 || (q.capabilities & cap_encryption)))
         a.capabilities |= d == dialect_311 ? 0 : cap_encryption;
     if (d == dialect_311)
@@ -1404,6 +1404,14 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     {
         return wrapped ? spnego::server_resp(st, mech, token, mic) : std::string(token);
     };
+    // Kerberos: an init whose token is an AP-REQ of one of the Kerberos mechanisms (the client's first choice).
+    if (wrapped && tok.init && !tok.mechs.empty() &&
+        (tok.mechs.front() == spnego::oid_krb5 || tok.mechs.front() == spnego::oid_ms_krb5) &&
+        !tok.mech_token.empty() && static_cast<uint8_t>(tok.mech_token[0]) == 0x60 && m_store.kerberos_ready())
+    {
+        kerberos_setup(w, h, msg, std::move(tok.mech_token), tok.mechs.front(), std::move(r));
+        return;
+    }
     uint32_t flags = 0;
     if (ntlm::parse_negotiate(ntlm_msg, flags))
     {
@@ -1533,13 +1541,85 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     });
 }
 
+std::string connection::offered_mechs()
+{
+    if (m_store.kerberos_ready())
+        return spnego::server_init({spnego::oid_ms_krb5, spnego::oid_krb5, spnego::oid_ntlmssp});
+    return spnego::server_init({spnego::oid_ntlmssp});
+}
+
+void connection::kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg,
+                                std::string token, std::string mech, reply r)
+{
+    (void)h;
+    size_t signing_in = 0;
+    for (const auto& [id, se] : m_sessions)
+        if (!se.valid)
+            ++signing_in;
+    if (m_sessions.size() - signing_in >= max_sessions || token.size() > 64 * 1024)
+    {
+        r(status::insufficient_resources, {});
+        return;
+    }
+    // One message: the session is made with its first request, and answered done or refused.
+    session s;
+    s.began_ms = m_now() / 10000;
+    {
+        const std::string rnd = random_bytes(8);
+        uint64_t v = 0;
+        for (const char ch : rnd)
+            v = v << 8 | static_cast<uint8_t>(ch);
+        s.id = static_cast<uint64_t>(m_cfg.shard) << 56 | (v & 0x00FFFFFFFFFF0000ull) | (m_next_session++ & 0xFFFF);
+        if (s.id == ~uint64_t{0} || s.id == 0)
+            s.id = static_cast<uint64_t>(m_cfg.shard) << 56 | 1;
+    }
+    s.preauth = m_preauth;
+    if (m_dialect == dialect_311)
+        s.preauth = preauth_next(s.preauth, msg);
+    s.who.address  = m_peer;
+    s.who.protocol = "smb";
+    s.kerberos = true;
+    const uint64_t sid = s.id;
+    m_sessions.emplace(sid, std::move(s));
+    w->made_session = sid;
+    auto alive = m_alive;
+    m_store.accept_kerberos(m_sessions.at(sid).who, std::move(token),
+                            [this, alive, sid, mech = std::move(mech), r = std::move(r)](fs::kerberos_check c) mutable
+    {
+        if (!*alive)
+            return;
+        const auto it = m_sessions.find(sid);
+        if (it == m_sessions.end() || it->second.valid)
+        {
+            r(status::logon_failure, {});
+            return;
+        }
+        session& s = it->second;
+        if (c.ok)
+        {
+            s.who.user      = c.username;
+            s.who.account   = c.account;
+            s.who.issued_ms = c.issued_ms;
+            s.who.principal = c.principal;
+            s.answer_token  = std::move(c.answer);
+            s.answer_mech   = mech;
+        }
+        m_store.signed_in(s.who, c.ok);
+        if (m_cfg.counters && c.ok)
+            ++m_cfg.counters->logins_kerberos_ok;
+        else if (m_cfg.counters)
+            ++m_cfg.counters->logins_kerberos_fail;
+        signed_in(sid, c.ok, std::move(c.key), 0, false, true, std::move(r));
+    });
+}
+
 void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm_flags, bool client_mic, bool wrapped,
                            reply r)
 {
     const auto it = m_sessions.find(sid);
     if (!ok || it == m_sessions.end())
     {
-        if (m_cfg.counters)
+        if (m_cfg.counters && !(it != m_sessions.end() && it->second.kerberos))
             ++(it != m_sessions.end() && it->second.guest ? m_cfg.counters->logins_guest_fail
                                                           : m_cfg.counters->logins_ntlm_fail);
         if (it != m_sessions.end())
@@ -1585,13 +1665,15 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
         r(status::access_denied, {});
         return;
     }
-    if (m_cfg.counters)
+    if (m_cfg.counters && !s.kerberos)
         ++(s.guest ? m_cfg.counters->logins_guest_ok : m_cfg.counters->logins_ntlm_ok);
     std::string mic;
     if (wrapped && !s.guest && !s.mech_types.empty() && (s.mic_due || client_mic))
         mic = ntlm::sign(s.key, ntlm_flags, true, 0, s.mech_types);
-    const std::string token = wrapped ? spnego::server_resp(spnego::neg_state::accept_completed, {}, {}, mic)
-                                      : std::string();
+    const std::string token = !s.answer_token.empty()
+                                  ? spnego::server_resp(spnego::neg_state::accept_completed, s.answer_mech, s.answer_token)
+                              : wrapped ? spnego::server_resp(spnego::neg_state::accept_completed, {}, {}, mic)
+                                        : std::string();
     r(status::success, build_session_setup(session_flags, token));
 }
 

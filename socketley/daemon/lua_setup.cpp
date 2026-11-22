@@ -189,6 +189,7 @@ constexpr config_key config_keys[] = {
     { "cookie_domain",      "--cookie-domain",      key_kind::text    },
     { "resources",          "--resources",          key_kind::text    },
     { "ssh_ca",             "--ssh-ca",             key_kind::integer },
+    { "kerberos",           "--kerberos",           key_kind::integer },
     // ── tunnel ──────────────────────────────────────────────────────────────
     { "to",                 "--to",                 key_kind::text    },
     { "join",               "--join",               key_kind::text    },

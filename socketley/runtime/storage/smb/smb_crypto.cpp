@@ -116,14 +116,21 @@ session_keys derive_keys(uint16_t dialect, std::string_view session_key, std::st
     }
     const bool big = cipher == cipher_aes256_ccm || cipher == cipher_aes256_gcm;
     const size_t cipher_bytes = big ? 32 : 16;
+    // MS-SMB2 3.3.5.5.3: Session.SessionKey is the first 16 bytes of what the sign-in gave, which signing and the
+    // application key come from; the AES-256 ciphers' keys come from the whole of it (Session.FullSessionKey), which
+    // only Kerberos makes longer than 16 bytes.
+    std::string sk(session_key.substr(0, 16));
+    sk.resize(16, '\0');
     if (dialect == dialect_311)
     {
-        k.signing     = crypto::kbkdf_sha256(session_key, "SMBSigningKey\0"sv, preauth, 16);
-        k.encrypt     = crypto::kbkdf_sha256(session_key, "SMBS2CCipherKey\0"sv, preauth, cipher_bytes);
-        k.decrypt     = crypto::kbkdf_sha256(session_key, "SMBC2SCipherKey\0"sv, preauth, cipher_bytes);
-        k.application = crypto::kbkdf_sha256(session_key, "SMBAppKey\0"sv, preauth, 16);
+        const std::string_view cipher_key = big ? session_key : std::string_view(sk);
+        k.signing     = crypto::kbkdf_sha256(sk, "SMBSigningKey\0"sv, preauth, 16);
+        k.encrypt     = crypto::kbkdf_sha256(cipher_key, "SMBS2CCipherKey\0"sv, preauth, cipher_bytes);
+        k.decrypt     = crypto::kbkdf_sha256(cipher_key, "SMBC2SCipherKey\0"sv, preauth, cipher_bytes);
+        k.application = crypto::kbkdf_sha256(sk, "SMBAppKey\0"sv, preauth, 16);
         return k;
     }
+    session_key = sk;
     k.signing     = crypto::kbkdf_sha256(session_key, "SMB2AESCMAC\0"sv, "SmbSign\0"sv, 16);
     k.encrypt     = crypto::kbkdf_sha256(session_key, "SMB2AESCCM\0"sv, "ServerOut\0"sv, 16);
     k.decrypt     = crypto::kbkdf_sha256(session_key, "SMB2AESCCM\0"sv, "ServerIn \0"sv, 16);

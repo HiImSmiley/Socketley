@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "../../shared/crypto/krb5_acceptor.h"
 #include "../../shared/storage/fs_backing.h"
 
 namespace socketley::storage
@@ -29,6 +30,8 @@ public:
     void check_ntlm(const fs::who& w, const ntlm::authenticate& a, std::string challenge,
                     std::function<void(fs::ntlm_check)> cb) override;
     bool still_signed_in(const fs::who& w) override;
+    bool kerberos_ready() override;
+    void accept_kerberos(const fs::who& w, std::string token, std::function<void(fs::kerberos_check)> cb) override;
     bool congested() const override;
     size_t request_budget() const override;
     void when_uncongested(std::function<void()> fn) override;
@@ -102,6 +105,10 @@ private:
 
     storage_run& m_run;
     std::unordered_set<std::string> m_short_said;
+    // Kerberos: the acceptor over the keytab of the --idp runtime, read when it changed and looked at once a minute.
+    std::unique_ptr<krb5::acceptor> m_krb;
+    int64_t m_krb_checked_ms{0};
+    int64_t m_krb_mtime{-1};
 };
 
 }   // namespace socketley::storage

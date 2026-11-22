@@ -262,6 +262,7 @@ struct runtime_config
     // --search-builtin (the people directory in the process) and --search <runtime>.
     bool idp_search_builtin = false;
     std::string idp_search_runtime;
+    uint16_t idp_kerberos = 0;
 
     // Tunnel
     uint8_t tunnel_mode = 0;

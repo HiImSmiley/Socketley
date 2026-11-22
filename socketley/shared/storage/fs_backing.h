@@ -22,6 +22,18 @@ namespace socketley::fs
 
 // What an NTLMv2 sign-in's check found: the session key both ends share, and for one an idp's drive password held,
 // the account, the device's sid and when it was given.
+// A Kerberos sign-in (an AP-REQ in SPNEGO) as the backing took it: who, the session's key (the whole GSS key), the
+// mutual-authentication answer to send back, or the error token to tell the client.
+struct kerberos_check
+{
+    bool        ok{false};
+    std::string key;
+    std::string answer;
+    std::string error_token;
+    std::string account, username, principal;
+    int64_t     issued_ms{0};
+};
+
 struct ntlm_check
 {
     bool        ok{false};
@@ -247,6 +259,13 @@ public:
         std::string key;
         bool write{false}, remove{false}, create{false}, directory{false};
     };
+    // Kerberos: whether this backing accepts tickets (a keytab of its idp), and an AP-REQ token taken.
+    virtual bool kerberos_ready() { return false; }
+    virtual void accept_kerberos(const who& w, std::string token, std::function<void(kerberos_check)> cb)
+    {
+        (void)w, (void)token;
+        cb({});
+    }
     virtual bool hooks_sessions() const { return false; }
     virtual void admit_session(const who& w, std::function<void(bool)> cb) { (void)w, cb(true); }
     virtual bool hooks_files() const { return false; }

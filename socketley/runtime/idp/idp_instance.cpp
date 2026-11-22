@@ -130,6 +130,11 @@ void idp_instance::listen_addresses(std::vector<std::string>& out) const
 {
     if (get_port())
         out.push_back("tcp:" + std::to_string(get_port()));
+    if (m_kerberos_port)
+    {
+        out.push_back("tcp:" + std::to_string(m_kerberos_port));
+        out.push_back("udp:" + std::to_string(m_kerberos_port));
+    }
 }
 
 uint16_t idp_instance::effective_port() const

@@ -61,6 +61,9 @@ public:
     bool get_search_builtin() const { return m_search_builtin; }
     void set_search_runtime(std::string_view rt) { m_search_runtime = std::string(rt); }
     std::string_view get_search_runtime() const { return m_search_runtime; }
+    // The port its Kerberos KDC answers on (--kerberos), UDP and TCP, 0 for none.
+    void set_kerberos_port(uint16_t p) { m_kerberos_port = p; }
+    uint16_t get_kerberos_port() const { return m_kerberos_port; }
 
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
@@ -85,6 +88,7 @@ private:
     uint32_t m_ssh_ca_hours{0};
     bool m_search_builtin{false};
     std::string m_search_runtime;
+    uint16_t m_kerberos_port{0};
 
     std::unique_ptr<socketley::idp::idp_run> m_run;
     // Runs stopped but still owed completions by the ring.

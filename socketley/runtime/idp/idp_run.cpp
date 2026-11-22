@@ -215,6 +215,8 @@ struct drive_key
 {
     std::string label, id, nt_hash;
     int64_t     created{0}, used{0};
+    // Its Kerberos keys (idp_kerberos.h drive_kerberos_keys), empty for one made without a realm.
+    std::string krb;
 };
 
 // An account's drive passwords, a line each: label, device id, NT hash (hex) and when it was made and last used.
@@ -243,6 +245,8 @@ std::vector<drive_key> drive_keys_of(const account& a)
         std::from_chars(f[3].data(), f[3].data() + f[3].size(), k.created);
         if (f.size() > 4)
             std::from_chars(f[4].data(), f[4].data() + f[4].size(), k.used);
+        if (f.size() > 5)
+            k.krb = std::string(f[5]);
         out.push_back(std::move(k));
     }
     return out;
@@ -253,7 +257,7 @@ std::string drive_keys_field(const std::vector<drive_key>& keys)
     std::string out;
     for (const drive_key& k : keys)
         out += k.label + "\t" + k.id + "\t" + k.nt_hash + "\t" + std::to_string(k.created) + "\t" +
-               std::to_string(k.used) + "\n";
+               std::to_string(k.used) + (k.krb.empty() ? std::string() : "\t" + k.krb) + "\n";
     return out;
 }
 
@@ -454,6 +458,15 @@ bool idp_run::start(std::string& why)
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_shards > 1, false, why))
         return false;
     m_http.start_accepting();
+    if (const uint16_t kp = m_owner.get_kerberos_port(); kp && !m_reader)
+    {
+        m_kdc = std::make_unique<kdc_service>(m_loop, this, m_owner, m_accounts);
+        if (!m_kdc->start(m_owner.get_name(), m_owner.get_domains(), m_owner.get_bind_address(), kp, why))
+        {
+            why = "--kerberos " + std::to_string(kp) + ": " + why;
+            return false;
+        }
+    }
     LOG_INFO(("idp " + std::string(m_owner.get_name()) + ": issuer " + m_issuer + ", " +
               std::to_string(m_accounts.size()) + " account(s), " + std::to_string(m_clients.size()) + " client(s)").c_str());
     return true;
@@ -469,6 +482,8 @@ void idp_run::stop()
         mgr->requests().drop_origin(this);
     m_crossed.clear();
     m_http.stop();
+    if (m_kdc)
+        m_kdc->stop();
     // The hashing thread ends before the descriptor it wakes the loop through is closed.
     m_hash.retire(m_loop);
     m_standing_pool.retire(m_loop);
@@ -496,6 +511,8 @@ void idp_run::on_loop_turn()
     }
     if (!m_sessions.empty())
         sweep_sessions(wall::now_sec_coarse());
+    if (m_kdc)
+        m_kdc->on_loop_turn();
 }
 
 void idp_run::note_session(const std::string& id, const std::string& sid, int64_t exp_s, bool on)
@@ -606,6 +623,8 @@ void idp_run::on_cqe(struct io_uring_cqe* cqe)
         tick();
         return;
     }
+    if (m_kdc && m_kdc->on_cqe(req, cqe))
+        return;
     m_http.on_cqe(req, cqe);
 }
 
@@ -4329,6 +4348,19 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
                                    hex_encode(key) + "\t" + std::string(who->username()));
         return;
     }
+    // kerberos <user>: a storage that accepted a ticket of this realm asking for the account behind its principal:
+    // ok <account id> TAB <ms> TAB <username>, none for an account that is not there or may not sign in.
+    if (action == "kerberos")
+    {
+        const account* who = m_accounts.by_name(user);
+        if (!who || who->disabled() || who->field("reset") == "1")
+        {
+            answer_command(ticket, "none");
+            return;
+        }
+        answer_command(ticket, "ok " + who->id + "\t" + std::to_string(wall::now_ms()) + "\t" + std::string(who->username()));
+        return;
+    }
     if (action == "verify")
     {
         const account* who = named(user);
@@ -4569,6 +4601,8 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
         k.label   = label;
         k.id      = hex_encode(id_raw);
         k.nt_hash = hex_encode(ntlm::nt_hash(pw));
+        // Its Kerberos keys too, while the password is known: the realm of the idp's first domain.
+        k.krb = drive_kerberos_keys(pw, realm_of(m_owner.get_domains()), who->username());
         k.created = wall::now_sec();
         keys.push_back(std::move(k));
         apply({{"drive_keys", drive_keys_field(keys)}}, pw);

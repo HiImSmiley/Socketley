@@ -53,6 +53,7 @@ struct smb_counters
     std::map<uint32_t, uint64_t> errors;
     uint64_t bytes_read{0}, bytes_written{0};
     uint64_t logins_ntlm_ok{0}, logins_ntlm_fail{0}, logins_guest_ok{0}, logins_guest_fail{0};
+    uint64_t logins_kerberos_ok{0}, logins_kerberos_fail{0};
     uint64_t breaks{0};
 };
 
@@ -155,6 +156,8 @@ public:
     // Ended at once, as a revocation ends it.
     void disconnect() { end(); }
     void count_answer(uint16_t command, uint32_t status);
+    // The mechanisms NEGOTIATE's SPNEGO token offers: Kerberos first where the backing takes tickets, then NTLM.
+    std::string offered_mechs();
     // Whether a request it took is still to be answered: one being worked on, one waiting (a lock, CHANGE_NOTIFY),
     // one not yet taken up.
     // Whether the streams this connection holds may grow by `more` bytes.
@@ -181,6 +184,9 @@ private:
         std::string preauth;
         std::string server_challenge;
         std::string ntlm_negotiate, ntlm_challenge;
+        // A Kerberos sign-in's answer (the AP-REP) and the mechanism it was made under, sent with the success.
+        std::string answer_token, answer_mech;
+        bool        kerberos{false};
         // The mechanisms the client's SPNEGO init offered, as sent, and whether a mechListMIC must close the sign-in:
         // NTLM was not its first choice (RFC 4178 5), as Windows, offering Kerberos first, checks.
         std::string mech_types;
@@ -383,6 +389,8 @@ private:
     void do_smb1_negotiate(bool any, reply r);
     void do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
     // The sign-in of session `sid` ended, held or not, and answered.
+    void kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, std::string token,
+                        std::string mech, reply r);
     void signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm_flags, bool client_mic, bool wrapped, reply r);
     void do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, std::string_view msg, reply r);
     void do_create(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, std::string_view msg,

@@ -19026,6 +19026,32 @@ See
 and
 .BR idp\-ssh .
 .TP
+.BI "\-\-kerberos " port
+Runs a Kerberos KDC (RFC 4120) over UDP and TCP on
+.IR port ,
+usually 88, for the realm named by the first
+.B \-\-domain
+in capitals. Users sign in with their drive passwords: when a drive password is
+made, its keys of every AES type are made with it (aes256- and
+aes128-cts-hmac-sha1-96, aes256-cts-hmac-sha384-192, aes128-cts-hmac-sha256-128);
+RC4 and DES are never had, and a drive password made before
+.B \-\-kerberos
+was given has none. Pre-authentication is required. The keys of
+.BR krbtgt ,
+and of
+.BR cifs ,
+.B host
+and
+.B nfs
+of every domain, are made at the first start and kept in
+.I <state>/idp/<name>.krb5
+(0600); a storage runtime of the same daemon accepts tickets with the keytab
+.IR <state>/idp/<name>.keytab ,
+which
+.B klist \-k
+reads. Tickets last ten hours. A disabled account gets no ticket, and a ticket
+it already has gets no more service tickets.
+.TP
 .BI "\-\-issuer " url
 The https address the provider is reached at, which every token names. Default:
 .BI https:// name
