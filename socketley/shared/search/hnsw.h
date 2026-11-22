@@ -37,6 +37,7 @@ public:
     size_t dim() const { return m_dim; }
     vec_metric metric() const { return m_metric; }
     uint32_t id_at(size_t node) const { return m_ids[node]; }
+    const std::vector<uint32_t>& ids() const { return m_ids; }
     // The node of `id`, or size() where it has none.
     size_t node_of(uint32_t id) const
     {

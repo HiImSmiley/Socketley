@@ -73,6 +73,24 @@ inline bool run_byte(unsigned char c)
     return c >= 0x80 || (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');
 }
 
+class doc_template;
+// An embedder as segments see it: its name and dimensions (0: as its first vector has them).  One that computes vectors
+// tags each it made with embed_tag() of its fingerprint and the document's text; a vector whose document now renders
+// to other text is passed over, so it is made again.
+struct embedder_role
+{
+    std::string name;
+    uint32_t dims{0};
+    std::string fingerprint;
+    std::shared_ptr<const doc_template> tmpl;
+    size_t max_bytes{0};
+    std::vector<std::string> searchable;
+    bool operator==(const embedder_role& o) const
+    {
+        return name == o.name && dims == o.dims && fingerprint == o.fingerprint && searchable == o.searchable;
+    }
+};
+
 // What an index's owner has its fields used for: cut into words, kept as facet values, given trigram postings for
 // substring searches, given run postings for exact ones.  An unset list is every field for words and facets; grams and
 // runs are for the fields named alone.
@@ -86,8 +104,8 @@ struct field_roles
     // words where one is named.
     bool decompound{false};
     std::string decompound_dict;
-    // The embedders whose vectors documents carry in `_vectors`, by name with their dimensions.
-    std::vector<std::pair<std::string, uint32_t>> embedders;
+    // The embedders whose vectors documents carry in `_vectors`.
+    std::vector<embedder_role> embedders;
     // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
     bool positions{true};
     // A document whose stored form would pass this many bytes is indexed whole but stored as {"_cut":true}; 0 for no

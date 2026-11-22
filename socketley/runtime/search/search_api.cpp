@@ -1210,8 +1210,8 @@ search_run::response search_run::route(request& r)
             return fail(api_fail("invalid_similar_embedder", "Missing field `embedder`"));
         {
             bool known = false;
-            for (const auto& [name, d] : ix->current()->settings->roles.embedders)
-                known = known || name == emb->s;
+            for (const embedder_role& e : ix->current()->settings->roles.embedders)
+                known = known || e.name == emb->s;
             if (!known)
                 return fail(api_fail("invalid_similar_embedder", "Cannot find embedder with name `" + emb->s + "`."));
         }
@@ -1973,9 +1973,9 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
     if (!req.embedder.empty())
     {
         uint32_t dims = 0;
-        for (const auto& [name, d] : s.roles.embedders)
-            if (name == req.embedder)
-                dims = d;
+        for (const embedder_role& e : s.roles.embedders)
+            if (e.name == req.embedder)
+                dims = e.dims;
         if (!dims)
         {
             err = api_fail("invalid_search_embedder", "Cannot find embedder with name `" + req.embedder + "`.");

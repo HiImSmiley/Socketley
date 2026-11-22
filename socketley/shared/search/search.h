@@ -94,6 +94,8 @@ struct search_result
     bool lower_bound{false};
     // Of the hits, those the vectors found (a hybrid or semantic search).
     std::optional<size_t> semantic_hits;
+    // A vector was asked for but the query had none in time: the hits are by words alone.
+    bool words_only{false};
     bitmap candidates;
 };
 

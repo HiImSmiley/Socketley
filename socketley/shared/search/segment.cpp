@@ -1,4 +1,6 @@
 #include "segment.h"
+
+#include "embedder.h"
 #include "stem.h"
 #include "decompound.h"
 
@@ -889,16 +891,27 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
     // Each embedder's vectors from the documents' `_vectors`: an array of numbers, or {"embeddings": ...} holding one
     // or several, as Meilisearch takes them.
     if (roles)
-        for (const auto& [name, dims] : roles->embedders)
+        for (const embedder_role& e : roles->embedders)
         {
-            auto g = std::make_shared<hnsw>(dims, vec_metric::cosine);
+            std::shared_ptr<hnsw> g;
             std::vector<float> v;
             for (const staged_doc& d : docs)
             {
                 const jvalue* all = value_at(d.doc, "_vectors");
-                const jvalue* mine = all ? value_at(*all, name) : nullptr;
+                const jvalue* mine = nullptr;
+                if (all && all->k == jvalue::kind::object)
+                    for (const auto& [k, x] : all->members)
+                        if (k == e.name)
+                            mine = &x;
                 if (mine && mine->k == jvalue::kind::object)
+                {
+                    // A vector the embedder made for text the document no longer renders to is passed over.
+                    const jvalue* tag = value_at(*mine, "x-socketley-tag");
+                    if (tag && tag->k == jvalue::kind::string && e.tmpl &&
+                        tag->s != embed_tag(e.fingerprint, e.tmpl->render(d.doc, e.searchable, e.max_bytes)))
+                        continue;
                     mine = value_at(*mine, "embeddings");
+                }
                 if (!mine || mine->k != jvalue::kind::array || mine->items.empty())
                     continue;
                 const auto take = [&](const jvalue& arr) {
@@ -906,7 +919,10 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
                     for (const jvalue& x : arr.items)
                         if (x.k == jvalue::kind::number)
                             v.push_back(std::strtof(x.s.c_str(), nullptr));
-                    if (v.size() == dims)
+                    // Dimensions not stated are the first vector's.
+                    if (!g && !v.empty() && (!e.dims || v.size() == e.dims))
+                        g = std::make_shared<hnsw>(v.size(), vec_metric::cosine);
+                    if (g && v.size() == g->dim())
                         g->add(d.o, v);
                 };
                 if (mine->items.front().k == jvalue::kind::array)
@@ -915,8 +931,8 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
                 else
                     take(*mine);
             }
-            if (g->size())
-                seg->vectors.push_back({name, std::move(g)});
+            if (g && g->size())
+                seg->vectors.push_back({e.name, std::move(g)});
         }
     return seg;
 }
