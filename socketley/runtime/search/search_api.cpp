@@ -1178,9 +1178,26 @@ search_run::response search_run::route(request& r)
         }
         else
         {
-            api_error qe;
-            if (!search_from_query(r.query, body, qe))
-                return fail(qe);
+            // GET: its parameters as strings, numbers where they are.
+            body.k = jvalue::kind::object;
+            for (size_t at = 0; at < r.query.size();)
+            {
+                const size_t amp = std::min(r.query.find('&', at), r.query.size());
+                const std::string pair = r.query.substr(at, amp - at);
+                at = amp + 1;
+                const size_t eq = pair.find('=');
+                if (eq == std::string::npos)
+                    continue;
+                jvalue x;
+                x.s = url_decode(pair.substr(eq + 1));
+                const std::string key = url_decode(pair.substr(0, eq));
+                const bool digits = !x.s.empty() && x.s.find_first_not_of("0123456789") == std::string::npos;
+                x.k = digits && key != "id" ? jvalue::kind::number
+                    : (x.s == "true" || x.s == "false") ? jvalue::kind::boolean
+                                                        : jvalue::kind::string;
+                x.b = x.s == "true";
+                body.members.emplace_back(key, std::move(x));
+            }
         }
         api_index* ix = find_index(uid);
         if (!ix)
