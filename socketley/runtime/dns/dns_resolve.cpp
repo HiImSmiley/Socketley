@@ -752,6 +752,9 @@ void resolve_role::stop()
         write_health();
     }
     m_stopped = true;
+    // A stats verb still waiting on a sibling is answered with what came; nothing reaches this role after.
+    if (m_siblings)
+        m_siblings->stop();
     if (m_tap)
         m_tap->stop();
     if (m_neigh)

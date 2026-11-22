@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+#include "../../shared/ipc/shard_call.h"
 #include "../../shared/dns/cache.h"
 #include "../../shared/dns/filter.h"
 #include "../../shared/dns/message.h"
@@ -582,6 +583,8 @@ private:
     };
     doq_client& doq();
     std::unordered_map<uint64_t, dot_probe> m_dot_probes;
+    // The sibling shards, asked for their stats when a script's stats verb reaches this one alone.
+    std::unique_ptr<ipc::channel_transport> m_siblings;
     void expire_probes();
     uint64_t m_next_probe{0};
     upstream_pool& pool();

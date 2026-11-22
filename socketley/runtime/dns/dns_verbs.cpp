@@ -12,6 +12,7 @@
 #include "../../shared/dns/validator.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/ipc/worker_protocol.h"
+#include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/net/ip_block.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/read_file.h"
@@ -488,7 +489,41 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
     // Each shard's figures, joined in shard order, for socketley.dns.stats to add up.
     if (verb == "stats")
     {
-        done(stats_lines());
+        const uint32_t shards = std::max<uint32_t>(m_owner.get_shards(), 1);
+        if (call.pass != wp::verb_pass::whole || shards == 1 || !m_owner.get_runtime_manager())
+        {
+            done(stats_lines());
+            return true;
+        }
+        // A script's question reaches one shard alone (the CLI's goes to each through the daemon): the siblings' shares
+        // asked here, over the shard mesh, and every shard's lines answered under its own heading.
+        if (!m_siblings)
+            m_siblings = std::make_unique<ipc::channel_transport>(&m_owner.get_runtime_manager()->requests(),
+                                                                  std::string(m_owner.get_name()));
+        const uint32_t me = m_owner.get_shard_index();
+        auto parts = std::make_shared<std::vector<std::string>>(shards);
+        auto left = std::make_shared<uint32_t>(shards - 1);
+        auto out = std::make_shared<verb_done>(std::move(done));
+        (*parts)[me] = stats_lines();
+        wp::verb_call part;
+        part.pass = wp::verb_pass::part;
+        part.words = {"stats"};
+        const std::string asked = wp::encode_verb(part);
+        for (uint32_t s = 0; s < shards; ++s)
+        {
+            if (s == me)
+                continue;
+            m_siblings->call(s, asked, [parts, left, out, s](bool ok, std::string_view reply) {
+                if (ok && !reply.starts_with("error"))
+                    (*parts)[s].assign(reply);
+                if (--*left != 0)
+                    return;
+                std::string all;
+                for (size_t i = 0; i < parts->size(); ++i)
+                    all += "[shard " + std::to_string(i) + "]\n" + (*parts)[i];
+                (*out)(std::move(all));
+            });
+        }
         return true;
     }
     if (verb == "flush")
