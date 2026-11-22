@@ -42,8 +42,10 @@ private:
     size_t m_longest{1};                               // code points of the longest word
 };
 
-// The dictionary of a file, read once while any index uses it and again when the file changes; null with a warning
-// logged where it cannot be read.
+// The dictionary of a file, read the first time any index of the process names it and kept; null with a warning logged
+// where it cannot be read.  The first call reads the file, so a runtime calls it off its loop before an index needs it.
 std::shared_ptr<const cjk_dict> cjk_dict_of(const std::string& path);
+// Whether cjk_dict_of has read `path` already, so a call does no I/O.
+bool cjk_dict_known(const std::string& path);
 
 }   // namespace socketley::search

@@ -1,5 +1,7 @@
 #include "search_run.h"
 
+#include "../../shared/search/cjk_dict.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
@@ -330,6 +332,24 @@ void search_run::run_batch(std::vector<task*> batch)
 {
     m_busy = true;
     task& head = *batch.front();
+    // A dictionary a settings change names is read on the lane first, never on the loop.
+    if (head.type == "settingsUpdate" && head.body.find("x-socketley-segmentation") != std::string::npos)
+    {
+        jvalue patch;
+        json::json_reader(std::string_view(head.body).substr(head.body.find('\n') + 1),
+                          json::json_policy{64, false, false, true})
+            .document(patch);
+        if (const jvalue* sg = value_at(patch, "x-socketley-segmentation"); sg && sg->k == jvalue::kind::string)
+            if (const std::string path = dictionaries_dir() + "/" + sg->s; !cjk_dict_known(path))
+            {
+                m_lane.submit(0, [path] { cjk_dict_of(path); },
+                              [this, b = std::move(batch)]() mutable {
+                                  if (!m_stopped)
+                                      run_batch(std::move(b));
+                              });
+                return;
+            }
+    }
     const auto done_all = [this](std::vector<task*>& b) {
         finish_batch(b);
         m_busy = false;

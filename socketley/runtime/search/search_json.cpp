@@ -926,8 +926,6 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
 index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
 {
     index_settings t;
-    if (const jvalue* sg = value_at(s, "x-socketley-segmentation"); sg && sg->k == jvalue::kind::string && !dictionaries.empty())
-        t.segmentation = std::string(dictionaries) + "/" + sg->s;
     const auto list = [&](const char* name) {
         std::vector<std::string> out;
         if (const jvalue* v = value_at(s, name); v && v->k == jvalue::kind::array)
@@ -1091,6 +1089,9 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
         if (is_uint(*c, n))
             t.search_cutoff_ms = static_cast<uint32_t>(n);
     }
+    // Last, so the synonyms above are folded without reading the dictionary.
+    if (const jvalue* sg = value_at(s, "x-socketley-segmentation"); sg && sg->k == jvalue::kind::string && !dictionaries.empty())
+        t.segmentation = std::string(dictionaries) + "/" + sg->s;
     return t;
 }
 

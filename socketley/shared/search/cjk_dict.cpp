@@ -1,7 +1,5 @@
 #include "cjk_dict.h"
 
-#include <sys/stat.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -193,36 +191,36 @@ void cjk_dict::segment(std::string_view run, std::vector<cjk_word>& out) const
     }
 }
 
+namespace
+{
+
+std::mutex g_dicts_mu;
+std::map<std::string, std::shared_ptr<const cjk_dict>> g_dicts;
+
+}   // namespace
+
+bool cjk_dict_known(const std::string& path)
+{
+    std::lock_guard lock(g_dicts_mu);
+    return g_dicts.count(path) != 0;
+}
+
 std::shared_ptr<const cjk_dict> cjk_dict_of(const std::string& path)
 {
-    struct held
     {
-        std::weak_ptr<const cjk_dict> d;
-        int64_t mtime{0};
-        off_t size{0};
-    };
-    static std::mutex mu;
-    static std::map<std::string, held> cache;
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0)
-    {
-        LOG_WARN(("search: the dictionary " + path + " does not exist; Han is cut in pairs").c_str());
-        return nullptr;
+        std::lock_guard lock(g_dicts_mu);
+        if (const auto it = g_dicts.find(path); it != g_dicts.end())
+            return it->second;
     }
-    const int64_t mtime = int64_t{st.st_mtim.tv_sec} * 1'000'000'000 + st.st_mtim.tv_nsec;
-    std::lock_guard lock(mu);
-    held& h = cache[path];
-    if (auto d = h.d.lock(); d && h.mtime == mtime && h.size == st.st_size)
-        return d;
     auto d = std::make_shared<cjk_dict>();
     std::string why;
-    if (!d->load(path, why))
-    {
+    std::shared_ptr<const cjk_dict> out;
+    if (d->load(path, why))
+        out = std::move(d);
+    else
         LOG_WARN(("search: " + why + "; Han is cut in pairs").c_str());
-        return nullptr;
-    }
-    h = {d, mtime, st.st_size};
-    return d;
+    std::lock_guard lock(g_dicts_mu);
+    return g_dicts.try_emplace(path, out).first->second;
 }
 
 }   // namespace socketley::search

@@ -23458,7 +23458,8 @@ they are of one script else. A MeCab word's reading is kept beside it, so
 finds
 .BR 東京 .
 No dictionary comes with socketley (their licences and sizes vary); one that
-cannot be read is logged and the index cuts in pairs. A
+cannot be read is logged and the index cuts in pairs. A file is read once, the
+first time an index names it, and a changed one at the next start. A
 .B \-\-schema
 line asks for it with
 .BR segmentation= ,
