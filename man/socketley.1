@@ -23058,9 +23058,35 @@ The largest request body, 100M unless given, Meilisearch's limit; a larger one i
 The longest one search may take, 1s to 2m, 5s unless given.
 .PP
 .B \-\-shards
-and
+is refused for now: one process holds every index.
+.PP
+The script of
 .B \-\-lua
-are refused for now: one process holds every index.
+may define four callbacks:
+.nf
+function on_index(index, doc)          -- the document to index, or nil to drop it
+function on_search(index, query, who)  -- the query to run (a filter added), or nil to keep it
+function on_results(index, query, r)   -- the answer to give, or nil to keep it
+function on_task(task)                 -- told each task done, as GET /tasks/<uid> shows it
+.fi
+.PP
+The first three run inline, on the path of each document and each search, so
+they cannot wait: a call that waits is given a function to answer. One that
+raises fails the task or the search with
+.BR internal .
+.I who
+is the asker:
+.BR master ,
+.B key
+(its name),
+.BR tenant ,
+.B anyone
+(no key, a public index) and
+.B account
+(the idp account's sub, username, email and admin, or nil). A field that is
+null comes back from a callback absent.
+.B on_task
+runs on a coroutine and may wait.
 .PP
 A script of any runtime reaches a search runtime's indexes:
 .nf

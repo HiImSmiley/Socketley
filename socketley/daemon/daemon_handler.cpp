@@ -1842,12 +1842,6 @@ int daemon_handler::cmd_create([[maybe_unused]] ipc_connection* conn,
         m_manager.remove(name);
         return 1;
     }
-    if (type == runtime_search && !lua_script.empty())
-    {
-        std::cout << "search: --lua is refused: the search runtime runs no script of its own yet\n";
-        m_manager.remove(name);
-        return 1;
-    }
     if (type == runtime_stream && !lua_script.empty())
     {
         std::cout << "stream: --lua is refused: the stream runs no script of its own; scripts reach it through "

@@ -64,6 +64,8 @@ void search_run::finish(task& t, std::string details, std::string error)
         ix->updated_ns = t.finished_ns;
     persist_task(t);
     task_done(t);
+    if (m_script.wants_task())
+        m_script.task(task_json(t));
     if (m_notify)
     {
         std::string d = "\"taskUid\":" + std::to_string(t.uid) + ",\"type\":";
@@ -564,6 +566,7 @@ void search_run::run_batch(std::vector<task*> batch)
     uint64_t indexed = 0;
     if (head.type == "documentAdditionOrUpdate")
     {
+        const bool scripted = m_script.wants_index();
         for (task* t : batch)
         {
             std::vector<jvalue> docs;
@@ -582,6 +585,19 @@ void search_run::run_batch(std::vector<task*> batch)
             }
             for (auto& d : docs)
             {
+                // on_index changes a document or drops it before it is analysed; one that raised fails the batch.
+                if (scripted)
+                {
+                    std::string why;
+                    const auto v = m_script.index_doc(uid, d, why);
+                    if (v == search_lua::verdict::failed)
+                    {
+                        fail_all(batch, api_fail("internal", why));
+                        return;
+                    }
+                    if (v == search_lua::verdict::drop)
+                        continue;
+                }
                 write_op op;
                 op.k = update ? write_op::kind::update : write_op::kind::replace;
                 op.only_existing = skip;

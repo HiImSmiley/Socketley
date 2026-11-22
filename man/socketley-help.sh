@@ -1132,6 +1132,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        x-socketley-tenantFilter), --schema file (index access  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        pk= search= filter= facets= sort= max_docs= max_bytes=) ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Scripts: socketley.search.search/add/delete/get(\"find\", ...)   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Callbacks (--lua): on_index(index, doc), on_search(index,      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        query, who), on_results(index, query, r), on_task(task) ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Example: socketley create search find --keys /etc/k -s         ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""

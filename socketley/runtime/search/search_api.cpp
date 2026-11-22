@@ -66,6 +66,30 @@ std::string search_run::index_json(const api_index& ix) const
            rfc3339(ix.updated_ns) + "\",\"primaryKey\":" + (v->primary_key ? jstr(*v->primary_key) : "null") + "}";
 }
 
+std::string search_run::who_json(const who& w)
+{
+    std::string j = "{\"master\":" + std::string(w.master ? "true" : "false") + ",\"key\":";
+    if (w.key)
+        json::quote_into(j, w.key->name.empty() ? w.key->uid : w.key->name);
+    else
+        j += "null";
+    j += ",\"tenant\":" + std::string(w.tenant ? "true" : "false") +
+         ",\"anyone\":" + std::string(w.anyone ? "true" : "false") + ",\"account\":";
+    if (w.idp)
+    {
+        j += "{\"sub\":";
+        json::quote_into(j, w.account.sub);
+        j += ",\"username\":";
+        json::quote_into(j, w.account.username);
+        j += ",\"email\":";
+        json::quote_into(j, w.account.email);
+        j += ",\"admin\":" + std::string(w.account.admin ? "true" : "false") + "}";
+    }
+    else
+        j += "null";
+    return j + "}";
+}
+
 std::string search_run::summary_json(const task& t) const
 {
     std::string out = "{\"taskUid\":" + std::to_string(t.uid) + ",\"indexUid\":" +
@@ -1643,7 +1667,20 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
     (void)weight;
     (void)query_at;
     search_request req;
-    if (!read_search(q, req, err))
+    // on_search may change the query before it is read; the copy is made only for a script that has one.
+    jvalue changed;
+    const bool scripted = m_script.wants_search();
+    if (scripted)
+    {
+        changed = q;
+        std::string why;
+        if (m_script.search(uid, changed, who_json(w), why) == search_lua::verdict::failed)
+        {
+            err = api_fail("internal", why);
+            return false;
+        }
+    }
+    if (!read_search(scripted ? changed : q, req, err))
         return false;
     api_index* ix = find_index(uid);
     if (!ix)
@@ -1821,6 +1858,34 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         out += "}";
     }
     out += ",\"requestUid\":" + jstr(uuid_v7());
+    // on_results is handed the answer whole and may give back another; it is kept open at its end, as callers add to it.
+    if (m_script.wants_results())
+    {
+        std::string whole = out + "}", why;
+        const auto v = m_script.results(uid, scripted ? changed : q, whole, why);
+        if (v == search_lua::verdict::failed)
+        {
+            err = api_fail("internal", why);
+            return false;
+        }
+        if (v == search_lua::verdict::changed)
+        {
+            jvalue r;
+            if (!json::json_reader(whole, json::json_policy{128, true, false, false}).document(r))
+            {
+                err = api_fail("internal", "on_results answered a table that is not an object");
+                return false;
+            }
+            // A table with nothing in it is encoded as an object, where the hits are a list.
+            if (jvalue* h = const_cast<jvalue*>(value_at(r, "hits")); h && h->k == jvalue::kind::object && h->members.empty())
+                h->k = jvalue::kind::array;
+            out.clear();
+            write_json(out, r);
+            out.pop_back();
+            if (!value_at(r, "requestUid"))
+                out += std::string(out.size() > 1 ? "," : "") + "\"requestUid\":" + jstr(uuid_v7());
+        }
+    }
     return true;
 }
 

@@ -26,6 +26,7 @@
 #include "../../shared/search/index.h"
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
+#include "search_lua.h"
 #include "search_schema.h"
 
 class search_instance;
@@ -242,6 +243,10 @@ private:
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
 
+    // The callbacks of --lua.
+    search_lua m_script{m_owner};
+    // The asker as on_search is told of it.
+    static std::string who_json(const who& w);
     // --schema as last read, and the lines reconciled, by index.
     socketley::watched<schema_lines> m_schema;
     std::map<std::string, schema_line, std::less<>> m_declared;

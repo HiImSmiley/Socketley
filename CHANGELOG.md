@@ -255,6 +255,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `x-socketley-tenantFilter` with the account put in.
   `--schema` declares indexes a line each (`movies public pk=id search=title filter=genre`), made and
   their settings applied when the file changes; `public` and `catalog` indexes answer searches with no key.
+  `--lua` runs `on_index`, `on_search`, `on_results` and `on_task`: a document changed or dropped before it is
+  analysed, a query changed before it runs, an answer changed, each task's end.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search <runtime> <index> [query]`** (or `<runtime> search ...`): an index searched from the command
