@@ -150,7 +150,7 @@ want fuzz_dns && build fuzz_dns "$ROOT/test/fuzz/fuzz_dns.cpp" "$ROOT/socketley/
     "$ROOT/socketley/shared/net/dns_feed.cpp" "$ROOT/socketley/shared/persist/paths.cpp" -lcrypto
 want fuzz_dns_resolver && build fuzz_dns_resolver "$ROOT/test/fuzz/fuzz_dns_resolver.cpp" \
     "$ROOT/socketley/shared/dns/wire.cpp" "$ROOT/socketley/shared/dns/message.cpp" "$ROOT/socketley/shared/dns/cache.cpp" \
-    "$ROOT/socketley/shared/dns/filter.cpp" "$ROOT/socketley/shared/dns/resolver.cpp" \
+    "$ROOT/socketley/shared/dns/filter.cpp" "$ROOT/socketley/shared/dns/resolver.cpp" "$ROOT/socketley/shared/dns/infra.cpp" \
     "$ROOT/socketley/shared/dns/resolver_validate.cpp" "$ROOT/socketley/shared/dns/validator.cpp" \
     "$ROOT/socketley/shared/dns/canonical.cpp" "$ROOT/socketley/shared/dns/denial_cache.cpp" \
     "$ROOT/socketley/shared/dns/policy.cpp" "$ROOT/socketley/shared/dns/text.cpp" \

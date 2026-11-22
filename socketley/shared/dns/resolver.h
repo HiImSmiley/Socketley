@@ -27,6 +27,8 @@
 #include "validator.h"
 #include "../util/transparent_string.h"
 
+#include "infra.h"
+
 namespace socketley::dns
 {
 
@@ -156,10 +158,15 @@ public:
         uint64_t synthesized{0};
         // Client questions not started because max_jobs were under way.
         uint64_t refused_busy{0};
+        // Servers learnt to want no EDNS or no 0x20, answers whose client cookie was not ours, servers passed over
+        // as lame in a zone, and questions sent again with a fresh server cookie after BADCOOKIE.
+        uint64_t edns_fallback{0}, no_case{0}, cookie_bad{0}, lame_skipped{0}, badcookie{0};
     };
     const counters& counted() const { return m_c; }
     // The NSEC, NSEC3 and wildcard records kept to answer from (RFC 8198).
     size_t denial_records() const { return m_denial.size(); }
+    // The servers whose behaviour is remembered (infra.h).
+    size_t infra_servers() const { return m_infra.size(); }
 
     // The built-in root servers' addresses (IANA root hints), on `port`.
     static std::vector<server> root_hints(uint16_t port = 53);
@@ -219,6 +226,8 @@ private:
     // Lower-case names that are no cut, each until when (ms); a minimised question starts below them (RFC 9156 3).
     std::unordered_map<std::string, int64_t, string_hash, string_equal> m_no_cut;
     denial_cache m_denial;
+    // What each server was learnt to be, past the question that learnt it.
+    infra m_infra;
 };
 
 }   // namespace socketley::dns

@@ -6,6 +6,7 @@
 #include "../util/random_id.h"
 
 #include <algorithm>
+#include <tuple>
 #include <cstring>
 
 namespace socketley::dns
@@ -425,19 +426,37 @@ void resolver::next(job& j, int64_t now_ms)
         fail(j, ede::no_reachable_authority, "the question took more than its share of upstream questions", now_ms);
         return;
     }
-    // The address tried least, among every server's.
+    // Among the addresses tried least: one not lame in the zone before one that is, then the fastest as remembered
+    // (infra.h), a tie broken at random so the servers a zone lists first are not the only ones asked.
     size_t best_s = 0, best_a = 0;
     int best_tries = 2;
+    bool best_lame = true, any_lame = false;
+    uint64_t best_rank = UINT64_MAX;
+    uint64_t rnd = random_u64();
     for (size_t s = 0; s < j.servers.size(); ++s)
         for (size_t a = 0; a < j.servers[s].addrs.size(); ++a)
-            if (j.servers[s].tries[a] < best_tries)
+        {
+            const int t = j.servers[s].tries[a];
+            if (t >= 2)
+                continue;
+            const auto& addr = j.servers[s].addrs[a].addr;
+            const bool lame = !j.recursive && m_infra.lame(addr, j.zone, now_ms);
+            any_lame = any_lame || lame;
+            const uint64_t rank = (uint64_t{m_infra.score(addr, now_ms)} << 8) | (rnd & 0xFF);
+            rnd = rnd >> 8 | rnd << 56;
+            if (std::tie(lame, t, rank) < std::tie(best_lame, best_tries, best_rank))
             {
-                best_tries = j.servers[s].tries[a];
+                best_lame = lame;
+                best_tries = t;
+                best_rank = rank;
                 best_s = s;
                 best_a = a;
             }
+        }
     if (best_tries < 2)
     {
+        if (any_lame && !best_lame)
+            ++m_c.lame_skipped;
         send(j, best_s, best_a, false, now_ms);
         return;
     }
@@ -567,8 +586,14 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
         return false;
     }
     j.qid = static_cast<uint16_t>(rnd[0] << 8 | rnd[1]);
+    // What this server was learnt to want (infra.h): no OPT from one that answered it FORMERR or NOTIMP, no mixed case
+    // to one that did not give the name back as it was asked.
+    const server& to = j.servers[si].addrs[ai];
+    const infra::entry* known = m_infra.find(to.addr, now_ms);
+    j.sent_edns = !known || !known->no_edns;
+    j.sent_case = m_o.randomise_case && (!known || !known->no_case);
     // 0x20: each letter's case from a random bit, so a forger must guess them as well as the ID and port.
-    if (m_o.randomise_case)
+    if (j.sent_case)
         for (size_t i = 0, bit = 0; i < j.sent_name.size(); ++i)
         {
             char& c = j.sent_name[i];
@@ -579,7 +604,7 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
                 ++bit;
             }
         }
-    uint8_t msg[header_len + max_name + 4 + 11];
+    uint8_t msg[header_len + max_name + 4 + 11 + 4 + infra::cookie_len + 32];
     writer w(msg, sizeof msg);
     w.put16(j.qid);
     // RD for a forwarder, and CD with it when validating here: its own verdict is not taken, the data is.
@@ -591,19 +616,31 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     w.put(j.sent_name.data(), j.sent_name.size());
     w.put16(ask_type);
     w.put16(rclass::IN);
-    // An OPT record, so an answer up to 1232 bytes comes whole over UDP.
-    w.put8(0);
-    w.put16(type::OPT);
-    w.put16(udp_payload);
-    // DO: the signatures and proofs come with the records.
-    w.put32(m_o.validate ? 0x8000 : 0);
-    w.put16(0);
-    w.patch16(10, 1);
+    if (j.sent_edns)
+    {
+        // An OPT record, so an answer up to 1232 bytes comes whole over UDP.
+        w.put8(0);
+        w.put16(type::OPT);
+        w.put16(udp_payload);
+        // DO: the signatures and proofs come with the records.
+        w.put32(m_o.validate ? 0x8000 : 0);
+        // A cookie (RFC 7873): this side's for the server, and the server's own when it gave one before.
+        uint8_t cc[infra::cookie_len];
+        m_infra.client_cookie(to.addr, cc);
+        const std::string_view sc = known ? std::string_view(known->server_cookie) : std::string_view();
+        w.put16(static_cast<uint16_t>(4 + sizeof cc + sc.size()));
+        w.put16(opt_code::cookie);
+        w.put16(static_cast<uint16_t>(sizeof cc + sc.size()));
+        w.put(cc, sizeof cc);
+        w.put(reinterpret_cast<const uint8_t*>(sc.data()), sc.size());
+        w.patch16(10, 1);
+    }
     const uint64_t ticket = m_next_ticket++;
     j.ticket = ticket;
     j.srv = si;
     j.addr = ai;
     j.tcp = tcp;
+    j.sent_ms = now_ms;
     // Each try of the same server waits twice as long as the one before (800, 1600, 3200, 6400 ms), as a timeout backs
     // off (RFC 6298's RTO): with one wait for every try, a server answering in a little over it -- a forwarder
     // resolving what it has not cached -- had each answer thrown away with its try, and was never heard at all.
@@ -668,15 +705,97 @@ void resolver::attempt_failed(job& j, int64_t now_ms)
 
 void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
 {
+    const server& from = j.servers[j.srv].addrs[j.addr];
     // The answer to this question: its ID, QR, the question as it went out, letter for letter (RFC 5452, 0x20).
     if (len < header_len || rd16(msg) != j.qid || !(msg[2] & 0x80) || ((msg[2] >> 3) & 0x0F) != 0 ||
         rd16(msg + 4) != 1 || len < header_len + j.sent_name.size() + 4 ||
-        std::memcmp(msg + header_len, j.sent_name.data(), j.sent_name.size()) != 0 ||
         rd16(msg + header_len + j.sent_name.size()) != j.sent_type ||
         rd16(msg + header_len + j.sent_name.size() + 2) != rclass::IN)
     {
         ++m_c.mismatched;
         attempt_failed(j, now_ms);
+        return;
+    }
+    if (std::memcmp(msg + header_len, j.sent_name.data(), j.sent_name.size()) != 0)
+    {
+        // The name back in another case than it was asked: a server that does not keep it is asked again, as it
+        // is, and never in mixed case after (infra.h); any other difference is not this question's answer.
+        const auto lower = [](uint8_t c) { return c >= 'A' && c <= 'Z' ? static_cast<uint8_t>(c | 0x20) : c; };
+        bool same = true;
+        for (size_t i = 0; i < j.sent_name.size() && same; ++i)
+            same = lower(msg[header_len + i]) == lower(static_cast<uint8_t>(j.sent_name[i]));
+        if (same && j.sent_case)
+        {
+            m_infra.get(from.addr, now_ms).no_case = true;
+            ++m_c.no_case;
+            --j.servers[j.srv].tries[j.addr];
+            send(j, j.srv, j.addr, j.tcp, now_ms);
+            return;
+        }
+        ++m_c.mismatched;
+        attempt_failed(j, now_ms);
+        return;
+    }
+    // The answer's OPT: its cookie, the upper bits of its rcode.
+    bool has_opt = false;
+    uint8_t ext_rcode = 0;
+    {
+        record_reader rd(msg, len);
+        record_view v;
+        while (rd.next(v))
+        {
+            if (v.type != type::OPT || v.section != 2)
+                continue;
+            has_opt = true;
+            ext_rcode = static_cast<uint8_t>(v.ttl >> 24);
+            // Options: a code, a length, the data.
+            for (size_t at = v.rdata_at; at + 4 <= v.rdata_at + v.rdlen && at + 4 <= len;)
+            {
+                const uint16_t code = rd16(msg + at), olen = rd16(msg + at + 2);
+                if (at + 4 + olen > v.rdata_at + v.rdlen || at + 4 + olen > len)
+                    break;
+                if (code == opt_code::cookie && j.sent_edns)
+                {
+                    uint8_t cc[infra::cookie_len];
+                    m_infra.client_cookie(from.addr, cc);
+                    // A cookie that is not the one sent is not this side's answer (RFC 7873 5.3): an off-path forger
+                    // can guess an ID, a port and a case, not this.
+                    if (olen < infra::cookie_len || std::memcmp(msg + at + 4, cc, sizeof cc) != 0)
+                    {
+                        ++m_c.cookie_bad;
+                        ++m_c.mismatched;
+                        attempt_failed(j, now_ms);
+                        return;
+                    }
+                    if (olen >= infra::cookie_len + 8 && olen <= infra::cookie_len + 32)
+                        m_infra.get(from.addr, now_ms).server_cookie.assign(
+                            reinterpret_cast<const char*>(msg + at + 4 + infra::cookie_len), olen - infra::cookie_len);
+                }
+                at += 4 + olen;
+            }
+            break;
+        }
+    }
+    // An answer, and how long it took: the server's round-trip time (infra.h).
+    m_infra.rtt(from.addr, static_cast<uint32_t>(std::max<int64_t>(now_ms - j.sent_ms, 0)), now_ms);
+    const uint16_t full_rcode = static_cast<uint16_t>(ext_rcode << 4 | (msg[3] & 0x0F));
+    if (full_rcode == 23 && has_opt && !j.badcookie_retried)
+    {
+        // BADCOOKIE (RFC 7873 5.3): the server's new cookie is kept above; the same server is asked once more with it.
+        j.badcookie_retried = true;
+        ++m_c.badcookie;
+        --j.servers[j.srv].tries[j.addr];
+        send(j, j.srv, j.addr, j.tcp, now_ms);
+        return;
+    }
+    if (j.sent_edns && !has_opt && ((msg[3] & 0x0F) == rcode::FORMERR || (msg[3] & 0x0F) == rcode::NOTIMP))
+    {
+        // An OPT answered with FORMERR or NOTIMP and none back: a server that does not speak EDNS, asked again
+        // without it, and without it from now on (RFC 6891 6.2.2).
+        m_infra.get(from.addr, now_ms).no_edns = true;
+        ++m_c.edns_fallback;
+        --j.servers[j.srv].tries[j.addr];
+        send(j, j.srv, j.addr, j.tcp, now_ms);
         return;
     }
     if (msg[2] & 0x02)
@@ -694,6 +813,9 @@ void resolver::take(job& j, const uint8_t* msg, size_t len, int64_t now_ms)
     const uint8_t rc = msg[3] & 0x0F;
     if (rc != rcode::NOERROR && rc != rcode::NXDOMAIN)
     {
+        // A server of a zone that refuses its questions is lame in it: the zone's others are asked first for a while.
+        if (rc == rcode::REFUSED && !j.recursive)
+            m_infra.set_lame(from.addr, j.zone, now_ms);
         ++m_c.lame;
         attempt_failed(j, now_ms);
         return;
@@ -1057,6 +1179,8 @@ void resolver::tick(int64_t now_ms)
             continue;
         }
         ++m_c.timeouts;
+        if (j->ticket)
+            m_infra.timeout(j->servers[j->srv].addrs[j->addr].addr, now_ms);
         attempt_failed(*j, now_ms);
     }
     wake(now_ms);

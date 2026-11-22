@@ -79,6 +79,12 @@ struct resolver::job
     std::string sent_name;   // in the case it went out with
     uint16_t sent_type{0};
     bool sent_full{true};
+    // When the question went, and whether it carried an OPT (with this side's cookie) and a name in mixed case.
+    int64_t sent_ms{0};
+    bool sent_edns{true};
+    bool sent_case{true};
+    // A BADCOOKIE was answered by asking the same server again once with its new cookie.
+    bool badcookie_retried{false};
 
     // Validation: a DNSKEY set is judged by its zone's trust, never through it; a finished answer waits for the
     // trust of the zones that sign it.
