@@ -229,6 +229,17 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
         else if (std::find(it->second.begin(), it->second.end(), addr) == it->second.end())
             it->second.push_back(addr);
     };
+    // A resolver's names also say where its DoH mailboxes are (`doh <name> <runtime>:<mailboxes>`), one a shard
+    // serving DoH, which the entrance hands a request's DNS message to rather than relaying the request to the route.
+    std::vector<std::pair<std::string, std::vector<std::string>>> dohs;
+    const auto add_doh = [&](const std::string& name, const std::string& box)
+    {
+        auto it = std::find_if(dohs.begin(), dohs.end(), [&](const auto& r) { return r.first == name; });
+        if (it == dohs.end())
+            dohs.push_back({name, {box}});
+        else if (std::find(it->second.begin(), it->second.end(), box) == it->second.end())
+            it->second.push_back(box);
+    };
     for (const runtime_instance* r : all)
     {
         if (!r || r == &entrance || !speaks_http(*r))
@@ -236,15 +247,31 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
         const std::string addr = http_address(*r);
         if (addr.empty())
             continue;
+        std::string box;
+        if (r->get_type() == runtime_dns)
+        {
+            const auto& d = static_cast<const dns_instance&>(*r);
+            // A unix listener is shard 0's alone, and so is the mailbox beside it.
+            const uint32_t shards = d.get_doh_unix() ? 1 : std::max<uint32_t>(d.get_shards(), 1);
+            box = std::string(d.get_name()) + ":" + std::to_string(shards);
+        }
         for (const auto& n : own(*r, /*with_buckets=*/true))
         {
             const bool relative = n.find('.') == std::string::npos ||
                                   (n.starts_with("*.") && n.find('.', 2) == std::string::npos);
             if (!relative)
+            {
                 add(n, addr);
+                if (!box.empty())
+                    add_doh(n, box);
+            }
             else
                 for (const auto& z : zones)
+                {
                     add(n + "." + z, addr);
+                    if (!box.empty())
+                        add_doh(n + "." + z, box);
+                }
         }
     }
     // Each HTTP service of a tunnel edge goes to the socket the edge serves it on, unless a runtime or an edge before
@@ -313,6 +340,16 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
         out += "route " + name;
         for (const auto& a : addrs)
             out += " " + a;
+        out += "\n";
+    }
+    // After the routes, so an entrance that does not know the line skips it and relays as before.
+    std::sort(dohs.begin(), dohs.end());
+    for (auto& [name, boxes] : dohs)
+    {
+        std::sort(boxes.begin(), boxes.end());
+        out += "doh " + name;
+        for (const auto& b : boxes)
+            out += " " + b;
         out += "\n";
     }
     return out;

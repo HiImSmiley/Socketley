@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "shared/dns/cache.h"
+#include "shared/dns/doh_box.h"
 #include "shared/dns/policy.h"
 #include "shared/http/doh.h"
 #include "shared/util/base64.h"
@@ -1002,4 +1003,65 @@ TEST_CASE("text: types, rcodes and records as dig prints them")
     // An option that says it runs past its record is no EDE.
     m[m.size() - 6] = 0x40;
     CHECK_FALSE(ede_of(reinterpret_cast<const uint8_t*>(m.data()), m.size(), code, text));
+}
+
+TEST_CASE("doh_box: a question and an answer between the entrance and the resolver's DoH mailbox")
+{
+    namespace box = socketley::dns::doh_box;
+    const std::string msg("\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x00\x00\x01\x00\x01", 21);
+    std::string d;
+    REQUIRE(box::put_question(d, 0xDEADBEEF, box::flag_post, "192.0.2.7", "phone"));
+    d += msg;
+    box::question q;
+    REQUIRE(box::take_question(reinterpret_cast<const uint8_t*>(d.data()), d.size(), q));
+    CHECK(q.ticket == 0xDEADBEEF);
+    CHECK(q.flags == box::flag_post);
+    CHECK(q.device == "phone");
+    REQUIRE(q.client.ss_family == AF_INET);
+    char ip[INET6_ADDRSTRLEN];
+    ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(q.client).sin_addr, ip, sizeof ip);
+    CHECK(std::string(ip) == "192.0.2.7");
+    CHECK(std::string(reinterpret_cast<const char*>(q.msg), q.len) == msg);
+
+    // IPv6, and no address at all: a client of this machine, as the mailbox's own are.
+    d.clear();
+    REQUIRE(box::put_question(d, 1, 0, "2001:db8::5", ""));
+    d += msg;
+    REQUIRE(box::take_question(reinterpret_cast<const uint8_t*>(d.data()), d.size(), q));
+    CHECK(q.client.ss_family == AF_INET6);
+    CHECK(q.device.empty());
+    d.clear();
+    REQUIRE(box::put_question(d, 2, 0, "", ""));
+    d += msg;
+    REQUIRE(box::take_question(reinterpret_cast<const uint8_t*>(d.data()), d.size(), q));
+    CHECK(q.client.ss_family == AF_UNIX);
+
+    // Refused: an address that is none, a device longer than a byte says; a question with no DNS header, another
+    // version, a family it does not know, a device that runs past the datagram.
+    CHECK_FALSE(box::put_question(d, 3, 0, "not-an-address", ""));
+    CHECK_FALSE(box::put_question(d, 3, 0, "", std::string(256, 'x')));
+    std::string bad;
+    REQUIRE(box::put_question(bad, 4, 0, "192.0.2.7", ""));
+    bad += msg.substr(0, 11);
+    CHECK_FALSE(box::take_question(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), q));
+    bad += msg.substr(11);
+    bad[0] = 2;
+    CHECK_FALSE(box::take_question(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), q));
+    bad[0] = box::version;
+    bad[1] = 5;
+    CHECK_FALSE(box::take_question(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), q));
+    bad[1] = 4;
+    bad[2] = static_cast<char>(200);
+    CHECK_FALSE(box::take_question(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), q));
+
+    uint8_t h[box::answer_head];
+    box::put_answer_head(h, 0x01020304, box::verdict::forbidden);
+    uint32_t ticket = 0;
+    box::verdict v{};
+    REQUIRE(box::take_answer(h, sizeof h, ticket, v));
+    CHECK(ticket == 0x01020304);
+    CHECK(v == box::verdict::forbidden);
+    CHECK_FALSE(box::take_answer(h, sizeof h - 1, ticket, v));
+    h[4] = 9;
+    CHECK_FALSE(box::take_answer(h, sizeof h, ticket, v));
 }

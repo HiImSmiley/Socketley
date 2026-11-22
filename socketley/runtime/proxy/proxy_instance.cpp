@@ -16,6 +16,9 @@
 #include "../../shared/net/fast_lo.h"
 #include "../../shared/net/unix_listener.h"
 #include "../../shared/net/dns_feed.h"
+#include "../../shared/dns/doh_box.h"
+#include "../../shared/net/dns_client.h"
+#include "../../shared/persist/paths.h"
 #include "../../shared/http/status.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/util/settings.h"
@@ -1985,6 +1988,7 @@ bool proxy_instance::setup(event_loop& loop)
     {
         m_backends.clear();
         m_entrance_exact.clear();
+        m_entrance_doh.clear();
         m_entrance_wild.clear();
         m_entrance_addr.clear();
         m_entrance_stamp.reset();
@@ -2609,6 +2613,8 @@ void proxy_instance::teardown(event_loop& /*loop*/)
     m_open.clear();
     m_kept.clear();
     m_kept_bytes = 0;
+    // The DoH mailbox's socket and its waits go with the run.
+    doh_close();
     // The file reads go with the run, and the next one starts a pump of its own.
     if (m_files && m_loop)
     {
@@ -4152,6 +4158,11 @@ void proxy_instance::drive_client_request(proxy_client_connection* conn, int fd,
         {
             if (entrance_refuse(conn))
                 return;
+            // A resolver's DoH question goes to its mailbox rather than over HTTP/1.1 to its listener, unless a script
+            // has a say in the entrance's requests.
+            if (SOCKETLEY_UNLIKELY(!m_entrance_doh.empty()) && m_routes.empty() && !(lua() && lua()->has_filters()) &&
+                doh_direct(conn))
+                return;
             new_path = conn->ex.path;
         }
         else if (m_prefix.empty())
@@ -4258,6 +4269,12 @@ void proxy_instance::drive_client_request(proxy_client_connection* conn, int fd,
         forward_to_backend(conn, conn->ex.saved_request);
         if (m_mesh.retry_count <= 0 && !conn->ex.reissue_ok)
             conn->ex.saved_request.clear();
+    }
+    else if (SOCKETLEY_UNLIKELY(conn->ex.doh_body))
+    {
+        // A DoH POST whose body was still arriving, handed to the resolver's mailbox once it is whole.
+        doh_more(conn);
+        return;
     }
     else if (conn->ex.backend_fd >= 0 && !conn->partial.empty())
     {
@@ -6060,6 +6077,7 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
     }
 
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> exact;
+    std::unordered_map<std::string, entrance_doh, string_hash, string_equal> doh;
     std::vector<std::pair<std::string, entrance_route>> wild;
     std::vector<std::string> zones;
     std::unordered_map<std::string, std::string, string_hash, string_equal> smb;
@@ -6079,6 +6097,36 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
             const size_t sp = rest.find(' ');
             if (sp != std::string_view::npos && rest.substr(sp + 1).starts_with("unix:"))
                 smb[std::string(rest.substr(0, sp))] = std::string(rest.substr(sp + 6));
+            continue;
+        }
+        // `doh <name> <runtime>:<mailboxes>...`: where a resolver's DoH mailboxes are, one a shard.
+        if (line.starts_with("doh "))
+        {
+            std::vector<std::string_view> words;
+            for (size_t w = 4; w < line.size();)
+            {
+                const size_t sp = std::min(line.find(' ', w), line.size());
+                if (sp > w)
+                    words.push_back(line.substr(w, sp - w));
+                w = sp + 1;
+            }
+            entrance_doh d;
+            const std::string daemon_socket = socketley_paths::resolve().socket_path.string();
+            for (size_t i = 1; i < words.size(); ++i)
+            {
+                const size_t colon = words[i].rfind(':');
+                uint32_t shards = 0;
+                if (colon == std::string_view::npos ||
+                    std::from_chars(words[i].data() + colon + 1, words[i].data() + words[i].size(), shards).ec !=
+                        std::errc{} ||
+                    shards == 0 || shards > 1024)
+                    continue;
+                const std::string dir = socketley::resolver_mailbox_dir(daemon_socket, words[i].substr(0, colon));
+                for (uint32_t k = 0; k < shards; ++k)
+                    d.boxes.push_back(dir + "/" + socketley::dns::doh_box::socket_name(k));
+            }
+            if (words.size() >= 2 && !d.boxes.empty())
+                doh[std::string(words[0])] = std::move(d);
             continue;
         }
         if (!line.starts_with("route "))
@@ -6136,6 +6184,11 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
     std::sort(wild.begin(), wild.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     m_entrance_exact = std::move(exact);
+    // A name's turn among its mailboxes carries over a table read again.
+    for (auto& [name, d] : doh)
+        if (const auto it = m_entrance_doh.find(name); it != m_entrance_doh.end() && !d.boxes.empty())
+            d.next = it->second.next % static_cast<uint32_t>(d.boxes.size());
+    m_entrance_doh = std::move(doh);
     m_entrance_wild = std::move(wild);
     m_entrance_zones = std::move(zones);
     m_entrance_smb = std::move(smb);
@@ -9196,6 +9249,8 @@ void proxy_instance::reset_client_for_next_request(proxy_client_connection* ccon
     cconn->ex.body_unbounded = false;
     cconn->ex.req_chunk = {};
     cconn->ex.saved_request.clear();
+    cconn->ex.doh_ticket = 0;
+    cconn->ex.doh_body = false;
     cconn->ex.fcgi_script.clear();
     cconn->ex.fcgi_filename.clear();
     cconn->ex.fcgi_path_info.clear();

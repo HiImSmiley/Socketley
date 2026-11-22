@@ -6,6 +6,7 @@
 #include "../../shared/net/mesh_defaults.h"
 #include <string>
 #include <string_view>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
@@ -121,6 +122,9 @@ static constexpr uint32_t PROXY_DRAIN_LIMIT_BYTES = 64u << 20;
 //
 // A connection holds one because HTTP/1.1 has one exchange at a time.  An HTTP/2 stream is this same exchange
 // without a connection of its own, which is why it is a type and not a stretch of the struct below.
+// proxy_doh.cpp's reading of a DoH request.
+struct doh_parts;
+
 struct proxy_exchange
 {
     // Read on CQE dispatch, so first in the object.  Measured: the connection's two hot cache lines end at `ssl`,
@@ -210,6 +214,11 @@ struct proxy_exchange
     // Turn stamps: the request's head complete, and the backend asked for it or, after a fresh connect, connected.
     uint64_t began_ns{0};
     uint64_t backend_ns{0};
+
+    // An entrance's DoH request handed to a resolver's mailbox (proxy_doh.cpp): the ticket its answer comes back
+    // under, 0 for none; and a POST whose body is still arriving, to be handed over once it is whole.
+    uint32_t doh_ticket{0};
+    bool doh_body{false};
 };
 
 // An HTTP/2 session and one stream's protocol state, opaque here for the same reason the storage keeps them so:
@@ -263,6 +272,14 @@ struct fcgi_file
 struct fcgi_file_pump final : io_handler
 {
     explicit fcgi_file_pump(event_loop& loop) : io(loop, this) {}
+    void on_cqe(struct io_uring_cqe* cqe) override { io.on_cqe(cqe); }
+    socketley::file_io io;
+};
+
+// The waits of an entrance's DoH mailbox socket (proxy_doh.cpp), on the runtime's ring under an owner of their own.
+struct proxy_doh_pump final : io_handler
+{
+    explicit proxy_doh_pump(event_loop& loop) : io(loop, this) {}
     void on_cqe(struct io_uring_cqe* cqe) override { io.on_cqe(cqe); }
     socketley::file_io io;
 };
@@ -945,6 +962,47 @@ private:
     void entrance_certify();
     // The route for a host name, exact before wildcard; nullptr for none.
     entrance_route* entrance_find(std::string_view host);
+    // proxy_doh.cpp: a resolver's DoH by its mailboxes, for a name the table's `doh` lines give. A request to
+    // /dns-query whose DNS message is in hand goes to one as a message on a SOCK_SEQPACKET connection (doh_box.h) and
+    // is answered here from the message that comes back; false relays it to the route as any other request.
+    struct entrance_doh
+    {
+        std::vector<std::string> boxes;   // the mailboxes' socket paths, every shard of every runtime of the name
+        uint32_t next{0};
+    };
+    // A connection to one mailbox, made on its first question; questions it has no room for wait in `owed`.
+    struct doh_link
+    {
+        std::string path;
+        int fd{-1};
+        bool armed{false};
+        bool out_armed{false};
+        std::deque<std::string> owed;
+        // Not tried again before this, after a connect that failed: the mailbox is not there.
+        std::chrono::steady_clock::time_point retry_at{};
+    };
+    struct doh_waiting
+    {
+        int fd{-1};
+        uint32_t generation{0};
+        uint32_t link{0};
+        std::chrono::steady_clock::time_point deadline{};
+    };
+    bool doh_direct(proxy_client_connection* conn);
+    void doh_more(proxy_client_connection* conn);
+    bool doh_send(proxy_client_connection* conn, entrance_doh& d, const doh_parts& r, std::string_view msg);
+    bool doh_open();
+    void doh_close();
+    doh_link* doh_link_for(const std::string& path, uint32_t& index);
+    void doh_link_arm(uint32_t index);
+    void doh_link_ready(uint32_t index);
+    void doh_link_flush(uint32_t index);
+    void doh_link_lost(uint32_t index);
+    void doh_answer(const uint8_t* d, size_t n);
+    void doh_respond(proxy_client_connection* conn, std::string_view status, std::string_view type,
+                     std::string_view body, int64_t max_age);
+    void doh_sweep();
+    void doh_arm_sweep();
     // A runtime of conn->ex.host's route, round robin over those available; on a
     // retry, one other than the one that just failed.
     const backend_info* entrance_select(proxy_client_connection* conn, bool retry);
@@ -1430,6 +1488,15 @@ private:
     proxy_auth m_auth;
     uint16_t m_https_redirect{0};
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> m_entrance_exact;
+    // The `doh` lines of the table, the connections to the mailboxes, and the requests waiting on one by their ticket.
+    std::unordered_map<std::string, entrance_doh, string_hash, string_equal> m_entrance_doh;
+    std::unique_ptr<proxy_doh_pump> m_doh_pump;
+    std::vector<doh_link> m_doh_links;
+    bool m_doh_sweep_armed{false};
+    uint32_t m_doh_next_ticket{0};
+    std::unordered_map<uint32_t, doh_waiting> m_doh_waiting;
+    std::string m_doh_frame;
+    std::vector<uint8_t> m_doh_in;
     // "*.ui.example.com" kept as ".ui.example.com", longest first, so the most
     // specific wildcard answers.
     std::vector<std::pair<std::string, entrance_route>> m_entrance_wild;

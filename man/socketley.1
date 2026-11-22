@@ -16418,7 +16418,19 @@ of its records' smallest TTL. With
 the entrance routes those names to it and serves them over TLS, HTTP/2 and
 HTTP/3, so
 .BI https:// name /dns\-query
-is the resolver's address for browsers and phones. The client is the address
+is the resolver's address for browsers and phones. The entrance takes a
+request's DNS message out itself and hands it to the resolver as one message,
+on a connection to the DoH mailbox each shard serving DoH opens beside the
+resolver's own
+.RI ( daemon\-socket .rt/ name .resolver/doh\- shard .sock),
+naming the client it saw, and writes the answer as the listener would; a
+request it cannot take apart (another method, a body of another type or of no
+stated length) goes to the listener, and so does every request while no mailbox
+is there to take it.
+.B socketley stats
+counts those handed over as
+.BR doh_direct .
+The client is the address
 the entrance forwards in X\-Forwarded\-For, taken only from a connection of
 this machine (127.0.0.1, ::1 or the socket) whose process runs as this user,
 root or the daemon's account, which the kernel says of the peer's own socket:

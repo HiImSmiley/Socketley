@@ -358,6 +358,12 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   whoever the account was secured against signs in no more, and `enable` brings
   none back.
 
+- DoH through the entrance no longer crosses a second connection: the entrance
+  takes the DNS message out of the request and hands it to the resolver as one
+  message on a connection to a DoH mailbox beside the resolver's own, and writes
+  the HTTP answer itself. A request it cannot take apart still goes to the `--doh`
+  listener, which answers it as before. `doh_direct` counts those handed over.
+
 - A resolver with `--shards` keeps one cache for all its shards, `--maxmemory`
   in size: each shard kept a cache of its own share, so a name was resolved
   once per shard and the hit ratio fell with every shard added. A shard that is

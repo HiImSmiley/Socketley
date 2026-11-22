@@ -2,20 +2,34 @@
 #include "dns_instance.h"
 #include "dns_resolve.h"
 
+#include "../../shared/dns/doh_box.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/http/doh.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/http/status.h"
 #include "../../shared/ipc/daemon_client.h"
+#include "../../shared/loop/file_io.h"
+#include "../../shared/net/dns_client.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/peer_uid.h"
+#include "../../shared/persist/paths.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/thread_buffer.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/un.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
 
 namespace socketley::dns
 {
@@ -88,12 +102,25 @@ size_t doh_connections()
 
 }   // namespace
 
+// The DoH mailbox's waits on the ring, under an owner of their own, so the runtime's dispatch never sees them.
+struct doh_server::box_pump final : io_handler
+{
+    explicit box_pump(event_loop& l) : loop(l), io(l, this) {}
+    void on_cqe(struct io_uring_cqe* cqe) override { io.on_cqe(cqe); }
+    event_loop& loop;
+    socketley::file_io io;
+};
+
 doh_server::doh_server(dns_instance& owner, event_loop& loop, io_handler* handler, resolve_role& role)
-    : m_owner(owner), m_role(role), m_http(loop, handler, owner, *this, doh_connections())
+    : m_owner(owner), m_role(role), m_http(loop, handler, owner, *this, doh_connections()),
+      m_box(std::make_unique<box_pump>(loop))
 {
 }
 
-doh_server::~doh_server() = default;
+doh_server::~doh_server()
+{
+    close_box();
+}
 
 bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
 {
@@ -106,12 +133,264 @@ bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
         return false;
     }
     m_http.start_accepting();
+    // Without its mailbox the entrance relays every request over HTTP/1.1, as before there was one: slower, not lost.
+    if (std::string box_why; !open_box(box_why))
+        LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the DoH mailbox could not be opened, " + box_why +
+                  "; the entrance relays DoH over HTTP/1.1").c_str());
     return true;
 }
 
 void doh_server::stop()
 {
     m_http.stop();
+    close_box();
+}
+
+void doh_server::close_box()
+{
+    for (auto& [id, c] : m_box_conns)
+        if (c.fd >= 0)
+            ::close(c.fd);
+    m_box_conns.clear();
+    if (m_box_fd >= 0)
+    {
+        ::close(m_box_fd);
+        m_box_fd = -1;
+        ::unlink(m_box_path.c_str());
+    }
+    // A wait still owed names the pump, so a pump with one is kept for the process's life, where it stays reachable:
+    // the listener's accept wait is always armed, and a pump let go of every stop was a leak a stop.
+    if (m_box)
+    {
+        m_box->loop.deregister_owner(m_box.get());
+        if (m_box->io.inflight() > 0)
+        {
+            static auto* const kept = new std::vector<std::unique_ptr<box_pump>>();
+            kept->push_back(std::move(m_box));
+        }
+        m_box.reset();
+    }
+}
+
+bool doh_server::open_box(std::string& why)
+{
+    if (!m_box)
+        return false;
+    const std::filesystem::path dir =
+        resolver_mailbox_dir(socketley_paths::resolve().socket_path.string(), m_owner.get_name());
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    m_box_path = (dir / socketley::dns::doh_box::socket_name(m_owner.get_shard_index())).string();
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (m_box_path.size() >= sizeof a.sun_path)
+    {
+        why = m_box_path + " is too long a path for a unix socket";
+        return false;
+    }
+    std::memcpy(a.sun_path, m_box_path.c_str(), m_box_path.size() + 1);
+    m_box_fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (m_box_fd < 0)
+    {
+        why = std::strerror(errno);
+        return false;
+    }
+    ::unlink(m_box_path.c_str());
+    if (::bind(m_box_fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || ::listen(m_box_fd, 64) != 0)
+    {
+        why = m_box_path + ": " + std::strerror(errno);
+        ::close(m_box_fd);
+        m_box_fd = -1;
+        return false;
+    }
+    ::chmod(m_box_path.c_str(), 0660);
+    m_box_in.resize(socketley::dns::doh_box::question_head + 255 + max_message);
+    m_box_out.resize(socketley::dns::doh_box::answer_head + max_message);
+    arm_box();
+    return true;
+}
+
+void doh_server::arm_box()
+{
+    if (m_box_armed || m_box_fd < 0 || !m_box)
+        return;
+    m_box_armed = m_box->io.poll(m_box_fd, POLLIN, [this](int64_t) {
+        m_box_armed = false;
+        box_accept();
+    });
+}
+
+void doh_server::box_accept()
+{
+    if (m_box_fd < 0)
+        return;
+    for (;;)
+    {
+        const int fd = ::accept4(m_box_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0)
+            break;
+        // Only this user, root and the packaged daemon's account may hand a question over, and name its client: the
+        // credentials of the process that connected, which the kernel took at its connect.
+        ucred cr{};
+        socklen_t len = sizeof cr;
+        if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) != 0 || !socketley::peer_trusted(cr.uid))
+        {
+            ::close(fd);
+            continue;
+        }
+        // Answers wait in this socket's send buffer until the entrance reads them.
+        const int big = 4 << 20;
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+        const uint64_t id = ++m_box_next;
+        m_box_conns[id].fd = fd;
+        arm_conn(id);
+    }
+    arm_box();
+}
+
+void doh_server::arm_conn(uint64_t id)
+{
+    const auto it = m_box_conns.find(id);
+    if (it == m_box_conns.end() || it->second.armed || !m_box)
+        return;
+    it->second.armed = m_box->io.poll(it->second.fd, POLLIN, [this, id](int64_t) {
+        if (const auto c = m_box_conns.find(id); c != m_box_conns.end())
+            c->second.armed = false;
+        conn_ready(id);
+    });
+    if (!it->second.armed)
+        conn_close(id);
+}
+
+void doh_server::conn_close(uint64_t id)
+{
+    const auto it = m_box_conns.find(id);
+    if (it == m_box_conns.end())
+        return;
+    // A wait still armed on it ends with the close, and finds the connection gone.
+    ::close(it->second.fd);
+    m_box_conns.erase(it);
+}
+
+void doh_server::conn_ready(uint64_t id)
+{
+    // A batch a wake, so a flood of questions lets the loop's other work have its turn between batches.
+    for (int k = 0; k < 64; ++k)
+    {
+        const auto it = m_box_conns.find(id);
+        if (it == m_box_conns.end())
+            return;
+        const ssize_t n = ::recv(it->second.fd, m_box_in.data(), m_box_in.size(), MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+        {
+            conn_close(id);
+            return;
+        }
+        if (n < 0)
+            break;
+        box_question(id, m_box_in.data(), static_cast<size_t>(n));
+    }
+    arm_conn(id);
+}
+
+void doh_server::box_question(uint64_t id, const uint8_t* d, size_t n)
+{
+    namespace box = socketley::dns::doh_box;
+    box::question q;
+    if (!box::take_question(d, n, q))
+        return;
+    ++m_c.requests;
+    ++m_c.direct;
+    ((q.flags & box::flag_post) ? m_c.post : m_c.get) += 1;
+    uint8_t head[box::answer_head];
+    const std::string device(q.device);
+    if (!m_role.admits(q.client, device))
+    {
+        ++m_c.forbidden;
+        box::put_answer_head(head, q.ticket, box::verdict::forbidden);
+        box_send(id, head, nullptr, 0);
+        return;
+    }
+    uint8_t* const out = m_box_out.data() + box::answer_head;
+    size_t len = 0;
+    const auto o = m_role.serve(q.msg, q.len, q.client, transport::doh, out, max_message, len, device);
+    if (o == resolve_role::outcome::answered && len > 0)
+    {
+        box::put_answer_head(m_box_out.data(), q.ticket, box::verdict::answered);
+        box_send(id, m_box_out.data(), out, len);
+        return;
+    }
+    if (o != resolve_role::outcome::miss)
+    {
+        box::put_answer_head(head, q.ticket, box::verdict::not_a_query);
+        box_send(id, head, nullptr, 0);
+        return;
+    }
+    const uint32_t ticket = q.ticket;
+    m_role.resolve(q.msg, q.len, q.client, transport::doh, [this, id, ticket](const uint8_t* m, size_t l) {
+        uint8_t h[box::answer_head];
+        box::put_answer_head(h, ticket, l > 0 ? box::verdict::answered : box::verdict::no_answer);
+        box_send(id, h, m, l);
+    }, device);
+}
+
+void doh_server::box_send(uint64_t id, const uint8_t* head, const uint8_t* msg, size_t len)
+{
+    namespace box = socketley::dns::doh_box;
+    const auto it = m_box_conns.find(id);
+    if (it == m_box_conns.end())
+        return;   // an entrance gone: nobody to answer
+    box_conn& c = it->second;
+    if (c.owed.empty())
+    {
+        iovec iov[2] = {{const_cast<uint8_t*>(head), box::answer_head}, {const_cast<uint8_t*>(msg), len}};
+        msghdr m{};
+        m.msg_iov = iov;
+        m.msg_iovlen = len > 0 ? 2 : 1;
+        if (::sendmsg(c.fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0)
+            return;
+        if (errno != EAGAIN && errno != ENOBUFS)
+        {
+            conn_close(id);
+            return;
+        }
+    }
+    // The entrance has not read what it was sent yet: kept in order, and sent once the connection has room again.
+    std::string w(reinterpret_cast<const char*>(head), box::answer_head);
+    if (len > 0)
+        w.append(reinterpret_cast<const char*>(msg), len);
+    c.owed.push_back(std::move(w));
+    if (!c.out_armed && m_box)
+        c.out_armed = m_box->io.poll(c.fd, POLLOUT, [this, id](int64_t) {
+            if (const auto f = m_box_conns.find(id); f != m_box_conns.end())
+                f->second.out_armed = false;
+            box_flush(id);
+        });
+}
+
+void doh_server::box_flush(uint64_t id)
+{
+    const auto it = m_box_conns.find(id);
+    if (it == m_box_conns.end())
+        return;
+    box_conn& c = it->second;
+    while (!c.owed.empty())
+    {
+        if (::send(c.fd, c.owed.front().data(), c.owed.front().size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+        {
+            if (errno == EAGAIN || errno == ENOBUFS)
+                break;
+            conn_close(id);
+            return;
+        }
+        c.owed.pop_front();
+    }
+    if (!c.owed.empty() && !c.out_armed && m_box)
+        c.out_armed = m_box->io.poll(c.fd, POLLOUT, [this, id](int64_t) {
+            if (const auto f = m_box_conns.find(id); f != m_box_conns.end())
+                f->second.out_armed = false;
+            box_flush(id);
+        });
 }
 
 bool doh_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
@@ -224,15 +503,16 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
             continue;
         }
         const auto* q = reinterpret_cast<const uint8_t*>(msg.data());
-        std::string out(max_message, '\0');
+        // The answer written into the thread's scratch and copied into the response: a buffer of max_message made
+        // and cleared for each request was 64 KiB of memset an answer of a hundred bytes paid for.
+        struct doh_answer_site;
+        uint8_t* const out = socketley::thread_buffer<uint8_t, max_message, doh_answer_site>();
         size_t n = 0;
-        const auto o = m_role.serve(q, msg.size(), client, transport::doh, reinterpret_cast<uint8_t*>(out.data()),
-                                    out.size(), n, device);
+        const auto o = m_role.serve(q, msg.size(), client, transport::doh, out, max_message, n, device);
         if (o == resolve_role::outcome::answered && n > 0)
         {
-            out.resize(n);
-            respond(*c, 200, socketley::http::doh::media_type, out,
-                    socketley::http::doh::max_age(reinterpret_cast<const uint8_t*>(out.data()), n));
+            respond(*c, 200, socketley::http::doh::media_type,
+                    std::string_view(reinterpret_cast<const char*>(out), n), socketley::http::doh::max_age(out, n));
             continue;
         }
         if (o != resolve_role::outcome::miss)

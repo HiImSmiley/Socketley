@@ -422,6 +422,8 @@ constexpr field dns_fields[] = {
     counter("doq_protocol_errors", "socketley_dns_doq_protocol_errors_total",
             "DoQ connections ended for a protocol error (RFC 9250 4.3)."),
     counter("doh_forbidden", "socketley_dns_doh_forbidden_total", "DoH requests from clients --recursion does not name."),
+    counter("doh_direct", "socketley_dns_doh_direct_total",
+            "DoH requests the entrance handed to the resolver through its DoH mailbox, not over HTTP/1.1."),
     histogram("upstream_rtt", "socketley_dns_upstream_rtt_seconds",
               "Upstream exchanges of a resolver from the question sent to its answer, in loop turns."),
     histogram("resolve_latency", "socketley_dns_resolve_duration_seconds",

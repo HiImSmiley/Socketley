@@ -781,9 +781,11 @@ void dns_run::doq_ask(const doq_server::question& q, doq_server::answer_fn answe
     const sockaddr_storage peer = *q.peer;
     if (m_role && q.len >= header_len && !(q.msg[2] & 0x80) && !own_name(q.msg, q.len) && m_role->admits(peer, q.device))
     {
-        std::vector<uint8_t> out(max_message);
+        // The thread's scratch, not a buffer of max_message made and cleared for each question.
+        struct doq_answer_site;
+        uint8_t* const out = thread_buffer<uint8_t, max_message, doq_answer_site>();
         size_t n = 0;
-        const auto o = m_role->serve(q.msg, q.len, peer, transport::doq, out.data(), out.size(), n, q.device);
+        const auto o = m_role->serve(q.msg, q.len, peer, transport::doq, out, max_message, n, q.device);
         if (o == resolve_role::outcome::miss)
         {
             m_role->resolve(
@@ -791,18 +793,19 @@ void dns_run::doq_ask(const doq_server::question& q, doq_server::answer_fn answe
                 [answer](const uint8_t* m, size_t len) { answer(m, len); }, q.device);
             return;
         }
-        answer(out.data(), o == resolve_role::outcome::answered ? n : 0);
+        answer(out, o == resolve_role::outcome::answered ? n : 0);
         return;
     }
-    std::vector<uint8_t> out(max_message);
+    struct doq_zone_site;
+    uint8_t* const out = thread_buffer<uint8_t, max_message, doq_zone_site>();
     answer_meta meta;
     // No transfer over DoQ: --transfer's are TCP's.
-    const size_t n = m_zones ? socketley::dns::answer(*m_zones, q.msg, q.len, out.data(), max_message, /*tcp=*/true,
+    const size_t n = m_zones ? socketley::dns::answer(*m_zones, q.msg, q.len, out, max_message, /*tcp=*/true,
                                                       false, meta)
                              : 0;
     if (n)
         count(meta);
-    answer(out.data(), meta.xfr ? 0 : n);
+    answer(out, meta.xfr ? 0 : n);
 }
 
 bool dns_run::open_dot(std::string& why)
@@ -2554,7 +2557,8 @@ std::string dns_instance::stats_lines() const
             << "doh_get:" << d.get << "\n"
             << "doh_post:" << d.post << "\n"
             << "doh_refused:" << d.refused << "\n"
-            << "doh_forbidden:" << d.forbidden << "\n";
+            << "doh_forbidden:" << d.forbidden << "\n"
+            << "doh_direct:" << d.direct << "\n";
     }
     return out.str();
 }

@@ -9,6 +9,7 @@
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/peer_address.h"
+#include "../../shared/util/thread_buffer.h"
 #include "../../shared/ipc/daemon_client.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -620,13 +621,15 @@ void resolve_role::mailbox_done(int res)
         if (fd >= 0 && n > 0 &&
             ::sendto(fd, m, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&from), from_len) < 0) {}
     };
-    std::vector<uint8_t> out(max_message);
+    // The thread's scratch, not a buffer of max_message made and cleared for each question.
+    struct mailbox_answer_site;
+    uint8_t* const out = thread_buffer<uint8_t, max_message, mailbox_answer_site>();
     size_t n = 0;
     const size_t len = static_cast<size_t>(res);
-    switch (serve(m_box_buf, len, peer, transport::mailbox, out.data(), out.size(), n))
+    switch (serve(m_box_buf, len, peer, transport::mailbox, out, max_message, n))
     {
         case outcome::answered:
-            reply(out.data(), n);
+            reply(out, n);
             break;
         case outcome::miss:
             resolve(m_box_buf, len, peer, transport::mailbox, reply);
