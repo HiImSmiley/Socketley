@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <linux/neighbour.h>
 #include <linux/rtnetlink.h>
 #include <linux/wireguard.h>
 #include <sys/socket.h>
@@ -239,6 +240,46 @@ TEST_CASE("a message is built aligned: its length set, attributes padded to four
     CHECK_FALSE(inner.next(k));
     CHECK_FALSE(as.next(a));
     CHECK_FALSE(as.bad());
+}
+
+TEST_CASE("a neighbour entry read: its address and MAC, v4 and v6; one with no address is none, no MAC is unresolved")
+{
+    const auto neigh = [](uint8_t family, std::string_view dst, std::string_view lladdr) {
+        nl::message m(RTM_NEWNEIGH, 0, 1);
+        ndmsg n{};
+        n.ndm_family = family;
+        n.ndm_ifindex = 3;
+        n.ndm_state = NUD_REACHABLE;
+        m.fixed(n);
+        if (!dst.empty())
+            m.attr(NDA_DST, dst);
+        if (!lladdr.empty())
+            m.attr(NDA_LLADDR, lladdr);
+        return m.bytes();
+    };
+    const std::string mac("\x3c\x22\xfb\x12\x34\x56", 6);
+    rtnl::neigh_info ni;
+    REQUIRE(rtnl::parse_neighbour(header_of(neigh(AF_INET, std::string("\xc0\xa8\x01\x28", 4), mac)), ni));
+    CHECK(ni.index == 3);
+    CHECK(ni.addr.family == AF_INET);
+    CHECK(ni.addr.bits == 32);
+    CHECK(std::memcmp(ni.addr.addr, "\xc0\xa8\x01\x28", 4) == 0);
+    CHECK(ni.lladdr == mac);
+    CHECK(ni.state == NUD_REACHABLE);
+    std::string v6(16, '\0');
+    v6[0] = static_cast<char>(0xfe);
+    v6[1] = static_cast<char>(0x80);
+    v6[15] = 1;
+    REQUIRE(rtnl::parse_neighbour(header_of(neigh(AF_INET6, v6, mac)), ni));
+    CHECK(ni.addr.family == AF_INET6);
+    CHECK(ni.addr.bits == 128);
+    // Unresolved: no MAC yet.
+    REQUIRE(rtnl::parse_neighbour(header_of(neigh(AF_INET, std::string("\x0a\x00\x00\x05", 4), {})), ni));
+    CHECK(ni.lladdr.empty());
+    // No address, a wrong-sized one, another family: none.
+    CHECK_FALSE(rtnl::parse_neighbour(header_of(neigh(AF_INET, {}, mac)), ni));
+    CHECK_FALSE(rtnl::parse_neighbour(header_of(neigh(AF_INET, std::string("\x0a\x00", 2), mac)), ni));
+    CHECK_FALSE(rtnl::parse_neighbour(header_of(neigh(AF_BRIDGE, std::string("\x0a\x00\x00\x05", 4), mac)), ni));
 }
 
 TEST_CASE("a datagram of several messages is read one by one, and a cut or lying one is bad")
