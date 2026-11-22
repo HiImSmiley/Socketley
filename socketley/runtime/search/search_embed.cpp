@@ -59,6 +59,7 @@ const std::vector<float>* embed_service::cached(const embedder_config& c, std::s
     const auto it = m_cache.find(embed_tag(c.fingerprint(), text));
     if (it == m_cache.end())
         return nullptr;
+    ++m_fig.cache_hits;
     m_lru.splice(m_lru.begin(), m_lru, it->second);
     return &it->second->second;
 }
@@ -93,10 +94,7 @@ void embed_service::embed(const embedder_config& c, std::vector<std::string> tex
     std::vector<size_t> where;
     for (size_t i = 0; i < texts.size(); ++i)
         if (const auto* v = cached(c, texts[i]))
-        {
             have[i] = *v;
-            ++m_fig.cache_hits;
-        }
         else
         {
             ++m_fig.cache_misses;
