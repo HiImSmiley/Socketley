@@ -220,6 +220,8 @@ inline constexpr setting table[] = {
      "the mailbox directory of the dns runtime daemon.resolver names, which the daemon sets for its workers"},
     {"SOCKETLEY_DNS_LIST_REFRESH", kind::number, audience::test, 1, 31536000, "86400",
      "how many seconds a dns runtime keeps a list it fetched from a URL before it asks for it again"},
+    {"SOCKETLEY_DNS_CLUSTER", kind::text, audience::test, 0, 0, "none",
+     "where a cluster's resolvers keep their policy and their lists' files alike, which the daemon sets from --cluster"},
     {"SOCKETLEY_DNS_HOLDDOWN_S", kind::number, audience::test, 1, 31536000, "2592000",
      "the RFC 5011 hold-down in seconds: how long a new root key is seen before a resolver trusts it"},
     {"SOCKETLEY_DNS_ROOT_XFR", kind::text, audience::test, 0, 0, "the root's transfer servers",

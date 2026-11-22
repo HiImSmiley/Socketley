@@ -1339,6 +1339,7 @@ void resolve_role::tick()
     follow_mesh();
     follow_trust();
     follow_root();
+    follow_cluster();
     if (m_lists_leader)
         fetch_lists(false);
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))

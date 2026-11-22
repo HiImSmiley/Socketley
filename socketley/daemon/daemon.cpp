@@ -811,6 +811,10 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
         const std::string box = socketley::resolver_mailbox_dir(paths.socket_path.string(), config.resolver);
         ::setenv("SOCKETLEY_DNS_RESOLVER", box.c_str(), 1);
     }
+    // A cluster's resolvers keep their policy and their lists' files alike through <cluster>/dns, which the workers
+    // inherit by name.
+    if (!config.cluster.empty())
+        ::setenv("SOCKETLEY_DNS_CLUSTER", (config.cluster + "/dns").c_str(), 1);
 
     // The ring setting reaches the loop here because init() is a few lines
     // down, and only where the command line said nothing: a flag typed at the

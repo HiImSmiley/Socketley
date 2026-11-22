@@ -327,6 +327,22 @@ private:
     // A question to a root server answered from the local zone: true when it was, the answer handed over next turn.
     bool root_answer(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp);
     void hand_root_answers();
+    // ─── The cluster (dns_cluster.cpp) ───
+    // The policy file and each list that is a file of this machine, kept alike across the cluster's nodes through
+    // SOCKETLEY_DNS_CLUSTER/<name>/: the node that changes one writes it there with the time, the others take the
+    // newest. Shard 0's, every tick.
+    struct synced
+    {
+        std::string local;          // the file here
+        std::string shared;         // its copy in the cluster directory
+        list_stamp local_stamp, shared_stamp;
+        uint64_t hash{0};           // of the content in force
+        int64_t ms{0};              // when that content was made, on whichever node
+        bool begun{false};
+    };
+    std::vector<synced> m_synced;
+    std::string m_synced_from;      // the policy path and list flags m_synced was made for
+    void follow_cluster();
     // An event for daemon.events, retained under dns/<name>/<sub> (shard 0's to tell).
     void event(std::string_view sub, std::string json) const;
     // ─── Trust (dns_trust.cpp) ───

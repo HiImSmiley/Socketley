@@ -28594,6 +28594,21 @@ before it asks for it again. Default: 86400 (see
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_DNS_CLUSTER
+Where a cluster's resolvers keep their policy and their lists' files alike: the
+daemon sets it to
+.IB cluster /dns
+from
+.BR \-\-cluster .
+Each resolver's shard 0 writes its policy file and each list that is a file
+of its machine there when it changes, stamped with the time and the node, and
+takes a copy there newer than its own, so a device, a group or a rule made on
+one node is in force on every node within a second or two; a list fetched
+from a URL is fetched by each node. Each node keeps its own cache and its own
+statistics.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_DNS_HOLDDOWN_S
 A test aid: RFC 5011's hold\-down in seconds, how long a new root key is seen
 before a resolver trusts it. Default: 2592000, 30 days (see
