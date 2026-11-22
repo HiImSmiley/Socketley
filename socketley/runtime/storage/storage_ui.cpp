@@ -2,6 +2,9 @@
 // what the runtime holds, through /~dav/, /~share/ and /~media/; its sign-in, a cookie sealed with the access key's own
 // secret (/~ui/session); the films each user has part watched (/~ui/progress); and who else a library is shared with
 // (/~ui/access).
+#include "storage_instance.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/ipc/call_markers.h"
 #include "storage_run.h"
 #include "../../shared/util/deflate.h"
 #include "../../shared/http/encoding.h"
@@ -2079,6 +2082,56 @@ void storage_run::ui_users(const std::shared_ptr<conn>& c)
     if (c->anonymous || !c->user)
     {
         app_reply(c, 403, "Users are listed to a user; sign in first.\n");
+        return;
+    }
+    // ?q= with --idp: the idp's people search, so the share dialog finds an account as its name is typed; what an
+    // account may see of others alone: no e-mail, nobody hidden or disabled.
+    if (const std::string q(c->req.get_query("q")); !q.empty() && !m_owner.get_idp().empty())
+    {
+        auto* mgr = m_owner.get_runtime_manager();
+        if (!mgr)
+        {
+            app_reply(c, 503, "The identity provider cannot be asked.\n");
+            return;
+        }
+        if (!m_asker)
+            m_asker = std::make_unique<socketley::runtime_asker>(mgr->requests(), std::string(m_owner.get_name()));
+        std::string line = q;
+        std::replace(line.begin(), line.end(), '\n', ' ');
+        std::weak_ptr<conn> weak = c;
+        const bool asked = m_asker->ask(
+            m_owner.get_idp(), std::string(socketley::idp::command_marker) + "find-users\n" + line + "\n10",
+            [this, weak](request_status st, std::string_view reply) {
+                auto cc = weak.lock();
+                if (!cc || cc->dead)
+                    return;
+                socketley::json::jvalue d;
+                if (st != request_status::ok || reply.starts_with("error") ||
+                    !socketley::json::json_reader(reply).document(d))
+                {
+                    app_reply(cc, 502, "The identity provider did not answer.\n");
+                    return;
+                }
+                std::string o = "{\"users\":[";
+                bool first = true;
+                if (const auto* list = socketley::json::member(d, "users"); list && list->k == socketley::json::jvalue::kind::array)
+                    for (const auto& u : list->items)
+                    {
+                        const auto* hidden = socketley::json::member(u, "hidden");
+                        const auto* disabled = socketley::json::member(u, "disabled");
+                        if ((hidden && hidden->b) || (disabled && disabled->b))
+                            continue;
+                        o += first ? "{\"id\":" : ",{\"id\":";
+                        first = false;
+                        o += socketley::json::quote(socketley::json::string_of(u, "username"));
+                        o += ",\"name\":";
+                        o += socketley::json::quote(socketley::json::string_of(u, "name"));
+                        o += "}";
+                    }
+                app_reply(cc, 200, o + "]}", "application/json");
+            });
+        if (!asked)
+            app_reply(c, 503, "The identity provider cannot be asked.\n");
         return;
     }
     iam_state st;

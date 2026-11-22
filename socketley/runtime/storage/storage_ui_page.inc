@@ -2071,7 +2071,16 @@ function accessDlg(lib) {
   const T = el('table', { class: 'mtbl' });
   const who = el('input', { class: 'inp', placeholder: 'User name', spellcheck: 'false', autocomplete: 'off', list: 'skl-users' });
   const known = el('datalist', { id: 'skl-users' });
-  api('GET', '/~ui/users').then(r => r.ok ? r.json() : null).then(d => { if (d) for (const u of d.users) if (u.id !== (me && me.user)) known.append(el('option', { value: u.id, label: u.name !== u.id ? u.name : '' })); }).catch(() => {});
+  const offer = d => { known.textContent = ''; if (d) for (const u of d.users) if (u.id !== (me && me.user)) known.append(el('option', { value: u.id, label: u.name && u.name !== u.id ? u.name : '' })); };
+  api('GET', '/~ui/users').then(r => r.ok ? r.json() : null).then(offer).catch(() => {});
+  // As a name is typed, the people the identity provider finds by it (where the runtime signs in through one).
+  let peopleT = 0;
+  who.addEventListener('input', () => {
+    clearTimeout(peopleT);
+    const q = who.value.trim();
+    if (!q) return;
+    peopleT = setTimeout(() => api('GET', '/~ui/users?q=' + encodeURIComponent(q)).then(r => r.ok ? r.json() : null).then(d => { if (d && who.value.trim() === q) offer(d); }).catch(() => {}), 200);
+  });
   const lvl = el('select', { class: 'inp', style: 'flex:none;width:auto' }, el('option', { value: 'read', text: 'Can view' }), el('option', { value: 'write', text: 'Can edit' }));
   const set = async (user, access) => {
     try { await must(await api('POST', '/~ui/access', { body: JSON.stringify({ bucket: lib, user, access }) })); fill(); toast(access === 'none' ? user + ' no longer has access' : 'Shared with ' + user); }

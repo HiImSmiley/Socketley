@@ -23,6 +23,7 @@
 
 #include <sys/types.h>
 
+#include "../../shared/ipc/runtime_ask.h"
 #include "../../shared/net/read_buffer.h"
 #include "../../shared/net/failure_bar.h"
 #include "sync_runners.h"
@@ -1565,6 +1566,8 @@ public:
 
 private:
     storage_instance& m_owner;
+    // Questions to other runtimes by name (the idp's people search for the share dialog), made on first use.
+    std::unique_ptr<socketley::runtime_asker> m_asker;
     event_loop&       m_loop;
     file_io           m_io;
     // Helper threads that take the digests of large bodies; declared before
