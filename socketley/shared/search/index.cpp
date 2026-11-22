@@ -33,7 +33,8 @@ text_rules index_settings::text() const
 bool index_settings::cuts_differently(const index_settings& o) const
 {
     return separator_tokens != o.separator_tokens || non_separator_tokens != o.non_separator_tokens ||
-           dictionary != o.dictionary || stop_words != o.stop_words || cjk_pairs != o.cjk_pairs;
+           dictionary != o.dictionary || stop_words != o.stop_words || cjk_pairs != o.cjk_pairs ||
+           roles.stem != o.roles.stem;
 }
 
 bool pattern_matches(std::string_view pattern, std::string_view name)

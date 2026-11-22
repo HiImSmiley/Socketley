@@ -1,4 +1,5 @@
 #include "search_json.h"
+#include "../../shared/search/stem.h"
 
 #include <algorithm>
 #include <charconv>
@@ -751,7 +752,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     }
     for (const auto& [name, value] : patch.members)
     {
-        bool known = name == tenant_filter_setting;
+        bool known = name == tenant_filter_setting || name == "x-socketley-stemming";
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
         if (!known)
@@ -766,6 +767,22 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     jvalue next = settings;
     for (const auto& [name, value] : patch.members)
     {
+        // socketley's own: a stemming language (ISO 639) or null for none, shown only once set.
+        if (name == "x-socketley-stemming")
+        {
+            if (value.k == jvalue::kind::null)
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-stemming"; });
+            else if (value.k == jvalue::kind::string && stemmer::snowball_name(value.s))
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("invalid_settings_stemming",
+                               "Invalid value at `.x-socketley-stemming`: expected a language Snowball stems, such as "
+                               "`en` or `deu`, or null.");
+                return false;
+            }
+            continue;
+        }
         // socketley's own: a filter as a string, shown only once set, so a Meilisearch client never sees it.
         if (name == tenant_filter_setting)
         {
@@ -892,6 +909,8 @@ index_settings typed_settings(const jvalue& s)
         t.facet_search = fs->b;
     if (const jvalue* ps = value_at(s, "prefixSearch"); ps && ps->k == jvalue::kind::string)
         t.prefix_search = ps->s != "disabled";
+    if (const jvalue* st = value_at(s, "x-socketley-stemming"); st && st->k == jvalue::kind::string)
+        t.roles.stem = st->s;
     if (const jvalue* la = value_at(s, "localizedAttributes"); la && la->k == jvalue::kind::array)
         for (const auto& rule : la->items)
         {

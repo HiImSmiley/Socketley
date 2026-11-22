@@ -78,6 +78,8 @@ struct field_roles
 {
     std::optional<std::vector<std::string>> words, facets;
     std::vector<std::string> grams, runs;
+    // A language: each word is also indexed by its stem, as "\x01" + the stem, at the word's position.
+    std::string stem;
     // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
     bool positions{true};
     // A document whose stored form would pass this many bytes is indexed whole but stored as {"_cut":true}; 0 for no

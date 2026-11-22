@@ -1,4 +1,5 @@
 #include "segment.h"
+#include "stem.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -373,8 +374,9 @@ constexpr uint32_t max_position = 65536;
 class flattener
 {
 public:
-    flattener(builder& b, field_map& fields, const text_cutter& cutter, ordinal o, const field_roles* roles)
-        : m_b(b), m_fields(fields), m_cutter(cutter), m_o(o), m_roles(roles)
+    flattener(builder& b, field_map& fields, const text_cutter& cutter, ordinal o, const field_roles* roles,
+              const stemmer* stems = nullptr)
+        : m_b(b), m_fields(fields), m_cutter(cutter), m_o(o), m_roles(roles), m_stemmer(stems)
     {
     }
 
@@ -615,6 +617,19 @@ private:
             if (m_roles && !m_roles->positions && !m_once.insert(uint64_t{it->second} << 16 | id).second)
                 continue;
             m_b.occ.push_back({it->second, m_o, make_pos(id, pos)});
+            // Its stem beside it, where the index stems: a search finds the word by its other forms.
+            if (m_stemmer && m_stemmer->active())
+            {
+                std::string st = m_stemmer->stem(p.lemma);
+                if (st != p.lemma && !st.empty())
+                {
+                    st.insert(st.begin(), '\x01');
+                    auto [si, smade] = m_b.word_ids.try_emplace(st, static_cast<uint32_t>(m_b.word_names.size()));
+                    if (smade)
+                        m_b.word_names.push_back(st);
+                    m_b.occ.push_back({si->second, m_o, make_pos(id, pos)});
+                }
+            }
         }
     }
 
@@ -627,6 +642,7 @@ private:
     std::vector<uint16_t> m_seen;
     std::vector<piece> m_pieces;
     const field_roles* m_roles;
+    const stemmer* m_stemmer;
     std::vector<uint32_t> m_grams;
     std::vector<uint32_t> m_runs;
     bool m_cut{false};
@@ -686,6 +702,10 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
     builder b;
     seg->ordinals.reserve(docs.size());
     seg->doc_fields.reserve(docs.size() + 1);
+    // One stemmer for the batch, where the index stems.
+    std::unique_ptr<stemmer> stems;
+    if (roles && !roles->stem.empty())
+        stems = std::make_unique<stemmer>(roles->stem);
     for (staged_doc& d : docs)
     {
         seg->ordinals.push_back(d.o);
@@ -695,7 +715,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         if (roles && roles->doc_limit && text.size() > roles->doc_limit)
             text = "{\"_cut\":true}";
         seg->docs.push_back(std::move(text));
-        flattener f(b, fields, cutter, d.o, roles);
+        flattener f(b, fields, cutter, d.o, roles, stems.get());
         f.document(d.doc);
         seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
         seg->field_words.insert(seg->field_words.end(), f.m_field_words.begin(), f.m_field_words.end());

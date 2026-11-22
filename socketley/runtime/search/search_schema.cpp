@@ -5,6 +5,7 @@
 #include <set>
 
 #include "search_json.h"
+#include "../../shared/search/stem.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/size_suffix.h"
 
@@ -95,7 +96,8 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             return fail("an index names its access next: private, owner, shared, public or catalog");
         if (!seen.insert(l.uid).second)
             return fail("the index `" + l.uid + "` is named twice");
-        std::string filter, facets, settings;
+        std::string filter, facets, settings, langs;
+        bool stem_on = false;
         const auto add = [&](std::string_view name, const std::string& value) {
             if (!settings.empty())
                 settings += ',';
@@ -121,7 +123,10 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             else if (k == "distinct")
                 add("distinctAttribute", json::quote(v));
             else if (k == "lang")
+            {
+                langs = std::string(v.substr(0, v.find(',')));
                 add("localizedAttributes", "[{\"attributePatterns\":[\"*\"],\"locales\":" + list_json(v) + "}]");
+            }
             else if (k == "typo")
             {
                 if (v != "on" && v != "off")
@@ -130,10 +135,9 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             }
             else if (k == "stemming")
             {
-                // Words are not stemmed yet, which is what stemming=off asks for.
-                if (v != "off")
-                    return fail(v == "on" ? "stemming=on waits for the analyzer; words are not stemmed yet"
-                                          : "stemming= takes on or off");
+                if (v != "off" && v != "on")
+                    return fail("stemming= takes on or off");
+                stem_on = v == "on";
             }
             else if (k == "partitions")
             {
@@ -162,6 +166,13 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                 return fail("`" + std::string(k) +
                             "` is not a key: pk, search, filter, facets, sort, distinct, lang, typo, stemming, "
                             "partitions, source, embedder, max_docs, max_bytes");
+        }
+        // Stemming in the line's first language, which Snowball (or a light stemmer) must know.
+        if (stem_on)
+        {
+            if (langs.empty() || !stemmer::snowball_name(langs))
+                return fail("stemming=on takes the language from lang=, one Snowball stems (en, de, fr, ...)");
+            add("x-socketley-stemming", json::quote(langs));
         }
         // A facet is filtered by, as in Meilisearch: facets= names filterable attributes too.
         if (!filter.empty() || !facets.empty())

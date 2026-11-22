@@ -1,4 +1,5 @@
 #include "search.h"
+#include "stem.h"
 
 #include <algorithm>
 #include <array>
@@ -591,6 +592,9 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
     best[0] = rows[n];
     size_t valid = 0;   // code points of the word walked before whose rows are still good
     size_t i = 0;
+    // Stems ("\x01" + stem) sort first and are no word a typo reaches; the stem variant looks them up itself.
+    while (i < count && !seg.words[i].empty() && seg.words[i][0] == '\x01')
+        ++i;
     while (i < count)
     {
         const std::string& w = seg.words[i];
@@ -914,6 +918,8 @@ public:
     searcher(const view& v, const search_request& r, const std::string& uid)
         : m_v(v), m_r(r), m_uid(uid), m_s(*v.settings), m_f(rules_for(v, r)), m_words(v, m_f, m_s.typo_off_numbers)
     {
+        if (!m_s.roles.stem.empty())
+            m_stems = std::make_unique<stemmer>(m_s.roles.stem);
     }
 
     bool run(search_result& out, search_error& err);
@@ -991,6 +997,7 @@ private:
     size_t m_seen{0};
     bool m_stop{false};
     bool m_cut{false};
+    std::unique_ptr<stemmer> m_stems;
     bitmap m_universe;
     // Distinct: the values kept so far.
     std::set<std::string> m_distinct_seen;
@@ -1208,6 +1215,22 @@ void searcher::build_nodes()
                 d.words = best;
                 d.typos = 1;
                 n.derivs.push_back(std::move(d));
+            }
+        }
+        // Where the index stems, the word's stem finds its other forms, ranked as one typo after the word itself.
+        if (m_stems && m_stems->active())
+        {
+            std::string st = m_stems->stem(w);
+            if (!st.empty())
+            {
+                st.insert(st.begin(), '\x01');
+                if (!m_words.docs(st, false).empty())
+                {
+                    deriv d;
+                    d.words = {st};
+                    d.typos = 1;
+                    n.derivs.push_back(std::move(d));
+                }
             }
         }
         if (const auto it = m_s.synonyms.find(w); it != m_s.synonyms.end())
