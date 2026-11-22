@@ -1,4 +1,5 @@
 #include "stream_instance.h"
+#include "stream_principal_map.h"
 #include "../../shared/persist/sync_mode.h"
 
 #include "../../shared/ipc/stream_command.h"
@@ -63,6 +64,14 @@ std::string stream_instance::config_refusal() const
     if (m_replicas > 1)
         return "stream: --replicas " + std::to_string(m_replicas) +
                " needs as many nodes, and a stream without --nodes is one: every topic has one copy\n";
+    if (!m_principal_rules.empty())
+    {
+        if (get_ca_path().empty())
+            return "stream: --principal-rules maps the certificates --ca checks; give --ca as well\n";
+        std::vector<socketley::stream::principal_rule> rules;
+        if (std::string why; !socketley::stream::parse_principal_rules(m_principal_rules, rules, why))
+            return "stream: --principal-rules: " + why + "\n";
+    }
     if (!m_notify.empty() && m_notify.front() != '/')
         return "stream: --notify-targets requires the absolute path of a file of `name url` lines\n";
     if (!m_topics.empty() && m_topics.front() != '/')

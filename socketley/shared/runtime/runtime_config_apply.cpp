@@ -449,6 +449,8 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_group_delay_secs(cfg.stream_group_delay);
     if (asked("partitions", cfg.stream_partitions != 1))
         sm.set_partitions(cfg.stream_partitions);
+    if (asked("principal_rules", !cfg.stream_principal_rules.empty()))
+        sm.set_principal_rules(cfg.stream_principal_rules);
     if (asked("notify_targets", !cfg.stream_notify.empty()))
         sm.set_notify_targets(cfg.stream_notify);
     if (asked("dns", !cfg.stream_dns.empty()))

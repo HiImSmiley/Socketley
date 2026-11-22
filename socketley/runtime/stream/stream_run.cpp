@@ -234,6 +234,9 @@ bool stream_run::start(std::string& why)
             return false;
         }
         m_mtls = !m_owner.get_ca_path().empty();
+        if (const std::string_view rules = m_owner.get_principal_rules(); !rules.empty() &&
+                                                                         !parse_principal_rules(rules, m_principal_rules, why))
+            return false;
         m_boot.use_tls(&m_tls);
         m_boot.use_kernel_tls(kernel_tls_min);
     }

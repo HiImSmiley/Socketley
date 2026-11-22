@@ -34,6 +34,7 @@
 #include "../../shared/net/reconnect_policy.h"
 #include "stream_scram.h"
 #include "stream_topics.h"
+#include "stream_principal_map.h"
 #include "stream_web.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
@@ -775,6 +776,8 @@ private:
     int64_t m_hold_until_ms{0};
     std::vector<std::function<void()>> m_after_hold;
     bool m_mtls{false};
+    // --principal-rules, read at start; empty for the common name.
+    std::vector<principal_rule> m_principal_rules;
     // Client quotas, kept by shard 0 in <state>/stream/<name>/meta/quotas and metered by each shard on its own.
     quota_table m_quota;
     quota_meter m_meter;

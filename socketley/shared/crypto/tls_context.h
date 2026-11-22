@@ -219,6 +219,8 @@ public:
     bool certificate_names(std::string_view name) const;
     // The common name of a client certificate the handshake verified, empty without one: who an mTLS client is.
     static std::string peer_principal(SSL* ssl);
+    // The verified client certificate's subject in RFC 2253's form (CN=…,OU=…,O=…), empty when there is none.
+    static std::string peer_dn(SSL* ssl);
 
     bool is_initialized() const { return m_ctx != nullptr; }
     // The context itself, for a server whose transport is not this wrapper's -- QUIC, which takes OpenSSL's own

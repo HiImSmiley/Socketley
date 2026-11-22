@@ -183,11 +183,16 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     }
     // A client certificate the handshake verified is who the client is, as Kafka's ssl.principal.mapping has it.
     if (!c->authed && m_mtls && c->ssl)
-        if (std::string cn = tls_context::peer_principal(c->ssl); !cn.empty())
+    {
+        // The common name, or what --principal-rules make of the whole subject; no rule matching signs nobody in.
+        const std::string name = m_principal_rules.empty() ? tls_context::peer_principal(c->ssl)
+                                                           : map_principal(m_principal_rules, tls_context::peer_dn(c->ssl));
+        if (!name.empty())
         {
             c->authed = true;
-            c->principal = "User:" + cn;
+            c->principal = "User:" + name;
         }
+    }
     if (!c->authed && api != k::ApiVersionsRequest::api_key && api != k::SaslHandshakeRequest::api_key &&
         api != k::SaslAuthenticateRequest::api_key)
     {

@@ -1953,6 +1953,33 @@ std::string tls_context::peer_principal(SSL* ssl)
     return out;
 }
 
+std::string tls_context::peer_dn(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    X509* cert = ssl ? SSL_get1_peer_certificate(ssl) : nullptr;
+    if (!cert)
+        return {};
+    std::string out;
+    if (SSL_get_verify_result(ssl) == X509_V_OK)
+        if (BIO* b = BIO_new(BIO_s_mem()))
+        {
+            if (X509_NAME_print_ex(b, X509_get_subject_name(cert), 0, XN_FLAG_RFC2253) >= 0)
+            {
+                char* p = nullptr;
+                const long n = BIO_get_mem_data(b, &p);
+                if (n > 0 && p)
+                    out.assign(p, static_cast<size_t>(n));
+            }
+            BIO_free(b);
+        }
+    X509_free(cert);
+    return out;
+#else
+    (void)ssl;
+    return {};
+#endif
+}
+
 bool tls_context::peer_name_matches(SSL* ssl, std::string_view name)
 {
 #if SOCKETLEY_HAS_TLS
