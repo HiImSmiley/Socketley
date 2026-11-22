@@ -299,6 +299,8 @@ void stream_run::serve_local(std::string frame, std::function<void(std::string_v
     c->principal = std::move(principal);
     c->admin = admin;
     c->loopback = true;
+    // Treated as a sibling's request is: nothing about it names a socket to close or a server to ask.
+    c->forwarded = true;
     c->in = std::move(frame);
     c->on_done = [done = std::move(done)](bool, std::string_view out) { done(out); };
     if (handle(c, c->in))
