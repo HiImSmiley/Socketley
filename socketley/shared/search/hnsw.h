@@ -37,6 +37,14 @@ public:
     size_t dim() const { return m_dim; }
     vec_metric metric() const { return m_metric; }
     uint32_t id_at(size_t node) const { return m_ids[node]; }
+    // The node of `id`, or size() where it has none.
+    size_t node_of(uint32_t id) const
+    {
+        for (size_t n = 0; n < m_ids.size(); ++n)
+            if (m_ids[n] == id)
+                return n;
+        return m_ids.size();
+    }
     std::span<const float> vector_at(size_t node) const { return {m_vecs.data() + node * m_dim, m_dim}; }
 
     void write(std::string& out) const;

@@ -1159,6 +1159,111 @@ search_run::response search_run::route(request& r)
         t.details = "{\"partitions\":" + std::to_string(parts) + "}";
         return enqueue(std::move(t));
     }
+    // The documents nearest to one, by its own vector in an embedder's space, itself left out.
+    if (what == "similar" && p.size() == 3)
+    {
+        if (m != "GET" && m != "POST")
+            return method_not("GET, POST");
+        if (auto e = auth("search"))
+            return fail(*e);
+        if (auto e = may_index(w, uid, true))
+            return fail(*e);
+        jvalue body;
+        if (m == "POST")
+        {
+            bool good = false;
+            body = parse_json(r.body.empty() ? std::string_view("{}") : std::string_view(r.body), good);
+            if (!good || body.k != jvalue::kind::object)
+                return fail(api_fail("bad_request", "Invalid value type: expected an object"));
+        }
+        else
+        {
+            api_error qe;
+            if (!search_from_query(r.query, body, qe))
+                return fail(qe);
+        }
+        api_index* ix = find_index(uid);
+        if (!ix)
+            return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
+        const jvalue* id = value_at(body, "id");
+        const jvalue* emb = value_at(body, "embedder");
+        if (!id || (id->k != jvalue::kind::string && id->k != jvalue::kind::number))
+            return fail(api_fail("invalid_similar_id", "Missing field `id`"));
+        if (!emb || emb->k != jvalue::kind::string)
+            return fail(api_fail("invalid_similar_embedder", "Missing field `embedder`"));
+        const auto v = ix->view_of_key(id->s);
+        const auto o = v->find_key(id->s);
+        if (!o)
+            return fail(api_fail("not_found_similar_id", "Document `" + id->s + "` not found."));
+        const std::vector<float> vec = v->vector_of(*o, emb->s);
+        if (vec.empty())
+            return fail(api_fail("invalid_similar_id", "Document `" + id->s + "` has no vector of the embedder `" +
+                                                           emb->s + "`."));
+        size_t offset = 0, limit = 20;
+        if (const jvalue* x = value_at(body, "offset"))
+            std::from_chars(x->s.data(), x->s.data() + x->s.size(), offset);
+        if (const jvalue* x = value_at(body, "limit"))
+            std::from_chars(x->s.data(), x->s.data() + x->s.size(), limit);
+        // The search asked for one more, the document itself dropped from what comes back.
+        jvalue q;
+        q.k = jvalue::kind::object;
+        for (const char* keep : {"filter", "showRankingScore", "showRankingScoreDetails", "retrieveVectors",
+                                 "attributesToRetrieve", "rankingScoreThreshold"})
+            if (const jvalue* x = value_at(body, keep))
+                q.members.emplace_back(keep, *x);
+        const auto num = [](size_t n) {
+            jvalue j;
+            j.k = jvalue::kind::number;
+            j.s = std::to_string(n);
+            return j;
+        };
+        q.members.emplace_back("offset", num(0));
+        q.members.emplace_back("limit", num(offset + limit + 1));
+        jvalue vj;
+        vj.k = jvalue::kind::array;
+        for (const float f : vec)
+            vj.items.push_back(num(0)), vj.items.back().s = std::to_string(f);
+        q.members.emplace_back("vector", vj);
+        jvalue hy;
+        hy.k = jvalue::kind::object;
+        jvalue en;
+        en.k = jvalue::kind::string;
+        en.s = emb->s;
+        hy.members.emplace_back("embedder", en);
+        hy.members.emplace_back("semanticRatio", num(1));
+        q.members.emplace_back("hybrid", hy);
+        search_result res;
+        std::string ignored;
+        api_error err;
+        const int64_t t0 = now_ns();
+        if (!one_search(q, w, uid, false, ignored, res, err))
+            return fail(err);
+        const jvalue* rv = value_at(body, "retrieveVectors");
+        const bool vectors = rv && ((rv->k == jvalue::kind::boolean && rv->b) || rv->s == "true");
+        std::string hits;
+        size_t taken = 0, skipped = 0;
+        const auto pk = ix->current()->primary_key;
+        for (const auto& h : res.hits)
+        {
+            // The document itself, by its key: an ordinal names a document only within its partition.
+            jvalue d;
+            if (pk && json::json_reader(h.json, json::json_policy{128, true, false, false}).document(d))
+                if (const jvalue* k = value_at(d, *pk); k && key_text(*k) == id->s)
+                    continue;
+            if (skipped < offset)
+            {
+                ++skipped;
+                continue;
+            }
+            if (taken == limit)
+                break;
+            hits += (taken++ ? "," : "") + with_vectors(h.json, vectors);
+        }
+        return ok("{\"hits\":[" + hits + "],\"id\":" + jstr(id->s) + ",\"processingTimeMs\":" +
+                  std::to_string((now_ns() - t0) / 1000000) + ",\"limit\":" + std::to_string(limit) +
+                  ",\"offset\":" + std::to_string(offset) + ",\"estimatedTotalHits\":" +
+                  std::to_string(res.total ? res.total - 1 : 0) + "}");
+    }
     if (what == "facet-search" && p.size() == 3)
     {
         if (m != "POST")

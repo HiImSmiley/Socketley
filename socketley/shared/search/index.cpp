@@ -321,6 +321,21 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
     return out;
 }
 
+std::vector<float> view::vector_of(ordinal o, std::string_view embedder) const
+{
+    size_t s = 0, l = 0;
+    if (!locate(o, s, l))
+        return {};
+    const hnsw* g = segs[s]->vectors_of(embedder);
+    if (!g)
+        return {};
+    const size_t n = g->node_of(o);
+    if (n == g->size())
+        return {};
+    const auto v = g->vector_at(n);
+    return std::vector<float>(v.begin(), v.end());
+}
+
 std::optional<ordinal> view::find_key(std::string_view key) const
 {
     const std::string k(key);
