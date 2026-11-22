@@ -294,6 +294,14 @@ void connection::keep_open(open o)
     m_opens.emplace(o.id.volatile_id, std::move(o));
 }
 
+bool connection::stream_room(uint64_t more) const
+{
+    uint64_t held = 0;
+    for (const auto& [vid, o] : m_opens)
+        held += o.stream_bytes.size();
+    return more <= max_stream_bytes_held && held <= max_stream_bytes_held - more;
+}
+
 void connection::drop_open(uint64_t vid)
 {
     const auto it = m_opens.find(vid);
@@ -1873,6 +1881,11 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
             o.n = n;
             if (fresh)
                 bytes.clear();
+            if (!stream_room(bytes.size()))
+            {
+                r(status::insufficient_resources, {});
+                return;
+            }
             o.stream_bytes = std::move(bytes);
             o.n.size = o.stream_bytes.size();
             // A stream made, or made empty, is one at its close even when nothing is written to it.
@@ -3707,6 +3720,11 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
             r(status::disk_full, {});
             return;
         }
+        if (const uint64_t end = at + q.data.size(); end > o->stream_bytes.size() && !stream_room(end - o->stream_bytes.size()))
+        {
+            r(status::insufficient_resources, {});
+            return;
+        }
         if (o->stream_bytes.size() < at + q.data.size())
             o->stream_bytes.resize(static_cast<size_t>(at + q.data.size()));
         std::memcpy(o->stream_bytes.data() + at, q.data.data(), q.data.size());
@@ -4410,6 +4428,11 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 if (!o->writable || size > fs::stream_max)
                 {
                     r(o->writable ? status::disk_full : status::access_denied, {});
+                    return;
+                }
+                if (size > o->stream_bytes.size() && !stream_room(size - o->stream_bytes.size()))
+                {
+                    r(status::insufficient_resources, {});
                     return;
                 }
                 o->stream_bytes.resize(static_cast<size_t>(size));

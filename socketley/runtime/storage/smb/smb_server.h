@@ -140,6 +140,8 @@ public:
     static constexpr size_t   max_sessions      = 64;
     static constexpr size_t   max_pending       = 1024;
     static constexpr size_t   max_lock_elements = 64;
+    // The named streams' bytes all of a connection's opens hold at once (each stream is held whole while open).
+    static constexpr uint64_t max_stream_bytes_held = 256ull << 20;
 
     // What a test or the runtime's stats look at.
     size_t sessions() const { return m_sessions.size(); }
@@ -155,6 +157,8 @@ public:
     void count_answer(uint16_t command, uint32_t status);
     // Whether a request it took is still to be answered: one being worked on, one waiting (a lock, CHANGE_NOTIFY),
     // one not yet taken up.
+    // Whether the streams this connection holds may grow by `more` bytes.
+    bool stream_room(uint64_t more) const;
     bool owes_answers() const { return m_inflight > 0 || !m_pending.empty() || !m_arrivals.empty(); }
 
 private:
