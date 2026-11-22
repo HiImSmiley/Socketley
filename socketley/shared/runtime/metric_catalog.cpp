@@ -785,7 +785,12 @@ constexpr family stream_group_lag{"socketley_stream_group_lag", kind::gauge,
 constexpr family stream_auth_failed{"socketley_stream_auth_failed_total", kind::counter,
                                     "SASL sign-ins a stream refused, by mechanism."};
 
+constexpr family stream_group_lag_seconds{"socketley_stream_group_lag_seconds", kind::gauge,
+                                          "How far a group is behind each topic in record time, its most lagging "
+                                          "partition's."};
+
 constexpr field stream_fields[] = {
+    labeled("group_lag_seconds.", stream_group_lag_seconds, "group", "topic"),
     labeled("auth_failed.", stream_auth_failed, "mechanism"),
     gauge("connections", "socketley_stream_connections", "Client connections a stream holds now."),
     gauge("fetch_sessions", "socketley_stream_fetch_sessions", "Fetch sessions (KIP-227) a stream keeps."),

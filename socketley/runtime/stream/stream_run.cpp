@@ -3490,6 +3490,16 @@ std::string stream_run::stats() const
                 g->kind == group_kind::consumer && g->cg ? g->cg->members.size() : g->members.size());
     for (const auto& [gt, lag] : m_lag_by)
         st::put(out, "group_lag." + mc::encode_label_value(gt.first) + "/" + mc::encode_label_value(gt.second), lag);
+    // The most a partition of each group and topic is behind in record time, whole seconds.
+    std::map<std::pair<std::string, std::string>, int64_t> lag_s;
+    for (const auto& [k, ms] : m_lag_ms)
+    {
+        auto& v = lag_s[{std::get<0>(k), std::get<1>(k)}];
+        v = std::max(v, ms / 1000);
+    }
+    for (const auto& [gt, s] : lag_s)
+        st::put(out, "group_lag_seconds." + mc::encode_label_value(gt.first) + "/" + mc::encode_label_value(gt.second),
+                static_cast<uint64_t>(s));
     return out;
 }
 
