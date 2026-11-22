@@ -1,24 +1,33 @@
-<p class="lead">A <b>dns</b> runtime is an authoritative name server for the zones you give it, over UDP and TCP on one port. It answers nothing else and is never an open resolver.</p>
+<p class="lead">A <b>dns</b> runtime is an authoritative name server for the zones you give it, and with <code>--recursion</code> a validating resolver for the clients you name: your home network's, a VPS's own, or a phone's over DoT and DoH. It is never an open resolver.</p>
 <pre class="code">socketley create dns ns --zone example.com --publish 203.0.113.7 -s   <i># writes a zone file to start from</i>
 dig @127.0.0.1 example.com SOA
 socketley create dns ns2 --zone /etc/socketley/example.com.zone \
-    --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s</pre>
+    --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s
+socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s   <i># the LAN's resolver</i>
+socketley home lookup ads.example --trace</pre>
 
 <h2>Good to know first</h2>
 <table class="kv">
 <tr><td><code>--publish</code></td><td>Your public address. Needed when no interface has one, as behind NAT.</td></tr>
 <tr><td><code>--proxy none</code></td><td>Skips the entrance <code>create</code> makes, which asks Let's Encrypt for certificates. Use it for a lab with real names.</td></tr>
 <tr><td><code>--rrl 0</code></td><td>Lifts the default of 100 answers a second per client network, for a load test from one host.</td></tr>
+<tr><td><code>--recursion</code></td><td><code>local</code>, <code>lan</code>, <code>mesh</code> or address blocks: who may ask it for names outside its zones. Nothing wider than a /8.</td></tr>
+<tr><td><code>--policy</code></td><td>One file for groups of clients, devices, names of your own and per-group rules; read again within a second of an edit.</td></tr>
 </table>
 
 <h2>What it does</h2>
 <div class="feats">
 <div><b>Zone files</b><p>RFC 1035 format; an edited file is served within a second.</p></div>
 <div><b>UDP and TCP</b><p>On port 53 unless <code>-p</code>; large answers move to TCP.</p></div>
-<div><b>Secondaries</b><p>AXFR to <code>--transfer</code>, NOTIFY to <code>--notify</code>.</p></div>
-<div><b>DNSSEC</b><p><code>--dnssec</code> signs zones; <code>socketley &lt;name&gt; dnssec</code> prints the DS record.</p></div>
-<div><b>Runtimes' names</b><p>Answers for the <code>--domain</code> names of your runtimes (<a href="#/man/dns-flags.names-runtimes-are-reached-by">how</a>).</p></div>
+<div><b>Secondaries</b><p>AXFR to <code>--transfer</code>, NOTIFY to <code>--notify</code>, UPDATE signed with TSIG from <code>--keys</code> for ACME clients.</p></div>
+<div><b>DNSSEC</b><p><code>--dnssec</code> signs zones; <code>socketley &lt;name&gt; dnssec</code> prints the DS record; <code>check</code> tests a zone's delegation, glue, DS and serials from outside.</p></div>
+<div><b>Runtimes' names</b><p>Answers for the <code>--domain</code> names of your runtimes (<a href="#/man/dns-flags.names-runtimes-are-reached-by">how</a>), with HTTPS records that send browsers to HTTP/3.</p></div>
+<div><b>Resolving</b><p><a href="#/man/dns-flags.resolving">From the root down</a> or through <code>--forward</code> (plain, DoT, DoH, DoQ), validating with DNSSEC; RFC 5011 key rollover, a local copy of the root (<code>--local-root</code>), DNS64.</p></div>
+<div><b>Encrypted clients</b><p><code>--dot</code>, <code>--doh</code> and <code>--doq</code>, a device id per phone, DDR for clients that look for it, and a one-time link to an iPhone's profile.</p></div>
+<div><b>Lists</b><p>Hosts, AdGuard and RPZ lists from files, URLs or zone transfers, with AdGuard's modifiers; per-group blocks, pauses and rewrites.</p></div>
+<div><b>Your network</b><p><code>.local</code> names and DNS-SD for your runtimes (<code>--mdns</code>), clients known by MAC, the mesh's names, a cluster's nodes kept alike.</p></div>
+<div><b>Seeing it work</b><p>A query log to search with <code>log</code> or LogQL, dnstap, <a href="#/man/dns-flags.stats">stats</a> and <code>/metrics</code>, health for anycast (<code>--health</code>).</p></div>
 </div>
 
 <h2>Works with</h2>
-<p>Its entrance is a <a href="#/rt/proxy">proxy</a>. A <a href="#/rt/mail">mail</a> runtime publishes its records through it.</p>
+<p>Its entrance is a <a href="#/rt/proxy">proxy</a>. A <a href="#/rt/mail">mail</a> runtime publishes its records through it. Named as <code>daemon.resolver</code>, it resolves for every runtime of the daemon, which read its cache in place; a <a href="#/rt/metrics">metrics</a> runtime reads its query log, and a <a href="#/rt/mesh">mesh</a> runtime's members are answered by name.</p>
