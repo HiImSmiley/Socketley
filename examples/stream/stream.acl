@@ -1,0 +1,10 @@
+# Rules for `--acl`, read again when the file changes: allow|deny principal operation resource [host].
+# Resources: topic, group, cluster, transactional-id; name* is a prefix, * any. deny wins.
+allow  User:shop          write             topic:orders
+allow  User:billing       read              topic:orders
+allow  User:billing       read              group:billing
+allow  User:ops           all               cluster
+allow  User:tenant-a      all               topic:tenant-a.*
+# Another runtime of the daemon, as the request channel names it: an mqtt broker routing into sensors.
+allow  Runtime:broker     write             topic:sensors
+deny   User:*             delete            topic:audit

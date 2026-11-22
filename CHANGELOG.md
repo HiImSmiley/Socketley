@@ -294,6 +294,23 @@ file holding one keeps the lines read before it, as any refused file does.
 
 ### Added
 
+- stream: `--topics <file>` declares topics (partitions, any Kafka setting, `keep=`, `compact`, `delete`), applied
+  at start and within a second of each change; `--replicas`, `--dns` (the entrance's certificate under `--tls`),
+  `--notify-targets` (topics made, grown, deleted; the logs full and freed), and `--lua` with `on_auth`,
+  `on_topic` and `on_group`.
+- stream: the CLI's `consume --follow`, `tail`, `--from`/`--to` as times (`2026-11-01`, `03:00`, `-2h`),
+  `--group`, `--print`; `produce` from stdin; `topic alter`, `group delete`, `group reset`, `acl list`, `verify`;
+  `socketley stream passwd`, the same `--users` line `mqtt passwd` writes.
+- stream: fetch sessions (KIP-227), ApiVersions features, KIP-937's timestamp bounds, producer ids expiring after
+  a silent day and the offsets of an empty group after seven, a deleted topic renamed `-delete` and removed off
+  the loop, the topics kept in a journal answered after its sync on the ring.
+- stream: the bounds of a stream: 10000 partitions a shard and 100000 a runtime, 1000 members a group, 100 new
+  producer ids a principal a minute, 50 new connections an address a second, no produce below 256 MiB free disk.
+- stream: `/metrics` by API, API and error code, topic and group (at most 256 series each, the rest `_other`),
+  and connections, fetch sessions, free disk, producers, ACL refusals and failed sign-ins by mechanism.
+- The daemon's events on a stream: `socketley.runtimes` and `socketley.alerts`, compacted tables keyed by the
+  runtime and the alert.
+
 - A cache speaks RESP3: `HELLO 3` (with `AUTH` and `SETNAME`) switches a connection to it, and
   each reply then takes the type Redis 8 gives it -- `HGETALL` and `CONFIG GET` a map, `SMEMBERS`
   a set, `ZSCORE` a double, a miss `_`, `INFO` a verbatim string, `XREAD` a map of key to entries

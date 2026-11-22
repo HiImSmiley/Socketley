@@ -1,0 +1,8 @@
+# Declared topics for `--topics`: made and changed to match at start and within a second of each change.
+# topic <name> [setting=value ...] -- any Kafka topic setting, and partitions=, replicas=, keep=, compact, delete.
+topic orders      partitions=6 keep=1y
+topic customers   partitions=6 compact
+topic clicks      partitions=12 keep=7d compression.type=lz4
+topic audit       partitions=1 keep=forever message.timestamp.type=LogAppendTime
+# A topic goes only with the word delete:
+topic scratch     delete

@@ -2642,6 +2642,16 @@ A cache gives what its file and its journal hold, which is what a crash would
 leave.
 When the cache journals, that is every write except those of the last
 .BR \-\-persistent\-interval .
+A stream that is running writes its indexes and checkpoints first and holds
+its retention and its compactions while the archive is written
+.RB ( "stream " name " checkpoint \-\-hold " seconds ,
+asked of every shard), so no segment is let go or swapped under the copy; its
+logs and
+.B meta/
+go in whole, and a start after
+.B restore
+cuts the segment written last at its last whole batch. The archive is as large
+as the logs it holds.
 .IP
 The archive does not hold a log, what a runtime writes as its output, a
 backups directory, or the files a sync runtime carries, which are the user's
@@ -3062,9 +3072,93 @@ fsync_interval	number	T{
 .ad l
 Seconds between the filesystem syncs of \fB\-\-fsync interval\fR, as \fB\-\-fsync\-interval\fR \fB(requires restart)\fR
 T}
+.TE
+.PP
+.B Stream fields:
+(\fBport\fR and every field below of a running stream take effect at its next start: \fBsocketley edit\fR \fIname\fR ... \fB\-\-restart\fR)
+.TS
+l l lw(42).
+Field	Type	Description
+_
+users	string	T{
+.ad l
+The accounts file SASL signs in from, as \fB\-\-users\fR; read again when it changes
+T}
+keys	string	T{
+.ad l
+The keys file PLAIN signs in from, as \fB\-\-keys\fR; read again when it changes
+T}
+acl	string	T{
+.ad l
+The rules file, as \fB\-\-acl\fR; read again when it changes
+T}
+anonymous	bool	T{
+.ad l
+Any client produces and consumes, as \fB\-\-anonymous\fR \fB(requires restart)\fR
+T}
+dir	string	T{
+.ad l
+The data directory, as \fB\-\-dir\fR \fB(requires restart)\fR
+T}
+shards	number	T{
+.ad l
+Brokers, one a shard, as \fB\-\-shards\fR \fB(requires restart)\fR
+T}
+no_cluster	bool	T{
+.ad l
+One broker on one port, as \fB\-\-no\-cluster\fR \fB(requires restart)\fR
+T}
+keep	number	T{
+.ad l
+retention.ms of a topic that sets none, in seconds, as \fB\-\-keep\fR \fB(requires restart)\fR
+T}
+fsync	string	T{
+.ad l
+"always", "interval" or "never", as \fB\-\-fsync\fR \fB(requires restart)\fR
+T}
+fsync_interval	number	T{
+.ad l
+Seconds between syncs under interval, as \fB\-\-fsync\-interval\fR \fB(requires restart)\fR
+T}
 group_delay	number	T{
 .ad l
 Seconds a new consumer group waits for more members, as \fB\-\-group\-delay\fR \fB(requires restart)\fR
+T}
+partitions	number	T{
+.ad l
+Partitions of a topic made without saying, as \fB\-\-partitions\fR \fB(requires restart)\fR
+T}
+replicas	number	T{
+.ad l
+Copies of a topic made without saying, as \fB\-\-replicas\fR \fB(requires restart)\fR
+T}
+topics	string	T{
+.ad l
+The declared topics file, as \fB\-\-topics\fR; read again when it changes
+T}
+notify_targets	string	T{
+.ad l
+The event targets file, as \fB\-\-notify\-targets\fR \fB(requires restart)\fR
+T}
+dns	string	T{
+.ad l
+The dns runtime whose entrance's certificate \fB\-\-tls\fR presents, as \fB\-\-dns\fR \fB(requires restart)\fR
+T}
+web	number	T{
+.ad l
+The HTTP port behind the entrance, as \fB\-\-web\fR \fB(requires restart)\fR
+T}
+routes	string	T{
+.ad l
+The routes file, as \fB\-\-routes\fR; read again when it changes
+T}
+max_bytes	number	T{
+.ad l
+The bytes a shard's logs hold before produce is refused, as \fB\-\-max\-bytes\fR \fB(requires restart)\fR
+T}
+max_packet	number	T{
+.ad l
+The largest request, as \fB\-\-max\-packet\fR \fB(requires restart)\fR
 T}
 .TE
 .PP
@@ -22349,11 +22443,30 @@ below); the metadata names the shards as brokers 0 to n\-1 and a client sends
 each partition to the shard that leads it, so no record crosses between shards.
 A container, NAT or firewall must pass every one of those ports, as for a
 cache in cluster mode. A topic's partitions are spread over the shards when it
-is made. Shard 0 keeps the topics in
-.BR <state>/stream/<name>/meta/topics ;
-a request that changes them (CreateTopics, DeleteTopics, CreatePartitions,
-AlterConfigs, IncrementalAlterConfigs) is passed on to it whichever shard a
-client asked, and the others read the file again when it is written. A
+is made. Shard 0 keeps the topics in a journal,
+.BR <state>/stream/<name>/meta/journal ,
+a record for each topic made, changed or deleted, rewritten as a snapshot of
+them all once it holds many more records than topics; a request that changes
+them (CreateTopics, DeleteTopics, CreatePartitions, AlterConfigs,
+IncrementalAlterConfigs, and the CLI's) is passed on to it whichever shard a
+client asked, and answered once the journal has it on the disk, one
+.BR fdatasync (2)
+on the ring for every change made since the last, never on the loop. Shard 0
+then writes
+.B meta/topics
+without a sync, and the other shards read that file again. A deleted topic's
+partitions are renamed
+.IB topic \- p . id \-delete
+at once, as Kafka renames them, and removed off the loop; a start removes any a
+stop left behind. Each topic's partitions and the shard leading each are
+written to
+.BR <state>/stream/<name>/partitions ,
+.B shards
+.I n
+and a line
+.B topic
+.I name shard shard ...
+each, which a process of another runtime reads to pick the shard itself. A
 consumer group is coordinated by one shard, chosen by the group's name, which
 keeps its committed offsets in a log of its own,
 .BR <dir>/__consumer_offsets\-<shard> ,
@@ -22915,7 +23028,114 @@ unless given; a client that has not signed in may send 1 MiB.
 .TP
 .BI "\-\-max\-bytes " size
 The most bytes the logs of a shard hold before a produce is refused with
-POLICY_VIOLATION.
+POLICY_VIOLATION. A produce is refused the same way while the filesystem under
+.B \-\-dir
+has less than 256 MiB free, consumers still served.
+.TP
+.BI "\-\-replicas " n
+Copies of a topic made without saying how many; 1, and a stream of one node
+refuses more.
+.TP
+.BI "\-\-topics " file
+Topics declared in a file, made and changed to match at start and within a
+second of each change, as a repository holds them:
+.IP
+.nf
+topic orders      partitions=6 keep=1y
+topic customers   partitions=6 compact
+topic stripe      partitions=1 inbox=hmac header=Stripe\-Signature fields=t,v1 secret=stripe\-signing keep=30d
+topic old\-stuff   delete
+.fi
+.IP
+Any of Kafka's topic settings is
+.IR key = value ;
+besides them
+.BR partitions= ,
+.BR replicas= ,
+.B keep=
+.I duration
+or
+.B forever
+.RB ( retention.ms ),
+the word
+.B compact
+.RB ( cleanup.policy=compact ),
+and with
+.B inbox=
+its
+.BR header= ,
+.BR fields= ,
+.BR secret= ,
+.B prefix=
+and
+.BR encoding= .
+Partitions only grow (fewer declared is a warning), settings are set and never
+taken away, and a topic goes only with the word
+.BR delete .
+A file that does not read refuses the start, and later leaves the topics as
+they are, said in the log with its line.
+.TP
+.BI "\-\-notify\-targets " file
+Who is told of the stream's own events, one
+.I name url
+a line as storage's and mail's
+.BR \-\-notify\-targets :
+.B stream.topic.created
+and
+.B stream.topic.deleted
+.RI ( topic ,
+.IR partitions ),
+.B stream.topic.grown
+.RI ( partitions ,
+.IR before ),
+and
+.B stream.storage.full
+and
+.B stream.storage.freed
+.RI ( shard ,
+and the bytes held and
+.BR \-\-max\-bytes ,
+or the disk's free bytes), each with
+.B event ,
+.B stream
+and
+.B time
+in milliseconds; delivered at least once from an outbox under the state
+directory.
+.TP
+.BI "\-\-dns " runtime
+Under
+.B \-\-tls
+without
+.BR \-\-cert ,
+the certificate of that dns runtime's entrance, as mail's
+.BR \-\-dns .
+.TP
+.BI "\-\-lua " file
+The stream's own script.
+.BI on_auth( principal ", " mechanism ", " peer )
+has the last word on a sign\-in its credentials allowed: false refuses it.
+.BI on_topic( event ", " topic )
+is told
+.BR created ,
+.B altered
+and
+.BR deleted ,
+.BI on_group( event ", " group )
+.BR rebalance ,
+.B empty
+and
+.BR dead .
+They run as plain calls: a hook that waits on another runtime is not supported
+yet. Only the stream's own script, the daemon and a runtime its
+.B \-\-acl
+allows make, change and delete its topics through
+.BR socketley.stream ;
+every other call of another runtime is judged as
+.BI Runtime: name
+under
+.BR \-\-acl ,
+the name stamped by the daemon's channel, never taken from the request.
 .TP
 .BR \-\-tls ", " \-\-cert " " \fIfile\fR ", " \-\-key " " \fIfile\fR
 Every port speaks TLS with that certificate (clients'
@@ -22928,7 +23148,9 @@ connection's send key to the kernel (TLS 1.3, where the kernel has a TLS layer),
 which from then on encrypts what is written to the socket, so the records go by
 .B sendfile
 as in the clear; a smaller fetch, or one where the kernel cannot, is encrypted
-here and goes through memory.
+here and goes through memory. A connection that agreed on TLS 1.2 has every
+record copied and encrypted here, never sent with
+.BR sendfile .
 .B SOCKETLEY_KERNEL_TLS=0
 keeps every connection's encryption here.
 .TP
@@ -22944,10 +23166,9 @@ and
 .B \-\-anonymous
 is required.
 .TP
-.B "\-\-listen, \-\-lua"
+.B \-\-listen
 Refused:
-a Kafka client finds a broker by host and port, so a Unix path is none, and the
-stream runs no script of its own.
+a Kafka client finds a broker by host and port, so a Unix path is none.
 .PP
 A record is restored after a crash up to the last batch that is whole: a start
 reads the segment written last batch by batch with its CRC\-32C and cuts the
@@ -22959,7 +23180,7 @@ Its verbs, each also
 .BI "socketley " stream " topics"
 The topics, their partitions, bytes and retention.
 .TP
-.BI "socketley " stream " topic create " topic " [\-\-partitions " n "] [\-\-keep " duration "|forever] [\-\-compact] [\-\-config " key=value "]..."
+.BI "socketley " stream " topic create " topic " [\-\-partitions " n "] [\-\-replicas 1] [\-\-keep " duration "|forever] [\-\-compact] [\-\-config " key=value "]..."
 A topic, with any of Kafka's topic settings;
 .B \-\-keep
 is
@@ -23026,14 +23247,77 @@ and
 .TP
 .BI "socketley " stream " topic show|delete " topic
 .TP
-.BI "socketley " stream " produce " topic " [\-\-key " key "] [\-\-partition " n "] [\-\-header " key=value "]... " value
+.BI "socketley " stream " topic alter " topic " [\-\-partitions " n "] [\-\-config " key=value "|" key= "]..."
+More partitions, and settings set, or taken away with an empty value.
+.TP
+.BI "socketley " stream " produce " topic " [\-\-key " key "] [\-\-partition " n "] [\-\-header " key=value "]... [" value ]
 One record; a key picks its partition with murmur2, as the Java client's
 default partitioner does (librdkafka's default is consistent_random, which a
-client that mixes the two sets to murmur2_random).
+client that mixes the two sets to murmur2_random). Without a value, each line
+of stdin is a record, and with
+.B \-\-format json
+each line an object with
+.BR key ,
+.B value
+and
+.BR headers .
 .TP
-.BI "socketley " stream " consume " topic " [\-\-partition " n "] [\-\-from earliest|latest|" offset "|" "duration ago" "] [\-\-count " n "] [\-\-format raw|json]"
+.BI "socketley " stream " consume " topic " [\-\-partition " n "] [\-\-from " position "] [\-\-to " position "] [\-\-group " group "] [\-\-count " n "] [\-\-follow] [\-\-format raw|json] [\-\-print key,headers,offset,time]"
 Records from every partition in turn, or one, the values a line each, or each as
-a JSON object with its partition, offset, timestamp and key.
+a JSON object with its partition, offset, timestamp, key and headers.
+A position is
+.BR earliest ,
+.BR latest ,
+an offset, how long ago
+.RB ( 1h ),
+or a time:
+.BR 2026\-11\-01 ,
+.BR 2026\-11\-01T03:00 ,
+.B 03:00
+(today, or yesterday when that is still ahead) or
+.BR \-2h .
+.B \-\-to
+stops before it.
+.B \-\-group
+starts at the group's committed offsets and commits what was printed, refused
+while Kafka clients are members of it.
+.B \-\-print
+puts the partition and offset, the time, the key and the headers before each
+raw value, tab\-separated.
+.B \-\-follow
+goes on as records come, the CLI asking every tenth of a second; ^C ends it.
+Records go to stdout, errors to stderr.
+.TP
+.BI "socketley " stream " tail " topic
+.B consume \-\-from latest \-\-follow
+.TP
+.BI "socketley " stream " group delete " group
+A group without members and its committed offsets.
+.TP
+.BI "socketley " stream " group reset " group " \-\-topic " topic " \-\-to " position " | \-\-shift " n " | \-\-by " duration " [\-\-execute]"
+What each partition's committed offset would become, as
+.B kafka\-consumer\-groups.sh \-\-reset\-offsets
+shows it; with
+.B \-\-execute
+committed, which a group with members refuses.
+.TP
+.BI "socketley " stream " acl list"
+The rules of
+.B \-\-acl
+and those CreateAcls gave, a line each as the file has them.
+.TP
+.BI "socketley " stream " verify " \fR[\fItopic\fR]
+Every sealed segment read and each batch's CRC checked, on each shard's
+cleaner thread; exit 1 naming each batch that fails.
+.TP
+.BI "socketley stream passwd " "file user" " [\-\-admin|\-\-delete]"
+A
+.B \-\-users
+line written without a daemon, the password from stdin or a terminal: the
+scrypt hash and the SCRAM\-SHA\-256 and \-512 credentials of the same password,
+the line
+.B socketley mqtt passwd
+writes, which mqtt and mail read too.
 .TP
 .BI "socketley " stream " check"
 Every address the metadata gives clients (the bootstrap port and each shard's,
@@ -23041,7 +23325,11 @@ at the first name of
 .B \-\-domain
 or the bound address) dialled from here as a client would, and asked for its
 API versions; exit 1 when one is not reached or does not answer Kafka, the
-setup mistake behind most clients that connect once and then hang.
+setup mistake behind most clients that connect once and then hang. Under
+.B \-\-tls
+it makes the handshake with the name it dials and says whether the certificate
+names it and whether this machine trusts its issuer; and it lists the SASL
+mechanisms each port offers.
 .TP
 .BI "socketley stream dump " "segment file" " [\-\-records]"
 A segment file read without a daemon, a batch a line as
@@ -23080,6 +23368,10 @@ local id = socketley.stream.subscribe("events", "orders", { group = "mailer", fr
         return true  \-\- false: give them again in a second
     end)
 socketley.stream.unsubscribe(id)
+local rs = socketley.stream.produce_batch("events", "orders", { { key = "1", value = a }, { value = b } })
+local t = socketley.stream.topic("events", "orders")  \-\- t.partitions, t.config["retention.ms"]
+socketley.stream.create_topic("events", "audit", { partitions = 3, config = { ["retention.ms"] = "86400000" } })
+socketley.stream.delete_topic("events", "audit")
 .fi
 .PP
 A record is keyed into its partition as a Java producer would key it, and a
@@ -25796,6 +26088,24 @@ See
 under
 .BR "MQTT FLAGS" .
 .TP
+.B on_topic(event, topic)
+.TQ
+.B on_group(event, group)
+Told, in a stream runtime's script, of its topics
+.RB ( created ,
+.BR altered ,
+.BR deleted )
+and its consumer groups
+.RB ( rebalance ,
+.BR empty ,
+.BR dead ).
+There
+.B on_auth(principal, mechanism, peer)
+returning false refuses a sign\-in the credentials allowed. See
+.B \-\-lua
+under
+.BR "STREAM FLAGS" .
+.TP
 .B on_send(msg)
 Called when a message is sent.
 Under
@@ -27598,6 +27908,40 @@ each take one address or a list of addresses. Each attachment is a table
 .BR {name=,type=,data=} .
 See
 .BR "MAIL FLAGS" .
+.TP
+.B socketley.stream.produce(runtime, topic, value [, opts] [, fn])
+.PD 0
+.TP
+.B socketley.stream.produce_batch(runtime, topic, records [, fn])
+.TP
+.B socketley.stream.read(runtime, topic, partition, offset [, opts] [, fn])
+.TP
+.B socketley.stream.subscribe(runtime, topic, opts, fn) \(-> id
+.TP
+.B socketley.stream.unsubscribe(id)
+.TP
+.B socketley.stream.commit(runtime, group, topic, partition, offset [, fn])
+.TP
+.B socketley.stream.lag(runtime [, group] [, fn])
+.TP
+.B socketley.stream.topics(runtime [, fn])
+.TP
+.B socketley.stream.topic(runtime, topic [, fn])
+.TP
+.B socketley.stream.create_topic(runtime, topic [, opts] [, fn])
+.TP
+.B socketley.stream.delete_topic(runtime, topic [, fn])
+.PD
+A stream runtime of this daemon written to and read from, a call waiting for
+its answer or answering the function passed last; made as
+.BI Runtime: name
+of the calling runtime, which a stream's
+.B \-\-acl
+judges. Topics are made and deleted only by the stream's own script, the daemon
+or a runtime its
+.B \-\-acl
+allows. See
+.B "STREAM FLAGS" .
 .TP
 .B socketley.http(opts) \(-> table
 Makes an HTTP or HTTPS request and returns the response. In a callback that can
@@ -32858,6 +33202,18 @@ A proxy in
 .B \-\-protocol tcp
 mode is not affected by any of this. It was already a byte relay and never looked
 at a status line.
+.SS The stream and Kafka's ecosystem
+A
+.B stream
+speaks Kafka's protocol and keeps Kafka's files, and leaves out what lives in
+the JVM: no JMX (its figures are in
+.B stats
+and
+.BR /metrics ),
+no broker plugins (an authorizer, a principal builder or a metrics reporter of
+one's own), and no Kerberos (GSSAPI); SASL is PLAIN, SCRAM and OAUTHBEARER.
+Kafka Connect, Schema Registry and Kafka Streams run against it as Kafka
+clients.
 .SS What can stop the event loop
 A process serves its runtimes on one thread: a worker serves its one runtime,
 and the daemon serves the runtimes that scripts make in it. A call that waits
