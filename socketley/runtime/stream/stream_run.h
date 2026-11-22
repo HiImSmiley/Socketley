@@ -145,6 +145,7 @@ struct kconn : socketley::http::server_conn
     struct cold_read
     {
         std::string buf;
+        uint64_t pos{0};
         bool done{false};
         bool ok{true};
     };
@@ -398,6 +399,8 @@ private:
     bool pump(const std::shared_ptr<kconn>& c);
     // Reads of the front piece out of the disk: as many more as there is room for; and those done, in their order.
     void cold_fill(const std::shared_ptr<kconn>& c);
+    // Whether this kernel takes RWF_DONTCACHE on a segment's reads (asked once).
+    static bool uncached_reads(int fd);
     void cold_deliver(const std::shared_ptr<kconn>& c);
     void pump_later(const std::shared_ptr<kconn>& c);
     // Run once the loop turn ends, so no answer re-enters what produced it.

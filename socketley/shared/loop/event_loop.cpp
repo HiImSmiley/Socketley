@@ -2355,13 +2355,14 @@ bool event_loop::submit_splice(int fd_in, int fd_out, uint32_t len, io_request* 
     return true;
 }
 
-bool event_loop::submit_file_read(int file_fd, char* buf, uint32_t len, uint64_t offset, io_request* req)
+bool event_loop::submit_file_read(int file_fd, char* buf, uint32_t len, uint64_t offset, io_request* req, int rw_flags)
 {
     struct io_uring_sqe* sqe = get_sqe();
     if (!sqe) return false;
 
     // Use io_uring_prep_read (not recv) — works on regular files
     io_uring_prep_read(sqe, file_fd, buf, len, offset);
+    sqe->rw_flags = rw_flags;
     io_uring_sqe_set_data(sqe, req);
     req->type = op_file_read;
     arm(req, raw_target(file_fd));

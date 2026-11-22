@@ -22,6 +22,7 @@ struct file_io::op
     std::string path;
     std::string path2;
     int         flags{0};
+    int         rw_flags{0};
     mode_t      mode{0};
     bool        datasync{false};
     // A sync the runtime's durability mode may skip.
@@ -84,7 +85,7 @@ bool file_io::submit(op* o)
                                 : m_loop->submit_fsync(o->fd, o->datasync, &o->req, false);
             break;
         case op_file_read:
-            queued = m_loop->submit_file_read(o->fd, o->rbuf, o->len, o->off, &o->req);
+            queued = m_loop->submit_file_read(o->fd, o->rbuf, o->len, o->off, &o->req, o->rw_flags);
             break;
         case op_file_write:
             queued = m_loop->submit_file_write(o->fd, o->wbuf + o->written, o->len - o->written,
@@ -231,10 +232,11 @@ bool file_io::sync(int fd, bool datasync, done cb)
     return true;
 }
 
-bool file_io::pread(int fd, char* buf, uint32_t len, uint64_t off, done cb)
+bool file_io::pread(int fd, char* buf, uint32_t len, uint64_t off, done cb, int rw_flags)
 {
     auto* o = new op;
     o->kind = op_file_read;
+    o->rw_flags = rw_flags;
     o->fd = fd;
     o->rbuf = buf;
     o->len = len;

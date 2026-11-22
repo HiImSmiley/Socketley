@@ -33,6 +33,10 @@
 #include "../../shared/util/settings.h"
 #include "../../shared/util/wall_clock.h"
 
+#ifndef RWF_DONTCACHE
+#define RWF_DONTCACHE 0x00000080   // Linux 6.14: a buffered read or write that leaves the page cache as it was
+#endif
+
 namespace socketley::stream
 {
 
@@ -713,14 +717,30 @@ bool stream_run::pump(const std::shared_ptr<kconn>& c)
             c->pieces.pop_front();
             continue;
         }
-        // Out of the page cache: read through the ring, so the loop does not wait on the disk, several reads ahead, the
-        // kernel told to read the rest of the piece meanwhile.
-        if (c->cold_ahead == 0)
+        // Out of the page cache: read through the ring, so the loop does not wait on the disk, several reads ahead. A
+        // reader that far behind leaves the cache as it found it (RWF_DONTCACHE), so what the writers' readers are
+        // about to read stays; where the kernel has no uncached reads, the kernel reads ahead and the pages are let
+        // go once sent.
+        if (c->cold_ahead == 0 && !uncached_reads(p.fd))
             (void)::posix_fadvise(p.fd, static_cast<off_t>(p.pos), static_cast<off_t>(p.len), POSIX_FADV_WILLNEED);
         cold_fill(c);
         return true;
     }
     return false;
+}
+
+bool stream_run::uncached_reads(int fd)
+{
+    // Asked once, of a segment's own descriptor: a kernel without RWF_DONTCACHE (before 6.14), or a filesystem that
+    // does not take it, refuses a one-byte read with EOPNOTSUPP.
+    static int known = -1;
+    if (known < 0)
+    {
+        char b;
+        iovec v{&b, 1};
+        known = !(::preadv2(fd, &v, 1, 0, RWF_DONTCACHE) < 0 && (errno == EOPNOTSUPP || errno == EINVAL));
+    }
+    return known == 1;
 }
 
 void stream_run::cold_fill(const std::shared_ptr<kconn>& c)
@@ -747,7 +767,10 @@ void stream_run::cold_fill(const std::shared_ptr<kconn>& c)
             return;
         }
         std::weak_ptr<kconn> weak = c;
+        r->pos = p.pos + c->cold_ahead;
         if (!m_io.pread(rfd, r->buf.data(), n, p.pos + c->cold_ahead, [this, weak, r, rfd, n](int64_t res) {
+                if (!uncached_reads(rfd))
+                    (void)::posix_fadvise(rfd, static_cast<off_t>(r->pos), n, POSIX_FADV_DONTNEED);
                 ::close(rfd);
                 r->done = true;
                 // A short read is a file shorter than the length already promised: the connection cannot go on.
@@ -756,7 +779,7 @@ void stream_run::cold_fill(const std::shared_ptr<kconn>& c)
                 if (!cc || cc->dead)
                     return;
                 cold_deliver(cc);
-            }))
+            }, uncached_reads(rfd) ? RWF_DONTCACHE : 0))
         {
             ::close(rfd);
             server_of(c)->close_conn(c);

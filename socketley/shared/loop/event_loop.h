@@ -343,7 +343,8 @@ public:
 
     // Async file read using io_uring_prep_read, with req->fd set to the socket
     // for CQE dispatch routing.
-    bool submit_file_read(int file_fd, char* buf, uint32_t len, uint64_t offset, io_request* req);
+    // `rw_flags` as preadv2 takes them (RWF_NOWAIT, RWF_DONTCACHE).
+    bool submit_file_read(int file_fd, char* buf, uint32_t len, uint64_t offset, io_request* req, int rw_flags = 0);
 
     // Disk operations for a durable log, where `link` makes the next submission
     // start only once this one has succeeded (IOSQE_IO_LINK), and a chain must
