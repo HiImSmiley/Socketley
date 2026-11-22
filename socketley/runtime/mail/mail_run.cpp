@@ -2749,6 +2749,16 @@ void mail_run::conn::when_drained(std::function<void()> f)
     drained = std::move(f);
 }
 
+void mail_run::later(std::function<void()> f)
+{
+    const auto fn = std::make_shared<std::function<void()>>(std::move(f));
+    if (!m_fio.after(std::chrono::milliseconds(0), [fn, alive = m_alive](int64_t) {
+            if (*alive)
+                (*fn)();
+        }))
+        (*fn)();
+}
+
 void mail_run::conn::later(std::function<void()> f)
 {
     const uint64_t me = id;

@@ -150,6 +150,8 @@ public:
     mailboxes* boxes() const { return m_mailboxes.get(); }
     sieve_store* filters() const { return m_sieve.get(); }
     imap_store* imap() const { return m_imap.get(); }
+    // `f` on a later turn of the loop (a zero timer), or now where no timer can be armed.
+    void later(std::function<void()> f);
     // Whether the script decides recipients, and so takes those no mailbox has.
     bool script_takes() const;
     // The runtime's own secret, which SRS signs the senders it rewrites with.

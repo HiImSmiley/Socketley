@@ -647,6 +647,11 @@ imap_message* imap_folder::by_uid(uint32_t uid)
 
 imap_store::imap_store(mail_run& run) : m_run(run), m_search(std::make_unique<mail_search>(*this, run)) {}
 
+void imap_store::later(std::function<void()> f)
+{
+    m_run.later(std::move(f));
+}
+
 bool imap_store::holds_user(const std::string& name) const
 {
     const auto it = m_users.find(name);

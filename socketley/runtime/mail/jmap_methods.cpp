@@ -1552,8 +1552,18 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
         // only its header is kept; one the store holds goes on in this loop rather than a call deeper.
         const jvalue* filter = json::member(j->args, "filter");
         j->looping = true;
+        // In slices of 2 ms: past one, the walk goes on at the loop's next turn, so a large mailbox judged from the
+        // index holds no other client up for long.
+        const auto slice_start = std::chrono::steady_clock::now();
+        size_t in_slice = 0;
         while (j->at < j->all.size())
         {
+            if (++in_slice % 64 == 0 && std::chrono::steady_clock::now() - slice_start > std::chrono::milliseconds(2))
+            {
+                j->looping = false;
+                m_store.later([self] { (*self)(); });
+                return;
+            }
             const size_t i = j->at++;
             cand& c = j->all[i];
             if (!j->head && !j->whole)

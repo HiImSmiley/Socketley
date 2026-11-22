@@ -299,6 +299,12 @@ void imap_store::freshen(const std::string&, std::function<void()> done)
 
 void imap_store::read_text_filters(const std::string&) {}
 
+// No loop to come back on: a sliced walk goes on at once.
+void imap_store::later(std::function<void()> f)
+{
+    f();
+}
+
 std::string_view imap_store::text_filter_of(const std::string&, uint64_t)
 {
     return {};
