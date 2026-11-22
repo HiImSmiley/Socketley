@@ -22950,8 +22950,129 @@ says how many the vectors gave.
 .B _vectors
 is shown only with
 .BR retrieveVectors .
-Embedders that compute vectors (openAi, ollama, rest, huggingFace) come later
-and are refused with a message.
+.B /indexes/{uid}/similar
+(POST, or GET with its parameters in the query string) finds the documents
+nearest to one by its own vector:
+.B id
+and
+.B embedder
+name it, and
+.BR filter ,
+.BR limit ,
+.BR offset ,
+.B retrieveVectors
+and
+.B showRankingScore
+work as in a search; the document itself is left out.
+.PP
+.B EMBEDDERS.
+An embedder may also compute vectors itself, from a service socketley sends
+the documents' text to; socketley runs no model in its own process. Source
+.B openAi
+posts
+.B {\(dqinput\(dq: [...], \(dqmodel\(dq: ...}
+to
+.B url
+(OpenAI's own by default, or any service speaking that API: Azure, Mistral,
+Voyage, Jina, vLLM, llama.cpp's
+.BR llama\-server ,
+LM Studio);
+.B ollama
+posts to
+.B http://localhost:11434/api/embed
+unless
+.B url
+names another (one ending in
+.B /api/embeddings
+is sent a text at a time);
+.B rest
+sends the owner's own
+.BR request ,
+where
+.B \(dq{{text}}\(dq
+stands for a text and
+.B \(dq{{..}}\(dq
+after an array's one item for as many as a batch holds, and reads the vectors
+where
+.B response
+says
+.BR \(dq{{embedding}}\(dq .
+Text Embeddings Inference is
+.B {\(dqsource\(dq: \(dqrest\(dq, \(dqurl\(dq: \(dqhttp://127.0.0.1:8080/embed\(dq,
+.B \(dqrequest\(dq: {\(dqinputs\(dq: [\(dq{{text}}\(dq, \(dq{{..}}\(dq]},
+.B \(dqresponse\(dq: [\(dq{{embedding}}\(dq, \(dq{{..}}\(dq]}.
+Source
+.B huggingFace
+is refused with a hint to serve the model with TEI or Ollama.
+.B apiKey
+goes out as a bearer token and is shown only as its first three characters
+(settings, task details, dumps), never logged.
+.PP
+A document becomes text by the embedder's
+.BR documentTemplate ,
+a part of Liquid:
+.B {{ doc.title | downcase }}
+and the filters
+.BR downcase ,
+.BR upcase ,
+.BR capitalize ,
+.BR strip ,
+.BR truncate ,
+.BR truncatewords ,
+.BR default ,
+.BR join ,
+.BR size ,
+.BR first ,
+.BR last ,
+.BR append ,
+.BR prepend ,
+.B replace
+and
+.BR remove ;
+.BR "{% for field in fields %}" ,
+.BR "{% if %}" ,
+.BR "{% unless %}" ,
+.B {%\- \-%}
+and comparisons joined by
+.B and
+and
+.BR or .
+Without one each searchable field is a
+.B name: value
+line, as Meilisearch's default, cut to
+.B documentTemplateMaxBytes
+(400). A template that names anything but
+.B doc
+and
+.B fields
+is refused.
+.PP
+Documents are found by their words as soon as their task succeeds; their
+vectors follow, sent in batches of up to 128 texts, four requests at a time
+a service, tried again after a failure (a 429's
+.B Retry\-After
+heeded, else from half a second doubling, six times), and kept in a cache of
+64 MiB by text, so the same text is never sent twice. The index's stats show
+.B numberOfEmbeddings
+and, per embedder,
+.B x\-socketley\-pendingEmbeddings
+still waiting. A vector made for text a document no longer renders to (the
+document changed, or the template, model or dimensions did) is passed over
+and made again; nothing else is. A search's
+.B q
+is turned into its vector first, from the cache or by the service within
+.B searchCutoffMs
+(1500 ms unset); one that comes too late leaves the search to words alone,
+with
+.B semanticHitCount
+0 and
+.BR "X\-Socketley\-Semantic: unavailable" .
+An embedder's
+.B url
+may name this machine or a private network, never a cloud's metadata
+address (169.254.0.0/16,
+.BR fd00:ec2::254 ,
+100.100.100.200), whatever its name resolves to.
 .PP
 The index setting
 .B x\-socketley\-stemming
@@ -23258,6 +23379,17 @@ With the metrics endpoint on, a search runtime adds, labelled
 .BR socketley_search_refused_total ,
 .BR socketley_search_merges_total ,
 .BR socketley_search_merge_bytes_total ,
+the embedders'
+.BR socketley_search_embed_requests_total ,
+.BR _failures_total ,
+.BR _retries_total ,
+.BR _texts_total ,
+.BR _cache_hits_total ,
+.BR _cache_misses_total ,
+.BR _queries_late_total ,
+.B socketley_search_embed_cache_bytes
+and
+.BR socketley_search_embed_pending ,
 .BR socketley_search_keys_refused_total ,
 the block cache's
 .BR socketley_search_cache_hits_total ,

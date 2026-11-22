@@ -272,7 +272,13 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `x-socketley-decompound` keeps compounds by their parts too (`Hausboot` found by `Boot`), split by the
   index's own words.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
-  `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`.
+  `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
+  Embedders that compute vectors over HTTP: `openAi` (and every service speaking its API), `ollama` and `rest`
+  (Text Embeddings Inference among them), with `documentTemplate` (a part of Liquid). Documents are found by their
+  words at once and get their vectors after, in batches with retries and a cache by text; a changed document or
+  template is embedded again, nothing else. A query's vector comes within `searchCutoffMs`, else the search is by
+  words, marked `X-Socketley-Semantic: unavailable`. `apiKey` is redacted wherever settings are shown; `huggingFace`
+  is refused with a hint, and no embedder URL reaches a cloud's metadata address.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search-repartition <search> <index> <n>`** (or `<search> repartition`): an index made again in n
