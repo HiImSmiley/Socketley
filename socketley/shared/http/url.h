@@ -84,6 +84,24 @@ inline void url_encode_to(std::string& out, std::string_view in, bool keep_slash
     out.append(in, run, in.size() - run);
 }
 
+// The same, keeping the bytes of `also_keep` as they are too (a DAV path's '@', '+' and '=').
+inline void url_encode_to(std::string& out, std::string_view in, bool keep_slash, std::string_view also_keep)
+{
+    static constexpr char digits[] = "0123456789ABCDEF";
+    out.reserve(out.size() + in.size());
+    for (const char ch : in)
+    {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (url_keeps(c, keep_slash) || also_keep.find(ch) != std::string_view::npos)
+            out += ch;
+        else
+        {
+            const char esc[3] = {'%', digits[c >> 4], digits[c & 15]};
+            out.append(esc, 3);
+        }
+    }
+}
+
 inline std::string url_encode(std::string_view in, bool keep_slash)
 {
     std::string out;

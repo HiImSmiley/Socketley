@@ -14,6 +14,7 @@
 #include "s3_names.h"
 #include "s3_xml.h"
 #include "sse.h"
+#include "../../shared/http/dav_xml.h"
 #include "../../shared/storage/fs_names.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/persist/state_persistence.h"
@@ -49,54 +50,26 @@ std::string_view last_name(std::string_view key)
     return slash == std::string_view::npos ? key : key.substr(slash + 1);
 }
 
-void xml_text(std::string& x, std::string_view name, std::string_view v)
-{
-    x += "<D:";
-    x += name;
-    x += '>';
-    xml_escape_to(x, v);
-    x += "</D:";
-    x += name;
-    x += '>';
-}
-
+// The DAV properties through shared/http/dav_xml (H2c), which mail's CalDAV and CardDAV write with too.
 void dir_response(std::string& x, std::string_view href, std::string_view name, int64_t mtime_ms,
                   std::string_view owner = {}, std::string_view locks = {})
 {
-    x += "<D:response><D:href>";
-    xml_escape_to(x, href);
-    x += "</D:href><D:propstat><D:prop>";
-    xml_text(x, "displayname", name);
-    x += "<D:resourcetype><D:collection/></D:resourcetype>";
-    if (mtime_ms > 0)
-        xml_text(x, "getlastmodified", http_date(mtime_ms));
     // Whose library it is, in a namespace of its own, so the UI can set other people's apart from the user's.
+    std::string extra;
     if (!owner.empty())
     {
-        x += "<S:owner xmlns:S=\"urn:socketley:storage\">";
-        xml_escape_to(x, owner);
-        x += "</S:owner>";
+        extra += "<S:owner xmlns:S=\"urn:socketley:storage\">";
+        xml_escape_to(extra, owner);
+        extra += "</S:owner>";
     }
-    x += locks;
-    x += "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+    extra += locks;
+    http::dav::collection_response(x, href, name, mtime_ms, extra);
 }
 
 void file_response(std::string& x, std::string_view href, std::string_view name, const object_meta& m,
                    std::string_view locks = {})
 {
-    x += "<D:response><D:href>";
-    xml_escape_to(x, href);
-    x += "</D:href><D:propstat><D:prop>";
-    xml_text(x, "displayname", name);
-    x += "<D:resourcetype/>";
-    xml_text(x, "getcontentlength", std::to_string(m.size));
-    xml_text(x, "getcontenttype", m.content_type.empty() ? std::string_view("application/octet-stream")
-                                                        : std::string_view(m.content_type.str()));
-    xml_text(x, "getetag", "\"" + m.etag() + "\"");
-    xml_text(x, "getlastmodified", http_date(m.mtime_ms));
-    xml_text(x, "creationdate", iso8601(m.mtime_ms));
-    x += locks;
-    x += "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+    http::dav::file_response(x, href, name, m.size, m.content_type.str(), m.etag(), m.mtime_ms, locks);
 }
 
 }   // namespace

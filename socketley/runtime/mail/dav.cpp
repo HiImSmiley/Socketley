@@ -9,6 +9,8 @@
 
 #include "dav_store.h"
 #include "../../shared/http/conditional.h"
+#include "../../shared/http/dav_xml.h"
+#include "../../shared/http/url.h"
 #include "../../shared/util/xml_doc.h"
 
 namespace socketley::mail
@@ -41,37 +43,23 @@ std::string prefix_of(std::string_view ns)
     return {};
 }
 
-// A property's element: `inner` inside it, or empty, in its namespace whether or not the document declares it.
+// A property's element: `inner` inside it, or empty, in its namespace whether or not the document declares it
+// (shared/http/dav_xml, H2c).
 std::string element(std::string_view ns, std::string_view name, std::string_view inner)
 {
-    const std::string p = prefix_of(ns);
-    const std::string q = p.empty() ? "x:" + std::string(name) : p + ":" + std::string(name);
-    const std::string decl = p.empty() ? " xmlns:x=\"" + xml::escape(ns) + "\"" : std::string();
-    return inner.empty() ? "<" + q + decl + "/>" : "<" + q + decl + ">" + std::string(inner) + "</" + q + ">";
+    return socketley::http::dav::element(ns, name, inner, prefix_of(ns));
 }
 
 std::string href(std::string_view path)
 {
-    return "<d:href>" + xml::escape(path) + "</d:href>";
+    return socketley::http::dav::href("d", path);
 }
 
+// A path segment as a DAV client is given it: RFC 3986's unreserved bytes and '@', '+', '=' kept, the rest %XX.
 std::string pct(std::string_view s)
 {
-    static constexpr char hex[] = "0123456789ABCDEF";
     std::string out;
-    for (const char ch : s)
-    {
-        const auto c = static_cast<unsigned char>(ch);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
-            c == '_' || c == '~' || c == '@' || c == '+' || c == '=')
-            out += ch;
-        else
-        {
-            out += '%';
-            out += hex[c >> 4];
-            out += hex[c & 15];
-        }
-    }
+    socketley::http::url_encode_to(out, s, false, "@+=");
     return out;
 }
 
