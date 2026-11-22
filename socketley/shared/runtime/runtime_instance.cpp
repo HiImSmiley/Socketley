@@ -2,6 +2,7 @@
 #include <climits>
 #include "runtime_instance.h"
 #include "stats_text.h"
+#include "../net/dns_cache_reads.h"
 #include "../ipc/worker_env.h"
 #include "../lua/lua_suspend.h"
 #include "../util/logging.h"
@@ -1451,6 +1452,9 @@ std::string runtime_instance::stats_ring() const
         out += "unknown";
     }
     out += '\n';
+    // The process's lookups answered from daemon.resolver's shared cache, once there are any.
+    if (const uint64_t n = g_resolver_cache_reads.load(std::memory_order_relaxed))
+        out += "resolver_cache_reads:" + std::to_string(n) + "\n";
     return out;
 }
 

@@ -1,4 +1,5 @@
 #include "dns_client.h"
+#include "dns_cache_reads.h"
 #include "peer_address.h"
 
 #include <algorithm>
@@ -358,6 +359,7 @@ bool dns_client::send(job& j)
                 if (q.done)
                 {
                     ++m_c.from_cache;
+                    g_resolver_cache_reads.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
             }

@@ -16569,7 +16569,14 @@ each as
 and says goodbye to them when it stops. A packet to port 5353 is taken only
 with an IP TTL of 255 from a private or link\-local address, and nothing is
 carried from one interface to another. IPv4 alone. Counted as
-.BR mdns_answers .
+.B mdns_answers
+(unicast clients answered from the link),
+.B mdns_questions
+and
+.B mdns_announcements
+(the responder's), and
+.B mdns_refused_ttl
+(packets refused for their IP TTL or source).
 .TP
 .B \-\-local\-root
 A copy of the root zone of its own (RFC 8806): shard 0 transfers it once a day
@@ -28819,7 +28826,10 @@ Every other runtime's worker started after the resolver also inherits its
 cache read\-only, and reads an answer there in place before it asks the
 mailbox: a name any runtime asked a moment ago costs a lookup in memory and no
 datagram. The mapping cannot be written, so a runtime can read the resolver's
-answers and change none of them.
+answers and change none of them. A runtime's
+.B stats
+says how many of its process's lookups were answered so as
+.BR resolver_cache_reads .
 Default: none, and names are asked of /etc/resolv.conf (see Daemon
 Configuration).
 .IP
