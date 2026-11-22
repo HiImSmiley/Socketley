@@ -35,6 +35,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -78,7 +79,17 @@ constexpr int      tcp_idle_secs = 10;
 constexpr int      dot_idle_secs = 30;
 // A connection whose answers have not moved for this long has a peer that does not read them, and is closed.
 constexpr int      tcp_stall_secs = 30;
-constexpr uint32_t tcp_max_conns = 256;
+// The TCP and DoT connections a shard keeps when --max-connections does not say: half the descriptors the process may
+// open, at least 256 and at most 4096. A fixed 256 was passed by a thousand DoT clients, and the table then made room
+// for every new one by closing the quietest, so each connected, handshook and was closed again -- 170 answers a
+// second where 1,000 clients of Unbound, Knot or dnsdist were answered at 20,000 to 35,000.
+uint32_t tcp_max_conns()
+{
+    rlimit nofile{};
+    if (::getrlimit(RLIMIT_NOFILE, &nofile) != 0 || nofile.rlim_cur == RLIM_INFINITY)
+        return 4096;
+    return static_cast<uint32_t>(std::clamp<rlim_t>(nofile.rlim_cur / 2, 256, 4096));
+}
 // What a connection may have waiting to be written: a whole transfer of a large zone, and no more.
 constexpr size_t   tcp_out_max = 256u << 20;
 // Past this much unsent, a connection's queries are neither read nor answered until its peer has read some.
@@ -484,6 +495,8 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<tcp_conn>> m_conns;
     std::vector<std::shared_ptr<tcp_conn>> m_closing;
     uint64_t m_next_id{1};
+    // The TCP and DoT connections kept when --max-connections does not say (tcp_max_conns).
+    const uint32_t m_tcp_max{tcp_max_conns()};
 
     // recvmmsg's and sendmmsg's arrays, and the buffers behind them.
     mmsghdr m_rx[udp_batch]{};
@@ -1257,7 +1270,7 @@ void dns_run::accept_done(tcp_listener& l, struct io_uring_cqe* cqe)
     {
         // The flag's limit is the runtime's, the default this process's own.
         const uint32_t asked = m_owner.get_max_connections();
-        const auto full = [&] { return asked ? m_owner.connections_full(m_conns.size(), asked) : m_conns.size() >= tcp_max_conns; };
+        const auto full = [&] { return asked ? m_owner.connections_full(m_conns.size(), asked) : m_conns.size() >= m_tcp_max; };
         if (!m_stopped && full())
             evict_quietest();
         if (m_stopped || full())

@@ -389,6 +389,11 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   the HTTP answer itself. A request it cannot take apart still goes to the `--doh`
   listener, which answers it as before. `doh_direct` counts those handed over.
 
+- A dns runtime keeps up to 4096 TCP and DoT connections a shard by default
+  (half its descriptor limit, at least 256), where it kept 256: a thousand DoT
+  clients made it close one connection for every new one, and almost nothing was
+  answered. `--max-connections` sets it as before.
+
 - A resolver given a certificate of its own (`--tls --cert --key` beside
   `--doh`) takes its DoH clients' connections whole: the entrance hands a TLS
   connection that asks for the resolver's name to it before answering anything,

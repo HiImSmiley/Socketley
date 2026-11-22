@@ -16937,7 +16937,8 @@ does not wait behind one being resolved. A connection that is quiet for 10 secon
 left to write, is closed. Only a whole query or a write counts as activity, so a
 query begun and not finished leaves the connection quiet. A shard holds at most
 .B \-\-max\-connections
-connections (default 256). One more connection closes the quietest connection
+connections, TCP and DoT together (by default half the descriptors the process
+may open, at least 256 and at most 4096). One more connection closes the quietest connection
 that has nothing left to write, to make room. When a peer has not read 64 KiB of
 answers, its connection's further queries wait unread until it has. A
 connection whose answers have not moved for 30 seconds is closed.
