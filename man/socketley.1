@@ -29669,6 +29669,12 @@ or
 It tells the daemon's workers to keep a proxied pair with a 127.0.0.1 leg off
 splice. The daemon clears any inherited value at startup.
 .TP
+.B SOCKETLEY_SEARCH_DOC_CACHE
+Mebibytes of search documents a process keeps opened in memory, 64 by default.
+A search index on disk keeps its documents in a file beside each segment, in
+compressed blocks, and reads a block when a search or a hit needs it; the blocks
+read most recently are kept, every index of the process sharing this bound.
+.TP
 .B SOCKETLEY_NAPI_BUSY_POLL_US
 Enables io_uring NAPI busy polling with this timeout in microseconds.
 Unset by default. It trades CPU for lower receive latency on busy links.
