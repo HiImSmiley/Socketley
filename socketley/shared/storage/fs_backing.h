@@ -64,6 +64,18 @@ struct node
     uint64_t    file_id{0};
 };
 
+// One version of a file (fs_versions): what Previous Versions, `@GMT` and the recycle view are made of.
+struct version_entry
+{
+    std::string id;
+    int64_t     mtime_ms{0};
+    uint64_t    size{0};
+    std::string etag;
+    // A delete marker: the file was removed then.
+    bool        deleted{false};
+    bool        latest{false};
+};
+
 struct entry
 {
     // The name under the folder, a folder's without its slash.
@@ -204,6 +216,53 @@ public:
     virtual void when_uncongested(std::function<void()> fn) { fn(); }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
+    // ─── Versions (fs_versions) ─────────────────────────────────────────────
+    // A file's versions, newest first, in a bucket that keeps them (one entry, its latest, in one that does not).
+    virtual void versions(const who& w, const share& s, std::string key,
+                          std::function<void(fs_err, std::vector<version_entry>)> cb)
+    {
+        (void)w, (void)s, (void)key;
+        cb(fs_err::not_supported, {});
+    }
+    // The times the share's files changed at, newest first, at most `max` of them spread over the whole span
+    // (share_P76: 128 for ENUMERATE_SNAPSHOTS), each a whole second: what a client may ask the state at.
+    virtual void snapshots(const who& w, const share& s, size_t max, std::function<void(fs_err, std::vector<int64_t>)> cb)
+    {
+        (void)w, (void)s, (void)max;
+        cb(fs_err::not_supported, {});
+    }
+    // The version `key` had at `at_ms` (the newest made at or before it): not_found where there was none or a delete
+    // marker; with its node as a stat gives it.
+    virtual void version_at(const who& w, const share& s, std::string key, int64_t at_ms,
+                            std::function<void(fs_err, version_entry, node)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)at_ms;
+        cb(fs_err::not_supported, {}, {});
+    }
+    // Bytes of one version, as read_into reads the latest.
+    virtual void read_version(const who& w, const share& s, std::string key, std::string version_id, uint64_t off,
+                              uint32_t len, char* dst, std::function<void(fs_err, uint32_t)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)version_id, (void)off, (void)len, (void)dst;
+        cb(fs_err::not_supported, 0);
+    }
+    // The files of `folder` (a key ending in '/', "" the share's root) whose latest version is a delete marker, as
+    // the recycle view lists them, each with the version a restore brings back.
+    virtual void removed(const who& w, const share& s, std::string folder,
+                         std::function<void(fs_err, std::vector<std::pair<std::string, version_entry>>)> cb)
+    {
+        (void)w, (void)s, (void)folder;
+        cb(fs_err::not_supported, {});
+    }
+    // `version_id` of `key` made its latest again: a delete marker in front of it removed, or its bytes copied over
+    // whatever is newer.
+    virtual void restore(const who& w, const share& s, std::string key, std::string version_id,
+                         std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)version_id;
+        cb(fs_err::not_supported);
+    }
+
     // A file's extended attributes (fs_xattr): its user metadata, user.<name> = x-amz-meta-<name>, within the store's
     // 8 KiB for all of them (fs_err::too_large past it). `value` empty in set_xattr removes the attribute.
     virtual void xattrs(const who& w, const share& s, std::string key,

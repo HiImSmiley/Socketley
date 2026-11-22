@@ -40,6 +40,18 @@ public:
                       bool remove, std::function<void(fs::fs_err)> cb) override;
     void stream_names(const fs::who& w, const fs::share& s, std::string key,
                       std::function<void(fs::fs_err, std::vector<std::string>)> cb) override;
+    void versions(const fs::who& w, const fs::share& s, std::string key,
+                  std::function<void(fs::fs_err, std::vector<fs::version_entry>)> cb) override;
+    void snapshots(const fs::who& w, const fs::share& s, size_t max,
+                   std::function<void(fs::fs_err, std::vector<int64_t>)> cb) override;
+    void version_at(const fs::who& w, const fs::share& s, std::string key, int64_t at_ms,
+                    std::function<void(fs::fs_err, fs::version_entry, fs::node)> cb) override;
+    void read_version(const fs::who& w, const fs::share& s, std::string key, std::string version_id, uint64_t off,
+                      uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb) override;
+    void removed(const fs::who& w, const fs::share& s, std::string folder,
+                 std::function<void(fs::fs_err, std::vector<std::pair<std::string, fs::version_entry>>)> cb) override;
+    void restore(const fs::who& w, const fs::share& s, std::string key, std::string version_id,
+                 std::function<void(fs::fs_err)> cb) override;
     void folder_change(const fs::who& w, const fs::share& s, std::string folder,
                        std::function<void(uint64_t)> cb) override;
     void key_of_id(const fs::who& w, const fs::share& s, uint64_t fid,

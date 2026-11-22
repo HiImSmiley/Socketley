@@ -2882,6 +2882,326 @@ void storage_backing::when_uncongested(std::function<void()> fn)
     m_run.m_uncongested.push_back(std::move(fn));
 }
 
+// ─── Versions (fs_versions) ─────────────────────────────────────────────────
+
+namespace
+{
+
+fs::version_entry version_of_item(const version_item& it)
+{
+    fs::version_entry v;
+    v.id       = std::string(version_id_of(it.meta));
+    v.mtime_ms = it.meta.mtime_ms;
+    v.size     = it.meta.size;
+    v.etag     = it.meta.etag();
+    v.deleted  = is_delete_marker(it.meta);
+    v.latest   = it.latest;
+    return v;
+}
+
+// The versions under a prefix a page at a time, `each` told every item until it says stop or `limit` items were seen,
+// `done` once with how the walk ended.
+struct version_walk
+{
+    std::string bucket;
+    version_query q;
+    size_t seen{0}, limit{0};
+    std::function<bool(const version_item&)> each;
+    std::function<void(st)> done;
+};
+
+void walk_versions(storage_run& run, std::shared_ptr<version_walk> w)
+{
+    run.node().list_versions(w->bucket, w->q, [&run, w](st s, version_page p)
+    {
+        if (s != st::ok)
+        {
+            w->done(s);
+            return;
+        }
+        for (const version_item& it : p.items)
+        {
+            ++w->seen;
+            if (!w->each(it) || w->seen >= w->limit)
+            {
+                w->done(st::ok);
+                return;
+            }
+        }
+        if (!p.truncated || p.items.empty())
+        {
+            w->done(st::ok);
+            return;
+        }
+        w->q.key_marker = p.items.back().key;
+        w->q.version_marker = std::string(version_id_of(p.items.back().meta));
+        walk_versions(run, w);
+    });
+}
+
+}   // namespace
+
+void storage_backing::versions(const fs::who& w, const fs::share& s, std::string key,
+                               std::function<void(fs::fs_err, std::vector<fs::version_entry>)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "GET", s.bucket, key, "versionId"))
+    {
+        cb(fs::fs_err::access, {});
+        return;
+    }
+    auto out = std::make_shared<std::vector<fs::version_entry>>();
+    auto wk = std::make_shared<version_walk>();
+    wk->bucket = s.bucket;
+    wk->q.prefix = key;
+    wk->limit = 10000;
+    // The key sorts first among those it is a prefix of; past its versions there is nothing more of it.
+    wk->each = [out, key](const version_item& it)
+    {
+        if (it.prefix || it.key != key)
+            return it.key < key || it.prefix;
+        out->push_back(version_of_item(it));
+        return true;
+    };
+    wk->done = [out, cb](st r) { cb(err_of(r), std::move(*out)); };
+    walk_versions(m_run, wk);
+}
+
+void storage_backing::snapshots(const fs::who& w, const fs::share& s, size_t max,
+                                std::function<void(fs::fs_err, std::vector<int64_t>)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "GET", s.bucket, s.prefix, "versions"))
+    {
+        cb(fs::fs_err::access, {});
+        return;
+    }
+    // Every time a version was made under the share (to the second), the newest of a walk bounded so a share of
+    // millions of versions answers in time; then thinned to `max`, spread evenly over the span, the newest always kept.
+    auto times = std::make_shared<std::vector<int64_t>>();
+    auto wk = std::make_shared<version_walk>();
+    wk->bucket = s.bucket;
+    wk->q.prefix = s.prefix;
+    wk->limit = 200000;
+    wk->each = [times](const version_item& it)
+    {
+        if (!it.prefix && !it.latest)
+            times->push_back(it.meta.mtime_ms / 1000 * 1000);
+        return true;
+    };
+    wk->done = [times, max, cb](st r)
+    {
+        std::vector<int64_t>& t = *times;
+        std::sort(t.begin(), t.end(), std::greater<>());
+        t.erase(std::unique(t.begin(), t.end()), t.end());
+        if (max && t.size() > max)
+        {
+            std::vector<int64_t> kept;
+            kept.reserve(max);
+            for (size_t i = 0; i < max; ++i)
+                kept.push_back(t[i * (t.size() - 1) / (max > 1 ? max - 1 : 1)]);
+            t = std::move(kept);
+        }
+        cb(err_of(r), std::move(t));
+    };
+    walk_versions(m_run, wk);
+}
+
+void storage_backing::version_at(const fs::who& w, const fs::share& s, std::string key, int64_t at_ms,
+                                 std::function<void(fs::fs_err, fs::version_entry, fs::node)> cb)
+{
+    versions(w, s, key, [s, key, at_ms, cb](fs::fs_err e, std::vector<fs::version_entry> vs)
+    {
+        if (e != fs::fs_err::ok)
+        {
+            cb(e, {}, {});
+            return;
+        }
+        // Newest first: the first made at or before the time is the one the file was then.
+        for (const fs::version_entry& v : vs)
+            if (v.mtime_ms <= at_ms)
+            {
+                if (v.deleted)
+                    break;
+                fs::node n;
+                n.err      = fs::fs_err::ok;
+                n.size     = v.size;
+                n.mtime_ms = v.mtime_ms;
+                n.etag     = v.etag;
+                n.file_id  = default_file_id(s.bucket, key);
+                cb(fs::fs_err::ok, v, n);
+                return;
+            }
+        cb(fs::fs_err::not_found, {}, {});
+    });
+}
+
+void storage_backing::read_version(const fs::who& w, const fs::share& s, std::string key, std::string version_id,
+                                   uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
+{
+    auto c = judge(w, s);
+    m_run.m_store.open_version(s.bucket, key, version_id, 0, [this, c, s, key, off, len, dst, cb](open_result o)
+    {
+        if (o.status != st::ok)
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            cb(err_of(o.status), 0);
+            return;
+        }
+        if (!m_run.app_allowed(c, "GET", s.bucket, key, "versionId", &o.meta))
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            cb(fs::fs_err::access, 0);
+            return;
+        }
+        if (is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
+        {
+            const bool tier = is_tiered(o.meta);
+            storage_staging::read_decoded(m_run, tier ? -1 : o.fd, o.data_off, o.meta, off, len, dst, cb);
+            if (tier && o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            return;
+        }
+        if (off >= o.meta.size)
+        {
+            m_run.m_loop.close_fd(o.fd);
+            cb(fs::fs_err::ok, 0);
+            return;
+        }
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(len, o.meta.size - off));
+        const int fd = o.fd;
+        if (!m_run.m_io.pread(fd, dst, n, o.data_off + off, [this, fd, cb](int64_t r)
+            {
+                m_run.m_loop.close_fd(fd);
+                cb(r < 0 ? fs::fs_err::io : fs::fs_err::ok, r < 0 ? 0 : static_cast<uint32_t>(r));
+            }))
+        {
+            m_run.m_loop.close_fd(fd);
+            cb(fs::fs_err::io, 0);
+        }
+    });
+}
+
+void storage_backing::removed(const fs::who& w, const fs::share& s, std::string folder,
+                              std::function<void(fs::fs_err, std::vector<std::pair<std::string, fs::version_entry>>)> cb)
+{
+    auto c = judge(w, s);
+    if (folder.empty())
+        folder = s.prefix;
+    if (!m_run.app_allowed(c, "GET", s.bucket, folder, "versions"))
+    {
+        cb(fs::fs_err::access, {});
+        return;
+    }
+    // A key whose newest version is a delete marker, with the version behind it (what a restore brings back).
+    struct state
+    {
+        std::vector<std::pair<std::string, fs::version_entry>> out;
+        std::string key;
+        bool deleted{false};
+    };
+    auto stt = std::make_shared<state>();
+    auto wk = std::make_shared<version_walk>();
+    wk->bucket = s.bucket;
+    wk->q.prefix = folder;
+    wk->q.delimiter = "/";
+    wk->limit = 100000;
+    wk->each = [stt](const version_item& it)
+    {
+        if (it.prefix)
+            return true;
+        if (it.latest)
+        {
+            stt->key = it.key;
+            stt->deleted = is_delete_marker(it.meta);
+            return true;
+        }
+        if (stt->deleted && it.key == stt->key && !is_delete_marker(it.meta))
+        {
+            stt->out.emplace_back(it.key, version_of_item(it));
+            stt->deleted = false;
+        }
+        return stt->out.size() < 10000;
+    };
+    wk->done = [stt, cb](st r) { cb(err_of(r), std::move(stt->out)); };
+    walk_versions(m_run, wk);
+}
+
+void storage_backing::restore(const fs::who& w, const fs::share& s, std::string key, std::string version_id,
+                              std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key) || !m_run.app_allowed(c, "GET", s.bucket, key, "versionId"))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    versions(w, s, key, [this, c, s, key, version_id, cb](fs::fs_err e, std::vector<fs::version_entry> vs)
+    {
+        if (e != fs::fs_err::ok)
+        {
+            cb(e);
+            return;
+        }
+        const auto want = std::find_if(vs.begin(), vs.end(), [&](const fs::version_entry& v) { return v.id == version_id; });
+        if (want == vs.end() || want->deleted)
+        {
+            cb(fs::fs_err::not_found);
+            return;
+        }
+        // Only delete markers in front of it: they are taken away, and it is the latest again as it was.
+        if (std::all_of(vs.begin(), want, [](const fs::version_entry& v) { return v.deleted; }) && want != vs.begin())
+        {
+            if (!m_run.app_allowed(c, "DELETE", s.bucket, key, "versionId"))
+            {
+                cb(fs::fs_err::access);
+                return;
+            }
+            auto markers = std::make_shared<std::vector<std::string>>();
+            for (auto it = vs.begin(); it != want; ++it)
+                markers->push_back(it->id);
+            auto next = std::make_shared<std::function<void()>>();
+            std::weak_ptr<std::function<void()>> wnext = next;
+            *next = [this, s, key, markers, cb, wnext]()
+            {
+                auto self = wnext.lock();
+                if (markers->empty())
+                {
+                    cb(fs::fs_err::ok);
+                    return;
+                }
+                const std::string id = markers->back();
+                markers->pop_back();
+                m_run.m_store.remove_version(s.bucket, key, id, [cb, self](remove_result rr)
+                {
+                    if (rr.status != st::ok)
+                        cb(err_of(rr.status));
+                    else if (self)
+                        (*self)();
+                });
+            };
+            (*next)();
+            return;
+        }
+        if (want == vs.begin())
+        {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        // Otherwise its bytes, a new latest version, as an S3 CopyObject of it would make.
+        object_meta meta;
+        m_run.m_store.copy(s.bucket, key, version_id, s.bucket, key, std::move(meta), checksum_algo::none,
+                           [this, s, key, cb](put_result pr)
+        {
+            if (pr.status == st::ok)
+                m_run.notify_put(s.bucket, key, pr.meta);
+            cb(err_of(pr.status));
+        }, m_run.origin_of(*c));
+    });
+}
+
 // ─── Extended attributes and named streams (fs_xattr) ───────────────────────
 
 void storage_backing::xattrs(const fs::who& w, const fs::share& s, std::string key,
