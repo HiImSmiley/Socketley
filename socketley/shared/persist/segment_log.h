@@ -6,8 +6,8 @@
 // Under `always`, a log that is being written has a room of zeros made ahead of its end, written and synced off the
 // loop, so a sync of batches into it changes neither the file's size nor its blocks, which on ext4 spares the sync a
 // journal commit (an append and fdatasync 14.9 ms, a write into written space 6.4 ms, measured with fio). A log whose
-// syncs carry large writes has its room allocated rather than written (room_sync_bytes_max): the file still does not
-// grow under its syncs, and no byte is written twice.
+// syncs carry large writes has no room (room_sync_bytes_max): the zeros would be every byte written twice, and
+// allocating the space instead cost more than appending.
 //
 // Writes and syncs go over the ring: one chain per log per loop turn, its writes linked ahead of one fdatasync, and at
 // most one chain in flight per log, so a sync covers every write before it. A failed write or sync takes the log
@@ -47,7 +47,7 @@ struct options
     uint64_t room_after = 1u << 20;
     // Rooms of written zeros for a log whose syncs carry less than this on average: a sync into written space spares
     // the filesystem an allocation, which is much of a small sync's cost. Above it the zeros would be every byte
-    // written twice for little, so the room's space is only allocated: the file still does not grow under the syncs.
+    // written twice for little, and the log appends.
     uint64_t room_sync_bytes_max = 256u << 10;
 };
 
@@ -91,8 +91,6 @@ public:
 
     uint64_t fsyncs{0};
     uint64_t rooms{0};
-    // Of them, those allocated rather than written (a log whose syncs carry large writes).
-    uint64_t rooms_allocated{0};
     uint64_t write_errors{0};
     // Appends written from the loop, those left to the ring, and inline ones that took past a millisecond, after
     // which the ring writes them all for ten seconds.
@@ -330,9 +328,6 @@ private:
     // The room being written, and below m_alloc the active segment's file is batches or synced zeros.
     std::shared_ptr<room> m_room;
     uint64_t m_alloc{0};
-    // Below this the active segment's file is batches or written zeros, not only allocated space: a log whose syncs
-    // grow small again has zeros written over what was allocated ahead of it, before its batches reach it.
-    uint64_t m_zeros_to{0};
     bool m_room_failed{false};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };

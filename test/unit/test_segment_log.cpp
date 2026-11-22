@@ -401,7 +401,7 @@ TEST_CASE("a log written under always is given a room of zeros, and batches sync
     CHECK(file_size(file) == l->bytes());
 }
 
-TEST_CASE("a log whose syncs carry large writes has its rooms allocated, not written, and keeps one ahead of its end")
+TEST_CASE("a log whose syncs carry large writes makes no room, and has one again once they grow small")
 {
     tmpdir d;
     const std::string file = d.path + "/p0/00000000000000000000.log";
@@ -424,16 +424,11 @@ TEST_CASE("a log whose syncs carry large writes has its rooms allocated, not wri
             h.settle(*l);
             rooms.finish();
         }
-        // Rooms were made, and every one after the first sync said how large they are was allocated, not written.
-        CHECK(h.ring->rooms >= 2);
-        CHECK(h.ring->rooms - h.ring->rooms_allocated <= 1);
-        // The file does not grow under the syncs: there is room ahead of the end.
-        CHECK(l->room_ahead() > 0);
-        bytes = l->bytes();
-        CHECK(file_size(file) > bytes);
+        // At most the room made before the first sync said how large they are; none after, the log appending.
+        CHECK(h.ring->rooms <= 1);
         CHECK(read_values(*l, 0) == vals);
-        // Syncs grown small again: within a few, a room of written zeros follows, over space only allocated before.
-        const uint64_t written_rooms = h.ring->rooms - h.ring->rooms_allocated;
+        // Syncs grown small again: within a few, a room of written zeros is ahead of the end.
+        const uint64_t rooms_before = h.ring->rooms;
         for (int i = 0; i < 30; ++i)
         {
             vals.push_back(value_of(i));
@@ -442,7 +437,7 @@ TEST_CASE("a log whose syncs carry large writes has its rooms allocated, not wri
             h.settle(*l);
             rooms.finish();
         }
-        CHECK(h.ring->rooms - h.ring->rooms_allocated > written_rooms);
+        CHECK(h.ring->rooms > rooms_before);
         CHECK(l->room_ahead() > 0);
         bytes = l->bytes();
         CHECK(read_values(*l, 0) == vals);
