@@ -7,7 +7,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <ctime>
 #include <filesystem>
 #include <iterator>
 #include <set>
@@ -64,14 +63,16 @@ uint64_t stamp_of(std::string_view key, uint64_t size, int64_t mtime_ms, std::st
     return h;
 }
 
-// The fields a name is kept with: its key (trigrams), its own name and its folder (words), and its extension,
-// type, year and top folder (facets).  Roles are not written with the index, so every open adopts them again.
+// The fields a name is kept with: its key, given trigrams, which is what a search reads; its size, time and type, which
+// tell a start whether the key changed.  No words and no facets: a search never reads them, and counts over a match
+// could not be given without the files the user may not see.  Roles are not written with the index, so every open
+// adopts them again.
 std::shared_ptr<const search::index_settings> kept_settings()
 {
     static const auto s = [] {
         auto x = std::make_shared<search::index_settings>();
-        x->roles.words = std::vector<std::string>{"name", "path"};
-        x->roles.facets = std::vector<std::string>{"ext", "type", "year", "folder"};
+        x->roles.words = std::vector<std::string>{};
+        x->roles.facets = std::vector<std::string>{};
         x->roles.grams = {"key"};
         return x;
     }();
@@ -98,29 +99,9 @@ json::jvalue doc_of(const std::string& key, const object_meta& m)
 {
     json::jvalue d;
     d.k = json::jvalue::kind::object;
-    const size_t slash = key.rfind('/');
-    const std::string name = slash == std::string::npos ? key : key.substr(slash + 1);
     d.members.emplace_back("id", text(hex_of(name_hash(key))));
     d.members.emplace_back("key", text(key));
-    d.members.emplace_back("name", text(name));
-    if (slash != std::string::npos)
-    {
-        d.members.emplace_back("path", text(key.substr(0, slash + 1)));
-        d.members.emplace_back("folder", text(key.substr(0, key.find('/'))));
-    }
-    if (const size_t dot = name.rfind('.'); dot != std::string::npos && dot + 1 < name.size())
-    {
-        std::string ext = name.substr(dot + 1);
-        for (char& c : ext)
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-        d.members.emplace_back("ext", text(std::move(ext)));
-    }
     d.members.emplace_back("type", text(std::string(m.content_type.str())));
-    const time_t secs = static_cast<time_t>(m.mtime_ms / 1000);
-    struct tm t{};
-    if (gmtime_r(&secs, &t))
-        d.members.emplace_back("year", number(static_cast<uint64_t>(t.tm_year) + 1900));
     d.members.emplace_back("size", number(m.size));
     d.members.emplace_back("mtime", number(static_cast<uint64_t>(std::max<int64_t>(m.mtime_ms, 0))));
     return d;
