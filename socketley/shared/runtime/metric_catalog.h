@@ -91,6 +91,12 @@ struct field
     std::string_view label2_name{};
     // A histogram of fine_latency_histogram's buckets (a microsecond first) rather than latency_histogram's.
     bool             fine{false};
+    // Labels every series of the field has as they are, beside the one above (a network drive's `protocol`, a
+    // sign-in's `result`), written before it.
+    std::string_view fixed_name{};
+    std::string_view fixed_value{};
+    std::string_view fixed2_name{};
+    std::string_view fixed2_value{};
 };
 
 // How many series one prefixed field of one runtime writes; the rest are summed into one labelled `_other`, so a

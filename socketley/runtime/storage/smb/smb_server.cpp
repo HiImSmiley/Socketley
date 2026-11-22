@@ -679,6 +679,7 @@ void connection::answer(const std::shared_ptr<work>& w, const header& req, uint3
     // CANCEL has no answer.
     if (req.command == static_cast<uint16_t>(cmd::cancel))
         return;
+    count_answer(req.command, status);
     header h;
     h.command       = req.command;
     h.status        = status;
@@ -916,11 +917,25 @@ void connection::finish(const std::shared_ptr<work>& w)
     go_on();
 }
 
+void connection::count_answer(uint16_t command, uint32_t status)
+{
+    smb_counters* c = m_cfg.counters.get();
+    // An interim PENDING is no answer yet; the final one is counted when it comes.
+    if (!c || status == 0x00000103)
+        return;
+    if (command < c->ops.size())
+        ++c->ops[command];
+    if ((status >> 30) == 3)
+        ++c->errors[status];
+}
+
 void connection::complete(uint64_t aid, uint32_t st, std::string body)
 {
     const auto it = m_pending.find(aid);
     if (it == m_pending.end())
         return;
+    if (it->second.interim_out)
+        count_answer(it->second.req.command, st);
     if (!it->second.interim_out)
     {
         it->second.done = true;
@@ -1516,6 +1531,9 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
     const auto it = m_sessions.find(sid);
     if (!ok || it == m_sessions.end())
     {
+        if (m_cfg.counters)
+            ++(it != m_sessions.end() && it->second.guest ? m_cfg.counters->logins_guest_fail
+                                                          : m_cfg.counters->logins_ntlm_fail);
         if (it != m_sessions.end())
             m_sessions.erase(it);
         r(status::logon_failure, {});
@@ -1559,6 +1577,8 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
         r(status::access_denied, {});
         return;
     }
+    if (m_cfg.counters)
+        ++(s.guest ? m_cfg.counters->logins_guest_ok : m_cfg.counters->logins_ntlm_ok);
     std::string mic;
     if (wrapped && !s.guest && !s.mech_types.empty() && (s.mic_due || client_mic))
         mic = ntlm::sign(s.key, ntlm_flags, true, 0, s.mech_types);
@@ -2950,6 +2970,8 @@ uint8_t connection::oplock_of_cached(uint32_t cached)
 
 void connection::send_break(uint64_t vid, const fs::lease_break& b)
 {
+    if (m_cfg.counters)
+        ++m_cfg.counters->breaks;
     open* o = open_of(vid);
     if (m_ended || !o || (!o->leased && !o->oplock))
         return;
@@ -3603,6 +3625,8 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
             r(status::end_of_file, {});
             return;
         }
+        if (m_cfg.counters)
+            m_cfg.counters->bytes_read += got;
         const std::string h = build_read_head(got);
         std::memcpy(buf->data() + room, h.data(), h.size());
         buf->resize(head + got);
@@ -3712,8 +3736,10 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
             r(status::file_lock_conflict, {});
             return;
         }
-        write_staged(*p, vid, at, data, keep, [n = data.size(), r](fs::fs_err e)
+        write_staged(*p, vid, at, data, keep, [this, alive, n = data.size(), r](fs::fs_err e)
         {
+            if (*alive && e == fs::fs_err::ok && m_cfg.counters)
+                m_cfg.counters->bytes_written += n;
             r(e == fs::fs_err::ok ? status::success
               : e == fs::fs_err::too_large ? status::file_too_large : status::disk_full,
               e == fs::fs_err::ok ? build_write(static_cast<uint32_t>(n)) : std::string{});

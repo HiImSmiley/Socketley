@@ -16470,6 +16470,32 @@ tiers
 .RB ( socketley_storage_tier_ *),
 lifecycle, multipart, media and fsyncs, and the name index
 .RB ( socketley_storage_search_ *).
+The network drives add
+.B socketley_storage_share_sessions
+and
+.B _opens
+(label
+.BR protocol ),
+.B _requests_total
+(protocol, op: create, read, write, query_directory, lock and every other
+command),
+.B _errors_total
+(protocol, code: the NTSTATUS in hex),
+.B _bytes_read_total
+and
+.BR _bytes_written_total ,
+.B _logins_total
+(protocol, method: ntlm, guest; result: ok, fail),
+.B _lease_breaks_total
+(cause),
+.B _commits_total
+(result: ok, conflict, quota, failed),
+.B _moves_total
+(kind: file, dir, clone, ranged, pumped) and
+.BR _staged_bytes ,
+each
+.B socketley_storage_share_
+before its name.
 Every other
 .B stats
 figure is exported as

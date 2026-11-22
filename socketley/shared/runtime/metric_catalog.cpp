@@ -111,6 +111,26 @@ constexpr family storage_requests{"socketley_storage_requests_total", kind::coun
                                   "Requests a storage runtime served, by operation."};
 constexpr family storage_errors{"socketley_storage_errors_total", kind::counter,
                                 "S3 errors a storage runtime answered, by code."};
+constexpr family storage_share_sessions{"socketley_storage_share_sessions", kind::gauge,
+                                        "Signed-in network drive sessions, by protocol."};
+constexpr family storage_share_opens{"socketley_storage_share_opens", kind::gauge,
+                                     "Files and folders network drives hold open, by protocol."};
+constexpr family storage_share_requests{"socketley_storage_share_requests_total", kind::counter,
+                                        "Network drive requests answered, by protocol and operation."};
+constexpr family storage_share_errors{"socketley_storage_share_errors_total", kind::counter,
+                                      "Network drive requests answered with an error, by protocol and status."};
+constexpr family storage_share_bytes_read{"socketley_storage_share_bytes_read_total", kind::counter,
+                                          "File bytes network drives read for their clients."};
+constexpr family storage_share_bytes_written{"socketley_storage_share_bytes_written_total", kind::counter,
+                                             "File bytes network drives wrote for their clients."};
+constexpr family storage_share_logins{"socketley_storage_share_logins_total", kind::counter,
+                                      "Network drive sign-ins, by protocol, method and result."};
+constexpr family storage_share_breaks{"socketley_storage_share_lease_breaks_total", kind::counter,
+                                      "Leases and oplocks network drives called back, by cause."};
+constexpr family storage_share_commits{"socketley_storage_share_commits_total", kind::counter,
+                                       "Files network drives committed as objects, by result."};
+constexpr family storage_share_moves{"socketley_storage_share_moves_total", kind::counter,
+                                     "Renames and server-side copies, by kind."};
 
 constexpr field storage_fields[] = {
     SOCKETLEY_QUIC_FIELDS,
@@ -199,6 +219,21 @@ constexpr field storage_fields[] = {
     member("lists", storage_requests, "op", "list"),
     member("copies", storage_requests, "op", "copy"),
     field{"error_", storage_errors, "code", {}, merge::sum, true},
+    // The network drives (share_P76 8.7).
+    member("share_smb_sessions", storage_share_sessions, "protocol", "smb"),
+    member("share_smb_opens", storage_share_opens, "protocol", "smb"),
+    field{"share_smb_op_", storage_share_requests, "op", {}, merge::sum, true, false, {}, false, "protocol", "smb"},
+    field{"share_smb_err_", storage_share_errors, "code", {}, merge::sum, true, false, {}, false, "protocol", "smb"},
+    member("share_smb_bytes_read", storage_share_bytes_read, "protocol", "smb"),
+    member("share_smb_bytes_written", storage_share_bytes_written, "protocol", "smb"),
+    field{"share_smb_login_ok_", storage_share_logins, "method", {}, merge::sum, true, false, {}, false, "protocol", "smb",
+          "result", "ok"},
+    field{"share_smb_login_fail_", storage_share_logins, "method", {}, merge::sum, true, false, {}, false, "protocol", "smb",
+          "result", "fail"},
+    field{"share_breaks_", storage_share_breaks, "cause", {}, merge::sum, true},
+    field{"share_commits_", storage_share_commits, "result", {}, merge::sum, true},
+    field{"share_moves_", storage_share_moves, "kind", {}, merge::sum, true},
+    gauge("share_staged_bytes", "socketley_storage_share_staged_bytes", "Bytes network drives hold in files being written."),
     // Every shard holds a whole copy of these.
     unnamed("max_bytes", merge::first),
     unnamed("tls", merge::first),
@@ -1160,7 +1195,8 @@ void emit_histogram(const field& f, uint16_t index, const source& r, sink_ref ou
 
 void emit(const type_entry& e, std::span<const source> runtimes, sink_ref out)
 {
-    label ls[3];
+    // The runtime's name, a field's fixed labels (two at most), and its key's one or two.
+    label ls[5];
     const auto fields = e.fields;
     for (size_t i = 0; i < fields.size();)
     {
@@ -1180,6 +1216,11 @@ void emit(const type_entry& e, std::span<const source> runtimes, sink_ref out)
             for (size_t k = i; k < j; ++k)
             {
                 const field& f = fields[k];
+                size_t fixed = 1;
+                if (!f.fixed_name.empty())
+                    ls[fixed++] = {f.fixed_name, f.fixed_value};
+                if (!f.fixed2_name.empty())
+                    ls[fixed++] = {f.fixed2_name, f.fixed2_value};
                 if (f.prefix)
                 {
                     // At most max_series_per_prefix series of this runtime's, the rest one `_other`.
@@ -1201,22 +1242,22 @@ void emit(const type_entry& e, std::span<const source> runtimes, sink_ref out)
                             if (f.label2_name.empty())
                             {
                                 a = decode_label_value(v);
-                                ls[1] = {f.label_name, a};
-                                out(series::of(f.fam, std::span<const label>(ls, 2), o.value));
+                                ls[fixed] = {f.label_name, a};
+                                out(series::of(f.fam, std::span<const label>(ls, fixed + 1), o.value));
                                 continue;
                             }
                             const size_t slash = v.find('/');
                             a = decode_label_value(v.substr(0, slash));
                             b = slash == std::string_view::npos ? std::string() : decode_label_value(v.substr(slash + 1));
-                            ls[1] = {f.label_name, a};
-                            ls[2] = {f.label2_name, b};
-                            out(series::of(f.fam, std::span<const label>(ls, 3), o.value));
+                            ls[fixed] = {f.label_name, a};
+                            ls[fixed + 1] = {f.label2_name, b};
+                            out(series::of(f.fam, std::span<const label>(ls, fixed + 2), o.value));
                         }
                     if (any_rest)
                     {
-                        ls[1] = {f.label_name, "_other"};
-                        ls[2] = {f.label2_name, "_other"};
-                        out(series::of(f.fam, std::span<const label>(ls, f.label2_name.empty() ? 2 : 3), rest));
+                        ls[fixed] = {f.label_name, "_other"};
+                        ls[fixed + 1] = {f.label2_name, "_other"};
+                        out(series::of(f.fam, std::span<const label>(ls, f.label2_name.empty() ? fixed + 1 : fixed + 2), rest));
                     }
                     continue;
                 }
@@ -1227,7 +1268,7 @@ void emit(const type_entry& e, std::span<const source> runtimes, sink_ref out)
                 }
                 if (!r.fig->m_has[k])
                     continue;
-                size_t n = 1;
+                size_t n = fixed;
                 if (!f.label_name.empty())
                     ls[n++] = {f.label_name, f.label_value};
                 out(series::of(f.fam, std::span<const label>(ls, n), r.fig->m_slot[k]));

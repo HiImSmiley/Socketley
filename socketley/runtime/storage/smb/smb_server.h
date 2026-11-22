@@ -45,6 +45,17 @@ struct open_view
     uint32_t    cached{0};
 };
 
+// What a shard's SMB connections did, for the storage runtime's stats (share_P76 8.7): answers by command, errors by
+// status, payload bytes, sign-ins by method and result, lease and oplock breaks told.
+struct smb_counters
+{
+    std::array<uint64_t, 19> ops{};
+    std::map<uint32_t, uint64_t> errors;
+    uint64_t bytes_read{0}, bytes_written{0};
+    uint64_t logins_ntlm_ok{0}, logins_ntlm_fail{0}, logins_guest_ok{0}, logins_guest_fail{0};
+    uint64_t breaks{0};
+};
+
 struct server_config
 {
     // The server's names, as NTLM's CHALLENGE and a share's UNC path give them.
@@ -62,6 +73,8 @@ struct server_config
     // The shard this server runs on, which every session ID it gives carries in its top byte (8.1): a reconnect or a
     // bound channel that lands on another shard knows where its session is.
     uint8_t shard{0};
+    // Where its connections count what they do; none counts nothing.
+    std::shared_ptr<smb_counters> counters;
 };
 
 // The shard a session ID was given on.
@@ -139,6 +152,7 @@ public:
     bool matches(std::string_view who) const;
     // Ended at once, as a revocation ends it.
     void disconnect() { end(); }
+    void count_answer(uint16_t command, uint32_t status);
 
 private:
     struct tree

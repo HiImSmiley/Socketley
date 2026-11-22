@@ -114,6 +114,13 @@ struct storage_counters
     uint64_t mpu_created{0};
     // Changes of buckets and locks another node of the cluster sent here.
     uint64_t cluster_in{0};
+    // The network drives (share_P76 8.7): commits of a staging by how they ended, renames of files and of folders.
+    uint64_t drive_commits_ok{0};
+    uint64_t drive_commits_conflict{0};
+    uint64_t drive_commits_quota{0};
+    uint64_t drive_commits_failed{0};
+    uint64_t drive_moves_file{0};
+    uint64_t drive_moves_dir{0};
     // Corrupt copies the scrub had another node send again, and those no node held a good copy of.
     uint64_t scrub_heals{0};
     uint64_t scrub_unhealed{0};
@@ -317,7 +324,7 @@ enum class phase : uint8_t
 
 class storage_run;
 class storage_backing;
-namespace smb { class listener; }
+namespace smb { class listener; struct smb_counters; }
 struct iam_state;
 
 struct response;
@@ -1642,6 +1649,7 @@ private:
     // The network drives: the store as the file layer sees it, and SMB's port.
     std::shared_ptr<storage_backing> m_fs_backing;
     std::shared_ptr<smb::listener>   m_smb;
+    std::shared_ptr<smb::smb_counters> m_smb_counters;
 public:
     // --shares: the share file, looked at again at most once a second and read when it changed; a version refused
     // keeps the shares before it, and the log says why once.
@@ -1649,6 +1657,8 @@ public:
     const socketley::watched<share_set>& shares_file() const { return m_shares; }
     // The shares as the file says now, true when there is a file.
     const share_set* current_shares();
+    // The drives' series for stats (8.7): `key:value` lines.
+    std::string drive_stats();
     // The script's on_session(s) and on_file(f) for the network drives: whether it has the hook, and its verdict
     // (nil or true allows; false, a raise or any other value refuses), on a coroutine like on_request.
     bool drive_hooked(const char* hook) const;

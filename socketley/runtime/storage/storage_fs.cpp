@@ -901,6 +901,10 @@ public:
         // Committed, the bytes are the object's and counted with the store's; until then this file holds them.
         cb = [alive = m_alive, this, cb = std::move(cb)](fs::fs_err e)
         {
+            if (*alive)
+                ++(e == fs::fs_err::ok         ? m_run.m_c.drive_commits_ok
+                   : e == fs::fs_err::no_space ? m_run.m_c.drive_commits_quota
+                                               : m_run.m_c.drive_commits_failed);
             if (e == fs::fs_err::ok && *alive)
             {
                 charge(0);
@@ -1561,6 +1565,8 @@ private:
                 if (!*m_alive)
                     return;
                 const std::string target = conflicted(sr, now) ? conflict_key() : m_key;
+                if (target != m_key)
+                    ++m_run.m_c.drive_commits_conflict;
                 if (target != m_key)
                     LOG_WARN(("storage: \"" + m_key + "\" in bucket " + m_bucket + " changed while " +
                               (m_writer.empty() ? std::string("a drive client") : m_writer) +
@@ -4442,6 +4448,8 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         ar.to = to;
         ar.result = fs::name_of(e);
         m_run.audit(w, std::move(ar));
+        if (e == fs::fs_err::ok)
+            ++(!from.empty() && from.back() == '/' ? m_run.m_c.drive_moves_dir : m_run.m_c.drive_moves_file);
         inner(e);
     };
     auto c = judge(w, s);
@@ -4605,6 +4613,8 @@ bool storage_run::fs_start(std::string& err)
     cfg.encrypt_required = m_owner.smb_seal();
     cfg.start_time = 116444736000000000ull + static_cast<uint64_t>(m_store.now_ms()) * 10000;
     cfg.shard = static_cast<uint8_t>(m_store.shard());
+    m_smb_counters = std::make_shared<smb::smb_counters>();
+    cfg.counters = m_smb_counters;
     // --max-connections bounds it when given; otherwise a thousand drives per shard, far past a household or an office.
     const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
     m_smb = std::make_shared<smb::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns);
@@ -4670,6 +4680,62 @@ bool storage_backing::hooks_files() const
 void storage_backing::admit_file(const fs::who& w, const fs::share& s, const file_ask& a, std::function<void(bool)> cb)
 {
     m_run.drive_hook_file(w, s, a, std::move(cb));
+}
+
+// ─── The drives' stats (share_P76 8.7) ──────────────────────────────────────
+
+std::string storage_run::drive_stats()
+{
+    std::string out;
+    const auto line = [&out](std::string_view k, uint64_t v)
+    {
+        out.append(k).append(":").append(std::to_string(v)).append("\n");
+    };
+    std::vector<smb::session_view> sessions;
+    std::vector<smb::open_view> opens;
+    if (m_smb)
+        m_smb->describe(sessions, opens);
+    line("share_smb_sessions", sessions.size());
+    line("share_smb_opens", opens.size());
+    if (const smb::smb_counters* c = m_smb_counters.get())
+    {
+        static constexpr std::string_view ops[] = {"negotiate", "session_setup", "logoff", "tree_connect",
+                                                   "tree_disconnect", "create", "close", "flush", "read", "write",
+                                                   "lock", "ioctl", "cancel", "echo", "query_directory",
+                                                   "change_notify", "query_info", "set_info", "oplock_break"};
+        for (size_t i = 0; i < c->ops.size(); ++i)
+            if (c->ops[i])
+                line(std::string("share_smb_op_") + std::string(ops[i]), c->ops[i]);
+        for (const auto& [code, n] : c->errors)
+        {
+            char hex[9];
+            std::snprintf(hex, sizeof hex, "%08x", code);
+            line(std::string("share_smb_err_") + hex, n);
+        }
+        line("share_smb_bytes_read", c->bytes_read);
+        line("share_smb_bytes_written", c->bytes_written);
+        line("share_smb_login_ok_ntlm", c->logins_ntlm_ok);
+        line("share_smb_login_ok_guest", c->logins_guest_ok);
+        line("share_smb_login_fail_ntlm", c->logins_ntlm_fail);
+        line("share_smb_login_fail_guest", c->logins_guest_fail);
+        line("share_breaks_open", c->breaks);
+    }
+    line("share_commits_ok", m_c.drive_commits_ok);
+    line("share_commits_conflict", m_c.drive_commits_conflict);
+    line("share_commits_quota", m_c.drive_commits_quota);
+    line("share_commits_failed", m_c.drive_commits_failed);
+    const auto t = m_store.totals();
+    line("share_moves_file", m_c.drive_moves_file);
+    line("share_moves_dir", m_c.drive_moves_dir);
+    line("share_moves_clone", t.copies_cloned);
+    line("share_moves_ranged", t.copies_ranged);
+    line("share_moves_pumped", t.copies_pumped);
+    uint64_t staged = 0;
+    for (const auto& [k, wp] : m_live_stagings)
+        if (const auto sp = wp.lock())
+            staged += sp->size();
+    line("share_staged_bytes", staged);
+    return out;
 }
 
 // ─── `socketley <storage> shares|sessions|opens|disconnect` ─────────────────
