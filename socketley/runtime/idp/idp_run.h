@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include "idp_accounts.h"
+#include "idp_people.h"
 #include "idp_logic.h"
 #include "idp_ssh_certs.h"
 #include "idp_shard.h"
@@ -106,6 +107,8 @@ private:
                       std::string_view set_cookie);
     void consent_post(const std::shared_ptr<conn>& c, const request& rq);
     void userinfo(const std::shared_ptr<conn>& c, const request& rq);
+    // GET /users?q=&limit=: people search with an access token of this idp.
+    void users(const std::shared_ptr<conn>& c, const request& rq);
     void logout(const std::shared_ptr<conn>& c, const request& rq);
     void home(const std::shared_ptr<conn>& c, const request& rq);
     void account_page(const std::shared_ptr<conn>& c, const request& rq, std::string_view note, std::string_view error,
@@ -366,6 +369,7 @@ private:
     mutable verified_tokens m_verified;
 
     account_store m_accounts;
+    people_directory m_people{m_accounts};
     std::vector<client> m_clients;
     // The resource servers of --resources, as each names itself.
     std::vector<std::string> m_resources;

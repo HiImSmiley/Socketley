@@ -63,6 +63,13 @@ public:
     // The ring a commit's sync goes through, off the loop, and the loop that closes the journal it may still name;
     // without them the sync is made in the commit.
     void set_io(file_io* io, event_loop* loop) { m_journal.set_io(io, loop); }
+    // Told of each account written or removed, and of the store read whole again, for what keeps a copy (people
+    // search).
+    void on_change(std::function<void(std::string_view id)> changed, std::function<void()> reloaded)
+    {
+        m_on_changed = std::move(changed);
+        m_on_reloaded = std::move(reloaded);
+    }
     // Runs `then` once every change committed so far is on the disk, with false when the disk refused it -- from then
     // on the store takes no change, its memory being ahead of its disk until a restart replays the journal.
     void when_durable(std::function<void(bool)> then);
@@ -123,6 +130,9 @@ public:
     bool compact(std::string& why);
 
 private:
+    std::function<void(std::string_view)> m_on_changed;
+    std::function<void()> m_on_reloaded;
+
     bool commit(const std::string& record, std::string& why);
     bool commit_many(const std::vector<std::string>& records, std::string& why);
     bool apply(std::string_view record);

@@ -131,6 +131,8 @@ bool account_store::apply(std::string_view record)
             m_accounts.erase(it);
             ++m_standing_changes;
             note_standing(id);
+            if (m_on_changed)
+                m_on_changed(id);
         }
         return true;
     }
@@ -164,6 +166,8 @@ bool account_store::apply(std::string_view record)
             a.fields[k] = std::move(v);
     }
     index(a);
+    if (m_on_changed)
+        m_on_changed(id);
     return true;
 }
 
@@ -173,6 +177,8 @@ bool account_store::read_snapshot(const std::string& path, std::string& why)
     ++m_standing_changes;
     m_standing_all = true;
     m_standing_dirty.clear();
+    if (m_on_reloaded)
+        m_on_reloaded();
     std::ifstream f(path);
     if (!f)
         return true;   // no snapshot yet: everything is in the journal
@@ -400,6 +406,8 @@ void account_store::take_followed(account_store& fresh)
     ++m_standing_changes;
     m_standing_all = true;
     m_standing_dirty.clear();
+    if (m_on_reloaded)
+        m_on_reloaded();
 }
 
 account_store::~account_store()

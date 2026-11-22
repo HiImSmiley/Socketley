@@ -386,6 +386,7 @@ bool idp_run::start(std::string& why)
     else if (!m_accounts.open(idp_accounts_dir(m_owner.get_name()), why))
         return false;
     m_accounts.set_io(&m_io, &m_loop);
+    m_accounts.on_change([this](std::string_view id) { m_people.changed(id); }, [this] { m_people.reload(); });
     // The accounts' standing beside the key, before any session is signed, so a proxy never verifies one without it.
     if (!publish_standing())
     {
@@ -718,6 +719,8 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         ssh_krl(c);
     else if (p == "/userinfo" && (get || post))
         userinfo(c, rq);
+    else if (p == "/users" && get)
+        users(c, rq);
     else if (p == "/logout" && (get || post))
         logout(c, rq);
     else if (p == "/" && get)
@@ -732,7 +735,7 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         security_post(c, rq);
     else if (p == "/.well-known/openid-configuration" || p == "/.well-known/oauth-authorization-server" ||
              p == "/consent" || p == "/jwks" || p == "/authorize" || p == "/login" ||
-             p == "/token" || p == "/userinfo" || p == "/logout" || p == "/" || p.starts_with("/account") ||
+             p == "/token" || p == "/userinfo" || p == "/users" || p == "/logout" || p == "/" || p.starts_with("/account") ||
              p == "/device" || p == "/device_authorization" || p == "/ssh/ca.pub" || p == "/ssh/user-cert" ||
              p == "/ssh/krl")
         respond(c, 405, "text/plain", "method not allowed\n");
@@ -3073,6 +3076,49 @@ void idp_run::userinfo(const std::shared_ptr<conn>& c, const request& rq)
             any_origin);
 }
 
+void idp_run::users(const std::shared_ptr<conn>& c, const request& rq)
+{
+    std::string_view token;
+    if (!http_auth_credentials(rq.authorization, "bearer", token))
+    {
+        json_error(c, 401, "invalid_token", "a bearer access token is required",
+                   "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
+        return;
+    }
+    claims a;
+    std::string why;
+    if (!m_verified.verify(m_key, m_kid, "at+jwt", m_issuer, token, wall::now_sec(), a, why))
+    {
+        json_error(c, 401, "invalid_token", "the access token is not valid: " + why,
+                   "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
+        return;
+    }
+    const account* who = m_accounts.by_id(claim(a, "sub"));
+    if (!who || who->disabled() || !still_signed_in(*who, issued_ms(a)) || grant_revoked(*who, a))
+    {
+        json_error(c, 401, "invalid_token", "the account is no longer one that may sign in",
+                   "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
+        return;
+    }
+    // Each account searches at most so often, so no one lists the accounts by asking for every start.
+    if (!m_people.may_search(who->id, wall::now_ms()))
+    {
+        json_error(c, 429, "slow_down", "too many searches of people; wait a minute", "Retry-After: 60\r\n");
+        return;
+    }
+    const params p = parse_form(rq.query);
+    size_t limit = 10;
+    if (const std::string_view l = param(p, "limit"); !l.empty())
+        std::from_chars(l.data(), l.data() + l.size(), limit);
+    std::string out;
+    if (!m_people.find(param(p, "q"), limit, who->in_group("admins"), out, why))
+    {
+        json_error(c, 500, "server_error", "people search failed: " + why);
+        return;
+    }
+    respond(c, 200, "application/json", out, any_origin);
+}
+
 void idp_run::logout(const std::shared_ptr<conn>& c, const request& rq)
 {
     params p = parse_form(rq.query);
@@ -3211,7 +3257,9 @@ void idp_run::account_page(const std::shared_ptr<conn>& c, const request& rq, st
         "<form method=\"post\" action=\"/account\"><label for=\"dn\">Name</label><input class=\"inp\" id=\"dn\" type=\"text\" "
         "name=\"name\" value=\"" + html_escape(who->field("name")) + "\"><label for=\"em\">E-mail</label><input class=\"inp\" "
         "id=\"em\" type=\"text\" name=\"email\" value=\"" + html_escape(who->field("email")) +
-        "\"><button class=\"btn pri\" type=\"submit\">Save</button></form><h2>Password</h2><form method=\"post\" action=\"/account/password\"><label "
+        "\"><input type=\"hidden\" name=\"people_form\" value=\"1\"><label><input type=\"checkbox\" name=\"people\" "
+        "value=\"on\"" + (who->field("people_hidden") == "1" ? "" : " checked") +
+        "> Show me in people search</label><button class=\"btn pri\" type=\"submit\">Save</button></form><h2>Password</h2><form method=\"post\" action=\"/account/password\"><label "
         "for=\"o\">Current password</label><input class=\"inp\" id=\"o\" type=\"password\" name=\"current\" autocomplete=\""
         "current-password\" required><label for=\"n\">New password</label><input class=\"inp\" id=\"n\" type=\"password\" "
         "name=\"new\" autocomplete=\"new-password\" required><button class=\"btn pri\" type=\"submit\">Change password</button></form>"
@@ -3594,6 +3642,9 @@ void idp_run::account_post(const std::shared_ptr<conn>& c, const request& rq)
             return;
         }
         fields.emplace_back("name", std::string(param(p, "name")));
+        // Shown in people search unless its holder says not: a hidden account is found by admins alone.
+        if (!param(p, "people_form").empty())
+            fields.emplace_back("people_hidden", param(p, "people") == "on" ? std::string() : std::string("1"));
         // An address its holder gives themselves is one nobody vouched for, and one left as it was stays as it was.
         if (email != who->field("email"))
         {
@@ -3872,6 +3923,18 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
         return;
     }
     const std::string action = args[0];
+    // A script's people search (socketley.idp.find_users): `find-users <text> <limit>`, seen as an admin sees it.
+    if (action == "find-users")
+    {
+        size_t limit = 10;
+        if (args.size() > 2)
+            std::from_chars(args[2].data(), args[2].data() + args[2].size(), limit);
+        std::string out, why;
+        if (!m_people.find(args.size() > 1 ? args[1] : std::string(), limit, true, out, why))
+            out = "error: people search failed: " + why;
+        answer_command(ticket, out);
+        return;
+    }
     // The SSH authority's public key, and a host certificate: `ssh-host <key line> <names> <days>`.
     if (action == "ssh-ca")
     {
