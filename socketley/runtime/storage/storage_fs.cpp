@@ -318,6 +318,157 @@ public:
         return true;
     }
 
+    // ─── Bytes not stored as they are (sealed, packed, in a tier) ───────────
+    // Whether the drive can give the plaintext of `m`: not an SSE-C object, whose key only its client holds.
+    static bool decodable(const object_meta& m) { return !is_encrypted(m) || sse_mode_of(m) != sse_mode::c; }
+
+    // A reader of the plaintext [off, off + n) of `m` at `data_off` in `fd` (the caller keeps it open), or of its tier.
+    static std::shared_ptr<body_reader> decoder(storage_run& run, int fd, uint64_t data_off, const object_meta& m,
+                                                uint64_t off, uint64_t n)
+    {
+        if (is_tiered(m))
+            return run.m_tier.reader(m, off, n);
+        sse_key key{};
+        const bool sealed = is_encrypted(m);
+        if (sealed)
+        {
+            s3_error err;
+            if (!decodable(m) || !run.sse_data_key(m, std::nullopt, key, err))
+                return nullptr;
+        }
+        return body_reader::make(run.m_io, &run.m_hash, run.m_store.alive_token(), fd, data_off, m,
+                                 sealed ? &key : nullptr, off, n);
+    }
+
+    // Bytes [off, off + len) of `m` as its plaintext into `dst`: how the drive reads an object whose file is not its
+    // bytes. `fd` is taken, closed once the read is over; access for SSE-C, io for a body that does not open.
+    static void read_decoded(storage_run& run, int fd, uint64_t data_off, const object_meta& m, uint64_t off,
+                             uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
+    {
+        storage_run* rp = &run;
+        const auto release = [rp, fd]()
+        {
+            if (fd >= 0)
+                rp->m_loop.close_fd(fd);
+        };
+        if (!decodable(m))
+        {
+            release();
+            cb(fs::fs_err::access, 0);
+            return;
+        }
+        if (off >= m.size)
+        {
+            release();
+            cb(fs::fs_err::ok, 0);
+            return;
+        }
+        const uint64_t n = std::min<uint64_t>(len, m.size - off);
+        auto rd = decoder(run, fd, data_off, m, off, n);
+        if (!rd)
+        {
+            release();
+            cb(fs::fs_err::io, 0);
+            return;
+        }
+        auto got = std::make_shared<uint64_t>(0);
+        auto pull = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> wpull = pull;
+        *pull = [rd, dst, got, n, release, cb, wpull]()
+        {
+            auto self = wpull.lock();
+            rd->next([rd, dst, got, n, release, cb, self](bool ok, std::string_view plain)
+            {
+                if (!ok || plain.empty() || *got >= n)
+                {
+                    release();
+                    cb(ok ? fs::fs_err::ok : fs::fs_err::io, ok ? static_cast<uint32_t>(*got) : 0);
+                    return;
+                }
+                const size_t take = static_cast<size_t>(std::min<uint64_t>(plain.size(), n - *got));
+                std::memcpy(dst + *got, plain.data(), take);
+                *got += take;
+                if (self)
+                    (*self)();
+            });
+        };
+        (*pull)();
+    }
+
+    // The plaintext of `m` written into this staging's file behind its header room, a window at a time, as the bytes
+    // it is read over: a staging of an object stored packed, in a tier, or sealed in a bucket that seals every object
+    // (whose commit seals again). `fd` is taken.
+    void load_decoded(int fd, uint64_t data_off, const object_meta& m, std::function<void(fs::fs_err)> cb)
+    {
+        auto rd = decoder(m_run, fd, data_off, m, 0, m.size);
+        storage_run* rp = &m_run;
+        const auto release = [rp, fd]()
+        {
+            if (fd >= 0)
+                rp->m_loop.close_fd(fd);
+        };
+        if (!rd || ::ftruncate(m_fd, static_cast<off_t>(m_hdr + m.size)) < 0)
+        {
+            release();
+            cb(rd ? fs::fs_err::io : decodable(m) ? fs::fs_err::io : fs::fs_err::access);
+            return;
+        }
+        auto self = shared_from_this();
+        auto at = std::make_shared<uint64_t>(0);
+        auto pull = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> wpull = pull;
+        *pull = [this, self, rd, at, release, cb, wpull, m]()
+        {
+            auto again = wpull.lock();
+            rd->next([this, self, rd, at, release, cb, again, m](bool ok, std::string_view plain)
+            {
+                if (!*m_alive)
+                {
+                    release();
+                    return;
+                }
+                if (!ok || plain.empty())
+                {
+                    release();
+                    if (!ok || *at != m.size)
+                    {
+                        cb(fs::fs_err::io);
+                        return;
+                    }
+                    // A file of its own now: every byte of it is the object's as read, none of it changed yet.
+                    m_decoded = true;
+                    m_size = m.size;
+                    if (m.size)
+                        written_range(0, m.size);
+                    cb(fs::fs_err::ok);
+                    return;
+                }
+                auto buf = std::make_shared<std::string>(plain);
+                const uint64_t off = *at;
+                *at += buf->size();
+                if (!m_run.m_io.pwrite(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), m_hdr + off,
+                    [this, self, buf, release, cb, again](int64_t r)
+                    {
+                        if (!*m_alive)
+                            return;
+                        if (r != static_cast<int64_t>(buf->size()))
+                        {
+                            release();
+                            cb(r == -ENOSPC || r == -EDQUOT ? fs::fs_err::no_space : fs::fs_err::io);
+                            return;
+                        }
+                        if (again)
+                            (*again)();
+                    }))
+                {
+                    release();
+                    cb(fs::fs_err::io);
+                }
+            });
+        };
+        (*pull)();
+    }
+
     // The copy itself, once the source's pieces are in hand: accounted as a write (its range written, its parts one
     // more in flight, the size), made on the staging's hash lane by copy_file_range, which clones on a file system that
     // shares extents and copies in the kernel elsewhere, the bytes through the thread only where it fails.
@@ -618,7 +769,7 @@ public:
             m_queued.push_back(std::move(cb));
             return;
         }
-        if (m_consumed || (m_under >= 0 && !m_dirty))
+        if (m_consumed || ((m_under >= 0 || m_decoded) && !m_dirty))
         {
             cb(fs::fs_err::ok);
             return;
@@ -703,11 +854,32 @@ public:
                 cb(fs::fs_err::access);
                 return;
             }
-            if (o.status != st::ok || is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
+            if (o.status != st::ok)
             {
                 if (o.fd >= 0)
                     m_run.m_loop.close_fd(o.fd);
-                cb(o.status != st::ok ? err_of(o.status) : fs::fs_err::not_supported);
+                cb(err_of(o.status));
+                return;
+            }
+            // Bytes not stored as they are: their plaintext copied in first. A sealed one only where the bucket seals
+            // every object (m_hdr 0: the commit is a put the bucket seals again); one sealed by its own request in a
+            // bucket that does not would be committed open, and is refused.
+            if (is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
+            {
+                if (is_encrypted(o.meta) && m_hdr != 0)
+                {
+                    if (o.fd >= 0)
+                        m_run.m_loop.close_fd(o.fd);
+                    cb(fs::fs_err::not_supported);
+                    return;
+                }
+                m_under_meta = o.meta;
+                m_under_fs = encode_fs_part(o.fs);
+                if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
+                    set_file_id(m_base, fid);
+                load_decoded(is_tiered(o.meta) ? -1 : o.fd, o.data_off, o.meta, cb);
+                if (is_tiered(o.meta) && o.fd >= 0)
+                    m_run.m_loop.close_fd(o.fd);
                 return;
             }
             // Nothing is copied: the object is what this staging is read over until its commit.
@@ -1840,6 +2012,8 @@ private:
         return true;
     }
     object_meta  m_under_meta;
+    // The object's plaintext was copied into this file (load_decoded): nothing to commit until a client writes.
+    bool         m_decoded{false};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
     std::string  m_under_fs;
     std::map<uint64_t, uint64_t> m_written;
@@ -1964,12 +2138,26 @@ public:
     // more for every open of a file a client writes, otherwise).
     void pin(open_result o)
     {
-        if (o.status != st::ok || !plain(o.meta) || !m_run.app_allowed(m_c, "GET", m_bucket, m_key, {}, &o.meta))
+        if (o.status != st::ok || !m_run.app_allowed(m_c, "GET", m_bucket, m_key, {}, &o.meta))
         {
             if (o.fd >= 0)
                 m_run.m_loop.close_fd(o.fd);
             return;
         }
+        // An object stored sealed, packed or in a tier is opened again for each read and given decoded; nothing is
+        // pinned, the version it is kept to compare.
+        if (!plain(o.meta))
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            let_go(m_fd);
+            m_fd = -1;
+            m_borrowed.reset();
+            m_meta = std::move(o.meta);
+            m_coded = true;
+            return;
+        }
+        m_coded = false;
         let_go(m_fd);
         if (auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(m_bucket, m_key));
             live && live->holds_file_of(o.fd))
@@ -2012,7 +2200,7 @@ public:
             if (!*alive)
                 return;
             const bool there = r == st::ok && !is_delete_marker(m);
-            if (!there || ((m_fd >= 0 || m_borrowed) && same_version(m, m_meta)))
+            if (!there || ((m_fd >= 0 || m_borrowed || m_coded) && same_version(m, m_meta)))
             {
                 read_held(off, len, dst, cb);
                 return;
@@ -2197,8 +2385,36 @@ private:
     {
         if (m_fd < 0 && m_borrowed)
             m_borrowed->read_into(off, len, dst, cb);
+        else if (m_fd < 0 && m_coded)
+            read_coded(off, len, dst, cb);
         else
             read_pinned(off, len, dst, cb);
+    }
+
+    // The version this open keeps, stored sealed, packed or in a tier: opened, and read decoded.
+    void read_coded(uint64_t off, uint32_t len, char* dst, const std::function<void(fs::fs_err, uint32_t)>& cb)
+    {
+        auto alive = m_alive;
+        m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, dst, cb](open_result o)
+        {
+            if (!*alive)
+            {
+                if (o.fd >= 0)
+                    ::close(o.fd);
+                return;
+            }
+            if (o.status != st::ok || !same_version(o.meta, m_meta))
+            {
+                if (o.fd >= 0)
+                    m_run.m_loop.close_fd(o.fd);
+                cb(o.status != st::ok ? err_of(o.status) : fs::fs_err::stale, 0);
+                return;
+            }
+            const bool tier = is_tiered(o.meta);
+            storage_staging::read_decoded(m_run, tier ? -1 : o.fd, o.data_off, o.meta, off, len, dst, cb);
+            if (tier && o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+        });
     }
 
     // The pinned file's bytes for a copy, with the digests of its parts kept beside the object, read once per version.
@@ -2316,6 +2532,8 @@ private:
     std::shared_ptr<storage_staging> m_borrowed;
     // Closed by its client (closing): shard 0 has let go of it already.
     bool                  m_closed{false};
+    // The version it keeps is stored sealed, packed or in a tier, and read decoded (read_coded), never pinned.
+    bool                  m_coded{false};
     // The parts' digests of the version m_digests_of, read for a copy from it (null when the object keeps none).
     bool                  m_digests_tried{false};
     object_meta           m_digests_of;
@@ -2840,10 +3058,14 @@ void storage_backing::read_into(const fs::who& w, const fs::share& s, std::strin
             done(fs::fs_err::access);
             return;
         }
-        // Bytes stored sealed, packed or in a tier are read through S3 or WebDAV until the drive opens them too.
+        // Bytes stored sealed, packed or in a tier: their plaintext, as S3 and WebDAV give it.
         if (is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
         {
-            done(fs::fs_err::not_supported);
+            const int fd = o.fd;
+            o.fd = -1;
+            storage_staging::read_decoded(m_run, is_tiered(o.meta) ? -1 : fd, o.data_off, o.meta, off, len, dst, cb);
+            if (is_tiered(o.meta) && fd >= 0)
+                m_run.m_loop.close_fd(fd);
             return;
         }
         if (off >= o.meta.size)
