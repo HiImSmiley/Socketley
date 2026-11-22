@@ -23117,6 +23117,23 @@ and
 .B showRankingScore
 work as in a search; the document itself is left out.
 .PP
+.B GET /tasks/events
+(a key that may read tasks) is a stream of Server\-Sent Events: each task as
+it ends, an event named by its status
+.RB ( succeeded ,
+.BR failed ,
+.BR canceled )
+whose data is the task as
+.B /tasks
+shows it, numbered in the order they end. A stream that broke resumes with
+.B Last\-Event\-ID
+(or
+.BR ?since= )
+from the last 10,000; one older is told
+.BR reset .
+At most 32 streams an address, a comment every few seconds, and a reader that
+takes nothing is let go, as the db's feeds.
+.PP
 .B EMBEDDERS.
 An embedder may also compute vectors itself, from a service socketley sends
 the documents' text to; socketley runs no model in its own process. Source
