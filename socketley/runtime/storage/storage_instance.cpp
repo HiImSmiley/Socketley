@@ -89,6 +89,25 @@ std::string storage_instance::smb_host() const
     return socketley::storage::smb::parse_smb_flag(m_smb, f) ? f.host : std::string{};
 }
 
+void storage_instance::set_shares(std::string_view f)
+{
+    if (f == m_shares)
+        return;
+    if (m_run && !f.empty())
+    {
+        socketley::storage::share_set shares;
+        std::string why;
+        if (!socketley::storage::load_shares(std::string(f), shares, why))
+        {
+            LOG_ERROR(("storage: --shares stays " + (m_shares.empty() ? std::string("unset") : m_shares) + ": " + why).c_str());
+            return;
+        }
+    }
+    m_shares = std::string(f);
+    if (m_run)
+        m_run->set_shares_file(m_shares);
+}
+
 bool storage_instance::smb_seal() const
 {
     socketley::storage::smb::smb_flag f;
