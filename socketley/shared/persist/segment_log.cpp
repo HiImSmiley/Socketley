@@ -162,6 +162,8 @@ struct log::room
     // Batches below `zeroed` go on while the rest is written, since no zero is written there again.
     std::atomic<uint64_t> zeroed{0};
     std::atomic<bool> stop{false};
+    // Made by allocating the space rather than writing zeros into it, for a log whose syncs carry large writes.
+    bool allocate{false};
     bool ok{false};
     bool failed{false};
 };
@@ -523,6 +525,7 @@ bool log::open_segment(int64_t base, std::string& why)
     m_recent.clear();
     m_recent_from_base = true;
     m_alloc = 0;
+    m_zeros_to = 0;
     m_room_failed = false;
     return true;
 }
@@ -844,7 +847,11 @@ void log::flight_done(flight* f)
         uint64_t covered = 0;
         for (const pending& w : done->writes)
             covered += w.len;
-        m_sync_bytes_avg = m_sync_bytes_avg ? (m_sync_bytes_avg * 7 + covered) / 8 : covered;
+        // Slow to rise, quick to fall: a light log's burst does not make its rooms allocated ones, and a log whose syncs
+        // grow small again has zeros written ahead of it after a sync or two.
+        m_sync_bytes_avg = !m_sync_bytes_avg           ? covered
+                         : covered > m_sync_bytes_avg ? m_sync_bytes_avg + (covered - m_sync_bytes_avg) / 8
+                                                      : (m_sync_bytes_avg + covered) / 2;
         m_synced = done->end;
     }
     (void)f;
@@ -880,17 +887,22 @@ void log::plan_room()
     if (m_room || m_room_failed || !m_ring.room_runner || m_opt.room_bytes == 0 || m_opt.sync != sync_policy::always ||
         m_segs.empty() || m_offline || m_destroyed)
         return;
-    // Syncs of large writes: the zeros would cost more than the allocation they spare.
-    if (m_sync_bytes_avg > m_opt.room_sync_bytes_max)
-        return;
     segment& s = m_segs.back();
-    if (s.sealed || s.size < m_opt.room_after || m_alloc >= m_opt.segment_bytes ||
-        m_alloc >= s.size + m_opt.room_bytes / 2)
+    // Syncs of large writes: writing the zeros would cost more than the allocation they spare, so the space is only
+    // allocated, the file still not growing under the syncs that follow, which is what keeps their tail short.
+    const bool allocate = m_sync_bytes_avg > m_opt.room_sync_bytes_max;
+    const uint64_t size = m_opt.room_bytes;
+    // Ahead of the end: allocated space for an allocated room, written zeros for a room of zeros, which then starts
+    // where the zeros end, over space only allocated before: a log whose syncs grow small again has zeros written
+    // just past its end at once, however much was allocated ahead of it.
+    const uint64_t ahead = allocate ? m_alloc : m_zeros_to;
+    if (s.sealed || s.size < m_opt.room_after || ahead >= m_opt.segment_bytes || ahead >= s.size + size / 2)
         return;
     auto r = std::make_shared<room>();
     r->base = s.base;
-    r->from = std::max(m_alloc, (s.size + room_lead + 4095) / 4096 * 4096);
-    r->to = std::min(r->from + m_opt.room_bytes, std::max(m_opt.segment_bytes, r->from));
+    r->from = std::max(ahead, (s.size + room_lead + 4095) / 4096 * 4096);
+    r->allocate = allocate;
+    r->to = std::min(r->from + size, std::max(m_opt.segment_bytes, r->from));
     if (r->to <= r->from)
         return;
     r->zeroed.store(r->from, std::memory_order_relaxed);
@@ -902,12 +914,20 @@ void log::plan_room()
     }
     m_room = r;
     ++m_ring.rooms;
+    m_ring.rooms_allocated += r->allocate;
     std::weak_ptr<bool> alive = m_alive;
     m_ring.room_runner(
         [r] {
             static const std::string zeros(room_chunk, '\0');
             bool wrote = true;
             uint64_t at = r->from;
+            // Allocated space reads as zeros, as written zeros do; a filesystem that cannot allocate is written to.
+            if (r->allocate &&
+                ::posix_fallocate(r->fd, static_cast<off_t>(r->from), static_cast<off_t>(r->to - r->from)) == 0)
+            {
+                at = r->to;
+                r->zeroed.store(at, std::memory_order_release);
+            }
             while (wrote && at < r->to && !r->stop.load(std::memory_order_relaxed))
             {
                 const ssize_t n = ::pwrite(r->fd, zeros.data(), static_cast<size_t>(std::min<uint64_t>(room_chunk, r->to - at)),
@@ -945,7 +965,10 @@ void log::room_done(const std::shared_ptr<room>& r)
             if (!s.sealed && &s == &m_segs.back())
             {
                 // Zeros a stopped room wrote are file it made, synced or not.
-                m_alloc = std::max(m_alloc, r->ok ? r->to : r->zeroed.load(std::memory_order_relaxed));
+                const uint64_t made = r->ok ? r->to : r->zeroed.load(std::memory_order_relaxed);
+                m_alloc = std::max(m_alloc, made);
+                if (!r->allocate)
+                    m_zeros_to = std::max(m_zeros_to, made);
                 m_room_failed = r->failed;
             }
             else

@@ -5,7 +5,9 @@
 //
 // Under `always`, a log that is being written has a room of zeros made ahead of its end, written and synced off the
 // loop, so a sync of batches into it changes neither the file's size nor its blocks, which on ext4 spares the sync a
-// journal commit (an append and fdatasync 14.9 ms, a write into written space 6.4 ms, measured with fio).
+// journal commit (an append and fdatasync 14.9 ms, a write into written space 6.4 ms, measured with fio). A log whose
+// syncs carry large writes has its room allocated rather than written (room_sync_bytes_max): the file still does not
+// grow under its syncs, and no byte is written twice.
 //
 // Writes and syncs go over the ring: one chain per log per loop turn, its writes linked ahead of one fdatasync, and at
 // most one chain in flight per log, so a sync covers every write before it. A failed write or sync takes the log
@@ -43,9 +45,9 @@ struct options
     // The room of zeros made ahead at a time, once the segment holds room_after bytes; 0 makes none.
     uint64_t room_bytes = 8u << 20;
     uint64_t room_after = 1u << 20;
-    // Rooms only for a log whose syncs carry less than this on average: a sync into written space spares the
-    // filesystem an allocation, which is much of a small sync's cost and little of a large one's, while the zeros are
-    // every byte written twice.
+    // Rooms of written zeros for a log whose syncs carry less than this on average: a sync into written space spares
+    // the filesystem an allocation, which is much of a small sync's cost. Above it the zeros would be every byte
+    // written twice for little, so the room's space is only allocated: the file still does not grow under the syncs.
     uint64_t room_sync_bytes_max = 256u << 10;
 };
 
@@ -89,6 +91,8 @@ public:
 
     uint64_t fsyncs{0};
     uint64_t rooms{0};
+    // Of them, those allocated rather than written (a log whose syncs carry large writes).
+    uint64_t rooms_allocated{0};
     uint64_t write_errors{0};
     // Appends written from the loop, those left to the ring, and inline ones that took past a millisecond, after
     // which the ring writes them all for ten seconds.
@@ -313,7 +317,8 @@ private:
     std::pair<int64_t, std::pair<int64_t, uint64_t>> m_cursor[8]{};
     unsigned m_cursor_next{0};
     int64_t m_last_sync_ms{0};
-    // Bytes a sync covered, as a moving average of the last few (an eighth each), which decides whether rooms are made.
+    // Bytes a sync covered, as a moving average slow to rise (an eighth) and quick to fall (half), which decides how a
+    // log's room is made.
     uint64_t m_sync_bytes_avg{0};
     int64_t m_synced{0};
     // m_recent reaches back to the first batch of the active segment.
@@ -325,6 +330,9 @@ private:
     // The room being written, and below m_alloc the active segment's file is batches or synced zeros.
     std::shared_ptr<room> m_room;
     uint64_t m_alloc{0};
+    // Below this the active segment's file is batches or written zeros, not only allocated space: a log whose syncs
+    // grow small again has zeros written over what was allocated ahead of it, before its batches reach it.
+    uint64_t m_zeros_to{0};
     bool m_room_failed{false};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };

@@ -401,28 +401,61 @@ TEST_CASE("a log written under always is given a room of zeros, and batches sync
     CHECK(file_size(file) == l->bytes());
 }
 
-TEST_CASE("a log whose syncs carry large writes makes no rooms: the zeros would cost more than they spare")
+TEST_CASE("a log whose syncs carry large writes has its rooms allocated, not written, and keeps one ahead of its end")
 {
     tmpdir d;
+    const std::string file = d.path + "/p0/00000000000000000000.log";
+    std::vector<std::string> vals;
+    uint64_t bytes = 0;
+    {
+        harness h;
+        room_runner rooms;
+        rooms.attach(*h.ring);
+        sl::log::recovered rec;
+        std::string why;
+        auto l = sl::log::open(*h.ring, d.path + "/p0", room_options(), rec, why);
+        REQUIRE(l);
+        // Ten batches of 300 KiB, each synced on its own: rooms of the test's 1 MiB keep being needed.
+        for (int i = 0; i < 10; ++i)
+        {
+            vals.push_back("big" + std::to_string(i) + std::string(300 << 10, 'a' + i));
+            sl::log::appended out;
+            REQUIRE(l->append_copy(batch_of({vals.back()}), 0, out));
+            h.settle(*l);
+            rooms.finish();
+        }
+        // Rooms were made, and every one after the first sync said how large they are was allocated, not written.
+        CHECK(h.ring->rooms >= 2);
+        CHECK(h.ring->rooms - h.ring->rooms_allocated <= 1);
+        // The file does not grow under the syncs: there is room ahead of the end.
+        CHECK(l->room_ahead() > 0);
+        bytes = l->bytes();
+        CHECK(file_size(file) > bytes);
+        CHECK(read_values(*l, 0) == vals);
+        // Syncs grown small again: within a few, a room of written zeros follows, over space only allocated before.
+        const uint64_t written_rooms = h.ring->rooms - h.ring->rooms_allocated;
+        for (int i = 0; i < 30; ++i)
+        {
+            vals.push_back(value_of(i));
+            sl::log::appended out;
+            REQUIRE(l->append_copy(batch_of({vals.back()}), 0, out));
+            h.settle(*l);
+            rooms.finish();
+        }
+        CHECK(h.ring->rooms - h.ring->rooms_allocated > written_rooms);
+        CHECK(l->room_ahead() > 0);
+        bytes = l->bytes();
+        CHECK(read_values(*l, 0) == vals);
+        // No close_clean: the process dies with its rooms on the disk.
+    }
     harness h;
-    room_runner rooms;
-    rooms.attach(*h.ring);
     sl::log::recovered rec;
     std::string why;
-    auto l = sl::log::open(*h.ring, d.path + "/p0", room_options(), rec, why);
+    auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
     REQUIRE(l);
-    // Ten batches of 300 KiB, each synced on its own: three of the test's rooms of 1 MiB, had each been made.
-    std::vector<std::string> vals;
-    for (int i = 0; i < 10; ++i)
-    {
-        vals.push_back("big" + std::to_string(i) + std::string(300 << 10, 'a' + i));
-        sl::log::appended out;
-        REQUIRE(l->append_copy(batch_of({vals.back()}), 0, out));
-        h.settle(*l);
-        rooms.finish();
-    }
-    // At most the room planned before the first sync said how large they are.
-    CHECK(h.ring->rooms <= 1);
+    CHECK(rec.torn_bytes == 0);
+    CHECK(l->end() == 40);
+    CHECK(file_size(file) == bytes);
     CHECK(read_values(*l, 0) == vals);
 }
 
