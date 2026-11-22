@@ -38,6 +38,44 @@ enum class verdict : uint8_t
     no_answer = 3,    // 502: none was found
 };
 
+// A client connection handed over whole, its descriptor beside the message (SCM_RIGHTS): this kind (a question's
+// first byte is its version, never this), a byte kept at 0, the length of the Alt-Svc its answers carry (big-endian),
+// that Alt-Svc, then the bytes the entrance already read off the connection -- its TLS ClientHello. Sent only to a
+// mailbox that said it takes connections: a message of answer_head bytes with ticket 0 and the verdict below, sent
+// once as the connection to it is accepted.
+inline constexpr uint8_t kind_connection = 0x80;
+inline constexpr size_t connection_head = 4;
+inline constexpr uint8_t takes_connections = 0x80;
+
+inline void put_connection_head(std::string& out, std::string_view alt_svc)
+{
+    const size_t a = alt_svc.size() > 0xffff ? 0 : alt_svc.size();
+    out += static_cast<char>(kind_connection);
+    out += '\0';
+    out += static_cast<char>(a >> 8);
+    out += static_cast<char>(a & 0xff);
+    out.append(alt_svc.substr(0, a));
+}
+
+// A handed-over connection's message: false for one too short for the length it states.
+inline bool take_connection(const uint8_t* d, size_t n, std::string_view& alt_svc, std::string_view& backlog)
+{
+    if (n < connection_head || d[0] != kind_connection)
+        return false;
+    const size_t a = (size_t{d[2]} << 8) | d[3];
+    if (n < connection_head + a)
+        return false;
+    alt_svc = std::string_view(reinterpret_cast<const char*>(d + connection_head), a);
+    backlog = std::string_view(reinterpret_cast<const char*>(d + connection_head + a), n - connection_head - a);
+    return true;
+}
+
+// Whether an answer-sized message is the mailbox's word that it takes connections.
+inline bool says_takes_connections(const uint8_t* d, size_t n)
+{
+    return n == answer_head && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0 && d[4] == takes_connections;
+}
+
 // The socket of shard `shard`'s DoH mailbox, in the directory resolver_mailbox_dir() names.
 inline std::string socket_name(uint32_t shard)
 {

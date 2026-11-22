@@ -16430,6 +16430,25 @@ is there to take it.
 .B socketley stats
 counts those handed over as
 .BR doh_direct .
+With a certificate of its own
+.RB ( \-\-tls
+with
+.B \-\-cert
+and
+.BR \-\-key ,
+or the entrance's for its names) the resolver takes its clients' connections
+whole: a TLS connection whose ClientHello asks for one of the resolver's names
+is handed by the entrance, before it answers anything, to a shard's DoH mailbox,
+and from there its TLS, its HTTP/2 or HTTP/1.1 and every answer are the
+resolver's own, and the client is the address the connection comes from. A
+CA's TLS\-ALPN\-01 validation stays with the entrance, and so does every
+connection while no mailbox that takes them is there; HTTP/3 is answered by the
+entrance as above.
+.B socketley stats
+counts the connections as
+.B doh_handed
+on both runtimes, and the resolver the HTTP/2 streams on them as
+.BR doh_h2_streams .
 The client is the address
 the entrance forwards in X\-Forwarded\-For, taken only from a connection of
 this machine (127.0.0.1, ::1 or the socket) whose process runs as this user,

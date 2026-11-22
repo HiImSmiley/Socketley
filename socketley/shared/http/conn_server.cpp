@@ -327,6 +327,74 @@ void conn_server::arm_accept()
                            : m_loop.submit_accept(m_listen_fd, nullptr, nullptr, &m_accept_req);
 }
 
+std::shared_ptr<server_conn> conn_server::open_conn(int fd)
+{
+    auto c = m_hooks.make_conn();
+    c->id = m_next_id++;
+    c->fd = fd;
+    socklen_t len = sizeof c->peer;
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&c->peer), &len) < 0) {}
+    // Nodelay and keepalive came with the socket from its listener (tcp_listener_defaults), or with one handed over
+    // from the listener of the process that accepted it.
+    c->last = wall::now_sec_coarse();
+    if (m_tls && !(c->ssl = m_tls->create_ssl_server()))
+    {
+        m_loop.close_fd(fd);
+        return nullptr;
+    }
+    // The socket the key would go to, told now; a build without kernel TLS turns it off for every connection.
+    if (c->ssl && m_ktls && !tls_context::allow_kernel_tls(c->ssl, fd))
+        m_ktls = false;
+    m_conns.emplace(c->id, c);
+    runtime_instance::stat_add(m_rt.m_stat_total_connections, 1);
+    m_rt.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
+    return c;
+}
+
+bool conn_server::adopt(int fd, std::string_view backlog)
+{
+    const size_t asked = m_rt.get_max_connections();
+    if (m_stopped || (asked ? m_rt.connections_full(m_conns.size(), asked) : m_conns.size() >= m_max_conns))
+    {
+        m_loop.close_fd(fd);
+        return false;
+    }
+    ensure_ring();
+    auto c = open_conn(fd);
+    if (!c)
+        return false;
+    m_hooks.accepted(c);
+    if (backlog.empty())
+    {
+        arm_read(c);
+        return true;
+    }
+    // What the giver read is taken as this side's first read would have been.
+    runtime_instance::stat_add(m_rt.m_stat_bytes_in, backlog.size());
+    c->rd_heard = true;
+    if (c->ssl)
+    {
+        if (!tls_in(c, backlog.data(), backlog.size()))
+        {
+            close_conn(c);
+            return false;
+        }
+    }
+    else
+        c->in.append(backlog.data(), backlog.size());
+    if (c->dead)
+        return false;
+    if (c->in.empty())
+    {
+        arm_read(c);
+        return true;
+    }
+    m_hooks.serve(c);
+    flush(c);
+    after_serve(c);
+    return true;
+}
+
 void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
 {
     bool& pending = v6 ? m_accept6_pending : m_accept_pending;
@@ -339,29 +407,13 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
         const size_t asked = m_rt.get_max_connections();
         if (m_stopped || (asked ? m_rt.connections_full(m_conns.size(), asked) : m_conns.size() >= m_max_conns))
             m_loop.close_fd(fd);
-        else
+        else if (auto c = open_conn(fd))
         {
-            auto c = m_hooks.make_conn();
-            c->id = m_next_id++;
-            c->fd = fd;
-            socklen_t len = sizeof c->peer;
-            if (::getpeername(fd, reinterpret_cast<sockaddr*>(&c->peer), &len) < 0) {}
-            // Nodelay and keepalive came with the socket from its listener (tcp_listener_defaults).
-            c->last = wall::now_sec_coarse();
-            if (m_tls && !(c->ssl = m_tls->create_ssl_server()))
-            {
-                m_loop.close_fd(fd);
-                return;
-            }
-            // The socket the key would go to, told now; a build without kernel TLS turns it off for every connection.
-            if (c->ssl && m_ktls && !tls_context::allow_kernel_tls(c->ssl, fd))
-                m_ktls = false;
-            m_conns.emplace(c->id, c);
-            runtime_instance::stat_add(m_rt.m_stat_total_connections, 1);
-            m_rt.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
             arm_read(c);
             m_hooks.accepted(c);
         }
+        else
+            return;
     }
     // Out of descriptors, an accept again at once fails again at once, so it waits for a close or the next sweep.
     if (fd == -EMFILE || fd == -ENFILE || fd == -ENOBUFS || fd == -ENOMEM)

@@ -2,9 +2,14 @@
 #include "dns_instance.h"
 #include "dns_resolve.h"
 
+#include "../../shared/crypto/tls_context.h"
 #include "../../shared/dns/doh_box.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/http/doh.h"
+#include "../../shared/http/h2_driver.h"
+#include "../../shared/http/h2_session.h"
+#include "../../shared/http/hpack.h"
+#include "../../shared/http/mux_head.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/http/status.h"
@@ -27,6 +32,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -65,8 +72,34 @@ bool forwarded_client(std::string_view xff, sockaddr_storage& out)
 
 }   // namespace
 
+// An HTTP/2 stream of a connection taken over: its state for the shared driver, the request's head as the driver
+// writes it, and a POST's body as its DATA brings it.
+struct doh_server::h2_stream
+{
+    std::unique_ptr<socketley::h2::stream> h2s{std::make_unique<socketley::h2::stream>()};
+    std::string head;
+    std::string body;
+    bool asked{false};
+};
+
+struct doh_server::h2_conn
+{
+    socketley::h2::session<h2_stream*> s;
+    // The streams by number, which own what the session holds pointers to.
+    std::unordered_map<uint32_t, std::unique_ptr<h2_stream>> owned;
+    // A frame cut off by the end of a read.
+    std::string frag;
+};
+
 struct doh_server::conn : socketley::http::server_conn
 {
+    // The server it is of: the loopback listener's, or that of the connections the entrance handed over.
+    socketley::http::conn_server* srv{nullptr};
+    // A connection handed over that chose HTTP/2, and whether its ALPN was looked at yet.
+    std::unique_ptr<h2_conn> h2;
+    bool alpn_seen{false};
+    // What the entrance tells its clients of HTTP/3 (Alt-Svc), which an answer here tells them as the entrance would.
+    std::string alt_svc;
     // Inside serve(), where an answer found at once is written in order and the loop goes on.
     bool in_serve{false};
     // Whether the far end is the entrance, or another process of this user, root or the daemon's account, whose
@@ -113,7 +146,7 @@ struct doh_server::box_pump final : io_handler
 
 doh_server::doh_server(dns_instance& owner, event_loop& loop, io_handler* handler, resolve_role& role)
     : m_owner(owner), m_role(role), m_http(loop, handler, owner, *this, doh_connections()),
-      m_box(std::make_unique<box_pump>(loop))
+      m_https(loop, handler, owner, *this, doh_connections()), m_box(std::make_unique<box_pump>(loop))
 {
 }
 
@@ -133,6 +166,13 @@ bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
         return false;
     }
     m_http.start_accepting();
+    // A certificate of its own, or the entrance's for its names: client connections are taken over the mailbox, and
+    // their TLS, HTTP/2 and answers are this process's. Without one the entrance answers them, as before.
+    m_tls_wanted = port && m_owner.get_tls() && !m_owner.get_cert_path().empty();
+    if (m_tls_wanted && !load_tls())
+        LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the certificate " +
+                  std::string(m_owner.get_cert_path()) +
+                  " could not be loaded yet; the entrance answers DoH's connections until it can be").c_str());
     // Without its mailbox the entrance relays every request over HTTP/1.1, as before there was one: slower, not lost.
     if (std::string box_why; !open_box(box_why))
         LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the DoH mailbox could not be opened, " + box_why +
@@ -140,9 +180,29 @@ bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
     return true;
 }
 
+void doh_server::say_takes(int fd)
+{
+    const uint8_t word[socketley::dns::doh_box::answer_head] = {0, 0, 0, 0, socketley::dns::doh_box::takes_connections};
+    // The connection's buffer is empty at its accept, and holds 4 MiB of answers later: a word it has no room for is
+    // said again at the entrance's next connection.
+    if (::send(fd, word, sizeof word, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {}
+}
+
+bool doh_server::load_tls()
+{
+    auto tls = std::make_unique<tls_context>();
+    if (!tls->init_server(m_owner.get_cert_path(), m_owner.get_key_path()))
+        return false;
+    tls->enable_h2(true);
+    m_tls = std::move(tls);
+    m_https.use_tls(m_tls.get());
+    return true;
+}
+
 void doh_server::stop()
 {
     m_http.stop();
+    m_https.stop();
     close_box();
 }
 
@@ -243,6 +303,9 @@ void doh_server::box_accept()
         ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
         const uint64_t id = ++m_box_next;
         m_box_conns[id].fd = fd;
+        // An entrance hands this shard client connections only once told it takes them: the first thing it reads.
+        if (m_tls)
+            say_takes(fd);
         arm_conn(id);
     }
     arm_box();
@@ -280,14 +343,39 @@ void doh_server::conn_ready(uint64_t id)
         const auto it = m_box_conns.find(id);
         if (it == m_box_conns.end())
             return;
-        const ssize_t n = ::recv(it->second.fd, m_box_in.data(), m_box_in.size(), MSG_DONTWAIT);
+        // A message may bring a client connection's descriptor with it.
+        iovec iov{m_box_in.data(), m_box_in.size()};
+        alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int))];
+        msghdr mh{};
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = ctl;
+        mh.msg_controllen = sizeof ctl;
+        const ssize_t n = ::recvmsg(it->second.fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        int passed = -1;
+        for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS && cm->cmsg_len == CMSG_LEN(sizeof(int)))
+                std::memcpy(&passed, CMSG_DATA(cm), sizeof passed);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
         {
+            if (passed >= 0)
+                ::close(passed);
             conn_close(id);
             return;
         }
         if (n < 0)
             break;
+        if (passed >= 0 || (n > 0 && m_box_in[0] == socketley::dns::doh_box::kind_connection))
+        {
+            std::string_view alt, backlog;
+            // A descriptor without its message, or a message without its descriptor, is not a connection to take.
+            if (passed >= 0 && socketley::dns::doh_box::take_connection(m_box_in.data(), static_cast<size_t>(n), alt,
+                                                                         backlog))
+                take_connection(passed, alt, backlog);
+            else if (passed >= 0)
+                ::close(passed);
+            continue;
+        }
         box_question(id, m_box_in.data(), static_cast<size_t>(n));
     }
     arm_conn(id);
@@ -357,6 +445,7 @@ void doh_server::box_send(uint64_t id, const uint8_t* head, const uint8_t* msg, 
 void doh_server::on_loop_turn()
 {
     m_http.on_loop_turn();
+    m_https.on_loop_turn();
     if (m_box_dirty.empty())
         return;
     std::vector<uint64_t> due;
@@ -408,17 +497,68 @@ void doh_server::box_flush(uint64_t id)
 
 bool doh_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 {
-    return m_http.on_cqe(req, cqe);
+    return m_http.on_cqe(req, cqe) || m_https.on_cqe(req, cqe);
 }
 
 void doh_server::tick(int64_t now_sec)
 {
     m_http.sweep(now_sec, idle_secs);
+    m_https.sweep(now_sec, idle_secs);
+    // A certificate the entrance's ACME has still to write is looked for again, and the entrances connected meanwhile
+    // are told once it is there; until then they answer DoH's connections themselves.
+    if (m_tls_wanted && !m_tls && now_sec >= m_tls_retry)
+    {
+        m_tls_retry = now_sec + 30;
+        if (load_tls())
+        {
+            LOG_INFO(("dns " + std::string(m_owner.get_name()) +
+                      ": the certificate is there; DoH's connections are taken from the entrance").c_str());
+            for (const auto& [id, c] : m_box_conns)
+                say_takes(c.fd);
+        }
+    }
 }
 
 std::shared_ptr<socketley::http::server_conn> doh_server::make_conn()
 {
-    return std::make_shared<conn>();
+    auto c = std::make_shared<conn>();
+    c->srv = m_making_handed ? &m_https : &m_http;
+    if (m_making_handed)
+        c->alt_svc = m_handed_alt_svc;
+    return c;
+}
+
+socketley::http::conn_server& doh_server::server_of(const conn& c)
+{
+    return c.srv ? *c.srv : m_http;
+}
+
+bool doh_server::keeps_open(const socketley::http::server_conn& sc) const
+{
+    // An HTTP/2 session stays open between its streams, until it said GOAWAY for an error.
+    const auto& c = static_cast<const conn&>(sc);
+    return c.h2 && !c.h2->s.close_when_flushed;
+}
+
+void doh_server::closing(const std::shared_ptr<socketley::http::server_conn>& sc)
+{
+    // The streams go with their connection; an answer found later finds none to go on.
+    auto c = std::static_pointer_cast<conn>(sc);
+    c->h2.reset();
+}
+
+void doh_server::take_connection(int fd, std::string_view alt_svc, std::string_view backlog)
+{
+    if (!m_tls)
+    {
+        ::close(fd);
+        return;
+    }
+    ++m_c.handed;
+    m_making_handed = true;
+    m_handed_alt_svc.assign(alt_svc);
+    m_https.adopt(fd, backlog);
+    m_making_handed = false;
 }
 
 void doh_server::respond(conn& c, int status, std::string_view type, std::string_view body, uint32_t max_age)
@@ -449,6 +589,18 @@ void doh_server::respond(conn& c, int status, std::string_view type, std::string
 void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
 {
     auto c = std::static_pointer_cast<conn>(sc);
+    // A connection handed over chose HTTP/2 or not in its handshake, which is over by the time it brings a request.
+    if (c->ssl && !c->alpn_seen && c->handshaken)
+    {
+        c->alpn_seen = true;
+        if (tls_context::negotiated_h2(c->ssl))
+            h2_open(*c);
+    }
+    if (c->h2)
+    {
+        h2_serve(c);
+        return;
+    }
     c->in_serve = true;
     struct leaving
     {
@@ -548,11 +700,311 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
                 respond(*cc, 502, "text/plain", "no answer was found\n");
             cc->waiting = false;
             if (!cc->in_serve)
-                m_http.resume(cc);
+                server_of(*cc).resume(cc);
         }, device);
         if (c->waiting)
             return;
     }
+}
+
+// ─── HTTP/2 on a connection taken over ──────────────────────────────────────
+//
+// A stream is answered where its frames are read: its head and body taken as they come, its DNS message asked of the
+// resolver as the listener asks it, and the answer framed as this stream's HEADERS and DATA on the connection. A
+// stream is a few strings and the driver's state -- no connection of its own, no request written as HTTP/1.1.
+
+namespace
+{
+
+// One field of the head the driver writes for a stream, without the list a parse would make.
+std::string_view h2_head_field(std::string_view head, std::string_view lower)
+{
+    for (size_t at = head.find("\r\n"); at != std::string_view::npos && at + 2 < head.size();)
+    {
+        const size_t from = at + 2, e = head.find("\r\n", from);
+        const std::string_view f = head.substr(from, e == std::string_view::npos ? std::string_view::npos : e - from);
+        if (header_name_equals(f, lower.data(), lower.size()))
+        {
+            std::string_view v = f.substr(lower.size() + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
+                v.remove_prefix(1);
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
+                v.remove_suffix(1);
+            return v;
+        }
+        at = e;
+    }
+    return {};
+}
+
+}   // namespace
+
+void doh_server::h2_open(conn& c)
+{
+    namespace h2 = socketley::h2;
+    c.h2 = std::make_unique<h2_conn>();
+    auto& s = c.h2->s;
+    h2::fit_to_path(s, c.fd);
+    s.began = s.window_start = std::chrono::steady_clock::now();
+    // A stream keeps the window it starts with, 65535 bytes, which no DNS message passes; the connection's is opened
+    // to what its streams may hold at once.
+    h2::put_settings(s.ctl, {{h2::MAX_CONCURRENT_STREAMS, s.max_live},
+                             {h2::MAX_HEADER_LIST_SIZE, static_cast<uint32_t>(max_head)},
+                             {h2::ENABLE_PUSH, 0}});
+    h2::put_window_update(s.ctl, 0, h2::conn_window - h2::default_window);
+}
+
+void doh_server::h2_serve(const std::shared_ptr<conn>& c)
+{
+    namespace h2 = socketley::h2;
+    struct host
+    {
+        doh_server* srv;
+        const std::shared_ptr<conn>& c;
+
+        bool gone() const { return c->dead || !c->h2; }
+        void close_now()
+        {
+            // Not HTTP/2 after all: nothing is answered, and the connection ends once what it was sent has gone.
+            c->h2->s.dying = true;
+            c->h2->s.close_when_flushed = true;
+            c->keep_alive = false;
+        }
+        void want_more() {}
+        void conn_error(uint32_t code) { srv->h2_goaway(*c, code); }
+        void stream_gone(h2_stream* h) { srv->h2_forget(*c, h->h2s->sid); }
+        void body(h2_stream* h, std::string_view d)
+        {
+            auto& s = c->h2->s;
+            h2::give_back(s, static_cast<uint32_t>(d.size()));
+            if (h->asked)
+                return;
+            if (h->body.size() + d.size() > max_body)
+            {
+                h->asked = true;
+                srv->h2_answer(c, h->h2s->sid, 413, "text/plain", "a DNS message is at most 65535 bytes\n", -1);
+                return;
+            }
+            h->body.append(d);
+            if (h->h2s->remote_closed)
+                srv->h2_ask(c, h->h2s->sid);
+        }
+        void body_end(h2_stream* h)
+        {
+            if (!h->asked)
+                srv->h2_ask(c, h->h2s->sid);
+        }
+        h2_stream* make(uint32_t sid)
+        {
+            auto& slot = c->h2->owned[sid];
+            slot = std::make_unique<h2_stream>();
+            return slot.get();
+        }
+        void start(h2_stream* h, socketley::mux::request& mr, int answer_status)
+        {
+            ++srv->m_c.h2_streams;
+            if (answer_status != 0)
+            {
+                h->asked = true;
+                srv->h2_answer(c, h->h2s->sid, answer_status, "text/plain", "the request could not be read\n", -1);
+                return;
+            }
+            h->head = std::move(mr.line);
+            if (h->h2s->remote_closed)
+                srv->h2_ask(c, h->h2s->sid);
+        }
+        void count(h2::event) {}
+    } h{this, c};
+
+    // Answers found at once are framed as the frames are read and sent once the server's serve() returns.
+    c->in_serve = true;
+    const std::string_view in = c->in.view();
+    h2::feed(c->h2->s, c->h2->frag, in.data(), in.size(), max_head, h);
+    // The driver keeps a frame cut off by the end of the bytes in `frag`, so every byte is taken off.
+    c->in.consume(in.size());
+    if (!c->dead && c->h2)
+        h2_schedule(c);
+    c->in_serve = false;
+}
+
+void doh_server::h2_ask(const std::shared_ptr<conn>& c, uint32_t sid)
+{
+    namespace doh = socketley::http::doh;
+    const auto it = c->h2->owned.find(sid);
+    if (it == c->h2->owned.end())
+        return;
+    h2_stream& st = *it->second;
+    st.asked = true;
+    ++m_c.requests;
+    // "GET /dns-query?dns=... HTTP/1.1", as the driver writes the stream's pseudo-headers.
+    const std::string_view head = st.head;
+    const size_t sp1 = head.find(' '), sp2 = sp1 == std::string_view::npos ? sp1 : head.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos)
+    {
+        h2_answer(c, sid, 400, "text/plain", "the request could not be read\n", -1);
+        return;
+    }
+    const std::string_view method = head.substr(0, sp1), target = head.substr(sp1 + 1, sp2 - sp1 - 1);
+    const size_t q = target.find('?');
+    const std::string_view path = target.substr(0, q);
+    const std::string_view query = q == std::string_view::npos ? std::string_view{} : target.substr(q + 1);
+    const bool ours = path == doh::path ||
+                      (path.size() > doh::path.size() && path.substr(0, doh::path.size() + 1) == "/dns-query/");
+    if (!ours)
+    {
+        h2_answer(c, sid, 404, "text/plain", "DNS is asked at /dns-query\n", -1);
+        return;
+    }
+    std::string msg;
+    if (const int status = doh::take_query(method, query, h2_head_field(head, "content-type"), st.body, msg);
+        status != 0)
+    {
+        ++m_c.refused;
+        h2_answer(c, sid, status, "text/plain",
+                  status == 415 ? "a POST carries application/dns-message\n"
+                  : status == 405 ? "DNS is asked by GET or POST\n"
+                                  : "the request carries no DNS message\n", -1);
+        return;
+    }
+    (method == "GET" ? m_c.get : m_c.post) += 1;
+    std::string().swap(st.body);
+    // The client is the connection's own far end: the entrance handed the socket over, so no field has to say who.
+    const sockaddr_storage client = c->peer;
+    const std::string device(path.size() > doh::path.size() + 1 ? path.substr(doh::path.size() + 1)
+                                                                  : std::string_view{});
+    if (!m_role.admits(client, device))
+    {
+        ++m_c.forbidden;
+        h2_answer(c, sid, 403, "text/plain", "this resolver does not answer this client\n", -1);
+        return;
+    }
+    const auto* qm = reinterpret_cast<const uint8_t*>(msg.data());
+    struct doh_h2_answer_site;
+    uint8_t* const out = socketley::thread_buffer<uint8_t, max_message, doh_h2_answer_site>();
+    size_t len = 0;
+    const auto o = m_role.serve(qm, msg.size(), client, transport::doh, out, max_message, len, device);
+    if (o == resolve_role::outcome::answered && len > 0)
+    {
+        h2_answer(c, sid, 200, doh::media_type, std::string_view(reinterpret_cast<const char*>(out), len),
+                  doh::max_age(out, len));
+        return;
+    }
+    if (o != resolve_role::outcome::miss)
+    {
+        h2_answer(c, sid, 400, "text/plain", "the DNS message is not a query\n", -1);
+        return;
+    }
+    // Found later: the stream waits, and the session's other streams go on meanwhile.
+    std::weak_ptr<conn> weak = c;
+    m_role.resolve(qm, msg.size(), client, transport::doh, [this, weak, sid](const uint8_t* m, size_t l) {
+        auto cc = weak.lock();
+        if (!cc || cc->dead || !cc->h2)
+            return;
+        if (l > 0)
+            h2_answer(cc, sid, 200, socketley::http::doh::media_type,
+                      std::string_view(reinterpret_cast<const char*>(m), l), socketley::http::doh::max_age(m, l));
+        else
+            h2_answer(cc, sid, 502, "text/plain", "no answer was found\n", -1);
+        if (!cc->dead && cc->h2)
+            h2_schedule(cc);
+    }, device);
+}
+
+void doh_server::h2_answer(const std::shared_ptr<conn>& c, uint32_t sid, int status, std::string_view type,
+                           std::string_view body, int64_t max_age)
+{
+    namespace h2 = socketley::h2;
+    namespace hpack = socketley::hpack;
+    if (!c->h2)
+        return;
+    auto& s = c->h2->s;
+    const auto it = c->h2->owned.find(sid);
+    if (it == c->h2->owned.end() || s.dying)
+        return;
+    h2::stream& st = *it->second->h2s;
+    if (st.reset || st.local_closed)
+        return;
+    std::string block;
+    block.reserve(128 + c->alt_svc.size());
+    if (s.first_block)
+    {
+        // The table this side's blocks could use is set to nothing, so the peer's needs no tracking.
+        block += '\x20';
+        s.first_block = false;
+    }
+    char num[24];
+    const auto put_num = [&](std::string_view name, uint64_t v)
+    {
+        const auto r = std::to_chars(num, num + sizeof num, v);
+        hpack::encode(block, name, std::string_view(num, static_cast<size_t>(r.ptr - num)));
+    };
+    put_num(":status", static_cast<uint64_t>(status));
+    hpack::encode(block, "content-type", type);
+    put_num("content-length", body.size());
+    if (max_age >= 0)
+    {
+        // RFC 8484 5.1: an HTTP cache keeps the answer no longer than its records' smallest TTL.
+        std::string cc = "max-age=";
+        const auto r = std::to_chars(num, num + sizeof num, static_cast<uint64_t>(max_age));
+        cc.append(num, r.ptr);
+        hpack::encode(block, "cache-control", cc);
+    }
+    else
+        hpack::encode(block, "cache-control", "no-store");
+    // What the entrance adds to every answer it writes over TLS.
+    hpack::encode(block, "strict-transport-security", "max-age=31536000");
+    if (!c->alt_svc.empty())
+        hpack::encode(block, "alt-svc", c->alt_svc);
+    h2::put_header_block(st.hdr, sid, block, false, s.peer_max_frame);
+    st.os = h2::stream::out_state::body;
+    st.tx.assign(body);
+    st.tx_off = 0;
+    st.end_pending = true;
+    h2::enqueue(s, st);
+}
+
+void doh_server::h2_schedule(const std::shared_ptr<conn>& c)
+{
+    namespace h2 = socketley::h2;
+    if (!c->h2 || c->dead)
+        return;
+    auto& s = c->h2->s;
+    std::vector<uint32_t> ended;
+    h2::drain(s, c->out, c->unsent(), s.out_high, [](h2_stream*) {},
+              [&](h2_stream* h) { ended.push_back(h->h2s->sid); }, [](h2_stream*) {});
+    for (const uint32_t sid : ended)
+    {
+        s.streams.erase(sid);
+        c->h2->owned.erase(sid);
+    }
+    // Inside serve() the server flushes once it returns; an answer found later is sent now.
+    if (!c->in_serve && !c->out.empty())
+        server_of(*c).flush(c);
+}
+
+void doh_server::h2_goaway(conn& c, uint32_t code)
+{
+    namespace h2 = socketley::h2;
+    if (!c.h2)
+        return;
+    auto& s = c.h2->s;
+    if (!s.goaway_sent)
+        h2::put_goaway(s.ctl, s.last_sid, code);
+    s.goaway_sent = true;
+    if (code != h2::NO_ERROR)
+    {
+        s.dying = true;
+        s.close_when_flushed = true;
+        c.keep_alive = false;
+    }
+}
+
+void doh_server::h2_forget(conn& c, uint32_t sid)
+{
+    if (!c.h2)
+        return;
+    c.h2->s.streams.erase(sid);
+    c.h2->owned.erase(sid);
 }
 
 }   // namespace socketley::dns

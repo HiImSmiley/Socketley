@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -179,6 +180,11 @@ public:
     // hooks' connected(); null with `why` when none could be begun.
     std::shared_ptr<server_conn> dial(const sockaddr_storage& addr, socklen_t len, std::string& why, uint32_t from_v4 = 0);
     void start_accepting();
+    // A connection another process accepted and handed over (conn_transfer.h, a DoH mailbox), taken as one this
+    // server accepted, with `backlog` the bytes the giver already read off it -- a TLS ClientHello, say -- taken as
+    // its first read. False when it was not taken: the server is full or stopped, or the bytes ended it; the
+    // descriptor is closed either way it is not kept.
+    bool adopt(int fd, std::string_view backlog);
     // Stops accepting and closes every connection; what the ring still owes them is waited for by drained().
     void stop();
     bool listening() const { return m_listen_fd >= 0 || m_listen6_fd >= 0; }
@@ -237,6 +243,9 @@ private:
     void arm_accept();
     void arm_accept6();
     void accept_done(struct io_uring_cqe* cqe, bool v6 = false);
+    // A connection's state made and counted for a descriptor that is this server's now: null (and it closed) when its
+    // TLS session could not be made.
+    std::shared_ptr<server_conn> open_conn(int fd);
     bool bind_one(int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared, int& out, std::string& why);
     std::shared_ptr<server_conn> conn_of(io_request* req);
     // The buffer ring, set up before the first connection so its pages are not counted against one.

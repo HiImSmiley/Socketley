@@ -2367,8 +2367,9 @@ std::string dns_instance::config_refusal() const
     if (!get_listen_path().empty())
         return "dns: --listen unix: is not served; DNS is asked over UDP and TCP\n";
     // TLS is DoT's, on a port of its own; port 53 never speaks it.
-    if (get_tls() && !m_dot_port && !m_doq_port)
-        return "dns: --tls secures --dot, DNS over TLS on a port of its own such as 853; port 53 never speaks TLS\n";
+    if (get_tls() && !m_dot_port && !m_doq_port && !(m_doh_port && !m_doh_unix))
+        return "dns: --tls secures --dot, --doq, or the DoH connections the entrance hands over (--doh on a port); "
+               "port 53 never speaks TLS\n";
     if (m_doq_port && !get_tls())
         return "dns: --doq requires --tls, with --cert and --key or the certificate of its entrance (--proxy)\n";
     if (m_doq_port && (m_doq_port == m_doh_port))
@@ -2558,7 +2559,9 @@ std::string dns_instance::stats_lines() const
             << "doh_post:" << d.post << "\n"
             << "doh_refused:" << d.refused << "\n"
             << "doh_forbidden:" << d.forbidden << "\n"
-            << "doh_direct:" << d.direct << "\n";
+            << "doh_direct:" << d.direct << "\n"
+            << "doh_handed:" << d.handed << "\n"
+            << "doh_h2_streams:" << d.h2_streams << "\n";
     }
     return out.str();
 }

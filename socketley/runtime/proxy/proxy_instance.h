@@ -324,6 +324,8 @@ struct alignas(64) proxy_client_connection
     // released.
     SSL* ssl{nullptr};
     tls_conn_state tls_state{tls_conn_none};
+    // The first read was looked at for a ClientHello an entrance hands on whole (proxy_doh.cpp, doh_hand_over).
+    bool hello_seen{false};
     // The peer's close_notify, remembered rather than acted on, because the
     // read that carries it can carry the last request ahead of it.
     bool tls_peer_closed{false};
@@ -979,6 +981,8 @@ private:
         bool out_armed{false};
         // Questions this turn made, sent at its end (doh_flush_turn).
         bool dirty{false};
+        // The mailbox said it takes client connections whole (doh_box.h).
+        bool takes{false};
         std::deque<std::string> owed;
         // Not tried again before this, after a connect that failed: the mailbox is not there.
         std::chrono::steady_clock::time_point retry_at{};
@@ -1002,6 +1006,10 @@ private:
     void doh_flush_turn();
     void doh_link_lost(uint32_t index);
     void doh_answer(const uint8_t* d, size_t n);
+    // A TLS connection whose ClientHello names a resolver whose mailbox takes connections, handed to it whole before
+    // this side answers anything: true when it went, and the connection is no longer this process's.
+    bool doh_hand_over(proxy_client_connection* conn, int fd, const char* data, size_t n);
+    void doh_let_go(proxy_client_connection* conn, int fd);
     void doh_respond(proxy_client_connection* conn, std::string_view status, std::string_view type,
                      std::string_view body, int64_t max_age);
     void doh_sweep();
@@ -1503,6 +1511,8 @@ private:
     std::vector<uint32_t> m_doh_dirty;
     bool m_doh_sweep_armed{false};
     uint32_t m_doh_next_ticket{0};
+    // Client connections handed to a resolver whole (doh_hand_over).
+    uint64_t m_doh_handed{0};
     std::unordered_map<uint32_t, doh_waiting> m_doh_waiting;
     std::string m_doh_frame;
     std::vector<uint8_t> m_doh_in;

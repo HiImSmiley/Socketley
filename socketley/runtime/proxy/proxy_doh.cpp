@@ -26,6 +26,8 @@
 #include "../../shared/ipc/daemon_client.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/loop/turn_clock.h"
+#include "../../shared/lua/lua_context.h"
+#include "../../shared/net/tls_hello.h"
 
 namespace box = socketley::dns::doh_box;
 
@@ -186,6 +188,11 @@ void proxy_instance::doh_link_ready(uint32_t index)
         }
         if (n < 0)
             break;
+        if (box::says_takes_connections(m_doh_in.data(), static_cast<size_t>(n)))
+        {
+            m_doh_links[index].takes = true;
+            continue;
+        }
         doh_answer(m_doh_in.data(), static_cast<size_t>(n));
     }
     doh_link_arm(index);
@@ -253,7 +260,7 @@ void proxy_instance::doh_link_lost(uint32_t index)
     if (l.fd >= 0)
         ::close(l.fd);
     l.fd = -1;
-    l.armed = l.out_armed = l.dirty = false;
+    l.armed = l.out_armed = l.dirty = l.takes = false;
     l.owed.clear();
     std::vector<std::pair<uint32_t, doh_waiting>> lost;
     for (auto it = m_doh_waiting.begin(); it != m_doh_waiting.end();)
@@ -561,4 +568,85 @@ void proxy_instance::doh_sweep()
             doh_respond(conn, "504 Gateway Timeout", "text/plain", "the resolver did not answer\n", -1);
     }
     doh_arm_sweep();
+}
+
+// ─── A connection handed over whole ─────────────────────────────────────────
+//
+// A client that asks for a resolver's name in its ClientHello is the resolver's from its first byte: the socket and
+// that hello go to one of the resolver's mailboxes that takes connections, and its TLS, HTTP/2 and every answer are
+// the resolver's from there -- no request of it crosses back here. Only before anything of it was read into OpenSSL,
+// only while nothing is armed on it, and not for a CA's TLS-ALPN-01 validation, which is this side's certificate's;
+// otherwise it is answered here as before.
+
+bool proxy_instance::doh_hand_over(proxy_client_connection* conn, int fd, const char* data, size_t n)
+{
+    if (m_protocol != protocol_http || !m_routes.empty() || (lua() && lua()->has_filters()) || !m_loop ||
+        conn->read_pending || conn->write_pending || conn->splice_in_pending || conn->splice_out_pending ||
+        conn->h2_parent != nullptr || conn->h3s != nullptr)
+        return false;
+    socketley::tls_hello::hello h;
+    if (!socketley::tls_hello::read(reinterpret_cast<const uint8_t*>(data), n, h) || h.sni.empty() || h.acme ||
+        h.sni.size() > 253)
+        return false;
+    char lower[253];
+    for (size_t i = 0; i < h.sni.size(); ++i)
+        lower[i] = (h.sni[i] >= 'A' && h.sni[i] <= 'Z') ? static_cast<char>(h.sni[i] | 0x20) : h.sni[i];
+    const auto it = m_entrance_doh.find(std::string_view(lower, h.sni.size()));
+    if (it == m_entrance_doh.end() || it->second.boxes.empty())
+        return false;
+    // The links' waits are the pump's: a link connected before it is made is never read, and every answer on it lost.
+    if (!doh_open())
+        return false;
+    entrance_doh& d = it->second;
+    const uint32_t count = static_cast<uint32_t>(d.boxes.size());
+    std::string msg;
+    for (uint32_t k = 0; k < count; ++k)
+    {
+        const uint32_t at = (d.next + k) % count;
+        uint32_t index = UINT32_MAX;
+        doh_link* l = doh_link_for(d.boxes[at], index);
+        if (l == nullptr || !l->takes)
+            continue;
+        if (msg.empty())
+        {
+            box::put_connection_head(msg, m_alt_svc);
+            msg.append(data, n);
+        }
+        iovec iov{msg.data(), msg.size()};
+        alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int))] = {};
+        msghdr mh{};
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = ctl;
+        mh.msg_controllen = sizeof ctl;
+        cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(cm), &fd, sizeof fd);
+        // A mailbox with no room now is passed over; with none that has, the connection is answered here.
+        if (::sendmsg(l->fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL) != static_cast<ssize_t>(msg.size()))
+            continue;
+        d.next = (at + 1) % count;
+        ++m_doh_handed;
+        doh_let_go(conn, fd);
+        return true;
+    }
+    return false;
+}
+
+// The connection is the resolver's now: this side's descriptor is closed and its slot let go of, with no shutdown, no
+// close_notify and no reset, any of which would reach the socket the resolver holds.
+void proxy_instance::doh_let_go(proxy_client_connection* conn, int fd)
+{
+    conn->closing = true;
+    conn->reset_on_close = false;
+    invoke_on_disconnect(fd);
+    m_loop->close_fd(fd);
+    m_conn_idx[fd] = {};
+    if (m_client_slots[fd])
+    {
+        client_pool_release(std::unique_ptr<proxy_client_connection>(std::exchange(m_client_slots[fd], nullptr)));
+        m_client_count--;
+    }
 }

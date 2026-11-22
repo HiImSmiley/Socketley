@@ -364,6 +364,14 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   the HTTP answer itself. A request it cannot take apart still goes to the `--doh`
   listener, which answers it as before. `doh_direct` counts those handed over.
 
+- A resolver given a certificate of its own (`--tls --cert --key` beside
+  `--doh`) takes its DoH clients' connections whole: the entrance hands a TLS
+  connection that asks for the resolver's name to it before answering anything,
+  and the resolver speaks TLS, HTTP/2 or HTTP/1.1 and answers every request of
+  it itself. `doh_handed` counts those connections on both runtimes, and
+  `doh_h2_streams` their streams. `--tls` on a dns runtime is no longer refused
+  without `--dot` or `--doq` when it has `--doh` on a port.
+
 - A resolver with `--shards` keeps one cache for all its shards, `--maxmemory`
   in size: each shard kept a cache of its own share, so a name was resolved
   once per shard and the hit ratio fell with every shard added. A shard that is

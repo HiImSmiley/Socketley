@@ -16,6 +16,7 @@
 #include "shared/dns/doh_box.h"
 #include "shared/dns/policy.h"
 #include "shared/http/doh.h"
+#include "shared/net/tls_hello.h"
 #include "shared/util/base64.h"
 #include "shared/dns/filter.h"
 #include "shared/dns/message.h"
@@ -1064,4 +1065,131 @@ TEST_CASE("doh_box: a question and an answer between the entrance and the resolv
     CHECK_FALSE(box::take_answer(h, sizeof h - 1, ticket, v));
     h[4] = 9;
     CHECK_FALSE(box::take_answer(h, sizeof h, ticket, v));
+}
+
+TEST_CASE("doh_box: a client connection handed over, and the mailbox's word that it takes them")
+{
+    namespace box = socketley::dns::doh_box;
+    std::string m;
+    box::put_connection_head(m, "h3=\":443\"; ma=86400");
+    m += std::string("\x16\x03\x01hello", 8);
+    std::string_view alt, backlog;
+    REQUIRE(box::take_connection(reinterpret_cast<const uint8_t*>(m.data()), m.size(), alt, backlog));
+    CHECK(alt == "h3=\":443\"; ma=86400");
+    CHECK(backlog == std::string_view("\x16\x03\x01hello", 8));
+    // A connection's message is never a question: its first byte is no version.
+    box::question q;
+    CHECK_FALSE(box::take_question(reinterpret_cast<const uint8_t*>(m.data()), m.size(), q));
+    // No Alt-Svc, no backlog; and one that states an Alt-Svc longer than itself.
+    m.clear();
+    box::put_connection_head(m, "");
+    REQUIRE(box::take_connection(reinterpret_cast<const uint8_t*>(m.data()), m.size(), alt, backlog));
+    CHECK(alt.empty());
+    CHECK(backlog.empty());
+    m[3] = 9;
+    CHECK_FALSE(box::take_connection(reinterpret_cast<const uint8_t*>(m.data()), m.size(), alt, backlog));
+
+    // The word: an answer's head of ticket 0 and a verdict no answer carries, which an entrance before it refuses.
+    const uint8_t word[box::answer_head] = {0, 0, 0, 0, box::takes_connections};
+    CHECK(box::says_takes_connections(word, sizeof word));
+    uint32_t ticket = 0;
+    box::verdict v{};
+    CHECK_FALSE(box::take_answer(word, sizeof word, ticket, v));
+    uint8_t answer[box::answer_head];
+    box::put_answer_head(answer, 0, box::verdict::answered);
+    CHECK_FALSE(box::says_takes_connections(answer, sizeof answer));
+}
+
+namespace
+{
+
+// A ClientHello in its record: the name it asks for (none when empty) and the ALPN names it offers.
+std::string client_hello(const std::string& sni, const std::vector<std::string>& alpn)
+{
+    const auto u16 = [](std::string& o, size_t v) { o += static_cast<char>(v >> 8); o += static_cast<char>(v & 0xff); };
+    std::string ext;
+    if (!sni.empty())
+    {
+        u16(ext, 0);
+        u16(ext, sni.size() + 5);
+        u16(ext, sni.size() + 3);
+        ext += '\0';
+        u16(ext, sni.size());
+        ext += sni;
+    }
+    if (!alpn.empty())
+    {
+        std::string list;
+        for (const auto& a : alpn)
+            list += static_cast<char>(a.size()) + a;
+        u16(ext, 16);
+        u16(ext, list.size() + 2);
+        u16(ext, list.size());
+        ext += list;
+    }
+    // supported_versions, which the reader passes over.
+    u16(ext, 43);
+    u16(ext, 3);
+    ext += std::string("\x02\x03\x04", 3);
+    std::string body("\x03\x03", 2);
+    body += std::string(32, 'r');
+    body += '\0';                                   // no session id
+    body += std::string("\x00\x02\x13\x01", 4);     // one cipher suite
+    body += std::string("\x01\x00", 2);             // the null compression method
+    u16(body, ext.size());
+    body += ext;
+    std::string hs("\x01", 1);
+    hs += static_cast<char>(body.size() >> 16);
+    hs += static_cast<char>((body.size() >> 8) & 0xff);
+    hs += static_cast<char>(body.size() & 0xff);
+    hs += body;
+    std::string rec("\x16\x03\x01", 3);
+    u16(rec, hs.size());
+    return rec + hs;
+}
+
+bool read_hello(const std::string& d, socketley::tls_hello::hello& h)
+{
+    return socketley::tls_hello::read(reinterpret_cast<const uint8_t*>(d.data()), d.size(), h);
+}
+
+}   // namespace
+
+TEST_CASE("tls_hello: the name and the protocols a ClientHello asks for, from its first bytes")
+{
+    socketley::tls_hello::hello h;
+    REQUIRE(read_hello(client_hello("doh.home.lab", {"h2", "http/1.1"}), h));
+    CHECK(h.sni == "doh.home.lab");
+    CHECK(h.h2);
+    CHECK_FALSE(h.acme);
+    REQUIRE(read_hello(client_hello("doh.home.lab", {"acme-tls/1"}), h));
+    CHECK(h.acme);
+    CHECK_FALSE(h.h2);
+    REQUIRE(read_hello(client_hello("", {}), h));
+    CHECK(h.sni.empty());
+    // What came after the hello -- a client that sent early data at once -- is not the hello's.
+    REQUIRE(read_hello(client_hello("a.example", {}) + "\x17\x03\x03\x00\x01x", h));
+    CHECK(h.sni == "a.example");
+
+    // Not read: a hello not all here yet, a record of another type, a handshake that is not a hello, a hello whose
+    // own length runs past its record, an extension that runs past the list.
+    const std::string whole = client_hello("doh.home.lab", {"h2"});
+    for (size_t cut : {size_t{0}, size_t{4}, size_t{9}, whole.size() - 1})
+        CHECK_FALSE(read_hello(whole.substr(0, cut), h));
+    std::string other = whole;
+    other[0] = 23;
+    CHECK_FALSE(read_hello(other, h));
+    other = whole;
+    other[5] = 2;
+    CHECK_FALSE(read_hello(other, h));
+    other = whole;
+    other[8] = static_cast<char>(other[8] + 1);
+    CHECK_FALSE(read_hello(other, h));
+    other = whole;
+    // The server_name extension's length, raised past the rest: after the record's head (5), the handshake's (4), the
+    // version (2), the random (32), the session id (1), the suites (4), the compression (2), the extensions' length (2)
+    // and the extension's type (2).
+    const size_t sni_len_at = 5 + 4 + 2 + 32 + 1 + 4 + 2 + 2 + 2;
+    other[sni_len_at + 1] = static_cast<char>(0x7f);
+    CHECK_FALSE(read_hello(other, h));
 }

@@ -303,6 +303,7 @@ void proxy_client_connection::reset(int new_fd)
     tls_context::free_ssl(ssl);
     ssl = nullptr;
     tls_state = tls_conn_none;
+    hello_seen = false;
     tls_peer_closed = false;
     read_pending = false;
     write_pending = false;
@@ -3713,6 +3714,17 @@ void proxy_instance::handle_client_read(struct io_uring_cqe* cqe, io_request* re
     std::string tls_plain;
     if (SOCKETLEY_UNLIKELY(conn->ssl != nullptr))
     {
+        // A ClientHello for a resolver that takes its connections whole goes to it as it came, unread by OpenSSL.
+        if (!conn->hello_seen)
+        {
+            conn->hello_seen = true;
+            if (!m_entrance_doh.empty() && doh_hand_over(conn, fd, read_data, static_cast<size_t>(cqe->res)))
+            {
+                if (is_provided)
+                    m_loop->return_buf(BUF_GROUP_ID, buf_id);
+                return;
+            }
+        }
         tls_feed(conn, read_data, static_cast<size_t>(cqe->res));
         if (is_provided)
         {
@@ -11215,6 +11227,10 @@ std::string proxy_instance::stats_lines() const
         for (const auto& [name, value] : rows)
             st::put(out, name, value);
     }
+
+    // Client connections handed to a resolver whole, only where one was.
+    if (m_doh_handed > 0)
+        st::put(out, "doh_handed", m_doh_handed);
 
     // And the HTTP/3 endpoint's, on the same rule: only where something spoke it.
     if (m_h3t.conns > 0)
