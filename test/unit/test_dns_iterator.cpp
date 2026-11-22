@@ -76,9 +76,20 @@ struct net : resolver_transport
     std::vector<std::pair<std::string, std::string>> asked;   // server, name
     std::set<uint64_t> cancelled;
     int udp = 0, tcp = 0;
+    // RFC 9539: the probes asked for, every question's transport, and encrypted questions made to fail.
+    std::vector<server> probes;
+    std::vector<server> sent_to;
+    bool fail_encrypted = false;
+
+    bool probe_dot(const server& to, const sockaddr_storage&, const uint8_t*, size_t) override
+    {
+        probes.push_back(to);
+        return true;
+    }
 
     bool send(uint64_t ticket, const server& to, const uint8_t* q, size_t len, bool over_tcp) override
     {
+        sent_to.push_back(to);
         queue.push_back({ticket, to, std::string(reinterpret_cast<const char*>(q), len), over_tcp});
         asked.emplace_back(text_of(to), asked_name(queue.back().query));
         ++(over_tcp ? tcp : udp);
@@ -108,6 +119,11 @@ struct net : resolver_transport
             queue.pop_front();
             if (cancelled.count(p.ticket))
                 continue;
+            if (fail_encrypted && p.to.kind != upstream_kind::plain)
+            {
+                r.failed(p.ticket, now);
+                continue;
+            }
             const auto it = servers.find(text_of(p.to));
             if (it == servers.end())
                 continue;
@@ -528,4 +544,99 @@ TEST_CASE("resolver: a server that answers each question in a little over the fi
     REQUIRE(done);
     CHECK(got.rcode == rcode::NOERROR);
     CHECK(addresses(got, "alias.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+}
+
+TEST_CASE("infra: RFC 9539's state of a server per transport -- probing, works, failed and damped for a day")
+{
+    infra in;
+    const server s = at("10.0.0.3");
+    CHECK(in.dot(s.addr, false, 0) == infra::dot_state::unknown);
+    in.dot_probing(s.addr, false, 1000);
+    CHECK(in.dot(s.addr, false, 1000 + infra::dot_probe_ms - 1) == infra::dot_state::probing);
+    // A probe that never answered lets another go.
+    CHECK(in.dot(s.addr, false, 1000 + infra::dot_probe_ms) == infra::dot_state::unknown);
+    in.dot_result(s.addr, false, true, 2000);
+    CHECK(in.dot(s.addr, false, 2000) == infra::dot_state::works);
+    // Each transport on its own: DoQ was never tried.
+    CHECK(in.dot(s.addr, true, 2000) == infra::dot_state::unknown);
+    in.dot_result(s.addr, true, false, 3000);
+    CHECK(in.dot(s.addr, true, 3000) == infra::dot_state::failed);
+    CHECK(in.dot(s.addr, false, 3000) == infra::dot_state::works);
+    // A failure over DoT ends what worked, and damps it.
+    in.dot_result(s.addr, false, false, 4000);
+    CHECK(in.dot(s.addr, false, 4000) == infra::dot_state::failed);
+    // The damping outlives the entry, which is forgotten after keep_ms, and ends after a day.
+    CHECK(in.dot(s.addr, false, 4000 + infra::keep_ms + 1) == infra::dot_state::failed);
+    CHECK(in.dot(s.addr, false, 4000 + infra::dot_damping_ms) == infra::dot_state::unknown);
+}
+
+TEST_CASE("resolver: RFC 9539 -- authorities probed on 853, asked encrypted once a session answered, back on 53 after a failure")
+{
+    lab l;
+    l.o.opportunistic_dot = true;
+    resolver r(l.n, &l.c, l.o);
+    const resolution a = l.ask(r, "www.example.lab.", type::A);
+    CHECK(a.rcode == rcode::NOERROR);
+    // Each authority asked was probed over QUIC and TLS on 853, unauthenticated, while its questions went over 53.
+    REQUIRE(!l.n.probes.empty());
+    int quic = 0, tls = 0;
+    for (const server& p : l.n.probes)
+    {
+        CHECK(p.unauthenticated);
+        CHECK(ntohs(reinterpret_cast<const sockaddr_in&>(p.addr).sin_port) == 853);
+        quic += p.kind == upstream_kind::quic;
+        tls += p.kind == upstream_kind::tls;
+    }
+    CHECK(quic == tls);
+    CHECK(r.counted().dot_probes == l.n.probes.size());
+    for (const server& s : l.n.sent_to)
+        CHECK(s.kind == upstream_kind::plain);
+
+    // The transport says example.lab's server answered its DoT probe and not its DoQ one.
+    const server ns = at("10.0.0.3");
+    r.dot_probed(ns.addr, false, true, 1000);
+    r.dot_probed(ns.addr, true, false, 1000);
+    CHECK(r.counted().dot_probe_ok == 1);
+    l.n.sent_to.clear();
+    const size_t probes_before = l.n.probes.size();
+    const resolution b = l.ask(r, "a.b.c.d.example.lab.", type::A);
+    CHECK(addresses(b, "a.b.c.d.example.lab.") == std::vector<std::string>{"192.0.2.9"});
+    REQUIRE(!l.n.sent_to.empty());
+    const server& asked = l.n.sent_to.back();
+    CHECK(text_of(asked) == "10.0.0.3");
+    CHECK(asked.kind == upstream_kind::tls);
+    CHECK(asked.unauthenticated);
+    CHECK(ntohs(reinterpret_cast<const sockaddr_in&>(asked.addr).sin_port) == 853);
+    CHECK(r.counted().dot_queries >= 1);
+    CHECK(r.counted().doq_queries == 0);
+    // Neither transport of that server is probed again: one works, the other is damped.
+    for (size_t i = probes_before; i < l.n.probes.size(); ++i)
+        CHECK(text_of(l.n.probes[i]) != "10.0.0.3");
+
+    // Its TLS session fails: the question is answered over 53 all the same, and the server is damped to 53.
+    l.n.fail_encrypted = true;
+    l.n.sent_to.clear();
+    const resolution c = l.ask(r, "alias.example.lab.", type::A);
+    CHECK(c.rcode == rcode::NOERROR);
+    CHECK(r.counted().dot_failed == 1);
+    CHECK(l.n.sent_to.back().kind == upstream_kind::plain);
+    l.n.sent_to.clear();
+    const size_t probes_then = l.n.probes.size();
+    l.ask(r, "missing.example.lab.", type::A);
+    for (const server& s : l.n.sent_to)
+        if (text_of(s) == "10.0.0.3")
+            CHECK(s.kind == upstream_kind::plain);
+    for (size_t i = probes_then; i < l.n.probes.size(); ++i)
+        CHECK(text_of(l.n.probes[i]) != "10.0.0.3");
+}
+
+TEST_CASE("resolver: without --dot-probe nothing is probed and every question goes over 53")
+{
+    lab l;
+    resolver r(l.n, &l.c, l.o);
+    l.ask(r, "www.example.lab.", type::A);
+    CHECK(l.n.probes.empty());
+    CHECK(r.counted().dot_probes == 0);
+    for (const server& s : l.n.sent_to)
+        CHECK(s.kind == upstream_kind::plain);
 }

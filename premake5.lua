@@ -4601,6 +4601,11 @@ project "test_dns_core"
 
     files {
         "test/unit/test_dns_core.cpp",
+        "test/unit/test_dns_feeds.cpp",
+        "socketley/shared/dns/tsig.cpp",
+        "socketley/shared/dns/rpz.cpp",
+        "socketley/shared/dns/dnstap.cpp",
+        "socketley/shared/dns/apple_profile.cpp",
         "socketley/shared/dns/wire.cpp",
         "socketley/shared/dns/message.cpp",
         "socketley/shared/dns/special_use.cpp",

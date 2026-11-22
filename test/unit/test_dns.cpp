@@ -2,6 +2,8 @@
 // to each kind of query -- found, absent, aliased, wildcarded, delegated, too large for UDP, malformed or not ours.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
+#include "shared/dns/svcb.h"
+#include <array>
 
 #include <algorithm>
 #include <filesystem>
@@ -640,6 +642,69 @@ TEST_CASE("published names and DNS-01 answers join a zone; what the file says wi
     a = ask(zs, query("example.com.", type::SOA));
     REQUIRE(a.r.an == 1);
     CHECK(rd32(reinterpret_cast<const uint8_t*>(a.r.rrs[0].rdata.data()) + a.r.rrs[0].rdata.size() - 20) == before + 1000);
+}
+
+TEST_CASE("published names carry an HTTPS record: h3 and h2 at their addresses, none where the file has an alias")
+{
+    zone z = load(example_zone);
+    extra_records x;
+    x.names = {"chat", "www"};
+    x.v4 = {std::string("\xc6\x33\x64\x0a", 4)};
+    x.v6 = {std::string(16, '\x01')};
+    add_extra(z, x);
+    const auto zs = one(z);
+    auto a = ask(zs, query("chat.example.com.", type::HTTPS));
+    REQUIRE(a.r.an == 1);
+    CHECK(a.r.rrs[0].type == type::HTTPS);
+    CHECK(a.r.rrs[0].ttl == published_ttl);
+    svcb::record r;
+    REQUIRE(svcb::decode(reinterpret_cast<const uint8_t*>(a.r.rrs[0].rdata.data()), a.r.rrs[0].rdata.size(), r));
+    CHECK(r.priority == 1);
+    CHECK(r.target == std::string(1, '\0'));
+    CHECK(r.alpn == std::vector<std::string>{"h3", "h2"});
+    REQUIRE(r.ipv4hint.size() == 1);
+    CHECK(r.ipv4hint[0] == std::array<uint8_t, 4>{0xc6, 0x33, 0x64, 0x0a});
+    REQUIRE(r.ipv6hint.size() == 1);
+    CHECK(r.ipv6hint[0][0] == 1);
+    CHECK(svcb::to_text(r) == "1 . alpn=h3,h2 ipv4hint=198.51.100.10 ipv6hint=101:101:101:101:101:101:101:101");
+    // www is an alias in the file (to the apex, which publishes nothing): it stays one, and no HTTPS record is
+    // answered for it.
+    a = ask(zs, query("www.example.com.", type::HTTPS));
+    REQUIRE(a.r.an >= 1);
+    CHECK(a.r.rrs[0].type == type::CNAME);
+    for (const rr_out& o : a.r.section(0))
+        CHECK(o.type != type::HTTPS);
+}
+
+TEST_CASE("svcb: a record written and read back, and the data it refuses")
+{
+    svcb::record r;
+    r.priority = 1;
+    REQUIRE(name_from_text("dns.example.", std::string_view("\0", 1), r.target));
+    r.alpn = {"dot", "h2"};
+    r.port = 853;
+    r.ipv4hint = {{192, 0, 2, 1}};
+    r.dohpath = "/dns-query{?dns}";
+    const std::string d = svcb::encode(r);
+    svcb::record back;
+    REQUIRE(svcb::decode(reinterpret_cast<const uint8_t*>(d.data()), d.size(), back));
+    CHECK(back.target == r.target);
+    CHECK(back.alpn == r.alpn);
+    CHECK(back.port == 853);
+    CHECK(back.dohpath == r.dohpath);
+    CHECK(svcb::to_text(back) == "1 dns.example. alpn=dot,h2 port=853 ipv4hint=192.0.2.1 dohpath=/dns-query{?dns}");
+    // Cut short anywhere, it does not read.
+    for (size_t n = 0; n < d.size(); ++n)
+        CHECK_FALSE(svcb::decode(reinterpret_cast<const uint8_t*>(d.data()), n, back));
+    // Keys out of order: port (3) written before alpn (1).
+    std::string bad = d.substr(0, 2 + r.target.size());
+    bad += std::string("\x00\x03\x00\x02\x03\x55", 6);
+    bad += std::string("\x00\x01\x00\x04\x03" "dot", 8);
+    CHECK_FALSE(svcb::decode(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), back));
+    // AliasMode with a parameter.
+    std::string alias = d;
+    alias[0] = alias[1] = 0;
+    CHECK_FALSE(svcb::decode(reinterpret_cast<const uint8_t*>(alias.data()), alias.size(), back));
 }
 
 namespace

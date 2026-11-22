@@ -615,8 +615,10 @@ TEST_CASE("filter: each list syntax, and which names a rule reaches")
         "\n"
         "@@||except.adblock.example^\n";
     REQUIRE(b.add_list(0, blocklist, false, c));
-    CHECK(c.rules == 8);
-    CHECK(c.unsupported == 3);
+    // $important and the expression are rules (with modifiers, extended); element hiding is not a DNS rule.
+    CHECK(c.rules == 10);
+    CHECK(c.extended == 2);
+    CHECK(c.unsupported == 1);
     CHECK(c.invalid == 1);
     filter_builder::counts c2;
     REQUIRE(b.add_list(1, "fine.plain.example\n||trusted.example^\n", true, c2));
@@ -647,14 +649,127 @@ TEST_CASE("filter: each list syntax, and which names a rule reaches")
     CHECK(ask(f, "except.adblock.example.").what == vk::allowed);
     CHECK(ask(f, "x.except.adblock.example.").what == vk::allowed);
     CHECK(ask(f, "fine.plain.example.").what == vk::allowed);
-    // Rules with modifiers are not taken in part.
-    CHECK(ask(f, "mod.example.").what == vk::none);
+    // A rule with a modifier is taken whole: $important blocks, and says so.
+    CHECK(ask(f, "mod.example.").what == vk::blocked);
+    CHECK(ask(f, "mod.example.").important);
+    // The expression is searched in the name without its dot.
+    CHECK(ask(f, "regexp.example.").what == vk::blocked);
+    CHECK(ask(f, "other.example.").what == vk::none);
     // The verdict names the list and the line.
     const auto v = ask(f, "tracker.example.");
     CHECK(v.list == 0);
     CHECK(v.line == 2);
     CHECK(ask(f, "trusted.example.").list == 1);
     CHECK(ask(f, "trusted.example.").line == 2);
+}
+
+TEST_CASE("filter: AdGuard's modifiers, patterns, $badfilter, trust, and the triggers beside the name")
+{
+    filter_builder b;
+    filter_builder::counts c;
+    const char* untrusted =
+        "||ads.example^\n"
+        "@@||ok.ads.example^\n"
+        "||imp.example^$important\n"
+        "@@||imp.example^\n"
+        "||typed.example^$dnstype=AAAA\n"
+        "||kids.example^$ctag=kids\n"
+        "||lan.example^$client=192.168.1.0/24\n"
+        "||deny.example^$denyallow=fine.deny.example\n"
+        "||ad*.pattern.example^\n"
+        "/^track[0-9]+\\./\n"
+        "||gone.example^\n"
+        "||gone.example^$badfilter\n"
+        "||rw.example^$dnsrewrite=192.0.2.80\n"
+        "||nx.example^$dnsrewrite=NXDOMAIN\n"
+        "@ip 203.0.113.0/24\n"
+        "@client 10.9.0.0/16\n"
+        "@nsdname |ns.evil.example^\n"
+        "@nsip 198.51.100.53/32\n";
+    REQUIRE(b.add_list(0, untrusted, false, c));
+    CHECK(c.untrusted_rewrites == 1);
+    filter_builder::counts c2;
+    REQUIRE(b.add_list(1, "||rw2.example^$dnsrewrite=192.0.2.81\n", false, c2, true));
+    CHECK(c2.untrusted_rewrites == 0);
+    const std::string image = b.build();
+    filter_view f;
+    REQUIRE(f.attach(image));
+    using vk = filter_view::verdict_kind;
+
+    CHECK(ask(f, "x.ads.example.").what == vk::blocked);
+    CHECK(ask(f, "ok.ads.example.").what == vk::allowed);
+    // $important wins over an allowing rule without it.
+    CHECK(ask(f, "imp.example.").what == vk::blocked);
+
+    // $dnstype, $ctag and $client need who asks; without it they do not apply.
+    CHECK(ask(f, "typed.example.").what == vk::none);
+    filter_context aaaa;
+    aaaa.qtype = type::AAAA;
+    filter_context a4;
+    a4.qtype = type::A;
+    CHECK(f.check(wire_of("typed.example."), &aaaa).what == vk::blocked);
+    CHECK(f.check(wire_of("typed.example."), &a4).what == vk::none);
+    filter_context kid;
+    kid.qtype = type::A;
+    kid.group = "kids";
+    filter_context adult = kid;
+    adult.group = "adults";
+    CHECK(f.check(wire_of("kids.example."), &kid).what == vk::blocked);
+    CHECK(f.check(wire_of("kids.example."), &adult).what == vk::none);
+    sockaddr_storage in_lan{}, outside{};
+    reinterpret_cast<sockaddr_in&>(in_lan).sin_family = AF_INET;
+    ::inet_pton(AF_INET, "192.168.1.20", &reinterpret_cast<sockaddr_in&>(in_lan).sin_addr);
+    reinterpret_cast<sockaddr_in&>(outside).sin_family = AF_INET;
+    ::inet_pton(AF_INET, "192.168.2.20", &reinterpret_cast<sockaddr_in&>(outside).sin_addr);
+    filter_context lan = a4, wan = a4;
+    lan.client = &in_lan;
+    wan.client = &outside;
+    CHECK(f.check(wire_of("lan.example."), &lan).what == vk::blocked);
+    CHECK(f.check(wire_of("lan.example."), &wan).what == vk::none);
+
+    // $denyallow: not for the names it lists and those below them.
+    CHECK(ask(f, "x.deny.example.").what == vk::blocked);
+    CHECK(ask(f, "fine.deny.example.").what == vk::none);
+    CHECK(ask(f, "a.fine.deny.example.").what == vk::none);
+
+    // A pattern and an expression.
+    CHECK(ask(f, "adserver.pattern.example.").what == vk::blocked);
+    CHECK(ask(f, "x.adx.pattern.example.").what == vk::blocked);
+    CHECK(ask(f, "server.pattern.example.").what == vk::none);
+    CHECK(ask(f, "track42.example.").what == vk::blocked);
+    CHECK(ask(f, "tracker.example.").what == vk::none);
+
+    // $badfilter takes away the rule written the same.
+    CHECK(ask(f, "gone.example.").what == vk::none);
+
+    // A list the policy does not trust blocks with the block answer instead of redirecting; an rcode stays; a
+    // trusted list redirects.
+    auto v = ask(f, "rw.example.");
+    CHECK(v.what == vk::blocked);
+    CHECK(v.rewrite.empty());
+    v = ask(f, "nx.example.");
+    CHECK(v.what == vk::blocked);
+    CHECK(v.rewrite == "nxdomain");
+    v = ask(f, "rw2.example.");
+    CHECK(v.what == vk::blocked);
+    CHECK(v.rewrite == "192.0.2.81");
+
+    // The triggers beside the question's name.
+    REQUIRE(f.has_answer_ip());
+    REQUIRE(f.has_client_ip());
+    REQUIRE(f.has_ns_triggers());
+    sockaddr_in hit{}, miss{};
+    hit.sin_family = miss.sin_family = AF_INET;
+    ::inet_pton(AF_INET, "203.0.113.9", &hit.sin_addr);
+    ::inet_pton(AF_INET, "203.0.114.9", &miss.sin_addr);
+    CHECK(f.check_answer_ip(reinterpret_cast<const sockaddr*>(&hit)).what == vk::blocked);
+    CHECK(f.check_answer_ip(reinterpret_cast<const sockaddr*>(&miss)).what == vk::none);
+    ::inet_pton(AF_INET, "10.9.3.4", &hit.sin_addr);
+    CHECK(f.check_client(reinterpret_cast<const sockaddr*>(&hit)).what == vk::blocked);
+    CHECK(f.check_nsdname(wire_of("ns.evil.example.")).what == vk::blocked);
+    CHECK(f.check_nsdname(wire_of("ns.good.example.")).what == vk::none);
+    ::inet_pton(AF_INET, "198.51.100.53", &hit.sin_addr);
+    CHECK(f.check_nsip(reinterpret_cast<const sockaddr*>(&hit)).what == vk::blocked);
 }
 
 TEST_CASE("filter: a million rules find each of their names and nothing else, and a damaged image is refused")

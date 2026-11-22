@@ -1,0 +1,336 @@
+// The resolver's pieces that speak to others: TSIG against dnspython's MACs, a Response Policy Zone as list rules,
+// dnstap messages as dnstap.proto lays them out, DoH's JSON form, and an Apple profile.
+#include "doctest.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "shared/dns/apple_profile.h"
+#include "shared/dns/dnstap.h"
+#include "shared/dns/rpz.h"
+#include "shared/dns/tsig.h"
+#include "shared/dns/wire.h"
+#include "shared/http/doh_json.h"
+#include "shared/util/protobuf_wire.h"
+
+using namespace socketley::dns;
+
+namespace
+{
+
+std::string unhex(std::string_view h)
+{
+    std::string out;
+    for (size_t i = 0; i + 1 < h.size(); i += 2)
+        out.push_back(static_cast<char>(std::stoi(std::string(h.substr(i, 2)), nullptr, 16)));
+    return out;
+}
+
+std::string wire_of(const char* text)
+{
+    std::string w;
+    REQUIRE(name_from_text(text, std::string_view("\0", 1), w));
+    return w;
+}
+
+tsig::key test_key(tsig::algorithm alg)
+{
+    tsig::key k;
+    k.name = wire_of("k1.example.");
+    k.alg = alg;
+    for (int i = 0; i < 32; ++i)
+        k.secret.push_back(static_cast<char>(i));
+    return k;
+}
+
+// dnspython 2.9's `make_query("example.com.", "SOA", use_edns=False)` with ID 0x1234, flags 0, signed at 1700000000
+// with fudge 300 by k1.example. (the secret bytes 0..31): the unsigned query, then the signed one of each algorithm.
+const std::string unsigned_query = unhex("123400000001000000000000076578616d706c6503636f6d0000060001");
+const std::string signed_sha256 = unhex(
+    "123400000001000000000001076578616d706c6503636f6d0000060001026b31076578616d706c650000fa00ff00000000003d0b686d6163"
+    "2d7368613235360000006553f100012c0020953e921a1565f62c945a755362acdcb6bc5d83bab2b22b69e1cad747584bcb8c123400000000");
+const std::string signed_sha512 = unhex(
+    "123400000001000000000001076578616d706c6503636f6d0000060001026b31076578616d706c650000fa00ff00000000005d0b686d6163"
+    "2d7368613531320000006553f100012c004055f8f14f5138253f122b65ff24f2294a73022c363772cae7ec1cc031445acb9db6997e678135"
+    "a81a9f1cb0ef58f11070a3e73ddfa376ee4af2c41ed39b40458b123400000000");
+// dnspython's answer to the sha256 query, `example.com. 300 IN A 192.0.2.1`, signed after its MAC.
+const std::string request_mac = unhex("953e921a1565f62c945a755362acdcb6bc5d83bab2b22b69e1cad747584bcb8c");
+const std::string signed_answer = unhex(
+    "123480000001000100000001076578616d706c6503636f6d0000060001c00c000100010000012c0004c0000201026b31076578616d706c65"
+    "0000fa00ff00000000003d0b686d61632d7368613235360000006553f100012c00205ed41415d132314722d46affe4a44e799d559b7e0213"
+    "efa9f291f4865032d493123400000000");
+constexpr int64_t signed_at = 1700000000;
+
+}   // namespace
+
+TEST_CASE("tsig: a query signed as dnspython signs it, with HMAC-SHA256 and HMAC-SHA512")
+{
+    for (const auto alg : {tsig::algorithm::hmac_sha256, tsig::algorithm::hmac_sha512})
+    {
+        const tsig::key k = test_key(alg);
+        std::string msg = unsigned_query, mac;
+        REQUIRE(tsig::sign(msg, k, signed_at, mac));
+        CHECK(msg == (alg == tsig::algorithm::hmac_sha256 ? signed_sha256 : signed_sha512));
+        CHECK(mac.size() == (alg == tsig::algorithm::hmac_sha256 ? 32u : 64u));
+    }
+}
+
+TEST_CASE("tsig: a signed request verified, and the errors a server answers a wrong one with")
+{
+    const tsig::key k = test_key(tsig::algorithm::hmac_sha256);
+    const auto lookup = [&](std::string_view name) -> const tsig::key* { return name == k.name ? &k : nullptr; };
+    const auto* m = reinterpret_cast<const uint8_t*>(signed_sha256.data());
+
+    auto c = tsig::verify_request(m, signed_sha256.size(), lookup, signed_at + 10);
+    CHECK(c.present);
+    CHECK(c.error == 0);
+    CHECK(c.used == &k);
+    CHECK(c.mac == request_mac);
+    CHECK(c.start == unsigned_query.size());
+
+    // Outside the fudge either way.
+    CHECK(tsig::verify_request(m, signed_sha256.size(), lookup, signed_at + 301).error == tsig::badtime);
+    CHECK(tsig::verify_request(m, signed_sha256.size(), lookup, signed_at - 301).error == tsig::badtime);
+    // A key the server does not hold.
+    CHECK(tsig::verify_request(m, signed_sha256.size(), [](std::string_view) -> const tsig::key* { return nullptr; },
+                               signed_at)
+              .error == tsig::badkey);
+    // One byte of the question changed: the MAC no longer covers it.
+    std::string bent = signed_sha256;
+    bent[13] ^= 0x20;
+    CHECK(tsig::verify_request(reinterpret_cast<const uint8_t*>(bent.data()), bent.size(), lookup, signed_at).error ==
+          tsig::badsig);
+    // Another secret under the same name.
+    tsig::key other = k;
+    other.secret[0] ^= 1;
+    CHECK(tsig::verify_request(m, signed_sha256.size(),
+                               [&](std::string_view) -> const tsig::key* { return &other; }, signed_at)
+              .error == tsig::badsig);
+    // No TSIG at all.
+    const auto none = tsig::verify_request(reinterpret_cast<const uint8_t*>(unsigned_query.data()),
+                                           unsigned_query.size(), lookup, signed_at);
+    CHECK_FALSE(none.present);
+}
+
+TEST_CASE("tsig: a response signed after the request's MAC as dnspython signs it, and verified message by message")
+{
+    const tsig::key k = test_key(tsig::algorithm::hmac_sha256);
+    // The answer as written before its TSIG: the additional count 0.
+    std::string body = signed_answer.substr(0, signed_answer.size() - (signed_sha256.size() - unsigned_query.size()));
+    body[11] = 0;
+    std::string msg = body;
+    REQUIRE(tsig::sign_response(msg, k, request_mac, signed_at));
+    CHECK(msg == signed_answer);
+
+    std::string why;
+    tsig::verifier v(k, request_mac);
+    CHECK_MESSAGE(v.take(reinterpret_cast<const uint8_t*>(signed_answer.data()), signed_answer.size(), signed_at, why),
+                  why);
+    CHECK(v.last_signed());
+
+    // Verified against another request's MAC, it fails.
+    tsig::verifier wrong(k, std::string(32, '\0'));
+    CHECK_FALSE(wrong.take(reinterpret_cast<const uint8_t*>(signed_answer.data()), signed_answer.size(), signed_at,
+                           why));
+    // A first message unsigned is refused.
+    tsig::verifier first(k, request_mac);
+    CHECK_FALSE(first.take(reinterpret_cast<const uint8_t*>(body.data()), body.size(), signed_at, why));
+}
+
+TEST_CASE("rpz: QNAME triggers and their actions as list rules")
+{
+    const std::string origin = wire_of("rpz.lab.");
+    const auto rec = [&](const char* owner, uint16_t t, std::string rdata) {
+        xfr::record r;
+        r.owner = wire_of(owner);
+        r.type = t;
+        r.rclass = 1;
+        r.ttl = 60;
+        r.rdata = std::move(rdata);
+        return r;
+    };
+    std::string a4(4, '\0'), a6(16, '\0');
+    a4 = std::string("\xc0\x00\x02\x07", 4);
+    a6[0] = 0x20;
+    a6[1] = 0x01;
+    a6[2] = 0x0d;
+    a6[3] = static_cast<char>(0xb8);
+    a6[15] = 7;
+    const std::vector<xfr::record> zone = {
+        rec("rpz.lab.", type::SOA, std::string(22, '\0')),
+        rec("bad.example.rpz.lab.", type::CNAME, std::string("\0", 1)),
+        rec("*.tracker.example.rpz.lab.", type::CNAME, std::string("\x01*\0", 3)),
+        rec("ok.example.rpz.lab.", type::CNAME, std::string("\x0crpz-passthru\0", 14)),
+        rec("drop.example.rpz.lab.", type::CNAME, std::string("\x08rpz-drop\0", 10)),
+        rec("tcp.example.rpz.lab.", type::CNAME, std::string("\x0crpz-tcp-only\0", 14)),
+        rec("local.example.rpz.lab.", type::A, a4),
+        rec("local.example.rpz.lab.", type::AAAA, a6),
+        rec("other.example.rpz.lab.", type::CNAME, wire_of("elsewhere.example.")),
+        rec("32.7.2.0.192.rpz-ip.rpz.lab.", type::CNAME, std::string("\0", 1)),
+        rec("24.0.2.0.198.rpz-client-ip.rpz.lab.", type::CNAME, std::string("\x08rpz-drop\0", 10)),
+        rec("ns.bad.example.rpz-nsdname.rpz.lab.", type::CNAME, std::string("\0", 1)),
+        rec("32.1.0.0.10.rpz-nsip.rpz.lab.", type::CNAME, std::string("\0", 1)),
+        rec("x.rpz-ip.rpz.lab.", type::CNAME, std::string("\0", 1)),
+        rec("outside.example.", type::CNAME, std::string("\0", 1)),
+    };
+    rpz::counts c;
+    const std::string list = rpz::to_list(origin, zone, c);
+    CHECK(list == "|bad.example^$dnsrewrite=NXDOMAIN\n"
+                  "*.tracker.example$dnsrewrite=NOERROR\n"
+                  "@@|ok.example^\n"
+                  "|drop.example^$dnsrewrite=DROP\n"
+                  "|tcp.example^$dnsrewrite=TCP-ONLY\n"
+                  "|local.example^$dnstype=A,dnsrewrite=NOERROR;A;192.0.2.7\n"
+                  "|local.example^$dnstype=AAAA,dnsrewrite=NOERROR;AAAA;2001:db8::7\n"
+                  "|local.example^$dnstype=~A|~AAAA,dnsrewrite=NOERROR\n"
+                  "@ip 192.0.2.7/32$dnsrewrite=NXDOMAIN\n"
+                  "@client 198.2.0.0/24$dnsrewrite=DROP\n"
+                  "@nsdname |ns.bad.example^$dnsrewrite=NXDOMAIN\n"
+                  "@nsip 10.0.0.1/32$dnsrewrite=NXDOMAIN\n");
+    // A CNAME to another name, and an address trigger that does not read.
+    CHECK(c.unsupported == 2);
+    CHECK(c.rules == 12);
+}
+
+TEST_CASE("dnstap: a client's question and answer as dnstap.proto lays out a Dnstap message")
+{
+    sockaddr_storage ss{};
+    auto& a = reinterpret_cast<sockaddr_in&>(ss);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(40000);
+    ::inet_pton(AF_INET, "192.0.2.9", &a.sin_addr);
+    const std::string q = "QUERY-BYTES", r = "ANSWER-BYTES";
+    const int64_t t1 = 1700000000123456789LL, t2 = 1700000000223456789LL;
+    const std::string m = dnstap_writer::encode(true, ss, dnstap_writer::proto::dot, q, r, t1, t2, "home");
+
+    namespace pb = socketley::protobuf;
+    auto d = pb::sub(m);
+    uint32_t f = 0, wt = 0;
+    std::string_view identity, version, message;
+    uint64_t dtype = 0;
+    while (d.tag(f, wt))
+    {
+        if (f == 1)
+            REQUIRE(d.bytes(identity));
+        else if (f == 2)
+            REQUIRE(d.bytes(version));
+        else if (f == 14)
+            REQUIRE(d.bytes(message));
+        else if (f == 15)
+            REQUIRE(d.varint(dtype));
+        else
+            REQUIRE(d.skip(wt));
+    }
+    CHECK(identity == "home");
+    CHECK(version == "socketley");
+    CHECK(dtype == 1);   // MESSAGE
+
+    auto mm = pb::sub(message);
+    uint64_t type = 0, family = 0, protocol = 0, port = 0, qsec = 0, rsec = 0;
+    uint32_t qnsec = 0, rnsec = 0;
+    std::string_view addr, qm, rm;
+    while (mm.tag(f, wt))
+    {
+        uint64_t v = 0;
+        switch (f)
+        {
+            case 1: REQUIRE(mm.varint(type)); break;
+            case 2: REQUIRE(mm.varint(family)); break;
+            case 3: REQUIRE(mm.varint(protocol)); break;
+            case 4: REQUIRE(mm.bytes(addr)); break;
+            case 6: REQUIRE(mm.varint(port)); break;
+            case 8: REQUIRE(mm.varint(qsec)); break;
+            case 9: REQUIRE(mm.fixed32(qnsec)); break;
+            case 10: REQUIRE(mm.bytes(qm)); break;
+            case 12: REQUIRE(mm.varint(rsec)); break;
+            case 13: REQUIRE(mm.fixed32(rnsec)); break;
+            case 14: REQUIRE(mm.bytes(rm)); break;
+            default: (void)v; REQUIRE(mm.skip(wt));
+        }
+    }
+    CHECK(type == 6);       // CLIENT_RESPONSE
+    CHECK(family == 1);     // INET
+    CHECK(protocol == 3);   // DOT
+    CHECK(addr == std::string_view("\xc0\x00\x02\x09", 4));
+    CHECK(port == 40000);
+    CHECK(qsec == 1700000000);
+    CHECK(qnsec == 123456789);
+    CHECK(rsec == 1700000000);
+    CHECK(rnsec == 223456789);
+    CHECK(qm == q);
+    CHECK(rm == r);
+
+    // A question alone carries no response fields.
+    const std::string only = dnstap_writer::encode(false, ss, dnstap_writer::proto::udp, q, {}, t1, 0, "home");
+    CHECK(only.find(r) == std::string::npos);
+}
+
+TEST_CASE("doh_json: a request taken to its query and an answer written as Google's and Cloudflare's JSON")
+{
+    using namespace socketley::http;
+    CHECK(doh_json::wanted("name=example.com", ""));
+    CHECK_FALSE(doh_json::wanted("dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE", ""));
+    CHECK(doh_json::wanted("", "application/dns-json"));
+
+    std::string msg, name;
+    uint16_t qtype = 0;
+    REQUIRE(doh_json::take_query("name=example.com&type=AAAA&do=1&cd=1", msg, name, qtype) == 0);
+    CHECK(qtype == type::AAAA);
+    REQUIRE(msg.size() > header_len);
+    CHECK((static_cast<uint8_t>(msg[3]) & 0x10) != 0);   // CD
+    CHECK(msg.find(std::string("\x07" "example\x03" "com\x00", 13)) != std::string::npos);
+    CHECK(doh_json::take_query("name=example.com&type=28", msg, name, qtype) == 0);
+    CHECK(qtype == 28);
+    CHECK(doh_json::take_query("name=example.com&type=NOPE", msg, name, qtype) == 400);
+    CHECK(doh_json::take_query("type=A", msg, name, qtype) == 400);
+    CHECK(doh_json::take_query("name=" + std::string(300, 'a'), msg, name, qtype) == 400);
+
+    // An answer: example.com. 300 A 192.0.2.1.
+    REQUIRE(doh_json::take_query("name=example.com", msg, name, qtype) == 0);
+    std::string ans = msg.substr(0, header_len + 13 + 4);
+    ans[2] = static_cast<char>(0x81);
+    ans[3] = static_cast<char>(0x80);
+    ans[7] = 1;
+    ans[11] = 0;
+    ans += std::string("\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04\xc0\x00\x02\x01", 16);
+    const std::string j = doh_json::answer(reinterpret_cast<const uint8_t*>(ans.data()), ans.size(), name, qtype);
+    CHECK(j.find("\"Status\":0") != std::string::npos);
+    CHECK(j.find("\"RD\":true") != std::string::npos);
+    CHECK(j.find("\"RA\":true") != std::string::npos);
+    CHECK(j.find("\"name\":\"example.com.\"") != std::string::npos);
+    CHECK(j.find("\"TTL\":300") != std::string::npos);
+    CHECK(j.find("\"data\":\"192.0.2.1\"") != std::string::npos);
+    // An answer that does not read is SERVFAIL.
+    CHECK(doh_json::answer(reinterpret_cast<const uint8_t*>(ans.data()), 5, name, qtype).find("\"Status\":2") !=
+          std::string::npos);
+}
+
+TEST_CASE("apple_profile: a DoH and a DoT profile, their payload and their identifiers")
+{
+    apple_profile::spec s;
+    s.runtime = "home";
+    s.device = "phone";
+    s.server = "https://dns.example.com/dns-query/abc123";
+    const std::string doh = apple_profile::make(s);
+    CHECK(doh.starts_with("<?xml"));
+    CHECK(doh.find("com.apple.dnsSettings.managed") != std::string::npos);
+    CHECK(doh.find("<string>HTTPS</string>") != std::string::npos);
+    CHECK(doh.find("<string>https://dns.example.com/dns-query/abc123</string>") != std::string::npos);
+    // Fresh UUIDs each time, the same identifier.
+    const std::string again = apple_profile::make(s);
+    CHECK(again != doh);
+    s.doh = false;
+    s.server = "abc123.dns.example.com";
+    const std::string dot = apple_profile::make(s);
+    CHECK(dot.find("<string>TLS</string>") != std::string::npos);
+    CHECK(dot.find("<string>abc123.dns.example.com</string>") != std::string::npos);
+    // A name with markup in it is escaped, not taken as XML.
+    s.device = "a<b&c";
+    const std::string esc = apple_profile::make(s);
+    CHECK(esc.find("a<b&c") == std::string::npos);
+    CHECK(esc.find("a&lt;b&amp;c") != std::string::npos);
+}
