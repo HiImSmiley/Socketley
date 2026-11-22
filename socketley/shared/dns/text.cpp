@@ -118,6 +118,13 @@ std::string record_text(const record_reader& rr, const record_view& r)
     out += r.rclass == rclass::IN ? "\tIN\t" : "\tCLASS" + std::to_string(r.rclass) + "\t";
     out += type_text(r.type);
     out += '\t';
+    out += rdata_text(rr, r);
+    return out;
+}
+
+std::string rdata_text(const record_reader& rr, const record_view& r)
+{
+    std::string out;
     const uint8_t* rd = rr.rdata(r);
     const size_t n = r.rdlen;
     char buf[INET6_ADDRSTRLEN];

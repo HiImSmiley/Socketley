@@ -2151,6 +2151,8 @@ project "fuzz_doh"
         "socketley/shared/http/hpack.cpp",
         "socketley/shared/http/mux_head.cpp",
         "socketley/shared/http/doh.cpp",
+        "socketley/shared/http/doh_json.cpp",
+        "socketley/shared/dns/text.cpp",
         "socketley/shared/dns/wire.cpp",
         "socketley/shared/util/base64.cpp"
     }
@@ -4602,6 +4604,7 @@ project "test_dns_core"
         "socketley/shared/dns/policy.cpp",
         "socketley/shared/dns/text.cpp",
         "socketley/shared/http/doh.cpp",
+        "socketley/shared/http/doh_json.cpp",
         "socketley/shared/util/base64.cpp"
     }
     links(tls_libs())

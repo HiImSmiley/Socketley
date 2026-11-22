@@ -16458,6 +16458,53 @@ counts the connections as
 .B doh_handed
 on both runtimes, and the resolver the HTTP/2 streams on them as
 .BR doh_h2_streams .
+With that certificate and no entrance
+.RB ( \-\-proxy
+not given), the port is the resolver's own: it listens with TLS on
+.BR \-\-bind 's
+addresses (IPv4 and IPv6 without one) instead of on 127.0.0.1, answers
+HTTP/2 or HTTP/1.1 as the client's ALPN chooses, and takes no connection from
+an entrance, as
+.B \-\-dot
+does; a certificate that does not load refuses the start.
+.IP
+A
+.B GET
+with
+.B name=
+(and
+.BR type= ,
+a mnemonic or a number, A when not given;
+.B do=1
+for DNSSEC records,
+.B cd=1
+to skip validation) to
+.B /dns\-query
+or to
+.BR /resolve ,
+or one whose Accept names
+.BR application/dns\-json ,
+is answered in JSON, the form Google's and Cloudflare's resolvers give:
+.BR Status ,
+.BR TC ,
+.BR RD ,
+.BR RA ,
+.BR AD ,
+.BR CD ,
+.BR Question ,
+.B Answer
+and
+.B Authority
+with each record's
+.BR name ,
+.BR type ,
+.B TTL
+and
+.B data
+as dig prints it, and an extended error in
+.BR Comment .
+Counted as
+.BR doh_json .
 The client is the address
 the entrance forwards in X\-Forwarded\-For, taken only from a connection of
 this machine (127.0.0.1, ::1 or the socket) whose process runs as this user,

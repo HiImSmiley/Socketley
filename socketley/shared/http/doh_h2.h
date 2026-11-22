@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "doh.h"
+#include "doh_json.h"
 #include "h2_driver.h"
 #include "h2_session.h"
 #include "hpack.h"
@@ -22,6 +23,10 @@ struct stream_question
     std::string msg;
     std::string device;
     bool get{false};
+    // Asked in JSON (doh_json.h): the answer is written as JSON for the question's name and type.
+    bool json{false};
+    std::string json_name;
+    uint16_t json_type{0};
 };
 
 // One field of the head the HTTP/2 driver writes for a stream ("GET /dns-query?dns=... HTTP/1.1\r\nfield: value..."),
@@ -58,9 +63,20 @@ inline int take_stream(std::string_view head, std::string_view body, stream_ques
     const size_t qm = target.find('?');
     const std::string_view path = target.substr(0, qm);
     const std::string_view query = qm == std::string_view::npos ? std::string_view{} : target.substr(qm + 1);
-    if (path != doh::path && !(path.size() > doh::path.size() && path.substr(0, doh::path.size() + 1) == "/dns-query/"))
-        return 404;
+    const bool ours =
+        path == doh::path || (path.size() > doh::path.size() && path.substr(0, doh::path.size() + 1) == "/dns-query/");
     q.msg.clear();
+    q.json = method == "GET" && (path == doh_json::path ||
+                                 (ours && doh_json::wanted(query, stream_field(head, "accept"))));
+    if (q.json)
+    {
+        q.get = true;
+        q.device.assign(path.size() > doh::path.size() + 1 && ours ? path.substr(doh::path.size() + 1)
+                                                                   : std::string_view{});
+        return doh_json::take_query(query, q.msg, q.json_name, q.json_type);
+    }
+    if (!ours)
+        return 404;
     if (const int status = take_query(method, query, stream_field(head, "content-type"), body, q.msg); status != 0)
         return status;
     q.get = method == "GET";

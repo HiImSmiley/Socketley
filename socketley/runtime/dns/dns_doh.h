@@ -43,6 +43,8 @@ public:
     struct counters
     {
         uint64_t requests{0}, get{0}, post{0}, refused{0}, forbidden{0};
+        // Of the requests, those asked in JSON (?name=&type=, doh_json.h).
+        uint64_t json{0};
         // Of the requests, those the entrance handed over through the DoH mailbox.
         uint64_t direct{0};
         // Client connections the entrance handed over whole, and the HTTP/2 streams they opened.
@@ -59,7 +61,9 @@ public:
     void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
     // Whether client connections are taken over the mailbox: a certificate was loaded.
-    bool takes_connections() const { return m_tls != nullptr; }
+    bool takes_connections() const { return m_tls != nullptr && !m_own_tls; }
+    // Whether it answers TLS on its --doh port itself, with no entrance in front.
+    bool own_tls() const { return m_own_tls; }
 
 private:
     struct conn;
@@ -119,6 +123,7 @@ private:
     static void say_takes(int fd);
     socketley::http::conn_server m_https;
     bool m_making_handed{false};
+    bool m_own_tls{false};
     std::string m_handed_alt_svc;
     counters m_c;
     std::unique_ptr<box_pump> m_box;

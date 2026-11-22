@@ -164,6 +164,9 @@ std::string http_address(const runtime_instance& r)
     if (r.get_type() == runtime_dns)
     {
         const auto& d = static_cast<const dns_instance&>(r);
+        // Its own TLS on a port of --bind's: no entrance reaches it, as no other runtime with --tls is reached.
+        if (d.doh_own_tls())
+            return {};
         if (d.get_doh_unix())
         {
             const std::string sock = dns_instance::doh_socket(d.get_name());

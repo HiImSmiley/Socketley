@@ -24,6 +24,8 @@ std::string name_text(std::string_view wire);
 // One record of `msg` as dig prints it: owner, TTL, class, type and data, the data as RFC 3597's \# form for a type
 // this does not spell out.
 std::string record_text(const record_reader& rr, const record_view& r);
+// Its data alone, as record_text writes it after the type.
+std::string rdata_text(const record_reader& rr, const record_view& r);
 
 // The extended error (RFC 8914) of an answer's OPT record: true with its code and text when it carries one.
 bool ede_of(const uint8_t* msg, size_t len, uint16_t& code, std::string& text);

@@ -7,6 +7,7 @@
 #include "../../shared/dns/wire.h"
 #include "../../shared/http/doh.h"
 #include "../../shared/http/doh_h2.h"
+#include "../../shared/http/doh_json.h"
 #include "../../shared/http/h2_driver.h"
 #include "../../shared/http/h2_session.h"
 #include "../../shared/http/hpack.h"
@@ -159,6 +160,25 @@ doh_server::~doh_server()
 
 bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
 {
+    // No entrance in front (no --proxy) and a certificate of its own: the port is this runtime's to answer with TLS,
+    // HTTP/2 or HTTP/1.1 by ALPN, on --bind's addresses (both families without one), as --dot is. The certificate
+    // must load now: a listener that cannot finish a handshake is a port that only resets.
+    m_own_tls = port && m_owner.doh_own_tls();
+    if (m_own_tls)
+    {
+        if (!load_tls())
+        {
+            why = "--doh: the certificate " + std::string(m_owner.get_cert_path()) + " or its key could not be loaded";
+            return false;
+        }
+        if (!m_https.listen_tcp(m_owner.get_bind_address(), port, shards > 1, /*loopback=*/false, why))
+        {
+            why = "--doh: " + why;
+            return false;
+        }
+        m_https.start_accepting();
+        return true;
+    }
     // Loopback alone: the entrance reaches it there, and only a client of this machine may speak to it unencrypted.
     const bool ok = port ? m_http.listen_tcp(htonl(INADDR_LOOPBACK), port, shards > 1, why)
                          : m_http.listen_unix(dns_instance::doh_socket(m_owner.get_name()), why);
@@ -524,7 +544,8 @@ void doh_server::tick(int64_t now_sec)
 std::shared_ptr<socketley::http::server_conn> doh_server::make_conn()
 {
     auto c = std::make_shared<conn>();
-    c->srv = m_making_handed ? &m_https : &m_http;
+    // With its own TLS the one listener is m_https's, so every connection made is of it.
+    c->srv = m_making_handed || m_own_tls ? &m_https : &m_http;
     if (m_making_handed)
         c->alt_svc = m_handed_alt_svc;
     return c;
@@ -619,11 +640,13 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
     {
         socketley::http::request_view v;
         int refusal = 400;
-        std::string content_type, xff;
+        std::string content_type, xff, accept;
         const int r = socketley::http::take_request(c->in, max_head, max_body, v, refusal,
                                                     [&](std::string_view f, std::string_view value) {
             if (header_name_equals(f, "content-type", 12))
                 content_type.assign(value);
+            else if (header_name_equals(f, "accept", 6))
+                accept.assign(value);
             else if (header_name_equals(f, "x-forwarded-for", 15))
                 xff.assign(value);
         });
@@ -641,24 +664,32 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         const bool ours = v.path == socketley::http::doh::path ||
                           (v.path.size() > socketley::http::doh::path.size() &&
                            v.path.substr(0, socketley::http::doh::path.size() + 1) == "/dns-query/");
+        namespace doh_json = socketley::http::doh_json;
+        const bool json = method == "GET" && (v.path == doh_json::path || (ours && doh_json::wanted(query, accept)));
         c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
-        if (!ours)
+        if (!ours && !json)
         {
             respond(*c, 404, "text/plain", "DNS is asked at /dns-query\n");
             continue;
         }
-        std::string msg;
-        if (const int status = socketley::http::doh::take_query(method, query, content_type, body, msg); status != 0)
+        std::string msg, json_name;
+        uint16_t json_type = 0;
+        if (const int status = json ? doh_json::take_query(query, msg, json_name, json_type)
+                                    : socketley::http::doh::take_query(method, query, content_type, body, msg);
+            status != 0)
         {
             ++m_c.refused;
             respond(*c, status, "text/plain",
                     status == 415 ? "a POST carries application/dns-message\n"
                     : status == 405 ? "DNS is asked by GET or POST\n"
+                    : json          ? "a JSON question names a name, and a type such as A or 28\n"
                                     : "the request carries no DNS message\n");
             continue;
         }
         (method == "GET" ? m_c.get : m_c.post) += 1;
+        if (json)
+            ++m_c.json;
         // The client is the one the entrance saw, when it is the entrance that asks: 127.0.0.1 or ::1, and not the
         // rest of 127/8, from which a tunnel hands its visitors on, or the socket of --doh unix, which is this user's.
         sockaddr_storage client = c->peer;
@@ -684,8 +715,12 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         const auto o = m_role.serve(q, msg.size(), client, transport::doh, out, max_message, n, device);
         if (o == resolve_role::outcome::answered && n > 0)
         {
-            respond(*c, 200, socketley::http::doh::media_type,
-                    std::string_view(reinterpret_cast<const char*>(out), n), socketley::http::doh::max_age(out, n));
+            if (json)
+                respond(*c, 200, doh_json::media_type, doh_json::answer(out, n, json_name, json_type),
+                        socketley::http::doh::max_age(out, n));
+            else
+                respond(*c, 200, socketley::http::doh::media_type,
+                        std::string_view(reinterpret_cast<const char*>(out), n), socketley::http::doh::max_age(out, n));
             continue;
         }
         if (o != resolve_role::outcome::miss)
@@ -696,11 +731,16 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         // Found later: this connection's next request waits behind it, as HTTP/1.1 answers in order.
         c->waiting = true;
         std::weak_ptr<conn> weak = c;
-        m_role.resolve(q, msg.size(), client, transport::doh, [this, weak](const uint8_t* m, size_t len) {
+        m_role.resolve(q, msg.size(), client, transport::doh,
+                       [this, weak, json, json_name, json_type](const uint8_t* m, size_t len) {
             auto cc = weak.lock();
             if (!cc || cc->dead)
                 return;
-            if (len > 0)
+            if (len > 0 && json)
+                respond(*cc, 200, socketley::http::doh_json::media_type,
+                        socketley::http::doh_json::answer(m, len, json_name, json_type),
+                        socketley::http::doh::max_age(m, len));
+            else if (len > 0)
                 respond(*cc, 200, socketley::http::doh::media_type,
                         std::string_view(reinterpret_cast<const char*>(m), len),
                         socketley::http::doh::max_age(m, len));
@@ -828,10 +868,13 @@ void doh_server::h2_ask(const std::shared_ptr<conn>& c, uint32_t sid)
                   status == 404   ? "DNS is asked at /dns-query\n"
                   : status == 415 ? "a POST carries application/dns-message\n"
                   : status == 405 ? "DNS is asked by GET or POST\n"
+                  : q.json        ? "a JSON question names a name, and a type such as A or 28\n"
                                   : "the request carries no DNS message\n", -1);
         return;
     }
     (q.get ? m_c.get : m_c.post) += 1;
+    if (q.json)
+        ++m_c.json;
     std::string().swap(st.body);
     // The client is the connection's own far end: the entrance handed the socket over, so no field has to say who.
     const sockaddr_storage client = c->peer;
@@ -850,8 +893,12 @@ void doh_server::h2_ask(const std::shared_ptr<conn>& c, uint32_t sid)
     const auto o = m_role.serve(qm, msg.size(), client, transport::doh, out, max_message, len, device);
     if (o == resolve_role::outcome::answered && len > 0)
     {
-        h2_answer(c, sid, 200, doh::media_type, std::string_view(reinterpret_cast<const char*>(out), len),
-                  doh::max_age(out, len));
+        if (q.json)
+            h2_answer(c, sid, 200, socketley::http::doh_json::media_type,
+                      socketley::http::doh_json::answer(out, len, q.json_name, q.json_type), doh::max_age(out, len));
+        else
+            h2_answer(c, sid, 200, doh::media_type, std::string_view(reinterpret_cast<const char*>(out), len),
+                      doh::max_age(out, len));
         return;
     }
     if (o != resolve_role::outcome::miss)
@@ -861,11 +908,19 @@ void doh_server::h2_ask(const std::shared_ptr<conn>& c, uint32_t sid)
     }
     // Found later: the stream waits, and the session's other streams go on meanwhile.
     std::weak_ptr<conn> weak = c;
-    m_role.resolve(qm, msg.size(), client, transport::doh, [this, weak, sid](const uint8_t* m, size_t l) {
+    const bool json = q.json;
+    std::string json_name = json ? q.json_name : std::string();
+    const uint16_t json_type = q.json_type;
+    m_role.resolve(qm, msg.size(), client, transport::doh,
+                   [this, weak, sid, json, json_name = std::move(json_name), json_type](const uint8_t* m, size_t l) {
         auto cc = weak.lock();
         if (!cc || cc->dead || !cc->h2)
             return;
-        if (l > 0)
+        if (l > 0 && json)
+            h2_answer(cc, sid, 200, socketley::http::doh_json::media_type,
+                      socketley::http::doh_json::answer(m, l, json_name, json_type),
+                      socketley::http::doh::max_age(m, l));
+        else if (l > 0)
             h2_answer(cc, sid, 200, socketley::http::doh::media_type,
                       std::string_view(reinterpret_cast<const char*>(m), l), socketley::http::doh::max_age(m, l));
         else

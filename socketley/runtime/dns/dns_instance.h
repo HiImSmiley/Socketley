@@ -169,6 +169,12 @@ public:
     void set_doh_unix(bool on) { m_doh_unix = on; }
     bool get_doh_unix() const { return m_doh_unix; }
     bool serves_doh() const { return m_doh_port != 0 || m_doh_unix; }
+    // DoH answered with this runtime's own TLS on --doh's port, no entrance in front: a port, --tls with a certificate
+    // and no --proxy. The port then listens on --bind's addresses, not on loopback for an entrance.
+    bool doh_own_tls() const
+    {
+        return m_doh_port != 0 && !m_doh_unix && get_proxy().empty() && get_tls() && !get_cert_path().empty();
+    }
     // That socket's path, empty when the daemon's socket leaves no room for one.
     static std::string doh_socket(std::string_view runtime_name);
     uint64_t get_logs_keep() const { return m_logs_keep; }

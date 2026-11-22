@@ -230,7 +230,7 @@ want fuzz_dns_validator && build fuzz_dns_validator "$ROOT/test/fuzz/fuzz_dns_va
     "$ROOT/socketley/shared/dns/message.cpp" "$ROOT/socketley/shared/dns/wire.cpp" -lcrypto
 want fuzz_doh && build fuzz_doh "$ROOT/test/fuzz/fuzz_doh.cpp" -std=c++23 "$ROOT/socketley/shared/http/hpack.cpp" \
     "$ROOT/socketley/shared/http/mux_head.cpp" "$ROOT/socketley/shared/http/doh.cpp" "$ROOT/socketley/shared/dns/wire.cpp" \
-    "$ROOT/socketley/shared/util/base64.cpp"
+    "$ROOT/socketley/shared/http/doh_json.cpp" "$ROOT/socketley/shared/dns/text.cpp" "$ROOT/socketley/shared/util/base64.cpp"
 want fuzz_h2_client && build fuzz_h2_client "$ROOT/test/fuzz/fuzz_h2_client.cpp" \
     "$ROOT/socketley/shared/http/hpack.cpp" "$ROOT/socketley/shared/http/h2_client.cpp"
 want fuzz_h2_session && build fuzz_h2_session "$ROOT/test/fuzz/fuzz_h2_session.cpp" -std=c++23 \
