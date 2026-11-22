@@ -1208,6 +1208,13 @@ search_run::response search_run::route(request& r)
             return fail(api_fail("invalid_similar_id", "Missing field `id`"));
         if (!emb || emb->k != jvalue::kind::string)
             return fail(api_fail("invalid_similar_embedder", "Missing field `embedder`"));
+        {
+            bool known = false;
+            for (const auto& [name, d] : ix->current()->settings->roles.embedders)
+                known = known || name == emb->s;
+            if (!known)
+                return fail(api_fail("invalid_similar_embedder", "Cannot find embedder with name `" + emb->s + "`."));
+        }
         const auto v = ix->view_of_key(id->s);
         const auto o = v->find_key(id->s);
         if (!o)
