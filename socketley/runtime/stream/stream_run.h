@@ -700,6 +700,8 @@ private:
     void audit(std::string_view action, std::string_view resource, bool allowed) const;
     void flush_audit();
     mutable std::vector<std::string> m_audit_pending;
+    // The answers export_records waits for from the storage runtime, by cookie.
+    std::unordered_map<uint64_t, std::function<void(request_status, std::string_view)>> m_export_asks;
     // Who the request being served is: a client's principal, or Runtime:<name> for another runtime's.
     std::string m_actor;
     // socketley.stream.transform: each transform the stream's script declared reads the partitions this shard leads
@@ -717,6 +719,10 @@ private:
     int64_t m_tx_saved_ms{0};
     void pump_transforms(int64_t now_ms);
     void save_transform_cursors();
+    // `export`: the records of this shard's partitions of a topic in a range, as NDJSON objects of at most ~900 KiB put
+    // into a storage runtime's bucket, `<prefix><topic>-<partition>-<first offset>.ndjson`; `done` with the counts.
+    void export_records(const std::string& topic, const std::string& storage, const std::string& bucket,
+                        const std::string& prefix, const std::string& from, int64_t to, uint64_t ticket);
     // The stream's own script told: on_topic(event, topic), on_group(event, group).
     void tell_script(bool topic, std::string_view event, std::string_view name);
     // A fingerprint of what `user`'s line in its table holds now, 0 when it has none.

@@ -32,6 +32,7 @@
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/storage/storage_rpc.h"
 #ifndef SOCKETLEY_NO_LUA
 #include "../../shared/lua/lua_context.h"
 #endif
@@ -2428,6 +2429,132 @@ int32_t stream_run::ask_on_produce(const std::string& topic, const char* batch, 
 #endif
 }
 
+void stream_run::export_records(const std::string& topic, const std::string& storage, const std::string& bucket,
+                                const std::string& prefix, const std::string& from, int64_t to, uint64_t ticket)
+{
+    auto* mgr = m_owner.get_runtime_manager();
+    struct state
+    {
+        size_t pending{0};
+        uint64_t objects{0}, records{0};
+        std::string error;
+        bool all_posted{false};
+    };
+    auto st = std::make_shared<state>();
+    const auto finish = [this, st, ticket] {
+        if (!st->all_posted || st->pending > 0)
+            return;
+        complete(ticket, st->error.empty() ? std::to_string(st->objects) + " " + std::to_string(st->records)
+                                           : "error: " + st->error);
+    };
+    const auto put = [&, st](std::string key, std::string data) {
+        socketley::storage_rpc::request q;
+        q.kind = socketley::storage_rpc::op::put;
+        q.bucket = bucket;
+        q.key = std::move(key);
+        q.data = std::move(data);
+        q.content_type = "application/x-ndjson";
+        ++st->pending;
+        ++st->objects;
+        const uint64_t cookie = m_next_cookie++;
+        m_export_asks[cookie] = [st, finish](request_status s, std::string_view reply) {
+            socketley::storage_rpc::reply rep;
+            if (s != request_status::ok)
+                st->error = std::string("the storage runtime did not take an object: ") + request_status_text(s);
+            else if (!socketley::storage_rpc::decode(reply, socketley::storage_rpc::op::put, rep) || !rep.ok)
+                st->error = "the storage runtime refused an object: " + rep.code + " " + rep.message;
+            --st->pending;
+            finish();
+        };
+        if (!mgr || !mgr->requests().post(this, cookie, storage, socketley::storage_rpc::encode(q), request_class::background))
+        {
+            m_export_asks.erase(cookie);
+            --st->pending;
+            st->error = "no storage runtime called " + storage + " could be asked";
+        }
+    };
+    if (auto it = m_parts.find(topic); it != m_parts.end())
+        for (auto& pp : it->second)
+        {
+            if (!pp || !pp->log)
+                continue;
+            partition& p = *pp;
+            int64_t off = p.log->start();
+            if (from == "latest")
+                off = p.log->high_watermark();
+            else if (!from.empty() && from.front() == '@')
+            {
+                int64_t ts = 0;
+                std::from_chars(from.data() + 1, from.data() + from.size(), ts);
+                off = p.log->offset_for_time(ts);
+            }
+            else if (!from.empty() && from != "earliest")
+            {
+                std::from_chars(from.data(), from.data() + from.size(), off);
+                off = std::clamp(off, p.log->start(), p.log->high_watermark());
+            }
+            const int64_t end = to >= 0 ? std::min(to, p.log->high_watermark()) : p.log->high_watermark();
+            std::string body;
+            int64_t first = off;
+            while (off < end)
+            {
+                uint32_t n = 0;
+                int64_t next = off;
+                const std::string recs = consume_records(p, off, 1000, n, next, true);
+                if (n == 0)
+                    break;
+                socketley::bytes::reader rd(recs);
+                uint32_t cnt = 0;
+                uint64_t nx = 0;
+                rd.u32(cnt);
+                rd.u64(nx);
+                for (uint32_t k = 0; k < cnt; ++k)
+                {
+                    uint64_t o = 0, ts = 0;
+                    std::string key, value;
+                    uint32_t hn = 0;
+                    if (!rd.u64(o) || !rd.u64(ts) || !rd.bytes(key, 1u << 30) || !rd.bytes(value, 1u << 30) || !rd.u32(hn))
+                        break;
+                    std::string line = "{\"topic\":";
+                    socketley::json::quote_into(line, topic);
+                    line += ",\"partition\":" + std::to_string(p.index) + ",\"offset\":" + std::to_string(o) +
+                            ",\"timestamp\":" + std::to_string(static_cast<int64_t>(ts)) + ",\"key\":";
+                    socketley::json::quote_into(line, key);
+                    line += ",\"headers\":{";
+                    for (uint32_t j = 0; j < hn; ++j)
+                    {
+                        std::string hk, hv;
+                        rd.bytes(hk, 1u << 20);
+                        rd.bytes(hv, 1u << 30);
+                        line += (j ? "," : "");
+                        socketley::json::quote_into(line, hk);
+                        line += ":";
+                        socketley::json::quote_into(line, hv);
+                    }
+                    line += "},\"value\":";
+                    socketley::json::quote_into(line, value);
+                    line += "}\n";
+                    if (static_cast<int64_t>(o) >= end)
+                        break;
+                    if (!body.empty() && body.size() + line.size() > (900u << 10))
+                    {
+                        put(prefix + topic + "-" + std::to_string(p.index) + "-" + std::to_string(first) + ".ndjson",
+                            std::move(body));
+                        body.clear();
+                        first = static_cast<int64_t>(o);
+                    }
+                    body += line;
+                    ++st->records;
+                }
+                off = next;
+            }
+            if (!body.empty())
+                put(prefix + topic + "-" + std::to_string(p.index) + "-" + std::to_string(first) + ".ndjson", std::move(body));
+        }
+    st->all_posted = true;
+    finish();
+}
+
 void stream_run::tell_partition(std::string_view event, const std::string& topic, int32_t part)
 {
     std::string f = "\"event\":";
@@ -2607,6 +2734,13 @@ std::string_view stream_run::request_from() const
 
 void stream_run::on_request_reply(uint64_t cookie, request_status st, std::string_view reply)
 {
+    if (auto e = m_export_asks.find(cookie); e != m_export_asks.end())
+    {
+        auto fn = std::move(e->second);
+        m_export_asks.erase(e);
+        fn(st, reply);
+        return;
+    }
     if (auto g = m_gathers.find(cookie); g != m_gathers.end())
     {
         auto gather = g->second;
@@ -3032,6 +3166,164 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 }
             pump_routes(wall::now_ms_coarse());
             return answer("ok");
+        }
+        case verb::records_delete:
+        {
+            std::string topic;
+            uint32_t part = 0;
+            uint64_t offset = 0;
+            if (!r.bytes(topic, 255) || !r.u32(part) || !r.u64(offset))
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_admin_may(acl_op::del, acl_resource::topic, topic, why))
+                return answer(why);
+            const topic_meta* tm = m_topics.find(topic);
+            if (!tm || part >= tm->owners.size())
+                return answer("error: partition " + std::to_string(part) + " of " + topic + " does not exist");
+            partition* p = local(topic, static_cast<int32_t>(part));
+            if (!p)
+            {
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), owner_shard(topic, static_cast<int32_t>(part))),
+                                          std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: the shard leading the partition could not be reached");
+                }
+                return;
+            }
+            if (!p->log->delete_before(static_cast<int64_t>(offset)))
+                return answer("error: " + std::to_string(offset) + " is past the partition's end, " +
+                              std::to_string(p->log->high_watermark()));
+            audit("records.delete", "topic:" + topic, true);
+            return answer("ok");
+        }
+        case verb::acl_add:
+        case verb::acl_remove:
+        {
+            std::string line;
+            if (!r.bytes(line, 4096))
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_admin_may(acl_op::alter, acl_resource::cluster, "kafka-cluster", why))
+                return answer(why);
+            if (m_shard != 0)
+            {
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), 0), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: shard 0, which keeps the rules, could not be reached");
+                }
+                return;
+            }
+            acl_table one;
+            std::string why;
+            if (!one.parse(line, why) || one.rules().size() != 1)
+                return answer("error: " + (why.empty() ? std::string("one rule, as --acl has it") : why));
+            std::vector<acl_rule> rules = m_acl_api.rules();
+            const acl_rule& rule = one.rules().front();
+            const auto at = std::find(rules.begin(), rules.end(), rule);
+            if (static_cast<verb>(v) == verb::acl_add)
+            {
+                if (at != rules.end())
+                    return answer("ok");
+                rules.push_back(rule);
+            }
+            else
+            {
+                if (at == rules.end())
+                    return answer("error: no such rule among the API's (the --acl file's are changed in the file)");
+                rules.erase(at);
+            }
+            acl_table next;
+            next.assign(std::move(rules));
+            if (!socketley::replace_file(m_state_dir + "/meta/acl",
+                                         "# socketley stream ACLs: written by the broker from CreateAcls and DeleteAcls\n" +
+                                             next.text(),
+                                         socketley::durability::data_and_dir, &why))
+                return answer("error: " + why);
+            audit(static_cast<verb>(v) == verb::acl_add ? "acl.add" : "acl.remove", line, true);
+            load_meta();
+            tell_siblings();
+            return answer("ok");
+        }
+        case verb::user_set:
+        case verb::user_del:
+        {
+            std::string user, password;
+            if (!r.bytes(user, 255) || (static_cast<verb>(v) == verb::user_set && !r.bytes(password, 4096)))
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_admin_may(acl_op::alter, acl_resource::cluster, "kafka-cluster", why))
+                return answer(why);
+            if (m_shard != 0)
+            {
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), 0), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: shard 0, which keeps the credentials, could not be reached");
+                }
+                return;
+            }
+            if (user.empty() || user.find_first_of(" \t\r\n:") != std::string::npos)
+                return answer("error: a user name holds no space and no ':'");
+            scram_store next = m_scram;
+            if (static_cast<verb>(v) == verb::user_set)
+            {
+                std::string salt256(16, '\0'), salt512(16, '\0');
+                if (password.empty() || !socketley::random_bytes(salt256.data(), salt256.size()) ||
+                    !socketley::random_bytes(salt512.data(), salt512.size()))
+                    return answer("error: no password, or no random salt could be drawn");
+                next.set(user, false, socketley::sasl::scram_text(socketley::sasl::scram_make(socketley::sasl::scram_hash::sha256,
+                                                                                             password, salt256)));
+                next.set(user, true, socketley::sasl::scram_text(socketley::sasl::scram_make(socketley::sasl::scram_hash::sha512,
+                                                                                            password, salt512)));
+            }
+            else
+            {
+                const bool a = next.erase(user, false), b = next.erase(user, true);
+                if (!a && !b)
+                    return answer("error: no user " + user + " in the stream's metadata (a --users line is the file's)");
+            }
+            std::string why;
+            if (!socketley::replace_file(m_state_dir + "/meta/scram", next.save(), socketley::durability::data_and_dir, &why))
+                return answer("error: " + why);
+            audit(static_cast<verb>(v) == verb::user_set ? "user.set" : "user.delete", "user:" + user, true);
+            load_meta();
+            tell_siblings();
+            return answer("ok");
+        }
+        case verb::user_list:
+        {
+            std::string out;
+            for (const auto& [u, e] : m_scram.all())
+                out += u + (e.sha256.empty() ? "" : " SCRAM-SHA-256") + (e.sha512.empty() ? "" : " SCRAM-SHA-512") + "\n";
+            return answer(out);
+        }
+        case verb::partitions:
+        {
+            std::string out;
+            for (const auto& [tname, parts] : m_parts)
+                for (const auto& p : parts)
+                    if (p && p->log)
+                        out += tname + "\t" + std::to_string(p->index) + "\t" + std::to_string(m_shard) + "\t" +
+                               std::to_string(p->log->start()) + "\t" + std::to_string(p->log->high_watermark()) + "\t" +
+                               std::to_string(p->log->bytes()) + "\t" + (p->log->offline() ? "offline" : "online") + "\n";
+            return answer(out);
+        }
+        case verb::export_records:
+        {
+            std::string topic, storage, bucket, prefix, from;
+            uint64_t to = 0;
+            if (!r.bytes(topic, 255) || !r.bytes(storage, 255) || !r.bytes(bucket, 255) || !r.bytes(prefix, 1024) ||
+                !r.bytes(from, 64) || !r.u64(to))
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::read, acl_resource::topic, topic, why))
+                return answer(why);
+            export_records(topic, storage, bucket, prefix, from, static_cast<int64_t>(to), ticket);
+            return;
         }
         case verb::lag_time:
         {

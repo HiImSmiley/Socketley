@@ -39,6 +39,14 @@ enum class verb : uint8_t
     verify = 23,         // topic or "" -> a line per segment whose CRC fails, then "checked <segments> <batches>"
     routes_list = 26,    // -> a line a rule: n, text, delivered, retried, dead letters, records behind, last error
     route_retry = 27,    // n -> "ok": the rule's waits and tries cleared, what it stands at sent again now
+    records_delete = 28, // topic, partition, offset -> "ok": the log starts there (DeleteRecords), at the leader
+    acl_add = 29,        // a rule line as --acl has it -> "ok": kept with the API's rules (meta/acl)
+    acl_remove = 30,     // a rule line -> "ok" or "error: ..."
+    user_set = 31,       // name, password -> "ok": SCRAM-SHA-256 and -512 credentials in meta/scram
+    user_del = 32,       // name -> "ok" or "error: ..."
+    user_list = 33,      // -> a name a line, with the mechanisms it has
+    partitions = 34,     // -> a line per partition this shard leads: topic, partition, start, end, bytes, offline
+    export_records = 35, // topic, storage runtime, bucket, prefix, from (as consume), to offset (-1 none) -> "<objects> <records>"
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."
