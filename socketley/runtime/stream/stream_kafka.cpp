@@ -4060,11 +4060,11 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
     if (const int64_t wait = from.empty() ? 0 : m_misses.barred_for(from, now); wait > 0)
         return refuse(err::sasl_authentication_failed,
                       "too many failed sign-ins from this address; again in " + std::to_string(wait) + "s");
-    const char* mech = c->sasl == 1 ? "PLAIN" : c->sasl == 2 ? "SCRAM-SHA-256" : c->sasl == 3 ? "SCRAM-SHA-512"
-                                                                                  : "OAUTHBEARER";
-    const auto missed = [this, from, mech] {
+    const char* mechanism = c->sasl == 1 ? "PLAIN" : c->sasl == 2 ? "SCRAM-SHA-256" : c->sasl == 3 ? "SCRAM-SHA-512"
+                                                                                       : "OAUTHBEARER";
+    const auto missed = [this, from, mechanism] {
         ++m_c.auth_failed;
-        ++m_auth_failed_by[mech];
+        ++m_auth_failed_by[mechanism];
         if (!from.empty())
             m_misses.missed(from, std::chrono::steady_clock::now());
     };
