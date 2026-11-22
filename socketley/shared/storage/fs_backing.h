@@ -266,6 +266,12 @@ public:
         (void)w, (void)token;
         cb({});
     }
+    // IAKerb: a client's KDC message (AS-REQ, TGS-REQ) carried to the KDC the backing signs in with, and its answer.
+    virtual void kdc_proxy(const who& w, std::string request, std::function<void(bool ok, std::string reply)> cb)
+    {
+        (void)w, (void)request;
+        cb(false, {});
+    }
     virtual bool hooks_sessions() const { return false; }
     virtual void admit_session(const who& w, std::function<void(bool)> cb) { (void)w, cb(true); }
     virtual bool hooks_files() const { return false; }

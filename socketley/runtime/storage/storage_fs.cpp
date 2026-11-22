@@ -3075,6 +3075,29 @@ void storage_backing::accept_kerberos(const fs::who& w, std::string token, std::
     });
 }
 
+void storage_backing::kdc_proxy(const fs::who& w, std::string request, std::function<void(bool, std::string)> cb)
+{
+    (void)w;
+    const std::string idp(m_run.m_owner.get_idp());
+    if (idp.empty() || request.size() > 64 * 1024)
+    {
+        cb(false, {});
+        return;
+    }
+    std::string payload(socketley::idp::command_marker);
+    payload += "krb\n" + hex_encode(request);
+    m_run.m_transport.ask(idp, std::move(payload), [cb = std::move(cb)](bool ok, std::string_view reply)
+    {
+        std::string out;
+        if (!ok || !reply.starts_with("ok ") || !hex_decode(reply.substr(3), out) || out.empty())
+        {
+            cb(false, {});
+            return;
+        }
+        cb(true, std::move(out));
+    });
+}
+
 bool storage_backing::still_signed_in(const fs::who& w)
 {
     if (w.account.empty())

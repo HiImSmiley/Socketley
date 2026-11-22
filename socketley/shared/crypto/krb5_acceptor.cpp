@@ -203,7 +203,9 @@ bool acceptor::accept(std::string_view token, accepted& out, std::string& error_
     std::string mech;
     uint16_t tok = 0;
     std::string_view msg;
-    if (!gss_unframe(token, mech, tok, msg) || (mech != oid_krb5() && mech != oid_ms_krb5()) || tok != tok_ap_req)
+    // IAKerb's last token is a Kerberos AP-REQ framed under the IAKerb mechanism, its answer under it too.
+    if (!gss_unframe(token, mech, tok, msg) || (mech != oid_krb5() && mech != oid_ms_krb5() && mech != oid_iakerb()) ||
+        tok != tok_ap_req)
     {
         why = "not a Kerberos AP-REQ";
         return false;
@@ -283,7 +285,7 @@ bool acceptor::accept(std::string_view token, accepted& out, std::string& error_
             rp.seq = s & 0x3fffffffu;
         }
         const enc_data ed{tkey.etype, -1, encrypt(tkey, ku_ap_rep_enc, encode_enc_ap_rep_part(rp))};
-        out.ap_rep = gss_frame(oid_krb5(), tok_ap_rep, encode_ap_rep(ed));
+        out.ap_rep = gss_frame(mech == oid_iakerb() ? oid_iakerb() : oid_krb5(), tok_ap_rep, encode_ap_rep(ed));
     }
     return true;
 }

@@ -4355,6 +4355,19 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
     }
     // kerberos <user>: a storage that accepted a ticket of this realm asking for the account behind its principal:
     // ok <account id> TAB <ms> TAB <username>, none for an account that is not there or may not sign in.
+    // krb <request hex>: a storage carrying a client's KDC message (IAKerb) to this KDC; ok <reply hex>.
+    if (action == "krb")
+    {
+        std::string req;
+        if (!m_kdc || !hex_decode(user, req) || req.empty())
+        {
+            answer_command(ticket, m_kdc ? "error: krb <request in hex>" : "error: no --kerberos");
+            return;
+        }
+        const std::string reply = m_kdc->answer(req);
+        answer_command(ticket, reply.empty() ? std::string("error: no request") : "ok " + hex_encode(reply));
+        return;
+    }
     if (action == "kerberos")
     {
         const account* who = m_accounts.by_name(user);

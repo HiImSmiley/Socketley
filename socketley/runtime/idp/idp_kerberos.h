@@ -63,6 +63,8 @@ public:
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
     uint64_t answered() const { return m_answered; }
+    // A KDC message answered as one over the network is (IAKerb's, carried by a storage); empty for none.
+    std::string answer(std::string_view request);
     // What `socketley <idp> kerberos` prints: the realm, the port, the keytab and each service principal's types.
     std::string describe(uint16_t port, std::string_view runtime_name) const;
     uint64_t refused() const { return m_refused; }

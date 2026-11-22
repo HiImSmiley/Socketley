@@ -187,6 +187,7 @@ private:
         // A Kerberos sign-in's answer (the AP-REP) and the mechanism it was made under, sent with the success.
         std::string answer_token, answer_mech;
         bool        kerberos{false};
+        bool        iakerb{false};
         // The mechanisms the client's SPNEGO init offered, as sent, and whether a mechListMIC must close the sign-in:
         // NTLM was not its first choice (RFC 4178 5), as Windows, offering Kerberos first, checks.
         std::string mech_types;
@@ -391,6 +392,14 @@ private:
     // The sign-in of session `sid` ended, held or not, and answered.
     void kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, std::string token,
                         std::string mech, reply r);
+    // A session made for a Kerberos sign-in (none past the limits: 0), its first request hashed in.
+    uint64_t kerberos_session(const std::shared_ptr<work>& w, std::string_view msg);
+    // An AP-REQ accepted for session `sid` and the sign-in finished, answered under `mech`.
+    void kerberos_finish(uint64_t sid, std::string token, std::string mech, reply r);
+    // IAKerb (share_P76 6.3.3): a client with no way to the KDC sends its KDC messages in SESSION_SETUP, which go to
+    // the backing's KDC and back, until its AP-REQ.
+    void iakerb_step(const std::shared_ptr<work>& w, const header& h, std::string_view msg, std::string token,
+                     bool first, reply r);
     void signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm_flags, bool client_mic, bool wrapped, reply r);
     void do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, std::string_view msg, reply r);
     void do_create(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, std::string_view msg,

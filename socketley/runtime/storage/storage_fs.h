@@ -32,6 +32,7 @@ public:
     bool still_signed_in(const fs::who& w) override;
     bool kerberos_ready() override;
     void accept_kerberos(const fs::who& w, std::string token, std::function<void(fs::kerberos_check)> cb) override;
+    void kdc_proxy(const fs::who& w, std::string request, std::function<void(bool, std::string)> cb) override;
     bool congested() const override;
     size_t request_budget() const override;
     void when_uncongested(std::function<void()> fn) override;

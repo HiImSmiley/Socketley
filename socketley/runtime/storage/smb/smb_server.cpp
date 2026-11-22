@@ -9,6 +9,9 @@
 #include "../../../shared/storage/fs_handles.h"
 #include "../../../shared/storage/fs_names.h"
 #include "../../../shared/util/spare_buffers.h"
+#include "../../../shared/util/der.h"
+#include "../../../shared/crypto/krb5_acceptor.h"
+#include "../../../shared/crypto/krb5_codec.h"
 #include "../../../shared/util/random_id.h"
 #include "../../../shared/util/unicode.h"
 
@@ -1404,6 +1407,18 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
     {
         return wrapped ? spnego::server_resp(st, mech, token, mic) : std::string(token);
     };
+    // IAKerb: the client's first choice, or a session a former IAKerb message began.
+    {
+        const auto ik = m_sessions.find(h.session_id);
+        const bool first = wrapped && tok.init && !tok.mechs.empty() && tok.mechs.front() == "1.3.6.1.5.2.5" &&
+                           m_store.kerberos_ready();
+        const bool next = wrapped && !tok.init && ik != m_sessions.end() && !ik->second.valid && ik->second.iakerb;
+        if (first || next)
+        {
+            iakerb_step(w, h, msg, std::move(tok.mech_token), first, std::move(r));
+            return;
+        }
+    }
     // Kerberos: an init whose token is an AP-REQ of one of the Kerberos mechanisms (the client's first choice).
     if (wrapped && tok.init && !tok.mechs.empty() &&
         (tok.mechs.front() == spnego::oid_krb5 || tok.mechs.front() == spnego::oid_ms_krb5) &&
@@ -1544,24 +1559,25 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
 std::string connection::offered_mechs()
 {
     if (m_store.kerberos_ready())
-        return spnego::server_init({spnego::oid_ms_krb5, spnego::oid_krb5, spnego::oid_ntlmssp});
+        return spnego::server_init({spnego::oid_ms_krb5, spnego::oid_krb5, "1.3.6.1.5.2.5", spnego::oid_ntlmssp});
     return spnego::server_init({spnego::oid_ntlmssp});
 }
 
-void connection::kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg,
-                                std::string token, std::string mech, reply r)
+uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::string_view msg)
 {
-    (void)h;
     size_t signing_in = 0;
+    uint64_t oldest = 0;
     for (const auto& [id, se] : m_sessions)
         if (!se.valid)
+        {
             ++signing_in;
-    if (m_sessions.size() - signing_in >= max_sessions || token.size() > 64 * 1024)
-    {
-        r(status::insufficient_resources, {});
-        return;
-    }
-    // One message: the session is made with its first request, and answered done or refused.
+            if (!oldest || id < oldest)
+                oldest = id;
+        }
+    if (m_sessions.size() - signing_in >= max_sessions)
+        return 0;
+    if (signing_in >= max_signing_in)
+        m_sessions.erase(oldest);
     session s;
     s.began_ms = m_now() / 10000;
     {
@@ -1582,6 +1598,24 @@ void connection::kerberos_setup(const std::shared_ptr<work>& w, const header& h,
     const uint64_t sid = s.id;
     m_sessions.emplace(sid, std::move(s));
     w->made_session = sid;
+    return sid;
+}
+
+void connection::kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg,
+                                std::string token, std::string mech, reply r)
+{
+    (void)h;
+    const uint64_t sid = token.size() <= 64 * 1024 ? kerberos_session(w, msg) : 0;
+    if (!sid)
+    {
+        r(status::insufficient_resources, {});
+        return;
+    }
+    kerberos_finish(sid, std::move(token), std::move(mech), std::move(r));
+}
+
+void connection::kerberos_finish(uint64_t sid, std::string token, std::string mech, reply r)
+{
     auto alive = m_alive;
     m_store.accept_kerberos(m_sessions.at(sid).who, std::move(token),
                             [this, alive, sid, mech = std::move(mech), r = std::move(r)](fs::kerberos_check c) mutable
@@ -1610,6 +1644,71 @@ void connection::kerberos_setup(const std::shared_ptr<work>& w, const header& h,
         else if (m_cfg.counters)
             ++m_cfg.counters->logins_kerberos_fail;
         signed_in(sid, c.ok, std::move(c.key), 0, false, true, std::move(r));
+    });
+}
+
+void connection::iakerb_step(const std::shared_ptr<work>& w, const header& h, std::string_view msg, std::string token,
+                             bool first, reply r)
+{
+    static constexpr std::string_view iakerb_oid = "1.3.6.1.5.2.5";
+    std::string mech;
+    uint16_t tok_id = 0;
+    std::string_view body;
+    if (token.size() > 64 * 1024 || !krb5::gss_unframe(token, mech, tok_id, body) || mech != krb5::oid_iakerb())
+    {
+        if (!first)
+            m_sessions.erase(h.session_id);
+        r(status::logon_failure, {});
+        return;
+    }
+    uint64_t sid = h.session_id;
+    if (first)
+    {
+        sid = kerberos_session(w, msg);
+        if (!sid)
+        {
+            r(status::insufficient_resources, {});
+            return;
+        }
+        m_sessions.at(sid).iakerb = true;
+    }
+    else if (m_dialect == dialect_311)
+        m_sessions.at(sid).preauth = preauth_next(m_sessions.at(sid).preauth, msg);
+    // The AP-REQ: the sign-in ends as a Kerberos one does (the FINISHED checksum is not asked for).
+    if (tok_id == krb5::tok_ap_req)
+    {
+        kerberos_finish(sid, std::move(token), std::string(iakerb_oid), std::move(r));
+        return;
+    }
+    // IAKERB_PROXY (0x0501): the IAKERB-HEADER, then the KDC message, which goes to the KDC as it is.
+    std::string_view rest = body, header_content;
+    uint8_t tag = 0;
+    const std::string_view before = rest;
+    if (tok_id != 0x0501 || !der::take(rest, tag, header_content) || tag != der::sequence || rest.empty())
+    {
+        m_sessions.erase(sid);
+        r(status::logon_failure, {});
+        return;
+    }
+    const std::string hdr(before.substr(0, before.size() - rest.size()));
+    auto alive = m_alive;
+    m_store.kdc_proxy(m_sessions.at(sid).who, std::string(rest),
+                      [this, alive, sid, hdr, first, r = std::move(r)](bool ok, std::string reply) mutable
+    {
+        if (!*alive)
+            return;
+        const auto it = m_sessions.find(sid);
+        if (it == m_sessions.end() || it->second.valid || !ok)
+        {
+            if (it != m_sessions.end() && !it->second.valid)
+                m_sessions.erase(it);
+            r(status::logon_failure, {});
+            return;
+        }
+        const std::string out = krb5::gss_frame(krb5::oid_iakerb(), 0x0501, hdr + reply);
+        r(status::more_processing_required,
+          build_session_setup(0, spnego::server_resp(spnego::neg_state::accept_incomplete,
+                                                     first ? iakerb_oid : std::string_view{}, out)));
     });
 }
 

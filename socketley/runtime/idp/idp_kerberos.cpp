@@ -451,6 +451,13 @@ void kdc_service::serve(const std::shared_ptr<socketley::http::server_conn>& c)
     }
 }
 
+std::string kdc_service::answer(std::string_view request)
+{
+    std::string reply = m_kdc ? m_kdc->answer(request) : std::string();
+    ++(reply.empty() ? m_refused : m_answered);
+    return reply;
+}
+
 std::string kdc_service::describe(uint16_t port, std::string_view runtime_name) const
 {
     std::string out = "realm\t" + m_realm + "\nport\t" + std::to_string(port) + " (udp, tcp)\nkeytab\t" +
