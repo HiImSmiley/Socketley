@@ -3163,27 +3163,49 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
         else if (res.resource_type == 4)
         {
             // The broker's settings are the runtime's flags, read only here and changed with socketley edit.
-            const std::pair<const char*, std::string> broker[] = {
-                {"log.retention.ms", std::to_string(m_defaults.retention_ms)},
-                {"num.partitions", std::to_string(m_defaults.partitions)},
-                {"auto.create.topics.enable", m_owner.get_auto_create() ? "true" : "false"},
-                {"default.replication.factor", std::to_string(m_owner.get_replicas())},
-                {"min.insync.replicas", "1"},
-                {"log.segment.bytes", std::to_string(m_defaults.segment_bytes)},
-                {"message.max.bytes", "1048588"},
-                {"socket.request.max.bytes", std::to_string(m_owner.get_max_packet())},
-                {"log.dirs", m_data_dir},
+            // Kafka's ConfigType: 1 BOOLEAN, 2 STRING, 3 INT, 5 LONG, 7 LIST.
+            const bool always = m_defaults.sync == seglog::sync_policy::always;
+            const struct
+            {
+                const char* name;
+                std::string value;
+                int8_t type;
+            } broker[] = {
+                {"log.retention.ms", std::to_string(m_defaults.retention_ms), 5},
+                {"log.retention.bytes", "-1", 5},
+                {"num.partitions", std::to_string(m_defaults.partitions), 3},
+                {"auto.create.topics.enable", m_owner.get_auto_create() ? "true" : "false", 1},
+                {"default.replication.factor", std::to_string(m_owner.get_replicas()), 3},
+                {"min.insync.replicas", "1", 3},
+                {"log.segment.bytes", std::to_string(m_defaults.segment_bytes), 3},
+                {"message.max.bytes", "1048588", 3},
+                {"socket.request.max.bytes", std::to_string(m_owner.get_max_packet()), 3},
+                {"log.dirs", m_data_dir, 2},
+                // --fsync: always is a flush after every message; interval every --fsync-interval.
+                {"log.flush.interval.messages", always ? "1" : "9223372036854775807", 5},
+                {"log.flush.interval.ms",
+                 m_defaults.sync == seglog::sync_policy::interval ? std::to_string(m_defaults.flush_ms)
+                                                                  : std::string("9223372036854775807"),
+                 5},
+                {"group.initial.rebalance.delay.ms", std::to_string(m_groups.initial_delay_ms), 3},
+                {"group.max.size", std::to_string(max_group_members), 3},
+                {"offsets.retention.minutes", std::to_string(offsets_retention_ms / 60000), 3},
+                {"producer.id.expiration.ms", std::to_string(producer_id_expiration_ms), 3},
+                {"max.incremental.fetch.session.cache.slots", std::to_string(max_fetch_sessions), 3},
+                {"max.connection.creation.rate", std::to_string(max_connections_per_second), 3},
+                {"log.cleaner.enable", "true", 1},
+                {"delete.topic.enable", "true", 1},
             };
-            for (const auto& [name, value] : broker)
+            for (const auto& [name, value, type] : broker)
             {
                 if (!wanted(name))
                     continue;
                 auto& cr = rr.configs.emplace_back();
                 cr.name = name;
                 cr.value = keep.emplace_back(value);
+                cr.config_type = type;
                 cr.read_only = true;
                 cr.config_source = 4;
-                cr.config_type = 2;
                 cr.documentation_null = true;
             }
         }
