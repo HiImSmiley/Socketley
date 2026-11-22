@@ -17,6 +17,7 @@
 #   * a key removed, renamed or put after the index was filled answered as it was: a folder whose only key went
 #     still found, the old name of a renamed key still found or its new one not, a new key not found
 #   * a library made after the start, with keys or without, left unready or listed for ever
+#   * a burst of puts written a batch each, a segment and its merges per put (search_batches)
 #   * an index kept on disk trusted as it was: a key removed and one put while the indexes were off, then a start with
 #     them on, must leave the removed name out of the index (search_indexed) and find the new one
 set -uo pipefail
@@ -114,6 +115,7 @@ KEYS = {
 }
 QUERIES = ["photo", "IMG", "img", "jpg", "rep", "report", "er 2", "Summer", "00", "01", "ab", "zqzq", "item", "item-25",
            "track", "Artist", "deep", "c/d", "Name", ".txt", "x", "case", "CASE", "empty", "a", "ReadMe", "b/c"]
+BURST = 150
 ACL = ["akte/geheim.txt", "akte/offen.txt", "akte/Geheim-Ordner/x.txt"]
 BOBQ = [".txt", "geheim", "offen", "akte", "rep"]
 
@@ -172,7 +174,7 @@ if phase == "c":
     a = battery()
     for t in ("readme", "while-off"):
         a["ann " + t] = search(ANN, t)
-    json.dump({"answers": a, "objects": json.load(open(out))["objects"] + 1}, open(out + ".c", "w"))
+    json.dump({"answers": a, "objects": json.load(open(out))["objects"] + 1 + BURST}, open(out + ".c", "w"))
     print("ok with the indexes off, a key removed and one put (%s %s)" % (s1, s2) if (s1, s2) == ("204", "200")
           else "bad changes while off: delete %s, put %s" % (s1, s2))
     sys.exit(0)
@@ -251,6 +253,20 @@ print("ok and come from the indexes, which hold the names as they are now (%d na
       stat_over("search_answered", answered) > answered
       else "bad after changes from the index: %s, %d names, %d unready, answered %d then %d"
       % (got, stat("search_indexed"), stat("search_unready"), answered, stat("search_answered")))
+
+# A burst of puts, each a request of its own, is written in a few batches, not one a put: a batch a put is a segment
+# and its merges a put, which under a busy disk held stops and starts of the runtime back.
+before = stat("search_batches")
+bad = sum(s3(ANN, "PUT", "/gamma/" + q("burst/file-%03d.txt" % i), b"x") != "200" for i in range(BURST))
+for _ in range(100):
+    if stat("search_indexed") == saved["objects"] + 1 + BURST:
+        break
+    time.sleep(0.1)
+time.sleep(2)
+made = stat("search_batches") - before
+print("ok %d puts were written to the indexes in %d batches" % (BURST, made)
+      if bad == 0 and stat("search_indexed") == saved["objects"] + 1 + BURST and 0 < made <= BURST // 5 else
+      "bad burst: %d puts refused, %d names, %d batches for %d puts" % (bad, stat("search_indexed"), made, BURST))
 PY
 
 tally < <(python3 "$T/t.py" a "$P" "$BIN" "$T/a.json" 2>&1)

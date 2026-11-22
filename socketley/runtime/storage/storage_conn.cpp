@@ -723,6 +723,8 @@ void storage_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    // The name indexes begin nothing more, so what their thread has under way ends while the store drains.
+    m_names.quiesce();
     stop_rpc();
     m_git.stop();
     // Access log lines not yet delivered are dropped with the deliveries in flight.

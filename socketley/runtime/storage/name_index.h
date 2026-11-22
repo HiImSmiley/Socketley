@@ -5,6 +5,7 @@
 // next batch, built on a thread of its own, and after a start every bucket's index is brought up to the keys the
 // shard holds, a page a turn, which fills in a store made before the index.  A bucket's index answers only once
 // that walk is done; until then its searches list the bucket as before.
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -45,6 +46,8 @@ public:
     bool enabled() const { return m_on; }
     // Opens every bucket's index and brings it up to this shard's keys, after the store is open.
     void start();
+    // Begins nothing more, and has the work under way give up where it can; the first step of a runtime's stop.
+    void quiesce();
     // The thread ends; what it was building is let go, to be built again after the next start.
     void stop(event_loop& loop);
     // A key whose latest version this shard put in place or took away.
@@ -65,6 +68,8 @@ public:
     // The buckets a search this shard took was answered for from the indexes.
     void note_answered() { ++m_answered; }
     uint64_t answered() const { return m_answered; }
+    // The batches written to the indexes.
+    uint64_t batches() const { return m_batches; }
 
 private:
     struct bucket_ix
@@ -82,6 +87,7 @@ private:
         // The names the index held when it was opened that neither the walk nor a change has met yet, by id.
         std::unordered_map<uint64_t, uint64_t> unseen;
         std::unordered_set<std::string> dirty;
+        int64_t first_dirty_ms{0};
         std::vector<search::write_op> batch;
     };
 
@@ -96,16 +102,20 @@ private:
     bool live(const std::string& name, uint64_t gen) const;
 
     object_store& m_store;
+    file_io&      m_io;
     hash_pool     m_pool{2};
+    bool          m_timer{false};
     bool          m_on{false};
     bool          m_started{false};
     bool          m_scheduled{false};
     uint64_t      m_gen{0};
     uint64_t      m_answered{0};
+    uint64_t      m_batches{0};
     std::unordered_map<std::string, bucket_ix> m_buckets;
     // The buckets with something to do: an index to open, keys to walk or changes to write.
     std::unordered_set<std::string> m_work;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    std::shared_ptr<std::atomic<bool>> m_stopping{std::make_shared<std::atomic<bool>>(false)};
 };
 
 }   // namespace socketley::storage

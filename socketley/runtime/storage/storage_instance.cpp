@@ -734,7 +734,8 @@ std::string storage_instance::stats_lines() const
         << "replication_bytes:" << m_run->replication().counters().bytes << "\n"
         << "search_indexed:" << m_run->names().indexed() << "\n"
         << "search_unready:" << m_run->names().unready() << "\n"
-        << "search_answered:" << m_run->names().answered() << "\n";
+        << "search_answered:" << m_run->names().answered() << "\n"
+        << "search_batches:" << m_run->names().batches() << "\n";
     // One line per code answered, so a client's mistakes and the runtime's own
     // are told apart without reading a log.
     for (const auto& [code, n] : c.errors)

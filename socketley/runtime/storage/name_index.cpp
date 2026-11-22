@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -26,8 +27,19 @@ namespace
 constexpr uint32_t write_lane = 0;
 constexpr uint32_t query_lane = 1;
 // Keys the walk after a start reads a turn, and the names a batch holds before it is written.
-constexpr size_t walk_page = 2000;
+constexpr size_t walk_page = 1000;
 constexpr size_t batch_docs = 5000;
+// A batch's segment is written without a sync: every start brings the index up to the keys again, so what a crash
+// takes is written again then, and neither a stop nor a request waits on the disk for it.
+constexpr bool sync_writes = false;
+// Changes are gathered this long before they are written, so a burst of them is one segment and not one a turn.
+constexpr int64_t gather_ms = 1000;
+
+int64_t steady_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 uint64_t name_hash(std::string_view key)
 {
@@ -157,7 +169,7 @@ bool name_holds(std::string_view name, std::string_view folded)
     return false;
 }
 
-name_index::name_index(object_store& store, file_io& io) : m_store(store)
+name_index::name_index(object_store& store, file_io& io) : m_store(store), m_io(io)
 {
     m_pool.name("skl-names");
     m_on = settings::number<int>("SOCKETLEY_STORAGE_SEARCH_INDEX").value_or(1) != 0 && m_pool.enabled() &&
@@ -169,11 +181,18 @@ name_index::~name_index()
     *m_alive = false;
 }
 
-void name_index::stop(event_loop& loop)
+void name_index::quiesce()
 {
-    *m_alive = false;
+    // Nothing new is begun, and a read of a whole index or a search under way gives up at its next name.
+    m_stopping->store(true, std::memory_order_relaxed);
     m_on = false;
     m_started = false;
+}
+
+void name_index::stop(event_loop& loop)
+{
+    quiesce();
+    *m_alive = false;
     m_pool.retire(loop);
     m_buckets.clear();
 }
@@ -239,6 +258,8 @@ void name_index::changed(const std::string& bucket, const std::string& key)
     bucket_ix& b = state(bucket);
     if (b.broken)
         return;
+    if (b.dirty.empty())
+        b.first_dirty_ms = steady_ms();
     b.dirty.insert(key);
     m_work.insert(bucket);
     schedule();
@@ -282,6 +303,8 @@ void name_index::pump()
     if (!m_started)
         return;
     bool again = false;
+    int64_t wait = -1;
+    const int64_t now = steady_ms();
     const std::vector<std::string> work(m_work.begin(), m_work.end());
     for (const std::string& name : work)
     {
@@ -302,6 +325,13 @@ void name_index::pump()
         }
         if (b.walking)
             walk(name, b);
+        // A change waits for those after it, up to a batch or a second, unless the walk writes it anyway.
+        const int64_t left = b.first_dirty_ms + gather_ms - now;
+        if (!b.walking && !b.dirty.empty() && b.dirty.size() < batch_docs && left > 0)
+        {
+            wait = wait < 0 ? left : std::min(wait, left);
+            continue;
+        }
         for (const std::string& key : b.dirty)
         {
             b.unseen.erase(name_hash(key));
@@ -319,6 +349,13 @@ void name_index::pump()
     }
     if (again)
         schedule();
+    else if (wait >= 0 && !m_timer)
+        m_timer = m_io.after(std::chrono::milliseconds(wait), [this, alive = m_alive](int64_t) {
+            if (!*alive)
+                return;
+            m_timer = false;
+            schedule();
+        });
 }
 
 void name_index::open(const std::string& name, bucket_ix& b)
@@ -333,9 +370,10 @@ void name_index::open(const std::string& name, bucket_ix& b)
     auto r = std::make_shared<result>();
     m_pool.submit(
         write_lane,
-        [r, dir = dir_of(name)] {
+        [r, dir = dir_of(name), stopping = m_stopping] {
             search::index::options o;
             o.dir = dir;
+            o.sync = sync_writes;
             std::error_code ec;
             // Each folder on the way the runtime's alone, as every other under its --dir is.
             for (size_t at = dir.find("/.search/"); at != std::string::npos; at = dir.find('/', at + 1))
@@ -358,6 +396,8 @@ void name_index::open(const std::string& name, bucket_ix& b)
             for (size_t i = 0; i < v->segs.size(); ++i)
                 for (size_t l = 0; l < v->segs[i]->size(); ++l)
                 {
+                    if (stopping->load(std::memory_order_relaxed))
+                        return;
                     if (v->deleted[i]->contains(v->segs[i]->ordinals[l]))
                         continue;
                     std::string key, type;
@@ -449,16 +489,30 @@ void name_index::commit(const std::string& name, bucket_ix& b)
         search::built_batch built;
         std::optional<search::built_batch> merged;
         std::unique_ptr<search::index> ix;
+        std::vector<search::write_op> ops;
         bool ready{false};
     };
     auto j = std::make_shared<job>();
-    j->staged = b.ix->stage(b.batch, std::string("id"), kept_settings());
+    // At most a batch at once, so the thread holds the index for a bounded while; the rest goes in the next.
+    if (b.batch.size() > batch_docs)
+    {
+        j->ops.assign(std::make_move_iterator(b.batch.begin()),
+                      std::make_move_iterator(b.batch.begin() + static_cast<ptrdiff_t>(batch_docs)));
+        b.batch.erase(b.batch.begin(), b.batch.begin() + static_cast<ptrdiff_t>(batch_docs));
+    }
+    else
+        j->ops = std::move(b.batch);
     b.batch.clear();
-    j->ready = b.walked;
+    j->ready = b.walked && b.batch.empty();
     j->ix = std::move(b.ix);
     b.busy = true;
+    // Staged on the thread too, which has the index to itself meanwhile, so the loop only gathers the changes.
     m_pool.submit(
-        write_lane, [j] { j->built = j->ix->build(j->staged); },
+        write_lane,
+        [j] {
+            j->staged = j->ix->stage(j->ops, std::string("id"), kept_settings());
+            j->built = j->ix->build(j->staged);
+        },
         [this, j, name, gen = b.gen, alive = m_alive] {
             if (!*alive || !live(name, gen))
                 return;
@@ -476,6 +530,7 @@ void name_index::commit(const std::string& name, bucket_ix& b)
                 return;
             }
             b.ix->publish(j->staged, j->built);
+            ++m_batches;
             b.now = b.ix->current();
             b.ready = b.ready || j->ready;
             // Segments merged as they pile up, the index lent to the thread meanwhile.
@@ -580,7 +635,7 @@ void name_index::answer(std::string_view request, std::function<void(std::string
     }
     m_pool.submit(
         query_lane,
-        [w, q, limit] {
+        [w, q, limit, stopping = m_stopping] {
             // The buckets in order share the limit, as the merge counts them, and one past it says only that there is more.
             size_t left = limit;
             for (one& o : *w)
@@ -596,6 +651,8 @@ void name_index::answer(std::string_view request, std::function<void(std::string
                 const search::bitmap cand = q.size() >= 3 ? o.v->with_grams(q) : o.v->live;
                 std::string key;
                 cand.each([&](search::ordinal ord) {
+                    if (stopping->load(std::memory_order_relaxed))
+                        return false;
                     if (!read_doc(o.v->doc(ord), key))
                         return true;
                     const auto keep = [&](std::string s) {

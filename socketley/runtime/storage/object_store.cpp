@@ -1271,10 +1271,11 @@ void object_store::apply_delete(bucket& b, const std::string& key)
     b.bytes -= it->second.size;
     m_totals.bytes -= it->second.size;
     --m_totals.objects;
-    b.objects.erase(it);
-    ++m_totals.deletes;
+    // Told before the erase, since `key` may be the map's own.
     if (m_key_listener)
         m_key_listener(b.name, key);
+    b.objects.erase(it);
+    ++m_totals.deletes;
 }
 
 const object_meta* object_store::latest_here(std::string_view name, std::string_view key) const
