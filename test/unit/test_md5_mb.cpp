@@ -8,6 +8,7 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -66,9 +67,11 @@ TEST_CASE("one to eight messages side by side each give OpenSSL's MD5")
         for (size_t len : {size_t{0}, size_t{55}, size_t{56}, size_t{63}, size_t{64}, size_t{65}, size_t{4096 + 7},
                            size_t{1} << 20})
         {
-            std::vector<std::string> m(lanes);
-            std::vector<md5_state> st(lanes);
-            std::vector<const uint8_t*> p(lanes);
+            // Storage for all eight lanes whatever `lanes` is, the first `lanes` of it used: sized by the run-time
+            // count, GCC 13's LTO on arm64 could not bound it and warned of a write past a vector's strings.
+            std::array<std::string, md5_lanes> m;
+            std::array<md5_state, md5_lanes> st{};
+            std::array<const uint8_t*, md5_lanes> p{};
             for (size_t l = 0; l < lanes; ++l)
             {
                 m[l] = random_bytes(g, len);
@@ -79,7 +82,7 @@ TEST_CASE("one to eight messages side by side each give OpenSSL's MD5")
             for (size_t done = 0; done < whole;)
             {
                 const size_t take = std::min<size_t>(whole - done, 1 + (g() % 300));
-                std::vector<const uint8_t*> at(lanes);
+                std::array<const uint8_t*, md5_lanes> at{};
                 for (size_t l = 0; l < lanes; ++l)
                     at[l] = p[l] + done * md5_block;
                 md5_blocks_mb(st.data(), at.data(), lanes, take);
