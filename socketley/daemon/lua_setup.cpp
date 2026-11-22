@@ -162,6 +162,7 @@ constexpr config_key config_keys[] = {
     { "trust_anchor",       "--trust-anchor",       key_kind::text    },
     { "local_root",         "--local-root",         key_kind::boolean },
     { "dot_probe",          "--dot-probe",          key_kind::boolean },
+    { "health",             "--health",             key_kind::boolean },
     { "mdns",               "--mdns",               key_kind::boolean },
     { "dnstap",             "--dnstap",             key_kind::text    },
     { "dns64",              "--dns64",              key_kind::text    },

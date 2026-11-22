@@ -63,7 +63,7 @@ PY
 }
 
 printf '||ads.example.lab^\n' > "$T/ads.txt"
-"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --blocklist "$T/ads.txt" --shards 1 -s >/dev/null 2>&1
+"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --blocklist "$T/ads.txt" --health --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound"; exit 2; }
 out=""
 for _ in $(seq 1 30); do out=$(listen 1); case "$out" in *dns/rs/health*) break ;; esac; sleep 0.5; done

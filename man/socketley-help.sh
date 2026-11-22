@@ -1826,6 +1826,7 @@ flags_options() {
     echo "│ --trust-anchor <file>  │ DS/DNSKEY anchors of its own        │"
     echo "│ --local-root           │ The root zone of its own (RFC 8806) │"
     echo "│ --dot-probe            │ TLS to authorities on 853 (RFC 9539)│"
+    echo "│ --health               │ Up/down file for BIRD/FRR (anycast) │"
     echo "│ --dns64 [prefix]       │ AAAA made of A (64:ff9b::/96)       │"
     echo "│ --mdns                 │ .local from the link, DNS-SD        │"
     echo "│ --dnstap <file|unix:s> │ Questions and answers as dnstap     │"

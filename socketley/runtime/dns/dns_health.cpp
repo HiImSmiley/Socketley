@@ -26,7 +26,7 @@ namespace socketley::dns
 
 void resolve_role::follow_health()
 {
-    if (!m_lists_leader || m_stopped || !m_resolver || m_health_asked)
+    if (!m_lists_leader || m_stopped || !m_resolver || m_health_asked || !m_owner.get_health())
         return;
     const int64_t now = now_ms();
     if (now < m_health_next_ms)

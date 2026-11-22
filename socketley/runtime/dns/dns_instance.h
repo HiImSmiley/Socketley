@@ -210,6 +210,9 @@ public:
     // Authoritative servers probed on port 853 and asked over TLS where that answers (--dot-probe, RFC 9539).
     void set_dot_probe(bool on) { m_dot_probe = on; }
     bool get_dot_probe() const { return m_dot_probe; }
+    // Its health for anycast checked and written (--health): a question to the root every ten seconds.
+    void set_health(bool on) { m_health = on; }
+    bool get_health() const { return m_health; }
     void set_dot_port(uint16_t port) { m_dot_port = port; }
     uint16_t get_dot_port() const { return m_dot_port; }
     // DNS over QUIC (RFC 9250) on this UDP port, under --tls's certificate as --dot; 0 for none.
@@ -285,6 +288,7 @@ private:
     std::string m_trust_anchor;
     bool m_local_root{false};
     bool m_dot_probe{false};
+    bool m_health{false};
     bool m_mdns{false};
     std::string m_dnstap;
     std::string m_dns64;

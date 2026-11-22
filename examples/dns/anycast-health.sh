@@ -6,8 +6,8 @@
 # Two or more nodes run the same resolver on the same anycast address; BIRD or
 # FRR announces that address by BGP. A node whose resolver cannot answer must
 # withdraw it, so its clients go to a node that can. socketley does not speak
-# BGP: each resolver writes its health to a file (state-dir/dns/<name>.resolver/
-# health, "up" or "down" on the first line) and as the series
+# BGP: each resolver made with --health writes its health to a file
+# (state-dir/dns/<name>.resolver/health, "up" or "down" on the first line) and as the series
 # socketley_dns_healthy, and this loop turns the file into BIRD's or FRR's
 # announcement.
 #

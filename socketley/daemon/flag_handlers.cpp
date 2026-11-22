@@ -1897,6 +1897,10 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
         case fnv1a("--dot-probe"):
             dns->set_dot_probe(true);
             return 0;
+        // Health for anycast: a question to the root every ten seconds, its verdict in a file and a series.
+        case fnv1a("--health"):
+            dns->set_health(true);
+            return 0;
         // Trust anchors of its own: DS or DNSKEY lines.
         case fnv1a("--trust-anchor"):
         {

@@ -377,7 +377,7 @@ private:
     std::string m_synced_from;      // the policy path and list flags m_synced was made for
     void follow_cluster();
     // ─── Health for anycast (dns_health.cpp) ───
-    // Shard 0 asks the root's SOA through the resolver every health_every_ms (the cache is not asked); two answers in
+    // With --health, shard 0 asks the root's SOA through the resolver every health_every_ms (the cache is not asked); two answers in
     // a row make the node up, three failures down. The state goes to <resolver>/health (a script that has BIRD or FRR
     // announce the anycast address reads it) and to the `healthy` series; a stop makes it down first.
     static constexpr int64_t health_every_ms = 10000;

@@ -51,7 +51,7 @@ printf 'config = {\n    metrics_port = %s\n}\n' "$PM" > "$HOME/.config/socketley
 lab_env
 daemon_start "$BIN"
 lab_up "$T" || { echo "  FATAL: the lab did not come up"; exit 2; }
-"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local -s >/dev/null 2>&1
+"$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --health -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound"; exit 2; }
 
 health=""

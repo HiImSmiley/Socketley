@@ -412,9 +412,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 - An authoritative zone answers an HTTPS record (`alpn="h3,h2"` with address hints) for each runtime name it publishes.
 - `--dot-probe`: authoritative servers probed on port 853 and asked over TLS where that answers (RFC 9539), the
   state kept per server and a failure damped for a day.
-- A resolver writes its health for anycast to `<state>/dns/<name>.resolver/health` and `socketley_dns_healthy` (its
-  own question to the root every ten seconds, with hysteresis; down when it stops); `examples/dns/anycast-health.sh`
-  has BIRD or FRR announce the address by it.
+- `--health`: a resolver writes its health for anycast to `<state>/dns/<name>.resolver/health` and
+  `socketley_dns_healthy` (its own question to the root every ten seconds, with hysteresis; down when it stops);
+  `examples/dns/anycast-health.sh` has BIRD or FRR announce the address by it.
 - `shared/net/quic_streams`: raw QUIC streams for an application (bytes, acknowledgments, flow control and
   backpressure per stream); SMB over QUIC runs on it.
 

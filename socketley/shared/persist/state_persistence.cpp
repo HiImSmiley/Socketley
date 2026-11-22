@@ -944,6 +944,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.dns_trust_anchor = d->get_trust_anchor();
             cfg.dns_local_root = d->get_local_root();
             cfg.dns_dot_probe = d->get_dot_probe();
+            cfg.dns_health = d->get_health();
             cfg.dns_mdns = d->get_mdns();
             cfg.dns_dnstap = d->get_dnstap();
             cfg.dns_dns64 = d->get_dns64();
@@ -1587,6 +1588,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("local_root", true);
             if (cfg.dns_dot_probe)
                 append_bool_field("dot_probe", true);
+            if (cfg.dns_health)
+                append_bool_field("health", true);
             if (cfg.dns_mdns)
                 append_bool_field("mdns", true);
             if (!cfg.dns_dnstap.empty())
@@ -2144,6 +2147,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.dns_trust_anchor = json_get_string(d, "trust_anchor");
             cfg.dns_local_root = json_get_bool(d, "local_root");
             cfg.dns_dot_probe = json_get_bool(d, "dot_probe");
+            cfg.dns_health = json_get_bool(d, "health");
             cfg.dns_mdns = json_get_bool(d, "mdns");
             cfg.dns_dnstap = json_get_string(d, "dnstap");
             cfg.dns_dns64 = json_get_string(d, "dns64");

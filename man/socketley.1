@@ -16593,8 +16593,8 @@ Counted as
 and
 .BR local_root_serial .
 .TP
-.B Health for anycast
-Shard 0 of every resolver asks the root's SOA through its own resolver every
+.B \-\-health
+Health for anycast: shard 0 asks the root's SOA through its own resolver every
 ten seconds (its cache not asked) and writes what it found to
 .IR state\-dir /dns/ name .resolver/health ,
 replaced whole:
@@ -30122,7 +30122,7 @@ by
 and
 .B socketley_dns_healthy
 (1 while the resolver's own question to the root answers; see
-.BR "Health for anycast" )
+.BR \-\-health )
 with
 .B socketley_dns_health_checks_total
 and
