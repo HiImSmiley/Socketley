@@ -67,8 +67,10 @@ printf '||ads.example.lab^\n' > "$T/ads.txt"
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound"; exit 2; }
 out=""
 for _ in $(seq 1 30); do out=$(listen 1); case "$out" in *dns/rs/health*) break ;; esac; sleep 0.5; done
-has "lists: retained, with the rules" "$out" 'socketley/dns/rs/lists 1 {"rules":1,"lists":[{"source":"'"$T"'/ads.txt","rules":1}'
-has "health: healthy once its question to the root answers" "$out" 'socketley/dns/rs/health 1 {"healthy":true'
+# Live, a message comes with retain 0; the broker's kept copy with 1, to a subscriber that comes later.
+has "lists: with the rules" "$out" '{"rules":1,"lists":[{"source":"'"$T"'/ads.txt","rules":1}'
+has "kept by the broker for a later subscriber" "$(listen 1)" 'socketley/dns/rs/lists 1 {"rules":1'
+has "health: healthy once its question to the root answers" "$out" '{"healthy":true'
 
 printf '||ads.example.lab^\n||tracker.example.lab^\n' > "$T/ads.txt"
 for _ in $(seq 1 30); do out=$(listen 1); case "$out" in *'"rules":2'*) break ;; esac; sleep 0.5; done

@@ -67,6 +67,8 @@ FAKE=$!
 "$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --forward slow.lab=127.0.0.50:5353 --lua "$T/rs.lua" \
     --shards 2 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
+# socketley.dns.resolve asks the system's resolver, here this one.
+lab_resolv_conf || { echo "  SKIP: /etc/resolv.conf could not be bound in the namespace"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 sleep 1
 
 # ── wait ────────────────────────────────────────────────────────────────────
@@ -115,7 +117,7 @@ has "the stats verb answers with the resolver's figures" "$("$BIN" rs stats 2>/d
 dig +tries=1 +time=3 @127.0.0.1 mail.example.lab A +short >/dev/null 2>&1
 dig +tries=1 +time=3 @127.0.0.1 nope.example.lab A +short >/dev/null 2>&1
 c=$("$BIN" rs cache mail.example.lab 2>&1)
-has "cache: the name's A, its rcode and answers" "$c" "mail.example.lab. A NOERROR 1 answer(s)"
+has "cache: the name's A, its rcode and answers" "$c" "mail.example.lab.	A	NOERROR	1 answer(s)"
 has "with its time left" "$c" "s left"
 has "cache: an NXDOMAIN" "$("$BIN" rs cache nope.example.lab 2>&1)" "NXDOMAIN"
 "$BIN" rs flush >/dev/null 2>&1

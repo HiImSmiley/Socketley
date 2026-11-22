@@ -110,7 +110,9 @@ for _ in range(6):
 PY
 out=$(log_of rs 10)
 expect "the log is kept in a directory of its own" "$([ -n "$D" ] && echo yes)" yes
-has "in a segment of its own" "$(ls "$D" 2>/dev/null)" "seg-00000000.log"
+# A segment is named by its first offset, twenty digits.
+seg=$(ls "$D" 2>/dev/null | grep -E '^[0-9]{20}\.log$' | head -1)
+expect "in a segment of its own, named by its first offset" "$seg" "00000000000000000000.log"
 lacks "every record whole, its checksum holding" "$out" TORN
 has "a question resolved: a line naming client, proto, name, type, rcode and how" "$out" \
     "client=127.0.0.1 proto=udp q=www.example.lab. t=1 rc=NOERROR st=miss"
@@ -120,14 +122,14 @@ has "over TCP: tcp" "$out" "proto=tcp q=mail.example.lab."
 expect "a client past its allowance: three answered" "$(printf '%s\n' "$out" | grep -c 'client=127.0.0.7 .*st=hit')" 3
 expect "and the rest written as dropped" "$(printf '%s\n' "$out" | grep -c 'client=127.0.0.7 .*st=dropped')" 3
 expect "the directory is this user's alone" "$(stat -c %a "$D")" 700
-expect "and the segment" "$(stat -c %a "$D/seg-00000000.log")" 600
+expect "and the segment" "$(stat -c %a "$D/$seg")" 600
 has "the log verb reads the same lines" "$("$BIN" rs log 2>/dev/null)" "q=ads.example.lab."
 
 # ── a file cut short ────────────────────────────────────────────────────────
 before=$(lines "$D" | grep -vc TORN)
 "$BIN" stop rs >/dev/null 2>&1
 # Half of a batch of 1000 bytes, longer than the lines written after it, so only a cut makes the segment whole again.
-seg=$(ls "$D"/seg-*.log | tail -1)
+seg=$(ls "$D"/*.log | tail -1)
 { printf '\x00\x00\x00\x00\x00\x00\x00\x63\x00\x00\x03\xe8'; head -c 600 /dev/zero | tr '\0' x; } >> "$seg"
 expect "a torn tail reads as torn" "$(lines "$D" | tail -1)" TORN
 "$BIN" edit rs --logs-keep 2d >/dev/null 2>&1

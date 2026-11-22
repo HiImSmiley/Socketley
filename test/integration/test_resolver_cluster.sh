@@ -54,11 +54,14 @@ done
 # Both files a minute old, so the first change of either is the newer.
 touch -d '1 minute ago' "$T/etc/home.policy" "$T/etc/ads.txt" "$T/n2etc/home.policy" "$T/n2etc/ads.txt"
 
+# Each node names itself and the cluster in its config.lua, which is where a daemon takes them from as it starts.
+printf 'daemon = { name = "n1", cluster = "%s" }\n' "$C" > "$T/n1.lua"
+printf 'daemon = { name = "n2", cluster = "%s" }\n' "$C" > "$T/n2.lua"
 lab_env
-daemon_start "$BIN" --name n1 --cluster "$C"
+SOCKETLEY_CONFIG="$T/n1.lua" daemon_start "$BIN"
 lab_up "$T" || { echo "  FATAL: the lab did not come up"; exit 2; }
 # n2: the same paths, its own files behind them.
-unshare -m bash -c "mount --bind '$T/n2etc' '$T/etc' && HOME='$T/h2' SOCKETLEY_SOCKET='$S2' exec '$BIN' daemon --name n2 --cluster '$C'" \
+unshare -m bash -c "mount --bind '$T/n2etc' '$T/etc' && HOME='$T/h2' SOCKETLEY_SOCKET='$S2' SOCKETLEY_CONFIG='$T/n2.lua' exec '$BIN' daemon" \
     > "$T/n2.log" 2>&1 &
 N2=$!
 for _ in $(seq 1 100); do [ -S "$S2" ] && break; sleep 0.1; done
