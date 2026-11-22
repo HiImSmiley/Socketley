@@ -366,10 +366,18 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
             if (kw == "client")
             {
                 const std::string_view who = next_word(words), g = next_word(words);
+                const long gi = group_index(g);
+                // A device of the LAN by its MAC (aa:bb:cc:dd:ee:ff), which a lease that changes its address keeps.
+                if (std::string mac; mac_of(who, mac))
+                {
+                    if (gi < 0)
+                        return fail("no group is called '" + std::string(g) + "'");
+                    next.m_mac_clients.emplace_back(std::move(mac), static_cast<size_t>(gi));
+                    continue;
+                }
                 ip_block b;
                 if (!ip_block::parse(who, b))
-                    return fail("'" + std::string(who) + "' is not an address or block");
-                const long gi = group_index(g);
+                    return fail("'" + std::string(who) + "' is not an address, a block or a MAC");
                 if (gi < 0)
                     return fail("no group is called '" + std::string(g) + "'");
                 next.m_clients.emplace_back(b, static_cast<size_t>(gi));
@@ -471,6 +479,33 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
     }
     *this = std::move(next);
     return true;
+}
+
+bool policy::mac_of(std::string_view text, std::string& out)
+{
+    // Six bytes in hex, colons or hyphens between them.
+    out.clear();
+    if (text.size() != 17)
+        return false;
+    const auto hexval = [](char c) -> int {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    };
+    for (size_t i = 0; i < 17; i += 3)
+    {
+        const int hi = hexval(text[i]), lo = hexval(text[i + 1]);
+        if (hi < 0 || lo < 0 || (i + 2 < 17 && text[i + 2] != ':' && text[i + 2] != '-'))
+            return false;
+        out.push_back(static_cast<char>(hi * 16 + lo));
+    }
+    return true;
+}
+
+size_t policy::group_of_mac(std::string_view mac, size_t otherwise) const
+{
+    for (const auto& [m, g] : m_mac_clients)
+        if (m == mac)
+            return g;
+    return otherwise;
 }
 
 size_t policy::group_of(const sockaddr_storage& client) const

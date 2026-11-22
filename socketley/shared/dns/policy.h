@@ -9,6 +9,8 @@
 //                                              answered with a private or loopback address is not given on;
 //                                              aaaa=off: AAAA questions answered empty (an IPv4-only network)
 //   client <address or block> <group>          the longest block that holds a client names its group
+//   client <aa:bb:cc:dd:ee:ff> <group>         a device of the LAN by its MAC (the kernel's neighbour table), which
+//                                              wins over any block
 //   record <name> <type> <value> [ttl=<seconds>] [clients=<group|local|lan|block>,...]
 //   hosts <file>                               every line of a hosts file, a record for each name
 //   allow <name> [group=<g>] [until=<unix s>]  the name and every name below it never blocked
@@ -114,6 +116,11 @@ public:
 
     // The group a client is in: the longest client block that holds it, else 0 ("default").
     size_t group_of(const sockaddr_storage& client) const;
+    // The group a MAC (6 bytes) is given, or `otherwise`; whether any line names a MAC.
+    size_t group_of_mac(std::string_view mac, size_t otherwise) const;
+    bool has_macs() const { return !m_mac_clients.empty(); }
+    // `text` as six bytes; false when it is no MAC.
+    static bool mac_of(std::string_view text, std::string& out);
     const policy_group& group(size_t i) const { return m_groups[i]; }
     size_t groups() const { return m_groups.size(); }
     size_t records() const { return m_records.size(); }
@@ -157,6 +164,7 @@ private:
 
     std::vector<policy_group> m_groups{policy_group{"default", log_level::full, {}, {}, false, false}};
     std::vector<std::pair<ip_block, size_t>> m_clients;
+    std::vector<std::pair<std::string, size_t>> m_mac_clients;
     std::vector<policy_record> m_records;
     std::vector<policy_rule> m_rules;
     std::vector<policy_rewrite> m_rewrites;

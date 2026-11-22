@@ -29,6 +29,7 @@
 #include "../../shared/dns/resolver.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/net/ip_block.h"
+#include "../../shared/net/nl_channel.h"
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/util/top_k.h"
@@ -327,6 +328,14 @@ private:
     // A question to a root server answered from the local zone: true when it was, the answer handed over next turn.
     bool root_answer(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp);
     void hand_root_answers();
+    // ─── Clients by MAC ───
+    // The kernel's neighbour tables (ARP, NDP), read every 10 s while the policy names a MAC, so a client line
+    // `client aa:bb:cc:dd:ee:ff kids` finds the device whatever address its lease gave it: address bytes -> MAC.
+    std::unique_ptr<socketley::netlink::nl_channel> m_neigh;
+    std::unordered_map<std::string, std::string> m_macs, m_macs_next;
+    int64_t m_neigh_next_ms{0};
+    bool m_neigh_busy{false};
+    void follow_neighbours();
     // ─── The cluster (dns_cluster.cpp) ───
     // The policy file and each list that is a file of this machine, kept alike across the cluster's nodes through
     // SOCKETLEY_DNS_CLUSTER/<name>/: the node that changes one writes it there with the time, the others take the

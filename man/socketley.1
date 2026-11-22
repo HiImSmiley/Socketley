@@ -17004,8 +17004,13 @@ with
 .BR rebinding=block :
 a router's own names, a VPN's, a company's.
 .TP
-.BI "client " "address\fR|\fPblock group"
-Clients in a group: the longest block that holds a client wins.
+.BI "client " "address\fR|\fPblock\fR|\fPmac group"
+Clients in a group: the longest block that holds a client wins. A MAC
+.RB ( aa:bb:cc:dd:ee:ff )
+names a device of the LAN whatever address its lease gives it: the resolver
+reads the kernel's neighbour tables (ARP and NDP) every 10 seconds while a line
+names one, and a MAC's group wins over any block; a device that names itself
+(DoT's SNI, DoH's path) keeps its own.
 .TP
 .BI "record " "name type value" " \fR[\fPttl=" seconds "\fR] [\fPclients=" list \fR]
 A name answered here: A, AAAA, CNAME, PTR or TXT (a quoted value may hold

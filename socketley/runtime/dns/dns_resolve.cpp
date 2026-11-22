@@ -13,6 +13,7 @@
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/peer_address.h"
+#include "../../shared/net/rtnl.h"
 #include "../../shared/util/thread_buffer.h"
 #include "../../shared/ipc/daemon_client.h"
 #include "../../shared/persist/read_file.h"
@@ -36,6 +37,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <linux/netlink.h>
 #include <netdb.h>
 #include <cerrno>
 #include <charconv>
@@ -732,6 +734,8 @@ void resolve_role::stop()
         });
     }
     m_stopped = true;
+    if (m_neigh)
+        m_neigh->close();
     if (m_up)
         m_up->stop();
     if (m_doq_up)
@@ -1336,6 +1340,7 @@ void resolve_role::tick()
             ++m_c.machine_zones_read;
         }
     follow_edit();
+    follow_neighbours();
     follow_mesh();
     follow_trust();
     follow_root();
@@ -1763,7 +1768,56 @@ void resolve_role::set_client(const sockaddr_storage& peer, std::string_view dev
 {
     m_device = device.empty() ? nullptr : m_policy.device(device);
     m_group = m_device ? m_device->group : m_policy.group_of(peer);
+    // A device known by its MAC is in that group wherever its address is, unless it named itself (DoT, DoH).
+    if (!m_device && !m_macs.empty() && m_policy.has_macs())
+    {
+        std::string key;
+        if (peer.ss_family == AF_INET)
+            key.assign(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr), 4);
+        else if (peer.ss_family == AF_INET6)
+        {
+            const auto* a6 = &reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr;
+            key = IN6_IS_ADDR_V4MAPPED(a6) ? std::string(reinterpret_cast<const char*>(a6) + 12, 4)
+                                           : std::string(reinterpret_cast<const char*>(a6), 16);
+        }
+        if (const auto it = m_macs.find(key); it != m_macs.end())
+            m_group = m_policy.group_of_mac(it->second, m_group);
+    }
     m_client = peer;
+}
+
+void resolve_role::follow_neighbours()
+{
+    if (!m_policy.has_macs() || m_neigh_busy || now_ms() < m_neigh_next_ms)
+        return;
+    if (!m_neigh)
+    {
+        m_neigh = std::make_unique<socketley::netlink::nl_channel>(m_loop, m_handler);
+        std::string why;
+        if (!m_neigh->open(NETLINK_ROUTE, why))
+        {
+            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the neighbour table cannot be read (" + why +
+                      "); clients are known by their addresses alone").c_str());
+            m_neigh.reset();
+            m_neigh_next_ms = now_ms() + 600 * 1000;
+            return;
+        }
+    }
+    m_neigh_busy = true;
+    m_macs_next.clear();
+    const auto take = [this](const socketley::netlink::header& h) {
+        rtnl::neigh_info n;
+        if (rtnl::parse_neighbour(h, n) && n.lladdr.size() == 6)
+            m_macs_next[std::string(reinterpret_cast<const char*>(n.addr.addr), n.addr.family == AF_INET ? 4 : 16)] =
+                n.lladdr;
+    };
+    m_neigh->ask(rtnl::dump_neighbours(AF_INET), take, [this, take](int, const std::string&) {
+        m_neigh->ask(rtnl::dump_neighbours(AF_INET6), take, [this](int, const std::string&) {
+            m_macs.swap(m_macs_next);
+            m_neigh_busy = false;
+            m_neigh_next_ms = now_ms() + 10 * 1000;
+        });
+    });
 }
 
 bool resolve_role::blocked(std::string_view name, char (&why)[160], uint16_t qtype) const
@@ -2975,6 +3029,8 @@ void resolve_role::finish_exchange(exchange& x, int res)
 bool resolve_role::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 {
     if (m_log && m_log->on_cqe(cqe, req->type))
+        return true;
+    if (m_neigh && m_neigh->on_cqe(req, cqe))
         return true;
     if (m_up && m_up->on_cqe(req, cqe))
         return true;

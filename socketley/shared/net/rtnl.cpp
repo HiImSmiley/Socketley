@@ -5,6 +5,7 @@
 #include <linux/fib_rules.h>
 #include <linux/if_addr.h>
 #include <linux/if_link.h>
+#include <linux/neighbour.h>
 #include <linux/rtnetlink.h>
 
 namespace socketley::rtnl
@@ -161,6 +162,39 @@ netlink::message dump_addresses(uint8_t family)
     i.ifa_family = family;
     m.fixed(i);
     return m;
+}
+
+netlink::message dump_neighbours(uint8_t family)
+{
+    netlink::message m(RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP);
+    ndmsg n{};
+    n.ndm_family = family;
+    m.fixed(n);
+    return m;
+}
+
+bool parse_neighbour(const netlink::header& h, neigh_info& out)
+{
+    if (h.type != RTM_NEWNEIGH || h.payload.size() < sizeof(ndmsg))
+        return false;
+    ndmsg n{};
+    std::memcpy(&n, h.payload.data(), sizeof n);
+    if (n.ndm_family != AF_INET && n.ndm_family != AF_INET6)
+        return false;
+    out = neigh_info{};
+    out.index = n.ndm_ifindex;
+    out.state = n.ndm_state;
+    netlink::attributes as(netlink::after_fixed(h.payload, sizeof n));
+    netlink::attribute a;
+    bool have = false;
+    while (as.next(a))
+    {
+        if (a.type == NDA_DST)
+            have = take_addr(a, n.ndm_family, out.addr, n.ndm_family == AF_INET ? 32 : 128) || have;
+        else if (a.type == NDA_LLADDR)
+            out.lladdr.assign(a.value);
+    }
+    return have && !as.bad();
 }
 
 bool parse_address(const netlink::header& h, address_info& out)

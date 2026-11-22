@@ -29,6 +29,15 @@ struct address_info
     uint8_t scope{0};
 };
 
+// A neighbour the kernel knows (ARP for IPv4, NDP for IPv6): its address and its link-layer address.
+struct neigh_info
+{
+    int index{0};
+    ip_block addr;
+    std::string lladdr;   // 6 bytes for Ethernet and Wi-Fi; empty while it is unresolved
+    uint16_t state{0};
+};
+
 // A WireGuard interface named `name` with `mtu`, refused with EEXIST when one of that name is there.
 netlink::message new_wireguard(std::string_view name, uint32_t mtu);
 netlink::message del_link(int index);
@@ -46,6 +55,10 @@ netlink::message del_address(int index, const ip_block& addr);
 // Every address of the machine, of one family or AF_UNSPEC for both.
 netlink::message dump_addresses(uint8_t family);
 bool parse_address(const netlink::header& h, address_info& out);
+
+// The neighbour tables, for a resolver that knows a client by its MAC.
+netlink::message dump_neighbours(uint8_t family);
+bool parse_neighbour(const netlink::header& h, neigh_info& out);
 
 // A route to `dst` over the link in `table`, from `src` when it has a family, replacing one that is there.
 netlink::message add_route(uint32_t table, const ip_block& dst, int index, const ip_block& src);
