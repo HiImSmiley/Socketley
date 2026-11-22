@@ -9439,6 +9439,22 @@ MULTI, EXEC, DISCARD, WATCH, UNWATCH
 EVAL, EVALSHA, SCRIPT LOAD, SCRIPT EXISTS, SCRIPT FLUSH
 .RE
 .PP
+.B Search over hashes (the Redis Query Engine)
+.RS 2
+FT.CREATE (ON HASH, PREFIX, SCHEMA of TEXT [WEIGHT] [SORTABLE], NUMERIC, TAG
+[SEPARATOR] [CASESENSITIVE] and VECTOR FLAT|HNSW of FLOAT32 with DIM and
+DISTANCE_METRIC), FT.SEARCH (words, prefix*, %fuzzy%, "phrase", @field:,
+@num:[lo hi], @tag:{a|b}, \-not, ~optional, |, and =>[KNN k @v $p AS name];
+NOCONTENT, WITHSCORES, FILTER, RETURN, SORTBY, LIMIT, PARAMS), FT.AGGREGATE
+(GROUPBY with REDUCE COUNT, SUM, AVG, MIN, MAX; SORTBY; LIMIT), FT.INFO,
+FT._LIST, FT.DROPINDEX [DD], FT.ALTER SCHEMA ADD, FT.SYNUPDATE, FT.SYNDUMP,
+FT.DICTADD, FT.DICTDEL, FT.DICTDUMP, FT.EXPLAIN. Each index is the search
+runtime's engine in memory, scored by BM25, taken up with each write of its
+hashes before it answers; its definition is kept beside the dump and the index
+made again from the hashes after a start. A cache of several shards refuses
+FT.* for now.
+.RE
+.PP
 .B Connection and server
 .RS 2
 PING, ECHO, AUTH, HELLO, SELECT, QUIT, RESET, CLIENT (GETNAME, SETNAME, ID,

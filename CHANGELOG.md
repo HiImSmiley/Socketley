@@ -290,6 +290,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 - **storage**: search hits say where they matched (marked in the page), and `?versions` searches older versions.
 - **mail**: JMAP `Email/queryChanges` (the user's last 16 queries); IMAP `THREADID` in FETCH and SEARCH (RFC 8474),
   the conversation JMAP's threadId names.
+- **cache `FT.*`**: the Redis Query Engine over hashes -- FT.CREATE, FT.SEARCH with words, ranges, tags and KNN,
+  FT.AGGREGATE, FT.INFO, synonyms and dictionaries -- on the search runtime's engine.
 - **Typesense API** on a search runtime (`--apis ...,typesense`): collections, import/export, search and
   multi_search with filter_by, facet_by, group_by, synonyms, overrides (curation), aliases and scoped keys.
 - **`GET /tasks/events`** on a search runtime: the tasks as they end, as Server-Sent Events with `Last-Event-ID`.
