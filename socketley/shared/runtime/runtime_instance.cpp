@@ -1453,7 +1453,7 @@ std::string runtime_instance::stats_ring() const
     }
     out += '\n';
     // The process's lookups answered from daemon.resolver's shared cache, once there are any.
-    if (const uint64_t n = g_resolver_cache_reads.load(std::memory_order_relaxed))
+    if (const uint64_t n = socketley::g_resolver_cache_reads.load(std::memory_order_relaxed))
         out += "resolver_cache_reads:" + std::to_string(n) + "\n";
     return out;
 }
