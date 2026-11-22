@@ -179,6 +179,9 @@ struct group
     std::string leader;
     int32_t generation{0};
     std::map<std::string, member_info> members;
+    // How many members name each protocol, kept as members come, change and go, so a join checks its own
+    // protocols against the group without visiting every member.
+    std::unordered_map<std::string, uint32_t> speakers;
     // Ids handed out with MEMBER_ID_REQUIRED, which a join may then come back with.
     std::map<std::string, int64_t> pending_ids;
     std::map<std::string, join_cb> waiting_join;

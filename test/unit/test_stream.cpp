@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unistd.h>
 
@@ -293,6 +294,102 @@ TEST_CASE("a join whose protocols no member shares is refused, and so is a sessi
     quick.session_timeout_ms = 100;
     g.join(0, quick, [&](const st::join_reply& x) { c = x; });
     CHECK(c.error == socketley::kafka::err::invalid_session_timeout);
+}
+
+namespace
+{
+// The group's protocol counts against a count made now from its members.
+bool counts_hold(const st::group& g)
+{
+    std::map<std::string, uint32_t> want;
+    for (const auto& [id, m] : g.members)
+    {
+        std::set<std::string> once;
+        for (const auto& p : m.protocols)
+            if (once.insert(p.name).second)
+                ++want[p.name];
+    }
+    return std::map<std::string, uint32_t>(g.speakers.begin(), g.speakers.end()) == want;
+}
+}   // namespace
+
+TEST_CASE("a join is checked against counts of the members' protocols, kept as members come, change and go")
+{
+    st::group_coordinator g;
+    g.initial_delay_ms = 0;
+    auto with = [](st::join_request r, std::vector<std::string> names) {
+        r.protocols.clear();
+        for (auto& n : names)
+            r.protocols.push_back({n, ""});
+        return r;
+    };
+    st::join_reply a, b, c, d;
+    g.join(0, with(member("g", ""), {"range", "sticky", "range"}), [&](const st::join_reply& x) { a = x; });
+    REQUIRE(a.error == 0);
+    g.join(1, with(member("g", ""), {"sticky"}), [&](const st::join_reply& x) { b = x; });
+    CHECK(b.error == 0);
+    const st::group& gr = *g.find("g");
+    CHECK(gr.speakers.at("range") == 1);
+    CHECK(gr.speakers.at("sticky") == 2);
+    CHECK(counts_hold(gr));
+    // The second member speaks no range, so a member that speaks only range is refused.
+    g.join(2, with(member("g", ""), {"range"}), [&](const st::join_reply& x) { c = x; });
+    CHECK(c.error == socketley::kafka::err::inconsistent_group_protocol);
+    CHECK(counts_hold(gr));
+
+    // The first member comes back speaking only sticky; its range is no longer counted.
+    g.join(3, with(member("g", a.member_id), {"sticky"}), [&](const st::join_reply& x) { a = x; });
+    REQUIRE(a.generation == 2);
+    REQUIRE(b.generation == 2);
+    for (const auto* r : {a.leader == a.member_id ? &b : &a, a.leader == a.member_id ? &a : &b})
+        g.sync(3, "g", 2, r->member_id, "consumer", "sticky", {}, [](const st::sync_reply&) {});
+    REQUIRE(g.find("g")->state == st::group_state::stable);
+    CHECK(gr.speakers.count("range") == 0);
+    CHECK(gr.speakers.at("sticky") == 2);
+    CHECK(counts_hold(gr));
+    // A member asking to change what it speaks is checked against the others, not against itself.
+    st::join_reply again;
+    g.join(4, with(member("g", b.member_id), {"range"}), [&](const st::join_reply& x) { again = x; });
+    CHECK(again.error == socketley::kafka::err::inconsistent_group_protocol);
+    CHECK(counts_hold(gr));
+
+    // A member that leaves is no longer counted, and the range-only member is let in alone with the first.
+    REQUIRE(g.leave(5, "g", {b.member_id}, {}).at(0) == 0);
+    CHECK(gr.speakers.at("sticky") == 1);
+    CHECK(counts_hold(gr));
+    g.join(6, with(member("g", a.member_id), {"sticky", "range"}), [&](const st::join_reply& x) { a = x; });
+    g.join(7, with(member("g", ""), {"range"}), [&](const st::join_reply& x) { d = x; });
+    CHECK(d.error != socketley::kafka::err::inconsistent_group_protocol);
+    CHECK(gr.speakers.at("range") == 2);
+    CHECK(counts_hold(gr));
+
+    // A static member's replacement takes its place and its count.
+    st::join_request s1 = with(member("g", ""), {"range"});
+    s1.instance_id = "i";
+    st::join_reply e, f;
+    g.join(8, s1, [&](const st::join_reply& x) { e = x; });
+    const size_t before = gr.members.size();
+    g.join(9, s1, [&](const st::join_reply& x) { f = x; });
+    CHECK(gr.members.size() == before);
+    CHECK(counts_hold(gr));
+
+    // Members gone at the rebalance deadline, or silent past their session, leave no count behind.
+    g.tick(1000000);
+    g.tick(2000000);
+    CHECK(gr.members.empty());
+    CHECK(gr.speakers.empty());
+}
+
+TEST_CASE("a thousand members join one group, each checked once against the counts")
+{
+    st::group_coordinator g;
+    g.initial_delay_ms = 0;
+    size_t refused = 0;
+    for (int i = 0; i < 1000; ++i)
+        g.join(i, member("g", ""), [&](const st::join_reply& x) { refused += x.error == socketley::kafka::err::inconsistent_group_protocol; });
+    CHECK(refused == 0);
+    CHECK(g.find("g")->members.size() == 1000);
+    CHECK(g.find("g")->speakers.at("range") == 1000);
 }
 
 // ─── KIP-848 groups ─────────────────────────────────────────────────────────

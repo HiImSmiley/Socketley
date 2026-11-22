@@ -10,6 +10,40 @@ namespace socketley::stream
 
 namespace err = socketley::kafka::err;
 
+namespace
+{
+
+bool names(const member_info& m, std::string_view name)
+{
+    return std::any_of(m.protocols.begin(), m.protocols.end(), [&](const protocol_md& q) { return q.name == name; });
+}
+
+// A member's protocols added to or taken from the group's counts, each name once however often it is listed.
+void count_protocols(group& g, const member_info& m, int by)
+{
+    for (size_t i = 0; i < m.protocols.size(); ++i)
+    {
+        const std::string& name = m.protocols[i].name;
+        if (std::any_of(m.protocols.begin(), m.protocols.begin() + i, [&](const protocol_md& q) { return q.name == name; }))
+            continue;
+        if (by > 0)
+            ++g.speakers[name];
+        else if (auto n = g.speakers.find(name); n != g.speakers.end() && --n->second == 0)
+            g.speakers.erase(n);
+    }
+}
+
+void drop_member(group& g, const std::string& id)
+{
+    if (auto it = g.members.find(id); it != g.members.end())
+    {
+        count_protocols(g, it->second, -1);
+        g.members.erase(it);
+    }
+}
+
+}  // namespace
+
 const char* group_state_name(group_state s)
 {
     switch (s)
@@ -96,22 +130,15 @@ void group_coordinator::join(int64_t now_ms, const join_request& r, join_cb cb)
             out.error = err::inconsistent_group_protocol;
             return cb(out);
         }
-        // Some protocol every member, this one included, can speak.
+        // Some protocol every member, this one included, can speak: counted as members came, not visited now.
+        const auto old = g.members.find(r.member_id);
+        const size_t others = g.members.size() - (old != g.members.end());
         bool shared = false;
         for (const auto& p : r.protocols)
         {
-            bool all = true;
-            for (const auto& [id, m] : g.members)
-            {
-                if (id == r.member_id)
-                    continue;
-                if (std::none_of(m.protocols.begin(), m.protocols.end(), [&](const protocol_md& q) { return q.name == p.name; }))
-                {
-                    all = false;
-                    break;
-                }
-            }
-            if (all)
+            const auto n = g.speakers.find(p.name);
+            const size_t speak = (n == g.speakers.end() ? 0 : n->second) - (old != g.members.end() && names(old->second, p.name));
+            if (speak == others)
             {
                 shared = true;
                 break;
@@ -142,7 +169,7 @@ void group_coordinator::join(int64_t now_ms, const join_request& r, join_cb cb)
                         g.waiting_join.erase(w);
                         fn(fenced);
                     }
-                    g.members.erase(old);
+                    drop_member(g, old);
                     break;
                 }
         id = new_member_id(r.client_id);
@@ -177,7 +204,9 @@ void group_coordinator::join(int64_t now_ms, const join_request& r, join_cb cb)
     m.client_host = r.client_host;
     m.session_timeout_ms = r.session_timeout_ms;
     m.rebalance_timeout_ms = r.rebalance_timeout_ms;
+    count_protocols(g, m, -1);
     m.protocols = r.protocols;
+    count_protocols(g, m, 1);
     m.last_heard_ms = now_ms;
     if (g.members.size() == 1)
         g.protocol_type = r.protocol_type;
@@ -232,13 +261,15 @@ void group_coordinator::maybe_complete_join(group& g, int64_t now_ms, bool deadl
         return;
     if (!deadline && g.initial_delay_until_ms > now_ms)
         return;
-    bool all = true;
-    for (const auto& [id, m] : g.members)
-        if (!g.waiting_join.contains(id))
-        {
-            all = false;
-            break;
-        }
+    // Fewer joins waiting than members is the common answer, and needs no visit.
+    bool all = g.waiting_join.size() >= g.members.size();
+    if (all)
+        for (const auto& [id, m] : g.members)
+            if (!g.waiting_join.contains(id))
+            {
+                all = false;
+                break;
+            }
     if (!all && !deadline)
         return;
     if (!all)
@@ -249,7 +280,7 @@ void group_coordinator::maybe_complete_join(group& g, int64_t now_ms, bool deadl
             if (!g.waiting_join.contains(id))
                 gone.push_back(id);
         for (const auto& id : gone)
-            g.members.erase(id);
+            drop_member(g, id);
     }
     complete_join(g);
 }
@@ -433,7 +464,7 @@ void group_coordinator::remove_member(group& g, const std::string& id, int64_t n
         g.waiting_sync.erase(w);
         fn(r);
     }
-    g.members.erase(id);
+    drop_member(g, id);
     switch (g.state)
     {
         case group_state::stable:
@@ -504,7 +535,7 @@ void group_coordinator::tick(int64_t now_ms)
                 if (id == g.leader || !g.waiting_sync.contains(id))
                     gone.push_back(id);
             for (const auto& id : gone)
-                g.members.erase(id);
+                drop_member(g, id);
             prepare_rebalance(g, now_ms);
         }
     }
