@@ -75,11 +75,12 @@ has "this machine's name answered on the link" "$(ask "$H.local" A)" "$H.local. 
 has "with the LAN interface's address" "$(ask "$H.local" A)" "10.250.0.1"
 
 # ── DNS-SD ──────────────────────────────────────────────────────────────────
-"$BIN" create mqtt broker -p 18830 -s >/dev/null 2>&1
+"$BIN" create mqtt broker -p 18830 --anonymous -s >/dev/null 2>&1
 sleep 3
 ptr=$(ask _mqtt._tcp.local PTR)
 has "a running mqtt runtime is a _mqtt._tcp instance" "$ptr" "broker on $H._mqtt._tcp.local."
-inst=$(awk '$2=="PTR" && $1=="_mqtt._tcp.local." {print $4; exit}' <<<"$ptr")
+# The instance's name holds blanks ("broker on <host>"): everything after the TTL.
+inst=$(awk '$2=="PTR" && $1=="_mqtt._tcp.local." {$1=$2=$3=""; sub(/^ +/, ""); print; exit}' <<<"$ptr")
 has "its SRV names the port and the host" "$(ask "${inst%.}" SRV)" "0 0 18830 $H.local."
 has "listed among the service types" "$(ask _services._dns-sd._udp.local PTR)" "_mqtt._tcp.local."
 "$BIN" stop broker >/dev/null 2>&1
