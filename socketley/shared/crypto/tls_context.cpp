@@ -1963,6 +1963,21 @@ bool tls_context::peer_name_matches(SSL* ssl, std::string_view name)
 #endif
 }
 
+bool tls_context::certificate_names(std::string_view name) const
+{
+#if SOCKETLEY_HAS_TLS
+    if (!m_ctx || name.empty() || name.size() > 253)
+        return false;
+    X509* cert = SSL_CTX_get0_certificate(m_ctx);
+    if (!cert)
+        return false;
+    return X509_check_host(cert, name.data(), name.size(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, nullptr) == 1;
+#else
+    (void)name;
+    return false;
+#endif
+}
+
 const char* tls_context::server_name(const SSL* ssl)
 {
     return ssl ? SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) : nullptr;

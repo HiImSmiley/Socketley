@@ -327,6 +327,7 @@ fuzz_corpus_of() {
         fuzz_ssh_cert)       corpus=sshcert ;;
         fuzz_decoders)       corpus=decoders ;;
         fuzz_doq)            corpus=doq ;;
+        fuzz_doh)            corpus=doh ;;
         fuzz_quic_endpoint)  corpus=quic ;;
         fuzz_smb2)           corpus=smb2 ;;
         fuzz_smb_server)     corpus=smbserver ;;

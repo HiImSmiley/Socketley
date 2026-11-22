@@ -6,6 +6,7 @@
 #include "../../shared/dns/doh_box.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/http/doh.h"
+#include "../../shared/http/doh_h2.h"
 #include "../../shared/http/h2_driver.h"
 #include "../../shared/http/h2_session.h"
 #include "../../shared/http/hpack.h"
@@ -18,6 +19,7 @@
 #include "../../shared/net/dns_client.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/peer_uid.h"
+#include "../../shared/net/tls_hello.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/thread_buffer.h"
@@ -549,8 +551,14 @@ void doh_server::closing(const std::shared_ptr<socketley::http::server_conn>& sc
 
 void doh_server::take_connection(int fd, std::string_view alt_svc, std::string_view backlog)
 {
-    if (!m_tls)
+    // Only a connection whose ClientHello asks for a name this resolver's certificate carries is answered: the
+    // entrance hands over only those, and a process of this user that hands over another -- a name of another
+    // runtime, or none -- is not answered as if it were this resolver's.
+    socketley::tls_hello::hello h;
+    if (!m_tls || !socketley::tls_hello::read(reinterpret_cast<const uint8_t*>(backlog.data()), backlog.size(), h) ||
+        h.acme || !m_tls->certificate_names(h.sni))
     {
+        ++m_c.handed_refused;
         ::close(fd);
         return;
     }
@@ -713,32 +721,6 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
 // resolver as the listener asks it, and the answer framed as this stream's HEADERS and DATA on the connection. A
 // stream is a few strings and the driver's state -- no connection of its own, no request written as HTTP/1.1.
 
-namespace
-{
-
-// One field of the head the driver writes for a stream, without the list a parse would make.
-std::string_view h2_head_field(std::string_view head, std::string_view lower)
-{
-    for (size_t at = head.find("\r\n"); at != std::string_view::npos && at + 2 < head.size();)
-    {
-        const size_t from = at + 2, e = head.find("\r\n", from);
-        const std::string_view f = head.substr(from, e == std::string_view::npos ? std::string_view::npos : e - from);
-        if (header_name_equals(f, lower.data(), lower.size()))
-        {
-            std::string_view v = f.substr(lower.size() + 1);
-            while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
-                v.remove_prefix(1);
-            while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
-                v.remove_suffix(1);
-            return v;
-        }
-        at = e;
-    }
-    return {};
-}
-
-}   // namespace
-
 void doh_server::h2_open(conn& c)
 {
     namespace h2 = socketley::h2;
@@ -836,42 +818,25 @@ void doh_server::h2_ask(const std::shared_ptr<conn>& c, uint32_t sid)
     h2_stream& st = *it->second;
     st.asked = true;
     ++m_c.requests;
-    // "GET /dns-query?dns=... HTTP/1.1", as the driver writes the stream's pseudo-headers.
-    const std::string_view head = st.head;
-    const size_t sp1 = head.find(' '), sp2 = sp1 == std::string_view::npos ? sp1 : head.find(' ', sp1 + 1);
-    if (sp2 == std::string_view::npos)
+    // "GET /dns-query?dns=... HTTP/1.1", as the driver writes the stream's pseudo-headers (shared/http/doh_h2.h).
+    doh::stream_question q;
+    if (const int status = doh::take_stream(st.head, st.body, q); status != 0)
     {
-        h2_answer(c, sid, 400, "text/plain", "the request could not be read\n", -1);
-        return;
-    }
-    const std::string_view method = head.substr(0, sp1), target = head.substr(sp1 + 1, sp2 - sp1 - 1);
-    const size_t q = target.find('?');
-    const std::string_view path = target.substr(0, q);
-    const std::string_view query = q == std::string_view::npos ? std::string_view{} : target.substr(q + 1);
-    const bool ours = path == doh::path ||
-                      (path.size() > doh::path.size() && path.substr(0, doh::path.size() + 1) == "/dns-query/");
-    if (!ours)
-    {
-        h2_answer(c, sid, 404, "text/plain", "DNS is asked at /dns-query\n", -1);
-        return;
-    }
-    std::string msg;
-    if (const int status = doh::take_query(method, query, h2_head_field(head, "content-type"), st.body, msg);
-        status != 0)
-    {
-        ++m_c.refused;
+        if (status != 404)
+            ++m_c.refused;
         h2_answer(c, sid, status, "text/plain",
-                  status == 415 ? "a POST carries application/dns-message\n"
+                  status == 404   ? "DNS is asked at /dns-query\n"
+                  : status == 415 ? "a POST carries application/dns-message\n"
                   : status == 405 ? "DNS is asked by GET or POST\n"
                                   : "the request carries no DNS message\n", -1);
         return;
     }
-    (method == "GET" ? m_c.get : m_c.post) += 1;
+    (q.get ? m_c.get : m_c.post) += 1;
     std::string().swap(st.body);
     // The client is the connection's own far end: the entrance handed the socket over, so no field has to say who.
     const sockaddr_storage client = c->peer;
-    const std::string device(path.size() > doh::path.size() + 1 ? path.substr(doh::path.size() + 1)
-                                                                  : std::string_view{});
+    const std::string& device = q.device;
+    const std::string& msg = q.msg;
     if (!m_role.admits(client, device))
     {
         ++m_c.forbidden;
@@ -913,54 +878,13 @@ void doh_server::h2_ask(const std::shared_ptr<conn>& c, uint32_t sid)
 void doh_server::h2_answer(const std::shared_ptr<conn>& c, uint32_t sid, int status, std::string_view type,
                            std::string_view body, int64_t max_age)
 {
-    namespace h2 = socketley::h2;
-    namespace hpack = socketley::hpack;
     if (!c->h2)
         return;
     auto& s = c->h2->s;
     const auto it = c->h2->owned.find(sid);
-    if (it == c->h2->owned.end() || s.dying)
+    if (it == c->h2->owned.end())
         return;
-    h2::stream& st = *it->second->h2s;
-    if (st.reset || st.local_closed)
-        return;
-    std::string block;
-    block.reserve(128 + c->alt_svc.size());
-    if (s.first_block)
-    {
-        // The table this side's blocks could use is set to nothing, so the peer's needs no tracking.
-        block += '\x20';
-        s.first_block = false;
-    }
-    char num[24];
-    const auto put_num = [&](std::string_view name, uint64_t v)
-    {
-        const auto r = std::to_chars(num, num + sizeof num, v);
-        hpack::encode(block, name, std::string_view(num, static_cast<size_t>(r.ptr - num)));
-    };
-    put_num(":status", static_cast<uint64_t>(status));
-    hpack::encode(block, "content-type", type);
-    put_num("content-length", body.size());
-    if (max_age >= 0)
-    {
-        // RFC 8484 5.1: an HTTP cache keeps the answer no longer than its records' smallest TTL.
-        std::string cc = "max-age=";
-        const auto r = std::to_chars(num, num + sizeof num, static_cast<uint64_t>(max_age));
-        cc.append(num, r.ptr);
-        hpack::encode(block, "cache-control", cc);
-    }
-    else
-        hpack::encode(block, "cache-control", "no-store");
-    // What the entrance adds to every answer it writes over TLS.
-    hpack::encode(block, "strict-transport-security", "max-age=31536000");
-    if (!c->alt_svc.empty())
-        hpack::encode(block, "alt-svc", c->alt_svc);
-    h2::put_header_block(st.hdr, sid, block, false, s.peer_max_frame);
-    st.os = h2::stream::out_state::body;
-    st.tx.assign(body);
-    st.tx_off = 0;
-    st.end_pending = true;
-    h2::enqueue(s, st);
+    socketley::http::doh::frame_stream_answer(s, *it->second->h2s, status, type, body, max_age, c->alt_svc);
 }
 
 void doh_server::h2_schedule(const std::shared_ptr<conn>& c)

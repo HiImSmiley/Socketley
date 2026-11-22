@@ -208,6 +208,9 @@ public:
     // IP address), for a server that learns whom to expect only from what the
     // peer says after the handshake.
     static bool peer_name_matches(SSL* ssl, std::string_view name);
+    // Whether this side's own certificate names the DNS name `name` (wildcards whole labels only): a server handed a
+    // connection asks it of the name the ClientHello asked for before it answers for that name.
+    bool certificate_names(std::string_view name) const;
     // The common name of a client certificate the handshake verified, empty without one: who an mTLS client is.
     static std::string peer_principal(SSL* ssl);
 

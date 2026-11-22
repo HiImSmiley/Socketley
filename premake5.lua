@@ -2135,6 +2135,28 @@ project "fuzz_doq"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: a DoH client's bytes on the way its connection is handed to the resolver ───
+
+project "fuzz_doh"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_doh.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/http/hpack.cpp",
+        "socketley/shared/http/mux_head.cpp",
+        "socketley/shared/http/doh.cpp",
+        "socketley/shared/dns/wire.cpp",
+        "socketley/shared/util/base64.cpp"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the Sieve interpreter's step budget, over scripts and messages made to cost ───
 
 project "fuzz_h2_client"

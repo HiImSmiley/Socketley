@@ -16,6 +16,7 @@
 #include "shared/dns/doh_box.h"
 #include "shared/dns/policy.h"
 #include "shared/http/doh.h"
+#include "shared/http/doh_h2.h"
 #include "shared/net/tls_hello.h"
 #include "shared/util/base64.h"
 #include "shared/dns/filter.h"
@@ -839,7 +840,7 @@ TEST_CASE("policy: groups, clients, records, views and the lines it refuses")
     CHECK(p.group(p.group_of(addr("10.2.3.4"))).name == "lan");
     CHECK(p.group(p.group_of(addr("10.1.3.4"))).name == "kids");   // the longest block
     CHECK(p.group(p.group_of(addr("192.0.2.1"))).name == "default");
-    CHECK(p.group(p.group_of(addr("10.1.3.4"))).log == log_level::none);
+    CHECK(p.group(p.group_of(addr("10.1.3.4"))).log == socketley::dns::log_level::none);
     CHECK(p.group(p.group_of(addr("10.1.3.4"))).block_answer == "nxdomain");
     std::vector<const policy_record*> recs;
     bool held = false;
@@ -1154,6 +1155,32 @@ bool read_hello(const std::string& d, socketley::tls_hello::hello& h)
 }
 
 }   // namespace
+
+TEST_CASE("doh_h2: a stream's request taken to its DNS question, or the status it is answered with")
+{
+    namespace doh = socketley::http::doh;
+    const std::string msg("\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x00\x00\x01\x00\x01", 21);
+    std::string b64 = socketley::base64url::encode(msg);
+    while (!b64.empty() && b64.back() == '=')
+        b64.pop_back();
+    doh::stream_question q;
+    REQUIRE(doh::take_stream("GET /dns-query?dns=" + b64 + " HTTP/1.1\r\nhost: a\r\n\r\n", "", q) == 0);
+    CHECK(q.msg == msg);
+    CHECK(q.get);
+    CHECK(q.device.empty());
+    REQUIRE(doh::take_stream("GET /dns-query/phone?dns=" + b64 + " HTTP/1.1\r\n\r\n", "", q) == 0);
+    CHECK(q.device == "phone");
+    REQUIRE(doh::take_stream("POST /dns-query HTTP/1.1\r\nContent-Type: application/dns-message\r\n\r\n", msg, q) == 0);
+    CHECK(q.msg == msg);
+    CHECK_FALSE(q.get);
+    // Another path, a body of another type, another method, a message that is no DNS header, no request line at all.
+    CHECK(doh::take_stream("GET /index.html HTTP/1.1\r\n\r\n", "", q) == 404);
+    CHECK(doh::take_stream("GET /dns-querying HTTP/1.1\r\n\r\n", "", q) == 404);
+    CHECK(doh::take_stream("POST /dns-query HTTP/1.1\r\ncontent-type: text/plain\r\n\r\n", msg, q) == 415);
+    CHECK(doh::take_stream("PUT /dns-query HTTP/1.1\r\n\r\n", msg, q) == 405);
+    CHECK(doh::take_stream("GET /dns-query?dns=AAAA HTTP/1.1\r\n\r\n", "", q) == 400);
+    CHECK(doh::take_stream("GET", "", q) == 400);
+}
 
 TEST_CASE("tls_hello: the name and the protocols a ClientHello asks for, from its first bytes")
 {

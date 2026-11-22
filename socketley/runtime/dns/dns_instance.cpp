@@ -2574,7 +2574,8 @@ std::string dns_instance::stats_lines() const
             << "doh_forbidden:" << d.forbidden << "\n"
             << "doh_direct:" << d.direct << "\n"
             << "doh_handed:" << d.handed << "\n"
-            << "doh_h2_streams:" << d.h2_streams << "\n";
+            << "doh_h2_streams:" << d.h2_streams << "\n"
+            << "doh_handed_refused:" << d.handed_refused << "\n";
     }
     return out.str();
 }

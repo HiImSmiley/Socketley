@@ -47,6 +47,8 @@ public:
         uint64_t direct{0};
         // Client connections the entrance handed over whole, and the HTTP/2 streams they opened.
         uint64_t handed{0}, h2_streams{0};
+        // Connections handed over whose ClientHello asked for a name the certificate does not carry, or none.
+        uint64_t handed_refused{0};
     };
     const counters& counted() const { return m_c; }
 

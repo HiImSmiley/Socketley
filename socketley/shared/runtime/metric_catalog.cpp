@@ -428,6 +428,8 @@ constexpr field dns_fields[] = {
             "DoH requests the entrance handed to the resolver through its DoH mailbox, not over HTTP/1.1."),
     counter("doh_handed", "socketley_dns_doh_handed_total",
             "Client connections the entrance handed to the resolver whole, whose TLS and HTTP it answers itself."),
+    counter("doh_handed_refused", "socketley_dns_doh_handed_refused_total",
+            "Connections handed to the resolver whose ClientHello asked for a name its certificate does not carry."),
     counter("doh_h2_streams", "socketley_dns_doh_h2_streams_total",
             "HTTP/2 streams opened on the client connections the entrance handed to the resolver."),
     histogram("upstream_rtt", "socketley_dns_upstream_rtt_seconds",
