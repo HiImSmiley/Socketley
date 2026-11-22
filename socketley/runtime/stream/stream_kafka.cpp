@@ -901,6 +901,12 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 e = err::kafka_storage_error;
             else if (pq.records_null || pq.records.mem.size() < seglog::batch_header)
                 e = err::corrupt_message;
+            else if (m_disk_low)
+            {
+                e = err::policy_violation;
+                pr.error_message = "the disk under --dir has less than 256 MiB free";
+                pr.error_message_null = false;
+            }
             else if (m_owner.get_max_bytes() && m_total_bytes + pq.records.mem.size() > m_owner.get_max_bytes())
             {
                 e = err::policy_violation;
@@ -2616,6 +2622,25 @@ bool stream_run::delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32
     return false;
 }
 
+bool stream_run::producer_id_allowed(const std::string& principal, int32_t& throttle_ms)
+{
+    // Each id is state in every partition it writes until it expires: a principal is given 100 a minute.
+    const int64_t now = wall::now_ms_coarse();
+    auto& [since, n] = m_pid_rate[principal];
+    if (now - since >= 60000)
+    {
+        since = now;
+        n = 0;
+    }
+    if (n >= max_producer_ids_per_minute)
+    {
+        throttle_ms = static_cast<int32_t>(60000 - (now - since));
+        return false;
+    }
+    ++n;
+    return true;
+}
+
 bool stream_run::init_producer_id(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
 {
     k::InitProducerIdRequest q;
@@ -2632,6 +2657,8 @@ bool stream_run::init_producer_id(const std::shared_ptr<kconn>& c, int16_t v, in
         resp.producer_id = q.producer_id;
         resp.producer_epoch = static_cast<int16_t>(q.producer_epoch + 1);
     }
+    else if (!producer_id_allowed(c->principal, resp.throttle_time_ms))
+        resp.error_code = err::throttling_quota_exceeded;
     else if (const int64_t pid = next_producer_id(); pid >= 0)
     {
         resp.producer_id = pid;
@@ -2813,6 +2840,8 @@ bool stream_run::create_partitions(const std::shared_ptr<kconn>& c, int16_t v, i
             why = "topic " + std::string(t.name) + " has " + std::to_string(tm->owners.size()) +
                   " partitions; the count can only grow, up to 10000";
         }
+        else if (!partitions_fit(static_cast<size_t>(t.count) - tm->owners.size(), why))
+            tr.error_code = err::policy_violation;
         else if (!q.validate_only)
         {
             grow_topic(*tm, t.count);

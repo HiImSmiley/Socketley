@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "../../shared/ipc/stream_command.h"
@@ -138,6 +139,7 @@ bool stream_run::start(std::string& why)
                                        : seglog::sync_policy::always;
     m_defaults.flush_ms = static_cast<int64_t>(m_owner.get_fsync_interval_secs()) * 1000;
     m_groups.initial_delay_ms = static_cast<int64_t>(m_owner.get_group_delay_secs()) * 1000;
+    m_groups.max_size = max_group_members;
 
     if (!m_topics.load(m_state_dir + "/meta/topics", why))
         return false;
@@ -432,6 +434,19 @@ void stream_run::tick()
         if (!m_owner.get_acl().empty())
             load_acl(false);
         load_meta();
+        std::erase_if(m_conn_rate, [&](const auto& kv) { return kv.second.first != now / 1000; });
+        std::erase_if(m_pid_rate, [&](const auto& kv) { return now - kv.second.first >= 60000; });
+        if (struct statvfs fs{}; ::statvfs(m_data_dir.c_str(), &fs) == 0)
+        {
+            const bool low = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize < min_free_disk_bytes;
+            if (low && !m_disk_low)
+                notify("stream.storage.full", "\"shard\":" + std::to_string(m_shard) + ",\"disk_free\":" +
+                                                  std::to_string(static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize));
+            else if (!low && m_disk_low)
+                notify("stream.storage.freed", "\"shard\":" + std::to_string(m_shard) + ",\"disk_free\":" +
+                                                   std::to_string(static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize));
+            m_disk_low = low;
+        }
         // Full said once, and freed said once the logs are a tenth below the bound again.
         if (m_full_said && m_total_bytes < m_owner.get_max_bytes() / 10 * 9)
         {
@@ -544,6 +559,22 @@ void stream_run::accepted(const std::shared_ptr<socketley::http::server_conn>& s
 {
     auto c = std::static_pointer_cast<kconn>(sc);
     c->opened_ms = wall::now_ms_coarse();
+    // KIP-612's connection rate as a default: an address opening more than 50 a second has the rest closed.
+    if (c->peer.ss_family == AF_INET || c->peer.ss_family == AF_INET6)
+    {
+        auto& [second, n] = m_conn_rate[socketley::address_key(peer_text(c->peer).substr(1))];
+        const int64_t now_s = c->opened_ms / 1000;
+        if (second != now_s)
+        {
+            second = now_s;
+            n = 0;
+        }
+        if (++n > max_connections_per_second)
+        {
+            server_of(c)->close_conn(sc);
+            return;
+        }
+    }
     c->authed = m_owner.get_anonymous();
     if (c->authed)
         c->principal = "User:ANONYMOUS";
@@ -1327,6 +1358,23 @@ void stream_run::tell_siblings()
             mgr->requests().post(this, 0, shard_target(m_owner.get_name(), s), payload, request_class::background);
 }
 
+bool stream_run::partitions_fit(size_t more, std::string& why) const
+{
+    size_t total = 0;
+    for (const auto& [n, t] : m_topics.all())
+        total += t.owners.size();
+    const size_t shards = m_shards ? m_shards : 1;
+    if (total + more > max_partitions_per_runtime || total + more > max_partitions_per_shard * shards)
+    {
+        why = "the stream leads " + std::to_string(total) + " partitions, and " + std::to_string(more) +
+              " more would pass its bound of " + std::to_string(std::min(max_partitions_per_runtime,
+                                                                         max_partitions_per_shard * shards)) +
+              " (10000 a shard, 100000 a runtime)";
+        return false;
+    }
+    return true;
+}
+
 void stream_run::grow_topic(topic_meta& t, int32_t count)
 {
     const size_t was = t.owners.size();
@@ -1405,8 +1453,13 @@ bool stream_run::apply_declared(std::string& why)
                       std::to_string(d.partitions) + " declared; a topic's partitions only grow").c_str());
         else if (d.partitions > static_cast<int32_t>(tm->owners.size()))
         {
-            grow_topic(*tm, d.partitions);
-            changed = true;
+            if (std::string e; !partitions_fit(static_cast<size_t>(d.partitions) - tm->owners.size(), e))
+                LOG_ERROR((at + e).c_str());
+            else
+            {
+                grow_topic(*tm, d.partitions);
+                changed = true;
+            }
         }
         for (const auto& [k, v] : d.configs)
             if (auto it = tm->configs.find(k); it == tm->configs.end() || it->second != v)
@@ -1450,6 +1503,8 @@ int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
         why = "a topic has 1 to 10000 partitions";
         return err::invalid_partitions;
     }
+    if (!partitions_fit(static_cast<size_t>(partitions), why))
+        return err::policy_violation;
     for (const auto& [kk, v] : configs)
     {
         const config_key* key = find_config_key(kk);

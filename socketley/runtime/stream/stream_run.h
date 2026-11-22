@@ -260,6 +260,15 @@ inline constexpr uint64_t kernel_tls_min = 64u << 10;
 inline constexpr int64_t producer_id_expiration_ms = 86400000;
 // Kafka's offsets.retention.minutes (7 days): the committed offsets of a group without members kept this long.
 inline constexpr int64_t offsets_retention_ms = 7ll * 86400000;
+// The bounds a client's requests are held to (plan 9): partitions a shard and a runtime lead, a group's members, new
+// producer ids a principal is given a minute, new connections an address opens a second, and the free disk under
+// --dir below which produce is refused rather than the disk filled.
+inline constexpr size_t max_partitions_per_shard = 10000;
+inline constexpr size_t max_partitions_per_runtime = 100000;
+inline constexpr size_t max_group_members = 1000;
+inline constexpr uint32_t max_producer_ids_per_minute = 100;
+inline constexpr uint32_t max_connections_per_second = 50;
+inline constexpr uint64_t min_free_disk_bytes = 256ull << 20;
 
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
@@ -477,6 +486,10 @@ private:
     int16_t delete_topic(std::string_view name, std::string& why);
     // `t`'s partitions grown to `count`, each new one given the shard leading the fewest.
     void grow_topic(topic_meta& t, int32_t count);
+    // Whether `more` partitions fit under the bounds a shard and the runtime hold; `why` when they do not.
+    bool partitions_fit(size_t more, std::string& why) const;
+    // A new producer id for `principal` within its 100 a minute; false with how long it is to wait.
+    bool producer_id_allowed(const std::string& principal, int32_t& throttle_ms);
     // --topics read again when it changed and the topics made, grown, set or deleted to match; false with `why` when
     // the file is refused, what it declared before then standing.
     bool apply_declared(std::string& why);
@@ -522,6 +535,10 @@ private:
     int64_t m_last_lag_ms{0};
     int64_t m_last_producer_expiry_ms{0};
     int64_t m_last_offset_expiry_ms{0};
+    // New producer ids a principal was given this minute, and new connections an address opened this second.
+    std::unordered_map<std::string, std::pair<int64_t, uint32_t>> m_pid_rate, m_conn_rate;
+    // The disk under --dir has less than min_free_disk_bytes free, as last looked at.
+    bool m_disk_low{false};
     uint64_t m_lag_sum{0}, m_lag_max{0}, m_lag_partitions{0};
     uint32_t coordinator_shard(std::string_view group) const;
     std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next);
