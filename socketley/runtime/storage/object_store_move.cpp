@@ -8,6 +8,8 @@
 // rename that was made, and is unlinked; any other is rolled back to its old key.
 #include "object_store.h"
 
+#include <csignal>
+
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -30,6 +32,18 @@ struct object_store::move_state
     // The lane of `from` is held, which every step until the link lets go of.
     bool          laned{false};
 };
+
+void object_store::kill_in_move(std::string_view step, std::string_view from) const
+{
+    if (m_kill_in_move.empty())
+        return;
+    const std::string_view want(m_kill_in_move);
+    const size_t colon = want.find(':');
+    if (colon == std::string_view::npos || want.substr(0, colon) != step || !from.starts_with(want.substr(colon + 1)))
+        return;
+    LOG_WARN(("storage: killed in a rename at \"" + std::string(step) + "\" (SOCKETLEY_STORAGE_KILL_IN_MOVE)").c_str());
+    ::raise(SIGKILL);
+}
 
 void object_store::move(std::string_view bucket_name, std::string_view from, std::string_view to, bool replace,
                         change_origin who, std::function<void(st)> cb)
@@ -191,6 +205,7 @@ void object_store::move_slot(std::shared_ptr<move_state> mv)
                                 move_back(mv, st::io_error);
                                 return;
                             }
+                            kill_in_move("slot", mv->from);
                             move_commit(mv);
                         });
                         if (!q4)
@@ -232,6 +247,7 @@ void object_store::move_commit(std::shared_ptr<move_state> mv)
             move_back(mv, bl ? st::not_supported : st::no_such_bucket);
             return;
         }
+        kill_in_move("link", mv->from);
         // The link is the new key's to commit, and `from` is free for whatever comes next of it.
         m_loop->close_fd(mv->fd);
         mv->fd = -1;
@@ -256,6 +272,7 @@ void object_store::move_commit(std::shared_ptr<move_state> mv)
                 return;
             if (p.status == st::ok)
             {
+                kill_in_move("committed", mv->from);
                 move_drop_old(mv);
                 return;
             }
@@ -292,6 +309,8 @@ void object_store::move_drop_old(std::shared_ptr<move_state> mv)
     {
         if (!*mv->alive)
             return;
+        if (s == st::ok)
+            kill_in_move("removed", mv->from);
         // The rename is made once `to` is committed; a removal that failed leaves `from` a second name of it,
         // which the next start unlinks.
         if (s != st::ok)

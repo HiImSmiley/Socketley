@@ -1035,6 +1035,60 @@ std::string encode_object_header(std::string_view key, const object_meta& m, siz
     return h;
 }
 
+namespace
+{
+
+// One field of the fs part into `fs`, a field of the wrong length left out as a writer that knows it would not write it.
+void read_fs_field(decoded_header::fs_fields& fs, uint8_t tag, std::string_view v)
+{
+    switch (static_cast<slot_field>(tag))
+    {
+        case slot_field::file_id:
+            if (v.size() == 8)
+                fs.file_id = bytes::load64(v.data());
+            break;
+        case slot_field::attrs:
+            if (v.size() == 4)
+            {
+                fs.has_attrs = true;
+                fs.attrs = bytes::load32(v.data());
+            }
+            break;
+        case slot_field::times:
+            if (v.size() == 24)
+            {
+                fs.created_ns  = static_cast<int64_t>(bytes::load64(v.data()));
+                fs.accessed_ns = static_cast<int64_t>(bytes::load64(v.data() + 8));
+                fs.changed_ns  = static_cast<int64_t>(bytes::load64(v.data() + 16));
+            }
+            break;
+        case slot_field::posix:
+            if (v.size() == 12)
+            {
+                fs.has_posix = true;
+                fs.mode = bytes::load32(v.data());
+                fs.uid  = bytes::load32(v.data() + 4);
+                fs.gid  = bytes::load32(v.data() + 8);
+            }
+            break;
+        case slot_field::link:
+            fs.link.assign(v);
+            break;
+        case slot_field::stream:
+            if (v.size() >= 2)
+            {
+                const size_t n = bytes::load16(v.data());
+                if (n && 2 + n <= v.size())
+                    fs.streams.emplace_back(std::string(v.substr(2, n)), std::string(v.substr(2 + n)));
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+}   // namespace
+
 decoded_header decode_object_header(std::string_view bytes)
 {
     decoded_header d;
@@ -1141,6 +1195,8 @@ decoded_header decode_object_header(std::string_view bytes)
             d.key.assign(v);
         else if (tag == static_cast<uint8_t>(slot_field::moved_from))
             d.moved_from.assign(v);
+        else
+            read_fs_field(d.fs, tag, v);
     }
     if (!d.lock_slot)
     {
@@ -1233,6 +1289,113 @@ std::string encode_rename_slot(const decoded_header& d, std::string_view key, st
         if (tag != static_cast<uint8_t>(slot_field::key) && tag != static_cast<uint8_t>(slot_field::moved_from))
             put_field(fields, tag, v);
     }
+    return slot_with(d, d.meta, std::max(d.slot_kind, fields_slot_kind), fields, at);
+}
+
+std::string slot_fields_to_carry(const decoded_header& d)
+{
+    std::string fields;
+    for (reader f{d.slot_fields}; !f.in.empty();)
+    {
+        const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
+        const std::string_view v = f.str();
+        if (tag != static_cast<uint8_t>(slot_field::key) && tag != static_cast<uint8_t>(slot_field::moved_from))
+            put_field(fields, tag, v);
+    }
+    return fields;
+}
+
+std::string encode_object_header_carrying(std::string_view key, const object_meta& m, std::string_view fields,
+                                          bool& carried)
+{
+    std::string h = encode_object_header(key, m);
+    carried = true;
+    if (fields.empty())
+        return h;
+    const decoded_header d = decode_object_header(h);
+    uint64_t at = 0;
+    const std::string slot = slot_with(d, d.meta, fields_slot_kind, fields, at);
+    if (slot.empty() || at + slot.size() > h.size())
+    {
+        carried = false;
+        return h;
+    }
+    h.replace(static_cast<size_t>(at), slot.size(), slot);
+    return h;
+}
+
+std::string encode_fs_part(const decoded_header::fs_fields& fs)
+{
+    std::string fields;
+    char b[24];
+    if (fs.file_id)
+    {
+        bytes::store64(b, fs.file_id);
+        put_field(fields, static_cast<uint8_t>(slot_field::file_id), std::string_view(b, 8));
+    }
+    if (fs.has_attrs)
+    {
+        bytes::store32(b, fs.attrs);
+        put_field(fields, static_cast<uint8_t>(slot_field::attrs), std::string_view(b, 4));
+    }
+    if (fs.created_ns || fs.accessed_ns || fs.changed_ns)
+    {
+        bytes::store64(b, static_cast<uint64_t>(fs.created_ns));
+        bytes::store64(b + 8, static_cast<uint64_t>(fs.accessed_ns));
+        bytes::store64(b + 16, static_cast<uint64_t>(fs.changed_ns));
+        put_field(fields, static_cast<uint8_t>(slot_field::times), std::string_view(b, 24));
+    }
+    if (fs.has_posix)
+    {
+        bytes::store32(b, fs.mode);
+        bytes::store32(b + 4, fs.uid);
+        bytes::store32(b + 8, fs.gid);
+        put_field(fields, static_cast<uint8_t>(slot_field::posix), std::string_view(b, 12));
+    }
+    if (!fs.link.empty())
+        put_field(fields, static_cast<uint8_t>(slot_field::link), fs.link);
+    for (const auto& [name, data] : fs.streams)
+    {
+        // A nameless stream is the file's own bytes, never one of these.
+        if (name.empty() || name.size() > 0xffff)
+            continue;
+        std::string v;
+        bytes::append16(v, static_cast<uint16_t>(name.size()));
+        v += name;
+        v += data;
+        put_field(fields, static_cast<uint8_t>(slot_field::stream), v);
+    }
+    return fields;
+}
+
+bool decode_fs_part(std::string_view bytes, decoded_header::fs_fields& fs)
+{
+    fs = {};
+    for (reader f{bytes}; !f.in.empty();)
+    {
+        const std::string_view t = f.raw(1);
+        const std::string_view v = f.str();
+        if (!f.ok || t.empty())
+            return false;
+        read_fs_field(fs, static_cast<uint8_t>(t[0]), v);
+    }
+    return true;
+}
+
+std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fields& fs, uint64_t& at)
+{
+    const auto is_fs = [](uint8_t t) { return t >= static_cast<uint8_t>(slot_field::file_id) &&
+                                              t <= static_cast<uint8_t>(slot_field::stream); };
+    std::string fields;
+    // The key and a rename in flight first, as encode_rename_slot writes them, and what this version cannot read.
+    for (reader f{d.slot_fields}; !f.in.empty();)
+    {
+        const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
+        const std::string_view v = f.str();
+        if (!is_fs(tag))
+            put_field(fields, tag, v);
+    }
+    fields += encode_fs_part(fs);
     return slot_with(d, d.meta, std::max(d.slot_kind, fields_slot_kind), fields, at);
 }
 

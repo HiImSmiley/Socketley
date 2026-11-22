@@ -114,6 +114,8 @@ object_store::object_store(event_loop& loop, file_io& io, store_options opts)
         m_kill_mid_apply = e;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_AFTER_EVENT"))
         m_kill_after_event = e;
+    if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_IN_MOVE"))
+        m_kill_in_move = e;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_HOLD_CONFIRM"))
         m_hold_confirm = e;
     // The hot-object budget per shard, 0 to keep nothing.
@@ -2263,6 +2265,8 @@ struct object_store::tag_change
     object_meta              meta;
     int                      fd{-1};
     std::string              head;
+    // The old header's slot fields a header written again carries (the fs part, fields this version does not know).
+    std::string              carry;
     std::function<void(st, std::string)> cb;
 };
 
@@ -2306,6 +2310,14 @@ st apply_header_change(object_meta& m, const header_change& c, int64_t now_ms)
             if (!c.value.empty() && !decode_acl(c.value, check))
                 return st::io_error;
             set_object_acl(m, c.value);
+            break;
+        }
+        case header_change::kind::fs:
+        {
+            // Not in the index's meta: the header's slot alone holds it, which a reader of the file decodes.
+            decoded_header::fs_fields check;
+            if (!decode_fs_part(c.value, check))
+                return st::io_error;
             break;
         }
     }
@@ -2414,7 +2426,8 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
             tags_written(tc, s, false);
             return;
         }
-        if (tags_of(tc->meta) == tags_of(*found) && retention_of(tc->meta) == retention_of(*found) &&
+        if (tc->change.what != header_change::kind::fs &&
+            tags_of(tc->meta) == tags_of(*found) && retention_of(tc->meta) == retention_of(*found) &&
             legal_hold_of(tc->meta) == legal_hold_of(*found) &&
             replication_status_of(tc->meta) == replication_status_of(*found) &&
             object_acl_value(tc->meta) == object_acl_value(*found))
@@ -2463,11 +2476,27 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
                         return;
                     }
                     uint64_t at = 0;
+                    // The fs part goes into the slot or nowhere: a header written again has no room for it either,
+                    // and its streams go to streams/ instead, which the caller decides on this refusal.
+                    if (tc->change.what == header_change::kind::fs)
+                    {
+                        decoded_header::fs_fields fs;
+                        decode_fs_part(tc->change.value, fs);
+                        std::string slot = encode_fs_slot(d, fs, at);
+                        if (slot.empty())
+                            tags_written(tc, st::metadata_too_large, false);
+                        else
+                            tags_in_place(tc, std::move(slot), at);
+                        return;
+                    }
                     // An ACL has no slot of its own, so its change writes the header again.
                     std::string slot = tc->change.what == header_change::kind::acl ? std::string()
                                                                                   : encode_tag_slot(d, tc->meta, at);
                     if (slot.empty())
+                    {
+                        tc->carry = slot_fields_to_carry(d);
                         tags_rewrite(tc, d.header_len);
+                    }
                     else
                         tags_in_place(tc, std::move(slot), at);
                 });
@@ -2523,7 +2552,11 @@ void object_store::tags_rewrite(std::shared_ptr<tag_change> tc, uint64_t data_of
     const int  tmp_dir  = b->tmp_fd;
     const int  data_dir = tc->noncurrent ? b->dir_fd : b->data_fd;
     const std::string tmp = tmp_name();
-    auto header  = std::make_shared<std::string>(encode_object_header(tc->key, tc->meta));
+    bool carried = true;
+    auto header  = std::make_shared<std::string>(encode_object_header_carrying(tc->key, tc->meta, tc->carry, carried));
+    if (!carried)
+        LOG_WARN(("storage: the header of \"" + tc->key + "\" was written again without room for its file fields "
+                  "(attributes, times, small streams); they are lost").c_str());
     auto buf     = std::shared_ptr<char[]>(new char[chunk]);
     auto dst     = std::make_shared<int>(-1);
     auto leaf    = std::make_shared<int>(-1);
@@ -2878,6 +2911,7 @@ void object_store::open_file(int dir_fd, std::string rel, std::string key, size_
                         out.fd       = fd;
                         out.meta     = d.meta;
                         out.data_off = d.header_len;
+                        out.fs       = std::move(d.fs);
                         if (got.size() > d.header_len && prefetch)
                         {
                             const size_t have = got.size() - d.header_len;

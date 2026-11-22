@@ -32414,6 +32414,26 @@ after it renames the body into place and before it writes the journal record.
 A test can thus put a crash at the one step that leaves a file the journal does
 not name. Unset by default.
 .TP
+.B SOCKETLEY_STORAGE_KILL_IN_MOVE
+A test hook that kills a storage worker at one step of a rename made without a
+copy (a WebDAV MOVE, an SMB rename). Its value is
+.IR step : prefix ,
+and a rename of a key that begins with
+.I prefix
+is killed with
+.B SIGKILL
+at
+.IR step :
+.B slot
+once the old key's header names the new key and is synced,
+.B link
+once the file has its second name in the bucket's tmp directory,
+.B committed
+once the new key's owner has answered the commit, or
+.B removed
+once the old name is gone. A test then restarts the runtime and checks that the
+file is under exactly one of its names. Unset by default.
+.TP
 .B SOCKETLEY_STORAGE_KILL_MID_APPLY
 A test hook that kills a storage worker in the middle of a network drive's
 commit in place. When the key begins with this string, the worker is killed with

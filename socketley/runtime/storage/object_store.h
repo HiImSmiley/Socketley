@@ -283,6 +283,8 @@ struct open_result
     std::string prefetch;
     // The file is a delete marker, whose metadata `meta` holds and whose status is no_such_key.
     bool        delete_marker{false};
+    // The file layer's fields of its header (8.2.1), which the index does not hold.
+    decoded_header::fs_fields fs{};
 };
 
 // What has been stored, for `stats`.
@@ -407,10 +409,12 @@ struct change_origin
 // A change of what a version keeps in its header's slots, made in place by the owner of its key.
 struct header_change
 {
-    enum class kind : uint8_t { tags, retention, legal_hold, replication, acl };
+    enum class kind : uint8_t { tags, retention, legal_hold, replication, acl, fs };
     kind        what{kind::tags};
     // The tags in the encoding of tags_of(), the retention in retention_extra's (empty to remove it), ON or OFF, the
-    // replication status a version's replication came to, or the ACL in encode_acl()'s (empty for the default).
+    // replication status a version's replication came to, the ACL in encode_acl()'s (empty for the default), or the
+    // file layer's fields in encode_fs_part()'s, which replace the header's whole fs part (8.2.1: file id, attributes,
+    // times, mode/uid/gid, link target, small streams).
     std::string value;
     // The caller may shorten, remove or change a GOVERNANCE retention.
     bool        bypass{false};
@@ -1435,6 +1439,12 @@ private:
     // A test hook: a commit of a key with this prefix kills the process after
     // its rename and before its journal record.
     std::string m_kill_after_rename;
+    // SOCKETLEY_STORAGE_KILL_IN_MOVE "<step>:<key prefix>": the process killed at that step of a rename of a key with
+    // the prefix (slot: the old key's header names the new one, synced; link: the second name in tmp/; committed: the
+    // new key's owner answered the commit; removed: the old name gone) -- each crash point of a rename (8.2.3), for a
+    // test that restarts and looks.
+    std::string m_kill_in_move;
+    void kill_in_move(std::string_view step, std::string_view from) const;
     // A test's: the worker dies after the first range of a commit in place of a key under this prefix is written.
     std::string m_kill_mid_apply;
     // Test hooks for a change of a key with these prefixes: killed once its events are durable, and never confirmed.

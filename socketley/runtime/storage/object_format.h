@@ -585,10 +585,50 @@ struct decoded_header
     std::string   slot_fields;
     // The key the file had before a rename, while the file may still be at that key's path; `key` is the new one.
     std::string   moved_from;
+    // What the file layer keeps of a file beyond its bytes (fs_fields), from the same slot.
+    struct fs_fields
+    {
+        // A file id that stays with the file through renames, 0 for none given yet (8.2.1).
+        uint64_t file_id{0};
+        // Windows attributes (FILE_ATTRIBUTE_*), and whether any were set: a file with none has ARCHIVE alone.
+        bool     has_attrs{false};
+        uint32_t attrs{0};
+        // Creation, last access and change times in nanoseconds since 1970, 0 where none was set; the last write is
+        // the object's own mtime.
+        int64_t  created_ns{0};
+        int64_t  accessed_ns{0};
+        int64_t  changed_ns{0};
+        // A POSIX mode, owner and group (NFS, SFTP, SMB3 POSIX), and whether they were set.
+        bool     has_posix{false};
+        uint32_t mode{0};
+        uint32_t uid{0};
+        uint32_t gid{0};
+        // A symbolic link's target, empty for a file that is none.
+        std::string link;
+        // Named streams small enough to ride in the header (Zone.Identifier, AFP_AfpInfo): name and bytes.
+        std::vector<std::pair<std::string, std::string>> streams;
+
+        bool empty() const
+        {
+            return !file_id && !has_attrs && !created_ns && !accessed_ns && !changed_ns && !has_posix && link.empty() &&
+                   streams.empty();
+        }
+    } fs;
 };
 
-// The fields of a slot of fields this version knows; any other tag is carried as it is.
-enum class slot_field : uint8_t { key = 1, moved_from = 2 };
+// The fields of a slot of fields this version knows; any other tag is carried as it is. The file layer's
+// (file_id .. stream) make up the fs part of 8.2.1; a stream field is repeated, one per stream.
+enum class slot_field : uint8_t
+{
+    key        = 1,
+    moved_from = 2,
+    file_id    = 3,   // u64
+    attrs      = 4,   // u32
+    times      = 5,   // i64 created, i64 accessed, i64 changed
+    posix      = 6,   // u32 mode, u32 uid, u32 gid
+    link       = 7,   // the target
+    stream     = 8,   // u16 name length, the name, the bytes
+};
 
 // Tags, a retention, a legal hold and a replication status changed after an object was written go
 // into one of two slots in the padding of its header's first 4 KiB, whole
@@ -604,6 +644,21 @@ std::string encode_tag_slot(const decoded_header& d, std::string_view tags, uint
 // The slot that renames the object `d` decoded to `key`, from `from` while the file is still at that key's path
 // (empty once it is not), keeping its tags, lock, replication status and other fields; empty when there is no room.
 std::string encode_rename_slot(const decoded_header& d, std::string_view key, std::string_view from, uint64_t& at);
+// The fields of `d`'s slot that a header written again must carry (the fs part and those this version does not know),
+// without the key and a rename in flight, which the new header's own key replaces.
+std::string slot_fields_to_carry(const decoded_header& d);
+// encode_object_header() with `fields` in a slot of its padding, so a header written again (an ACL, tags past the
+// slot's room) keeps them; `carried` false when there was no room, and the header is then without them.
+std::string encode_object_header_carrying(std::string_view key, const object_meta& m, std::string_view fields,
+                                          bool& carried);
+// The fs part alone, in the fields' own encoding, for a header change that carries it to the key's owner.
+std::string encode_fs_part(const decoded_header::fs_fields& fs);
+// False for bytes that are no field list.
+bool decode_fs_part(std::string_view bytes, decoded_header::fs_fields& fs);
+// The slot that gives the object `d` decoded the file layer's fields `fs`, keeping its key, a rename in flight, its
+// tags, lock, replication status and every field this version does not know; empty when there is no room (the
+// caller then keeps the large part elsewhere: streams go to streams/).
+std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fields& fs, uint64_t& at);
 
 // ─── The index journal ──────────────────────────────────────────────────────
 inline constexpr std::string_view journal_magic = std::string_view("SKLIDX\x01\x00", 8);
