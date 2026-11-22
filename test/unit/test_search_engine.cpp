@@ -303,6 +303,214 @@ TEST_CASE("an index on disk opens again as it was, segments merged as they pile 
     if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
 
+TEST_CASE("trigram postings find exactly the documents holding every trigram, across batches, merges, deletes and a reader")
+{
+    char tmpl[] = "/tmp/skl-search-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    const std::string dir = std::string(tmpl) + "/g";
+    auto s = std::make_shared<index_settings>();
+    s->roles.words = std::vector<std::string>{"t"};
+    s->roles.facets = std::vector<std::string>{"f"};
+    s->roles.grams = {"t", "u"};
+    std::string why;
+    search_index::options o;
+    o.dir = dir;
+    o.sync = false;
+    o.max_segments = 3;
+    auto ix = search_index::create(o, std::string("id"), why);
+    REQUIRE(ix);
+    ix->adopt_settings(s);
+    std::mt19937 rng(7);
+    const std::string alphabet = "abcABC x";
+    const auto text = [&](size_t n) {
+        std::string t;
+        for (size_t i = 0; i < n; ++i)
+            t += alphabet[rng() % alphabet.size()];
+        return t;
+    };
+    std::map<std::string, std::pair<std::string, std::string>> live;
+    std::unique_ptr<search_index> reader;
+    for (int round = 0; round < 40; ++round)
+    {
+        std::vector<std::string> docs;
+        for (int k = 0; k < 5; ++k)
+        {
+            const std::string id = std::to_string(rng() % 60), t = text(rng() % 12), u = text(rng() % 12);
+            live[id] = {t, u};
+            docs.push_back("{\"id\":\"" + id + "\",\"t\":\"" + t + "\",\"u\":\"" + u + "\",\"f\":\"v" +
+                           std::to_string(round % 3) + "\"}");
+        }
+        add(*ix, docs);
+        if (round % 4 == 3)
+        {
+            const std::string gone = live.begin()->first;
+            live.erase(gone);
+            remove(*ix, gone);
+        }
+        if (auto m = ix->plan_merge())
+        {
+            REQUIRE(m->ok);
+            ix->publish_merge(*m);
+        }
+        ix->collect();
+        if (round == 5)
+        {
+            search_index::options r = o;
+            r.reader = true;
+            reader = search_index::open(r, why);
+            REQUIRE_MESSAGE(reader, why);
+            reader->adopt_settings(s);
+        }
+        if (reader)
+            CHECK(reader->refresh(why));
+        for (int k = 0; k < 30; ++k)
+        {
+            const std::string needle = text(1 + rng() % 5);
+            std::vector<uint32_t> want_grams;
+            grams_of(needle, want_grams);
+            std::set<std::string> want;
+            for (const auto& [id, tu] : live)
+            {
+                std::vector<uint32_t> have;
+                grams_of(tu.first, have);
+                grams_of(tu.second, have);
+                std::sort(have.begin(), have.end());
+                if (std::includes(have.begin(), have.end(), want_grams.begin(), want_grams.end()))
+                    want.insert(id);
+            }
+            for (const search_index* x : {ix.get(), reader.get()})
+            {
+                if (!x)
+                    continue;
+                const view& vw = *x->current();
+                std::set<std::string> got;
+                for (const ordinal d : vw.with_grams(needle).to_vector())
+                {
+                    const jvalue doc = parse(std::string(vw.doc(d)));
+                    got.insert(value_at(doc, "id")->s);
+                }
+                INFO(needle, " round ", round);
+                CHECK(got == want);
+            }
+        }
+    }
+    // Words only of `t`, facet values only of `f`.
+    add(*ix, {"{\"id\":\"w\",\"t\":\"alpha\",\"u\":\"bravo\",\"f\":\"v9\"}"});
+    const view& vw = *ix->current();
+    CHECK(ids(vw, q("alpha")) == v{"w"});
+    CHECK(ids(vw, q("bravo")).empty());
+    CHECK(vw.values_of("t").strings.empty());
+    CHECK(!vw.values_of("f").strings.empty());
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
+}
+
+TEST_CASE("run postings find exactly the documents whose fields hold a string of run bytes, across batches, merges, deletes and a reader")
+{
+    char tmpl[] = "/tmp/skl-search-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    const std::string dir = std::string(tmpl) + "/r";
+    auto s = std::make_shared<index_settings>();
+    s->roles.words = std::vector<std::string>{"t"};
+    s->roles.facets = std::vector<std::string>{};
+    s->roles.runs = {"t", "u"};
+    std::string why;
+    search_index::options o;
+    o.dir = dir;
+    o.sync = false;
+    o.max_segments = 3;
+    auto ix = search_index::create(o, std::string("id"), why);
+    REQUIRE(ix);
+    ix->adopt_settings(s);
+    std::mt19937 rng(11);
+    // Run bytes of either case, two bytes of one code point, and bytes between runs.
+    const std::vector<std::string> pieces{"a", "b", "c", "A", "B", "1", "\xc3\xa9", " ", "-", "."};
+    const auto text = [&](size_t n, size_t kinds) {
+        std::string t;
+        for (size_t i = 0; i < n; ++i)
+            t += pieces[rng() % kinds];
+        return t;
+    };
+    const auto low = [](std::string x) {
+        for (char& c : x)
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c + 32);
+        return x;
+    };
+    std::map<std::string, std::pair<std::string, std::string>> live;
+    std::unique_ptr<search_index> reader;
+    for (int round = 0; round < 40; ++round)
+    {
+        std::vector<std::string> docs;
+        for (int k = 0; k < 5; ++k)
+        {
+            const std::string id = std::to_string(rng() % 60), t = text(rng() % 14, pieces.size()),
+                              u = text(rng() % 14, pieces.size());
+            live[id] = {t, u};
+            docs.push_back("{\"id\":\"" + id + "\",\"t\":\"" + t + "\",\"u\":\"" + u + "\"}");
+        }
+        add(*ix, docs);
+        if (round % 4 == 3)
+        {
+            const std::string gone = live.begin()->first;
+            live.erase(gone);
+            remove(*ix, gone);
+        }
+        if (auto m = ix->plan_merge())
+        {
+            REQUIRE(m->ok);
+            ix->publish_merge(*m);
+        }
+        ix->collect();
+        if (round == 5)
+        {
+            search_index::options r = o;
+            r.reader = true;
+            reader = search_index::open(r, why);
+            REQUIRE_MESSAGE(reader, why);
+            reader->adopt_settings(s);
+        }
+        if (reader)
+            CHECK(reader->refresh(why));
+        for (int k = 0; k < 30; ++k)
+        {
+            // Run bytes only: the first seven pieces.
+            const std::string needle = text(1 + rng() % 4, 7);
+            const bool only_u = k % 3 == 0;
+            std::set<std::string> want;
+            for (const auto& [id, tu] : live)
+                if ((!only_u && low(tu.first).find(low(needle)) != std::string::npos) ||
+                    low(tu.second).find(low(needle)) != std::string::npos)
+                    want.insert(id);
+            for (const search_index* x : {ix.get(), reader.get()})
+            {
+                if (!x)
+                    continue;
+                const view& vw = *x->current();
+                std::set<std::string> got;
+                bitmap unsure;
+                const std::vector<std::string> fields = only_u ? std::vector<std::string>{"u"}
+                                                               : std::vector<std::string>{"t", "u"};
+                for (const ordinal d : vw.with_runs(needle, fields, unsure).to_vector())
+                {
+                    const jvalue doc = parse(std::string(vw.doc(d)));
+                    got.insert(value_at(doc, "id")->s);
+                }
+                INFO(needle, " round ", round, only_u ? " in u" : " in t and u");
+                CHECK(unsure.empty());
+                CHECK(got == want);
+            }
+        }
+    }
+    // A segment made without run postings says its documents are unsure.
+    auto plain = search_index::create(search_index::options{}, std::string("id"), why);
+    REQUIRE(plain);
+    add(*plain, {"{\"id\":\"p\",\"t\":\"abc\"}"});
+    bitmap unsure;
+    CHECK(plain->current()->with_runs("abc", {"t"}, unsure).empty());
+    CHECK(unsure.size() == 1);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
+}
+
 namespace
 {
 // Restricted Damerau-Levenshtein (adjacent transpositions, each place edited once), the walk's distance.

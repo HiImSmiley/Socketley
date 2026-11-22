@@ -1,7 +1,9 @@
 #include "index.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <iterator>
 #include <cmath>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -75,6 +77,121 @@ std::string_view view::doc(ordinal o) const
 {
     size_t s = 0, l = 0;
     return locate(o, s, l) ? std::string_view(segs[s]->docs[l]) : std::string_view();
+}
+
+bitmap view::with_grams(std::string_view needle) const
+{
+    std::vector<uint32_t> grams;
+    grams_of(needle, grams);
+    if (grams.empty())
+        return live;
+    std::vector<ordinal> out, next;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        const segment& s = *segs[i];
+        std::vector<std::pair<const ordinal*, const ordinal*>> ranges;
+        for (const uint32_t g : grams)
+        {
+            const auto r = s.gram_range(g);
+            if (r.first == r.second)
+            {
+                ranges.clear();
+                break;
+            }
+            ranges.push_back(r);
+        }
+        if (ranges.empty())
+            continue;
+        std::sort(ranges.begin(), ranges.end(),
+                  [](const auto& a, const auto& b) { return a.second - a.first < b.second - b.first; });
+        std::vector<ordinal> have(ranges[0].first, ranges[0].second);
+        for (size_t k = 1; k < ranges.size() && !have.empty(); ++k)
+        {
+            next.clear();
+            std::set_intersection(have.begin(), have.end(), ranges[k].first, ranges[k].second, std::back_inserter(next));
+            have.swap(next);
+        }
+        for (const ordinal o : have)
+            if (!deleted[i]->contains(o))
+                out.push_back(o);
+    }
+    std::sort(out.begin(), out.end());
+    return bitmap::from_sorted(out);
+}
+
+bitmap view::with_runs(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const
+{
+    std::string low(needle);
+    for (char& c : low)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + 32);
+    std::vector<uint16_t> fids;
+    for (const auto& f : names)
+        if (const int id = fields->find(f); id >= 0)
+            fids.push_back(static_cast<uint16_t>(id));
+    std::sort(fids.begin(), fids.end());
+    std::vector<uint32_t> grams;
+    grams_of(low, grams);
+    bitmap out;
+    std::vector<uint32_t> have, next;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        const segment& s = *segs[i];
+        if (!s.has_runs)
+        {
+            unsure |= s.all() - *deleted[i];
+            continue;
+        }
+        bitmap found;
+        const auto take = [&](uint32_t r) {
+            const std::string& run = s.runs[r];
+            const auto fid = static_cast<uint16_t>(static_cast<unsigned char>(run[0]) << 8 | static_cast<unsigned char>(run[1]));
+            if (!std::binary_search(fids.begin(), fids.end(), fid) ||
+                std::string_view(run).substr(2).find(low) == std::string_view::npos)
+                return;
+            found |= bitmap::from_sorted(s.run_docs.data() + s.run_off[r], s.run_off[r + 1] - s.run_off[r]);
+        };
+        if (!grams.empty())
+        {
+            // The runs holding every trigram of the needle, the rarest trigram's first.
+            std::vector<std::pair<const uint32_t*, const uint32_t*>> ranges;
+            for (const uint32_t g : grams)
+            {
+                const auto it = std::lower_bound(s.run_gram_keys.begin(), s.run_gram_keys.end(), g);
+                if (it == s.run_gram_keys.end() || *it != g)
+                {
+                    ranges.clear();
+                    break;
+                }
+                const size_t k = static_cast<size_t>(it - s.run_gram_keys.begin());
+                ranges.emplace_back(s.run_gram_runs.data() + s.run_gram_off[k], s.run_gram_runs.data() + s.run_gram_off[k + 1]);
+            }
+            if (ranges.empty())
+                continue;
+            std::sort(ranges.begin(), ranges.end(),
+                      [](const auto& a, const auto& b) { return a.second - a.first < b.second - b.first; });
+            have.assign(ranges[0].first, ranges[0].second);
+            for (size_t k = 1; k < ranges.size() && !have.empty(); ++k)
+            {
+                next.clear();
+                std::set_intersection(have.begin(), have.end(), ranges[k].first, ranges[k].second, std::back_inserter(next));
+                have.swap(next);
+            }
+            for (const uint32_t r : have)
+                take(r);
+        }
+        else
+            // A needle of one or two bytes: every run of the fields asked, each field's runs standing together.
+            for (const uint16_t fid : fids)
+            {
+                const std::string from{static_cast<char>(fid >> 8), static_cast<char>(fid & 0xff)};
+                for (auto it = std::lower_bound(s.runs.begin(), s.runs.end(), from);
+                     it != s.runs.end() && it->compare(0, 2, from) == 0; ++it)
+                    take(static_cast<uint32_t>(it - s.runs.begin()));
+            }
+        out |= found - *deleted[i];
+    }
+    return out;
 }
 
 std::optional<ordinal> view::find_key(std::string_view key) const
@@ -431,20 +548,19 @@ std::unique_ptr<index> index::create(const options& opts, std::optional<std::str
     return ix;
 }
 
-std::unique_ptr<index> index::open(const options& opts, std::string& why)
+bool index::load(std::string& why)
 {
-    std::unique_ptr<index> ix(new index(opts));
     std::string text;
-    if (!read_whole_file(opts.dir + "/MANIFEST", text))
+    if (!read_whole_file(m_opts.dir + "/MANIFEST", text))
     {
-        why = "no manifest in " + opts.dir;
-        return nullptr;
+        why = "no manifest in " + m_opts.dir;
+        return false;
     }
     json::jvalue m;
     if (!json::json_reader(text).document(m))
     {
-        why = "the manifest of " + opts.dir + " is not JSON";
-        return nullptr;
+        why = "the manifest of " + m_opts.dir + " is not JSON";
+        return false;
     }
     const jvalue* segs = value_at(m, "segments");
     const jvalue* names = value_at(m, "fields");
@@ -452,8 +568,8 @@ std::unique_ptr<index> index::open(const options& opts, std::string& why)
     const jvalue* settings = value_at(m, "settings");
     if (!segs || segs->k != jvalue::kind::array || !names || names->k != jvalue::kind::array)
     {
-        why = "the manifest of " + opts.dir + " lacks its segments";
-        return nullptr;
+        why = "the manifest of " + m_opts.dir + " lacks its segments";
+        return false;
     }
     auto fields = std::make_shared<field_map>();
     for (const jvalue& n : names->items)
@@ -464,23 +580,47 @@ std::unique_ptr<index> index::open(const options& opts, std::string& why)
     {
         uint64_t id = 0;
         std::from_chars(s.s.data(), s.s.data() + s.s.size(), id);
+        // A segment already held is the same file: segment files are written once and never changed.
+        const auto held = std::find(m_seg_ids.begin(), m_seg_ids.end(), id);
+        if (m_view && held != m_seg_ids.end())
+        {
+            list.push_back(m_view->segs[static_cast<size_t>(held - m_seg_ids.begin())]);
+            ids.push_back(id);
+            continue;
+        }
         std::string bytes;
         auto seg = std::make_shared<segment>();
-        if (!read_whole_file(opts.dir + "/" + seg_name(id), bytes) || !segment::read(bytes, *seg))
+        if (!read_whole_file(m_opts.dir + "/" + seg_name(id), bytes) || !segment::read(bytes, *seg))
         {
-            why = "segment " + std::to_string(id) + " of " + opts.dir + " is damaged";
-            return nullptr;
+            why = "segment " + std::to_string(id) + " of " + m_opts.dir + " is damaged";
+            return false;
         }
         seg->index_keys();
-        ix->m_next_seg = std::max(ix->m_next_seg, id + 1);
+        m_next_seg = std::max(m_next_seg, id + 1);
         list.push_back(std::move(seg));
         ids.push_back(id);
     }
     std::optional<std::string> primary;
     if (pk && pk->k == jvalue::kind::string)
         primary = pk->s;
-    ix->republish(std::move(list), std::move(ids), std::move(fields), std::make_shared<index_settings>(),
-                  settings && settings->k == jvalue::kind::string ? settings->s : std::string(), primary);
+    republish(std::move(list), std::move(ids), std::move(fields),
+              m_view ? m_view->settings : std::make_shared<index_settings>(),
+              settings && settings->k == jvalue::kind::string ? settings->s : std::string(), primary);
+    return true;
+}
+
+std::unique_ptr<index> index::open(const options& opts, std::string& why)
+{
+    std::unique_ptr<index> ix(new index(opts));
+    if (!ix->manifest_changed() || !ix->load(why))
+    {
+        if (why.empty())
+            why = "no manifest in " + opts.dir;
+        return nullptr;
+    }
+    // A reader keeps no files of its own: what it does not name may be the writer's next segment.
+    if (opts.reader)
+        return ix;
     const view& v = *ix->m_view;
     for (size_t i = 0; i < v.segs.size(); ++i)
         for (size_t l = 0; l < v.segs[i]->size(); ++l)
@@ -504,6 +644,31 @@ std::unique_ptr<index> index::open(const options& opts, std::string& why)
         ::closedir(d);
     }
     return ix;
+}
+
+bool index::manifest_changed()
+{
+    struct stat st{};
+    if (::stat((m_opts.dir + "/MANIFEST").c_str(), &st) != 0)
+        return false;
+    const std::array<uint64_t, 4> stamp{static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size),
+                                        static_cast<uint64_t>(st.st_mtim.tv_sec),
+                                        static_cast<uint64_t>(st.st_mtim.tv_nsec)};
+    if (stamp == m_manifest_stamp)
+        return false;
+    m_manifest_stamp = stamp;
+    return true;
+}
+
+bool index::refresh(std::string& why)
+{
+    if (!m_opts.reader || !manifest_changed())
+        return true;
+    if (load(why))
+        return true;
+    // A segment the writer merged away meanwhile: the next manifest names what replaced it.
+    m_manifest_stamp = {};
+    return false;
 }
 
 void index::adopt_settings(std::shared_ptr<const index_settings> settings)
@@ -749,7 +914,7 @@ built_batch index::build(staged_batch& staged) const
                             ? m_view->cutter
                             : std::make_shared<text_cutter>(staged.settings->text());
     auto seg = build_segment(staged.docs, staged.rebuild ? std::vector<ordinal>{} : staged.tombstones, staged.fields,
-                             *cutter);
+                             *cutter, &staged.settings->roles);
     seg->index_keys();
     b.seg_id = m_next_seg;
     std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;

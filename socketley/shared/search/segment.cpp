@@ -239,6 +239,53 @@ void segment::index_keys()
         }
 }
 
+void grams_of(std::string_view s, std::vector<uint32_t>& out)
+{
+    const size_t from = out.size();
+    for (size_t i = 0; i + 3 <= s.size(); ++i)
+        out.push_back(gram_key(static_cast<unsigned char>(s[i]), static_cast<unsigned char>(s[i + 1]),
+                               static_cast<unsigned char>(s[i + 2])));
+    std::sort(out.begin() + static_cast<ptrdiff_t>(from), out.end());
+    out.erase(std::unique(out.begin() + static_cast<ptrdiff_t>(from), out.end()), out.end());
+}
+
+void segment::index_runs()
+{
+    std::vector<std::pair<uint32_t, uint32_t>> pairs;
+    std::vector<uint32_t> g;
+    for (uint32_t r = 0; r < runs.size(); ++r)
+    {
+        g.clear();
+        grams_of(std::string_view(runs[r]).substr(2), g);
+        for (const uint32_t x : g)
+            pairs.emplace_back(x, r);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    run_gram_keys.clear();
+    run_gram_off.clear();
+    run_gram_runs.clear();
+    run_gram_runs.reserve(pairs.size());
+    for (size_t i = 0; i < pairs.size(); ++i)
+    {
+        if (i == 0 || pairs[i].first != pairs[i - 1].first)
+        {
+            run_gram_keys.push_back(pairs[i].first);
+            run_gram_off.push_back(static_cast<uint32_t>(run_gram_runs.size()));
+        }
+        run_gram_runs.push_back(pairs[i].second);
+    }
+    run_gram_off.push_back(static_cast<uint32_t>(run_gram_runs.size()));
+}
+
+std::pair<const ordinal*, const ordinal*> segment::gram_range(uint32_t g) const
+{
+    const auto it = std::lower_bound(gram_keys.begin(), gram_keys.end(), g);
+    if (it == gram_keys.end() || *it != g)
+        return {nullptr, nullptr};
+    const size_t k = static_cast<size_t>(it - gram_keys.begin());
+    return {gram_docs.data() + gram_off[k], gram_docs.data() + gram_off[k + 1]};
+}
+
 int64_t segment::local(ordinal o) const
 {
     const auto it = std::lower_bound(ordinals.begin(), ordinals.end(), o);
@@ -254,7 +301,12 @@ size_t segment::memory() const
 {
     size_t n = ordinals.capacity() * 4 + post_doc.capacity() * 4 + post_pos.capacity() * 4 + positions.capacity() * 4 +
                word_post.capacity() * 4 + doc_fields.capacity() * 4 + field_words.capacity() * 4 +
-               tombstones.capacity() * 4 + geo_doc.capacity() * 20;
+               tombstones.capacity() * 4 + geo_doc.capacity() * 20 +
+               4 * (gram_keys.capacity() + gram_off.capacity() + gram_docs.capacity()) +
+               4 * (run_off.capacity() + run_docs.capacity() + run_gram_keys.capacity() + run_gram_off.capacity() +
+                    run_gram_runs.capacity() + cut.capacity());
+    for (const auto& r : runs)
+        n += r.capacity() + sizeof(std::string);
     for (const auto& k : keys)
         n += k.capacity() + sizeof(std::string);
     for (const auto& d : docs)
@@ -299,7 +351,20 @@ struct builder
     };
     std::unordered_map<uint16_t, facet_build> facets;
     std::unordered_map<uint16_t, uint32_t> field_docs;
+    // (trigram, document) of the fields given grams, each pair once.
+    std::vector<std::pair<uint32_t, ordinal>> grams;
+    // The runs of the fields given runs by number, and (run, document) each pair once.
+    std::unordered_map<std::string, uint32_t> run_ids;
+    std::vector<std::string> run_names;
+    std::vector<std::pair<uint32_t, ordinal>> runs;
+    // Documents with words past the last position.
+    std::vector<ordinal> cut;
 };
+
+bool named(const std::vector<std::string>& list, std::string_view path)
+{
+    return std::find(list.begin(), list.end(), path) != list.end();
+}
 
 constexpr size_t max_word_bytes = 250;
 constexpr uint32_t max_position = 65536;
@@ -308,8 +373,8 @@ constexpr uint32_t max_position = 65536;
 class flattener
 {
 public:
-    flattener(builder& b, field_map& fields, const text_cutter& cutter, ordinal o)
-        : m_b(b), m_fields(fields), m_cutter(cutter), m_o(o)
+    flattener(builder& b, field_map& fields, const text_cutter& cutter, ordinal o, const field_roles* roles)
+        : m_b(b), m_fields(fields), m_cutter(cutter), m_o(o), m_roles(roles)
     {
     }
 
@@ -317,6 +382,16 @@ public:
     {
         for (const auto& [name, value] : doc.members)
             member(name, value, false);
+        std::sort(m_grams.begin(), m_grams.end());
+        m_grams.erase(std::unique(m_grams.begin(), m_grams.end()), m_grams.end());
+        for (const uint32_t g : m_grams)
+            m_b.grams.emplace_back(g, m_o);
+        std::sort(m_runs.begin(), m_runs.end());
+        m_runs.erase(std::unique(m_runs.begin(), m_runs.end()), m_runs.end());
+        for (const uint32_t r : m_runs)
+            m_b.runs.emplace_back(r, m_o);
+        if (m_cut)
+            m_b.cut.push_back(m_o);
         for (const auto& [fid, n] : m_counts)
             m_field_words.push_back(uint32_t{fid} << 16 | std::min<uint32_t>(n, 0xffff));
         std::sort(m_field_words.begin(), m_field_words.end());
@@ -419,6 +494,33 @@ private:
 
     void leaf(const std::string& path, uint16_t id, const jvalue& v)
     {
+        const bool facet = !m_roles || !m_roles->facets || named(*m_roles->facets, path);
+        const bool cut = !m_roles || !m_roles->words || named(*m_roles->words, path);
+        if (m_roles && v.k == jvalue::kind::string && named(m_roles->grams, path))
+            grams_of(v.s, m_grams);
+        if (m_roles && v.k == jvalue::kind::string && named(m_roles->runs, path))
+            runs_of(id, v.s);
+        if (!facet)
+        {
+            if (cut && v.k != jvalue::kind::null)
+            {
+                counter& c = m_counters[id];
+                if (c.called && c.at >= max_position)
+                {
+                    m_cut = true;
+                    return;
+                }
+                std::string number;
+                std::string_view text = v.s;
+                if (v.k == jvalue::kind::boolean)
+                    text = v.b ? "true" : "false";
+                else if (v.k == jvalue::kind::number)
+                    text = number = number_text(v.s);
+                const uint32_t start = call(id);
+                words(id, text, start);
+            }
+            return;
+        }
         auto& f = m_b.facets[id];
         std::string text;
         switch (v.k)
@@ -456,10 +558,14 @@ private:
             }
             default: return;
         }
-        (void)path;
         counter& c = m_counters[id];
-        if (c.called && c.at >= max_position)
+        if (!cut)
             return;
+        if (c.called && c.at >= max_position)
+        {
+            m_cut = true;
+            return;
+        }
         const uint32_t start = call(id);
         words(id, text, start);
     }
@@ -495,7 +601,10 @@ private:
             first = false;
             hard = false;
             if (pos >= max_position)
+            {
+                m_cut = true;
                 break;
+            }
             c.at = pos;
             if (p.kind == piece_kind::stop_word || p.lemma.size() > max_word_bytes)
                 continue;
@@ -515,6 +624,31 @@ private:
     std::unordered_map<uint16_t, uint32_t> m_counts;
     std::vector<uint16_t> m_seen;
     std::vector<piece> m_pieces;
+    const field_roles* m_roles;
+    std::vector<uint32_t> m_grams;
+    std::vector<uint32_t> m_runs;
+    bool m_cut{false};
+
+    // Each run of `s`, ASCII letters folded, numbered in the batch after field `id`.
+    void runs_of(uint16_t id, std::string_view s)
+    {
+        std::string key;
+        for (size_t i = 0; i < s.size();)
+        {
+            if (!run_byte(static_cast<unsigned char>(s[i])))
+            {
+                ++i;
+                continue;
+            }
+            key.assign({static_cast<char>(id >> 8), static_cast<char>(id & 0xff)});
+            for (; i < s.size() && run_byte(static_cast<unsigned char>(s[i])); ++i)
+                key += s[i] >= 'A' && s[i] <= 'Z' ? static_cast<char>(s[i] + 32) : s[i];
+            const auto [it, fresh] = m_b.run_ids.try_emplace(key, static_cast<uint32_t>(m_b.run_names.size()));
+            if (fresh)
+                m_b.run_names.push_back(key);
+            m_runs.push_back(it->second);
+        }
+    }
 };
 
 bitmap sorted_bitmap(std::vector<ordinal>& v)
@@ -539,7 +673,7 @@ bool coordinate(const jvalue* v, double& out)
 }   // namespace
 
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
-                                       field_map& fields, const text_cutter& cutter)
+                                       field_map& fields, const text_cutter& cutter, const field_roles* roles)
 {
     std::sort(docs.begin(), docs.end(), [](const staged_doc& a, const staged_doc& b) { return a.o < b.o; });
     auto seg = std::make_shared<segment>();
@@ -553,7 +687,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         std::string text;
         write_json(text, d.doc);
         seg->docs.push_back(std::move(text));
-        flattener f(b, fields, cutter, d.o);
+        flattener f(b, fields, cutter, d.o, roles);
         f.document(d.doc);
         seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
         seg->field_words.insert(seg->field_words.end(), f.m_field_words.begin(), f.m_field_words.end());
@@ -630,6 +764,49 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         out.empties = sorted_bitmap(f.empties);
     }
     seg->field_docs = std::move(b.field_docs);
+    std::sort(b.grams.begin(), b.grams.end());
+    seg->gram_docs.reserve(b.grams.size());
+    for (size_t i = 0; i < b.grams.size(); ++i)
+    {
+        if (i == 0 || b.grams[i].first != b.grams[i - 1].first)
+        {
+            seg->gram_keys.push_back(b.grams[i].first);
+            seg->gram_off.push_back(static_cast<uint32_t>(seg->gram_docs.size()));
+        }
+        seg->gram_docs.push_back(b.grams[i].second);
+    }
+    if (!seg->gram_keys.empty())
+        seg->gram_off.push_back(static_cast<uint32_t>(seg->gram_docs.size()));
+    if (roles && !roles->runs.empty())
+    {
+        seg->has_runs = true;
+        // Runs in byte order, each batch number mapped to its place there.
+        std::vector<uint32_t> order(b.run_names.size()), place(b.run_names.size());
+        for (uint32_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return b.run_names[x] < b.run_names[y]; });
+        seg->runs.reserve(order.size());
+        for (uint32_t i = 0; i < order.size(); ++i)
+        {
+            place[order[i]] = i;
+            seg->runs.push_back(std::move(b.run_names[order[i]]));
+        }
+        for (auto& [r, o] : b.runs)
+            r = place[r];
+        std::sort(b.runs.begin(), b.runs.end());
+        seg->run_off.assign(seg->runs.size() + 1, 0);
+        seg->run_docs.reserve(b.runs.size());
+        for (const auto& [r, o] : b.runs)
+        {
+            ++seg->run_off[r + 1];
+            seg->run_docs.push_back(o);
+        }
+        for (size_t i = 1; i < seg->run_off.size(); ++i)
+            seg->run_off[i] += seg->run_off[i - 1];
+        seg->index_runs();
+        seg->cut = std::move(b.cut);
+        std::sort(seg->cut.begin(), seg->cut.end());
+    }
     return seg;
 }
 
@@ -804,6 +981,81 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
         seg->geo_doc = std::move(d);
         seg->geo_lat = std::move(la);
         seg->geo_lng = std::move(ln);
+    }
+    // Trigram postings: per trigram, the live documents of every part, which are distinct across parts.
+    {
+        std::vector<size_t> at(parts.size(), 0);
+        for (;;)
+        {
+            uint32_t g = UINT32_MAX;
+            bool any = false;
+            for (uint32_t p = 0; p < parts.size(); ++p)
+                if (at[p] < parts[p]->gram_keys.size() && (!any || parts[p]->gram_keys[at[p]] < g))
+                {
+                    g = parts[p]->gram_keys[at[p]];
+                    any = true;
+                }
+            if (!any)
+                break;
+            const size_t first = seg->gram_docs.size();
+            for (uint32_t p = 0; p < parts.size(); ++p)
+            {
+                const segment& s = *parts[p];
+                if (at[p] >= s.gram_keys.size() || s.gram_keys[at[p]] != g)
+                    continue;
+                for (uint32_t i = s.gram_off[at[p]]; i < s.gram_off[at[p] + 1]; ++i)
+                    if (!deleted[p].contains(s.gram_docs[i]))
+                        seg->gram_docs.push_back(s.gram_docs[i]);
+                ++at[p];
+            }
+            if (seg->gram_docs.size() == first)
+                continue;
+            std::sort(seg->gram_docs.begin() + static_cast<ptrdiff_t>(first), seg->gram_docs.end());
+            seg->gram_keys.push_back(g);
+            seg->gram_off.push_back(static_cast<uint32_t>(first));
+        }
+        seg->gram_off.push_back(static_cast<uint32_t>(seg->gram_docs.size()));
+        if (seg->gram_keys.empty())
+            seg->gram_off.clear();
+    }
+    // Run postings, where every part has them: per run, the live documents of every part.
+    if (std::all_of(parts.begin(), parts.end(), [](const auto& p) { return p->has_runs; }))
+    {
+        seg->has_runs = true;
+        seg->run_off.push_back(0);
+        std::vector<size_t> at(parts.size(), 0);
+        for (;;)
+        {
+            const std::string* r = nullptr;
+            for (uint32_t p = 0; p < parts.size(); ++p)
+                if (at[p] < parts[p]->runs.size() && (!r || parts[p]->runs[at[p]] < *r))
+                    r = &parts[p]->runs[at[p]];
+            if (!r)
+                break;
+            const std::string run = *r;
+            const size_t first = seg->run_docs.size();
+            for (uint32_t p = 0; p < parts.size(); ++p)
+            {
+                const segment& s = *parts[p];
+                if (at[p] >= s.runs.size() || s.runs[at[p]] != run)
+                    continue;
+                for (uint32_t i = s.run_off[at[p]]; i < s.run_off[at[p] + 1]; ++i)
+                    if (!deleted[p].contains(s.run_docs[i]))
+                        seg->run_docs.push_back(s.run_docs[i]);
+                ++at[p];
+            }
+            if (seg->run_docs.size() == first)
+                continue;
+            std::sort(seg->run_docs.begin() + static_cast<ptrdiff_t>(first), seg->run_docs.end());
+            seg->runs.push_back(run);
+            seg->run_off.push_back(static_cast<uint32_t>(seg->run_docs.size()));
+        }
+        seg->index_runs();
+        for (uint32_t p = 0; p < parts.size(); ++p)
+            for (const ordinal o : parts[p]->cut)
+                if (!deleted[p].contains(o))
+                    seg->cut.push_back(o);
+        std::sort(seg->cut.begin(), seg->cut.end());
     }
     return seg;
 }
@@ -994,6 +1246,31 @@ void segment::write(std::string& out) const
         put_v(out, id);
         put_v(out, field_docs.at(id));
     }
+    // The trigram postings come last and only where there are any or run postings follow, so a segment written before
+    // them reads as one; then the run postings, where it has them.
+    if (!gram_keys.empty() || has_runs)
+    {
+        put_u32s(out, gram_keys, true);
+        put_u32s(out, gram_keys.empty() ? std::vector<uint32_t>{0} : gram_off, true);
+        put_v(out, gram_docs.size());
+        for (size_t k = 0; k < gram_keys.size(); ++k)
+            for (uint32_t i = gram_off[k], prev = 0; i < gram_off[k + 1]; prev = gram_docs[i++])
+                put_v(out, gram_docs[i] - prev);
+    }
+    if (has_runs)
+    {
+        put_v(out, runs.size());
+        for (const auto& r : runs)
+            put_s(out, r);
+        put_v(out, run_docs.size());
+        for (size_t k = 0; k < runs.size(); ++k)
+        {
+            put_v(out, run_off[k + 1] - run_off[k]);
+            for (uint32_t i = run_off[k], prev = 0; i < run_off[k + 1]; prev = run_docs[i++])
+                put_v(out, run_docs[i] - prev);
+        }
+        put_u32s(out, cut, true);
+    }
     bytes::append32(out, crc::crc32c(std::string_view(out).substr(body)));
 }
 
@@ -1075,6 +1352,64 @@ bool segment::read(std::string_view in, segment& out)
         if (id > 0xffff || n > 0xffffffffu)
             return false;
         out.field_docs[static_cast<uint16_t>(id)] = static_cast<uint32_t>(n);
+    }
+    if (r.ok && r.at < body.size())
+    {
+        r.u32s(out.gram_keys, true);
+        r.u32s(out.gram_off, true);
+        const size_t n = r.count();
+        if (!r.ok || out.gram_off.size() != out.gram_keys.size() + 1 || out.gram_off.front() != 0 ||
+            out.gram_off.back() != n || !ascending(out.gram_keys, true) || !ascending(out.gram_off, false))
+            return false;
+        out.gram_docs.resize(n);
+        for (size_t k = 0; k < out.gram_keys.size() && r.ok; ++k)
+        {
+            uint64_t prev = 0;
+            for (uint32_t i = out.gram_off[k]; i < out.gram_off[k + 1] && r.ok; ++i)
+            {
+                const uint64_t x = r.v() + prev;
+                if (x > 0xffffffffu || (i > out.gram_off[k] && x == prev))
+                    return false;
+                out.gram_docs[i] = static_cast<uint32_t>(prev = x);
+            }
+        }
+        if (out.gram_keys.empty())
+            out.gram_off.clear();
+    }
+    if (r.ok && r.at < body.size())
+    {
+        const size_t n = r.count(3);
+        out.runs.reserve(n);
+        for (size_t k = 0; k < n && r.ok; ++k)
+        {
+            const std::string_view run = r.s();
+            if (run.size() < 3 || (k > 0 && !(out.runs.back() < run)))
+                return false;
+            out.runs.emplace_back(run);
+        }
+        const size_t total = r.count();
+        out.run_off.assign(1, 0);
+        out.run_docs.reserve(total);
+        for (size_t k = 0; k < out.runs.size() && r.ok; ++k)
+        {
+            const size_t m = r.count();
+            if (m == 0 || out.run_docs.size() + m > total)
+                return false;
+            uint64_t prev = 0;
+            for (size_t i = 0; i < m && r.ok; ++i)
+            {
+                const uint64_t x = r.v() + prev;
+                if (x > 0xffffffffu || (i > 0 && x == prev))
+                    return false;
+                out.run_docs.push_back(static_cast<uint32_t>(prev = x));
+            }
+            out.run_off.push_back(static_cast<uint32_t>(out.run_docs.size()));
+        }
+        r.u32s(out.cut, true);
+        if (!r.ok || out.run_docs.size() != total || !ascending(out.cut, true))
+            return false;
+        out.has_runs = true;
+        out.index_runs();
     }
     return r.ok && r.at == body.size();
 }

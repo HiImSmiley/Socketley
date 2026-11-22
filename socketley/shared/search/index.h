@@ -4,6 +4,7 @@
 // nothing changes after; a write makes the next one. Writing a batch has three steps so the work that blocks can run
 // off the loop: stage() decides what changes (on the loop), build() makes the segment and writes it and the manifest
 // to disk (anywhere), publish() makes it what new views see (on the loop, after build).
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -54,6 +55,8 @@ struct index_settings
     std::optional<uint32_t> search_cutoff_ms;
     // Han and kana cut into pairs.
     bool cjk_pairs{true};
+    // What the owner has each field used for; not a Meilisearch setting, so never written with them.
+    field_roles roles;
 
     text_rules text() const;
     // Whether the text cutting rules of two settings differ, so the documents must be cut again.
@@ -85,6 +88,13 @@ struct view
     std::optional<ordinal> find_key(std::string_view key) const;
     // The documents per field name, for Meilisearch's fieldDistribution.
     std::map<std::string, uint64_t> field_distribution() const;
+    // The documents whose gram fields hold every trigram of `needle`, ASCII letters of either case alike: those that may
+    // hold it as a substring.  Every document where it has fewer than three bytes.
+    bitmap with_grams(std::string_view needle) const;
+    // The documents where one of the fields `names` holds `needle`, ASCII letters of either case alike: exactly those, where the
+    // needle is one or more run bytes (run_byte()) and every segment has run postings.  The documents of a segment
+    // without them are added to `unsure` and not to the answer.
+    bitmap with_runs(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const;
     // The documents a filter matches; the fields it names are not checked here.
     bitmap filtered(const filter_node& f, bool contains_enabled = true) const;
     // A field's documents by normalized string value, for facets and sorting; numbers separately.
@@ -144,6 +154,8 @@ public:
         std::string dir;          // empty: kept in memory only
         bool sync{true};          // fdatasync segment files and the manifest
         size_t max_segments{10};
+        // Follows another process's writes with refresh() and writes nothing itself.
+        bool reader{false};
     };
 
     // Reads the manifest and every segment; blocking, so off the loop. Null with `why` where the index is damaged.
@@ -153,6 +165,9 @@ public:
                                          std::string& why);
 
     std::shared_ptr<const view> current() const { return m_view; }
+    // A reader's view brought up to the manifest on disk where it changed; false with `why` where it could not be
+    // read (a segment merged away between the manifest and its read), the view then as it was.
+    bool refresh(std::string& why);
     const options& opts() const { return m_opts; }
 
     // The changes of `ops` against the current view, under `settings` where given (else the current ones).
@@ -177,6 +192,10 @@ public:
 
 private:
     index(options o) : m_opts(std::move(o)) {}
+    // The manifest and the segments it names read, those held already kept.
+    bool load(std::string& why);
+    // Whether the manifest's file differs from the one last read, noted as read.
+    bool manifest_changed();
     void republish(std::vector<std::shared_ptr<const segment>> segs, std::vector<uint64_t> ids,
                    std::shared_ptr<const field_map> fields, std::shared_ptr<const index_settings> settings,
                    std::string settings_text, std::optional<std::string> pk);
@@ -189,6 +208,7 @@ private:
     std::unordered_map<std::string, ordinal> m_keys;   // primary key -> ordinal of the live document
     std::vector<uint64_t> m_retired;                    // segment files to delete once unused
     std::vector<std::weak_ptr<const segment>> m_retired_segs;
+    std::array<uint64_t, 4> m_manifest_stamp{};
 };
 
 }   // namespace socketley::search

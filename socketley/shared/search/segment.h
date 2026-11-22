@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -54,6 +55,29 @@ inline uint32_t make_pos(uint16_t fid, uint32_t pos) { return uint32_t{fid} << 1
 inline uint16_t pos_fid(uint32_t p) { return static_cast<uint16_t>(p >> 16); }
 inline uint32_t pos_at(uint32_t p) { return p & 0xffff; }
 
+// A trigram of bytes with ASCII letters of either case alike, as a substring search folds them, in 24 bits.
+inline uint32_t gram_key(unsigned char a, unsigned char b, unsigned char c)
+{
+    const auto low = [](unsigned char x) -> uint32_t { return x >= 'A' && x <= 'Z' ? x + 32u : x; };
+    return low(a) << 16 | low(b) << 8 | low(c);
+}
+// The distinct trigrams of `s`, ascending, appended to `out`.
+void grams_of(std::string_view s, std::vector<uint32_t>& out);
+// A byte a run is made of: an ASCII letter or digit, or any byte from 0x80.  A run is a longest stretch of them.
+inline bool run_byte(unsigned char c)
+{
+    return c >= 0x80 || (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');
+}
+
+// What an index's owner has its fields used for: cut into words, kept as facet values, given trigram postings for
+// substring searches, given run postings for exact ones.  An unset list is every field for words and facets; grams and
+// runs are for the fields named alone.
+struct field_roles
+{
+    std::optional<std::vector<std::string>> words, facets;
+    std::vector<std::string> grams, runs;
+};
+
 struct segment
 {
     // Documents, ascending by ordinal; a local number is an index into these.
@@ -87,6 +111,25 @@ struct segment
     std::vector<double> geo_lat, geo_lng;
     // Each field a document has, flattened (`a.b`), for fieldDistribution.
     std::unordered_map<uint16_t, uint32_t> field_docs;
+    // Trigram postings of the fields given grams: the trigrams ascending, per trigram its first entry in gram_docs
+    // (one more at the end), and the documents holding it, ascending per trigram.
+    std::vector<uint32_t> gram_keys, gram_off, gram_docs;
+    // The documents of trigram `g`, as a range of gram_docs; empty where none holds it.
+    std::pair<const ordinal*, const ordinal*> gram_range(uint32_t g) const;
+    // Run postings of the fields given runs, where has_runs: every run those fields hold, ASCII letters folded, after its
+    // field id in two bytes (big-endian), ascending, with its documents (run_off, one more at the end, into run_docs);
+    // and per trigram of the runs (without the field id) the runs holding it, ascending.  A string of run bytes stands
+    // in a field exactly where it stands in one of the field's runs, so these answer a substring search without a look
+    // at the text.
+    bool has_runs{false};
+    std::vector<std::string> runs;
+    std::vector<uint32_t> run_off, run_docs;
+    std::vector<uint32_t> run_gram_keys, run_gram_off, run_gram_runs;
+    // The trigrams of the runs, made from them; not written to disk.
+    void index_runs();
+    // Documents a field of which had words past the last position a field holds, so its words are not all here; known
+    // where has_runs.
+    std::vector<ordinal> cut;
 
     // Primary key -> local number, made by index_keys() once the segment is whole; not written to disk.
     std::unordered_map<std::string, uint32_t> key_local;
@@ -127,7 +170,8 @@ struct staged_doc
     jvalue doc;
 };
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
-                                       field_map& fields, const text_cutter& cutter);
+                                       field_map& fields, const text_cutter& cutter,
+                                       const field_roles* roles = nullptr);
 // Several segments made into one, in order, the documents in `drop` and those each later one deletes left out.
 std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,
                                         const std::vector<bitmap>& deleted, bool keep_tombstones);
