@@ -195,6 +195,130 @@ bitmap view::with_runs(std::string_view needle, const std::vector<std::string>& 
     return out;
 }
 
+bitmap view::with_run_parts(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const
+{
+    // The stretches of run bytes, folded, each with whether the needle goes on before it and after it.
+    struct part
+    {
+        std::string text;
+        bool before, after;
+    };
+    std::vector<part> parts;
+    for (size_t i = 0; i < needle.size();)
+    {
+        if (!run_byte(static_cast<unsigned char>(needle[i])))
+        {
+            ++i;
+            continue;
+        }
+        part p{{}, i > 0, false};
+        for (; i < needle.size() && run_byte(static_cast<unsigned char>(needle[i])); ++i)
+            p.text += needle[i] >= 'A' && needle[i] <= 'Z' ? static_cast<char>(needle[i] + 32) : needle[i];
+        p.after = i < needle.size();
+        parts.push_back(std::move(p));
+    }
+    if (parts.empty())
+        return live;
+    if (parts.size() == 1 && !parts[0].before && !parts[0].after)
+        return with_runs(needle, names, unsure);
+    std::vector<uint16_t> fids;
+    for (const auto& f : names)
+        if (const int id = fields->find(f); id >= 0)
+            fids.push_back(static_cast<uint16_t>(id));
+    std::sort(fids.begin(), fids.end());
+    bitmap out;
+    std::vector<uint32_t> grams, have, next;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        const segment& s = *segs[i];
+        if (!s.has_runs)
+        {
+            unsure |= s.all() - *deleted[i];
+            continue;
+        }
+        std::optional<bitmap> seg_docs;
+        for (const part& p : parts)
+        {
+            bitmap found;
+            const auto take = [&](uint32_t r) {
+                found |= bitmap::from_sorted(s.run_docs.data() + s.run_off[r], s.run_off[r + 1] - s.run_off[r]);
+            };
+            for (const uint16_t fid : fids)
+            {
+                std::string key{static_cast<char>(fid >> 8), static_cast<char>(fid & 0xff)};
+                key += p.text;
+                if (p.before && p.after)
+                {
+                    // Separators on both sides: the run is the stretch itself.
+                    if (const auto it = std::lower_bound(s.runs.begin(), s.runs.end(), key); it != s.runs.end() && *it == key)
+                        take(static_cast<uint32_t>(it - s.runs.begin()));
+                }
+                else if (p.before)
+                {
+                    // A separator before it and none after, the needle's last stretch: the run starts with it, the
+                    // field's runs that do standing together.
+                    for (auto it = std::lower_bound(s.runs.begin(), s.runs.end(), key);
+                         it != s.runs.end() && it->compare(0, key.size(), key) == 0; ++it)
+                        take(static_cast<uint32_t>(it - s.runs.begin()));
+                }
+                else
+                {
+                    // The needle's first stretch, a separator after it: the run ends with it, found through the runs'
+                    // trigrams where it has three bytes, else among every run of the field.
+                    const std::string_view want = p.text;
+                    const auto ends = [&](uint32_t r) {
+                        const std::string& run = s.runs[r];
+                        if (run.size() < 2 + want.size() || run.compare(0, 2, key, 0, 2) != 0)
+                            return;
+                        if (std::string_view(run).substr(run.size() - want.size()) == want)
+                            take(r);
+                    };
+                    grams.clear();
+                    grams_of(want, grams);
+                    if (!grams.empty())
+                    {
+                        have.clear();
+                        bool first = true;
+                        for (const uint32_t g : grams)
+                        {
+                            const auto it = std::lower_bound(s.run_gram_keys.begin(), s.run_gram_keys.end(), g);
+                            if (it == s.run_gram_keys.end() || *it != g)
+                            {
+                                have.clear();
+                                break;
+                            }
+                            const size_t k = static_cast<size_t>(it - s.run_gram_keys.begin());
+                            const uint32_t* b = s.run_gram_runs.data() + s.run_gram_off[k];
+                            const uint32_t* e = s.run_gram_runs.data() + s.run_gram_off[k + 1];
+                            if (first)
+                                have.assign(b, e);
+                            else
+                            {
+                                next.clear();
+                                std::set_intersection(have.begin(), have.end(), b, e, std::back_inserter(next));
+                                have.swap(next);
+                            }
+                            first = false;
+                        }
+                        for (const uint32_t r : have)
+                            ends(r);
+                    }
+                    else
+                        for (auto it = std::lower_bound(s.runs.begin(), s.runs.end(), key.substr(0, 2));
+                             it != s.runs.end() && it->compare(0, 2, key, 0, 2) == 0; ++it)
+                            ends(static_cast<uint32_t>(it - s.runs.begin()));
+                }
+            }
+            seg_docs = seg_docs ? *seg_docs & found : found;
+            if (seg_docs->empty())
+                break;
+        }
+        if (seg_docs)
+            out |= *seg_docs - *deleted[i];
+    }
+    return out;
+}
+
 std::optional<ordinal> view::find_key(std::string_view key) const
 {
     const std::string k(key);

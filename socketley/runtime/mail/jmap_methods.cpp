@@ -510,15 +510,27 @@ probe probe_of(const jvalue& f, int depth = 0, const search::view* v = nullptr)
     });
     if (v)
     {
-        // A header is read unfolded, so a string with a space or a tab may stand across a fold, which no trigram of
-        // the header as written holds; any other is held as written.
+        // The documents whose runs the needle's stretches fit in the fields its condition reads; a header read
+        // unfolded changes only the separators between its runs, so the stretches still fit.
+        static const std::vector<std::string> text{"head", "rest", "seam", "dh", "body"}, body{"rest", "body"},
+            head{"head", "dh"}, subject{"subject"}, from{"from"}, to{"to"}, cc{"cc"}, bcc{"bcc"};
         size_t k = 0;
-        const auto body = [&](std::string_view n) {
-            return n.data() == json::string_of(f, "text").data() || n.data() == json::string_of(f, "body").data();
+        const auto fields_of = [&](std::string_view n) -> const std::vector<std::string>& {
+            if (n.data() == json::string_of(f, "text").data())
+                return text;
+            if (n.data() == json::string_of(f, "body").data())
+                return body;
+            for (const auto& [name, fs] : {std::pair{"subject", &subject}, {"from", &from}, {"to", &to}, {"cc", &cc},
+                                           {"bcc", &bcc}})
+                if (n.data() == json::string_of(f, name).data())
+                    return *fs;
+            return head;
         };
         needles_of(f, [&](std::string_view n) {
             probe& g = p.kids[k++];
-            g.docs = !body(n) && n.find_first_of(" \t") != std::string_view::npos ? v->live : v->with_grams(n);
+            search::bitmap unsure;
+            g.docs = v->with_run_parts(n, fields_of(n), unsure);
+            g.docs |= unsure;
         });
     }
     return p;

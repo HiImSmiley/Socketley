@@ -2772,26 +2772,36 @@ struct probe
     std::vector<uint8_t> typos;
 };
 
-// The fields of the kept document whose runs answer a criterion exactly, null where none does: its needle has a byte
-// that is no run byte, or it names a header whose values are not kept apart.
-const std::vector<std::string>* run_fields(const crit& c)
+// The fields of the kept document a text criterion reads: a named header's own, any other header's in the header as
+// written and decoded; and whether they are its alone, so their runs can answer it exactly.
+const std::vector<std::string>& key_fields(const crit& c, bool& own)
 {
     static const std::vector<std::string> body{"rest", "body"}, text{"head", "rest", "seam", "dh", "body"},
-        subject{"subject"}, from{"from"}, to{"to"}, cc{"cc"}, bcc{"bcc"};
+        subject{"subject"}, from{"from"}, to{"to"}, cc{"cc"}, bcc{"bcc"}, head{"head", "dh"};
+    own = true;
+    if (c.key == "BODY")
+        return body;
+    if (c.key == "TEXT")
+        return text;
+    const std::string_view k = c.key == "HEADER" ? std::string_view(c.arg) : std::string_view(c.key);
+    for (const auto* f : {&subject, &from, &to, &cc, &bcc})
+        if (socketley::ascii::iequals(k, f->front()))
+            return *f;
+    own = false;
+    return head;
+}
+
+// The fields whose runs answer a criterion exactly, null where they cannot: its needle has a byte that is no run
+// byte, or it names a header whose values are not kept apart.
+const std::vector<std::string>* run_fields(const crit& c)
+{
     const std::string_view needle = needle_of(c);
     if (needle.empty() ||
         !std::all_of(needle.begin(), needle.end(), [](char x) { return search::run_byte(static_cast<unsigned char>(x)); }))
         return nullptr;
-    const std::string_view k = c.key == "HEADER" ? std::string_view(c.arg) : std::string_view(c.key);
-    using socketley::ascii::iequals;
-    if (c.key == "BODY")
-        return &body;
-    if (c.key == "TEXT")
-        return &text;
-    for (const auto* f : {&subject, &from, &to, &cc, &bcc})
-        if (iequals(k, f->front()))
-            return f;
-    return nullptr;
+    bool own = false;
+    const std::vector<std::string>& f = key_fields(c, own);
+    return own ? &f : nullptr;
 }
 
 probe probe_of(const crit& c)
@@ -2829,7 +2839,12 @@ void probe_index(probe& p, const search::view& v)
     for (auto& k : p.kids)
         probe_index(k, v);
     if (p.k == probe::kind::grams)
-        p.docs = v.with_grams(needle_of(*p.c));
+    {
+        // The documents whose runs the needle's stretches fit, to check on the kept text.
+        bool own = false;
+        p.docs = v.with_run_parts(needle_of(*p.c), key_fields(*p.c, own), p.unsure);
+        p.docs |= p.unsure;
+    }
     else if (p.k == probe::kind::runs)
         p.docs = v.with_runs(needle_of(*p.c), *p.fields, p.unsure);
     else if (p.k == probe::kind::fuzzy)

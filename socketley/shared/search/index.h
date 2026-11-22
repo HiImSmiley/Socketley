@@ -95,6 +95,12 @@ struct view
     // needle is one or more run bytes (run_byte()) and every segment has run postings.  The documents of a segment
     // without them are added to `unsure` and not to the answer.
     bitmap with_runs(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const;
+    // The documents where the fields `names` may hold `needle`, whatever bytes it has: for each stretch of run bytes in
+    // it, those with a run that is that stretch where separators stand on both its sides in the needle, that ends with
+    // it where it begins the needle, starts with it where it ends the needle, holds it where it is the whole needle.  A
+    // superset to check on the text; every document where the needle has no run byte, and the documents of a segment
+    // without run postings in `unsure`.
+    bitmap with_run_parts(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const;
     // The documents a filter matches; the fields it names are not checked here.
     bitmap filtered(const filter_node& f, bool contains_enabled = true) const;
     // A field's documents by normalized string value, for facets and sorting; numbers separately.

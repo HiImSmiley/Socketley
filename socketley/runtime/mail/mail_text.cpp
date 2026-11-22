@@ -545,7 +545,8 @@ std::shared_ptr<const search::index_settings> kept_settings()
         x->prefix_search = false;
         x->roles.words = std::vector<std::string>{"head", "dh", "body"};
         x->roles.facets = std::vector<std::string>{};
-        x->roles.grams = {"head", "rest", "dh", "body", "seam"};
+        // No trigram postings: a needle's stretches between separators find its candidates through the runs.
+        x->roles.grams = {};
         x->roles.runs = {"head", "rest", "dh", "body", "seam", "subject", "from", "to", "cc", "bcc"};
         // FUZZY asks only whether a word stands in a field, so a word keeps one position per field.
         x->roles.positions = false;
