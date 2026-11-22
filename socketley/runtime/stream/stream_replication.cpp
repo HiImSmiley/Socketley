@@ -48,6 +48,9 @@ void stream_run::refresh_roles()
                     p->follower_leo.clear();
                     p->follower_caught_ms.clear();
                 }
+                // A smaller in-sync set may let the watermark on at once.
+                if (p->leader && p->log)
+                    advance_hw(*p);
             }
     }
 }

@@ -116,6 +116,19 @@ bool stream_run::start(std::string& why)
             return false;
         m_clustered = m_nodes.nodes.size() > 1;
         m_node_number = m_nodes.self_node()->number;
+        // The fetchers dial the other nodes' client ports, over TLS where those speak it: checked against the CA
+        // the nodes file gives this node, or the stream's --ca, this node's certificate presented.
+        if (m_clustered && m_owner.get_tls())
+        {
+            const std::string ca = !m_nodes.self_node()->ca.empty() ? m_nodes.self_node()->ca
+                                                                     : std::string(m_owner.get_ca_path());
+            if (!m_node_client_tls.init_client(ca, m_owner.get_cert_path(), m_owner.get_key_path()))
+            {
+                why = "the replicas' TLS could not be set up from --cert, --key and " + (ca.empty() ? "the system's CAs" : ca);
+                return false;
+            }
+            m_node_client_tls_on = true;
+        }
     }
     m_one_broker = m_shards > 1 && m_owner.get_no_cluster();
     m_port = m_owner.effective_port();
