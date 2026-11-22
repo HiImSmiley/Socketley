@@ -159,6 +159,8 @@ private:
         uint64_t   last_write_ms{0};
         // Writes handed to the staging and not answered yet.
         uint32_t   writes_out{0};
+        // The key FSCTL_SRV_REQUEST_RESUME_KEY gave for it, which names it as a COPYCHUNK's source.
+        std::string resume_key;
         bool       committing{false};
         std::vector<std::function<void(uint32_t)>> after_commit;
         std::shared_ptr<fs::staging> staging;
@@ -336,6 +338,16 @@ private:
     void do_query_info(uint64_t vid, std::string_view msg, reply r);
     void do_set_info(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     void do_ioctl(open* o, std::string_view msg, reply r);
+    void do_copychunk(open* o, const ioctl_req& q, reply r);
+    // An open's bytes as a READ of them reads them; false when its share is gone.
+    bool read_open(open& o, uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> give);
+    // Bytes into an open's staging as a WRITE puts them, `done` once they are on it.
+    void write_staged(open& p, uint64_t vid, uint64_t at, std::string_view data, std::shared_ptr<const void> keep,
+                      std::function<void(fs::fs_err)> done);
+    // `len` bytes at `from` of the file `src` holds open put at `at` of an open's staging by the file layer itself, as
+    // write_staged would put them; fs_err::not_supported, nothing written, where it cannot.
+    void copy_staged(open& p, uint64_t vid, std::shared_ptr<fs::handle> src, uint64_t from, uint64_t len, uint64_t at,
+                     std::function<void(fs::fs_err)> done);
     void do_lock(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg, reply r);
     // A request gone asynchronous answered at last, in a frame of its own signed or sealed as its request was.
     void complete(uint64_t async_id, uint32_t status, std::string body);

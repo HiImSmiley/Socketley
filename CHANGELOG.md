@@ -120,6 +120,13 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 ### Added
 
+- **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
+  within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the
+  server, and only the requests cross the network (32 MiB: 4 KB on the wire instead
+  of 67 MB). The file system makes the copy (copy_file_range): on XFS or btrfs a
+  clone that shares the source's blocks, and a part copied whole keeps the source's
+  digests, so the copy reads no byte back.
+
 - **SMB over QUIC** (`--smb 445,quic`, or `--smb quic` with no TCP port): the
   network drives on the storage runtime's own QUIC endpoint, its `-p` over UDP with
   the certificate of `--tls`, beside HTTP/3 under the ALPN `smb` (MS-SMB2 2.1).

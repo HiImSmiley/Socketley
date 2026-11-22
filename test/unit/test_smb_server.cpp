@@ -1512,3 +1512,83 @@ TEST_CASE("a file is not committed as quiet while a write of it is unanswered, a
     CHECK(a.store.objects["q.bin"] == "slow");
     CHECK(a.close(x) == status::success);
 }
+
+TEST_CASE("server-side copy: a resume key names the source, COPYCHUNK_WRITE copies its chunks, past the bounds the client is told them")
+{
+    client a;
+    a.negotiate({dialect_311});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(a.connect("files") == status::success);
+    a.store.objects["src.bin"] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    a.store.objects["dst.bin"] = "";
+    file_id s, d;
+    REQUIRE(a.create("src.bin", disp_open, 0, s) == status::success);
+    REQUIRE(a.create("dst.bin", disp_open, 0, d) == status::success);
+    const auto ioctl = [&a](uint32_t ctl, const file_id& id, const std::string& in, uint32_t max_out, header& h)
+    {
+        std::string b;
+        p16(b, 57);
+        p16(b, 0);
+        p32(b, ctl);
+        b += client::id_bytes(id);
+        p32(b, 64 + 56);
+        p32(b, static_cast<uint32_t>(in.size()));
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, 0);
+        p32(b, max_out);
+        p32(b, 1);
+        p32(b, 0);
+        const std::string body = a.send(cmd::ioctl, b + in, h);
+        return body.size() >= 48 ? body.substr(48, g32(body, 36)) : std::string{};
+    };
+    header h;
+    const std::string key = ioctl(fsctl_srv_request_resume_key, s, {}, 32, h);
+    REQUIRE(h.status == status::success);
+    REQUIRE(key.size() >= 28);
+    const auto copy = [&](uint32_t ctl, const std::vector<std::array<uint64_t, 3>>& chunks, header& hh)
+    {
+        std::string in = key.substr(0, 24);
+        p32(in, static_cast<uint32_t>(chunks.size()));
+        p32(in, 0);
+        for (const auto& c : chunks)
+        {
+            p64(in, c[0]);
+            p64(in, c[1]);
+            p32(in, static_cast<uint32_t>(c[2]));
+            p32(in, 0);
+        }
+        return ioctl(ctl, d, in, 12, hh);
+    };
+    // Three chunks, one of them past where the target ended: the target grows to hold it.
+    std::string out = copy(fsctl_srv_copychunk_write, {{{0, 0, 10}}, {{26, 10, 10}}, {{10, 30, 6}}}, h);
+    REQUIRE(h.status == status::success);
+    REQUIRE(out.size() == 12);
+    CHECK(g32(out, 0) == 3);
+    CHECK(g32(out, 8) == 26);
+    std::string got;
+    REQUIRE(a.read(d, 0, 100, got) == status::success);
+    CHECK(got == std::string("0123456789qrstuvwxyz") + std::string(10, '\0') + "abcdef");
+    // A chunk past the source's end, and one over the bounds, which the answer then names: 256 chunks, 1 MiB, 16 MiB.
+    copy(fsctl_srv_copychunk_write, {{{30, 0, 10}}}, h);
+    CHECK(h.status == status::invalid_view_size);
+    out = copy(fsctl_srv_copychunk_write, {{{0, 0, (1u << 20) + 1}}}, h);
+    CHECK(h.status == status::invalid_parameter);
+    REQUIRE(out.size() == 12);
+    CHECK(g32(out, 0) == 256);
+    CHECK(g32(out, 4) == 1u << 20);
+    CHECK(g32(out, 8) == 16u << 20);
+    // A key no open has is no source.
+    std::string bad(24, 'x');
+    p32(bad, 1);
+    p32(bad, 0);
+    p64(bad, 0);
+    p64(bad, 0);
+    p32(bad, 4);
+    p32(bad, 0);
+    ioctl(fsctl_srv_copychunk_write, d, bad, 12, h);
+    CHECK(h.status == status::object_name_not_found);
+    for (const file_id& f : {s, d})
+        CHECK(a.close(f) == status::success);
+    CHECK(a.store.objects["dst.bin"].substr(0, 10) == "0123456789");
+}

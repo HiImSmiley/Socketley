@@ -80,6 +80,8 @@ struct entry
     node        n;
 };
 
+class handle;
+
 // A file being written at any offset until it is committed as an object.
 class staging
 {
@@ -104,6 +106,16 @@ public:
             std::memcpy(dst, got.data(), got.size());
             cb(e, static_cast<uint32_t>(got.size()));
         });
+    }
+    // `len` bytes at `from` of the file `src` holds open written at `off`, as write() puts them, but copied by the file
+    // system itself (a clone on one that shares extents): a server-side copy that moves no byte through the process.
+    // fs_err::not_supported, having written nothing, where the two are not files it can copy between; the caller
+    // copies through memory then.
+    virtual void copy_from(std::shared_ptr<handle> src, uint64_t from, uint64_t len, uint64_t off,
+                           std::function<void(fs_err)> cb)
+    {
+        (void)src, (void)from, (void)len, (void)off;
+        cb(fs_err::not_supported);
     }
     // Made the object at its key, unless the key changed since the staging began from it (fs_err::conflict).
     virtual void commit(std::function<void(fs_err)> cb) = 0;

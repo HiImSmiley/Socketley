@@ -61,6 +61,11 @@ uint32_t le32(std::string_view s, size_t at)
     return static_cast<uint32_t>(le16(s, at)) | static_cast<uint32_t>(le16(s, at + 2)) << 16;
 }
 
+uint64_t le64(std::string_view s, size_t at)
+{
+    return static_cast<uint64_t>(le32(s, at)) | static_cast<uint64_t>(le32(s, at + 4)) << 32;
+}
+
 std::string random_bytes(size_t n)
 {
     std::string s(n, '\0');
@@ -2614,26 +2619,30 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
         buf->resize(head + got);
         r(status::success, answer_body(std::move(*buf), room));
     };
-    if (o->staging)
+    if (!read_open(*o, q.offset, q.length, dst, give))
+        r(status::file_closed, {});
+}
+
+bool connection::read_open(open& o, uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> give)
+{
+    if (o.staging)
     {
-        o->staging->read_into(q.offset, q.length, dst, give);
-        return;
+        o.staging->read_into(off, len, dst, std::move(give));
+        return true;
     }
     // Through the handle, which reads the file as it was opened when its key is gone or renamed by another client;
     // held by the read, which another frame's CLOSE may come before.
-    if (o->handle)
+    if (o.handle)
     {
-        auto hd = o->handle;
-        hd->read_into(q.offset, q.length, dst, [hd, give](fs::fs_err e, uint32_t got) { give(e, got); });
-        return;
+        auto hd = o.handle;
+        hd->read_into(off, len, dst, [hd, give = std::move(give)](fs::fs_err e, uint32_t got) { give(e, got); });
+        return true;
     }
-    const fs::share* sh = share_of(*o);
+    const fs::share* sh = share_of(o);
     if (!sh)
-    {
-        r(status::file_closed, {});
-        return;
-    }
-    m_store.read_into(who_of(*o), *sh, o->key, q.offset, q.length, dst, give);
+        return false;
+    m_store.read_into(who_of(o), *sh, o.key, off, len, dst, std::move(give));
+    return true;
 }
 
 void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::string_view msg, reply r)
@@ -2690,28 +2699,62 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
             r(status::file_lock_conflict, {});
             return;
         }
-        p->dirty = true;
-        ++p->writes;
-        ++p->writes_out;
-        p->last_write_ms = m_now() / 10000;
-        // Every other client's cached reads and writes of the file are stale now.
-        if (p->handle)
-            p->handle->written();
-        p->staging->write_kept(at, data, keep, [this, alive, vid, n = data.size(), r](fs::fs_err e)
+        write_staged(*p, vid, at, data, keep, [n = data.size(), r](fs::fs_err e)
         {
-            if (!*alive)
-                return;
-            // Quiet is counted from the last write answered: one the disk holds up is no pause of the client's.
-            if (open* o = open_of(vid))
-            {
-                if (o->writes_out)
-                    --o->writes_out;
-                o->last_write_ms = m_now() / 10000;
-            }
             r(e == fs::fs_err::ok ? status::success
               : e == fs::fs_err::too_large ? status::file_too_large : status::disk_full,
               e == fs::fs_err::ok ? build_write(static_cast<uint32_t>(n)) : std::string{});
         });
+    });
+}
+
+void connection::write_staged(open& p, uint64_t vid, uint64_t at, std::string_view data, std::shared_ptr<const void> keep,
+                              std::function<void(fs::fs_err)> done)
+{
+    p.dirty = true;
+    ++p.writes;
+    ++p.writes_out;
+    p.last_write_ms = m_now() / 10000;
+    // Every other client's cached reads and writes of the file are stale now.
+    if (p.handle)
+        p.handle->written();
+    auto alive = m_alive;
+    p.staging->write_kept(at, data, std::move(keep), [this, alive, vid, done = std::move(done)](fs::fs_err e)
+    {
+        if (!*alive)
+            return;
+        // Quiet is counted from the last write answered: one the disk holds up is no pause of the client's.
+        if (open* o = open_of(vid))
+        {
+            if (o->writes_out)
+                --o->writes_out;
+            o->last_write_ms = m_now() / 10000;
+        }
+        done(e);
+    });
+}
+
+void connection::copy_staged(open& p, uint64_t vid, std::shared_ptr<fs::handle> src, uint64_t from, uint64_t len,
+                             uint64_t at, std::function<void(fs::fs_err)> done)
+{
+    p.dirty = true;
+    ++p.writes;
+    ++p.writes_out;
+    p.last_write_ms = m_now() / 10000;
+    if (p.handle)
+        p.handle->written();
+    auto alive = m_alive;
+    p.staging->copy_from(std::move(src), from, len, at, [this, alive, vid, done = std::move(done)](fs::fs_err e)
+    {
+        if (!*alive)
+            return;
+        if (open* o = open_of(vid))
+        {
+            if (o->writes_out)
+                --o->writes_out;
+            o->last_write_ms = m_now() / 10000;
+        }
+        done(e);
     });
 }
 
@@ -3224,8 +3267,269 @@ void connection::do_ioctl(open* o, std::string_view msg, reply r)
         r(status::success, build_ioctl(q.ctl_code, q.id, out));
         return;
     }
+    if (q.ctl_code == fsctl_srv_request_resume_key)
+    {
+        // A key naming this open, which a COPYCHUNK on another gives as its source (MS-SMB2 3.3.5.15.5).
+        if (!o || o->pipe || o->directory)
+        {
+            r(o ? status::invalid_device_request : status::file_closed, {});
+            return;
+        }
+        if (q.max_output < 32)
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        if (o->resume_key.empty())
+        {
+            o->resume_key.resize(8);
+            for (int i = 0; i < 8; ++i)
+                o->resume_key[static_cast<size_t>(i)] = static_cast<char>(o->id.volatile_id >> (8 * i));
+            o->resume_key += random_bytes(16);
+        }
+        // ResumeKey, ContextLength 0, and the four reserved bytes of Context.
+        std::string out = o->resume_key;
+        put32(out, 0);
+        put32(out, 0);
+        r(status::success, build_ioctl(q.ctl_code, q.id, out));
+        return;
+    }
+    if (q.ctl_code == fsctl_srv_copychunk || q.ctl_code == fsctl_srv_copychunk_write)
+    {
+        do_copychunk(o, q, std::move(r));
+        return;
+    }
     // No DFS, which a client is told as MS-SMB2 3.3.5.15.2 has it; no other control yet.
     r(q.ctl_code == fsctl_dfs_get_referrals ? status::fs_driver_required : status::not_supported, {});
+}
+
+// MS-SMB2 3.3.5.15.6: a copy within the server, chunk by chunk, from the open a resume key names into this one, through
+// the file layer as a READ and a WRITE of them would go -- nothing crosses the wire but the request and its answer.
+// Past the bounds below the client is told them, in the answer of an INVALID_PARAMETER, and asks again within them.
+void connection::do_copychunk(open* o, const ioctl_req& q, reply r)
+{
+    constexpr uint32_t max_chunks = 256, max_chunk = 1u << 20, max_total = 16u << 20;
+    const auto answer = [ctl = q.ctl_code, id = q.id](uint32_t chunks, uint32_t chunk_bytes, uint32_t total)
+    {
+        std::string out;
+        put32(out, chunks);
+        put32(out, chunk_bytes);
+        put32(out, total);
+        return build_ioctl(ctl, id, out);
+    };
+    if (!o)
+    {
+        r(status::file_closed, {});
+        return;
+    }
+    if (o->pipe || o->directory)
+    {
+        r(status::invalid_device_request, {});
+        return;
+    }
+    // SRV_COPYCHUNK_WRITE needs the target writable; SRV_COPYCHUNK readable too (3.3.5.15.6).
+    const bool reads = o->access & (0x00000001 | access_generic_read | access_generic_all | access_maximum);
+    if (!o->writable || (q.ctl_code == fsctl_srv_copychunk && !reads))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    if (q.max_output < 12 || q.input.size() < 32)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    struct chunk { uint64_t from, to; uint32_t len; };
+    const std::string key(q.input.substr(0, 24));
+    const uint32_t count = le32(q.input, 24);
+    if (count > max_chunks)
+    {
+        r(status::invalid_parameter, answer(max_chunks, max_chunk, max_total));
+        return;
+    }
+    if (q.input.size() < 32 + size_t{24} * count)
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    std::vector<chunk> chunks;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const size_t at = 32 + size_t{24} * i;
+        chunk c{le64(q.input, at), le64(q.input, at + 8), le32(q.input, at + 16)};
+        total += c.len;
+        if (c.len > max_chunk || total > max_total)
+        {
+            r(status::invalid_parameter, answer(max_chunks, max_chunk, max_total));
+            return;
+        }
+        chunks.push_back(c);
+    }
+    uint64_t src_vid = 0;
+    for (const auto& [vid, x] : m_opens)
+        if (!x.resume_key.empty() && x.resume_key == key)
+            src_vid = vid;
+    open* src = src_vid ? open_of(src_vid) : nullptr;
+    if (!src)
+    {
+        r(status::object_name_not_found, {});
+        return;
+    }
+    if (!(src->access & (0x00000001 | access_generic_read | access_generic_all | access_maximum)))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    uint64_t src_size = src->staging ? src->staging->size() : src->n.size;
+    if (!src->staging && src->handle)
+        src->handle->staged_size(src_size);
+    const uint64_t max = m_store.max_file_bytes();
+    for (const chunk& c : chunks)
+    {
+        if (c.from + c.len > src_size)
+        {
+            r(status::invalid_view_size, {});
+            return;
+        }
+        if (c.to > max || c.len > max - c.to)
+        {
+            r(status::file_too_large, {});
+            return;
+        }
+        if ((src->handle && src->handle->blocked(c.from, c.len, false)) || (o->handle && o->handle->blocked(c.to, c.len, true)))
+        {
+            r(status::file_lock_conflict, {});
+            return;
+        }
+    }
+    struct state
+    {
+        std::vector<chunk> chunks;
+        size_t at{0};
+        uint32_t total{0};
+        bool in_kernel{true};
+        std::shared_ptr<std::string> buf = std::make_shared<std::string>();
+        std::function<void()> step;
+    };
+    auto st = std::make_shared<state>();
+    st->chunks = std::move(chunks);
+    const uint64_t dst_vid = o->id.volatile_id;
+    auto alive = m_alive;
+    // Each chunk read whole from the source, then written to the target; the answer once the last is on it.
+    // The step holds the state weakly and every read and write under way strongly, so a copy whose connection went
+    // lets go of it with its last callback.
+    const auto fail = [r, answer](state& s, uint32_t status_code)
+    {
+        r(status_code, answer(static_cast<uint32_t>(s.at), 0, s.total));
+    };
+    st->step = [this, alive, weak = std::weak_ptr<state>(st), src_vid, dst_vid, r, answer, fail]()
+    {
+        auto st = weak.lock();
+        if (!*alive || !st)
+            return;
+        if (st->at == st->chunks.size())
+        {
+            r(status::success, answer(static_cast<uint32_t>(st->chunks.size()), 0, st->total));
+            return;
+        }
+        open* from = open_of(src_vid);
+        if (!from)
+        {
+            fail(*st, status::file_closed);
+            return;
+        }
+        const chunk c = st->chunks[st->at];
+        if (c.len == 0)
+        {
+            ++st->at;
+            st->step();
+            return;
+        }
+        // By the file layer where it can (a clone on a file system that shares extents), the bytes never in the
+        // process; through memory, as a READ and a WRITE, for the rest of the request once it cannot.
+        if (st->in_kernel && from->handle)
+        {
+            // The chunks that follow on from this one in both files go as one copy: a client asks for 16 MiB as
+            // sixteen chunks end to end, which is one clone, not sixteen.
+            chunk run = c;
+            size_t n = 1;
+            for (size_t i = st->at + 1; i < st->chunks.size(); ++i, ++n)
+            {
+                const chunk& x = st->chunks[i];
+                if (x.len == 0 || x.from != run.from + run.len || x.to != run.to + run.len)
+                    break;
+                run.len += x.len;
+            }
+            staged(dst_vid, [this, alive, st, dst_vid, c = run, n, fail, src = from->handle](uint32_t sst)
+            {
+                if (!*alive)
+                    return;
+                open* to = open_of(dst_vid);
+                if (sst != status::success || !to)
+                {
+                    fail(*st, to ? sst : status::file_closed);
+                    return;
+                }
+                copy_staged(*to, dst_vid, src, c.from, c.len, c.to, [st, c, n, fail](fs::fs_err e)
+                {
+                    if (e == fs::fs_err::not_supported)
+                        st->in_kernel = false;
+                    else if (e != fs::fs_err::ok)
+                    {
+                        fail(*st, e == fs::fs_err::too_large ? status::file_too_large : status::disk_full);
+                        return;
+                    }
+                    else
+                    {
+                        st->total += c.len;
+                        st->at += n;
+                    }
+                    if (st->step)
+                        st->step();
+                });
+            });
+            return;
+        }
+        st->buf->resize(c.len);
+        if (!read_open(*from, c.from, c.len, st->buf->data(), [this, alive, st, dst_vid, c, fail](fs::fs_err e, uint32_t got)
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok || got != c.len)
+                {
+                    fail(*st, e != fs::fs_err::ok ? status_of(e) : status::invalid_view_size);
+                    return;
+                }
+                staged(dst_vid, [this, alive, st, dst_vid, c, fail](uint32_t sst)
+                {
+                    if (!*alive)
+                        return;
+                    open* to = open_of(dst_vid);
+                    if (sst != status::success || !to)
+                    {
+                        fail(*st, to ? sst : status::file_closed);
+                        return;
+                    }
+                    write_staged(*to, dst_vid, c.to, std::string_view(*st->buf), st->buf, [st, c, fail](fs::fs_err we)
+                    {
+                        if (we != fs::fs_err::ok)
+                        {
+                            fail(*st, we == fs::fs_err::too_large ? status::file_too_large : status::disk_full);
+                            return;
+                        }
+                        st->total += c.len;
+                        ++st->at;
+                        // The next chunk reads into a buffer of its own: the one just written may still be held.
+                        st->buf = std::make_shared<std::string>();
+                        if (st->step)
+                            st->step();
+                    });
+                });
+            }))
+            fail(*st, status::file_closed);
+    };
+    st->step();
 }
 
 }   // namespace socketley::storage::smb

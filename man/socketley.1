@@ -15130,6 +15130,15 @@ so even such a commit costs what changed; on ext4 and other filesystems without
 reflinks, the kernel copies the unchanged bytes, once per commit. A bucket that
 encrypts has its object written anew from the bytes.
 .PP
+A copy within the drive is made in the server (FSCTL_SRV_COPYCHUNK and
+FSCTL_SRV_COPYCHUNK_WRITE): Windows Explorer and robocopy ask for it, and so does
+cp on a Linux mount, through copy_file_range(2). Only the requests cross the
+network, up to 16 MiB of chunks of at most 1 MiB each. The file system makes the
+copy, with copy_file_range(2): on XFS or btrfs a clone that shares the source's
+blocks, so a copy of any size takes about the time of its metadata. The copy is
+committed as any write is, and an 8 MiB part copied whole from the same place of
+the source keeps the source's digests instead of being read back to hash.
+.PP
 An object a drive writes has a multipart ETag over parts of 8 MiB, doubled for a
 file of more than 10,000 such parts (S3's bound):
 md5(md5(part 1) \(.. md5(part N))-N, which S3 clients take for what it is and

@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <netinet/in.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -123,6 +124,34 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
 
 // ─── Staging ────────────────────────────────────────────────────────────────
 
+// What a server-side copy reads from: pieces of files, each descriptor duplicated for the copy (which closes it), zeros
+// where it is -1; and for an object whose parts' digests are kept, those digests and the object's size, so a part the
+// copy fills whole from the same place of a part of it is not hashed again. `still` says, once the copy is done, whether
+// the source is still the version the digests are of.
+struct copy_view
+{
+    struct piece
+    {
+        int      fd;
+        uint64_t at;     // offset in the source's bytes
+        uint64_t from;   // offset in the descriptor's file
+        uint64_t len;
+    };
+    std::vector<piece> pieces;
+    std::shared_ptr<const std::vector<part_digest>> digests;
+    uint64_t size{0};
+    std::function<bool()> still;
+
+    void close_all()
+    {
+        for (piece& p : pieces)
+            if (p.fd >= 0)
+                ::close(std::exchange(p.fd, -1));
+    }
+};
+
+class storage_handle;
+
 class storage_staging final : public fs::staging, public std::enable_shared_from_this<storage_staging>
 {
 public:
@@ -216,6 +245,7 @@ public:
             part_track& t = m_parts[p];
             ++t.writes;
             ++t.gen;
+            t.copy_bad = true;
         }
         ++m_writes_out;
         if (!m_run.m_io.pwrite(m_fd, data.data(), static_cast<uint32_t>(data.size()), m_hdr + off,
@@ -253,6 +283,180 @@ public:
             if (const auto it = m_parts.find(p); it != m_parts.end() && it->second.writes != 0 && --it->second.writes == 0)
                 part_ready(p);
     }
+
+    // Defined after storage_handle, whose file it copies from.
+    void copy_from(std::shared_ptr<fs::handle> src, uint64_t from, uint64_t len, uint64_t off,
+                   std::function<void(fs::fs_err)> cb) override;
+
+    // [off, off + len) of this file's bytes as a copy reads them (copy_view), clipped to its size; false while its file
+    // is lent to a commit, which a copy does not wait out but leaves to the copy through memory.
+    bool copy_pieces(uint64_t off, uint64_t len, copy_view& v) const
+    {
+        if (m_lent || off >= m_size)
+            return false;
+        for (const piece& pc : pieces_of(off, off + std::min(len, m_size - off)))
+        {
+            int fd = -1;
+            if (pc.fd >= 0 && (fd = ::fcntl(pc.fd, F_DUPFD_CLOEXEC, 0)) < 0)
+            {
+                v.close_all();
+                return false;
+            }
+            v.pieces.push_back({fd, pc.at, pc.from, pc.len});
+        }
+        return true;
+    }
+
+    // The copy itself, once the source's pieces are in hand: accounted as a write (its range written, its parts one
+    // more in flight, the size), made on the staging's hash lane by copy_file_range, which clones on a file system that
+    // shares extents and copies in the kernel elsewhere, the bytes through the thread only where it fails.
+    void run_copy(std::shared_ptr<copy_view> v, uint64_t from, uint64_t len, uint64_t off,
+                  std::function<void(fs::fs_err)> cb)
+    {
+        if (m_failing)
+        {
+            v->close_all();
+            cb(fs::fs_err::io);
+            return;
+        }
+        if (held())
+        {
+            m_held.push_back([this, v, from, len, off, cb = std::move(cb)]() mutable
+            {
+                run_copy(std::move(v), from, len, off, std::move(cb));
+            });
+            renew_if_consumed();
+            return;
+        }
+        auto self = shared_from_this();
+        const uint64_t end = off + len;
+        if (!charge(std::max(m_size, end)))
+        {
+            v->close_all();
+            cb(fs::fs_err::no_space);
+            return;
+        }
+        m_dirty = true;
+        written_range(off, end);
+        const uint64_t first_part = off / drive_part_bytes, last_part = (end - 1) / drive_part_bytes;
+        for (uint64_t p = first_part; p <= last_part; ++p)
+        {
+            part_track& t = m_parts[p];
+            ++t.writes;
+            ++t.gen;
+        }
+        ++m_writes_out;
+        auto failed = std::make_shared<int>(0);
+        const int dst = m_fd;
+        const uint64_t base = m_hdr + off;
+        m_run.m_hash.submit(m_lane, [v, failed, dst, base, from]()
+        {
+            for (const copy_view::piece& pc : v->pieces)
+            {
+                loff_t out = static_cast<loff_t>(base + (pc.at - from));
+                if (pc.fd < 0)
+                {
+                    // Zeros past what the file below it held: as a range of no blocks where the file system can.
+                    if (::fallocate(dst, FALLOC_FL_ZERO_RANGE, out, static_cast<off_t>(pc.len)) == 0)
+                        continue;
+                    const std::string zeros(static_cast<size_t>(std::min<uint64_t>(pc.len, 1u << 20)), '\0');
+                    for (uint64_t left = pc.len; left > 0;)
+                    {
+                        const size_t n = static_cast<size_t>(std::min<uint64_t>(left, zeros.size()));
+                        if (::pwrite(dst, zeros.data(), n, out) != static_cast<ssize_t>(n))
+                        {
+                            *failed = errno ? errno : EIO;
+                            break;
+                        }
+                        out += static_cast<loff_t>(n);
+                        left -= n;
+                    }
+                    continue;
+                }
+                loff_t in = static_cast<loff_t>(pc.from);
+                uint64_t left = pc.len;
+                while (left > 0 && !*failed)
+                {
+                    const ssize_t n = ::copy_file_range(pc.fd, &in, dst, &out, static_cast<size_t>(left), 0);
+                    if (n > 0)
+                    {
+                        left -= static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n == 0)
+                    {
+                        // The source ends before the bytes it was said to have.
+                        *failed = EIO;
+                        break;
+                    }
+                    if (errno == ENOSPC || errno == EDQUOT)
+                    {
+                        *failed = errno;
+                        break;
+                    }
+                    // A file system without it, or across mounts: the bytes through this thread.
+                    std::string bounce(static_cast<size_t>(std::min<uint64_t>(left, 1u << 20)), '\0');
+                    const ssize_t r = ::pread(pc.fd, bounce.data(), bounce.size(), in);
+                    if (r <= 0 || ::pwrite(dst, bounce.data(), static_cast<size_t>(r), out) != r)
+                    {
+                        *failed = r < 0 && errno ? errno : EIO;
+                        break;
+                    }
+                    in += r;
+                    out += r;
+                    left -= static_cast<uint64_t>(r);
+                }
+            }
+            v->close_all();
+        }, [this, self, v, failed, from, off, end, first_part, last_part, cb]()
+        {
+            if (!*m_alive)
+                return;
+            const bool ok = *failed == 0;
+            if (ok)
+            {
+                m_size = std::max(m_size, end);
+                copied_parts(*v, from, off, end);
+            }
+            else
+                m_stream_ok = false;
+            parts_written(first_part, last_part, true);
+            written_one();
+            cb(ok ? fs::fs_err::ok
+                  : *failed == ENOSPC || *failed == EDQUOT ? fs::fs_err::no_space : fs::fs_err::io);
+        });
+    }
+
+    // The parts a copy put bytes in: each counted towards taking, as they are, the digests of the source's part whose
+    // bytes it holds at the same place, while every byte of it comes so from that one part, of the length it has here;
+    // a copy from anywhere else, or any other write, and the part is hashed from the file as any other.
+    void copied_parts(const copy_view& v, uint64_t from, uint64_t off, uint64_t end)
+    {
+        const bool known = v.digests && v.still && v.still();
+        for (uint64_t p = off / drive_part_bytes; p <= (end - 1) / drive_part_bytes; ++p)
+        {
+            const auto it = m_parts.find(p);
+            if (it == m_parts.end())
+                continue;
+            part_track& t = it->second;
+            const uint64_t a = std::max(off, p * drive_part_bytes), b = std::min(end, (p + 1) * drive_part_bytes);
+            const uint64_t s = from + (a - off), q = s / drive_part_bytes;
+            if (!known || s % drive_part_bytes != a % drive_part_bytes || q >= v.digests->size())
+            {
+                t.copy_bad = true;
+                continue;
+            }
+            const part_digest& d = (*v.digests)[static_cast<size_t>(q)];
+            const uint64_t qlen = std::min<uint64_t>(drive_part_bytes, v.size - q * drive_part_bytes);
+            if (t.copy_set && (t.copied != d || t.copied_len != qlen))
+                t.copy_bad = true;
+            t.copy_set = true;
+            t.copied = d;
+            t.copied_len = qlen;
+            t.copied_bytes += b - a;
+        }
+    }
+
 
     void truncate(uint64_t n, std::function<void(fs::fs_err)> cb) override
     {
@@ -295,7 +499,10 @@ public:
             else
             {
                 if (start + drive_part_bytes > n)
+                {
                     ++it->second.gen;
+                    it->second.copy_bad = true;
+                }
                 ++it;
             }
         }
@@ -536,7 +743,32 @@ private:
         std::shared_ptr<part_digest_state> st;
         uint64_t st_gen{UINT64_MAX};
         uint64_t st_len{0};
+        // Bytes copied into it from one part of a source whose digests are known, at the same place (copied_parts):
+        // that part's digests and length, how many bytes so far, and whether anything else was written to it.
+        part_digest copied{};
+        uint64_t copied_len{0};
+        uint64_t copied_bytes{0};
+        bool     copy_set{false};
+        bool     copy_bad{false};
     };
+
+    // A part whose bytes all came by copies from one part of a source, which is `len` bytes long here: its digests are
+    // that part's, taken for its content now.
+    bool take_copied(part_track& t, uint64_t len)
+    {
+        if (!t.copy_set || t.copy_bad || t.copied_len != len || t.copied_bytes != len)
+            return false;
+        auto st = std::make_shared<part_digest_state>();
+        st->md5 = t.copied.md5;
+        st->crc = t.copied.crc;
+        st->ok = true;
+        t.st = std::move(st);
+        t.st_gen = t.gen;
+        t.st_len = len;
+        t.queued_gen = t.gen;
+        return true;
+    }
+
     // Where some of a staging's bytes are: a descriptor and its offset, or zeros (fd -1).
     struct piece { int fd; uint64_t at; uint64_t from; uint64_t len; };
 
@@ -661,6 +893,9 @@ private:
         if (it == m_parts.end() || it->second.writes != 0 || it->second.queued_gen == it->second.gen ||
             !covered(p * drive_part_bytes, (p + 1) * drive_part_bytes))
             return;
+        // Copied whole from a part whose digests are known: nothing to read back.
+        if (take_copied(it->second, drive_part_bytes))
+            return;
         it->second.queued_gen = it->second.gen;
         m_md5_ready.push_back(p);
         if (m_md5_ready.size() >= md5_batch)
@@ -678,7 +913,7 @@ private:
         }
         for (auto& [p, t] : m_parts)
             if (t.writes == 0 && t.queued_gen != t.gen && (p + 1) * drive_part_bytes <= m_size &&
-                covered(p * drive_part_bytes, (p + 1) * drive_part_bytes))
+                covered(p * drive_part_bytes, (p + 1) * drive_part_bytes) && !take_copied(t, drive_part_bytes))
             {
                 t.queued_gen = t.gen;
                 m_md5_ready.push_back(p);
@@ -692,7 +927,8 @@ private:
         const uint64_t last = m_size / drive_part_bytes, tail = m_size % drive_part_bytes;
         if (const auto it = m_parts.find(last); tail && it != m_parts.end() && it->second.writes == 0 &&
                                                 it->second.queued_gen != it->second.gen &&
-                                                covered(last * drive_part_bytes, m_size))
+                                                covered(last * drive_part_bytes, m_size) &&
+                                                !take_copied(it->second, tail))
         {
             it->second.queued_gen = it->second.gen;
             submit_md5({last}, tail);
@@ -1773,6 +2009,44 @@ public:
         });
     }
 
+    // [off, off + len) of the file as this open reads it, for a copy in the kernel: the same choice of file read_into
+    // makes. fs_err::not_supported where the bytes are not one plain file's, or not all there.
+    void copy_view_of(uint64_t off, uint64_t len, std::function<void(fs::fs_err, std::shared_ptr<copy_view>)> cb)
+    {
+        if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(m_bucket, m_key));
+            live && !live->settled())
+        {
+            auto v = std::make_shared<copy_view>();
+            if (!live->copy_pieces(off, len, *v))
+                v.reset();
+            cb(v ? fs::fs_err::ok : fs::fs_err::not_supported, std::move(v));
+            return;
+        }
+        auto alive = m_alive;
+        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, cb](st r, const object_meta& m)
+        {
+            if (!*alive)
+                return;
+            const bool there = r == st::ok && !is_delete_marker(m);
+            if (!there || ((m_fd >= 0 || m_borrowed) && same_version(m, m_meta)))
+            {
+                pinned_view(off, len, cb);
+                return;
+            }
+            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, cb](open_result o)
+            {
+                if (!*alive)
+                {
+                    if (o.fd >= 0)
+                        ::close(o.fd);
+                    return;
+                }
+                pin(std::move(o));
+                pinned_view(off, len, cb);
+            });
+        });
+    }
+
     void renamed(std::string key) override
     {
         m_key = std::move(key);
@@ -1880,6 +2154,70 @@ private:
             read_pinned(off, len, dst, cb);
     }
 
+    // The pinned file's bytes for a copy, with the digests of its parts kept beside the object, read once per version.
+    void pinned_view(uint64_t off, uint64_t len, const std::function<void(fs::fs_err, std::shared_ptr<copy_view>)>& cb)
+    {
+        auto v = std::make_shared<copy_view>();
+        if (m_fd < 0 && m_borrowed)
+        {
+            if (!m_borrowed->copy_pieces(off, len, *v))
+                v.reset();
+            cb(v ? fs::fs_err::ok : fs::fs_err::not_supported, std::move(v));
+            return;
+        }
+        const int fd = m_fd >= 0 && off < m_meta.size && len <= m_meta.size - off ? ::fcntl(m_fd, F_DUPFD_CLOEXEC, 0) : -1;
+        if (fd < 0)
+        {
+            cb(fs::fs_err::not_supported, nullptr);
+            return;
+        }
+        v->pieces.push_back({fd, off, m_off + off, len});
+        v->size = m_meta.size;
+        const int pinned = m_fd;
+        const object_meta meta = m_meta;
+        auto alive = m_alive;
+        v->still = [this, alive, pinned, meta]() { return *alive && m_fd == pinned && same_version(m_meta, meta); };
+        if (m_digests_tried && same_version(m_digests_of, m_meta))
+        {
+            v->digests = m_digests;
+            cb(fs::fs_err::ok, std::move(v));
+            return;
+        }
+        // Read on the hash pool, as a staging reads the same file at its commit; a file of another version, or of
+        // parts of another size than a drive's writes make, is no use and none is taken.
+        auto got = std::make_shared<std::vector<part_digest>>();
+        auto ok = std::make_shared<bool>(false);
+        const int dirfd = m_run.m_store.bucket_dir_fd(m_bucket);
+        const std::string rel = part_digests_rel_path(m_key);
+        m_run.m_hash.submit(m_run.m_hash.next_lane(), [dirfd, rel, meta, got, ok]()
+        {
+            const int pfd = ::openat(dirfd, rel.c_str(), O_RDONLY | O_CLOEXEC);
+            if (pfd < 0)
+                return;
+            std::string bytes(static_cast<size_t>(drive_max_parts) * 24 + 256, '\0');
+            const ssize_t r = ::pread(pfd, bytes.data(), bytes.size(), 0);
+            ::close(pfd);
+            uint64_t part = 0;
+            if (r > 0)
+            {
+                bytes.resize(static_cast<size_t>(r));
+                *ok = decode_part_digests(bytes, meta, part, *got) && part == drive_part_bytes;
+            }
+        }, [this, alive, v, meta, got, ok, cb]()
+        {
+            if (!*alive)
+            {
+                v->close_all();
+                return;
+            }
+            m_digests_tried = true;
+            m_digests_of = meta;
+            m_digests = *ok ? std::shared_ptr<const std::vector<part_digest>>(got) : nullptr;
+            v->digests = m_digests;
+            cb(fs::fs_err::ok, v);
+        });
+    }
+
     void read_pinned(uint64_t off, uint32_t len, char* dst, const std::function<void(fs::fs_err, uint32_t)>& cb)
     {
         if (m_fd < 0 || off >= m_meta.size)
@@ -1929,8 +2267,45 @@ private:
     object_meta           m_meta;
     // The staging that holds the file of the version this handle reads, when the handle keeps no descriptor of it.
     std::shared_ptr<storage_staging> m_borrowed;
+    // The parts' digests of the version m_digests_of, read for a copy from it (null when the object keeps none).
+    bool                  m_digests_tried{false};
+    object_meta           m_digests_of;
+    std::shared_ptr<const std::vector<part_digest>> m_digests;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
+
+void storage_staging::copy_from(std::shared_ptr<fs::handle> src, uint64_t from, uint64_t len, uint64_t off,
+                                std::function<void(fs::fs_err)> cb)
+{
+    auto hd = std::dynamic_pointer_cast<storage_handle>(src);
+    if (!hd || len == 0 || m_failing)
+    {
+        cb(fs::fs_err::not_supported);
+        return;
+    }
+    if (const uint64_t max = m_run.m_store.options().max_object_bytes; off > max || len > max - off)
+    {
+        cb(fs::fs_err::too_large);
+        return;
+    }
+    auto self = shared_from_this();
+    hd->copy_view_of(from, len, [this, self, from, len, off, cb](fs::fs_err e, std::shared_ptr<copy_view> v)
+    {
+        uint64_t have = 0;
+        if (v)
+            for (const copy_view::piece& p : v->pieces)
+                have += p.len;
+        // Fewer bytes than asked is the source's end, which the copy through memory tells as the protocol says.
+        if (e != fs::fs_err::ok || !v || have != len)
+        {
+            if (v)
+                v->close_all();
+            cb(fs::fs_err::not_supported);
+            return;
+        }
+        run_copy(std::move(v), from, len, off, cb);
+    });
+}
 
 // ─── The backing ────────────────────────────────────────────────────────────
 

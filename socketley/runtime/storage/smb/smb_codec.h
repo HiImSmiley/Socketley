@@ -46,6 +46,7 @@ inline constexpr uint32_t invalid_info_class      = 0xC0000003;
 inline constexpr uint32_t info_length_mismatch    = 0xC0000004;
 inline constexpr uint32_t invalid_handle          = 0xC0000008;
 inline constexpr uint32_t invalid_parameter       = 0xC000000D;
+inline constexpr uint32_t invalid_view_size       = 0xC000001F;
 inline constexpr uint32_t no_such_file            = 0xC000000F;
 inline constexpr uint32_t invalid_device_request  = 0xC0000010;
 inline constexpr uint32_t end_of_file             = 0xC0000011;
