@@ -1963,11 +1963,14 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then)
 void connection::tick()
 {
     // A file written and then left quiet for a second is the store's, though the client keep it open: Linux closes
-    // a second late and Windows keeps a file open as long as the program does.
+    // a second late and Windows keeps a file open as long as the program does. Not while a write of it is unanswered:
+    // writes the kernel throttles under a load of dirty pages wait for seconds, and a file committed in the middle of
+    // them has every later write staged over the new object and copied or applied into it again at the next commit
+    // (share_P76 W2: a 10 GiB write's commit 5-27 s instead of a tenth of one).
     const uint64_t now = m_now() / 10000;
     std::vector<uint64_t> due;
     for (const auto& [vid, o] : m_opens)
-        if (o.dirty && !o.committing && o.staging && now >= o.last_write_ms + 1000)
+        if (o.dirty && !o.committing && o.staging && o.writes_out == 0 && now >= o.last_write_ms + 1000)
             due.push_back(vid);
     for (const uint64_t vid : due)
         commit(vid, [](uint32_t) {});
@@ -2689,14 +2692,22 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
         }
         p->dirty = true;
         ++p->writes;
+        ++p->writes_out;
         p->last_write_ms = m_now() / 10000;
         // Every other client's cached reads and writes of the file are stale now.
         if (p->handle)
             p->handle->written();
-        p->staging->write_kept(at, data, keep, [alive, n = data.size(), r](fs::fs_err e)
+        p->staging->write_kept(at, data, keep, [this, alive, vid, n = data.size(), r](fs::fs_err e)
         {
             if (!*alive)
                 return;
+            // Quiet is counted from the last write answered: one the disk holds up is no pause of the client's.
+            if (open* o = open_of(vid))
+            {
+                if (o->writes_out)
+                    --o->writes_out;
+                o->last_write_ms = m_now() / 10000;
+            }
             r(e == fs::fs_err::ok ? status::success
               : e == fs::fs_err::too_large ? status::file_too_large : status::disk_full,
               e == fs::fs_err::ok ? build_write(static_cast<uint32_t>(n)) : std::string{});

@@ -157,6 +157,8 @@ private:
         // Writes taken, when the last was, and the commit under way with what waits for it.
         uint64_t   writes{0};
         uint64_t   last_write_ms{0};
+        // Writes handed to the staging and not answered yet.
+        uint32_t   writes_out{0};
         bool       committing{false};
         std::vector<std::function<void(uint32_t)>> after_commit;
         std::shared_ptr<fs::staging> staging;

@@ -1,4 +1,7 @@
 #pragma once
+#include <functional>
+#include <utility>
+#include <vector>
 // fs::backing from memory, for the file layer's unit and fuzz targets: one bucket of keys and their bytes, a folder
 // being its marker or what lies under it, every answer given before the call returns.
 #include <map>
@@ -110,6 +113,12 @@ public:
         std::string key, bytes;
         void write(uint64_t off, std::string_view d, std::function<void(fs_err)> cb) override
         {
+            // A disk that holds writes up: each one is on the file and answered only at release_writes().
+            if (b->hold_writes)
+            {
+                b->held_writes.push_back([this, off, data = std::string(d), cb = std::move(cb)]() { write(off, data, cb); });
+                return;
+            }
             if (bytes.size() < off + d.size())
                 bytes.resize(off + d.size(), '\0');
             bytes.replace(off, d.size(), d);
@@ -133,6 +142,14 @@ public:
         }
     };
     size_t commits{0};
+    bool hold_writes{false};
+    std::vector<std::function<void()>> held_writes;
+    void release_writes()
+    {
+        hold_writes = false;
+        for (auto& w : std::exchange(held_writes, {}))
+            w();
+    }
 
     // The staging every open of a key writes while any has it, as the storage keeps one a shard.
     std::map<std::string, std::weak_ptr<mem_staging>> live;

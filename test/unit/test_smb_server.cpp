@@ -55,6 +55,8 @@ struct client
     std::string conn_preauth;
     session_keys keys;
     uint16_t signing{sign_aes_cmac};
+    // The connection's clock, FILETIME (100 ns), which a test moves on.
+    uint64_t now_ft{0x01d9000000000000ull};
 
     explicit client(socketley::fs::test::memory_backing* shared = nullptr) : store(shared ? *shared : own_store)
     {
@@ -68,7 +70,7 @@ struct client
             store.objects["docs/a.txt"] = "aaa";
         }
         conn = std::make_unique<connection>(cfg, store, "127.0.0.1:1234", [this](std::string f) { sent.push_back(std::move(f)); },
-                                            [] { return uint64_t{0x01d9000000000000ull}; });
+                                            [this] { return now_ft; });
     }
 
     std::string request(cmd c, const std::string& body, uint64_t sid, uint32_t tid)
@@ -416,6 +418,27 @@ struct client
         header h;
         send(cmd::write, b + data, h);
         return h.status;
+    }
+
+    // A WRITE sent and no answer looked for: one the store holds up is answered later.
+    void write_unanswered(const file_id& id, uint64_t off, const std::string& data)
+    {
+        std::string b;
+        p16(b, 49);
+        p16(b, 64 + 48);
+        p32(b, static_cast<uint32_t>(data.size()));
+        p64(b, off);
+        b += id_bytes(id);
+        p32(b, 0);
+        p32(b, 0);
+        p16(b, 0);
+        p16(b, 0);
+        p32(b, 0);
+        std::string m = request(cmd::write, b + data, session, tree);
+        if (!keys.signing.empty())
+            ::socketley::storage::smb::sign(dialect, signing, keys.signing, m);
+        sent.clear();
+        conn->take(m);
     }
 
     uint32_t read(const file_id& id, uint64_t off, uint32_t len, std::string& data)
@@ -1459,4 +1482,33 @@ TEST_CASE("leases and oplocks: granted, broken for another client, the other's C
     REQUIRE(parse_header(c.sent[0].substr(4), bh));
     CHECK(bh.status == status::success);
     CHECK(a.store.handles->leases_of("readme.txt").empty());
+}
+
+TEST_CASE("a file is not committed as quiet while a write of it is unanswered, and is a second after the answer")
+{
+    client a;
+    a.negotiate({dialect_311});
+    REQUIRE(a.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(a.connect("files") == status::success);
+    a.store.objects["q.bin"] = "";
+    file_id x;
+    REQUIRE(a.create("q.bin", disp_open, 0, x) == status::success);
+    a.store.hold_writes = true;
+    a.write_unanswered(x, 0, "slow");
+    CHECK(a.sent.empty());
+    // Three seconds with the write held up, as a disk throttling dirty pages holds one: the file is not quiet.
+    a.now_ft += 30000000;
+    a.conn->tick();
+    CHECK(a.store.commits == 0);
+    a.store.release_writes();
+    REQUIRE(a.sent.size() == 1);
+    // Half a second after the answer it is not quiet yet; a second and a half after, it is committed.
+    a.now_ft += 5000000;
+    a.conn->tick();
+    CHECK(a.store.commits == 0);
+    a.now_ft += 10000000;
+    a.conn->tick();
+    CHECK(a.store.commits == 1);
+    CHECK(a.store.objects["q.bin"] == "slow");
+    CHECK(a.close(x) == status::success);
 }
