@@ -94,6 +94,16 @@ workspace "Socketley"
         defines { "SOCKETLEY_HTTP3=1" }
     end
 
+    -- Snowball's stemmers, as scripts/build-thirdparty.sh stemmer leaves them; without them the search library stems
+    -- with its own light stemmers only.
+    stemmer = os.isfile("thirdparty/libstemmer/lib/libstemmer.a")
+    if stemmer then
+        externalincludedirs { "thirdparty/libstemmer/include" }
+        libdirs { "thirdparty/libstemmer/lib" }
+        links { "stemmer" }
+        defines { "SOCKETLEY_STEMMER=1" }
+    end
+
     -- ccache when it is present.  The workflow this pays for is toggling
     -- CPPFLAGS (trace, invariants): make does not notice that change, so the
     -- objects have to be deleted and everything recompiled although no source

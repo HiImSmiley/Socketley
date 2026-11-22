@@ -13,7 +13,10 @@
 #
 # `premake` builds premake itself into thirdparty/premake/, only where scripts/premake5, an x86-64 binary, cannot run.
 #
-#   ./scripts/build-thirdparty.sh [liburing|luajit|http3|premake|all]
+# `stemmer` builds Snowball's libstemmer_c, its UTF-8 stemmers alone (29 languages, some 570 KB linked), into
+# thirdparty/libstemmer/, for the search library's stemming; without it the library has its own light stemmers only.
+#
+#   ./scripts/build-thirdparty.sh [liburing|luajit|http3|premake|stemmer|all]
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WHAT=${1:-all}
@@ -28,6 +31,8 @@ NGTCP2_TAG=v1.26.0
 # LuaJIT has no releases, only the rolling branch v2.1, so the pin is a commit; an archive names it as 2.1.<commit time>.
 LUAJIT_TAG=63c8f1a9b479ba5518cf6a170ff7729178bc3cfd
 LUAJIT_RELVER=2.1.1794386141
+STEMMER_VER=2.2.0
+STEMMER_SHA256=b941d9fe9cf36b4e2f8d3873cd4d8b8775bd94867a1df8d8c001bb8b688377c3
 PREMAKE_REF=v5.0.0-beta8   # scripts/premake5's version; not a _TAG, so a change here rebuilds no library in scripts/update.sh
 
 build_liburing() {
@@ -103,6 +108,34 @@ build_luajit() {
   echo "   built from source ($(stat -c%s "$dest") bytes)"
   luajit_pinned "$dest" || { echo "   REFUSED: the archive built is not LuaJIT $LUAJIT_RELVER"; rm -f "$dest"; return 2; }
   luajit_optimised "$dest" || { echo "   REFUSED: the archive built is not optimised"; rm -f "$dest"; return 2; }
+}
+
+build_stemmer() {
+  echo "== libstemmer_c $STEMMER_VER"
+  local dest="$ROOT/thirdparty/libstemmer"
+  if [ "$(cat "$dest/.built" 2>/dev/null)" = "$STEMMER_VER" ] && [ -f "$dest/lib/libstemmer.a" ]; then
+    echo "   already built, left alone"
+    return 0
+  fi
+  local tmp; tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  curl -sfL --max-time 120 -o "$tmp/s.tgz" "https://snowballstem.org/dist/libstemmer_c-$STEMMER_VER.tar.gz" \
+    || { echo "   FAILED: could not fetch libstemmer_c $STEMMER_VER"; return 2; }
+  echo "$STEMMER_SHA256  $tmp/s.tgz" | sha256sum -c - >/dev/null 2>&1 \
+    || { echo "   REFUSED: the archive is not the libstemmer_c $STEMMER_VER pinned here"; return 2; }
+  tar xzf "$tmp/s.tgz" -C "$tmp"
+  local src="$tmp/libstemmer_c-$STEMMER_VER"
+  mkdir -p "$tmp/o"
+  # The UTF-8 stemmers and the table that names them; position-independent, as libsocketley.so links it too.
+  for f in "$src"/src_c/stem_UTF_8_*.c "$src"/runtime/*.c "$src"/libstemmer/libstemmer_utf8.c; do
+    cc -O2 -fPIC -I"$src/include" -c "$f" -o "$tmp/o/$(basename "$f" .c).o" || { echo "   FAILED: $f"; return 2; }
+  done
+  rm -rf "$dest" && mkdir -p "$dest/lib" "$dest/include"
+  ar rcs "$dest/lib/libstemmer.a" "$tmp"/o/*.o
+  cp "$src/include/libstemmer.h" "$dest/include/"
+  cp "$src/COPYING" "$dest/COPYING"
+  echo "$STEMMER_VER" > "$dest/.built"
+  echo "   libstemmer.a $(stat -c%s "$dest/lib/libstemmer.a") bytes"
 }
 
 build_premake() {
@@ -194,6 +227,7 @@ case "$WHAT" in
   luajit)   build_luajit && build_luajit_pic ;;
   http3)    build_http3 ;;
   premake)  build_premake ;;
-  all)      build_liburing; build_luajit; build_luajit_pic; build_http3; build_premake ;;
-  *) echo "usage: $0 [liburing|luajit|http3|premake|all]"; exit 1 ;;
+  stemmer)  build_stemmer ;;
+  all)      build_liburing; build_luajit; build_luajit_pic; build_http3; build_premake; build_stemmer ;;
+  *) echo "usage: $0 [liburing|luajit|http3|premake|stemmer|all]"; exit 1 ;;
 esac

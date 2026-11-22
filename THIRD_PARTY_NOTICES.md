@@ -33,6 +33,7 @@ present; without them the tree builds against the system's OpenSSL and a storage
 | **OpenSSL** | 3.5.9 (LTS) | Apache-2.0 | `thirdparty/openssl/LICENSE.txt` | **static** | https://www.openssl.org/ |
 | **ngtcp2** | 1.25.0 | MIT | `thirdparty/ngtcp2/COPYING` | **static** | https://github.com/ngtcp2/ngtcp2 |
 | **nghttp3** | 1.18.0 | MIT | `thirdparty/nghttp3/COPYING` | **static** | https://github.com/ngtcp2/nghttp3 |
+| **libstemmer_c** (Snowball), its UTF-8 stemmers | 2.2.0 | BSD-3-Clause | `thirdparty/libstemmer/COPYING` | **static**, by `build-thirdparty.sh stemmer` | https://snowballstem.org/ |
 
 **LuaJIT is the one component compiled into the shipped binary.**  It is linked
 from `thirdparty/luajit/libluajit.a`, and MIT requires its copyright notice and
