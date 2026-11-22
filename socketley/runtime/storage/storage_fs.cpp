@@ -4650,6 +4650,28 @@ bool storage_run::fs_start(std::string& err)
     return true;
 }
 
+// ─── Script hooks of the drives ─────────────────────────────────────────────
+
+bool storage_backing::hooks_sessions() const
+{
+    return m_run.drive_hooked("on_session");
+}
+
+void storage_backing::admit_session(const fs::who& w, std::function<void(bool)> cb)
+{
+    m_run.drive_hook_session(w, std::move(cb));
+}
+
+bool storage_backing::hooks_files() const
+{
+    return m_run.drive_hooked("on_file");
+}
+
+void storage_backing::admit_file(const fs::who& w, const fs::share& s, const file_ask& a, std::function<void(bool)> cb)
+{
+    m_run.drive_hook_file(w, s, a, std::move(cb));
+}
+
 // ─── `socketley <storage> shares|sessions|opens|disconnect` ─────────────────
 
 std::string storage_run::drive_verb_part(const std::vector<std::string>& words)

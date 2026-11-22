@@ -238,6 +238,21 @@ public:
         cb(0);
     }
     virtual void signed_in(const who& w, bool held) { (void)w, (void)held; }
+    // A script's word (Lua on_session, on_file): whether a signed-in session may go on, whether a file may be opened
+    // as asked; allowed where there is none, and asked only when hooks_*() says there is.
+    struct file_ask
+    {
+        std::string key;
+        bool write{false}, remove{false}, create{false}, directory{false};
+    };
+    virtual bool hooks_sessions() const { return false; }
+    virtual void admit_session(const who& w, std::function<void(bool)> cb) { (void)w, cb(true); }
+    virtual bool hooks_files() const { return false; }
+    virtual void admit_file(const who& w, const share& s, const file_ask& a, std::function<void(bool)> cb)
+    {
+        (void)w, (void)s, (void)a;
+        cb(true);
+    }
     // An NTLMv2 AUTHENTICATE `a` against the CHALLENGE's `challenge`: by the NT hash nt_hash() gives, or wherever else
     // the backing keeps a user's (an idp's drive passwords), answered once.
     virtual void check_ntlm(const who& w, const ntlm::authenticate& a, std::string challenge,

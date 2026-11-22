@@ -164,6 +164,8 @@ private:
         // NTLM was not its first choice (RFC 4178 5), as Windows, offering Kerberos first, checks.
         std::string mech_types;
         bool       mic_due{false};
+        // The script's on_session has allowed it.
+        bool       hooked{false};
         // When its sign-in began, which it has a bound to finish in.
         uint64_t   began_ms{0};
         std::string key;

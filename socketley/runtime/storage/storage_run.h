@@ -1649,6 +1649,11 @@ public:
     const socketley::watched<share_set>& shares_file() const { return m_shares; }
     // The shares as the file says now, true when there is a file.
     const share_set* current_shares();
+    // The script's on_session(s) and on_file(f) for the network drives: whether it has the hook, and its verdict
+    // (nil or true allows; false, a raise or any other value refuses), on a coroutine like on_request.
+    bool drive_hooked(const char* hook) const;
+    void drive_hook_session(const fs::who& w, std::function<void(bool)> cb);
+    void drive_hook_file(const fs::who& w, const fs::share& s, const fs::backing::file_ask& a, std::function<void(bool)> cb);
     // `socketley <storage> shares|sessions|opens|disconnect <who>`: this shard's rows (fields split by 0x1f, one a
     // line; disconnect's a count), and the CLI's answer made of every shard's.
     std::string drive_verb_part(const std::vector<std::string>& words);

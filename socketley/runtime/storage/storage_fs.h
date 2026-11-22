@@ -22,6 +22,10 @@ public:
     std::string nt_hash(std::string_view user) override;
     void may_sign_in(const fs::who& w, std::function<void(int64_t)> cb) override;
     void signed_in(const fs::who& w, bool held) override;
+    bool hooks_sessions() const override;
+    void admit_session(const fs::who& w, std::function<void(bool)> cb) override;
+    bool hooks_files() const override;
+    void admit_file(const fs::who& w, const fs::share& s, const file_ask& a, std::function<void(bool)> cb) override;
     void check_ntlm(const fs::who& w, const ntlm::authenticate& a, std::string challenge,
                     std::function<void(fs::ntlm_check)> cb) override;
     bool still_signed_in(const fs::who& w) override;

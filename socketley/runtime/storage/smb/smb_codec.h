@@ -253,6 +253,8 @@ struct create_req
     std::vector<create_context> contexts;
     // An AAPL kAAPL_RESOLVE_ID context resolved before the CREATE goes on: the status and the path it gives.
     bool        aapl_resolved{false};
+    // The script's on_file has allowed it already.
+    bool        hooked{false};
     uint32_t    aapl_status{0};
     std::string aapl_path;
 };

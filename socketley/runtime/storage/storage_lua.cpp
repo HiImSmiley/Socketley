@@ -322,7 +322,108 @@ void storage_run::notify_delete(std::string_view bucket, std::string_view key)
                            std::string(bucket), std::string(key));
 }
 
+bool storage_run::drive_hooked(const char* hook) const
+{
+    lua_context* lua = m_owner.lua();
+    if (!lua)
+        return false;
+    sol::object f = lua->state()[hook];
+    return f.get_type() == sol::type::function;
+}
+
+namespace
+{
+
+// A drive hook's verdict: nil or true goes on, anything else stops, a raise said by the suspender already.
+void drive_verdict(lua_State* th, int n, const char* error, std::string_view name, const char* hook,
+                   const std::function<void(bool)>& cb)
+{
+    const lua_verdict::word w = lua_verdict::read(th, n, error);
+    if (w == lua_verdict::word::other)
+        std::cerr << lua_diag::tag(name) << " " << hook << " returned a " << lua_typename(th, lua_type(th, 1))
+                  << "; return nothing or true to allow, false to refuse -- refused\n";
+    cb(w == lua_verdict::word::keep || w == lua_verdict::word::yes);
+}
+
+void who_fields(sol::table& t, const fs::who& w)
+{
+    t["user"]      = w.user;
+    t["guest"]     = w.guest;
+    t["client"]    = w.address;
+    t["protocol"]  = w.protocol;
+    t["device"]    = w.device;
+    t["principal"] = w.principal;
+}
+
+}   // namespace
+
+void storage_run::drive_hook_session(const fs::who& w, std::function<void(bool)> cb)
+{
+    lua_context* lua = m_owner.lua();
+    if (!lua || m_stopped)
+    {
+        cb(true);
+        return;
+    }
+    sol::protected_function f = lua->state()["on_session"];
+    if (!f.valid())
+    {
+        cb(true);
+        return;
+    }
+    sol::table t = lua->state().create_table(0, 6);
+    who_fields(t, w);
+    const std::string name(m_owner.get_name());
+    auto& sus = lua->suspender();
+    sus.set_next_result([name, cb](lua_State* th, int n, const char* error)
+    {
+        drive_verdict(th, n, error, name, "on_session", cb);
+    });
+    lua_suspender::id_t sid = 0;
+    sus.start(f, "on_session", lua->callback_timeout_ms(), sid, t);
+}
+
+void storage_run::drive_hook_file(const fs::who& w, const fs::share& s, const fs::backing::file_ask& a,
+                                  std::function<void(bool)> cb)
+{
+    lua_context* lua = m_owner.lua();
+    if (!lua || m_stopped)
+    {
+        cb(true);
+        return;
+    }
+    sol::protected_function f = lua->state()["on_file"];
+    if (!f.valid())
+    {
+        cb(true);
+        return;
+    }
+    sol::table t = lua->state().create_table(0, 14);
+    who_fields(t, w);
+    t["share"]     = s.name;
+    t["bucket"]    = s.bucket;
+    t["key"]       = a.key;
+    t["path"]      = a.key.substr(std::min(s.prefix.size(), a.key.size()));
+    t["write"]     = a.write;
+    t["remove"]    = a.remove;
+    t["create"]    = a.create;
+    t["directory"] = a.directory;
+    const std::string name(m_owner.get_name());
+    auto& sus = lua->suspender();
+    sus.set_next_result([name, cb](lua_State* th, int n, const char* error)
+    {
+        drive_verdict(th, n, error, name, "on_file", cb);
+    });
+    lua_suspender::id_t sid = 0;
+    sus.start(f, "on_file", lua->callback_timeout_ms(), sid, t);
+}
+
 #else   // SOCKETLEY_NO_LUA
+
+bool storage_run::drive_hooked(const char*) const { return false; }
+void storage_run::drive_hook_session(const fs::who&, std::function<void(bool)> cb) { cb(true); }
+void storage_run::drive_hook_file(const fs::who&, const fs::share&, const fs::backing::file_ask&,
+                                  std::function<void(bool)> cb) { cb(true); }
 
 bool storage_run::request_hooked() { return false; }
 void storage_run::hook_request(const std::shared_ptr<conn>& c) { route(c); }

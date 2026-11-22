@@ -16591,6 +16591,45 @@ The hook is called after the client's answer is on its way.
 Called after an existing object is removed by DeleteObject, DeleteObjects or
 .BR socketley.storage.delete .
 It is not called for a key that did not exist.
+.TP
+.B on_session(s)
+Called when a network drive's client has signed in, before it is told so.
+.I s
+has
+.BR user ,
+.BR guest ,
+.BR client ,
+.BR protocol ,
+.B device
+(an idp drive password's) and
+.BR principal .
+Returning nothing or
+.B true
+lets the session go on;
+.BR false ,
+a raise or any other value refuses the sign-in (SMB: STATUS_LOGON_FAILURE).
+.TP
+.B on_file(f)
+Called before a network drive opens or makes a file or folder.
+.I f
+has the fields of
+.I s
+above and
+.BR share ,
+.BR bucket ,
+.BR key ,
+.B path
+(from the share's root),
+.BR write ,
+.BR remove ,
+.B create
+and
+.BR directory .
+Its verdict reads as
+.BR on_session 's;
+a refusal is STATUS_ACCESS_DENIED. A file's named streams and the recycle view
+are not asked about. Both hooks run on a coroutine, so one may ask another
+runtime and the drive waits for it.
 .PP
 When a script writes an object in
 .BR on_put ,

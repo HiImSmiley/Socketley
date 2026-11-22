@@ -1521,6 +1521,22 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
         r(status::logon_failure, {});
         return;
     }
+    // The script's on_session first, when it has one; the sign-in goes on once it allows it.
+    if (!it->second.hooked && m_store.hooks_sessions())
+    {
+        it->second.hooked = true;
+        fs::who who = it->second.who;
+        who.guest = it->second.guest;
+        auto alive = m_alive;
+        m_store.admit_session(who, [this, alive, sid, key = std::move(key), ntlm_flags, client_mic, wrapped, r](
+                                       bool allowed) mutable
+        {
+            if (!*alive)
+                return;
+            signed_in(sid, allowed, std::move(key), ntlm_flags, client_mic, wrapped, std::move(r));
+        });
+        return;
+    }
     session& s = it->second;
     s.key = std::move(key);
     s.valid = true;
@@ -2267,6 +2283,30 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     if (ro && writes)
     {
         r(status::access_denied, {});
+        return;
+    }
+    // The script's on_file: whether the file may be opened as asked, before anything is looked at.
+    if (!q.hooked && m_store.hooks_files())
+    {
+        q.hooked = true;
+        fs::backing::file_ask a;
+        a.key = key;
+        a.write = writes;
+        a.remove = (q.desired_access & access_delete) || (q.options & opt_delete_on_close);
+        a.create = q.disposition != disp_open;
+        a.directory = want_dir;
+        auto alive = m_alive;
+        m_store.admit_file(s.who, t.share, a, [this, alive, w, h, sid, tid, q, r](bool allowed) mutable
+        {
+            if (!*alive)
+                return;
+            if (!allowed || !m_sessions.contains(sid) || !m_sessions.at(sid).trees.contains(tid))
+            {
+                r(allowed ? status::network_name_deleted : status::access_denied, {});
+                return;
+            }
+            do_create_named(w, h, sid, tid, std::move(q), std::move(r));
+        });
         return;
     }
     // A Security Descriptor given with the CREATE (SecD) is taken as SET_INFO takes one: only when it says what the
