@@ -53,6 +53,7 @@ constexpr verb verbs[] = {
     {"idp", "login", "login", shape::name_rest, {}, "login [--client <id>]"},
     {"idp", "logout", "logout", shape::name_rest, {}, "logout"},
     {"idp", "ssh-cert", "ssh-cert", shape::name_rest, {}, "ssh-cert [--key <file.pub>]"},
+    {"idp", "kerberos", "verb", shape::name_verb_rest, {}, "kerberos"},
     {"dns", "dnssec", "dnssec", shape::name_rest, {}, "dnssec"},
     {"storage", "shares", "verb", shape::name_verb_rest, {}, "shares"},
     {"storage", "sessions", "verb", shape::name_verb_rest, {}, "sessions"},

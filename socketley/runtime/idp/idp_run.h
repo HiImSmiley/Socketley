@@ -49,6 +49,8 @@ public:
     void on_loop_turn();
     void on_cqe(struct io_uring_cqe* cqe) override;
     bool drained() const;
+    // `socketley <idp> kerberos`, empty where this shard runs no KDC.
+    std::string kerberos_text() const;
     size_t conn_count() const { return m_http.size(); }
     std::string stats() const;
 

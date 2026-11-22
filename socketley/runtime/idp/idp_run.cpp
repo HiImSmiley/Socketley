@@ -499,6 +499,11 @@ bool idp_run::drained() const
     return m_loop.owner_drained(this);
 }
 
+std::string idp_run::kerberos_text() const
+{
+    return m_kdc ? m_kdc->describe(m_owner.get_kerberos_port(), m_owner.get_name()) : std::string();
+}
+
 void idp_run::on_loop_turn()
 {
     m_http.on_loop_turn();

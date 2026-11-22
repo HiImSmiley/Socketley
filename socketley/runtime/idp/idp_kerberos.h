@@ -63,6 +63,8 @@ public:
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
     uint64_t answered() const { return m_answered; }
+    // What `socketley <idp> kerberos` prints: the realm, the port, the keytab and each service principal's types.
+    std::string describe(uint16_t port, std::string_view runtime_name) const;
     uint64_t refused() const { return m_refused; }
 
 private:

@@ -437,6 +437,31 @@ void kdc_service::serve(const std::shared_ptr<socketley::http::server_conn>& c)
     }
 }
 
+std::string kdc_service::describe(uint16_t port, std::string_view runtime_name) const
+{
+    std::string out = "realm\t" + m_realm + "\nport\t" + std::to_string(port) + " (udp, tcp)\nkeytab\t" +
+                      idp_keytab_path(runtime_name) + "\nanswered\t" + std::to_string(m_answered) + "\nrefused\t" +
+                      std::to_string(m_refused) + "\n";
+    std::vector<std::string> names;
+    for (const service_key& s : m_services)
+        if (std::find(names.begin(), names.end(), s.name) == names.end())
+            names.push_back(s.name);
+    for (const std::string& n : names)
+    {
+        out += "principal\t" + n + "@" + m_realm + "\tkvno ";
+        int32_t kvno = 0;
+        std::string types;
+        for (const service_key& s : m_services)
+            if (s.name == n)
+            {
+                kvno = std::max(kvno, s.kvno);
+                types += (types.empty() ? "" : ",") + std::to_string(s.k.etype);
+            }
+        out += std::to_string(kvno) + "\tetypes " + types + "\n";
+    }
+    return out;
+}
+
 bool kdc_service::user(std::string_view name, krb5::user_keys& out)
 {
     const account* a = m_accounts.by_name(name);

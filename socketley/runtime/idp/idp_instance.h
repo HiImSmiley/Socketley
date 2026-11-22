@@ -73,6 +73,7 @@ public:
     bool runs_drained() override;
     size_t get_connection_count() const override;
     std::string stats_lines() const override;
+    bool run_verb(uint64_t ticket, const worker_proto::verb_call& call) override;
 
     // `socketley idp-user` reaches the worker as a request on the channel, answered on a later turn.
     request_sink* as_request_sink() override { return sink_or(this); }

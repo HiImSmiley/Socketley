@@ -4,6 +4,7 @@
 #include "../../shared/ipc/call_markers.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/persist/paths.h"
+#include "../../shared/ipc/worker_protocol.h"
 
 std::string idp_key_path(std::string_view runtime_name)
 {
@@ -124,6 +125,23 @@ size_t idp_instance::get_connection_count() const
 std::string idp_instance::stats_lines() const
 {
     return m_run ? m_run->stats() : std::string();
+}
+
+bool idp_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call)
+{
+    if (call.words.front() != "kerberos")
+        return false;
+    // Shard 0 runs the KDC; the others say nothing, and the join keeps what it said.
+    if (call.pass == worker_proto::verb_pass::join)
+    {
+        answer_verb(ticket, worker_proto::join_parts(call));
+        return true;
+    }
+    std::string text = m_run ? m_run->kerberos_text() : std::string();
+    if (text.empty() && call.pass == worker_proto::verb_pass::whole)
+        text = m_kerberos_port ? "error: the KDC is not running\n" : "error: no --kerberos; give the idp --kerberos 88\n";
+    answer_verb(ticket, text);
+    return true;
 }
 
 void idp_instance::listen_addresses(std::vector<std::string>& out) const

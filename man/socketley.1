@@ -1498,6 +1498,13 @@ ssh root@server.example.com
 .fi
 .RE
 .TP
+.IB idp " kerberos"
+Prints the KDC of
+.BR \-\-kerberos :
+its realm, its port, the keytab a storage of the daemon reads, how many requests
+it answered and refused, and each service principal with its key version and
+encryption types.
+.TP
 .IB idp " ssh\-ca"
 .TQ
 .BI "idp\-ssh " idp " host\-sign " "file.pub " "\fB\-\-names \fIhost,...\fR [\fB\-\-days \fIN\fR]"
