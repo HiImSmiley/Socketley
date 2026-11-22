@@ -477,7 +477,8 @@ void stream_run::tick()
         std::erase_if(m_pid_rate, [&](const auto& kv) { return now - kv.second.first >= 60000; });
         if (struct statvfs fs{}; ::statvfs(m_data_dir.c_str(), &fs) == 0)
         {
-            const bool low = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize < min_free_disk_bytes;
+            m_disk_free = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize;
+            const bool low = m_disk_free < min_free_disk_bytes;
             if (low && !m_disk_low)
                 notify("stream.storage.full", "\"shard\":" + std::to_string(m_shard) + ",\"disk_free\":" +
                                                   std::to_string(static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize));
@@ -1999,8 +2000,12 @@ bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer
     else if (peer.ss_family == AF_INET6)
         key.append(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr), 16);
     if (auto it = m_acl_decisions.find(key); it != m_acl_decisions.end())
+    {
+        m_acl_denied += it->second ? 0 : 1;
         return it->second;
+    }
     const bool ok = m_acl_all.allows(principal, op, kind, name, reinterpret_cast<const sockaddr*>(&peer));
+    m_acl_denied += ok ? 0 : 1;
     // Bounded: a client naming endless topics fills it, and it starts over.
     if (m_acl_decisions.size() >= 65536)
         m_acl_decisions.clear();
@@ -3274,6 +3279,19 @@ std::string stream_run::stats() const
     st::put(out, "compaction_runs", m_compactions);
     st::put(out, "compaction_bytes", m_compacted_bytes);
     st::put(out, "recovered_torn_bytes", m_c.torn_bytes);
+    st::put(out, "connections", conn_count());
+    st::put(out, "fetch_sessions", m_sessions.size());
+    st::put(out, "fetch_waiting", m_parked.size());
+    st::put(out, "disk_free_bytes", m_disk_free);
+    st::put(out, "acl_denied", m_acl_denied);
+    size_t producers = 0;
+    for (const auto& [tname, ps] : m_parts)
+        for (const auto& p : ps)
+            if (p)
+                producers += p->producers.size();
+    st::put(out, "producers", producers);
+    for (const auto& [mech, n] : m_auth_failed_by)
+        st::put(out, "auth_failed." + mech, n);
     // The labelled families (metric_catalog's prefixed fields): by API, by API and code, by topic, by group.
     namespace mc = socketley::metric_catalog;
     for (const auto& s : k::api_specs)

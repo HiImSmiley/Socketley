@@ -782,7 +782,17 @@ constexpr family stream_group_lag{"socketley_stream_group_lag", kind::gauge,
                                   "Records a group's committed offsets are behind each topic's end, summed over its "
                                   "partitions."};
 
+constexpr family stream_auth_failed{"socketley_stream_auth_failed_total", kind::counter,
+                                    "SASL sign-ins a stream refused, by mechanism."};
+
 constexpr field stream_fields[] = {
+    labeled("auth_failed.", stream_auth_failed, "mechanism"),
+    gauge("connections", "socketley_stream_connections", "Client connections a stream holds now."),
+    gauge("fetch_sessions", "socketley_stream_fetch_sessions", "Fetch sessions (KIP-227) a stream keeps."),
+    gauge("fetch_waiting", "socketley_stream_fetch_waiting", "Fetches waiting at the end of a log for records."),
+    gauge("disk_free_bytes", "socketley_stream_disk_free_bytes", "Free bytes of the filesystem under --dir.", merge::first),
+    gauge("producers", "socketley_stream_producers", "Idempotent producers the partitions keep state for."),
+    counter("acl_denied", "socketley_stream_acl_denied_total", "Requests and operations the --acl refused."),
     labeled("api_requests.", stream_requests, "api"),
     labeled("api_errors.", stream_errors, "api", "code"),
     labeled("topic_bytes_in.", stream_topic_in, "topic"),

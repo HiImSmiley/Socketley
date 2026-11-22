@@ -610,6 +610,10 @@ private:
     std::array<uint64_t, 128> m_api_requests{};
     std::map<uint32_t, uint64_t> m_api_errors;
     std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> m_topic_bytes;
+    std::map<std::string, uint64_t> m_auth_failed_by;
+    // Decisions of the ACL that said no, and the free bytes under --dir as last looked at.
+    mutable uint64_t m_acl_denied{0};
+    uint64_t m_disk_free{0};
     void count_error(int16_t api, int16_t code)
     {
         if (code != 0)
