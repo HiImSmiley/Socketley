@@ -282,6 +282,7 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   external versions. `--keep 14d` deletes indexes named by a day once that day is older.
   A `--schema` line's `source=db://<db>/<collection>` makes the index follow that collection (live changes, a
   saved cursor, a reset's leftovers deleted); `embedder=ollama:<model>` gives it an embedder.
+- **metrics**: LogQL `|=` and `|~` read only the lines whose trigrams can match, from postings per day file.
 - **storage**: search hits say where they matched (marked in the page), and `?versions` searches older versions.
 - **mail**: JMAP `Email/queryChanges` (the user's last 16 queries); IMAP `THREADID` in FETCH and SEARCH (RFC 8474),
   the conversation JMAP's threadId names.

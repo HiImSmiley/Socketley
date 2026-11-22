@@ -21356,6 +21356,18 @@ with
 .B labels
 and
 .BI label/ name /values\fR;
+a line filter
+.B |=
+or
+.B |~
+reads only the lines whose trigrams hold its text's (or the regex's
+required ones), kept per day file as it is first read and beside a day
+that is over
+.RI ( day .log.grams);
+.B !=
+and
+.B !~
+read every line;
 .IP \(bu 2
 .BR /metrics ,
 with the runtime's own figures.
