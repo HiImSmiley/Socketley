@@ -181,6 +181,12 @@ bool doh_server::start(uint16_t port, uint32_t shards, std::string& why)
             return false;
         }
         m_https.start_accepting();
+        // The mailbox as well, so a proxy runtime that routes the resolver's names still hands it their connections:
+        // its port is no reason to turn them away.
+        m_tls_wanted = true;
+        if (std::string box_why; !open_box(box_why))
+            LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": the DoH mailbox could not be opened, " + box_why)
+                         .c_str());
         return true;
     }
     // Loopback alone: the entrance reaches it there, and only a client of this machine may speak to it unencrypted.
