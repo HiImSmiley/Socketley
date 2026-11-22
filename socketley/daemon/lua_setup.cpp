@@ -146,6 +146,23 @@ constexpr config_key config_keys[] = {
     { "publish",            "--publish",            key_kind::list    },
     { "proxy",              "--proxy",              key_kind::text    },
     { "rrl",                "--rrl",                key_kind::integer },
+    { "dnssec",             "--dnssec",             key_kind::boolean },
+    // A resolver's: who it resolves for, where it forwards, what it blocks, how it is reached and what it trusts.
+    { "recursion",          "--recursion",          key_kind::list    },
+    { "blocklist",          "--blocklist",          key_kind::list    },
+    { "allowlist",          "--allowlist",          key_kind::list    },
+    { "block_answer",       "--block-answer",       key_kind::text    },
+    { "policy",             "--policy",             key_kind::text    },
+    { "logs",               "--logs",               key_kind::boolean },
+    { "no_logs",            "--no-logs",            key_kind::boolean },
+    { "logs_keep",          "--logs-keep",          key_kind::scalar  },
+    { "dot",                "--dot",                key_kind::integer },
+    { "doq",                "--doq",                key_kind::integer },
+    { "doh",                "--doh",                key_kind::scalar  },
+    { "trust_anchor",       "--trust-anchor",       key_kind::text    },
+    { "local_root",         "--local-root",         key_kind::boolean },
+    { "dns64",              "--dns64",              key_kind::text    },
+    { "proxy_port",         "--proxy-port",         key_kind::integer },
 
     // ── sync ────────────────────────────────────────────────────────────────
     // dir, credentials and mode are above, shared with the storage and the server's; a mail runtime's one storage is
