@@ -982,7 +982,7 @@ TEST_CASE("policy: a group's forwarder, rebinding and aaaa, MAC clients, private
     any.ss_family = AF_INET;
     p.find(wire_of("note.home.arpa."), type::TXT, 0, any, recs, held);
     REQUIRE(recs.size() == 1);
-    CHECK(recs[0]->rdata == std::string("\x0e#1 in the house", 15));
+    CHECK(recs[0]->rdata == std::string("\x0f#1 in the house", 16));
 
     // What it refuses.
     policy q;
