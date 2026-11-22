@@ -1966,6 +1966,9 @@ std::string_view imap_store::text_filter_of(const std::string& name, uint64_t em
 
 void imap_store::keep_text_filter(const std::string& name, uint64_t email_hash, std::string filter)
 {
+    // A runtime that keeps search indexes keeps no filters: a message not held yet is held within a second.
+    if (search().on())
+        return;
     user_state& u = user(name);
     u.filters_out += filter_record(id_of_hash(email_hash), filter);
     hold_filter(u, email_hash, std::move(filter));
@@ -1973,7 +1976,7 @@ void imap_store::keep_text_filter(const std::string& name, uint64_t email_hash, 
 
 void imap_store::note_text(const std::string& name, const std::string& key, std::shared_ptr<const std::string> bytes)
 {
-    if (!bytes || bytes->empty())
+    if (!bytes || bytes->empty() || search().on())
         return;
     auto filter = std::make_shared<std::string>();
     m_run.pool().submit(
@@ -1986,6 +1989,18 @@ void imap_store::note_text(const std::string& name, const std::string& key, std:
             if (*alive)
                 keep_text_filter(name, email_hash(key), std::move(*filter));
         });
+}
+
+void imap_store::drop_text_filters(const std::string& name)
+{
+    user_state& u = user(name);
+    if (::unlink((u.base + ".fts").c_str()) != 0) {}
+    m_filter_bytes -= u.filters_bytes;
+    u.filters.clear();
+    u.filters_bytes = 0;
+    u.filters_out.clear();
+    u.filters_ino = 0;
+    u.filters_off = 0;
 }
 
 void imap_store::hold_filter(user_state& u, uint64_t id, std::string filter)

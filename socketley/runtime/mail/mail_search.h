@@ -57,6 +57,8 @@ public:
     // The writing shard's work: the users it holds brought up to their folders, then the others in turn.
     void tick(int64_t now_ms);
 
+    // Whether this runtime keeps the indexes (--search on, and not kept off by the test aid).
+    bool on() const;
     uint64_t indexed() const { return m_indexed; }
     uint64_t judged() const { return m_judged; }
     void note_judged(uint64_t n = 1) { m_judged += n; }
@@ -78,6 +80,8 @@ private:
         std::vector<search::write_op> batch;
         size_t reading{0};
         bool reconciling{false};
+        // The trigram filters of the user's messages taken away, once the index held every one.
+        bool filters_gone{false};
     };
     bool writes(const std::string& name) const;
     std::string dir_of(const std::string& name) const;

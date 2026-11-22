@@ -72,6 +72,11 @@ bool mail_search::writes(const std::string& name) const
     return shards <= 1 || h % shards == m_run.shard();
 }
 
+bool mail_search::on() const
+{
+    return indexing() && m_run.owner().get_search_index();
+}
+
 std::string mail_search::dir_of(const std::string& name) const
 {
     return m_store.search_dir(name);
@@ -432,6 +437,12 @@ void mail_search::commit(const std::string& name, user& u)
                     u.reconciling = !u.todo.empty() || !u.batch.empty();
                     if (u.reconciling)
                         read_more(name);
+                    // The index holds every message the folders have: the per-message filters serve no search now.
+                    else if (u.unreadable.empty() && !u.filters_gone)
+                    {
+                        u.filters_gone = true;
+                        m_store.drop_text_filters(name);
+                    }
                 });
         });
 }

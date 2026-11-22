@@ -138,6 +138,8 @@ public:
     std::string_view text_filter_of(const std::string& user, uint64_t email_hash);
     // A message's filter kept for later searches, and written for every shard at the next tick.
     void keep_text_filter(const std::string& user, uint64_t email_hash, std::string filter);
+    // The user's filters taken away, file and memory, once their search index holds every message.
+    void drop_text_filters(const std::string& user);
     // The filter of a message just stored, made on the pool from its bytes, so no search reads the message to make it.
     void note_text(const std::string& user, const std::string& key, std::shared_ptr<const std::string> bytes);
     // A folder brought up to what the bucket holds, listed again where it was last listed longer than `max_age_ms` ago;
