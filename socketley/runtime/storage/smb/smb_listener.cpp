@@ -14,6 +14,7 @@
 #include "../../../shared/util/logging.h"
 #if SOCKETLEY_HTTP3
 #include "../../../shared/net/quic_conn.h"
+#include "../../../shared/net/quic_streams.h"
 #endif
 
 namespace socketley::storage::smb
@@ -62,17 +63,15 @@ uint64_t filetime_now()
 // TLS 1.3 under QUIC has the server prove its name and hides the sign-in from whoever records it, which is why a peer
 // on the internet is served here and refused on the TCP port. A share's `from` still holds, by the peer's address.
 
-class quic_side final : public quic::app
+class quic_side final : public quic::stream_user
 {
 public:
-    explicit quic_side(listener& l) : m_l(l) {}
+    explicit quic_side(listener& l) : m_l(l), m_streams(*this, options()) {}
 
-    std::string_view alpn() const override { return "smb"; }
+    quic::app& app() { return m_streams; }
 
-    bool ready(quic::conn& qc) override
+    bool opened(quic::conn& qc) override
     {
-        if (qc.app)
-            return true;
         auto c = std::make_unique<qconn>();
         c->qc = &qc;
         qconn* raw = c.get();
@@ -83,7 +82,8 @@ public:
                 return;
             queue(*raw, std::move(frame));
         };
-        c->smb = m_l.open_connection(peer_text(qc.remote), send, send, [this, raw, alive]()
+        quic::streams::set_state(qc, std::move(c));
+        raw->smb = m_l.open_connection(peer_text(qc.remote), send, send, [this, raw, alive]()
         {
             if (!alive.expired())
                 serve(*raw);
@@ -91,126 +91,54 @@ public:
         if (m_l.m_on_accept)
             m_l.m_on_accept();
         m_all.insert(raw);
-        qc.app = std::move(c);
         return true;
     }
 
-    int64_t data(quic::conn& qc, int64_t sid, const uint8_t* d, size_t n, bool fin) override
+    size_t data(quic::conn& qc, int64_t sid, const uint8_t* d, size_t n, bool fin) override
     {
         qconn* c = of(qc);
-        if (!c || qc.closing)
-            return static_cast<int64_t>(n);
-        // The client's first stream both ways is the conversation; a second, or one of its own one way, is stopped.
-        if ((sid & 0x3) != 0 || (c->sid >= 0 && sid != c->sid))
-        {
-            ngtcp2_conn_shutdown_stream(qc.q, 0, sid, stream_refused);
-            quic::touch(qc);
-            return static_cast<int64_t>(n);
-        }
+        if (!c)
+            return n;
+        // The client's first stream both ways is the conversation (the options take no other).
         c->sid = sid;
         c->in.append(reinterpret_cast<const char*>(d), n);
         c->owed += n;
         if (fin)
             c->fin = true;
+        if (!c->held.empty())
+        {
+            // Answers given before the stream was known go first.
+            for (std::string& f : c->held)
+                m_streams.write(qc, sid, std::move(f));
+            c->held.clear();
+        }
         serve(*c, false);
         // The window is given back now for what was taken while frames are taken; a busy connection keeps it owed.
         if (c->smb && c->smb->busy())
             return 0;
-        return static_cast<int64_t>(std::exchange(c->owed, 0));
+        return static_cast<size_t>(std::exchange(c->owed, 0));
     }
 
-    int acked(quic::conn& qc, int64_t sid, uint64_t n) override
+    void drained(quic::conn& qc, int64_t sid) override
     {
-        qconn* c = of(qc);
-        if (!c || sid != c->sid)
-            return 0;
-        c->acked += n;
-        while (!c->tx.empty() && c->acked >= c->tx.front().size())
-        {
-            const size_t len = c->tx.front().size();
-            c->acked -= len;
-            c->given -= len;
-            c->tx.pop_front();
-        }
-        maybe_end(*c);
-        return 0;
+        if (qconn* c = of(qc); c && sid == c->sid)
+            maybe_end(*c);
     }
 
-    int closed(quic::conn& qc, int64_t sid, bool, uint64_t, bool, uint64_t) override
+    void stream_closed(quic::conn& qc, int64_t sid) override
     {
         // The conversation's stream over both ways is the connection over.
         if (qconn* c = of(qc); c && sid == c->sid && !qc.closing)
-            quic::close(qc, no_error());
-        return 0;
+            quic::close(qc, 0);
     }
 
-    int stopped(quic::conn& qc, int64_t sid) override
+    void reset(quic::conn& qc, int64_t sid) override
     {
         if (qconn* c = of(qc); c && sid == c->sid && !qc.closing)
-            quic::close(qc, no_error());
-        return 0;
+            quic::close(qc, 0);
     }
 
-    int unblocked(quic::conn& qc, int64_t sid) override
-    {
-        if (qconn* c = of(qc); c && sid == c->sid)
-            c->blocked = false;
-        return 0;
-    }
-
-    int64_t next(quic::conn& qc, int64_t& sid, bool& fin, quic::vec* v, size_t n) override
-    {
-        qconn* c = of(qc);
-        if (!c || c->sid < 0 || c->blocked || c->shut || n == 0)
-            return 0;
-        // What has not been handed to QUIC yet: from `given` bytes into the queue, as many frames as there are vectors.
-        size_t skip = c->given, cnt = 0;
-        for (std::string& f : c->tx)
-        {
-            if (skip >= f.size())
-            {
-                skip -= f.size();
-                continue;
-            }
-            v[cnt].base = reinterpret_cast<uint8_t*>(f.data()) + skip;
-            v[cnt].len = f.size() - skip;
-            skip = 0;
-            if (++cnt == n)
-                break;
-        }
-        if (cnt == 0)
-            return 0;
-        sid = c->sid;
-        fin = false;
-        return static_cast<int64_t>(cnt);
-    }
-
-    void blocked(quic::conn& qc, int64_t sid) override
-    {
-        if (qconn* c = of(qc); c && sid == c->sid)
-            c->blocked = true;
-    }
-
-    void shut_write(quic::conn& qc, int64_t sid) override
-    {
-        if (qconn* c = of(qc); c && sid == c->sid)
-            c->shut = true;
-    }
-
-    int wrote(quic::conn& qc, int64_t sid, uint64_t n) override
-    {
-        if (qconn* c = of(qc); c && sid == c->sid)
-            c->given += n;
-        return 0;
-    }
-
-    bool open_streams(const quic::conn& qc) const override
-    {
-        const auto* c = static_cast<const qconn*>(qc.app.get());
-        return c && c->sid >= 0;
-    }
-
-    void gone(quic::conn& qc) override
+    void closed(quic::conn& qc) override
     {
         qconn* c = of(qc);
         if (!c)
@@ -220,10 +148,8 @@ public:
         // Every open file's writes committed as a close would, then nothing more of it answered.
         if (auto smb = std::move(c->smb))
             smb->closing();
-        c->tx.clear();
+        c->held.clear();
     }
-
-    uint64_t no_error() const override { return 0; }
 
     size_t connections() const { return m_all.size(); }
     size_t sessions() const
@@ -249,6 +175,17 @@ private:
     // The unparsed bytes kept at the front of `in` before they are moved down.
     static constexpr size_t compact_at = 1u << 20;
 
+    static quic::stream_options options()
+    {
+        quic::stream_options o;
+        o.alpn = "smb";
+        o.max_peer_bidi = 1;
+        o.peer_uni = false;
+        o.refuse_code = stream_refused;
+        o.no_error = 0;
+        return o;
+    }
+
     struct qconn final : quic::app_conn
     {
         quic::conn* qc{nullptr};
@@ -259,34 +196,35 @@ private:
         size_t off{0};
         uint64_t owed{0};
         bool fin{false};
-        // Answers, whole frames: `given` bytes of them handed to QUIC, `acked` of the front one acknowledged.
-        std::deque<std::string> tx;
-        uint64_t given{0}, acked{0};
-        bool blocked{false}, shut{false}, ending{false};
+        // Answers given before the client's stream was there to carry them.
+        std::deque<std::string> held;
+        bool ending{false};
         // Cleared when the connection goes, so an answer the store gives later finds nothing to write to.
         std::shared_ptr<bool> alive = std::make_shared<bool>(true);
         ~qconn() override { *alive = false; }
     };
 
-    static qconn* of(quic::conn& qc) { return static_cast<qconn*>(qc.app.get()); }
+    static qconn* of(quic::conn& qc) { return static_cast<qconn*>(quic::streams::state_of(qc)); }
 
     void queue(qconn& c, std::string frame)
     {
-        // An empty frame is a conversation that cannot go on: what was answered goes, then the connection.
+        // An empty frame is a conversation that cannot go on: what was answered goes, then the connection. An answer
+        // stays with the stream until QUIC has it acknowledged, since a lost packet is sent again.
         if (frame.empty())
             c.ending = true;
+        else if (c.sid < 0)
+            c.held.push_back(std::move(frame));
         else
-            c.tx.push_back(std::move(frame));
+            m_streams.write(*c.qc, c.sid, std::move(frame));
         maybe_end(c);
-        if (!c.qc->dead)
-            quic::touch(*c.qc);
     }
 
     void maybe_end(qconn& c)
     {
+        const bool answered = c.held.empty() && (c.sid < 0 || m_streams.unacked(*c.qc, c.sid) == 0);
         if ((c.ending || (c.fin && c.off == c.in.size() && c.smb && !c.smb->busy() && c.smb->pending() == 0)) &&
-            c.tx.empty() && !c.qc->closing && !c.qc->dead)
-            quic::close(*c.qc, no_error());
+            answered && !c.qc->closing && !c.qc->dead)
+            quic::close(*c.qc, 0);
     }
 
     // The frames that came, handed on while the connection takes them; `give` when the window owed is given back
@@ -336,15 +274,11 @@ private:
         }
         maybe_end(c);
         if (give && c.owed && c.smb && !c.smb->busy() && !c.qc->dead && c.sid >= 0)
-        {
-            ngtcp2_conn_extend_max_stream_offset(c.qc->q, c.sid, c.owed);
-            ngtcp2_conn_extend_max_offset(c.qc->q, c.owed);
-            c.owed = 0;
-            quic::touch(*c.qc);
-        }
+            m_streams.give(*c.qc, c.sid, static_cast<size_t>(std::exchange(c.owed, 0)));
     }
 
     listener& m_l;
+    quic::streams m_streams;
     std::unordered_set<qconn*> m_all;
 };
 
@@ -352,7 +286,7 @@ quic::app& listener::quic_app()
 {
     if (!m_quic)
         m_quic = std::make_unique<quic_side>(*this);
-    return *m_quic;
+    return m_quic->app();
 }
 
 #else
