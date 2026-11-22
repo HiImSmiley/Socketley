@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+#include <unistd.h>
+
 #include "../daemon/ipc_client.h"
 #include "../shared/ipc/ipc_framing.h"
 #include "../shared/json/json_doc.h"
@@ -108,16 +110,24 @@ constexpr verb verbs[] = {
     {"metrics", "stats", "metrics", shape::name_verb_rest, {}, "stats"},
     {"stream", "topics", "stream", shape::name_verb_rest, {}, "topics"},
     {"stream", "topic", "stream", shape::name_verb_rest, {},
-     "topic create <topic> [--partitions <n>] [--keep <duration>|forever] [--compact] [--config <key>=<value>]... | "
+     "topic create <topic> [--partitions <n>] [--replicas 1] [--keep <duration>|forever] [--compact] "
+     "[--config <key>=<value>]... | alter <topic> [--partitions <n>] [--config <key>=<value>|<key>=]... | "
      "show <topic> | delete <topic>"},
     {"stream", "produce", "stream", shape::name_verb_rest, {},
-     "produce <topic> [--key <key>] [--partition <n>] [--header <key>=<value>]... <value>"},
+     "produce <topic> [--key <key>] [--partition <n>] [--header <key>=<value>]... [--format raw|json] [value] "
+     "(no value: each line of stdin)"},
     {"stream", "consume", "stream", shape::name_verb_rest, {},
-     "consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<duration ago>] [--count <n>] [--format raw|json]"},
+     "consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<time>] [--to <offset>|<time>] [--group <g>] "
+     "[--count <n>] [--follow] [--format raw|json] [--print key,headers,offset,time]"},
+    {"stream", "tail", "stream", shape::name_verb_rest, {}, "tail <topic> [--partition <n>] [--format raw|json]"},
+    {"stream", "acl", "stream", shape::name_verb_rest, {}, "acl list"},
+    {"stream", "verify", "stream", shape::name_verb_rest, {}, "verify [topic]"},
     {"stream", "groups", "stream", shape::name_verb_rest, {}, "groups"},
     {"stream", "check", "stream-check", shape::name_rest, {}, "check"},
     {"stream", "lag", "stream", shape::name_verb_rest, {}, "lag [group]"},
-    {"stream", "group", "stream", shape::name_verb_rest, {}, "group show <group>"},
+    {"stream", "group", "stream", shape::name_verb_rest, {},
+     "group show <group> | delete <group> | reset <group> --topic <t> --to earliest|latest|<offset>|<time> | "
+     "--shift <n> | --by <duration> [--execute]"},
     {"mesh", "nodes", "mesh", shape::name_verb_rest, {}, "nodes"},
     {"mesh", "approve", "mesh", shape::name_verb_rest, {}, "approve <node>"},
     {"mesh", "expire", "mesh", shape::name_verb_rest, {}, "expire <node>"},
@@ -290,6 +300,61 @@ int follow_stream(const std::string& name, int argc, char** argv, bool tail)
     return 0;
 }
 
+// `socketley <stream> produce <topic> [flags]` with no value: each line of stdin a record, its value as it stands or,
+// with --format json, an object's "key", "value" and "headers" ({"k":"v",...}).
+int produce_lines(const std::string& name, int argc, char** argv)
+{
+    const std::string topic = argv[3];
+    std::vector<std::string> flags;
+    bool json = false;
+    for (int i = 4; i < argc; ++i)
+    {
+        const std::string_view f = argv[i];
+        if (f == "--format" && i + 1 < argc)
+        {
+            json = std::string_view(argv[++i]) == "json";
+            continue;
+        }
+        flags.emplace_back(f);
+    }
+    long long sent = 0;
+    for (std::string line; std::getline(std::cin, line);)
+    {
+        std::string command = "stream";
+        ipc_frame::append_arg(command += ' ', name);
+        command += " produce";
+        ipc_frame::append_arg(command += ' ', topic);
+        for (const auto& f : flags)
+            ipc_frame::append_arg(command += ' ', f);
+        std::string value = line;
+        if (json)
+        {
+            socketley::json::jvalue v;
+            if (!socketley::json::json_reader(line).document(v) || v.k != socketley::json::jvalue::kind::object)
+            {
+                std::cerr << "line " << sent + 1 << " is no JSON object\n";
+                return 1;
+            }
+            if (const auto* k = socketley::json::member(v, "key"); k && k->k == socketley::json::jvalue::kind::string)
+                ipc_frame::append_arg(command += " --key ", k->s);
+            if (const auto* h = socketley::json::member(v, "headers"); h && h->k == socketley::json::jvalue::kind::object)
+                for (const auto& [hk, hv] : h->members)
+                    ipc_frame::append_arg(command += " --header ", hk + "=" + hv.s);
+            const auto* val = socketley::json::member(v, "value");
+            value = val && val->k == socketley::json::jvalue::kind::string ? val->s : std::string();
+        }
+        ipc_frame::append_arg(command += ' ', value);
+        std::string reply;
+        if (const int rc = ipc_send(command, reply); rc != 0)
+        {
+            std::cerr << reply;
+            return rc < 0 ? ipc_report_failure(rc) : rc;
+        }
+        ++sent;
+    }
+    return 0;
+}
+
 int run(std::vector<std::string> words)
 {
     std::vector<char*> av;
@@ -347,6 +412,21 @@ int cli_runtime_verb(int argc, char** argv)
         return argc >= 3 ? cli_runtime_action(argc, argv) : (std::cout << "unknown command or runtime: " << name << "\n", 1);
     if (word == "help" || word == "--help" || word == "-h")
         return help(name, type), 0;
+    // A value left out is each line of stdin, when stdin is no terminal.
+    if (type == "stream" && word == "produce" && argc >= 4 && !isatty(STDIN_FILENO))
+    {
+        int positional = 0;
+        for (int i = 4; i < argc; ++i)
+        {
+            const std::string_view f = argv[i];
+            if (f == "--key" || f == "--partition" || f == "--header" || f == "--format")
+                ++i;
+            else
+                ++positional;
+        }
+        if (positional == 0)
+            return produce_lines(name, argc, argv);
+    }
     if (type == "stream" && (word == "tail" || word == "consume"))
     {
         bool follow = word == "tail";
