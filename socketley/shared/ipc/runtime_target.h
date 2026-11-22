@@ -24,7 +24,7 @@
 namespace socketley
 {
 
-enum class target_kind : uint8_t { cache_stream, cache_channel, db, storage, server, mqtt, webhook, stream, mail };
+enum class target_kind : uint8_t { cache_stream, cache_channel, db, storage, server, mqtt, webhook, stream, mail, search };
 
 const char* target_kind_name(target_kind k);
 constexpr uint32_t kind_bit(target_kind k) { return 1u << static_cast<unsigned>(k); }

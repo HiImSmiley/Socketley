@@ -36,7 +36,7 @@ bool plain_topic(std::string_view t)
 
 std::string kinds_text(uint32_t kinds)
 {
-    static constexpr const char* scheme[] = {"cache", "", "db", "storage", "server", "mqtt", "", "stream", "mail"};
+    static constexpr const char* scheme[] = {"cache", "", "db", "storage", "server", "mqtt", "", "stream", "mail", "search"};
     std::string out;
     for (unsigned k = 0; k < sizeof scheme / sizeof scheme[0]; ++k)
         if ((kinds & (1u << k)) && scheme[k][0] && out.find(std::string(scheme[k]) + "://") == std::string::npos)
@@ -61,6 +61,7 @@ const char* target_kind_name(target_kind k)
         case target_kind::webhook:       return "webhook";
         case target_kind::stream:        return "stream";
         case target_kind::mail:          return "mail";
+        case target_kind::search:        return "search";
     }
     return "?";
 }
@@ -214,6 +215,15 @@ bool parse_runtime_target(std::string_view url, const target_rules& rules, runti
             return refuse(form("a stream target is stream://<runtime>/<topic>[?key=<key>], the topic one name"));
         return marks(out.name, false, true) && marks(out.detail, false, true);
     }
+    // An index of a search runtime, each message one document of it.
+    if (scheme == "search" && takes(target_kind::search))
+    {
+        if (path.empty() || path.find_first_of("/ \t?#") != std::string_view::npos)
+            return refuse(form("a search target is search://<runtime>/<index>"));
+        out.kind = target_kind::search;
+        out.name = std::string(path);
+        return true;
+    }
     if (scheme == "mail" && takes(target_kind::mail))
     {
         if (path.find('@') == std::string_view::npos || path.find_first_of(" \t") != std::string_view::npos)
@@ -239,6 +249,7 @@ reply_verdict judge_reply(target_kind k, std::string_view reply, std::string& wh
             }
             return reply_verdict::delivered;
         case target_kind::db:
+        case target_kind::search:
         {
             socketley::json::jvalue v;
             int status = 0;

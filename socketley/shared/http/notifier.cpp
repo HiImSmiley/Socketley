@@ -10,6 +10,7 @@
 #include "../util/byte_codec.h"
 #include "../ipc/route_relay.h"
 #include "../runtime/runtime_manager.h"
+#include "../ipc/call_markers.h"
 #include "../util/logging.h"
 #include "../util/number_parse.h"
 #include "../ipc/cache_command.h"
@@ -52,7 +53,7 @@ bool parse_notify_targets(std::string_view text, std::vector<notify_target>& out
         constexpr uint32_t kinds = kind_bit(target_kind::cache_stream) | kind_bit(target_kind::cache_channel) |
                                    kind_bit(target_kind::server) | kind_bit(target_kind::mqtt) |
                                    kind_bit(target_kind::stream) | kind_bit(target_kind::mail) |
-                                   kind_bit(target_kind::webhook);
+                                   kind_bit(target_kind::search) | kind_bit(target_kind::webhook);
         runtime_target rt;
         std::string err;
         if (!parse_runtime_target(fields[1], {kinds, false, 0}, rt, err))
@@ -614,6 +615,17 @@ void notifier::start_runtime(lane& l, const pending& ev)
         cmd = socketley::mail::command_send(mail_of(t, ev.json, ev.sub));
     else if (t.k == notify_target::kind::stream)
         cmd = socketley::stream::publish_request(t.topic, ev.sub, ev.sub.empty(), ev.json, "content-type=application/json\n");
+    else if (t.k == notify_target::kind::search)
+    {
+        // A search index takes the event as a document, keyed by its id where it carries none.
+        std::string doc = ev.json;
+        if (doc.size() > 1 && doc.front() == '{' && doc.find("\"id\":") == std::string::npos)
+            doc.insert(1, "\"id\":\"" + std::to_string(ev.id) + "\"" + (doc.size() > 2 ? "," : ""));
+        cmd = std::string(socketley::search::call_marker) + "{\"method\":\"POST\",\"path\":\"/indexes/" + t.topic +
+              "/documents\",\"body\":";
+        socketley::json::quote_into(cmd, "[" + doc + "]");
+        cmd += "}";
+    }
     else if (t.k == notify_target::kind::cache_channel)
         cmd = cache_publish_request(t.topic, ev.json);
     else
