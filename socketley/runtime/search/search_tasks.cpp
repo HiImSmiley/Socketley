@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <set>
 #include <sys/stat.h>
@@ -63,6 +64,74 @@ void search_run::finish(task& t, std::string details, std::string error)
         ix->updated_ns = t.finished_ns;
     persist_task(t);
     task_done(t);
+    if (m_notify)
+    {
+        std::string d = "\"taskUid\":" + std::to_string(t.uid) + ",\"type\":";
+        json::quote_into(d, t.type);
+        if (!t.error.empty())
+        {
+            d += ",\"error\":";
+            d += t.error;
+        }
+        notify_event(t.error.empty() ? "task.succeeded" : "task.failed", t.index_uid, d);
+    }
+}
+
+namespace
+{
+
+// The bytes of every file under `dir`, its directories walked too.
+uint64_t file_bytes_under(const std::string& dir)
+{
+    DIR* d = ::opendir(dir.c_str());
+    if (!d)
+        return 0;
+    uint64_t sum = 0;
+    while (const dirent* e = ::readdir(d))
+    {
+        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2])))
+            continue;
+        const std::string p = dir + "/" + e->d_name;
+        struct stat st{};
+        if (::lstat(p.c_str(), &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+            sum += file_bytes_under(p);
+        else if (S_ISREG(st.st_mode))
+            sum += static_cast<uint64_t>(st.st_size);
+    }
+    ::closedir(d);
+    return sum;
+}
+
+}   // namespace
+
+uint64_t search_run::disk_bytes() const
+{
+    uint64_t sum = 0;
+    for (const auto& [uid, ix] : m_indexes)
+        sum += file_bytes_under(index_dir(uid));
+    return sum;
+}
+
+void search_run::notify_event(std::string_view event, const std::string& uid, std::string_view detail)
+{
+    if (!m_notify)
+        return;
+    std::string j = "{\"event\":";
+    json::quote_into(j, event);
+    j += ",\"search\":";
+    json::quote_into(j, m_owner.get_name());
+    j += ",\"indexUid\":";
+    json::quote_into(j, uid);
+    if (!detail.empty())
+    {
+        j += ',';
+        j += detail;
+    }
+    j += '}';
+    for (const auto& n : m_notify_names)
+        m_notify->add(n, j, uid);
 }
 
 void search_run::finish_batch(std::vector<task*>& batch)
@@ -250,6 +319,21 @@ void search_run::run_batch(std::vector<task*> batch)
         done_all(b);
     };
     const std::string uid = head.index_uid;
+
+    // --max-bytes: a write that would add to indexes already at the bound fails, as Meilisearch fails one on a full disk.
+    if (const uint64_t most = m_owner.get_max_bytes();
+        most && (head.type == "documentAdditionOrUpdate" || head.type == "settingsUpdate"))
+    {
+        if (const uint64_t held = disk_bytes(); held >= most)
+        {
+            notify_event("quota.reached", uid,
+                         "\"maxBytes\":" + std::to_string(most) + ",\"bytes\":" + std::to_string(held));
+            fail_all(batch, api_fail("no_space_left_on_device",
+                                     "There was no space left on the device to perform the action: the indexes take " +
+                                         std::to_string(held) + " bytes of --max-bytes " + std::to_string(most) + "."));
+            return;
+        }
+    }
 
     if (head.type == "dumpCreation" || head.type == "snapshotCreation")
     {

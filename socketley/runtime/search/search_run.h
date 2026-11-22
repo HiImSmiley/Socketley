@@ -16,6 +16,7 @@
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/cors.h"
 #include "../../shared/http/key_bar.h"
+#include "../../shared/http/notifier.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
@@ -175,6 +176,11 @@ private:
     api_index* find_index(const std::string& uid);
     api_index* make_index(const std::string& uid, std::optional<std::string> pk, std::string& why);
     std::string index_dir(const std::string& uid) const;
+    // The bytes every index takes on disk, which --max-bytes bounds.
+    uint64_t disk_bytes() const;
+    // `event` about index `uid`, its fields `detail` (a JSON object's members, or empty), told to every target of
+    // --notify-targets.
+    void notify_event(std::string_view event, const std::string& uid, std::string_view detail);
 
     search_instance& m_owner;
     event_loop& m_loop;
@@ -217,6 +223,10 @@ private:
     std::map<std::string, bool> m_features;
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
+
+    // Tasks done and the bound reached, told to the targets of --notify-targets.
+    std::unique_ptr<socketley::notifier> m_notify;
+    std::vector<std::string> m_notify_names;
 
     io_request m_tick_req{};
     __kernel_timespec m_tick_ts{};

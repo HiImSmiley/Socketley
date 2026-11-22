@@ -168,6 +168,19 @@ bool search_run::start(std::string& why)
         make("Default Search API Key", "Use it to search from the frontend", {"search"}, now + 3);
         save_keys();
     }
+    if (const std::string path(m_owner.get_notify_targets()); !path.empty())
+    {
+        std::vector<socketley::notify_target> targets;
+        if (!socketley::load_notify_targets(path, targets, why))
+            return false;
+        for (const auto& t : targets)
+            m_notify_names.push_back(t.name);
+        m_notify = std::make_unique<socketley::notifier>(m_loop, m_io, this, "search " + std::string(m_owner.get_name()));
+        m_notify->set_targets(std::move(targets));
+        m_notify->set_runtimes(m_owner.get_runtime_manager(), std::string(m_owner.get_name()));
+        if (!m_notify->open(m_dir, ".notify", m_owner.get_shard_index(), [](std::string_view) { return true; }, why))
+            return false;
+    }
     load_tasks();
     m_log_fd = ::open((m_dir + "/tasks.log").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (m_log_fd < 0)
@@ -192,6 +205,8 @@ void search_run::stop()
         return;
     m_stopped = true;
     m_http.stop();
+    if (m_notify)
+        m_notify->stop();
     m_lane.retire(m_loop);
     if (m_tick_armed)
         m_loop.submit_timeout_remove(&m_tick_req);
@@ -219,6 +234,11 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
     auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
     if (!req)
         return;
+    if (m_notify && m_notify->owns(req))
+    {
+        m_notify->on_timer();
+        return;
+    }
     if (req == &m_tick_req)
     {
         m_tick_armed = false;
