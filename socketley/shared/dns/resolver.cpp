@@ -604,7 +604,11 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     j.srv = si;
     j.addr = ai;
     j.tcp = tcp;
-    j.ticket_deadline = now_ms + (tcp ? 2 * m_o.attempt_ms : m_o.attempt_ms);
+    // Each try of the same server waits twice as long as the one before (800, 1600, 3200, 6400 ms), as a timeout backs
+    // off (RFC 6298's RTO): with one wait for every try, a server answering in a little over it -- a forwarder
+    // resolving what it has not cached -- had each answer thrown away with its try, and was never heard at all.
+    const int before = std::min(j.servers[si].tries[ai], 3);
+    j.ticket_deadline = now_ms + ((tcp ? 2 * m_o.attempt_ms : m_o.attempt_ms) << before);
     ++j.servers[si].tries[ai];
     m_by_ticket.emplace(ticket, j.id);
     ++m_c.queries;

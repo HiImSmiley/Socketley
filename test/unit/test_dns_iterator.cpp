@@ -489,3 +489,43 @@ TEST_CASE("resolver: a forwarder is asked with RD and its answer taken as it sta
     CHECK(rd_seen);
     CHECK(l.n.asked_of("10.0.0.1") == 0);
 }
+
+TEST_CASE("resolver: a server that answers each question in a little over the first try's wait is heard on a later try")
+{
+    lab l;
+    // A forwarder that answers every question 900 ms after it went out, past the 800 ms the first try waits.
+    l.o.forwards.push_back(forward_rule{std::string("\0", 1), {at("10.0.0.3", 5353)}, true});
+    resolver r(l.n, &l.c, l.o);
+    std::string w;
+    REQUIRE(name_from_text("alias.example.lab.", {}, w));
+    bool done = false;
+    resolution got;
+    r.resolve(w, type::A, [&](const resolution& x) { got = x; done = true; }, 0);
+    std::map<uint64_t, int64_t> sent;
+    for (int64_t now = 0; now <= 12000 && !done; now += 50)
+    {
+        for (const auto& p : l.n.queue)
+            sent.emplace(p.ticket, now);
+        std::deque<net::pending> later;
+        while (!l.n.queue.empty())
+        {
+            net::pending p = l.n.queue.front();
+            l.n.queue.pop_front();
+            if (l.n.cancelled.count(p.ticket))
+                continue;
+            if (now - sent[p.ticket] < 900)
+            {
+                later.push_back(p);
+                continue;
+            }
+            const std::string a = l.n.servers.at(text_of(p.to))(p.query, p.tcp);
+            r.answer(p.ticket, reinterpret_cast<const uint8_t*>(a.data()), a.size(), now);
+        }
+        for (auto& p : later)
+            l.n.queue.push_back(std::move(p));
+        r.tick(now);
+    }
+    REQUIRE(done);
+    CHECK(got.rcode == rcode::NOERROR);
+    CHECK(addresses(got, "alias.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+}
