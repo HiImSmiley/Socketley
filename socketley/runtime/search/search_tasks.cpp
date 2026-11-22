@@ -72,8 +72,9 @@ void search_run::finish(task& t, std::string details, std::string error)
     if (!t.error.empty())
         ++m_owner.m_stat_tasks_failed;
     t.ops.clear();
-    // A document task keeps what it was sent, which the task documents route reads; the others drop their bodies.
-    if (t.type != "documentAdditionOrUpdate")
+    // A document task keeps what it was sent, which the task documents route reads, and every write that succeeded
+    // keeps it for the replicas; the others drop their bodies.
+    if (t.type != "documentAdditionOrUpdate" && !replicated_type(t))
     {
         t.body.clear();
         t.body.shrink_to_fit();
@@ -224,6 +225,9 @@ void search_run::schedule()
                     gone.push_back(o->uid);
             for (const uint64_t u : gone)
             {
+                // A replica that has not taken a deleted write yet is sent a copy instead.
+                if (const auto it = m_task_by_uid.find(u); it != m_task_by_uid.end() && replicated_type(*it->second))
+                    m_replica_floor = std::max(m_replica_floor, u);
                 m_task_by_uid.erase(u);
                 const int fd = m_log_fd;
                 const std::string line = "{\"deleted\":\"" + std::to_string(u) + "\"}\n";

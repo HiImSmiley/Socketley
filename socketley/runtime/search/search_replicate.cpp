@@ -1,0 +1,534 @@
+// A copy of another search runtime (--replicate, plan 8.11), as a db replica follows its database: the source streams
+// at /~replicate, to an admin key, every write that succeeded in task order -- its type, index, primary key and body,
+// which the replica enqueues as its own task -- and a replica it cannot bring up to date from the tasks it still holds
+// (a new one, one of another source, one behind a task deletion) is first sent a copy of every index: its settings and
+// its documents a page at a time.  The replica keeps the source's id and the last task it took in <dir>/replica, written
+// after that task's own record, so a restart of either side goes on where it was.  It answers searches and refuses
+// writes with 403 and the place to make them.  Each side indexes for itself, so a replica's embedders embed again.
+#include "search_run.h"
+
+#include <charconv>
+#include <cstring>
+
+#include "../../shared/http/https_client.h"
+#include "../../shared/http/sse.h"
+#include "../../shared/http/key_bar.h"
+#include "../../shared/json/json_escape.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/persist/replaced_file.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/random_id.h"
+#include "search_instance.h"
+#include "search_json.h"
+
+namespace socketley::search
+{
+
+namespace
+{
+
+constexpr size_t page_docs = 1000;
+constexpr size_t page_bytes = 1u << 20;
+
+std::string trim_line(std::string_view s)
+{
+    s = s.substr(0, s.find('\n'));
+    while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
+        s.remove_suffix(1);
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+    return std::string(s);
+}
+
+}   // namespace
+
+bool search_run::replica() const
+{
+    return !m_owner.get_replicate().empty();
+}
+
+bool search_run::replicated_type(const task& t)
+{
+    const std::string& y = t.type;
+    return !t.internal && t.status == "succeeded" &&
+           (y == "documentAdditionOrUpdate" || y == "documentEdition" || y == "documentDeletion" ||
+            y == "settingsUpdate" || y == "indexCreation" || y == "indexDeletion" || y == "indexUpdate" ||
+            y == "indexSwap");
+}
+
+// ---- the source ----
+
+void search_run::open_replica_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r)
+{
+    if (m_replica_id.empty())
+    {
+        std::string kept;
+        if (read_whole_file(m_dir + "/replication-id", kept))
+            m_replica_id = trim_line(kept);
+        if (m_replica_id.empty())
+        {
+            m_replica_id = socketley::random_hex(16);
+            replace_file(m_dir + "/replication-id", m_replica_id + "\n", durability::data_and_dir);
+        }
+    }
+    uint64_t since = 0;
+    std::string from;
+    for (const auto& [k, v] : query_object(r.query).members)
+        if (k == "since")
+            std::from_chars(v.s.data(), v.s.data() + v.s.size(), since);
+        else if (k == "id")
+            from = v.s;
+    c->out += socketley::http::sse::head();
+    socketley::http::sse::event(c->out, {}, "hello", "{\"id\":" + jstr(m_replica_id) + "}");
+    replica_stream s;
+    s.conn = c;
+    s.sent = since;
+    // A replica of another source, a new one, one ahead of these tasks or behind what they still hold takes a copy.
+    if (from != m_replica_id || since == 0 || since >= m_next_task || since < m_replica_floor)
+    {
+        s.copying = true;
+        s.synced = m_replica_mark;
+        for (const auto& [uid, ix] : m_indexes)
+            s.left.push_back(uid);
+        socketley::http::sse::event(c->out, std::to_string(s.synced), "reset", "{}");
+    }
+    c->waiting = true;
+    c->keep_alive = true;
+    m_replica_streams.push_back(std::move(s));
+    feed_replicas();
+    m_http.flush(c);
+}
+
+bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c)
+{
+    bool wrote = false;
+    while (c.out.size() < socketley::http::sse::window / 2)
+    {
+        if (s.copying)
+        {
+            // The next index's settings, then its documents a page at a time, then the end of the copy.
+            if (s.uid.empty())
+            {
+                if (s.left.empty())
+                {
+                    socketley::http::sse::event(c.out, std::to_string(s.synced), "synced", "{}");
+                    s.copying = false;
+                    s.sent = s.synced;
+                    wrote = true;
+                    continue;
+                }
+                s.uid = std::move(s.left.back());
+                s.left.pop_back();
+                const api_index* ix = find_index(s.uid);
+                if (!ix)
+                {
+                    s.uid.clear();
+                    continue;
+                }
+                const auto cur = ix->current();
+                std::string d = "{\"uid\":" + jstr(s.uid) + ",\"primaryKey\":" +
+                                (cur && cur->primary_key ? jstr(*cur->primary_key) : std::string("null")) +
+                                ",\"settings\":" + (ix->settings_json.empty() ? std::string("{}") : ix->settings_json) +
+                                ",\"foreignKeys\":" + ix->foreign_keys + "}";
+                socketley::http::sse::event(c.out, {}, "index", d);
+                s.views = ix->views();
+                s.docs.clear();
+                for (uint32_t k = 0; k < s.views.size(); ++k)
+                    s.views[k]->live.each([&](uint32_t o) {
+                        s.docs.push_back({k, o});
+                        return true;
+                    });
+                s.at = 0;
+                wrote = true;
+                continue;
+            }
+            if (s.at >= s.docs.size())
+            {
+                s.uid.clear();
+                s.views.clear();
+                s.docs.clear();
+                continue;
+            }
+            std::string d = "{\"uid\":" + jstr(s.uid) + ",\"docs\":[";
+            size_t n = 0;
+            for (; s.at < s.docs.size() && n < page_docs && d.size() < page_bytes; ++s.at)
+            {
+                const auto& [k, o] = s.docs[s.at];
+                const doc_text held = s.views[k]->doc(o);
+                if (held.text.empty() || held.text == "{\"_cut\":true}")
+                    continue;
+                if (n++)
+                    d += ',';
+                d += held.text;
+            }
+            d += "]}";
+            if (n)
+                socketley::http::sse::event(c.out, {}, "docs", d);
+            wrote = true;
+            continue;
+        }
+        if (s.sent >= m_replica_mark)
+            break;
+        const uint64_t u = ++s.sent;
+        const auto it = m_task_by_uid.find(u);
+        if (it == m_task_by_uid.end() || !replicated_type(*it->second))
+            continue;
+        const task& t = *it->second;
+        std::string d = "{\"type\":" + jstr(t.type) + ",\"indexUid\":" + jstr(t.index_uid) + ",\"primaryKey\":" +
+                        (t.primary_key ? jstr(*t.primary_key) : std::string("null")) + ",\"received\":" +
+                        std::to_string(t.received) + ",\"details\":" + (t.details.empty() ? std::string("{}") : t.details) +
+                        ",\"body\":" + jstr(t.body) + "}";
+        socketley::http::sse::event(c.out, std::to_string(u), "task", d);
+        wrote = true;
+    }
+    return wrote;
+}
+
+void search_run::feed_replicas()
+{
+    // Where every task before has ended: the writes up to it are sent in order.
+    while (m_replica_mark + 1 < m_next_task)
+    {
+        const auto it = m_task_by_uid.find(m_replica_mark + 1);
+        if (it != m_task_by_uid.end() && (it->second->status == "enqueued" || it->second->status == "processing"))
+            break;
+        ++m_replica_mark;
+    }
+    std::erase_if(m_replica_streams, [&](replica_stream& s) {
+        auto c = s.conn.lock();
+        if (!c || c->dead)
+            return true;
+        // Behind a write since deleted: closed, so it asks again and is sent a copy.
+        if (!s.copying && s.sent < m_replica_floor)
+        {
+            c->keep_alive = false;
+            c->waiting = false;
+            m_http.flush(c);
+            return true;
+        }
+        if (feed_replica(s, *c))
+            m_http.flush(c);
+        return false;
+    });
+}
+
+void search_run::ping_replicas()
+{
+    for (auto& s : m_replica_streams)
+        if (auto c = s.conn.lock(); c && !c->dead)
+        {
+            socketley::http::sse::comment(c->out);
+            m_http.flush(c);
+        }
+}
+
+std::optional<search_run::response> search_run::replica_refusal(const request& r, bool typesense)
+{
+    if (!replica())
+        return std::nullopt;
+    const std::string& m = r.method;
+    if (m == "GET" || m == "HEAD" || m == "OPTIONS")
+        return std::nullopt;
+    const auto& p = r.parts;
+    const std::string last = p.empty() ? std::string() : p.back();
+    // Each replica keeps its own keys.
+    if (!p.empty() && p[0] == "keys")
+        return std::nullopt;
+    if (m == "POST")
+    {
+        static const std::set<std::string, std::less<>> reads = {
+            "search", "multi-search", "facet-search", "similar", "fetch", "_search", "_msearch", "_count", "_mget",
+            "_field_caps", "_validate", "_analyze", "_pit", "scroll", "multi_search", "_refresh", "_flush",
+            "_forcemerge", "_termvectors", "_mtermvectors"};
+        if (reads.count(last) || (p.size() >= 2 && (p[p.size() - 2] == "_explain" || p[p.size() - 2] == "_termvectors")))
+            return std::nullopt;
+    }
+    if (m == "DELETE" && (last == "scroll" || last == "_pit"))
+        return std::nullopt;
+    const std::string source(m_owner.get_replicate());
+    std::string at = source;
+    while (!at.empty() && at.back() == '/')
+        at.pop_back();
+    at += r.path + (r.query.empty() ? std::string() : "?" + r.query);
+    const std::string why = "This search runtime is a copy of " + source + "; write there.";
+    response out;
+    out.status = 403;
+    out.extra = "Location: " + at + "\r\n";
+    const bool es = !typesense && !p.empty() && api_of(r, false) == "elasticsearch";
+    if (es)
+        out.body = "{\"error\":{\"root_cause\":[{\"type\":\"cluster_block_exception\",\"reason\":" + jstr(why) +
+                   "}],\"type\":\"cluster_block_exception\",\"reason\":" + jstr(why) + "},\"status\":403}";
+    else if (typesense)
+        out.body = "{\"message\":" + jstr(why) + "}";
+    else
+    {
+        api_error e = api_fail("read_only_replica", why);
+        e.status = 403;
+        out.body = e.json();
+    }
+    ++m_owner.m_stat_refused;
+    return out;
+}
+
+// ---- the replica ----
+
+void search_run::start_replica()
+{
+    m_replica_url = std::string(m_owner.get_replicate());
+    if (m_replica_url.empty() || m_shard != 0)
+        return;
+    std::string kept;
+    if (read_whole_file(m_dir + "/replica", kept))
+    {
+        const std::string line = trim_line(kept);
+        const size_t sp = line.find(' ');
+        m_replica_source = line.substr(0, sp);
+        uint64_t n = 0;
+        if (sp != std::string::npos)
+            std::from_chars(line.data() + sp + 1, line.data() + line.size(), n);
+        m_replica_seq = n;
+    }
+    m_replica_stop = false;
+    {
+        std::lock_guard lk(m_replica_mu);
+        m_replica_state = "connecting";
+    }
+    m_replica = std::thread([this, url = m_replica_url, key = std::string(m_owner.get_replicate_key())] {
+        replica_main(url, key);
+    });
+}
+
+void search_run::stop_replica()
+{
+    m_replica_stop = true;
+    if (m_replica.joinable())
+        m_replica.join();
+    std::lock_guard lk(m_replica_mu);
+    m_replica_inbox.clear();
+}
+
+void search_run::replica_main(std::string base, std::string key_path)
+{
+    std::string secret;
+    if (std::string text; read_whole_file(key_path, text))
+        secret = trim_line(text);
+    ::https_client::client cl;
+    std::string err;
+    if (secret.empty() || !cl.init(err))
+    {
+        std::lock_guard lk(m_replica_mu);
+        m_replica_state = secret.empty() ? "the key file " + key_path + " holds no key" : err;
+        return;
+    }
+    while (!base.empty() && base.back() == '/')
+        base.pop_back();
+    const int wake = m_lane.wake_fd();
+    while (!m_replica_stop)
+    {
+        std::string source;
+        {
+            std::lock_guard lk(m_replica_mu);
+            source = m_replica_source;
+        }
+        const std::string url = base + "/~replicate?since=" + std::to_string(m_replica_seq.load()) + "&id=" + source;
+        std::string buf;
+        auto last = std::chrono::steady_clock::now();
+        int status = 0;
+        err.clear();
+        cl.stream(
+            url, {{"Authorization", "Bearer " + secret}},
+            [&](int st) {
+                status = st;
+                if (st == 200)
+                {
+                    std::lock_guard lk(m_replica_mu);
+                    m_replica_state = "following";
+                }
+                return st == 200;
+            },
+            [&](std::string_view data) {
+                if (m_replica_stop)
+                    return false;
+                const auto now = std::chrono::steady_clock::now();
+                if (data.empty())
+                    // The source sends a comment every five seconds; a minute of nothing is a dead stream.
+                    return now - last < std::chrono::seconds(60);
+                last = now;
+                buf.append(data);
+                std::deque<replica_in> got;
+                socketley::http::sse::read(buf, [&](const socketley::http::sse::received& ev) {
+                    replica_in e;
+                    e.name = ev.name;
+                    std::from_chars(ev.id.data(), ev.id.data() + ev.id.size(), e.id);
+                    e.data = ev.data;
+                    got.push_back(std::move(e));
+                });
+                if (!got.empty())
+                {
+                    {
+                        std::lock_guard lk(m_replica_mu);
+                        for (auto& e : got)
+                            m_replica_inbox.push_back(std::move(e));
+                    }
+                    if (wake >= 0)
+                        socketley::eventfd_bump(wake);
+                }
+                return true;
+            },
+            err, 1);
+        {
+            std::lock_guard lk(m_replica_mu);
+            m_replica_state = status && status != 200 ? "refused with " + std::to_string(status)
+                              : err.empty()           ? "the stream ended; connecting again"
+                                                      : err;
+        }
+        for (int i = 0; i < 20 && !m_replica_stop; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+void search_run::save_replica_seq()
+{
+    // Written on the lane after the record of the task that brought it, so a crash between keeps the task and reads it
+    // again rather than losing it.
+    const std::string path = m_dir + "/replica";
+    const std::string text = m_replica_source + " " + std::to_string(m_replica_seq.load()) + "\n";
+    m_lane.submit(0, [path, text] { replace_file(path, text, durability::data_and_dir); }, [] {});
+}
+
+void search_run::take_replicated()
+{
+    std::deque<replica_in> evs;
+    {
+        std::lock_guard lk(m_replica_mu);
+        evs.swap(m_replica_inbox);
+    }
+    if (evs.empty())
+        return;
+    const json::json_policy policy{64, true, false, false};
+    bool moved = false;
+    for (auto& e : evs)
+    {
+        jvalue v;
+        if (e.name == "hello")
+        {
+            if (json::json_reader(e.data, policy).document(v))
+                if (const jvalue* id = value_at(v, "id"); id && id->s != m_replica_source)
+                {
+                    std::lock_guard lk(m_replica_mu);
+                    m_replica_source = id->s;
+                }
+            continue;
+        }
+        if (e.name == "reset")
+        {
+            // A copy follows: every index this one holds goes first.
+            ++m_replica_resets;
+            for (const auto& [uid, ix] : m_indexes)
+            {
+                task t;
+                t.type = "indexDeletion";
+                t.index_uid = uid;
+                t.details = "{\"deletedDocuments\":null}";
+                enqueue(std::move(t));
+            }
+            continue;
+        }
+        if (e.name == "synced")
+        {
+            m_replica_seq = e.id;
+            moved = true;
+            continue;
+        }
+        if (!json::json_reader(e.data, policy).document(v))
+            continue;
+        const auto text = [&](const char* k) {
+            const jvalue* x = value_at(v, k);
+            return x && x->k == jvalue::kind::string ? std::optional<std::string>(x->s) : std::nullopt;
+        };
+        if (e.name == "index")
+        {
+            const auto uid = text("uid");
+            if (!uid)
+                continue;
+            task c;
+            c.type = "indexCreation";
+            c.index_uid = *uid;
+            c.primary_key = text("primaryKey");
+            c.details = "{\"primaryKey\":" + (c.primary_key ? jstr(*c.primary_key) : std::string("null")) + "}";
+            enqueue(std::move(c));
+            if (const jvalue* st = value_at(v, "settings"); st && st->k == jvalue::kind::object)
+            {
+                task s;
+                s.type = "settingsUpdate";
+                s.index_uid = *uid;
+                s.body = "\n";
+                write_json(s.body, *st);
+                enqueue(std::move(s));
+            }
+            if (const jvalue* fk = value_at(v, "foreignKeys"); fk && fk->k == jvalue::kind::array && !fk->items.empty())
+            {
+                task s;
+                s.type = "settingsUpdate";
+                s.index_uid = *uid;
+                s.body = "foreignKeys\n";
+                write_json(s.body, *fk);
+                enqueue(std::move(s));
+            }
+            continue;
+        }
+        if (e.name == "docs")
+        {
+            const auto uid = text("uid");
+            const jvalue* docs = value_at(v, "docs");
+            if (!uid || !docs || docs->k != jvalue::kind::array || docs->items.empty())
+                continue;
+            task t;
+            t.type = "documentAdditionOrUpdate";
+            t.index_uid = *uid;
+            const api_index* ix = find_index(*uid);
+            const auto cur = ix ? ix->current() : nullptr;
+            if (cur && cur->primary_key)
+                t.primary_key = *cur->primary_key;
+            t.received = docs->items.size();
+            t.body = "json , replace acl\n";
+            write_json(t.body, *docs);
+            t.details = "{\"receivedDocuments\":" + std::to_string(t.received) + ",\"indexedDocuments\":null}";
+            enqueue(std::move(t));
+            continue;
+        }
+        if (e.name == "task")
+        {
+            const auto type = text("type"), uid = text("indexUid"), body = text("body");
+            if (!type || !uid || !body)
+                continue;
+            task t;
+            t.type = *type;
+            t.index_uid = *uid;
+            t.primary_key = text("primaryKey");
+            t.body = *body;
+            if (const jvalue* n = value_at(v, "received"))
+                std::from_chars(n->s.data(), n->s.data() + n->s.size(), t.received);
+            if (const jvalue* d = value_at(v, "details"); d && d->k == jvalue::kind::object)
+            {
+                write_json(t.details, *d);
+                // The counts are this replica's own once its task ends.
+                for (const char* slot : {"\"indexedDocuments\":", "\"deletedDocuments\":"})
+                    if (size_t at = t.details.find(slot); at != std::string::npos)
+                    {
+                        at += std::strlen(slot);
+                        const size_t end = t.details.find_first_of(",}", at);
+                        t.details.replace(at, end - at, "null");
+                    }
+            }
+            enqueue(std::move(t));
+            ++m_replicated;
+            m_replica_seq = e.id;
+            moved = true;
+        }
+    }
+    if (moved)
+        save_replica_seq();
+}
+
+}   // namespace socketley::search

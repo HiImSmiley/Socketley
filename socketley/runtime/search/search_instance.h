@@ -54,6 +54,12 @@ public:
     // How long an index named by a day (logs-2026.11.22) is kept after that day (--keep), in seconds; 0 forever.
     void set_keep_s(int64_t s) { m_keep_s = s; }
     int64_t get_keep_s() const { return m_keep_s; }
+    // The search runtime this one is a copy of (--replicate), an http or https address, and the file holding the key
+    // it asks with (--replicate-key); a replica answers searches and refuses writes.
+    void set_replicate(std::string_view url) { m_replicate = std::string(url); }
+    std::string_view get_replicate() const { return m_replicate; }
+    void set_replicate_key(std::string_view path) { m_replicate_key = std::string(path); }
+    std::string_view get_replicate_key() const { return m_replicate_key; }
     uint32_t get_query_timeout_ms() const { return m_query_timeout_ms; }
     // The search APIs the port speaks (--apis), comma-separated: meilisearch, elasticsearch, typesense.
     void set_apis(std::string_view list) { m_apis = std::string(list); }
@@ -105,6 +111,7 @@ private:
     uint64_t m_max_packet{100ull * 1024 * 1024};
     uint32_t m_query_timeout_ms{5000};
     int64_t m_keep_s{0};
+    std::string m_replicate, m_replicate_key;
     std::string m_apis{"meilisearch,elasticsearch"};
     uint64_t m_cache_bytes{256ull << 20}, m_cache_applied{0};
     uint64_t m_max_bytes{0};

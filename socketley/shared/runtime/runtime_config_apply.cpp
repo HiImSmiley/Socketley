@@ -351,6 +351,10 @@ void apply_search_config(search_instance& se, const runtime_config& cfg, bool by
         se.set_apis(cfg.search_apis.empty() ? std::string("meilisearch,elasticsearch") : cfg.search_apis);
     if (asked("keep", cfg.search_keep_s != 0))
         se.set_keep_s(cfg.search_keep_s);
+    if (asked("replicate", !cfg.search_replicate.empty()))
+        se.set_replicate(cfg.search_replicate);
+    if (asked("replicate_key", !cfg.search_replicate_key.empty()))
+        se.set_replicate_key(cfg.search_replicate_key);
     if (asked("cache", cfg.search_cache != (256ull << 20)))
         se.set_cache_bytes(cfg.search_cache);
     if (asked("max_bytes", cfg.search_max_bytes > 0))

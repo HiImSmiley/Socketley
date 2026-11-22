@@ -224,6 +224,8 @@ constexpr row rows[] = {
     {"--max-packet", "H", "size", "Max request", "The largest request body a client may send; 100M unless given.", "Search", {}, "100M"},
     {"--query-timeout", "H", "duration", "Query timeout", "The longest one search may take; 5s unless given.", "Search", {}, "5s"},
     {"--apis", "H", "list", "APIs", "The search APIs the port answers in, each request told apart by its path: meilisearch, elasticsearch, typesense; meilisearch and elasticsearch unless given.", "Search", {}, "meilisearch"},
+    {"--replicate", "H", "text", "Copy of", "The http or https address of the search runtime this one follows; a copy answers searches and refuses writes.", "Replication", {}, "https://search.example.com"},
+    {"--replicate-key", "H", "path", "Its key", "A file holding an admin key of that search runtime.", "Replication", {}, "/etc/socketley/search.replica-key"},
     {"--keep", "H", "duration", "Keep day indexes", "How long an index named by a day (logs-2026.11.22) is kept after that day, or forever; forever unless given.", "Search", {}, "14d"},
     {"--cache", "H", "size", "Cache", "Memory for the documents opened from disk most recently; 256M unless given.", "Search", {}, "256M"},
     {"--max-bytes", "H", "size", "Quota", "The most bytes every index takes on the disk together; a write past it fails.", "Search", {}, "10G"},
@@ -589,7 +591,7 @@ std::string_view state_key(const row& r)
 {
     if (r.flag == "--mode" && r.types == "K")
         return "cache_mode";
-    if (r.types == "B" && (r.flag == "--cache" || r.flag == "--replicate"))
+    if ((r.types == "B" && (r.flag == "--cache" || r.flag == "--replicate")) || (r.types == "H" && r.flag == "--replicate"))
         return r.flag.substr(2);
     if (r.flag == "--mode")
         return "mode";

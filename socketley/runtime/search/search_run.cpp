@@ -525,6 +525,7 @@ void search_run::stop()
         m_embed->stop();
     if (auto* mgr = m_owner.get_runtime_manager())
         mgr->requests().drop_origin(this);
+    stop_replica();
     m_lane.retire(m_loop);
     if (m_query_pool)
         m_query_pool->retire(m_loop);
@@ -547,12 +548,22 @@ void search_run::on_loop_turn()
         m_origins_read = true;
     }
     m_http.on_loop_turn();
+    // --replicate, followed from the address an edit gave it.
+    if (!m_stopped && m_shard == 0 && m_replica_url != m_owner.get_replicate())
+    {
+        stop_replica();
+        start_replica();
+    }
+    if (!m_stopped && m_replica.joinable())
+        take_replicated();
+    if (!m_replica_streams.empty())
+        feed_replicas();
     if (m_embed_due && !m_stopped)
     {
         m_embed_due = false;
         pump_embeddings();
     }
-    if (!m_stopped && m_shard == 0 && !m_declared.empty())
+    if (!m_stopped && m_shard == 0 && !m_declared.empty() && !replica())
         pump_sources();
 }
 
@@ -578,6 +589,7 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
             return;
         m_http.sweep(wall::now_sec_coarse(), idle_secs);
         ping_task_streams();
+        ping_replicas();
         for (auto& [uid, ix] : m_indexes)
             for (auto& p : ix->parts)
                 if (p)
@@ -702,7 +714,7 @@ void search_run::retire_day_indexes()
     // --keep: an index whose name ends in its day (logs-2026.11.22, events_2026-11-22) goes whole once that day is
     // older than the bound, as a time series rolls over without ILM (plan 6.2).
     const int64_t keep = m_owner.get_keep_s();
-    if (!keep || m_shard != 0 || m_stopped)
+    if (!keep || m_shard != 0 || m_stopped || replica())
         return;
     const int64_t now_ms = now_ns() / 1'000'000;
     for (const auto& [uid, ix] : m_indexes)
@@ -785,6 +797,15 @@ std::string search_run::stats() const
         ++by_status[t->status];
     for (const char* s : {"enqueued", "processing", "succeeded", "failed", "canceled"})
         line("task_status_", s, by_status[s]);
+    if (replica())
+    {
+        std::lock_guard lk(m_replica_mu);
+        out += "replica_of:" + std::string(m_owner.get_replicate()) + "\nreplica_state:" + m_replica_state + "\n";
+        line("replica_task", "", m_replica_seq.load());
+        line("replicated", "", m_replicated);
+        line("replica_resets", "", m_replica_resets);
+    }
+    line("replica_streams", "", m_replica_streams.size());
     for (const auto& [k, v] : m_fig.ops)
         line("op_", k, v);
     for (const auto& [k, v] : m_fig.apis)
@@ -1466,6 +1487,38 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             continue;
         }
         r.parts = path_parts(r.path);
+        // A replica's writes are made at its source.
+        if (auto no = replica_refusal(r, typesense_key))
+        {
+            answer(c, *no, r.origin);
+            continue;
+        }
+        // The stream a replica follows, to an admin key, from shard 0, which keeps the tasks.
+        if (r.method == "GET" && r.parts.size() == 1 && r.parts[0] == "~replicate")
+        {
+            who w;
+            response no;
+            if (auto e = authenticate_key(r, "*", w); e || w.search_only || w.tenant || w.idp || w.anyone)
+            {
+                no.status = e ? e->status : 403;
+                no.body = (e ? *e : api_fail("invalid_api_key", "The provided API key is invalid.")).json();
+                if (no.status == 403 || no.status == 401)
+                    m_wrong_keys.missed(from);
+            }
+            else if (m_nshards > 1 && m_shard != 0)
+            {
+                no.status = 503;
+                no.extra = "Retry-After: 0\r\n";
+                no.body = api_fail("internal", "Shard 0 keeps the tasks; connect again.").json();
+            }
+            if (no.status != 200)
+            {
+                answer(c, no, r.origin);
+                continue;
+            }
+            open_replica_stream(c, r);
+            continue;
+        }
         // The API the request speaks: one --apis leaves out is not found, one named but not answered yet is 501.
         if (const std::string_view api = api_of(r, typesense_key); api != "meilisearch")
         {
@@ -1720,6 +1773,8 @@ void search_run::load_tasks()
             {
                 uint64_t u = 0;
                 std::from_chars(gone->s.data(), gone->s.data() + gone->s.size(), u);
+                if (const auto it = by.find(u); it != by.end() && replicated_type(*it->second))
+                    m_replica_floor = std::max(m_replica_floor, u);
                 by.erase(u);
             }
             else if (const jvalue* tj = value_at(rec, "task"))

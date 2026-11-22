@@ -2,6 +2,7 @@
 // The search runtime's running half: the Meilisearch API on its connections, the indexes of shared/search behind
 // it, the task queue that applies writes one batch at a time (staged on the loop, written to disk on a thread of its
 // own, published on the loop), and the API keys made through /keys beside those of --keys.
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -9,8 +10,10 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -377,6 +380,55 @@ private:
     void open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r);
     void tell_task_streams(const task& t);
     void ping_task_streams();
+
+    // ---- replication (search_replicate.cpp): a copy following another search runtime (--replicate) ----
+    // The source's side: each stream at /~replicate is sent the writes that succeeded, in task order, once every task
+    // before them has ended; one that is behind what the tasks still hold is sent a copy of every index first.
+    struct replica_stream
+    {
+        std::weak_ptr<socketley::http::server_conn> conn;
+        uint64_t sent{0};
+        bool copying{false};
+        uint64_t synced{0};
+        std::vector<std::string> left;
+        std::string uid;
+        std::vector<std::shared_ptr<const view>> views;
+        std::vector<std::pair<uint32_t, uint32_t>> docs;
+        size_t at{0};
+    };
+    std::vector<replica_stream> m_replica_streams;
+    uint64_t m_replica_mark{0};    // every task up to it has ended
+    uint64_t m_replica_floor{0};   // the last task deleted from the list; a replica before it is sent a copy
+    std::string m_replica_id;      // this runtime's replication id, kept in <dir>/replication-id
+    void open_replica_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r);
+    void feed_replicas();
+    bool feed_replica(replica_stream& s, socketley::http::server_conn& c);
+    void ping_replicas();
+    static bool replicated_type(const task& t);
+    // The replica's side: a thread following the source's stream, handing its events to the loop.
+    struct replica_in
+    {
+        std::string name;
+        uint64_t id{0};
+        std::string data;
+    };
+    std::thread m_replica;
+    std::atomic<bool> m_replica_stop{false};
+    mutable std::mutex m_replica_mu;
+    std::deque<replica_in> m_replica_inbox;
+    std::string m_replica_state;
+    std::string m_replica_url;
+    std::string m_replica_source;  // the source's replication id the copy is of
+    std::atomic<uint64_t> m_replica_seq{0};
+    uint64_t m_replicated{0}, m_replica_resets{0};
+    void start_replica();
+    void stop_replica();
+    void replica_main(std::string url, std::string key_path);
+    void take_replicated();
+    void save_replica_seq();
+    bool replica() const;
+    // A write a replica refuses: 403 naming where to make it; nullopt for a read.
+    std::optional<response> replica_refusal(const request& r, bool typesense);
 
     // ---- sources (search_sources.cpp): an index following a db collection (--schema source=db://) ----
     struct db_source

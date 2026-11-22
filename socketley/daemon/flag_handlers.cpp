@@ -2674,6 +2674,23 @@ int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, st
             se->set_keep_s(static_cast<int64_t>(secs));
             return 0;
         }
+        // The search runtime this one copies, and the file holding the key it asks with, as a db's.
+        case fnv1a("--replicate"):
+            if (i + 1 >= pa.count || (!next.empty() && !next.starts_with("http://") && !next.starts_with("https://")))
+            {
+                flag_out() << "--replicate requires the http or https address of the search runtime to copy\n";
+                return 1;
+            }
+            se->set_replicate(pa.args[++i]);
+            return 0;
+        case fnv1a("--replicate-key"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--replicate-key requires the absolute path of a file holding a key's secret\n";
+                return 1;
+            }
+            se->set_replicate_key(pa.args[++i]);
+            return 0;
         default:
             return -1;
     }
