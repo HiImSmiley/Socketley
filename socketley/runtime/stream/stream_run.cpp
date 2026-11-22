@@ -343,13 +343,8 @@ void stream_run::on_loop_turn()
                 }
         }
     }
-    const int64_t now = wall::now_ms_coarse();
-    for (auto& [name, parts] : m_parts)
-        for (auto& p : parts)
-            if (p && p->log)
-                p->log->end_of_turn(now);
-    if (m_offsets)
-        m_offsets->end_of_turn(now);
+    // Only the logs with something to do, which ask for it themselves.
+    m_ring.end_of_turn(wall::now_ms_coarse());
     m_ring.reap();
 }
 

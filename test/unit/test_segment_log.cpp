@@ -517,3 +517,67 @@ TEST_CASE("batches wait for a room still being written rather than land where it
     for (int k = 0; k < i; ++k)
         CHECK(vals[static_cast<size_t>(k)] == value_of(k));
 }
+
+TEST_CASE("only a log with writes queued is visited at the end of a turn, until its writes are synced")
+{
+    tmpdir d;
+    harness h;
+    sl::log::recovered rec;
+    std::string why;
+    auto a = sl::log::open(*h.ring, d.path + "/a", {}, rec, why);
+    auto b = sl::log::open(*h.ring, d.path + "/b", {}, rec, why);
+    sl::options iv;
+    iv.sync = sl::sync_policy::interval;
+    iv.flush_ms = 1000;
+    auto c = sl::log::open(*h.ring, d.path + "/c", iv, rec, why);
+    REQUIRE(a);
+    REQUIRE(b);
+    REQUIRE(c);
+    // Nothing written: none of them is visited.
+    CHECK_FALSE(a->in_turn());
+    CHECK_FALSE(b->in_turn());
+    CHECK_FALSE(c->in_turn());
+    std::string x = batch_of({"x"});
+    sl::log::appended out;
+    REQUIRE(a->append(x.data(), static_cast<uint32_t>(x.size()), 0, 0, false, nullptr, out));
+    CHECK(a->in_turn());
+    CHECK_FALSE(b->in_turn());
+    // The owner's turn writes and syncs it, and it is visited no more once nothing is left to do.
+    for (int i = 0; i < 5000 && a->high_watermark() != a->end(); ++i)
+    {
+        h.ring->end_of_turn(1700000000000);
+        h.loop.poll_completions(1);
+    }
+    CHECK(a->high_watermark() == a->end());
+    h.ring->end_of_turn(1700000000000);
+    CHECK_FALSE(a->in_turn());
+    CHECK_FALSE(b->in_turn());
+    // Under interval the written end stays to be synced: visited until its sync is due and done. A first write is
+    // synced at once (no sync before it), the second waits out flush_ms after that one.
+    std::string y = batch_of({"y"}), z = batch_of({"z"});
+    REQUIRE(c->append(y.data(), static_cast<uint32_t>(y.size()), 0, 0, false, nullptr, out));
+    for (int i = 0; i < 5000 && c->in_turn(); ++i)
+    {
+        h.ring->end_of_turn(1700000000000);
+        h.loop.poll_completions(1);
+    }
+    CHECK_FALSE(c->in_turn());
+    REQUIRE(c->append(z.data(), static_cast<uint32_t>(z.size()), 0, 0, false, nullptr, out));
+    for (int i = 0; i < 200; ++i)
+    {
+        h.ring->end_of_turn(1700000000000);
+        h.loop.poll_completions(1);
+    }
+    CHECK(c->in_turn());
+    for (int i = 0; i < 5000 && c->in_turn(); ++i)
+    {
+        h.ring->end_of_turn(1700000002000);
+        h.loop.poll_completions(1);
+    }
+    CHECK_FALSE(c->in_turn());
+    // A log let go is forgotten, even while asked for.
+    REQUIRE(b->append(x.data(), static_cast<uint32_t>(x.size()), 0, 0, false, nullptr, out));
+    CHECK(b->in_turn());
+    b.reset();
+    h.ring->end_of_turn(1700000000000);
+}

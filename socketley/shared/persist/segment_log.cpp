@@ -118,6 +118,39 @@ bool ring_owner::drained() const
     return m_loop.owner_drained(this);
 }
 
+void ring_owner::want_turn(log* l)
+{
+    if (l->m_in_turn)
+        return;
+    l->m_in_turn = true;
+    m_turn.push_back(l);
+}
+
+void ring_owner::forget(log* l)
+{
+    if (!l->m_in_turn)
+        return;
+    l->m_in_turn = false;
+    std::erase(m_turn, l);
+}
+
+void ring_owner::end_of_turn(int64_t now_ms)
+{
+    if (m_turn.empty())
+        return;
+    // Taken out first: a log asks to be visited again by want_turn(), during its turn or later.
+    std::vector<log*> turn;
+    turn.swap(m_turn);
+    for (log* l : turn)
+        l->m_in_turn = false;
+    for (log* l : turn)
+    {
+        l->end_of_turn(now_ms);
+        if (l->needs_turn())
+            want_turn(l);
+    }
+}
+
 // ─── open and recovery ──────────────────────────────────────────────────────
 
 // Zeros written over [from, to) of a segment by the shard's room thread, through a descriptor of its own.
@@ -153,6 +186,7 @@ log::log(ring_owner& ring, std::string dir, const options& o) : m_ring(ring), m_
 
 log::~log()
 {
+    m_ring.forget(this);
     *m_alive = false;
     if (m_room)
         m_room->stop.store(true, std::memory_order_relaxed);
@@ -602,7 +636,15 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
         m_recent_from_base = false;
     }
     m_queued.push_back(std::move(p));
+    m_ring.want_turn(this);
     return true;
+}
+
+bool log::needs_turn() const
+{
+    if (m_offline || m_destroyed || in_flight())
+        return false;
+    return !m_queued.empty() || (m_opt.sync == sync_policy::interval && m_written > m_synced);
 }
 
 void log::when_durable(int64_t end, std::function<void(bool)> fn)
@@ -805,6 +847,9 @@ void log::flight_done(flight* f)
         return;
     }
     plan_room();
+    // What queued meanwhile goes in the next flight, and an interval's sync is still to come.
+    if (needs_turn())
+        m_ring.want_turn(this);
     answer_waiters();
 }
 

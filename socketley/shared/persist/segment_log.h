@@ -74,6 +74,12 @@ public:
     void reap();
     bool drained() const;
 
+    // The logs that have something to do at the end of a turn (writes queued, or under `interval` an end not yet
+    // synced), so a shard of thousands of partitions visits the few it wrote rather than every one, every turn.
+    void want_turn(log* l);
+    void forget(log* l);
+    void end_of_turn(int64_t now_ms);
+
     // Where a log's room of zeros is written: `work` run off the loop, `done` back on it; unset, no log makes one.
     std::function<void(std::function<void()> work, std::function<void()> done)> room_runner;
 
@@ -88,6 +94,7 @@ public:
 private:
     event_loop& m_loop;
     std::vector<std::unique_ptr<log>> m_retired;
+    std::vector<log*> m_turn;
 };
 
 struct segment
@@ -176,8 +183,13 @@ public:
     bool append_copy(std::string batch, int64_t now_ms, appended& out);
     // `fn(ok)` once every offset below `end` is durable as the log's policy has it, or the log went offline.
     void when_durable(int64_t end, std::function<void(bool)> fn);
-    // Submits what this turn appended: called once a loop turn.
+    // Submits what this turn appended: called at the end of a loop turn, for a log that asked (ring_owner::want_turn).
     void end_of_turn(int64_t now_ms);
+    // Whether end_of_turn() has anything to do: writes queued, or an end an interval sync is still to cover. One in
+    // flight is asked again when its flight is done.
+    bool needs_turn() const;
+    // Whether it is among the logs the ring owner visits at the end of the next turn.
+    bool in_turn() const { return m_in_turn; }
 
     int64_t start() const { return m_start; }
     int64_t end() const { return m_end; }
@@ -264,6 +276,8 @@ private:
     bool read_at(int fd, char* buf, size_t n, uint64_t pos);
     std::string path_of(int64_t base, const char* ext) const;
     bool in_flight() const { return m_flight != nullptr; }
+    friend class ring_owner;
+    bool m_in_turn{false};
     // A room asked for when the active segment's end nears what is zeroed, and one that is done taken in.
     struct room;
     void plan_room();
