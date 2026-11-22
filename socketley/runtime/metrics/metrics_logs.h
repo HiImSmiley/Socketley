@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "shared/util/regex.h"
+#include "metrics_logs_index.h"
 #include "metrics_types.h"
 
 namespace socketley::metrics
@@ -66,8 +67,11 @@ public:
     void follow_dns(std::string dns_root) { m_dns_root = std::move(dns_root); }
 
     // The lines in [mint, maxt] that `keep` takes, newest first when `backward`, `each` until it says stop; the
-    // store's own and the resolvers', merged a day at a time in time order.
-    void scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each) const;
+    // store's own and the resolvers', merged a day at a time in time order.  With `needles` (logql_needles()) only
+    // the store's lines whose trigrams hold every needle's are read.
+    void scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each,
+              const std::vector<std::vector<uint32_t>>* needles = nullptr) const;
+    const log_grams::figures& grams() const { return m_grams.fig(); }
     int64_t last_t() const { return m_last_t; }
     const log_stats& stats() const { return m_st; }
 
@@ -85,6 +89,7 @@ private:
     std::string m_buf;
     int64_t m_last_t{INT64_MIN};
     mutable log_stats m_st;
+    mutable log_grams m_grams;
 };
 
 // A LogQL query parsed: the selector, the line filters, and the function over them when it is a metric query.
@@ -128,6 +133,9 @@ bool parse_logql(std::string_view q, logql& out, bool& is_log, std::string& why)
 // The labels of a line, sorted.
 void log_labels(const log_view& l, std::string_view instance, label_set& out);
 bool logql_matches(const logql& q, const label_set& labels, std::string_view text);
+// The trigrams each of a query's line filters must find (`|=` and `|~`; none for `!=`, `!~` or a text under three
+// bytes), for log_store::scan.
+std::vector<std::vector<uint32_t>> logql_needles(const logql& q);
 
 // The `data` member of Loki's query_range answer: streams for a log query, a matrix for a metric query over
 // [start, end] at `step`; `limit` lines at most for a log query.

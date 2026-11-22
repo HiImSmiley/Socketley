@@ -17,7 +17,10 @@
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/record_frames.h"
 #include "../../shared/util/crc.h"
+#include "../../shared/search/regex_terms.h"
+#include "../../shared/search/segment.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/wall_clock.h"
 
 namespace socketley::metrics
 {
@@ -41,6 +44,12 @@ uint8_t level_code(std::string_view l)
 int64_t day_of(int64_t t)
 {
     return (t >= 0 ? t / a_day : (t - a_day + 1) / a_day) * a_day;
+}
+
+// The start of today, UTC: a day file before it is whole.
+int64_t now_day_start()
+{
+    return day_of(socketley::wall::now_ms());
 }
 
 // The files of `dir` as (day, name), ascending.
@@ -177,8 +186,13 @@ void log_store::retain(int64_t now)
 {
     // Whole days, as their files, once they lie wholly past the retention.
     for (const auto& [day, name] : day_files(m_dir))
-        if (day + a_day + m_keep_ms < now && day != m_day && ::unlink((m_dir + "/" + name).c_str()) == 0 && m_st.files)
-            --m_st.files;
+        if (day + a_day + m_keep_ms < now && day != m_day && ::unlink((m_dir + "/" + name).c_str()) == 0)
+        {
+            ::unlink((m_dir + "/" + name + ".grams").c_str());
+            m_grams.forget(m_dir + "/" + name);
+            if (m_st.files)
+                --m_st.files;
+        }
 }
 
 void log_store::close()
@@ -193,7 +207,8 @@ void log_store::close()
     m_open = false;
 }
 
-void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each) const
+void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each,
+                     const std::vector<std::vector<uint32_t>>* needles) const
 {
     // The store's own day files, and each resolver's query log (a segment log, read whole in the range first).
     const auto files = day_files(m_dir);
@@ -255,13 +270,22 @@ void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::funct
         const auto it = std::find_if(files.begin(), files.end(), [&](const auto& f) { return f.first == day; });
         if (it != files.end())
         {
-            read_file(m_dir + "/" + it->second, recs, data);
-            for (const auto& r : recs)
+            const std::string path = m_dir + "/" + it->second;
+            read_file(path, recs, data);
+            // The line filters' trigrams narrow the store's day to the lines that may hold them; a day being written
+            // is indexed as far as it reaches and kept in memory, a day over saved beside its file.  The resolvers'
+            // lines have no trigrams and are all taken.
+            std::optional<search::bitmap> only;
+            if (needles)
+                only = m_grams.candidates(path, day + a_day <= now_day_start(), data, recs, *needles);
+            for (size_t i = 0; i < recs.size(); ++i)
             {
+                if (only && !only->contains(static_cast<uint32_t>(i)))
+                    continue;
                 int64_t t = 0;
-                std::memcpy(&t, data.data() + r.first, 8);
+                std::memcpy(&t, data.data() + recs[i].first, 8);
                 if (t >= mint && t <= maxt)
-                    lines.push_back({t, true, r.first, r.second});
+                    lines.push_back({t, true, recs[i].first, recs[i].second});
             }
         }
         const auto lo = std::lower_bound(dns.begin(), dns.end(), day, [](const owned& o, int64_t d) { return o.t < d; });
@@ -548,6 +572,7 @@ void metric_eval(const log_store& s, const logql& q, std::string_view instance, 
     };
     std::map<std::string, stream> streams;
     label_set ls;
+    const auto needles = logql_needles(q);
     s.scan(start - q.range_ms + 1, end, false, [&](const log_view& l) {
         log_labels(l, instance, ls);
         if (logql_matches(q, ls, l.text))
@@ -558,7 +583,7 @@ void metric_eval(const log_store& s, const logql& q, std::string_view instance, 
             st.lines.emplace_back(l.t, l.text.size());
         }
         return true;
-    });
+    }, &needles);
     const bool bytes = q.fn.starts_with("bytes");
     const bool per_second = q.fn == "rate" || q.fn == "bytes_rate";
     std::map<std::string, series_values> groups;
@@ -738,6 +763,7 @@ void logql_range(const log_store& s, const logql& q, std::string_view instance, 
     std::map<std::string, stream> streams;
     label_set ls;
     size_t taken = 0;
+    const auto needles = logql_needles(q);
     s.scan(start, end, backward, [&](const log_view& l) {
         log_labels(l, instance, ls);
         if (!logql_matches(q, ls, l.text))
@@ -747,7 +773,7 @@ void logql_range(const log_store& s, const logql& q, std::string_view instance, 
             st.labels = ls;
         st.lines.emplace_back(l.t, std::string(l.text));
         return ++taken < limit;
-    });
+    }, &needles);
     out += "{\"resultType\":\"streams\",\"result\":[";
     bool first = true;
     for (const auto& [k, st] : streams)
@@ -832,6 +858,25 @@ void log_label_values(const log_store& s, std::string_view instance, std::string
         json::quote_into(out, vals[i]);
     }
     out += ']';
+}
+
+std::vector<std::vector<uint32_t>> logql_needles(const logql& q)
+{
+    std::vector<std::vector<uint32_t>> out;
+    for (const auto& f : q.filters)
+    {
+        std::vector<uint32_t> grams;
+        if (f.k == logql::filter::kind::contains)
+            search::grams_of(f.text, grams);
+        else if (f.k == logql::filter::kind::re && f.re)
+            for (const std::string& g : search::required_trigrams(*f.re))
+                if (g.size() == 3)
+                    grams.push_back(search::gram_key(static_cast<unsigned char>(g[0]), static_cast<unsigned char>(g[1]),
+                                                     static_cast<unsigned char>(g[2])));
+        if (!grams.empty())
+            out.push_back(std::move(grams));
+    }
+    return out;
 }
 
 }   // namespace socketley::metrics

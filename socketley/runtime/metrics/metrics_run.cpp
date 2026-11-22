@@ -735,6 +735,10 @@ std::string metrics_run::stats() const
            "\nlog_lines:" + std::to_string(m_logs.stats().lines) +
            "\nlog_bytes_on_disk:" + std::to_string(m_logs.stats().bytes_on_disk) +
            "\nlog_files:" + std::to_string(m_logs.stats().files) +
+           "\nlog_grams_built:" + std::to_string(m_logs.grams().built) +
+           "\nlog_grams_loaded:" + std::to_string(m_logs.grams().loaded) +
+           "\nlog_grams_narrowed:" + std::to_string(m_logs.grams().narrowed) +
+           "\nlog_grams_skipped:" + std::to_string(m_logs.grams().records_skipped) +
            "\nsamples:" + std::to_string(s.samples_appended) + "\nrefused_series:" + std::to_string(s.refused_series) +
            "\nrefused_out_of_order:" + std::to_string(s.refused_out_of_order) +
            "\nrefused_too_old:" + std::to_string(s.refused_too_old) + "\nbytes_on_disk:" + std::to_string(s.bytes_on_disk) +

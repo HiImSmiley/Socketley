@@ -457,12 +457,13 @@ void metrics_run::api_logs(std::string_view path, const api_params& p, api_reply
     }
     label_set ls;
     std::vector<std::string> rows;
+    const auto needles = logql_needles(lq);
     m_logs.scan(start, end, true, [&](const log_view& l) {
         log_labels(l, inst, ls);
         if (logql_matches(lq, ls, l.text))
             rows.emplace_back(std::string(l.text));
         return rows.size() < limit;
-    });
+    }, &needles);
     std::string body;
     for (size_t i = rows.size(); i-- > 0;)
         body += rows[i] + "\n";
