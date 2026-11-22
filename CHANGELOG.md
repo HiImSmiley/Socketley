@@ -63,7 +63,13 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
 - an idp's `GET /users` and `GET /groups` take the access token of a client of
   `--clients` alone (`403` for a token made for a resource server or for an
   application known only by its metadata address), and one account holds at most
-  64 authorization codes that were not exchanged yet (`temporarily_unavailable`).
+  64 authorization codes that were not exchanged yet (`temporarily_unavailable`);
+- a guest of the network drives (`--anonymous`) reaches only shares with
+  `guest = on`, from private networks unless the share's `from` says otherwise
+  (without a share file: every bucket, from private networks only), and writes only
+  where `write = *`; an SMB Security Descriptor set or given at a create is refused
+  (STATUS_ACCESS_DENIED) unless it says what the rights already do, and
+  `versions = off` in a share file is refused as not taken yet.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -852,6 +858,19 @@ Three more come with the fleet:
   true while one holds a session that is neither signed out nor expired.
 - **`socketley.search.live`**: a script of any runtime sets live fields as `PATCH x-socketley-live` does, one
   document's field or a batch, so a server or game script says `online` as a client connects and goes.
+- **The network drives as Windows and macOS expect them**: Previous Versions and
+  `@GMT-…` paths open a file or a folder as it was (versioned buckets), a recycle
+  view (`#recycle`, `recycle_name`) where a removed file is read, dragged out to
+  restore it or deleted for good; a user's saves of a file within `versions = 10m`
+  keep one version; times, attributes, extended attributes and named streams
+  (`file:Zone.Identifier`) are kept; sparse files with real holes (SET_ZERO_DATA,
+  QUERY_ALLOCATED_RANGES); object IDs; a Security Descriptor computed from the
+  rights; Apple's AAPL extension (Finder info in listings, aliases that follow a
+  rename); open by file ID; delete-pending and POSIX deletes; a conflict copy
+  instead of a lost write when S3 changed an open file.
+- **`socketley <storage> shares|sessions|opens|disconnect`**, a Drives dialog in the
+  dashboard, Lua `on_session` and `on_file`, the `socketley_storage_share_*`
+  series, and a share file given by `import` taken while running.
 
 - **Server-side copy on the network drives** (FSCTL_SRV_COPYCHUNK, _WRITE): a copy
   within a drive -- Explorer, robocopy, cp on a Linux mount -- is made in the

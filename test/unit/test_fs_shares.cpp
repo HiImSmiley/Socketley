@@ -142,7 +142,12 @@ TEST_CASE("the example share file is one the runtime takes")
         read = socketley::storage::load_shares("../../examples/storage/shares", s, why);
     INFO(why);
     CHECK(read);
-    CHECK(s.shares.size() == 4);
+    REQUIRE(s.shares.size() == 6);
+    // The settings the later shares show are taken as written.
+    CHECK(s.shares[4].case_sensitive);
+    CHECK(s.shares[4].versions_ms == 0);
+    CHECK(s.shares[4].recycle_name == "Papierkorb");
+    CHECK(s.shares[5].guest);
 }
 
 TEST_CASE("protocols names smb and webdav, both without it, and refuses what this socketley does not serve")

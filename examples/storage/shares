@@ -44,3 +44,21 @@ write  = vorstand, kasse
 bucket    = public
 read_only = on
 guest     = on
+
+# A team's files, case-sensitive for its Linux clients, every save its own version (versions = 0) and
+# the recycle view under its own name (the bucket keeps versions: aws s3api put-bucket-versioning).
+# Without versions a user's saves within 10 minutes keep one version; recycle_name = off hides the view.
+[projekte]
+bucket       = team
+case         = sensitive
+versions     = 0
+recycle_name = Papierkorb
+write        = group:entwicklung
+
+# A drop box anyone on the home network may put files into without an account: a guest (--anonymous)
+# writes only where write names *.
+[ablage]
+bucket = ablage
+guest  = on
+write  = *
+from   = 192.168.1.0/24
