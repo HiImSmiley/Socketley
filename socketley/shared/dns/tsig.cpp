@@ -268,4 +268,99 @@ bool verifier::take(const uint8_t* msg, size_t len, int64_t now_s, std::string& 
     return true;
 }
 
+request_check verify_request(const uint8_t* msg, size_t len, const std::function<const key*(std::string_view)>& lookup,
+                             int64_t now_s)
+{
+    request_check out;
+    found f;
+    std::string why;
+    if (!find(msg, len, f, why) || !f.present)
+        return out;
+    out.present = true;
+    out.start = f.start;
+    out.key_name = f.owner;
+    const key* k = lookup(f.owner);
+    algorithm alg{};
+    if (!k || !algorithm_of(dns::to_text(f.alg), alg))
+    {
+        out.error = badkey;
+        return out;
+    }
+    out.alg = alg;
+    key signer = *k;
+    signer.alg = alg;
+    std::string data = stripped(msg, f);
+    data += f.owner;
+    put16(data, rclass::ANY);
+    data.append(4, '\0');
+    data += f.alg;
+    put48(data, f.time);
+    put16(data, f.fudge);
+    put16(data, f.error);
+    put16(data, static_cast<uint16_t>(f.other.size()));
+    data += f.other;
+    const std::string want = mac_of(signer, data);
+    if (want.empty() || f.mac.size() != want.size() || !crypto::secure_equal(f.mac, want))
+    {
+        out.error = badsig;
+        return out;
+    }
+    out.used = k;
+    out.mac = f.mac;
+    if (std::llabs(now_s - static_cast<int64_t>(f.time)) > static_cast<int64_t>(f.fudge))
+        out.error = badtime;
+    return out;
+}
+
+bool sign_response(std::string& msg, const key& k, const std::string& request_mac, int64_t now_s, uint16_t error,
+                   std::string_view key_name, algorithm alg)
+{
+    if (msg.size() < header_len)
+        return false;
+    const auto* h = reinterpret_cast<const uint8_t*>(msg.data());
+    const uint16_t id = rd16(h);
+    const uint64_t t = static_cast<uint64_t>(now_s);
+    const std::string_view owner = key_name.empty() ? std::string_view(k.name) : key_name;
+    const std::string_view alg_name = name_of(alg);
+    key signer = k;
+    signer.alg = alg;
+    std::string mac;
+    // BADKEY and BADSIG are answered without a MAC (5.3.2); otherwise the request's MAC, the response, the variables.
+    if (error != badkey && error != badsig)
+    {
+        std::string data;
+        put16(data, static_cast<uint16_t>(request_mac.size()));
+        data += request_mac;
+        data += msg;
+        data += owner;
+        put16(data, rclass::ANY);
+        data.append(4, '\0');
+        data += alg_name;
+        put48(data, t);
+        put16(data, fudge);
+        put16(data, error);
+        put16(data, 0);
+        mac = mac_of(signer, data);
+        if (mac.empty())
+            return false;
+    }
+    std::string rdata(alg_name);
+    put48(rdata, t);
+    put16(rdata, fudge);
+    put16(rdata, static_cast<uint16_t>(mac.size()));
+    rdata += mac;
+    put16(rdata, id);
+    put16(rdata, error);
+    put16(rdata, 0);
+    msg += owner;
+    put16(msg, type);
+    put16(msg, rclass::ANY);
+    msg.append(4, '\0');
+    put16(msg, static_cast<uint16_t>(rdata.size()));
+    msg += rdata;
+    auto* hw = reinterpret_cast<uint8_t*>(msg.data());
+    wr16(hw + 10, static_cast<uint16_t>(rd16(hw + 10) + 1));
+    return true;
+}
+
 }   // namespace socketley::dns::tsig

@@ -13,6 +13,7 @@
 #include "../../shared/crypto/jws.h"
 #include "../../shared/dns/canonical.h"
 #include "../../shared/dns/zone_probe.h"
+#include "dns_update.h"
 
 #include <algorithm>
 #include <atomic>
@@ -290,6 +291,7 @@ public:
         uint64_t transfers{0}, transfers_refused{0};
         uint64_t notify_sent{0}, notify_acked{0}, notify_given_up{0};
         uint64_t reloads{0}, reload_failures{0};
+        uint64_t updates{0};
     };
 
     dns_run(dns_instance& owner, event_loop& loop) : m_owner(owner), m_loop(loop)
@@ -491,6 +493,17 @@ private:
     std::vector<std::function<void(std::string)>> m_check_waiters;
     void start_probe();
     void probe_done();
+    // An RFC 2136 UPDATE answered (dns_update.h), what it did said in the log.
+    size_t take_update(const uint8_t* q, size_t len, uint8_t* out, size_t cap)
+    {
+        std::string said;
+        const size_t n = socketley::dns::answer_update(*m_zones, m_owner.get_name(), m_owner.get_keys_path(), q, len,
+                                                       out, cap, said);
+        ++m_c.updates;
+        if (!said.empty())
+            LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + said).c_str());
+        return n;
+    }
     static std::string checks_text(const zone_checks& c);
     // The resolver role, with --recursion or --forward.
     std::unique_ptr<resolve_role> m_role;
@@ -1149,7 +1162,8 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
 
     answer_meta meta;
     const bool xfr = !m_transfer.empty() && ip_block::any_contains(m_transfer, reinterpret_cast<const sockaddr*>(&src));
-    size_t n = answer(*m_zones, q, len, out, reply_buf, /*tcp=*/false, xfr, meta);
+    size_t n = is_update(q, len) ? take_update(q, len, out, reply_buf)
+                                 : answer(*m_zones, q, len, out, reply_buf, /*tcp=*/false, xfr, meta);
     if (meta.notify_ack)
         return;   // answers to our NOTIFYs come to their own sockets; one here is stray
     if (n == 0)
@@ -1546,7 +1560,8 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
             continue;
         }
         answer_meta meta;
-        const size_t n = answer(*m_zones, q, len, out + 2, max_message, /*tcp=*/true, xfr_ok, meta);
+        const size_t n = is_update(q, len) ? take_update(q, len, out + 2, max_message)
+                                           : answer(*m_zones, q, len, out + 2, max_message, /*tcp=*/true, xfr_ok, meta);
         if (meta.xfr)
         {
             // The zone as it stands now, whole; a reload meanwhile does not change what is already queued.
@@ -2694,6 +2709,7 @@ std::string dns_instance::stats_lines() const
            }()
         << "transfers:" << c.transfers << "\n"
         << "transfers_refused:" << c.transfers_refused << "\n"
+        << "updates:" << c.updates << "\n"
         << "notify_sent:" << c.notify_sent << "\n"
         << "notify_acked:" << c.notify_acked << "\n"
         << "notify_given_up:" << c.notify_given_up << "\n"
