@@ -154,6 +154,9 @@ public:
     std::string mailbox_id(const std::string& user, const std::string& folder);
     // A message's EMAILID (RFC 8474): of its object, which nothing changes while it is in the folder.
     static std::string email_id(std::string_view key);
+    // A message's conversation as JMAP's threadId and IMAP's THREADID (RFC 8474) name it: T and its hash, the
+    // message's own until know_threads() has read the conversation.
+    static std::string thread_id(const imap_message& m);
     // The number its EMAILID spells in hex, which a search looks a message up by without making the string.
     static uint64_t email_hash(std::string_view key);
 

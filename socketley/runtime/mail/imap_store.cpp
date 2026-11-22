@@ -249,6 +249,18 @@ std::string imap_store::email_id(std::string_view key)
     return id_of_hash(email_hash(key));
 }
 
+std::string imap_store::thread_id(const imap_message& m)
+{
+    static constexpr char digits[] = "0123456789abcdef";
+    uint64_t v = m.thread ? m.thread : email_hash(m.key) | 1;
+    // Written in place, as GCC 12 warns of "T" joined to a string by + as a copy past the literal.
+    std::string out(17, '0');
+    out[0] = 'T';
+    for (size_t i = 16; i > 0; --i, v >>= 4)
+        out[i] = digits[v & 15];
+    return out;
+}
+
 bool imap_store::meta_name_ok(std::string_view entry)
 {
     // /private or /shared and what is under them, an atom with no wildcard, no empty level and no slash at its end

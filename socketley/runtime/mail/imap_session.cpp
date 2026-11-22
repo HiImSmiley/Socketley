@@ -1967,8 +1967,28 @@ void imap_session::cmd_append(const std::string& tag, const std::vector<token>& 
     (*step)(0);
 }
 
+bool imap_session::threads_first(const std::vector<token>& a, size_t from, std::function<void()> again)
+{
+    // A command that names THREADID waits once a session for every conversation of the user to be read.
+    if (m_threads_known)
+        return false;
+    bool names = false;
+    for (size_t i = from; i < a.size() && !names; ++i)
+        names = upper(a[i].text).find("THREADID") != std::string::npos;
+    if (!names)
+        return false;
+    m_threads_known = true;
+    m_store.know_threads(m_user, [again = std::move(again), alive = m_alive] {
+        if (*alive)
+            again();
+    });
+    return true;
+}
+
 void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a, size_t from, bool uid)
 {
+    if (threads_first(a, from, [this, tag, a, from, uid] { cmd_fetch(tag, a, from, uid); }))
+        return;
     if (a.size() < from + 2)
         return finish(tag, "BAD", "FETCH needs a set and items");
     std::vector<size_t> idx;
@@ -2252,7 +2272,7 @@ void imap_session::cmd_fetch(const std::string& tag, const std::vector<token>& a
                 else if (it.name == "EMAILID")
                     out += "(" + imap_store::email_id(m->key) + ")";
                 else if (it.name == "THREADID")
-                    out += "NIL";
+                    out += "(" + imap_store::thread_id(*m) + ")";
                 else if (it.name == "INTERNALDATE")
                     out += internal_date(m->date_ms);
                 // A message the store kept no save date of was saved when it came (RFC 8514 4).
@@ -2682,9 +2702,10 @@ bool matches(const crit& c, const imap_message& m, size_t idx, const message_tex
     }
     if (k == "MODSEQ")
         return m.modseq >= c.num;
-    // No message has a THREADID here, as FETCH says NIL.
-    if (k == "EMAILID" || k == "THREADID")
-        return k == "EMAILID" && c.arg == imap_store::email_id(m.key);
+    if (k == "EMAILID")
+        return c.arg == imap_store::email_id(m.key);
+    if (k == "THREADID")
+        return c.arg == imap_store::thread_id(m);
     // OLDER and YOUNGER count seconds back from now (RFC 5032), an interval its nz-number keeps under 2^32, so a
     // longer one is that long: past it nothing is older, and the milliseconds of what a client wrote cannot overflow.
     if (k == "OLDER" || k == "YOUNGER")
@@ -3130,6 +3151,8 @@ const imap_session::view_ordinals& imap_session::ordinals_of(const std::shared_p
 
 void imap_session::cmd_search(const std::string& tag, const std::vector<token>& a, size_t from, bool uid)
 {
+    if (threads_first(a, from, [this, tag, a, from, uid] { cmd_search(tag, a, from, uid); }))
+        return;
     std::vector<std::string> t;
     for (size_t i = from; i < a.size(); ++i)
         t.push_back(a[i].k == token::open ? "(" : a[i].k == token::close ? ")" : a[i].text);

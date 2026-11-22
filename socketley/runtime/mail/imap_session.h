@@ -236,6 +236,10 @@ private:
     std::string m_login_user;
     bool m_login_named{false};
     std::shared_ptr<bool> m_alive;
+    // Every conversation of the user read for THREADID, once a session.
+    bool m_threads_known{false};
+    // A command naming THREADID run again once they are; false where it need not wait.
+    bool threads_first(const std::vector<token>& a, size_t from, std::function<void()> again);
 };
 
 }   // namespace socketley::mail

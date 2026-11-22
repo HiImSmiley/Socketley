@@ -30,17 +30,10 @@ using json::jvalue;
 namespace
 {
 
-// A message's conversation as JMAP names it, T and its hash; one the index has not yet read is its own until it has.
+// A message's conversation as JMAP names it (imap_store::thread_id).
 std::string thread_id(const imap_message& m)
 {
-    static constexpr char digits[] = "0123456789abcdef";
-    uint64_t v = m.thread ? m.thread : imap_store::email_hash(m.key) | 1;
-    // Written in place, as GCC 12 warns of "T" joined to a string by + as a copy past the literal.
-    std::string out(17, '0');
-    out[0] = 'T';
-    for (size_t i = 16; i > 0; --i, v >>= 4)
-        out[i] = digits[v & 15];
-    return out;
+    return imap_store::thread_id(m);
 }
 
 std::string q(std::string_view s)
