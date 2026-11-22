@@ -91,6 +91,14 @@ bool nfd(std::string_view in, std::string& out);
 bool nfc(std::string_view in, std::string& out);
 // Whether `in` is already NFC, at once for ASCII.
 bool is_nfc(std::string_view in);
+// The compatibility decomposition (NFKD) and composition (NFKC) of well-formed UTF-8; false, `out` cleared, otherwise.
+bool nfkd(std::string_view in, std::string& out);
+bool nfkc(std::string_view in, std::string& out);
+// Unicode's full case folding (CaseFolding.txt, statuses C and F), a code point to as many as three.
+bool fold_full(std::string_view in, std::string& out);
+// NFKC_Casefold (DerivedNormalizationProps.txt, NFKC_CF): compatibility-normalized, fully case-folded, the default
+// ignorables taken out, as identifiers and search keys compare.
+bool nfkc_casefold(std::string_view in, std::string& out);
 
 // Unicode's simple case folding (CaseFolding.txt, statuses C and S), one code point for one, and of a string.
 uint32_t fold(uint32_t cp);

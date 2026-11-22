@@ -59,6 +59,19 @@ void decompose(uint32_t cp, std::vector<uint32_t>& out)
 }
 
 // Each run of non-starters into ascending combining class, keeping the order of equal ones.
+// A code point's compatibility decomposition, its canonical one where it has none of its own.
+void decompose_compat(uint32_t cp, std::vector<uint32_t>& out)
+{
+    const auto it = std::lower_bound(std::begin(compat_decompositions), std::end(compat_decompositions), cp,
+                                     [](const long_decomposition& d, uint32_t c) { return d.cp < c; });
+    if (it == std::end(compat_decompositions) || it->cp != cp)
+    {
+        decompose(cp, out);
+        return;
+    }
+    out.insert(out.end(), compat_decomposition_pool + it->at, compat_decomposition_pool + it->at + it->len);
+}
+
 void canonical_order(std::vector<uint32_t>& cps)
 {
     for (size_t i = 0; i < cps.size();)
@@ -238,6 +251,92 @@ bool nfc(std::string_view in, std::string& out)
         return false;
     }
     decomposed(cps, d);
+    composed(d);
+    encode(d, out);
+    return true;
+}
+
+bool nfkd(std::string_view in, std::string& out)
+{
+    std::vector<uint32_t> cps, d;
+    if (!code_points(in, cps))
+    {
+        out.clear();
+        return false;
+    }
+    d.reserve(cps.size() + cps.size() / 4);
+    for (const uint32_t cp : cps)
+        decompose_compat(cp, d);
+    canonical_order(d);
+    encode(d, out);
+    return true;
+}
+
+bool nfkc(std::string_view in, std::string& out)
+{
+    if (ascii(in))
+    {
+        out.assign(in);
+        return true;
+    }
+    std::vector<uint32_t> cps, d;
+    if (!code_points(in, cps))
+    {
+        out.clear();
+        return false;
+    }
+    d.reserve(cps.size() + cps.size() / 4);
+    for (const uint32_t cp : cps)
+        decompose_compat(cp, d);
+    canonical_order(d);
+    composed(d);
+    encode(d, out);
+    return true;
+}
+
+bool fold_full(std::string_view in, std::string& out)
+{
+    std::vector<uint32_t> cps, d;
+    if (!code_points(in, cps))
+    {
+        out.clear();
+        return false;
+    }
+    d.reserve(cps.size());
+    for (const uint32_t cp : cps)
+    {
+        const auto it = std::lower_bound(std::begin(full_folds), std::end(full_folds), cp,
+                                         [](const long_decomposition& f, uint32_t c) { return f.cp < c; });
+        if (it != std::end(full_folds) && it->cp == cp)
+            d.insert(d.end(), full_fold_pool + it->at, full_fold_pool + it->at + it->len);
+        else
+            d.push_back(cp);
+    }
+    encode(d, out);
+    return true;
+}
+
+bool nfkc_casefold(std::string_view in, std::string& out)
+{
+    // NFC(NFKC_CF(NFD(X))): each code point of the canonical decomposition mapped, then composed again.
+    std::vector<uint32_t> cps, d, mapped;
+    if (!code_points(in, cps))
+    {
+        out.clear();
+        return false;
+    }
+    decomposed(cps, d);
+    mapped.reserve(d.size());
+    for (const uint32_t cp : d)
+    {
+        const auto it = std::upper_bound(std::begin(nfkc_cf_ranges), std::end(nfkc_cf_ranges), cp,
+                                         [](uint32_t c, const cf_range& r) { return c < r.first; });
+        if (it != std::begin(nfkc_cf_ranges) && cp <= (it - 1)->last)
+            mapped.insert(mapped.end(), nfkc_cf_pool + (it - 1)->at, nfkc_cf_pool + (it - 1)->at + (it - 1)->len);
+        else
+            mapped.push_back(cp);
+    }
+    decomposed(mapped, d);
     composed(d);
     encode(d, out);
     return true;
