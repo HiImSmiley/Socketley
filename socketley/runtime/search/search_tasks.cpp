@@ -47,6 +47,20 @@ api_index* search_run::make_index(const std::string& uid, std::optional<std::str
 
 void search_run::finish(task& t, std::string details, std::string error)
 {
+    // The runtime's own vector write is told to no one; a failure goes to the log and the documents are asked again.
+    if (t.internal)
+    {
+        t.finished_ns = now_ns();
+        t.status = error.empty() ? "succeeded" : "failed";
+        t.ops.clear();
+        if (!error.empty())
+            LOG_WARN(("search " + std::string(m_owner.get_name()) + ": index " + t.index_uid +
+                      ": the vectors its embedders made could not be written: " + error).c_str());
+        else if (api_index* ix = find_index(t.index_uid))
+            ix->updated_ns = t.finished_ns;
+        vector_task_done();
+        return;
+    }
     t.finished_ns = now_ns();
     if (!t.started_ns)
         t.started_ns = t.finished_ns;
@@ -139,8 +153,10 @@ void search_run::notify_event(std::string_view event, const std::string& uid, st
 
 void search_run::finish_batch(std::vector<task*>& batch)
 {
-    if (batch.empty())
+    if (batch.empty() || batch.front()->internal)
         return;
+    // Documents or settings changed: the embedders that compute vectors may have documents to send.
+    m_embed_due = true;
     batch_record& b = m_batches[*batch.front()->batch];
     b.finished_ns = now_ns();
     std::string merged = "{";
@@ -255,6 +271,10 @@ void search_run::schedule()
         schedule();
         return;
     }
+    // The vectors the embedders made go in before the next client task: each write is small and keeps the documents
+    // it names from being asked for again.
+    if (run_vector_writes())
+        return;
     task* head = nullptr;
     for (auto& tp : m_tasks)
         if (tp->status == "enqueued")
@@ -326,7 +346,7 @@ void search_run::run_batch(std::vector<task*> batch)
 
     // --max-bytes: a write that would add to indexes already at the bound fails, as Meilisearch fails one on a full disk.
     if (const uint64_t most = m_owner.get_max_bytes();
-        most && (head.type == "documentAdditionOrUpdate" || head.type == "settingsUpdate"))
+        most && !head.internal && (head.type == "documentAdditionOrUpdate" || head.type == "settingsUpdate"))
     {
         if (const uint64_t held = disk_bytes(); held >= most)
         {
@@ -340,7 +360,7 @@ void search_run::run_batch(std::vector<task*> batch)
     }
 
     // A line of --schema bounds its index: documents added once it holds max_docs or takes max_bytes fail.
-    if (const schema_line* d = declared(uid); d && head.type == "documentAdditionOrUpdate")
+    if (const schema_line* d = declared(uid); d && !head.internal && head.type == "documentAdditionOrUpdate")
         if (const api_index* ix = find_index(uid))
         {
             const uint64_t docs = ix->documents();
@@ -382,7 +402,7 @@ void search_run::run_batch(std::vector<task*> batch)
         {
             part p;
             p.uid = name;
-            p.settings = ix->settings_json;
+            p.settings = shown_settings(ix->settings_json);
             for (const auto& v : ix->views())
                 v->live.each([&](uint32_t o) {
                     p.docs.append(v->doc(o));
@@ -593,7 +613,12 @@ void search_run::run_batch(std::vector<task*> batch)
     std::string filter_text;
     std::string rename_to;
     uint64_t indexed = 0;
-    if (head.type == "documentAdditionOrUpdate")
+    if (head.internal)
+    {
+        ops = std::move(head.ops);
+        indexed = ops.size();
+    }
+    else if (head.type == "documentAdditionOrUpdate")
     {
         const bool scripted = m_script.wants_index();
         for (task* t : batch)

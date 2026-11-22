@@ -2,6 +2,7 @@
 // The search runtime's running half: the Meilisearch API on its connections, the indexes of shared/search behind
 // it, the task queue that applies writes one batch at a time (staged on the loop, written to disk on a thread of its
 // own, published on the loop), and the API keys made through /keys beside those of --keys.
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -31,6 +32,7 @@
 #include "../../shared/search/index_journal.h"
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
+#include "search_embed.h"
 #include "search_lua.h"
 #include "search_schema.h"
 #include "search_shards.h"
@@ -108,6 +110,8 @@ struct task
     std::optional<std::string> primary_key;
     std::string body;          // settings, index update, swaps, cancel/delete filters
     uint64_t received{0};
+    // The runtime's own write of the vectors its embedders made: never listed, kept or told of.
+    bool internal{false};
 };
 
 class search_run : public io_handler, public socketley::http::conn_hooks
@@ -220,6 +224,8 @@ private:
         search_error se;
         int64_t t0{0};
         bool ran{false};
+        // A hybrid search whose embedder computes vectors and whose query has none: by words alone.
+        bool words_only{false};
     };
     bool prepare_search(const jvalue& q, const who& w, const std::string& uid, bool federated, search_job& job,
                         api_error& err);
@@ -227,6 +233,43 @@ private:
     // A search of one index; false with `err`, the result JSON in `out` otherwise.
     bool one_search(const json::jvalue& q, const who& w, const std::string& uid, bool federated, std::string& out,
                     search_result& res, api_error& err, double weight = 1.0, size_t query_at = 0);
+
+    // ---- embedders that compute vectors (search_vectors.cpp) ----
+    // One embedder of an index: what its setting says, the documents asked for and those given up on.
+    struct embed_state
+    {
+        std::string setting;            // the embedder's JSON, which a change to starts it over
+        embedder_config c;
+        // Per partition, the documents asked for and those the service refused one at a time.
+        std::vector<bitmap> out, given_up;
+        size_t flying{0};
+        // After a batch the service refused, this many documents are sent one at a time, so one it cannot take is
+        // told from the rest.
+        size_t one_by_one{0};
+        std::chrono::steady_clock::time_point quiet_until{};
+        uint64_t made{0}, failed{0};
+        std::string last_error;
+    };
+    struct vector_write
+    {
+        std::string key, embedder, tag;
+        std::vector<float> v;
+        uint32_t part{0};
+        ordinal o{0};
+    };
+    // Every index's documents that lack a vector of a computing embedder, sent to it a batch at a time.
+    void pump_embeddings();
+    void pump_index(const std::string& uid, api_index& ix);
+    // The vectors that came back written as the runtime's own task, before the next of the clients'; false with none.
+    bool run_vector_writes();
+    // Per partition, the documents that hold a vector of `embedder`.
+    std::vector<bitmap> with_vectors_of(const api_index& ix, const std::string& embedder) const;
+    // An index's vectors, documents with one, and per computing embedder the documents still waiting for theirs.
+    void embedding_counts(const api_index& ix, uint64_t& vectors, uint64_t& docs,
+                          std::map<std::string, uint64_t>& pending) const;
+    // Searches whose embedder computes vectors get their query's from the cache, else ask for them and run `r` again
+    // once they came or the deadline passed: true where the answer was deferred so.
+    bool embed_queries(const request& r, std::vector<std::pair<std::string, jvalue*>> queries);
 
     // ---- tasks ----
     void schedule();
@@ -385,6 +428,19 @@ private:
     socketley::idp::session_verifier m_idp;
     // Tasks done and the bound reached, told to the targets of --notify-targets.
     std::unique_ptr<socketley::notifier> m_notify;
+    std::unique_ptr<embed_service> m_embed;
+    std::map<std::string, std::map<std::string, embed_state>> m_embedding;   // index -> embedder -> state
+    std::map<std::string, std::vector<vector_write>> m_vector_writes;
+    std::unique_ptr<task> m_vector_task;
+    // What the vector task in progress writes, taken out of the embedders' asked-for documents once it is done.
+    std::vector<vector_write> m_vector_writing;
+    std::string m_vector_writing_uid;
+    void vector_task_done();
+    bool m_embed_due{false};
+    // A request run again once its queries' vectors were asked for, which waits for them no second time.
+    bool m_embed_retry{false};
+    // Per segment and embedder, its documents with a vector, kept while the segment lives.
+    mutable std::map<std::pair<const segment*, std::string>, std::pair<std::weak_ptr<const segment>, bitmap>> m_vec_bits;
     std::vector<std::string> m_notify_names;
 
     io_request m_tick_req{};

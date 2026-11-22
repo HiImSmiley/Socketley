@@ -491,6 +491,8 @@ bool search_run::start(std::string& why)
     m_lane.name("search-write");
     if (!m_lane.attach(m_io))
         m_lane.stop();
+    m_embed = std::make_unique<embed_service>(m_loop, m_io, this, "search " + std::string(m_owner.get_name()));
+    m_embed_due = true;
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
         return false;
     m_loop.register_owner(this);
@@ -513,6 +515,8 @@ void search_run::stop()
     m_http.stop();
     if (m_notify)
         m_notify->stop();
+    if (m_embed)
+        m_embed->stop();
     m_lane.retire(m_loop);
     if (m_query_pool)
         m_query_pool->retire(m_loop);
@@ -535,6 +539,11 @@ void search_run::on_loop_turn()
         m_origins_read = true;
     }
     m_http.on_loop_turn();
+    if (m_embed_due && !m_stopped)
+    {
+        m_embed_due = false;
+        pump_embeddings();
+    }
 }
 
 void search_run::on_cqe(struct io_uring_cqe* cqe)
@@ -545,6 +554,11 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
     if (m_notify && m_notify->owns(req))
     {
         m_notify->on_timer();
+        return;
+    }
+    if (m_embed && m_embed->owns(req))
+    {
+        m_embed->on_timer();
         return;
     }
     if (req == &m_tick_req)
@@ -570,6 +584,8 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
                     });
                     break;
                 }
+        // An embedder left alone after a failure is tried again once its pause is over.
+        m_embed_due = true;
         // Each index's bytes on disk, walked here once a tick rather than at each look at the stats.
         m_fig.disk.clear();
         for (const auto& [uid, ix] : m_indexes)
@@ -654,6 +670,28 @@ std::string search_run::stats() const
         line("code_", k, v);
     for (const auto& [k, v] : m_fig.no_hits)
         line("no_hits_", k, v);
+    if (m_embed)
+    {
+        const auto& e = m_embed->fig();
+        line("embed_requests", "", e.requests);
+        line("embed_failures", "", e.failures);
+        line("embed_retries", "", e.retries);
+        line("embed_texts", "", e.texts);
+        line("embed_cache_hits", "", e.cache_hits);
+        line("embed_cache_misses", "", e.cache_misses);
+        line("embed_queries_late", "", e.queries_late);
+        line("embed_cache_bytes", "", m_embed->cache_size());
+        uint64_t pending = 0;
+        for (const auto& [uid, ix] : m_indexes)
+        {
+            uint64_t vectors = 0, docs = 0;
+            std::map<std::string, uint64_t> waiting;
+            embedding_counts(*ix, vectors, docs, waiting);
+            for (const auto& [name, n] : waiting)
+                pending += n;
+        }
+        line("embed_pending", "", pending);
+    }
     line("merges", "", m_fig.merges);
     line("merge_bytes", "", m_fig.merge_bytes);
     line("keys_refused", "", m_fig.keys_refused);

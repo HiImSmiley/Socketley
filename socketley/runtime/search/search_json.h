@@ -53,4 +53,7 @@ void remove_tree(const std::string& path);
 // A query string's value with %xx and + undone.
 std::string url_decode(std::string_view s);
 
+// Settings as answers and dumps show them: an embedder's apiKey redacted, the rest as kept.
+std::string shown_settings(const std::string& kept);
+
 }   // namespace socketley::search

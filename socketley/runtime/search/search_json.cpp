@@ -1,4 +1,5 @@
 #include "search_json.h"
+#include "../../shared/search/embedder.h"
 #include "../../shared/search/stem.h"
 
 #include <algorithm>
@@ -619,31 +620,17 @@ bool setting_value(const std::string& key, const jvalue& v, std::string_view at,
             err = api_fail(code, type_error(at, "an object", v));
             return false;
         }
-        // Each embedder: the vectors documents carry (`userProvided`) with their dimensions; the sources that compute
-        // vectors (openAi, ollama, rest, huggingFace) come with the embedders that call them.
+        // Each embedder: the vectors documents carry (`userProvided`) with their dimensions, or a service that computes
+        // them (openAi, ollama, rest); huggingFace is refused with a hint, as socketley runs no model itself.
         for (const auto& [name, e] : v.members)
         {
             if (e.k == jvalue::kind::null)
                 continue;
-            const jvalue* source = e.k == jvalue::kind::object ? value_at(e, "source") : nullptr;
-            const jvalue* dims = e.k == jvalue::kind::object ? value_at(e, "dimensions") : nullptr;
-            uint64_t d = 0;
-            if (!source || source->k != jvalue::kind::string)
+            embedder_config c;
+            std::string why;
+            if (!read_embedder(name, e, c, why))
             {
-                err = api_fail("invalid_settings_embedders", "Missing field `source` inside `." + name + "`");
-                return false;
-            }
-            if (source->s != "userProvided")
-            {
-                err = api_fail("invalid_settings_embedders",
-                               "The embedder `" + name + "`'s source `" + source->s +
-                                   "` is not served yet: only `userProvided`, whose documents carry their vectors.");
-                return false;
-            }
-            if (!dims || !is_uint(*dims, d) || d == 0 || d > 65536)
-            {
-                err = api_fail("invalid_settings_embedders",
-                               "Missing field `dimensions` inside `." + name + "`: a userProvided embedder states them.");
+                err = api_fail("invalid_settings_embedders", why);
                 return false;
             }
         }
@@ -982,12 +969,23 @@ index_settings typed_settings(const jvalue& s)
         t.roles.decompound = dc->b;
     if (const jvalue* em = value_at(s, "embedders"); em && em->k == jvalue::kind::object)
         for (const auto& [name, e] : em->members)
-            if (const jvalue* d = e.k == jvalue::kind::object ? value_at(e, "dimensions") : nullptr)
+        {
+            embedder_config c;
+            std::string why;
+            if (!read_embedder(name, e, c, why))
+                continue;
+            embedder_role r;
+            r.name = name;
+            r.dims = c.dimensions;
+            if (c.computes())
             {
-                uint64_t n = 0;
-                if (is_uint(*d, n) && n > 0)
-                    t.roles.embedders.push_back({name, static_cast<uint32_t>(n)});
+                r.fingerprint = c.fingerprint();
+                r.tmpl = c.tmpl;
+                r.max_bytes = c.template_max_bytes;
+                r.searchable = t.searchable;
             }
+            t.roles.embedders.push_back(std::move(r));
+        }
     if (const jvalue* la = value_at(s, "localizedAttributes"); la && la->k == jvalue::kind::array)
         for (const auto& rule : la->items)
         {
@@ -1414,6 +1412,22 @@ void remove_tree(const std::string& path)
         ::closedir(d);
     }
     ::rmdir(path.c_str());
+}
+
+// Settings as answers and dumps show them: an embedder's apiKey redacted, the rest as kept.
+std::string shown_settings(const std::string& kept)
+{
+    if (kept.find("\"apiKey\"") == std::string::npos)
+        return kept;
+    jvalue s;
+    if (!json::json_reader(kept, json::json_policy{64, true, false, false}).document(s))
+        return kept;
+    for (auto& [name, x] : s.members)
+        if (name == "embedders")
+            redact_embedder_keys(x);
+    std::string out;
+    write_json(out, s);
+    return out;
 }
 
 }   // namespace socketley::search

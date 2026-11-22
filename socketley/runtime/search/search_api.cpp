@@ -159,12 +159,21 @@ std::string with_vectors(std::string json, bool retrieve)
             json.insert(json.size() - 1, std::string(json.size() > 2 ? "," : "") + "\"_vectors\":{}");
         return json;
     }
-    if (retrieve)
+    if (retrieve && json.find("\"x-socketley-tag\"") == std::string::npos)
         return json;
     jvalue d;
     if (!json::json_reader(json, json::json_policy{128, true, false, false}).document(d))
         return json;
-    std::erase_if(d.members, [](const auto& m) { return m.first == "_vectors"; });
+    if (retrieve)
+    {
+        // The tag a computed vector carries is the index's own, not shown.
+        for (auto& [name, all] : d.members)
+            if (name == "_vectors")
+                for (auto& [e, x] : all.members)
+                    std::erase_if(x.members, [](const auto& m) { return m.first == "x-socketley-tag"; });
+    }
+    else
+        std::erase_if(d.members, [](const auto& m) { return m.first == "_vectors"; });
     std::string out;
     write_json(out, d);
     return out;
@@ -291,7 +300,24 @@ std::string search_run::stats_json(const api_index& ix, bool internal, bool huma
                       ",\"isIndexing\":" + (m_busy ? "true" : "false");
     if (internal)
         out += ",\"internalDatabaseSizes\":{\"documents\":" + size_text(bytes, human) + "}";
-    out += ",\"numberOfEmbeddings\":0,\"numberOfEmbeddedDocuments\":0,\"fieldDistribution\":{";
+    uint64_t vectors = 0, embedded = 0;
+    std::map<std::string, uint64_t> pending;
+    embedding_counts(ix, vectors, embedded, pending);
+    out += ",\"numberOfEmbeddings\":" + std::to_string(vectors) +
+           ",\"numberOfEmbeddedDocuments\":" + std::to_string(embedded);
+    // The documents an embedder that computes vectors has not given one yet, beside Meilisearch's figures.
+    if (!pending.empty())
+    {
+        out += ",\"x-socketley-pendingEmbeddings\":{";
+        bool first_one = true;
+        for (const auto& [name, n] : pending)
+        {
+            out += (first_one ? "" : ",") + jstr(name) + ":" + std::to_string(n);
+            first_one = false;
+        }
+        out += "}";
+    }
+    out += ",\"fieldDistribution\":{";
     bool first = true;
     // Each field's documents summed over the partitions, in name order as one view gives them.
     std::map<std::string, uint64_t> fields;
@@ -1972,14 +1998,21 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
     // vector, so the query brings its own of the embedder's dimensions.
     if (!req.embedder.empty())
     {
-        uint32_t dims = 0;
+        const embedder_role* role = nullptr;
         for (const embedder_role& e : s.roles.embedders)
             if (e.name == req.embedder)
-                dims = e.dims;
-        if (!dims)
+                role = &e;
+        if (!role)
         {
             err = api_fail("invalid_search_embedder", "Cannot find embedder with name `" + req.embedder + "`.");
             return false;
+        }
+        // An embedder that computes vectors had the query's made before the search began (embed_queries); where
+        // that failed or took too long the search is by words alone.
+        if (req.vector.empty() && req.semantic_ratio > 0 && role->tmpl)
+        {
+            req.semantic_ratio = 0;
+            job.words_only = true;
         }
         if (req.vector.empty() && req.semantic_ratio > 0)
         {
@@ -1989,7 +2022,12 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
                                "`.\n  - Hint: Use `vector` to pass your own vector.");
             return false;
         }
-        if (!req.vector.empty() && req.vector.size() != dims)
+        // Dimensions not stated are those of the vectors the index holds.
+        uint32_t dims = role->dims;
+        for (size_t i = 0; !dims && i < v->segs.size(); ++i)
+            if (const hnsw* g = v->segs[i]->vectors_of(role->name))
+                dims = static_cast<uint32_t>(g->dim());
+        if (!req.vector.empty() && dims && req.vector.size() != dims)
         {
             err = api_fail("invalid_vector_dimensions",
                            "Invalid vector dimensions: expected: `" + std::to_string(dims) + "`, found: `" +
@@ -2255,6 +2293,12 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         }
         out += "}";
     }
+    // A hybrid search whose query got no vector in time is by words alone, and says so.
+    if (job.words_only)
+    {
+        res.semantic_hits = 0;
+        res.words_only = true;
+    }
     if (res.semantic_hits)
         out += ",\"semanticHitCount\":" + std::to_string(*res.semantic_hits);
     out += ",\"requestUid\":" + jstr(uuid_v7());
@@ -2341,6 +2385,12 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
             return out;
         }
     }
+    // A query whose embedder computes vectors gets its vector first, the search answered once it came.
+    if (embed_queries(r, {{uid, &q}}))
+    {
+        out.deferred = true;
+        return out;
+    }
     search_result res;
     std::string body;
     const int64_t t0 = now_ns();
@@ -2399,6 +2449,8 @@ search_run::response search_run::search_answer(const jvalue& q, const std::strin
     // A search the cutoff ended early says so beside its answer, which keeps Meilisearch's shape.
     if (res.cut)
         out.extra += "X-Socketley-Cutoff: true\r\n";
+    if (res.words_only)
+        out.extra += "X-Socketley-Semantic: unavailable\r\n";
     if (include_metadata)
     {
         api_index* ix = find_index(uid);
@@ -2424,12 +2476,26 @@ search_run::response search_run::r_multi_search(request& r, who& w)
         return out;
     };
     bool good = false;
-    const jvalue body = parse_json(r.body, good);
+    jvalue body = parse_json(r.body, good);
     if (!good || body.k != jvalue::kind::object)
         return fail(api_fail("bad_request", "Invalid value type: expected an object"));
     const jvalue* queries = value_at(body, "queries");
     if (!queries || queries->k != jvalue::kind::array)
         return fail(api_fail("missing_multi_search_queries", "Missing field `queries`"));
+    // Queries whose embedder computes vectors get them first, the request answered once they came.
+    {
+        std::vector<std::pair<std::string, jvalue*>> wanting;
+        for (auto& [name, x] : body.members)
+            if (name == "queries")
+                for (jvalue& q : x.items)
+                    if (const jvalue* u = value_at(q, "indexUid"); u && u->k == jvalue::kind::string)
+                        wanting.emplace_back(u->s, &q);
+        if (embed_queries(r, std::move(wanting)))
+        {
+            out.deferred = true;
+            return out;
+        }
+    }
     const jvalue* federation = value_at(body, "federation");
     const bool federated = federation && federation->k == jvalue::kind::object;
     const std::string request_uid = uuid_v7();
@@ -2822,7 +2888,7 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
             return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
         if (key.empty())
         {
-            out.body = ix->settings_json;
+            out.body = shown_settings(ix->settings_json);
             // With its flag on, the experimental foreign keys stand after the sortable attributes, as Meilisearch puts them.
             if (m_features["foreignKeys"])
                 if (const size_t at = out.body.find(",\"rankingRules\":"); at != std::string::npos)
@@ -2830,7 +2896,7 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
             return out;
         }
         jvalue s;
-        json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(s);
+        json::json_reader(shown_settings(ix->settings_json), json::json_policy{64, true, false, false}).document(s);
         write_json(out.body, *value_at(s, key));
         return out;
     }
@@ -2885,12 +2951,19 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
     t.index_uid = uid;
     t.body = key + "\n";
     write_json(t.body, patch);
-    // The details: the keys sent, in Meilisearch's order, as sent.
+    // The details: the keys sent, in Meilisearch's order, as sent, an embedder's apiKey redacted.
+    jvalue shown = patch;
+    if (key == "embedders")
+        redact_embedder_keys(shown);
+    else
+        for (auto& [name, x] : shown.members)
+            if (name == "embedders")
+                redact_embedder_keys(x);
     std::string d = "{";
     if (key.empty())
     {
         for (const auto& [name, path] : setting_names())
-            if (const jvalue* x = value_at(patch, name))
+            if (const jvalue* x = value_at(shown, name))
             {
                 std::string text;
                 if (m == "DELETE" && (name == "displayedAttributes" || name == "searchableAttributes"))
@@ -2914,7 +2987,7 @@ search_run::response search_run::r_settings(request& r, who& w, const std::strin
     else
     {
         std::string text;
-        write_json(text, patch);
+        write_json(text, shown);
         d += jstr(key) + ":" + text;
     }
     t.details = d + "}";
