@@ -46,10 +46,11 @@ st() { "$BIN" stats "$1" 2>/dev/null | awk -F: -v k="$2" '$1==k{s+=$2; n++} END{
 rc() { dig +tries=1 +time=5 +dnssec @127.0.0.1 -p "$1" "${@:2}" 2>/dev/null | awk '/status:/{gsub(",","",$6); print $6}'; }
 ad() { dig +tries=1 +time=5 +dnssec @127.0.0.1 -p "$1" "${@:2}" 2>/dev/null | grep -c 'flags:.* ad'; }
 
+# The daemon passes its environment on as it starts: the anchor's path before, its file written by lab_up after.
+export SOCKETLEY_DNS_TRUST_ANCHOR="$T/anchor"
 lab_env
 daemon_start "$BIN"
 lab_up "$T" signed || { echo "  FATAL: the signed lab did not come up"; exit 2; }
-export SOCKETLEY_DNS_TRUST_ANCHOR="$T/anchor"
 tag=$(awk '{print $4; exit}' "$T/anchor")
 "$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }

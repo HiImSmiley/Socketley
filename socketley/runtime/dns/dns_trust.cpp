@@ -7,6 +7,7 @@
 #include "../../shared/crypto/jws.h"
 #include "../../shared/dns/canonical.h"
 #include "../../shared/dns/special_use.h"
+#include "../../shared/dns/validator.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/persist/read_file.h"
@@ -375,7 +376,14 @@ void resolve_role::follow_trust()
     if (m_lists_leader && m_resolver->options().validate && m_root_refresh_ms && now_ms() >= m_root_refresh_ms)
     {
         m_root_refresh_ms = now_ms() + 3600 * 1000;
-        m_resolver->resolve(std::string_view("\0", 1), type::DNSKEY, [](const resolution&) {}, now_ms());
+        // RFC 5011 2.3's active refresh: the set asked for, checked against the anchors in force and taken as the
+        // state of each key, whatever the validator still holds of the root's trust from before.
+        m_resolver->resolve(std::string_view("\0", 1), type::DNSKEY,
+                            [this](const resolution& r) {
+                                if (!m_stopped)
+                                    take_refreshed_root_keys(r);
+                            },
+                            now_ms());
         // RFC 8145 5: which root keys this resolver trusts, told to the root as a question of type NULL for
         // _ta-<tag>[-<tag>...], the tags in lower case hex and ascending; the answer (NXDOMAIN) is of no use.
         std::vector<uint16_t> tags;
@@ -421,6 +429,44 @@ void resolve_role::apply_trust()
             nta.emplace_back(std::move(w), 0);
     }
     m_resolver->set_trust(std::move(root), m_given_zones, std::move(nta));
+}
+
+void resolve_role::take_refreshed_root_keys(const resolution& r)
+{
+    if (r.rcode != rcode::NOERROR || !m_resolver)
+        return;
+    // The sections behind a question for the root's DNSKEY, as the answer gave them, read back as a message.
+    const bool with_sigs = !r.sections_do.empty();
+    std::string m(header_len, '\0');
+    m[5] = 1;
+    wr16(reinterpret_cast<uint8_t*>(m.data()) + 6, with_sigs ? r.an_do : r.an);
+    wr16(reinterpret_cast<uint8_t*>(m.data()) + 8, with_sigs ? r.ns_do : r.ns);
+    m += std::string("\0\0\x30\0\x01", 5);
+    m += with_sigs ? r.sections_do : r.sections;
+    record_reader rd(reinterpret_cast<const uint8_t*>(m.data()), m.size());
+    record_view v;
+    std::vector<std::string> keys, sigs;
+    uint32_t ttl = UINT32_MAX;
+    while (rd.next(v))
+    {
+        if (v.section != 0 || v.owner_len != 1)
+            continue;
+        const std::string data(reinterpret_cast<const char*>(rd.rdata(v)), v.rdlen);
+        if (v.type == type::DNSKEY)
+        {
+            keys.push_back(data);
+            ttl = std::min(ttl, v.ttl);
+        }
+        else if (v.type == type::RRSIG && v.rdlen >= 2 && rd16(rd.rdata(v)) == type::DNSKEY)
+            sigs.push_back(data);
+    }
+    if (keys.empty() || sigs.empty())
+        return;
+    validation_budget b;
+    if (validate_dnskeys(std::string_view("\0", 1), keys, sigs, m_resolver->options().anchors,
+                         static_cast<uint32_t>(wall::now_sec()), b)
+            .state == security::secure)
+        root_keys(keys, sigs, ttl);
 }
 
 std::string resolve_role::anchors_text() const

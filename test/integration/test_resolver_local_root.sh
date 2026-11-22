@@ -74,6 +74,7 @@ expect "its serial kept" "$(st rs local_root_serial)" "2026112201"
 expect "a name under the lab resolved" "$(q 53 www.example.lab A)" "198.18.0.1"
 expect "a TLD that does not exist: NXDOMAIN" "$(rc 53 nope-tld-xyz. A)" "NXDOMAIN"
 expect "with no question to the root's server" "$(wc -l < "$T/queries.log")" "0"
+sleep 0.5
 if [ "$(st rs local_root_answers)" -ge 1 ] 2>/dev/null; then ok "answered from the copy"; else
     bad "answered from the copy" "$(st rs local_root_answers)"; fi
 

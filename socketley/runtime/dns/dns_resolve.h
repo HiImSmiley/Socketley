@@ -413,6 +413,8 @@ private:
     list_stamp m_nta_stamp;
     int64_t m_root_refresh_ms{0};
     std::string anchors_path() const { return resolver_dir() + "/anchors"; }
+    // The root's DNSKEY set an active refresh brought (RFC 5011 2.3), taken when the anchors in force verify it.
+    void take_refreshed_root_keys(const resolution& r);
     std::string nta_path() const { return resolver_dir() + "/nta"; }
     // --trust-anchor read at start; false with why.
     bool load_trust_anchor(std::string& why);
