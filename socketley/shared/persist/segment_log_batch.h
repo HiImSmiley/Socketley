@@ -304,10 +304,32 @@ public:
     int32_t count() const { return m_count; }
     size_t bytes() const { return m_out.size(); }
 
-    // The batch, with its header and CRC; `producer_id` -1 for none. A codec in `attributes` compresses the records
-    // (segment_log_batch.cpp): zstd is written as lz4, which the attributes then say.
+    // The batch, with its header and CRC; `producer_id` -1 for none. Uncompressed: the codec bits of `attributes`
+    // are the caller's to leave clear.
     std::string finish(int16_t attributes = 0, int64_t producer_id = -1, int16_t producer_epoch = -1,
-                       int32_t base_sequence = -1);
+                       int32_t base_sequence = -1)
+    {
+        char* p = m_out.data();
+        store_be64(p, 0);
+        store_be32(p + 8, static_cast<int32_t>(m_out.size() - batch_prefix));
+        store_be32(p + 12, 0);
+        p[16] = 2;
+        store_be16(p + 21, attributes);
+        store_be32(p + 23, m_count > 0 ? m_count - 1 : 0);
+        store_be64(p + 27, m_base_ts);
+        store_be64(p + 35, m_max_ts);
+        store_be64(p + 43, producer_id);
+        store_be16(p + 51, producer_epoch);
+        store_be32(p + 53, base_sequence);
+        store_be32(p + 57, m_count);
+        reseal(p, static_cast<uint32_t>(m_out.size()));
+        return std::move(m_out);
+    }
+
+    // The same with the records compressed by `c` (segment_log_batch.cpp, which needs the codecs): gzip, snappy in
+    // snappy-java's framing, lz4's frame; zstd is written as lz4, and the attributes say which.
+    std::string finish_packed(codec c, int16_t attributes = 0, int64_t producer_id = -1, int16_t producer_epoch = -1,
+                              int32_t base_sequence = -1);
 
 private:
     static void put_bytes(std::string& out, std::string_view s, bool null)
