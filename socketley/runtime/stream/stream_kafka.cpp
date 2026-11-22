@@ -22,6 +22,7 @@
 #include "../../shared/crypto/sasl_bearer.h"
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/net/address_key.h"
+#include "../../shared/net/peer_address.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/runtime/runtime_manager.h"
@@ -2625,7 +2626,7 @@ bool stream_run::delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32
 bool stream_run::connection_allowed(const kconn& c)
 {
     // This machine's own clients -- a benchmark's hundred producers, a test -- are not held to it.
-    if ((c.peer.ss_family != AF_INET && c.peer.ss_family != AF_INET6) || socketley::is_loopback(c.peer))
+    if ((c.peer.ss_family != AF_INET && c.peer.ss_family != AF_INET6) || is_loopback(c.peer))
         return true;
     auto& [second, n] = m_conn_rate[socketley::address_key(peer_text(c.peer).substr(1))];
     const int64_t now_s = c.opened_ms / 1000;
