@@ -1,6 +1,7 @@
 #include "search_run.h"
 
 #include "../../shared/net/peer_address.h"
+#include "../../shared/http/sse.h"
 #include "../../shared/search/dates.h"
 
 #include <algorithm>
@@ -575,6 +576,7 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         if (m_stopped)
             return;
         m_http.sweep(wall::now_sec_coarse(), idle_secs);
+        ping_task_streams();
         for (auto& [uid, ix] : m_indexes)
             for (auto& p : ix->parts)
                 if (p)
@@ -615,6 +617,83 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     }
     m_http.on_cqe(req, cqe);
+}
+
+void search_run::open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r)
+{
+    // At most sse::max_per_client streams an address, as the db's feeds are bounded.
+    size_t mine = 0;
+    std::erase_if(m_task_streams, [](const auto& w) { return w.expired(); });
+    const std::string who_from = socketley::http::key_bar::client(c->peer, r.forwarded_for);
+    for (const auto& w : m_task_streams)
+        if (auto o = w.lock(); o && socketley::http::key_bar::client(o->peer, {}) == who_from)
+            ++mine;
+    if (mine >= socketley::http::sse::max_per_client)
+    {
+        response busy;
+        busy.status = 429;
+        busy.body = api_fail("too_many_requests", "Too many task streams from this address.").json();
+        answer(c, busy, r.origin);
+        return;
+    }
+    std::string cors;
+    if (!r.origin.empty())
+        if (const auto a = socketley::http::cors::decide(m_origins, r.origin, false); a.allowed)
+            cors = a.headers;
+    c->out += socketley::http::sse::head(cors);
+    uint64_t since = 0;
+    std::string from = r.last_event_id;
+    if (from.empty())
+        for (const auto& [k, v] : query_object(r.query).members)
+            if (k == "since")
+                from = v.s;
+    const bool resumes = !from.empty() && std::from_chars(from.data(), from.data() + from.size(), since).ec == std::errc{};
+    // A stream resuming from before what is kept (or from another run's numbers) is told to read the tasks again.
+    if (resumes && (since > m_task_event_seq || (!m_task_events.empty() && since + 1 < m_task_events.front().seq)))
+        socketley::http::sse::event(c->out, std::to_string(m_task_event_seq), "reset", "{}");
+    else if (resumes)
+        for (const task_event& e : m_task_events)
+            if (e.seq > since)
+                socketley::http::sse::event(c->out, std::to_string(e.seq), e.name, e.json);
+    c->waiting = true;
+    c->keep_alive = true;
+    m_task_streams.push_back(c);
+    m_http.flush(c);
+}
+
+void search_run::tell_task_streams(const task& t)
+{
+    task_event e{++m_task_event_seq, t.status, task_json(t)};
+    m_task_events.push_back(e);
+    if (m_task_events.size() > 10000)
+        m_task_events.pop_front();
+    std::erase_if(m_task_streams, [&](const auto& w) {
+        auto c = w.lock();
+        if (!c || c->dead)
+            return true;
+        // A reader that takes nothing is let go once a window is owed to it.
+        if (c->out.size() > socketley::http::sse::window)
+        {
+            c->keep_alive = false;
+            m_http.flush(c);
+            return true;
+        }
+        socketley::http::sse::event(c->out, std::to_string(e.seq), e.name, e.json);
+        m_http.flush(c);
+        return false;
+    });
+}
+
+void search_run::ping_task_streams()
+{
+    std::erase_if(m_task_streams, [&](const auto& w) {
+        auto c = w.lock();
+        if (!c || c->dead)
+            return true;
+        socketley::http::sse::comment(c->out);
+        m_http.flush(c);
+        return false;
+    });
 }
 
 void search_run::retire_day_indexes()
@@ -1323,6 +1402,8 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 typesense_key = true;
             else if (header_name_equals(f, "accept", 6))
                 r.accept.assign(value);
+            else if (header_name_equals(f, "last-event-id", 13))
+                r.last_event_id.assign(value);
         });
         if (got == 0)
             break;
@@ -1425,6 +1506,21 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         if (m_nshards > 1 && m_shard != 0 && !answered_here(r))
         {
             forward_to_leader(c, r, from);
+            continue;
+        }
+        // A stream of the tasks as they end, held open on this connection.
+        if (r.method == "GET" && r.parts.size() == 2 && r.parts[0] == "tasks" && r.parts[1] == "events")
+        {
+            who w;
+            if (auto e = authenticate(r, "tasks.get", w))
+            {
+                response no;
+                no.status = e->status;
+                no.body = e->json();
+                answer(c, no, r.origin);
+                continue;
+            }
+            open_task_stream(c, r);
             continue;
         }
         const int64_t started = now_ns();
@@ -1539,6 +1635,7 @@ void search_run::call(uint64_t ticket, std::string_view json)
 
 void search_run::task_done(const task& t)
 {
+    tell_task_streams(t);
     if (const auto hooks = m_task_hooks.find(t.uid); hooks != m_task_hooks.end())
     {
         auto list = std::move(hooks->second);

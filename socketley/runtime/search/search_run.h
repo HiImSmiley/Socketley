@@ -146,6 +146,7 @@ private:
         bool preflight{false};
         bool trusted{false};              // socketley.search's, which no key is asked of
         std::string accept;               // an ES client's media type, answered in kind
+        std::string last_event_id;        // a task stream's resumption
         bool local{false};                // from this machine or the entrance, where Basic may go in the clear
     };
     struct response
@@ -338,6 +339,21 @@ private:
     void retire_day_indexes();
     void load_es_meta();
     void save_es_meta();
+
+    // ---- task events as Server-Sent Events (GET /tasks/events) ----
+    // Each task that ends, numbered in the order they end; the last ones kept so a stream that broke resumes.
+    struct task_event
+    {
+        uint64_t seq;
+        std::string name, json;
+    };
+    std::deque<task_event> m_task_events;
+    uint64_t m_task_event_seq{0};
+    std::vector<std::weak_ptr<socketley::http::server_conn>> m_task_streams;
+    // Opens a stream on `c` (the request already checked), replaying what came after Last-Event-ID.
+    void open_task_stream(const std::shared_ptr<socketley::http::server_conn>& c, const request& r);
+    void tell_task_streams(const task& t);
+    void ping_task_streams();
 
     // ---- sources (search_sources.cpp): an index following a db collection (--schema source=db://) ----
     struct db_source
