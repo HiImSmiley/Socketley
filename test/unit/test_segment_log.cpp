@@ -19,6 +19,7 @@
 
 #include "shared/loop/event_loop.h"
 #include "shared/persist/segment_log.h"
+#include "shared/util/logging.h"
 
 namespace sl = socketley::seglog;
 namespace fs = std::filesystem;
@@ -633,4 +634,57 @@ TEST_CASE("only a log with writes queued is visited at the end of a turn, until 
     CHECK(b->in_turn());
     b.reset();
     h.ring->end_of_turn(1700000000000);
+}
+
+namespace
+{
+std::string g_said;
+void said(const char* line, size_t n) { g_said.append(line, n).push_back('\n'); }
+}   // namespace
+
+TEST_CASE("a write that fails takes the log offline: its waiters told so, nothing taken after, a line said")
+{
+    tmpdir d;
+    const std::string file = d.path + "/p0/00000000000000000000.log";
+    harness h;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
+    REQUIRE(l);
+    sl::log::appended out;
+    REQUIRE(l->append_copy(batch_of({value_of(0)}), 0, out));
+    h.settle(*l);
+    // The disk fails under the log: its active segment's descriptor now writes to /dev/full, which takes nothing.
+    int seg = -1;
+    for (const auto& e : fs::directory_iterator("/proc/self/fd"))
+    {
+        std::error_code ec;
+        if (fs::read_symlink(e.path(), ec) == fs::path(file))
+            seg = std::stoi(e.path().filename().string());
+    }
+    REQUIRE(seg >= 0);
+    const int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+    REQUIRE(full >= 0);
+    REQUIRE(::dup2(full, seg) == seg);
+    ::close(full);
+    g_said.clear();
+    logger::g_tap = said;
+    REQUIRE(l->append_copy(batch_of({value_of(1)}), 0, out));
+    int answered = -1;
+    l->when_durable(out.last + 1, [&](bool ok) { answered = ok; });
+    for (int i = 0; i < 200 && answered < 0; ++i)
+    {
+        l->end_of_turn(1700000000000);
+        h.loop.poll_completions(1);
+    }
+    logger::g_tap = nullptr;
+    CHECK(answered == 0);
+    CHECK(l->offline());
+    CHECK(l->offline_why().find("No space left") != std::string::npos);
+    CHECK(g_said.find("is offline") != std::string::npos);
+    CHECK(g_said.find(d.path + "/p0") != std::string::npos);
+    // Nothing more is taken, and a read says why.
+    CHECK_FALSE(l->append_copy(batch_of({value_of(2)}), 0, out));
+    sl::span sp;
+    CHECK(l->read(0, 1u << 20, sp) == sl::read_status::offline);
 }

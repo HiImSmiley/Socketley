@@ -2,6 +2,7 @@
 
 #include "segment_log_codec.h"
 #include "segment_log_files.h"
+#include "../util/logging.h"
 #include "../util/nh_hash.h"
 
 #include <algorithm>
@@ -1015,6 +1016,8 @@ void log::go_offline(const std::string& why)
         return;
     m_offline = true;
     m_offline_why = why;
+    // Said once, where an operator looks: a log that takes no more writes is not something to find in the stats only.
+    LOG_ERROR(("segment log " + m_dir + " is offline: " + why).c_str());
     m_queued.clear();
     auto waiters = std::move(m_waiters);
     m_waiters.clear();
