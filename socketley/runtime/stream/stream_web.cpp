@@ -571,7 +571,7 @@ void web_front::v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::
         for (size_t p = 0; p < t->owners.size(); ++p)
         {
             const std::string self = base + "/" + std::to_string(p);
-            const int32_t leader = m_run.broker_id(static_cast<uint32_t>(t->owners[p]) % m_run.m_shards);
+            const int32_t leader = m_run.leader_broker(t->owners[p]);
             body += (p ? "," : "") + std::string("{\"kind\":\"KafkaPartition\",\"metadata\":{\"self\":") + q(self) +
                     "},\"cluster_id\":" + q(m_run.m_cluster_id) + ",\"topic_name\":" + q(topic) +
                     ",\"partition_id\":" + std::to_string(p) + ",\"leader\":{\"related\":" +
@@ -685,7 +685,7 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
         {
             if (fixed >= 0 && static_cast<size_t>(fixed) != p)
                 continue;
-            const int32_t b = m_run.broker_id(static_cast<uint32_t>(t->owners[p]) % m_run.m_shards);
+            const int32_t b = m_run.leader_broker(t->owners[p]);
             body += std::string(body.back() == '[' ? "" : ",") + "{\"partition\":" + std::to_string(p) + ",\"leader\":" +
                     std::to_string(b) + ",\"replicas\":[{\"broker\":" + std::to_string(b) + ",\"leader\":true,\"in_sync\":true}]}";
         }
@@ -977,7 +977,7 @@ void web_front::v2_records(const std::shared_ptr<wconn>& c, rest_consumer& rc, s
                     if (auto pc = ot->second.find(static_cast<int32_t>(p)); pc != ot->second.end())
                         at = pc->second.offset;
             const std::string from = at >= 0 ? std::to_string(at) : at == -1 ? "earliest" : at == -2 ? "latest" : rc.reset;
-            const uint32_t owner = static_cast<uint32_t>(t->owners[p]) % m_run.m_shards;
+            const uint32_t owner = m_run.shard_of_owner(t->owners[p]);
             if (owner == m_run.m_shard)
             {
                 partition* local = m_run.local(topic, static_cast<int32_t>(p));
@@ -1103,7 +1103,7 @@ void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topi
                 std::from_chars(reply.data() + sp + 1, reply.data() + reply.size(), pp.offset);
             done(i);
         };
-        const uint32_t owner = static_cast<uint32_t>(t->owners[part]) % m_run.m_shards;
+        const uint32_t owner = m_run.shard_of_owner(t->owners[part]);
         if (owner == m_run.m_shard)
         {
             partition* local = m_run.local(topic, static_cast<int32_t>(part));
@@ -1201,7 +1201,7 @@ void web_front::pump_sse(const std::shared_ptr<wconn>& c)
             continue;
         const int64_t at = c->next[p];
         const std::string from = at >= 0 ? std::to_string(at) : at == -1 ? "earliest" : at == -2 ? "latest" : "@" + std::to_string(-3 - at);
-        const uint32_t owner = static_cast<uint32_t>(t->owners[p]) % m_run.m_shards;
+        const uint32_t owner = m_run.shard_of_owner(t->owners[p]);
         if (owner == m_run.m_shard)
         {
             partition* local = m_run.local(c->topic, static_cast<int32_t>(p));

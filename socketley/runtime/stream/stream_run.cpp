@@ -1200,7 +1200,7 @@ bool stream_run::open_partitions(std::string& why)
         parts.resize(t.owners.size());
         for (size_t i = 0; i < t.owners.size(); ++i)
         {
-            if (static_cast<uint32_t>(t.owners[i]) % m_shards != m_shard || parts[i])
+            if (!led_on_this_node(t.owners[i]) || shard_of_owner(t.owners[i]) != m_shard || parts[i])
                 continue;
             auto p = std::make_unique<partition>();
             p->topic = name;
@@ -1580,19 +1580,34 @@ bool stream_run::partitions_fit(size_t more, std::string& why) const
     return true;
 }
 
+std::map<int32_t, size_t> stream_run::broker_loads() const
+{
+    std::map<int32_t, size_t> load;
+    for (const auto& b : cluster_brokers(nullptr))
+        load[b.id] = 0;
+    for (const auto& [n, other] : m_topics.all())
+        for (const int32_t o : other.owners)
+            if (auto it = load.find(leader_broker(o)); it != load.end())
+                ++it->second;
+    return load;
+}
+
+int32_t stream_run::least_loaded(std::map<int32_t, size_t>& load)
+{
+    auto best = load.begin();
+    for (auto it = load.begin(); it != load.end(); ++it)
+        if (it->second < best->second)
+            best = it;
+    ++best->second;
+    return best->first;
+}
+
 void stream_run::grow_topic(topic_meta& t, int32_t count)
 {
     const size_t was = t.owners.size();
-    std::vector<size_t> load(m_shards ? m_shards : 1, 0);
-    for (const auto& [n, other] : m_topics.all())
-        for (const int32_t o : other.owners)
-            ++load[static_cast<uint32_t>(o) % load.size()];
+    auto load = broker_loads();
     while (static_cast<int32_t>(t.owners.size()) < count)
-    {
-        const size_t s = static_cast<size_t>(std::min_element(load.begin(), load.end()) - load.begin());
-        t.owners.push_back(static_cast<int32_t>(s));
-        ++load[s];
-    }
+        t.owners.push_back(least_loaded(load));
     if (t.owners.size() != was)
     {
         std::string f = "\"topic\":";
@@ -1731,17 +1746,10 @@ int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
     t.name = std::string(name);
     t.id = topic_store::new_id();
     t.configs = configs;
-    // Each partition to the shard leading the fewest so far.
-    std::vector<size_t> load(m_shards, 0);
-    for (const auto& [n, other] : m_topics.all())
-        for (const int32_t o : other.owners)
-            ++load[static_cast<uint32_t>(o) % m_shards];
+    // Each partition to the broker leading the fewest so far: this node's shards, or every node's in a cluster.
+    auto load = broker_loads();
     for (int32_t i = 0; i < partitions; ++i)
-    {
-        const size_t s = static_cast<size_t>(std::min_element(load.begin(), load.end()) - load.begin());
-        t.owners.push_back(static_cast<int32_t>(s));
-        ++load[s];
-    }
+        t.owners.push_back(least_loaded(load));
     m_topics.put(std::move(t));
     if (!save_topics(why))
     {
@@ -3541,11 +3549,11 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             partition* p = local(name, static_cast<int32_t>(part));
             const topic_meta* tm = m_topics.find(name);
             // A script asks whichever shard the channel gives it; the shard that leads the partition answers.
-            if (!p && tm && part < tm->owners.size() && static_cast<uint32_t>(tm->owners[part]) % m_shards != m_shard)
+            if (!p && tm && part < tm->owners.size() && shard_of_owner(tm->owners[part]) != m_shard)
             {
                 const uint64_t cookie = m_next_cookie++;
                 m_relays[cookie] = ticket;
-                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), static_cast<uint32_t>(tm->owners[part]) % m_shards), std::string(payload)))
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), shard_of_owner(tm->owners[part])), std::string(payload)))
                 {
                     m_relays.erase(cookie);
                     return answer("error: the shard leading the partition could not be reached");
@@ -3757,7 +3765,7 @@ void stream_run::publish(uint64_t ticket, std::string_view payload)
         return answer("error: " + topic + " is the broker's own");
     const auto n = static_cast<uint32_t>(t->owners.size());
     const uint32_t part = key_null ? static_cast<uint32_t>(m_round_robin++ % n) : partition_for_key(key, n);
-    const uint32_t owner = static_cast<uint32_t>(t->owners[part]) % m_shards;
+    const uint32_t owner = shard_of_owner(t->owners[part]);
     if (owner != m_shard)
     {
         socketley::bytes::writer w(command_prefix);

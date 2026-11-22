@@ -363,7 +363,7 @@ uint32_t stream_run::owner_shard(std::string_view topic, int32_t index) const
     const topic_meta* tm = m_topics.find(topic);
     if (!tm || index < 0 || static_cast<size_t>(index) >= tm->owners.size())
         return m_shard;
-    return static_cast<uint32_t>(tm->owners[static_cast<size_t>(index)]) % m_shards;
+    return shard_of_owner(tm->owners[static_cast<size_t>(index)]);
 }
 
 std::string stream_run::request_head(const kconn& c, int16_t api, int16_t v, int32_t corr) const
@@ -734,7 +734,7 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
         {
             auto& p = e.partitions.emplace_back();
             p.partition_index = static_cast<int32_t>(i);
-            p.leader_id = broker_id(static_cast<uint32_t>(t.owners[i]) % m_shards);
+            p.leader_id = leader_broker(t.owners[i]);
             p.leader_epoch = 0;
             p.replica_nodes = {p.leader_id};
             p.isr_nodes = {p.leader_id};
@@ -3590,7 +3590,7 @@ bool stream_run::describe_topic_partitions(const std::shared_ptr<kconn>& c, int1
         {
             auto& p = e.partitions.emplace_back();
             p.partition_index = static_cast<int32_t>(i);
-            p.leader_id = broker_id(static_cast<uint32_t>(tm->owners[i]) % m_shards);
+            p.leader_id = leader_broker(tm->owners[i]);
             p.leader_epoch = 0;
             p.replica_nodes = {p.leader_id};
             p.isr_nodes = {p.leader_id};

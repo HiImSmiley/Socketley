@@ -528,6 +528,9 @@ private:
     int16_t delete_topic(std::string_view name, std::string& why);
     // `t`'s partitions grown to `count`, each new one given the shard leading the fewest.
     void grow_topic(topic_meta& t, int32_t count);
+    // Partitions each broker leads now (every node's in a cluster), and the least of them taken for one more.
+    std::map<int32_t, size_t> broker_loads() const;
+    static int32_t least_loaded(std::map<int32_t, size_t>& load);
     // Shard 0's metadata journal (8.5, one node): `<state>/meta/journal`, a record a topic changed or gone, replayed
     // at start, synced on the ring; meta/topics is then written without a sync, for the siblings to read.
     bool open_meta(std::string& why);
@@ -577,6 +580,13 @@ private:
     void recover_producer(partition& p, const seglog::batch_view& b);
 
     // Brokers as the metadata names them.
+    // A partition's leader as topic_meta::owners holds it: a broker id, 1000 × node + shard (one node: the shard).
+    uint32_t shard_of_owner(int32_t o) const { return shard_of_broker(o) % m_shards; }
+    bool led_on_this_node(int32_t o) const { return node_of_broker(o) == m_node_number; }
+    int32_t leader_broker(int32_t o) const
+    {
+        return broker_of(node_of_broker(o), m_one_broker ? 0 : shard_of_owner(o));
+    }
     int32_t broker_id(uint32_t shard) const
     {
         return broker_of(m_node_number, m_one_broker ? 0 : shard);

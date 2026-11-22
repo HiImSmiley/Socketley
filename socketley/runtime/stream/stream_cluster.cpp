@@ -1,0 +1,571 @@
+#include "stream_cluster.h"
+
+#include <cerrno>
+#include <cstring>
+
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "stream_instance.h"
+#include "stream_run.h"
+#include "../../shared/cluster/raft_codec.h"
+#include "../../shared/crypto/mac.h"
+#include "../../shared/ipc/ipc_framing.h"
+#include "../../shared/loop/event_loop.h"
+#include "../../shared/net/endpoint.h"
+#include "../../shared/net/peer_address.h"
+#include "../../shared/net/socket_tuning.h"
+#include "../../shared/util/byte_codec.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/random_id.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::stream
+{
+
+namespace
+{
+constexpr size_t outbound_cap = 16u << 20;
+constexpr int64_t tick_ms = 100;
+}
+
+stream_cluster::stream_cluster(stream_run& run, event_loop& loop, const nodes_config& nodes)
+    : m_run(run), m_loop(loop), m_nodes(nodes)
+{
+    m_self = m_nodes.self_node();
+}
+
+stream_cluster::~stream_cluster()
+{
+    if (m_listen_fd >= 0)
+        ::close(m_listen_fd);
+}
+
+bool stream_cluster::start(const std::string& dir, std::string& why)
+{
+    const std::string me = "stream " + std::string(m_run.m_owner.get_name()) + ": ";
+    // TLS between the nodes where the file gives this node a CA, presenting this runtime's own certificate.
+    if (!m_self->ca.empty())
+    {
+        const std::string cert(m_run.m_owner.get_cert_path()), key(m_run.m_owner.get_key_path());
+        if (cert.empty() || key.empty())
+            return why = "the nodes file gives " + m_self->name + " a ca=, which needs --cert and --key to present", false;
+        if (!m_server_tls.init_server(cert, key, m_self->ca) || !m_client_tls.init_client(m_self->ca, cert, key))
+            return why = "the node link's TLS could not be set up from --cert, --key and " + m_self->ca, false;
+        m_tls = true;
+    }
+    for (const auto& n : m_nodes.nodes)
+    {
+        if (n.number == m_self->number)
+            continue;
+        auto eps = resolve_all(n.node_host, std::to_string(n.node_port).c_str(), AF_UNSPEC);
+        if (eps.empty())
+            return why = "the node " + n.name + "'s address " + n.node_host + " does not resolve", false;
+        // A node link without TLS carries the cluster's metadata and records in the clear: only to an address that
+        // is not public.
+        if (!m_tls && socketley::is_public_address(reinterpret_cast<const sockaddr*>(&eps.front().addr)))
+            return why = "the node " + n.name + " is at a public address (" + n.node_host +
+                         ") and the nodes file gives no ca=, so its link would be cleartext over the Internet", false;
+        m_addr[n.number] = eps.front().addr;
+        m_addr_len[n.number] = eps.front().len;
+    }
+    // The node port, on every address of this machine.
+    auto self_eps = resolve_all(m_self->node_host, std::to_string(m_self->node_port).c_str(), AF_UNSPEC);
+    const int family = !self_eps.empty() ? self_eps.front().addr.ss_family : AF_INET;
+    m_listen_fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_storage any{};
+    socklen_t any_len = 0;
+    if (family == AF_INET6)
+    {
+        auto* a = reinterpret_cast<sockaddr_in6*>(&any);
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = in6addr_any;
+        a->sin6_port = htons(m_self->node_port);
+        any_len = sizeof(sockaddr_in6);
+    }
+    else
+    {
+        auto* a = reinterpret_cast<sockaddr_in*>(&any);
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = htonl(INADDR_ANY);
+        a->sin_port = htons(m_self->node_port);
+        any_len = sizeof(sockaddr_in);
+    }
+    int on = 1;
+    if (m_listen_fd < 0 || ::setsockopt(m_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0 ||
+        ::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&any), any_len) != 0 || ::listen(m_listen_fd, 64) != 0)
+        return why = "the node port " + std::to_string(m_self->node_port) + " cannot be listened on: " + std::strerror(errno),
+               false;
+    m_owner_token = m_loop.register_owner(this);
+    arm_accept();
+
+    // The controller: every node's shard 0, the voters the file names, the rest learners; founded alike by each
+    // node from the file, so no node joins through another.
+    raft::persisted fresh;
+    for (const auto& n : m_nodes.nodes)
+        (m_nodes.is_voter(n.name) ? fresh.snap.voters : fresh.snap.learners).push_back(raft_id(n.number));
+    fresh.snap.data = encode_snapshot({});
+    raft::options o;
+    o.id = raft_id(m_self->number);
+    o.election_ticks = 10;
+    o.heartbeat_ticks = 1;
+    o.seed = socketley::random_u64();
+    raft::raft_group::hooks h;
+    h.send = [this](const raft::message& m) { on_raft_send(m); };
+    h.apply = [this](const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed) {
+        applied(restore, committed);
+    };
+    h.snapshot_of = [this] { return encode_snapshot(records_now ? records_now() : std::vector<std::string>{}); };
+    h.on_soft = [this, me](const raft::soft_state& s) {
+        const bool leader = s.role == raft::role::leader;
+        LOG_INFO((me + "controller term " + std::to_string(s.term) + ": " +
+                  (leader ? std::string("this node leads it")
+                          : s.leader ? "node " + std::to_string(s.leader - 1) + " leads it" : std::string("no leader known")))
+                     .c_str());
+        if (leader != m_was_leader)
+        {
+            m_was_leader = leader;
+            if (!leader)
+            {
+                // What this node proposed as leader may never commit: said so, the clients asking again.
+                auto waiting = std::move(m_waiting);
+                m_waiting.clear();
+                for (auto& [i, fn] : waiting)
+                    fn(false);
+            }
+            if (on_leadership)
+                on_leadership(leader);
+        }
+    };
+    h.on_fatal = [me](const std::string& why) {
+        LOG_ERROR((me + "the controller's log could not be written (" + why + "); this node takes no metadata changes").c_str());
+    };
+    std::string data;
+    if (!m_group.open(m_loop, dir, o, &fresh, std::move(h), data, why))
+        return false;
+    if (const auto records = decode_snapshot(data); !records.empty() && on_snapshot)
+        on_snapshot(records);
+    for (const auto& n : m_nodes.nodes)
+        if (n.number != m_self->number)
+            dial(n);
+    return true;
+}
+
+void stream_cluster::stop()
+{
+    m_stopped = true;
+    m_group.stop();
+    auto waiting = std::move(m_waiting);
+    m_waiting.clear();
+    for (auto& [i, fn] : waiting)
+        fn(false);
+    for (auto& [n, l] : m_out)
+        if (l && l->state != link::phase::dead)
+            l->fail("stopping");
+    for (auto& l : m_in)
+        if (l && l->state != link::phase::dead)
+            l->fail("stopping");
+    if (m_listen_fd >= 0)
+    {
+        ::shutdown(m_listen_fd, SHUT_RDWR);
+        m_loop.close_fd(m_listen_fd);
+        m_listen_fd = -1;
+    }
+}
+
+bool stream_cluster::drained() const
+{
+    return m_loop.owner_drained(this);
+}
+
+void stream_cluster::arm_accept()
+{
+    if (m_accept_armed || m_stopped || m_listen_fd < 0)
+        return;
+    m_accept_len = sizeof m_accept_addr;
+    m_accept_req = io_request{this, nullptr, m_listen_fd, 0, op_accept};
+    m_accept_armed = m_loop.submit_accept(m_listen_fd, reinterpret_cast<sockaddr_in*>(&m_accept_addr), &m_accept_len,
+                                          &m_accept_req);
+}
+
+void stream_cluster::on_cqe(struct io_uring_cqe* cqe)
+{
+    auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+    if (req != &m_accept_req)
+        return;
+    m_accept_armed = false;
+    if (m_stopped)
+        return;
+    if (cqe->res >= 0)
+    {
+        if (m_in.size() >= 4 * m_nodes.nodes.size() + 8)
+            ::close(cqe->res);
+        else
+        {
+            auto l = std::make_unique<link>();
+            l->owner = this;
+            l->outbound = false;
+            l->fd = cqe->res;
+            l->sa = m_accept_addr;
+            l->salen = m_accept_len;
+            l->max_first_frame = 256;
+            int on = 1;
+            if (::setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
+            socketley::socket_tuning::keepalive_dead_peer(l->fd);
+            l->token = m_loop.register_owner(l.get());
+            link* raw = l.get();
+            m_in.push_back(std::move(l));
+            raw->begin();
+        }
+    }
+    arm_accept();
+}
+
+void stream_cluster::dial(const cluster_node& n)
+{
+    auto it = m_out.find(n.number);
+    if (it != m_out.end() && it->second && it->second->state != link::phase::dead)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (auto a = m_dial_after.find(n.number); a != m_dial_after.end() && now < a->second)
+        return;
+    m_dial_after[n.number] = now + std::chrono::milliseconds(500);
+    auto l = std::make_unique<link>();
+    l->owner = this;
+    l->outbound = true;
+    l->peer = raft_id(n.number);
+    l->name = n.name;
+    l->addr = n.node_host;
+    l->sa = m_addr[n.number];
+    l->salen = m_addr_len[n.number];
+    l->fd = ::socket(l->sa.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (l->fd < 0)
+        return;
+    int on = 1;
+    if (::setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
+    socketley::socket_tuning::keepalive_dead_peer(l->fd);
+    l->token = m_loop.register_owner(l.get());
+    l->queue = ipc_frame::encode("H" + greeting(n.name));
+    l->conn_req = io_request{l.get(), nullptr, l->fd, 0, op_connect};
+    link* raw = l.get();
+    if (!m_loop.submit_connect(l->fd, reinterpret_cast<sockaddr*>(&l->sa), l->salen, &l->conn_req))
+    {
+        m_loop.deregister_owner(raw);
+        ::close(l->fd);
+        return;
+    }
+    if (it != m_out.end() && it->second)
+        m_retired.push_back(std::move(it->second));
+    m_out[n.number] = std::move(l);
+}
+
+stream_cluster::link* stream_cluster::to_node(uint32_t number)
+{
+    auto it = m_out.find(number);
+    if (it == m_out.end() || !it->second || it->second->state == link::phase::dead)
+    {
+        if (const cluster_node* n = [&]() -> const cluster_node* {
+                for (const auto& x : m_nodes.nodes)
+                    if (x.number == number)
+                        return &x;
+                return nullptr;
+            }())
+            dial(*n);
+        it = m_out.find(number);
+        if (it == m_out.end() || !it->second)
+            return nullptr;
+    }
+    return it->second.get();
+}
+
+void stream_cluster::send(link& l, char tag, std::string_view body)
+{
+    if (l.queue.size() + body.size() > outbound_cap)
+        return;
+    std::string payload(1, tag);
+    payload.append(body);
+    l.queue += ipc_frame::encode(payload);
+    l.flush();
+}
+
+std::string stream_cluster::greeting(const std::string& to) const
+{
+    std::string nonce(16, '\0');
+    socketley::random_bytes(nonce.data(), nonce.size());
+    const std::string mac =
+        socketley::crypto::hmac_sha256(m_nodes.secret, "socketley-stream-node|" + m_self->name + "|" + to + "|" + nonce);
+    return m_self->name + std::string(1, '\0') + nonce + mac;
+}
+
+bool stream_cluster::check_greeting(link& l, std::string_view body)
+{
+    const size_t z = body.find('\0');
+    if (z == std::string_view::npos || body.size() != z + 1 + 16 + 32)
+        return false;
+    const std::string name(body.substr(0, z));
+    const cluster_node* n = m_nodes.find(name);
+    if (!n || n->number == m_self->number)
+        return false;
+    const std::string_view nonce = body.substr(z + 1, 16), mac = body.substr(z + 17, 32);
+    const std::string want =
+        socketley::crypto::hmac_sha256(m_nodes.secret, "socketley-stream-node|" + name + "|" + m_self->name + "|" + std::string(nonce));
+    if (!socketley::crypto::secure_equal(want, mac))
+    {
+        LOG_WARN(("stream " + std::string(m_run.m_owner.get_name()) + ": a link said it is node " + name +
+                  " and its greeting does not hold the cluster's key; refused").c_str());
+        return false;
+    }
+    l.peer = raft_id(n->number);
+    l.name = name;
+    l.hello_seen = true;
+    return true;
+}
+
+bool stream_cluster::on_link_frame(link& l, std::string_view payload)
+{
+    if (payload.empty())
+        return false;
+    const char tag = payload.front();
+    const std::string_view body = payload.substr(1);
+    if (!l.hello_seen)
+        return tag == 'H' && check_greeting(l, body);
+    switch (tag)
+    {
+        case 'R':
+        {
+            raft::wire::frame f;
+            if (!raft::wire::decode(body, f) || f.kind != raft::wire::kind::message || f.msg.from != l.peer)
+                return false;
+            m_group.step(f.msg);
+            return true;
+        }
+        case 'P':
+        {
+            socketley::bytes::reader r(body);
+            uint64_t cookie = 0;
+            std::string record;
+            if (!r.u64(cookie) || !r.bytes(record, 16u << 20))
+                return false;
+            const uint32_t from = static_cast<uint32_t>(l.peer - 1);
+            propose(std::move(record), [this, from, cookie](bool ok) {
+                if (link* back = to_node(from))
+                {
+                    socketley::bytes::writer w;
+                    w.u64(cookie);
+                    w.flag(ok);
+                    send(*back, 'p', w.take());
+                }
+            });
+            return true;
+        }
+        case 'p':
+        {
+            socketley::bytes::reader r(body);
+            uint64_t cookie = 0;
+            bool ok = false;
+            if (!r.u64(cookie) || !r.flag(ok))
+                return false;
+            if (auto it = m_forwarded.find(cookie); it != m_forwarded.end())
+            {
+                auto fn = std::move(it->second);
+                m_forwarded.erase(it);
+                fn(ok);
+            }
+            return true;
+        }
+        case 'K':
+        {
+            socketley::bytes::reader r(body);
+            uint64_t cookie = 0;
+            std::string principal, frame;
+            bool admin = false;
+            if (!r.u64(cookie) || !r.bytes(principal, 1024) || !r.flag(admin) || !r.bytes(frame, 256u << 20))
+                return false;
+            const uint32_t from = static_cast<uint32_t>(l.peer - 1);
+            m_run.serve_for_node(std::move(principal), admin, std::move(frame),
+                                 [this, from, cookie](bool ok, std::string_view answer) {
+                                     if (link* back = to_node(from))
+                                     {
+                                         socketley::bytes::writer w;
+                                         w.u64(cookie);
+                                         w.bytes(ok ? answer : std::string_view());
+                                         send(*back, 'k', w.take());
+                                     }
+                                 });
+            return true;
+        }
+        case 'k':
+        {
+            socketley::bytes::reader r(body);
+            uint64_t cookie = 0;
+            std::string answer;
+            if (!r.u64(cookie) || !r.bytes(answer, 256u << 20))
+                return false;
+            if (auto it = m_asked.find(cookie); it != m_asked.end())
+            {
+                auto fn = std::move(it->second);
+                m_asked.erase(it);
+                fn(!answer.empty(), answer);
+            }
+            return true;
+        }
+        default:
+            return m_run.on_node_frame(static_cast<uint32_t>(l.peer - 1), tag, body);
+    }
+}
+
+void stream_cluster::on_link_dead(link* l)
+{
+    for (auto it = m_in.begin(); it != m_in.end(); ++it)
+        if (it->get() == l)
+        {
+            m_retired.push_back(std::move(*it));
+            m_in.erase(it);
+            return;
+        }
+}
+
+void stream_cluster::on_raft_send(const raft::message& m)
+{
+    if (link* l = to_node(static_cast<uint32_t>(m.to - 1)))
+        send(*l, 'R', raft::wire::encode(m));
+}
+
+void stream_cluster::applied(const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed)
+{
+    if (restore && on_snapshot)
+        on_snapshot(decode_snapshot(restore->data));
+    for (const auto& e : committed)
+    {
+        if (e.type == raft::entry_type::normal && !e.data.empty() && on_record)
+            on_record(e.data);
+        if (auto it = m_waiting.find(e.index); it != m_waiting.end())
+        {
+            auto fn = std::move(it->second);
+            m_waiting.erase(it);
+            fn(true);
+        }
+    }
+}
+
+void stream_cluster::tick(int64_t now_ms)
+{
+    if (m_stopped)
+        return;
+    // Links freed once the ring owes them nothing.
+    std::erase_if(m_retired, [&](const std::unique_ptr<link>& l) {
+        if (!m_loop.owner_drained(l.get()))
+            return false;
+        m_loop.deregister_owner(l.get());
+        if (l->fd >= 0)
+            ::close(l->fd);
+        return true;
+    });
+    for (auto& [n, l] : m_out)
+        if (l && l->state == link::phase::dead)
+            m_retired.push_back(std::move(l));
+    while (now_ms - m_last_tick_ms >= tick_ms)
+    {
+        m_last_tick_ms = m_last_tick_ms ? m_last_tick_ms + tick_ms : now_ms;
+        m_group.tick();
+    }
+    for (const auto& n : m_nodes.nodes)
+        if (n.number != m_self->number)
+            dial(n);
+}
+
+void stream_cluster::propose(std::string record, std::function<void(bool)> done)
+{
+    if (m_stopped || !m_group.is_open())
+        return done(false);
+    if (is_leader())
+    {
+        const raft::proposal p = m_group.propose(std::move(record));
+        if (p.status != raft::propose_status::ok)
+            return done(false);
+        m_waiting[p.index] = std::move(done);
+        return;
+    }
+    const raft::node_id leader = m_group.core().leader();
+    link* l = leader != raft::no_node ? to_node(static_cast<uint32_t>(leader - 1)) : nullptr;
+    if (!l)
+        return done(false);
+    const uint64_t cookie = m_next_cookie++;
+    m_forwarded[cookie] = std::move(done);
+    socketley::bytes::writer w;
+    w.u64(cookie);
+    w.bytes(record);
+    send(*l, 'P', w.take());
+}
+
+bool stream_cluster::is_leader() const
+{
+    return m_group.is_open() && m_group.core().current_role() == raft::role::leader;
+}
+
+int32_t stream_cluster::controller_broker() const
+{
+    if (!m_group.is_open())
+        return -1;
+    const raft::node_id leader = m_group.core().leader();
+    return leader == raft::no_node ? -1 : broker_of(static_cast<uint32_t>(leader - 1), 0);
+}
+
+void stream_cluster::ask_controller(const kconn& from, std::string frame, std::function<void(bool, std::string_view)> done)
+{
+    const raft::node_id leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
+    link* l = leader != raft::no_node ? to_node(static_cast<uint32_t>(leader - 1)) : nullptr;
+    if (!l)
+        return done(false, {});
+    const uint64_t cookie = m_next_cookie++;
+    m_asked[cookie] = std::move(done);
+    socketley::bytes::writer w;
+    w.u64(cookie);
+    w.bytes(from.principal);
+    w.flag(from.admin || from.idp_admin);
+    w.bytes(frame);
+    send(*l, 'K', w.take());
+}
+
+uint64_t stream_cluster::links_up() const
+{
+    uint64_t n = 0;
+    for (const auto& [k, l] : m_out)
+        if (l && l->state == link::phase::ready)
+            ++n;
+    return n;
+}
+
+uint64_t stream_cluster::raft_term() const
+{
+    return m_group.is_open() ? m_group.core().term() : 0;
+}
+
+std::string stream_cluster::encode_snapshot(const std::vector<std::string>& records)
+{
+    socketley::bytes::writer w;
+    w.u32(static_cast<uint32_t>(records.size()));
+    for (const auto& r : records)
+        w.bytes(r);
+    return w.take();
+}
+
+std::vector<std::string> stream_cluster::decode_snapshot(std::string_view data)
+{
+    std::vector<std::string> out;
+    socketley::bytes::reader r(data);
+    uint32_t n = 0;
+    if (!r.u32(n))
+        return out;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        std::string rec;
+        if (!r.bytes(rec, 16u << 20))
+            break;
+        out.push_back(std::move(rec));
+    }
+    return out;
+}
+
+}   // namespace socketley::stream

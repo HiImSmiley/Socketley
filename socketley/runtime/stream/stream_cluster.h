@@ -1,0 +1,134 @@
+#pragma once
+// A stream's node in a cluster (--nodes, P2): shard 0's links to the other nodes on their node ports, and the
+// controller, a Raft group of the nodes' shards 0 (the voters the file names, the others learners) whose log holds the
+// cluster's metadata records — topics with their replicas, partition leaders, epochs and in-sync sets — so every node
+// applies the same metadata in the same order (8.5).
+//
+// The node link: TLS when the nodes file gives the node a ca= (this node's --cert and --key presented), otherwise
+// cleartext, which only an address that is not public may use (loopback, a private network, a mesh address). Every link
+// opens with a greeting signed with the file's key: HMAC-SHA256 over the speaking and the spoken-to node's names and a
+// fresh nonce, so a node that does not hold the key is nobody, and the key never crosses.
+//
+// Frames, each a tag and its body inside the daemon's IPC framing:
+//   'H' name '\0' nonce(16) mac(32)    the greeting, first on every link
+//   'R' <raft wire message>            Raft between the controller's members
+//   'P' u64 cookie, record             a record for the controller, sent to its leader by a node that is not
+//   'p' u64 cookie, u8 ok              its answer, once the record is committed (or it is refused)
+//   'K' u64 cookie, principal, flags, frame   a client's Kafka request only the controller's node answers
+//   'k' u64 cookie, answer bytes
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <netinet/in.h>
+
+#include "stream_nodes.h"
+#include "../../shared/cluster/peer_link.h"
+#include "../../shared/cluster/raft_group.h"
+#include "../../shared/crypto/tls_context.h"
+#include "../../shared/loop/event_loop_definitions.h"
+
+class event_loop;
+
+namespace socketley::stream
+{
+
+class stream_run;
+struct kconn;
+
+class stream_cluster : public socketley::cluster::link_owner, public io_handler
+{
+public:
+    stream_cluster(stream_run& run, event_loop& loop, const nodes_config& nodes);
+    ~stream_cluster() override;
+
+    // The node port bound, the links dialled, the controller's group opened from `dir`; false with `why`.
+    bool start(const std::string& dir, std::string& why);
+    void stop();
+    bool drained() const;
+    // Each of the run's ticks: Raft's clock, links not up dialled again.
+    void tick(int64_t now_ms);
+
+    // A metadata record proposed: at the controller's leader into its log, elsewhere passed to the leader; `done`
+    // once it is committed and applied here, or false when it could not be.
+    void propose(std::string record, std::function<void(bool)> done);
+    // Whether this node's shard 0 leads the controller, and the broker id of the one that does (-1 for none known).
+    bool is_leader() const;
+    int32_t controller_broker() const;
+    // A client's Kafka request handed to the controller's node, its answer's bytes to `done` (empty on failure).
+    void ask_controller(const kconn& from, std::string frame, std::function<void(bool, std::string_view)> done);
+
+    // Told every committed record, in order, on every node, the leader's own included.
+    std::function<void(std::string_view record)> on_record;
+    // Asked for every record that makes the metadata whole, for a snapshot.
+    std::function<std::vector<std::string>()> records_now;
+    // Told a snapshot's records, which replace what the metadata held.
+    std::function<void(const std::vector<std::string>&)> on_snapshot;
+    // Told when this node becomes or stops being the controller's leader.
+    std::function<void(bool leader)> on_leadership;
+
+    // link_owner
+    event_loop& link_loop() override { return m_loop; }
+    bool link_tls() const override { return m_tls; }
+    tls_context* link_server_tls() override { return &m_server_tls; }
+    tls_context* link_client_tls() override { return &m_client_tls; }
+    bool on_link_frame(socketley::cluster::peer_link& l, std::string_view payload) override;
+    void on_link_dead(socketley::cluster::peer_link* l) override;
+    void on_cqe(struct io_uring_cqe* cqe) override;
+
+    uint64_t links_up() const;
+    uint64_t raft_term() const;
+
+private:
+    using link = socketley::cluster::peer_link;
+    static raft::node_id raft_id(uint32_t number) { return static_cast<raft::node_id>(number) + 1; }
+
+    void dial(const cluster_node& n);
+    void arm_accept();
+    void send(link& l, char tag, std::string_view body);
+    link* to_node(uint32_t number);
+    std::string greeting(const std::string& to) const;
+    bool check_greeting(link& l, std::string_view body);
+    void on_raft_send(const raft::message& m);
+    void applied(const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed);
+    static std::string encode_snapshot(const std::vector<std::string>& records);
+    static std::vector<std::string> decode_snapshot(std::string_view data);
+
+    stream_run& m_run;
+    event_loop& m_loop;
+    nodes_config m_nodes;
+    const cluster_node* m_self{nullptr};
+    bool m_tls{false};
+    tls_context m_server_tls, m_client_tls;
+    int m_listen_fd{-1};
+    io_request m_accept_req{};
+    sockaddr_storage m_accept_addr{};
+    socklen_t m_accept_len{0};
+    bool m_accept_armed{false};
+    bool m_stopped{false};
+    uint32_t m_owner_token{0};
+    // Each other node's address, resolved at start; its outbound link, and the inbound ones, by who they are.
+    std::map<uint32_t, sockaddr_storage> m_addr;
+    std::map<uint32_t, socklen_t> m_addr_len;
+    std::map<uint32_t, std::unique_ptr<link>> m_out;
+    std::vector<std::unique_ptr<link>> m_in;
+    std::vector<std::unique_ptr<link>> m_retired;
+    std::map<uint32_t, std::chrono::steady_clock::time_point> m_dial_after;
+
+    raft::raft_group m_group;
+    bool m_was_leader{false};
+    int64_t m_last_tick_ms{0};
+    // Proposals waiting for their index to be applied, and those of other nodes' to answer when they are.
+    std::map<raft::index_t, std::function<void(bool)>> m_waiting;
+    uint64_t m_next_cookie{1};
+    std::map<uint64_t, std::function<void(bool)>> m_forwarded;
+    std::map<uint64_t, std::function<void(bool, std::string_view)>> m_asked;
+};
+
+}   // namespace socketley::stream
