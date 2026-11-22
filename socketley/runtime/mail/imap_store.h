@@ -122,7 +122,11 @@ public:
     void freshen(const std::string& user, std::function<void()> done);
     // The user's search index, and the directory it is kept in.
     mail_search& search() { return *m_search; }
-    std::string search_dir(const std::string& user) const { return path_of(user) + ".search"; }
+    // A user's search index; the number says how its runs are folded, so an index of another is made again.
+    static constexpr std::string_view search_suffix = ".search2";
+    std::string search_dir(const std::string& user) const { return path_of(user) + std::string(search_suffix); }
+    // Where an index folded only as ASCII stood, which the writing shard takes away.
+    std::string old_search_dir(const std::string& user) const { return path_of(user) + ".search"; }
     // The users whose folders this shard holds.
     std::vector<std::string> held_users() const;
     bool holds_user(const std::string& user) const;

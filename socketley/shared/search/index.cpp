@@ -122,10 +122,7 @@ bitmap view::with_grams(std::string_view needle) const
 
 bitmap view::with_runs(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const
 {
-    std::string low(needle);
-    for (char& c : low)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c + 32);
+    const std::string low = text::casefold(needle);
     std::vector<uint16_t> fids;
     for (const auto& f : names)
         if (const int id = fields->find(f); id >= 0)
@@ -204,6 +201,8 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
         bool before, after;
     };
     std::vector<part> parts;
+    const std::string folded = text::casefold(needle);
+    needle = folded;
     for (size_t i = 0; i < needle.size();)
     {
         if (!run_byte(static_cast<unsigned char>(needle[i])))
@@ -213,7 +212,7 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
         }
         part p{{}, i > 0, false};
         for (; i < needle.size() && run_byte(static_cast<unsigned char>(needle[i])); ++i)
-            p.text += needle[i] >= 'A' && needle[i] <= 'Z' ? static_cast<char>(needle[i] + 32) : needle[i];
+            p.text += needle[i];
         p.after = i < needle.size();
         parts.push_back(std::move(p));
     }

@@ -131,7 +131,7 @@ struct segment
     std::vector<uint32_t> gram_keys, gram_off, gram_docs;
     // The documents of trigram `g`, as a range of gram_docs; empty where none holds it.
     std::pair<const ordinal*, const ordinal*> gram_range(uint32_t g) const;
-    // Run postings of the fields given runs, where has_runs: every run those fields hold, ASCII letters folded, after its
+    // Run postings of the fields given runs, where has_runs: every run those fields hold, folded as text::casefold folds, after its
     // field id in two bytes (big-endian), ascending, with its documents (run_off, one more at the end, into run_docs);
     // and per trigram of the runs (without the field id) the runs holding it, ascending.  A string of run bytes stands
     // in a field exactly where it stands in one of the field's runs, so these answer a substring search without a look

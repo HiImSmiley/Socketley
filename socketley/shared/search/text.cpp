@@ -263,6 +263,46 @@ std::string lower(std::string_view s)
     return encode_all(cps);
 }
 
+std::string casefold(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size() && static_cast<unsigned char>(s[i]) < 0x80)
+        ++i;
+    if (i == s.size())
+    {
+        for (const char c : s)
+            out += c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+        return out;
+    }
+    // A stretch of well-formed UTF-8 folded as one, so marks keep their canonical order; a stray byte copied.
+    const auto fold_stretch = [&out](std::string_view stretch) {
+        const std::string d = nfkd(stretch);
+        for (size_t k = 0; k < d.size();)
+        {
+            const uint32_t cp = unicode::decode(d, k);
+            if (cp == 0xdf || cp == 0x1e9e)
+                out += "ss";
+            else
+                unicode::append(out, unicode::fold(cp));
+        }
+    };
+    size_t from = 0;
+    for (size_t at = 0; at < s.size();)
+    {
+        const size_t here = at;
+        if (unicode::decode(s, at) == unicode::invalid)
+        {
+            fold_stretch(s.substr(from, here - from));
+            out += s[here];
+            from = at;
+        }
+    }
+    fold_stretch(s.substr(from));
+    return out;
+}
+
 size_t chars(std::string_view s)
 {
     size_t n = 0;

@@ -17,7 +17,8 @@
 namespace socketley::mail
 {
 
-// Whether `hay` holds `needle`, letters of either case alike.
+// Whether `hay` holds `needle`, both folded as a search folds them (text::casefold): letters of either case alike,
+// Unicode's as well as ASCII's.
 bool contains_ci(std::string_view hay, std::string_view needle);
 // Whether a header of `head` named `name`, any header where `name` is empty, holds `needle` as written or decoded; every
 // header of the name, not only the first (RFC 3501 6.4.4).
@@ -29,6 +30,8 @@ bool text_has(std::string_view msg, std::string_view head, const mime::part* roo
 
 // A message's trigram filter, of every string the functions above can find in it.
 std::string text_filter(std::string_view msg, std::string_view head, const mime::part* root);
+// Whether `filter` was made as this build makes them; one of an older build is made again when its message is read.
+bool filter_current(std::string_view filter);
 // Whether a message whose filter is `filter` may hold `needle`: false only where it cannot.
 bool may_hold(std::string_view filter, std::string_view needle);
 // A needle's trigrams hashed once, for the filters of the many messages a search tries it on.

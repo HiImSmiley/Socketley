@@ -1585,7 +1585,7 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
             if (j->filtering)
             {
                 const std::string_view f = m_store.text_filter_of(m_user, imap_store::email_hash(c.m.key));
-                j->unfiltered = f.empty();
+                j->unfiltered = !filter_current(f);
                 if (!j->unfiltered && !may_meet(j->sieve, f))
                     continue;
             }

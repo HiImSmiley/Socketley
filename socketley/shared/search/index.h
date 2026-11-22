@@ -91,8 +91,8 @@ struct view
     // The documents whose gram fields hold every trigram of `needle`, ASCII letters of either case alike: those that may
     // hold it as a substring.  Every document where it has fewer than three bytes.
     bitmap with_grams(std::string_view needle) const;
-    // The documents where one of the fields `names` holds `needle`, ASCII letters of either case alike: exactly those, where the
-    // needle is one or more run bytes (run_byte()) and every segment has run postings.  The documents of a segment
+    // The documents where one of the fields `names` holds `needle`, both folded as text::casefold folds: exactly those,
+    // where the folded needle is one or more run bytes (run_byte()) and every segment has run postings.  The documents of a segment
     // without them are added to `unsure` and not to the answer.
     bitmap with_runs(std::string_view needle, const std::vector<std::string>& names, bitmap& unsure) const;
     // The documents where the fields `names` may hold `needle`, whatever bytes it has: for each stretch of run bytes in

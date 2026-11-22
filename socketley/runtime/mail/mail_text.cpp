@@ -112,13 +112,26 @@ void bits_of(uint64_t h, unsigned log, F&& each)
         each((h1 + i * h2) & mask);
 }
 
-constexpr char filter_format = 1;
+// 2: the trigrams of the text folded as text::casefold folds it; a filter of 1 rules nothing out and is made again.
+constexpr char filter_format = 2;
 // Past this many bytes a message's filter says it may hold anything, which a search then reads.
 constexpr size_t filter_most_bytes = 1u << 20;
 
 }   // namespace
 
-bool contains_ci(std::string_view hay, std::string_view needle)
+namespace
+{
+
+bool all_ascii(std::string_view s)
+{
+    for (const char c : s)
+        if (static_cast<unsigned char>(c) >= 0x80)
+            return false;
+    return true;
+}
+
+// `needle` in `hay` with ASCII letters of either case alike, the two compared byte for byte otherwise.
+bool contains_ascii_ci(std::string_view hay, std::string_view needle)
 {
     // Knuth-Morris-Pratt, so a long needle of a repeated letter costs the haystack's length and not its product.
     const size_t m = needle.size();
@@ -162,6 +175,17 @@ bool contains_ci(std::string_view hay, std::string_view needle)
             return true;
     }
     return false;
+}
+
+}   // namespace
+
+bool contains_ci(std::string_view hay, std::string_view needle)
+{
+    if (all_ascii(needle) && all_ascii(hay))
+        return contains_ascii_ci(hay, needle);
+    // Either has a letter past ASCII: both folded, then compared as bytes.
+    const std::string h = socketley::search::text::casefold(hay), n = socketley::search::text::casefold(needle);
+    return std::string_view(h).find(n) != std::string_view::npos;
 }
 
 namespace
@@ -349,11 +373,21 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
     };
     if (root)
         walk(walk, *root, 0);
+    // Each piece as a search folds it, a piece of ASCII alone as it is (its letters lowered by the trigram).
     std::vector<std::string_view> pieces;
+    std::vector<std::string> folded;
+    const auto add = [&](std::string_view p) {
+        if (all_ascii(p))
+            pieces.push_back(p);
+        else
+            folded.push_back(socketley::search::text::casefold(p));
+    };
     for (const auto& [b, e] : written_ranges(msg, root))
-        pieces.push_back(msg.substr(b, e - b));
+        add(msg.substr(b, e - b));
     for (const auto& r : read_as)
-        pieces.push_back(r);
+        add(r);
+    for (const auto& f : folded)
+        pieces.push_back(f);
     size_t bytes = 0;
     for (const auto p : pieces)
         bytes += p.size();
@@ -386,13 +420,20 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
     return out;
 }
 
+bool filter_current(std::string_view filter)
+{
+    return !filter.empty() && filter[0] == filter_format;
+}
+
 bool may_hold(std::string_view filter, std::string_view needle)
 {
     return may_hold(filter, trigrams_of(needle));
 }
 
-std::vector<uint64_t> trigrams_of(std::string_view needle)
+std::vector<uint64_t> trigrams_of(std::string_view raw)
 {
+    const std::string folded = all_ascii(raw) ? std::string(raw) : socketley::search::text::casefold(raw);
+    const std::string_view needle = folded;
     std::vector<uint64_t> out;
     for (size_t i = 0; i + 3 <= needle.size(); ++i)
         out.push_back(mixed(trigram(static_cast<unsigned char>(needle[i]), static_cast<unsigned char>(needle[i + 1]),

@@ -1,6 +1,7 @@
 #include "mail_search.h"
 
 #include <dirent.h>
+#include <filesystem>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -129,7 +130,13 @@ void mail_search::open(const std::string& name, user& u)
     auto r = std::make_shared<result>();
     m_run.pool().submit(
         m_run.cpu_lane(),
-        [r, dir = dir_of(name), writer] {
+        [r, dir = dir_of(name), old = m_store.old_search_dir(name), writer] {
+            // An index of the build before folded its runs as ASCII alone; this one makes the user's again.
+            if (writer)
+            {
+                std::error_code ec;
+                std::filesystem::remove_all(old, ec);
+            }
             search::index::options o;
             o.dir = dir;
             o.reader = !writer;
@@ -244,7 +251,7 @@ void mail_search::tick(int64_t now_ms)
                     }
                     else if (n[i] != '%')
                         name += n[i];
-                if (writes(name) && m_store.search_dir(name) == dir + n + ".search")
+                if (writes(name) && m_store.search_dir(name) == dir + n + std::string(imap_store::search_suffix))
                     m_backlog.push_back(std::move(name));
             }
             ::closedir(d);

@@ -2795,7 +2795,8 @@ const std::vector<std::string>& key_fields(const crit& c, bool& own)
 // byte, or it names a header whose values are not kept apart.
 const std::vector<std::string>* run_fields(const crit& c)
 {
-    const std::string_view needle = needle_of(c);
+    // Judged as folded: a fullwidth sign folds to an ASCII separator.
+    const std::string needle = search::text::casefold(needle_of(c));
     if (needle.empty() ||
         !std::all_of(needle.begin(), needle.end(), [](char x) { return search::run_byte(static_cast<unsigned char>(x)); }))
         return nullptr;
@@ -3369,7 +3370,7 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
             {
                 j->id = imap_store::email_hash(m->key);
                 const std::string_view f = m_store.text_filter_of(m_owner, j->id);
-                j->unfiltered = f.empty();
+                j->unfiltered = !filter_current(f);
                 if (!j->unfiltered && !may_meet(j->sieve, *m, idx, f))
                 {
                     ++j->at;
@@ -3627,7 +3628,7 @@ void imap_session::cmd_order(const std::string& tag, const std::vector<token>& a
             {
                 j->id = imap_store::email_hash(m->key);
                 const std::string_view f = m_store.text_filter_of(m_owner, j->id);
-                j->unfiltered = f.empty();
+                j->unfiltered = !filter_current(f);
                 if (!j->unfiltered && !may_meet(j->sieve, *m, idx, f))
                 {
                     ++j->at;

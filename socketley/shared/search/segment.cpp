@@ -633,9 +633,11 @@ private:
     // Each word and field this document has a position of, where positions are off.
     std::unordered_set<uint64_t> m_once;
 
-    // Each run of `s`, ASCII letters folded, numbered in the batch after field `id`.
-    void runs_of(uint16_t id, std::string_view s)
+    // Each run of `raw` folded as a substring search folds (text::casefold), numbered in the batch after field `id`.
+    void runs_of(uint16_t id, std::string_view raw)
     {
+        const std::string folded = text::casefold(raw);
+        const std::string_view s = folded;
         std::string key;
         for (size_t i = 0; i < s.size();)
         {
@@ -646,7 +648,7 @@ private:
             }
             key.assign({static_cast<char>(id >> 8), static_cast<char>(id & 0xff)});
             for (; i < s.size() && run_byte(static_cast<unsigned char>(s[i])); ++i)
-                key += s[i] >= 'A' && s[i] <= 'Z' ? static_cast<char>(s[i] + 32) : s[i];
+                key += s[i];
             const auto [it, fresh] = m_b.run_ids.try_emplace(key, static_cast<uint32_t>(m_b.run_names.size()));
             if (fresh)
                 m_b.run_names.push_back(key);

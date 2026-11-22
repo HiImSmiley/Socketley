@@ -81,6 +81,10 @@ namespace text
 std::string nfkd(std::string_view s);
 // Unicode's full lower case of `s`.
 std::string lower(std::string_view s);
+// `s` folded as a substring search compares it: ASCII letters in lower case; where it has a byte past ASCII, each
+// stretch of well-formed UTF-8 in compatibility decomposition, simple case folding and ß and ẞ as ss, so "Grüße" and
+// "GRÜSSE" fold alike and a precomposed letter as its decomposed one; a byte that begins no UTF-8 kept as it is.
+std::string casefold(std::string_view s);
 // The number of code points of `s`.
 size_t chars(std::string_view s);
 // Whether every code point of `s` is a digit or numeral, or ASCII punctuation.
