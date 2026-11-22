@@ -65,7 +65,7 @@ struct peer_link : io_handler
     std::string wire_out;
     size_t      wire_off = 0;
 
-    ~link() override { tls_context::free_ssl(ssl); }
+    ~peer_link() override { tls_context::free_ssl(ssl); }
 
     void begin()
     {
