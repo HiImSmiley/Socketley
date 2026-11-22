@@ -14,6 +14,7 @@
 
 #include <sys/socket.h>
 
+#include "../util/spare_buffers.h"
 #include "../loop/event_loop.h"
 #include "../loop/in_buffer.h"
 #include "../net/read_buffer.h"
@@ -103,7 +104,12 @@ struct server_conn
         if (out_more.empty() && (out.empty() || s.size() < queue_whole_from))
         {
             if (out.empty())
+            {
+                // The storage `out` had goes back to the spare buffers rather than to the allocator.
+                if (out.capacity())
+                    spare::give_back(std::move(out));
                 out = std::move(s);
+            }
             else
                 out += s;
             return;
@@ -116,6 +122,8 @@ struct server_conn
     {
         if (!out.empty() || out_more.empty())
             return;
+        if (out.capacity())
+            spare::give_back(std::move(out));
         out = std::move(out_more.front());
         out_more.pop_front();
         out_more_bytes -= out.size();

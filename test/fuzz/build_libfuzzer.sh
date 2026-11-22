@@ -409,7 +409,8 @@ want fuzz_smb_server && build fuzz_smb_server "$ROOT/test/fuzz/fuzz_smb_server.c
     "$ROOT/socketley/shared/crypto/ntlm.cpp" "$ROOT/socketley/shared/crypto/spnego.cpp" \
     "$ROOT/socketley/shared/crypto/smb_kdf.cpp" "$ROOT/socketley/shared/storage/fs_names.cpp" \
     "$ROOT/socketley/shared/storage/fs_handles.cpp" \
-    "$ROOT/socketley/shared/util/der.cpp" "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
+    "$ROOT/socketley/shared/util/der.cpp" "$ROOT/socketley/shared/util/spare_buffers.cpp" \
+    "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
 # The QUIC targets link the bundled OpenSSL 3.5 and ngtcp2, as the daemon does: ngtcp2's crypto backend needs 3.5's
 # QUIC API. Each includes the source it fuzzes (quic_endpoint.cpp, doq.cpp), as premake builds it.
 QUIC=(-I"$ROOT/thirdparty/openssl/include" -I"$ROOT/thirdparty/ngtcp2/include" -DSOCKETLEY_HTTP3=1)

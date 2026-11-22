@@ -41,6 +41,19 @@ void give(std::string* s)
 
 }   // namespace
 
+void give_back(std::string&& s)
+{
+    auto& p = kept();
+    const size_t cap = s.capacity();
+    if (cap >= keep_min && cap <= keep_max && p.bufs.size() < count_max && p.bytes + cap <= total_max)
+    {
+        s.clear();
+        p.bytes += cap;
+        p.bufs.push_back(std::move(s));
+    }
+    std::string().swap(s);
+}
+
 std::shared_ptr<std::string> buffer()
 {
     return std::shared_ptr<std::string>(new std::string, give);

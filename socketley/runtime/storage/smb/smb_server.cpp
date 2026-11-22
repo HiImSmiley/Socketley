@@ -8,6 +8,7 @@
 #include "../../../shared/crypto/spnego.h"
 #include "../../../shared/storage/fs_handles.h"
 #include "../../../shared/storage/fs_names.h"
+#include "../../../shared/util/spare_buffers.h"
 #include "../../../shared/util/random_id.h"
 #include "../../../shared/util/unicode.h"
 
@@ -2875,7 +2876,9 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
     // when the frame is sealed and the answer's header, when the READ is the frame's one message, and its own head.
     const size_t room = w->parts.size() == 1 ? 4 + (w->sealed ? transform_size : 0) + header_size : 0;
     const size_t head = room + read_head_size;
+    // A buffer of a sent answer's when one is kept (spare_buffers, H8): no fault-and-zero of a fresh MiB per READ.
     auto buf = std::make_shared<std::string>();
+    socketley::spare::take(*buf, head + q.length);
     buf->resize_and_overwrite(head + q.length, [](char*, size_t n) { return n; });
     char* dst = buf->data() + head;
     auto alive = m_alive;
