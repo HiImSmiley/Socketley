@@ -37,13 +37,19 @@ std::string search_instance::config_refusal() const
         return "search: --dir requires the absolute path of the directory the indexes are kept in\n";
     if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(m_fsync, m))
         return "search: --fsync requires always, interval or never\n";
-    if (get_shards() > 1)
-        return "search: --shards is not served yet; one process holds every index\n";
+    if (get_shards() > 64)
+        return "search: --shards takes at most 64, the most partitions an index has\n";
     return {};
 }
 
 bool search_instance::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
 {
+    // A sibling shard's share of a task, its refresh, or a request it hands shard 0.
+    if (m_run && payload.starts_with(socketley::search::shard_marker))
+    {
+        m_run->shard_call(ticket, payload);
+        return true;
+    }
     // Only what socketley.search sends; any other runtime's request is no call this runtime takes.
     if (!m_run || !payload.starts_with(socketley::search::call_marker))
         return false;

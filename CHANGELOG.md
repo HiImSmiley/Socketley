@@ -259,6 +259,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   analysed, a query changed before it runs, an answer changed, each task's end.
   Metrics: each index's documents, segments, bytes on disk and in memory and searches that found nothing;
   requests by operation, API and status; merges, the block cache, search and task times.
+  `--shards n` keeps each new index in n partitions, each written by its own shard and read by all, so every
+  shard answers searches over the whole index; shard 0 runs the tasks.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search-reindex <mail|storage> [user]`** (or `<runtime> reindex`): a mail runtime's search indexes

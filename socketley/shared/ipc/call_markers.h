@@ -92,6 +92,9 @@ namespace socketley::search
 
 inline constexpr std::string_view call_marker = "\x02skl-search\n";
 
+// One shard of a search runtime's request to another (runtime/search/search_shards.h).
+inline constexpr std::string_view shard_marker = "\x02skl-search-shard\n";
+
 }   // namespace socketley::search
 
 namespace socketley::storage
@@ -120,6 +123,7 @@ inline constexpr std::string_view all[] = {
     socketley::mesh::call_marker,
     socketley::metrics::call_marker,
     socketley::search::call_marker,
+    socketley::search::shard_marker,
     socketley::storage::shard_marker,
 };
 

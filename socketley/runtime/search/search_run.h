@@ -4,6 +4,7 @@
 // own, published on the loop), and the API keys made through /keys beside those of --keys.
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -18,6 +19,7 @@
 #include "../../shared/http/key_bar.h"
 #include "../../shared/http/notifier.h"
 #include "../../shared/http/session_verifier.h"
+#include "../../shared/ipc/shard_call.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
@@ -29,6 +31,7 @@
 #include "../../shared/util/transparent_string.h"
 #include "search_lua.h"
 #include "search_schema.h"
+#include "search_shards.h"
 
 class search_instance;
 
@@ -51,7 +54,18 @@ struct api_index
 {
     std::string uid;
     int64_t created_ns{0}, updated_ns{0};
-    std::unique_ptr<index> ix;
+    // The index's partitions, by number: those this shard writes (k mod shards is its own) and the others read, each
+    // following its writer's manifest; null for one not open.  One partition unless --shards made it more.
+    uint32_t partitions{1};
+    std::vector<std::unique_ptr<index>> parts;
+    std::vector<bool> writes;
+    // The view of the one partition, or of the first open, for what every partition holds alike (settings, key).
+    std::shared_ptr<const view> current() const;
+    std::vector<std::shared_ptr<const view>> views() const;
+    // The view of the partition a document of key `key` lives in.
+    std::shared_ptr<const view> view_of_key(std::string_view key) const;
+    uint64_t documents() const;
+    size_t memory() const;
     // The settings as Meilisearch renders them, and as the library reads them.
     std::string settings_json;
     // The experimental foreignKeys setting, kept as given.
@@ -106,6 +120,8 @@ public:
     // A call of socketley.search: a request of the API made by a script, the operator's own code, so with the master
     // key's reach; answered on `ticket`, a write given "wait" once its task is done.
     void call(uint64_t ticket, std::string_view json);
+    // A sibling shard's request (search::shard_marker).
+    void shard_call(uint64_t ticket, std::string_view payload) { on_shard(ticket, payload); }
     std::string stats() const;
 
 private:
@@ -195,9 +211,56 @@ private:
     void load_tasks();
     void save_meta();
     void save_keys();
+    // The keys made through /keys as keys.json holds them; false where there is no such file yet.
+    bool load_api_keys();
+    int64_t m_keys_json_mtime{-1};
     api_index* find_index(const std::string& uid);
     api_index* make_index(const std::string& uid, std::optional<std::string> pk, std::string& why);
+    // The partitions of `a` opened where they are on disk: written where this shard writes them (made there with
+    // `pk` where `create`), read where another does; false with `why` where one could not be read.
+    bool open_parts(api_index& a, std::optional<std::string> pk, bool create, std::string& why);
+    // The settings every partition takes, from what the first open one keeps.
+    void take_settings(api_index& a);
+    uint32_t m_shard{0}, m_nshards{1};
+
+    // ---- shards (search_parts.cpp) ----
+    // The siblings, reached by name#index; null with one shard.
+    std::unique_ptr<socketley::ipc::channel_transport> m_peers;
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    using applied_fn = std::function<void(std::string code, std::string error, uint64_t deleted)>;
+    using batch_fail = std::function<void(std::vector<task*>, const api_error&)>;
+    using batch_done = std::function<void(std::vector<task*>&)>;
+    // A sibling's request: a share of a task, a refresh, or a request for shard 0 to answer.
+    void on_shard(uint64_t ticket, std::string_view payload);
+    void on_apply(uint64_t ticket, std::string_view payload);
+    // Ops applied to partition `k`, which this shard writes: staged, built on the lane, published, merged where due.
+    void apply_part(const std::string& uid, uint32_t k, std::vector<write_op> ops, std::optional<std::string> pk,
+                    bool force_pk, std::shared_ptr<const index_settings> settings,
+                    std::optional<std::string> settings_text, applied_fn done);
+    // The same for several partitions, one after the other.
+    void apply_parts(const std::string& uid, std::vector<uint32_t> ks, std::vector<std::vector<write_op>> ops,
+                     std::optional<std::string> pk, bool force_pk, std::shared_ptr<const index_settings> settings,
+                     std::optional<std::string> settings_text, applied_fn done);
+    // Shard 0's task over every partition of an index: the key settled, each partition's share given to the shard
+    // that writes it, the tasks answered once all took theirs and every shard read them again.
+    void run_partitioned(std::vector<task*> batch, std::vector<write_op> ops, std::optional<std::string> pk_hint,
+                         bool force_pk, std::shared_ptr<const index_settings> settings,
+                         std::optional<std::string> settings_text, std::string filter_text, batch_fail fail_all,
+                         batch_done done_all);
+    part_refresh refresh_of(const std::string& uid) const;
+    void take_refresh(const part_refresh& r);
+    // Every shard, this one first, reads the index again and takes what it now is; `then` once all have.
+    void refresh_everywhere(const std::string& uid, std::function<void()> then);
+    // A request this shard does not answer, handed to shard 0 and its answer sent back on `c`.
+    void forward_to_leader(const std::shared_ptr<socketley::http::server_conn>& c, const request& r,
+                           const std::string& from);
+    // Whether a request is answered by the shard that took it: a search; every other is shard 0's.
+    static bool answered_here(const request& r);
+    // A path's segments, each decoded.
+    static std::vector<std::string> path_parts(const std::string& path);
     std::string index_dir(const std::string& uid) const;
+    // Where partition `k` of an index of `partitions` is kept: the index's directory itself when there is one.
+    std::string part_dir(const std::string& uid, uint32_t k, uint32_t partitions) const;
     // The bytes every index takes on disk, which --max-bytes bounds.
     uint64_t disk_bytes() const;
     // `event` about index `uid`, its fields `detail` (a JSON object's members, or empty), told to every target of

@@ -27,6 +27,8 @@ struct schema_line
     std::string pk;
     // The settings the line sets, as a settings object's JSON; "{}" when it sets none.
     std::string settings{"{}"};
+    // The partitions an index the line makes is kept in over the shards; 0 for one a shard.
+    uint32_t partitions{0};
     uint64_t max_docs{0};
     uint64_t max_bytes{0};
     // The line as written, which tells a changed line from one read again unchanged.

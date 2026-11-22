@@ -111,6 +111,10 @@ int compare_merge_values(const std::vector<merge_value>& av, double ascore, cons
 std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& v, const std::string& facet,
                                                                     const std::string& query, const bitmap& docs,
                                                                     size_t limit);
+// The same over an index's partitions, `docs` naming partition k's ordinal o as o * partitions + k.
+std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const std::vector<std::shared_ptr<const view>>& parts,
+                                                                    const std::string& facet, const std::string& query,
+                                                                    const bitmap& docs, size_t limit);
 
 // The documents' JSON with only `fields` (or all, for "*") that are displayed, in document order.
 std::string retrieved(const view& v, std::string_view doc, const std::vector<std::string>& fields);

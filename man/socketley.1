@@ -23076,8 +23076,35 @@ The largest request body, 100M unless given, Meilisearch's limit; a larger one i
 .BI "\-\-query\-timeout " duration
 The longest one search may take, 1s to 2m, 5s unless given.
 .PP
+With
+.BI "\-\-shards " n
+each index made from then on is kept in
+.I n
+partitions (or as many as its
+.B \-\-schema
+line's
+.BR partitions= ,
+1 to 64), a document in the one its primary key hashes to. Shard
+.I i
+writes the partitions
+.I k
+with
+.I k
+mod
+.I n
+=
+.IR i ,
+and reads the others as their shards write them, so each shard answers a
+search, a multi\-search and a facet search over every partition itself, the
+hits merged as a federated search merges them. Shard 0 keeps the tasks, the
+keys and the list of indexes: every other request a shard takes is handed to
+shard 0, which runs each task over all the partitions and answers it once
+every shard reads what it did. Each shard holds every partition in memory.
 .B \-\-shards
-is refused for now: one process holds every index.
+changes only while the runtime is stopped, and moves no document: the
+partitions are shared out again at the next start. An index made before keeps
+its partitions; swapping or renaming an index kept in more than one partition
+is refused for now.
 .PP
 The script of
 .B \-\-lua

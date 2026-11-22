@@ -57,11 +57,100 @@ const std::vector<std::string>& all_actions()
     return a;
 }
 
+
+// An index's documents across its partitions, each by o * partitions + k, which is o itself where there is one.
+struct across
+{
+    std::vector<std::shared_ptr<const view>> v;   // by partition; null where it is not open
+    uint32_t n{1};
+
+    explicit across(const api_index& ix) : n(std::max<uint32_t>(1, ix.partitions))
+    {
+        for (const auto& p : ix.parts)
+            v.push_back(p ? p->current() : nullptr);
+    }
+    bitmap lift(const bitmap& b, uint32_t k) const
+    {
+        if (n == 1)
+            return b;
+        std::vector<uint32_t> out;
+        b.each([&](uint32_t o) {
+            out.push_back(o * n + k);
+            return true;
+        });
+        return bitmap::from_sorted(out);
+    }
+    bitmap live() const
+    {
+        bitmap all;
+        for (uint32_t k = 0; k < v.size(); ++k)
+            if (v[k])
+                all |= lift(v[k]->live, k);
+        return all;
+    }
+    std::optional<uint32_t> find_key(std::string_view key) const
+    {
+        const uint32_t k = partition_of(key, n);
+        if (k >= v.size() || !v[k])
+            return std::nullopt;
+        const auto o = v[k]->find_key(key);
+        return o ? std::optional<uint32_t>(*o * n + k) : std::nullopt;
+    }
+    bitmap filtered(const filter_node& f, bool contains) const
+    {
+        bitmap all;
+        for (uint32_t k = 0; k < v.size(); ++k)
+            if (v[k])
+                all |= lift(v[k]->filtered(f, contains), k);
+        return all;
+    }
+    doc_text doc(uint32_t g) const
+    {
+        const uint32_t k = g % n;
+        return k < v.size() && v[k] ? v[k]->doc(g / n) : doc_text{};
+    }
+    // A field's values over every partition, a value's documents joined: numbers ascending, strings by their
+    // normalized form ascending, the first partition's spelling kept.
+    view::field_values values_of(std::string_view field) const
+    {
+        if (n == 1 && !v.empty() && v[0])
+            return v[0]->values_of(field, false);
+        std::map<double, bitmap> numbers;
+        std::map<std::string, std::pair<std::string, bitmap>> strings;
+        for (uint32_t k = 0; k < v.size(); ++k)
+        {
+            if (!v[k])
+                continue;
+            const auto vals = v[k]->values_of(field, false);
+            for (size_t i = 0; i < vals.numbers.size(); ++i)
+                numbers[vals.numbers[i]] |= lift(vals.number_docs[i], k);
+            for (size_t i = 0; i < vals.strings.size(); ++i)
+            {
+                auto [it, made] = strings.try_emplace(vals.strings[i], vals.originals[i], bitmap{});
+                it->second.second |= lift(vals.string_docs[i], k);
+            }
+        }
+        view::field_values out;
+        for (auto& [x, b] : numbers)
+        {
+            out.numbers.push_back(x);
+            out.number_docs.push_back(std::move(b));
+        }
+        for (auto& [norm, ob] : strings)
+        {
+            out.strings.push_back(norm);
+            out.originals.push_back(ob.first);
+            out.string_docs.push_back(std::move(ob.second));
+        }
+        return out;
+    }
+};
+
 }   // namespace
 
 std::string search_run::index_json(const api_index& ix) const
 {
-    const auto v = ix.ix->current();
+    const auto v = ix.current();
     return "{\"uid\":" + jstr(ix.uid) + ",\"createdAt\":\"" + rfc3339(ix.created_ns) + "\",\"updatedAt\":\"" +
            rfc3339(ix.updated_ns) + "\",\"primaryKey\":" + (v->primary_key ? jstr(*v->primary_key) : "null") + "}";
 }
@@ -170,9 +259,9 @@ std::string size_text(uint64_t n, bool human)
 
 std::string search_run::stats_json(const api_index& ix, bool internal, bool human) const
 {
-    const auto v = ix.ix->current();
-    const uint64_t docs = v->size();
-    const uint64_t bytes = docs ? v->memory() : 0;
+    const auto v = ix.current();
+    const uint64_t docs = ix.documents();
+    const uint64_t bytes = docs ? ix.memory() : 0;
     std::string out = "{\"numberOfDocuments\":" + std::to_string(docs) + ",\"indexSize\":" + size_text(bytes, human) +
                       ",\"usedIndexSize\":" + size_text(bytes, human) + ",\"rawDocumentDbSize\":" + size_text(bytes, human) +
                       ",\"avgDocumentSize\":" + size_text(docs ? bytes / docs : 0, human) +
@@ -825,7 +914,7 @@ search_run::response search_run::route(request& r)
         std::string out = "# TYPE meilisearch_index_count gauge\nmeilisearch_index_count " +
                           std::to_string(m_indexes.size()) + "\n# TYPE meilisearch_index_docs_count gauge\n";
         for (const auto& [uid, ix] : m_indexes)
-            out += "meilisearch_index_docs_count{index=" + jstr(uid) + "} " + std::to_string(ix->ix->current()->size()) + "\n";
+            out += "meilisearch_index_docs_count{index=" + jstr(uid) + "} " + std::to_string(ix->documents()) + "\n";
         response x;
         x.body = out;
         x.extra = "Content-Type: text/plain; version=0.0.4\r\n";
@@ -1066,7 +1155,7 @@ search_run::response search_run::route(request& r)
         api_index* ix = find_index(uid);
         if (!ix)
             return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
-        const auto v = ix->ix->current();
+        const auto v = ix->current();
         const index_settings& s = *v->settings;
         bool good = false;
         const jvalue body = parse_json(r.body.empty() ? std::string_view("{}") : std::string_view(r.body), good);
@@ -1096,8 +1185,14 @@ search_run::response search_run::route(request& r)
             const jvalue* x = good ? value_at(body, std::string("filter.") + name) : nullptr;
             return !x || x->k != jvalue::kind::boolean || x->b == has;
         };
+        // The fields any partition's documents use, in the order each first met them.
+        std::vector<std::string> every;
+        for (const auto& pv : ix->views())
+            for (const auto& n : pv->fields->names())
+                if (std::find(every.begin(), every.end(), n) == every.end())
+                    every.push_back(n);
         std::vector<std::string> names;
-        for (const auto& n : v->fields->names())
+        for (const auto& n : every)
         {
             bool keep = patterns.empty();
             for (const auto& pat : patterns)
@@ -1169,7 +1264,7 @@ search_run::response search_run::r_stats(request& r, who& w, const std::string* 
     {
         if (may_index(w, name, false))
             continue;
-        total += ix->ix->current()->memory();
+        total += ix->memory();
         idx += std::string(idx.size() > 1 ? "," : "") + jstr(name) + ":" + stats_json(*ix, internal, human);
     }
     out.body = "{\"databaseSize\":" + size_text(total, human) + ",\"usedDatabaseSize\":" + size_text(total, human) +
@@ -1348,7 +1443,7 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
         {
             if (!ix)
                 return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
-            const auto v = ix->ix->current();
+            const auto v = ix->view_of_key(p[3]);
             const auto o = v->find_key(p[3]);
             if (!o)
                 return fail(api_fail("document_not_found", "Document `" + p[3] + "` not found."));
@@ -1410,10 +1505,11 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
         }
         if (!ix)
             return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
-        const auto v = ix->ix->current();
+        const auto v = ix->current();
+        const across all(*ix);
         size_t offset = 0, limit = 20;
         std::vector<std::string> fields{"*"};
-        bitmap docs = v->live;
+        bitmap docs = all.live();
         bool retrieve_vectors = false;
         for (const auto& [name, x] : params.members)
         {
@@ -1436,7 +1532,7 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
             {
                 bitmap want;
                 for (const auto& id : x.items)
-                    if (const auto o = v->find_key(id.s))
+                    if (const auto o = all.find_key(id.s))
                         want.add(*o);
                 docs &= want;
             }
@@ -1467,7 +1563,7 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
                                                                 return list;
                                                             }() + ".")));
                     }
-                    docs &= v->filtered(f, m_features["containsFilter"]);
+                    docs &= all.filtered(f, m_features["containsFilter"]);
                 }
             }
         }
@@ -1504,7 +1600,7 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
                 }
                 const bool asc = dir == "asc";
                 std::unordered_map<ordinal, key> m;
-                const auto vals = v->values_of(field, false);
+                const auto vals = all.values_of(field);
                 for (size_t k = 0; k < vals.numbers.size(); ++k)
                     vals.number_docs[k].each([&](uint32_t o) {
                         auto [it, made] = m.try_emplace(o, key{0, vals.numbers[k], {}});
@@ -1541,7 +1637,7 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
         bool first = true;
         for (size_t i = offset; i < order.size() && i < offset + limit; ++i)
         {
-            std::string d = retrieved(*v, v->doc(order[i]), fields);
+            std::string d = retrieved(*v, all.doc(order[i]), fields);
             if (retrieve_vectors)
                 d.insert(d.size() - 1, std::string(d.size() > 2 ? "," : "") + "\"_vectors\":{}");
             body += (first ? "" : ",") + d;
@@ -1688,7 +1784,7 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         err = api_fail("index_not_found", "Index `" + uid + "` not found.");
         return false;
     }
-    const auto v = ix->ix->current();
+    const auto v = ix->current();
     const index_settings& s = *v->settings;
     // An idp token's search is held to the index's tenantFilter, which may_index() found set.
     const schema_line* decl = declared(uid);
@@ -1808,7 +1904,7 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
     }
     const int64_t t0 = now_ns();
     search_error se;
-    if (!run_search(*v, req, res, se, uid))
+    if (!run_search(ix->views(), req, res, se, uid))
     {
         err = api_fail(se.code, se.message);
         return false;
@@ -1942,7 +2038,7 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
     if (r.include_metadata)
     {
         api_index* ix = find_index(uid);
-        const auto pk = ix->ix->current()->primary_key;
+        const auto pk = ix->current()->primary_key;
         body += ",\"metadata\":{\"query\":" + jstr([&] {
             const jvalue* qq = value_at(q, "q");
             return qq && qq->k == jvalue::kind::string ? qq->s : std::string();
@@ -2256,7 +2352,7 @@ search_run::response search_run::r_facet_search(request& r, who& w, const std::s
     api_index* ix = find_index(uid);
     if (!ix)
         return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
-    const auto v = ix->ix->current();
+    const auto v = ix->current();
     if (!v->settings->facet_search)
         return fail(api_fail("facet_search_disabled", "The facet search is disabled for this index"));
     bool fine = false;
@@ -2284,7 +2380,7 @@ search_run::response search_run::r_facet_search(request& r, who& w, const std::s
     if (!one_search(q, w, uid, true, unused, res, err))
         return fail(err);
     const jvalue* fq = value_at(body, "facetQuery");
-    const auto hits = facet_values_matching(*v, name->s, fq && fq->k == jvalue::kind::string ? fq->s : std::string(),
+    const auto hits = facet_values_matching(ix->views(), name->s, fq && fq->k == jvalue::kind::string ? fq->s : std::string(),
                                             res.candidates, v->settings->max_values_per_facet);
     std::string o = "{\"facetHits\":[";
     for (size_t i = 0; i < hits.size(); ++i)

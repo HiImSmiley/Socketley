@@ -23,15 +23,18 @@ bool task_documents(const task& t, std::vector<jvalue>& docs, bool& update, bool
 
 api_index* search_run::make_index(const std::string& uid, std::optional<std::string> pk, std::string& why)
 {
-    index::options o;
-    o.dir = index_dir(uid);
-    o.sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
-    auto ix = index::create(o, pk, why);
-    if (!ix)
-        return nullptr;
+    // One partition a shard, each written by its own; the shards that write the others make theirs with the task.
     auto a = std::make_unique<api_index>();
     a->uid = uid;
-    a->ix = std::move(ix);
+    a->partitions = m_nshards;
+    if (const schema_line* d = declared(uid); d && d->partitions)
+        a->partitions = d->partitions;
+    if (!open_parts(*a, pk, true, why) || !a->current())
+    {
+        if (why.empty())
+            why = "the index `" + uid + "` could not be made";
+        return nullptr;
+    }
     a->created_ns = a->updated_ns = now_ns();
     std::string text;
     write_json(text, default_settings());
@@ -151,7 +154,8 @@ void search_run::finish_batch(std::vector<task*>& batch)
 
 void search_run::schedule()
 {
-    if (m_busy || m_stopped)
+    // Shard 0 alone runs tasks; the others hand it every write.
+    if (m_busy || m_stopped || m_shard != 0)
         return;
     // Cancelations and deletions of tasks go before the rest.
     for (auto& tp : m_tasks)
@@ -338,7 +342,7 @@ void search_run::run_batch(std::vector<task*> batch)
     if (const schema_line* d = declared(uid); d && head.type == "documentAdditionOrUpdate")
         if (const api_index* ix = find_index(uid))
         {
-            const uint64_t docs = ix->ix->current()->size();
+            const uint64_t docs = ix->documents();
             const uint64_t held = d->max_bytes ? file_bytes_under(index_dir(uid)) : 0;
             if ((d->max_docs && docs >= d->max_docs) || (d->max_bytes && held >= d->max_bytes))
             {
@@ -378,12 +382,13 @@ void search_run::run_batch(std::vector<task*> batch)
             part p;
             p.uid = name;
             p.settings = ix->settings_json;
-            const auto v = ix->ix->current();
-            v->live.each([&](uint32_t o) {
-                p.docs.append(v->doc(o));
-                p.docs += '\n';
-                return true;
-            });
+            for (const auto& v : ix->views())
+                v->live.each([&](uint32_t o) {
+                    p.docs.append(v->doc(o));
+                    p.docs += '\n';
+                    return true;
+                });
+            const auto v = ix->current();
             p.meta = "{\"uid\":" + jstr(name) + ",\"primaryKey\":" + (v->primary_key ? jstr(*v->primary_key) : "null") +
                      ",\"createdAt\":\"" + rfc3339(ix->created_ns) + "\",\"updatedAt\":\"" + rfc3339(ix->updated_ns) + "\"}";
             parts.push_back(std::move(p));
@@ -410,6 +415,12 @@ void search_run::run_batch(std::vector<task*> batch)
         return;
     }
 
+    if (head.type == "indexSwap" && m_nshards > 1)
+    {
+        fail_all(batch, api_fail("internal", "Swapping indexes kept in partitions over shards is not done yet; run the "
+                                             "runtime with one shard to swap them."));
+        return;
+    }
     if (head.type == "indexSwap")
     {
         bool good = false;
@@ -468,15 +479,16 @@ void search_run::run_batch(std::vector<task*> batch)
                     {
                         auto entry = std::make_unique<api_index>();
                         entry->uid = n;
-                        entry->ix = std::move(ix);
+                        entry->parts.push_back(std::move(ix));
+                        entry->writes.push_back(true);
                         entry->created_ns = entry->updated_ns = now_ns();
                         jvalue s = default_settings();
                         jvalue parsed;
-                        if (!entry->ix->current()->settings_text.empty() &&
-                            json::json_reader(entry->ix->current()->settings_text).document(parsed))
+                        if (!entry->current()->settings_text.empty() &&
+                            json::json_reader(entry->current()->settings_text).document(parsed))
                             s = parsed;
                         write_json(entry->settings_json, s);
-                        entry->ix->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                        entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
                         m_indexes[n] = std::move(entry);
                     }
                 }
@@ -501,6 +513,12 @@ void search_run::run_batch(std::vector<task*> batch)
             fail_all(batch, api_fail("index_creation_failed", why));
             return;
         }
+        // The other shards make their partitions with an empty share, and read the index before it is answered.
+        if (m_nshards > 1)
+        {
+            run_partitioned(std::move(batch), {}, head.primary_key, false, nullptr, std::nullopt, {}, fail_all, done_all);
+            return;
+        }
         finish(head, {}, {});
         done_all(batch);
         return;
@@ -512,14 +530,17 @@ void search_run::run_batch(std::vector<task*> batch)
             fail_all(batch, api_fail("index_not_found", "Index `" + uid + "` not found."));
             return;
         }
-        const uint64_t n = ix->ix->current()->size();
+        const uint64_t n = ix->documents();
         m_indexes.erase(uid);
         const std::string dir = index_dir(uid);
         auto b = std::make_shared<std::vector<task*>>(batch);
-        m_lane.submit(0, [dir] { remove_tree(dir); }, [this, b, n, done_all]() mutable {
-            for (task* t : *b)
-                finish(*t, "{\"deletedDocuments\":" + std::to_string(n) + "}", {});
-            done_all(*b);
+        // Every shard lets the index go before its files do.
+        refresh_everywhere(uid, [this, b, n, dir, done_all]() {
+            m_lane.submit(0, [dir] { remove_tree(dir); }, [this, b, n, done_all]() mutable {
+                for (task* t : *b)
+                    finish(*t, "{\"deletedDocuments\":" + std::to_string(n) + "}", {});
+                done_all(*b);
+            });
         });
         return;
     }
@@ -542,7 +563,7 @@ void search_run::run_batch(std::vector<task*> batch)
     if (head.type == "indexCompaction")
     {
         // Segments are merged as they pile up, so a compaction has nothing left to merge.
-        const std::string size = std::to_string(ix->ix->current()->memory()) + " B";
+        const std::string size = std::to_string(ix->memory()) + " B";
         finish(head, "{\"preCompactionSize\":" + jstr(size) + ",\"postCompactionSize\":" + jstr(size) + "}", {});
         done_all(batch);
         return;
@@ -559,6 +580,8 @@ void search_run::run_batch(std::vector<task*> batch)
     std::shared_ptr<const index_settings> settings;
     std::optional<std::string> settings_text;
     jvalue new_settings;
+    // A deletion by filter's filter as it came, for the shards that apply it to their partitions.
+    std::string filter_text;
     std::string rename_to;
     uint64_t indexed = 0;
     if (head.type == "documentAdditionOrUpdate")
@@ -628,6 +651,7 @@ void search_run::run_batch(std::vector<task*> batch)
         }
         else
         {
+            filter_text = rest;
             jvalue f;
             json::json_reader(rest, json::json_policy{32, false, false, true}).document(f);
             std::vector<filter_node> fs;
@@ -637,7 +661,7 @@ void search_run::run_batch(std::vector<task*> batch)
                 fail_all(batch, err);
                 return;
             }
-            const auto& s = *ix->ix->current()->settings;
+            const auto& s = *ix->current()->settings;
             for (const auto& node : fs)
             {
                 std::vector<const filter_node*> leaves;
@@ -688,10 +712,10 @@ void search_run::run_batch(std::vector<task*> batch)
     {
         jvalue body;
         json::json_reader(head.body, json::json_policy{8, true, false, true}).document(body);
-        const auto v = ix->ix->current();
+        const auto v = ix->current();
         if (head.primary_key)
         {
-            if (v->primary_key && *v->primary_key != *head.primary_key && v->size() > 0)
+            if (v->primary_key && *v->primary_key != *head.primary_key && ix->documents() > 0)
             {
                 fail_all(batch, api_fail("index_primary_key_already_exists", "Index `" + uid + "`: Index already has a primary key: `" +
                                                                                *v->primary_key + "`."));
@@ -708,8 +732,22 @@ void search_run::run_batch(std::vector<task*> batch)
             rename_to = r->s;
         }
     }
+    // With shards, the index is in partitions: each written by its own shard, and the task answered once all are.
+    if (m_nshards > 1)
+    {
+        if (!rename_to.empty())
+        {
+            fail_all(batch, api_fail("internal", "Renaming an index kept in partitions over shards is not done yet; "
+                                                 "run the runtime with one shard to rename it."));
+            return;
+        }
+        const bool new_pk = head.type == "indexUpdate" && head.primary_key;
+        run_partitioned(std::move(batch), std::move(ops), new_pk ? head.primary_key : pk_hint, new_pk, settings,
+                        settings_text, std::move(filter_text), fail_all, done_all);
+        return;
+    }
     // Staged on the loop, built on the lane, published here.
-    auto staged = std::make_shared<staged_batch>(ix->ix->stage(ops, pk_hint, settings, settings_text));
+    auto staged = std::make_shared<staged_batch>(ix->parts[0]->stage(ops, pk_hint, settings, settings_text));
     // An index with no document takes a new primary key; one with documents was refused above.
     if (head.type == "indexUpdate" && head.primary_key)
         staged->primary_key = head.primary_key;
@@ -734,12 +772,12 @@ void search_run::run_batch(std::vector<task*> batch)
     }
     auto built = std::make_shared<built_batch>();
     auto merge = std::make_shared<std::optional<built_batch>>();
-    index* lib = ix->ix.get();
+    index* lib = ix->parts[0].get();
     auto b = std::make_shared<std::vector<task*>>(batch);
     m_lane.submit(0, [lib, staged, built] { *built = lib->build(*staged); },
                   [this, b, staged, built, merge, uid, indexed, settings, new_settings, rename_to, lib, done_all, fail_all]() mutable {
         api_index* ix = find_index(uid);
-        if (!ix || ix->ix.get() != lib)
+        if (!ix || ix->parts.empty() || ix->parts[0].get() != lib)
         {
             fail_all(*b, api_fail("index_not_found", "Index `" + uid + "` not found."));
             return;
@@ -792,16 +830,17 @@ void search_run::run_batch(std::vector<task*> batch)
                 {
                     auto entry = std::make_unique<api_index>();
                     entry->uid = rename_to;
-                    entry->ix = std::move(ix2);
+                    entry->parts.push_back(std::move(ix2));
+                    entry->writes.push_back(true);
                     entry->created_ns = created;
                     entry->updated_ns = now_ns();
                     jvalue s = default_settings();
                     jvalue parsed;
-                    if (!entry->ix->current()->settings_text.empty() &&
-                        json::json_reader(entry->ix->current()->settings_text).document(parsed))
+                    if (!entry->current()->settings_text.empty() &&
+                        json::json_reader(entry->current()->settings_text).document(parsed))
                         s = parsed;
                     write_json(entry->settings_json, s);
-                    entry->ix->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                    entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
                     m_indexes[rename_to] = std::move(entry);
                 }
                 done_all(*b);
@@ -811,7 +850,8 @@ void search_run::run_batch(std::vector<task*> batch)
         // Too many segments: the smallest neighbours merged before the next batch.
         m_lane.submit(0, [lib, merge] { *merge = lib->plan_merge(); }, [this, b, merge, lib, uid, done_all]() mutable {
             api_index* still = find_index(uid);
-            if (still && still->ix.get() == lib && *merge && (*merge)->ok)
+            const bool same = still && !still->parts.empty() && still->parts[0].get() == lib;
+            if (same && *merge && (*merge)->ok)
             {
                 lib->publish_merge(**merge);
                 // What the merge wrote: the new segment and its documents' file.
@@ -821,7 +861,7 @@ void search_run::run_batch(std::vector<task*> batch)
                     if (struct stat st{}; ::stat(f.c_str(), &st) == 0)
                         m_fig.merge_bytes += static_cast<uint64_t>(st.st_size);
             }
-            if (still && still->ix.get() == lib)
+            if (same)
                 lib->collect();
             done_all(*b);
         });

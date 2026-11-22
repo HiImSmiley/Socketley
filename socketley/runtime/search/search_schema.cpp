@@ -137,8 +137,10 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             }
             else if (k == "partitions")
             {
-                if (v != "1")
-                    return fail("partitions= other than 1 waits for --shards; one process holds every index");
+                uint32_t n = 0;
+                if (std::from_chars(v.data(), v.data() + v.size(), n).ec != std::errc{} || n < 1 || n > 64)
+                    return fail("partitions= takes a count from 1 to 64");
+                l.partitions = n;
             }
             else if (k == "source")
                 return fail("source= is not read yet; fill the index through the API or socketley.search");

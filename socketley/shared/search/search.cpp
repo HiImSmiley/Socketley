@@ -3258,6 +3258,45 @@ std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& 
     return out;
 }
 
+std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const std::vector<std::shared_ptr<const view>>& parts,
+                                                                    const std::string& facet, const std::string& query,
+                                                                    const bitmap& docs, size_t limit)
+{
+    if (parts.size() == 1)
+        return facet_values_matching(*parts[0], facet, query, docs, limit);
+    const uint32_t n = static_cast<uint32_t>(parts.size());
+    std::vector<std::vector<uint32_t>> mine(n);
+    docs.each([&](uint32_t g) {
+        mine[g % n].push_back(g / n);
+        return true;
+    });
+    // A value's counts summed by its normalized form, the first partition's spelling kept.
+    std::map<std::string, std::pair<std::string, uint64_t>> merged;
+    for (uint32_t k = 0; k < n; ++k)
+        for (auto& [original, c] :
+             facet_values_matching(*parts[k], facet, query, bitmap::from_sorted(mine[k]), SIZE_MAX))
+        {
+            auto [it, made] = merged.try_emplace(facet_norm(original), original, 0);
+            it->second.second += c;
+        }
+    std::vector<std::pair<std::string, uint64_t>> out;
+    for (auto& [norm, oc] : merged)
+        out.push_back(std::move(oc));
+    const index_settings& s = *parts[0]->settings;
+    std::string mode = "alpha";
+    if (const auto it = s.sort_facet_values_by.find(facet); it != s.sort_facet_values_by.end())
+        mode = it->second;
+    else if (const auto star = s.sort_facet_values_by.find("*"); star != s.sort_facet_values_by.end())
+        mode = star->second;
+    if (mode == "count" || mode == "sampledCount")
+        std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : a.first > b.first;
+        });
+    if (out.size() > limit)
+        out.resize(limit);
+    return out;
+}
+
 std::string retrieved(const view& v, std::string_view doc, const std::vector<std::string>& fields)
 {
     jvalue d;

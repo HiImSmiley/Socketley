@@ -68,57 +68,104 @@ std::string search_run::index_dir(const std::string& uid) const
     return m_dir + "/indexes/" + uid;
 }
 
-bool search_run::start(std::string& why)
+std::string search_run::part_dir(const std::string& uid, uint32_t k, uint32_t partitions) const
 {
-    m_dir = m_owner.data_dir();
-    make_dirs(m_dir + "/indexes");
-    m_origins_text = std::string(m_owner.get_origins());
-    m_origins = socketley::http::cors::origins::parse(m_origins_text.empty() ? "*" : m_origins_text);
-    m_origins_read = true;
-    if (!m_owner.get_keys_path().empty() && !reload_keys(why))
-        return false;
-    m_idp.configure(m_owner.get_idp(), m_owner.get_idp_audience());
-    // The indexes as the last run left them.
-    std::string meta;
-    if (read_whole_file(m_dir + "/indexes.json", meta))
+    return partitions <= 1 ? index_dir(uid) : index_dir(uid) + "/p" + std::to_string(k);
+}
+
+bool search_run::open_parts(api_index& a, std::optional<std::string> pk, bool create, std::string& why)
+{
+    a.parts.resize(a.partitions);
+    a.writes.resize(a.partitions);
+    for (uint32_t k = 0; k < a.partitions; ++k)
     {
-        jvalue m;
-        if (json::json_reader(meta).document(m))
-            for (const auto& [uid, info] : m.members)
-            {
-                index::options o;
-                o.dir = index_dir(uid);
-                o.sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
-                std::string err;
-                auto ix = index::open(o, err);
-                if (!ix)
-                {
-                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + err).c_str());
-                    continue;
-                }
-                auto a = std::make_unique<api_index>();
-                a->uid = uid;
-                a->ix = std::move(ix);
-                if (const jvalue* c = value_at(info, "createdAt"))
-                    std::from_chars(c->s.data(), c->s.data() + c->s.size(), a->created_ns);
-                if (const jvalue* u = value_at(info, "updatedAt"))
-                    std::from_chars(u->s.data(), u->s.data() + u->s.size(), a->updated_ns);
-                jvalue s = default_settings();
-                const std::string& kept = a->ix->current()->settings_text;
-                jvalue parsed;
-                if (!kept.empty() && json::json_reader(kept).document(parsed))
-                    s = parsed;
-                std::string text;
-                write_json(text, s);
-                a->settings_json = text;
-                if (const jvalue* t = value_at(s, "x-socketley-tenantFilter"); t && t->k == jvalue::kind::string)
-                    a->tenant_filter = t->s;
-                a->ix->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
-                m_indexes[uid] = std::move(a);
-            }
+        a.writes[k] = k % m_nshards == m_shard;
+        if (a.parts[k])
+            continue;
+        index::options o;
+        o.dir = part_dir(a.uid, k, a.partitions);
+        o.sync = m_owner.fsync_mode() != socketley::persist::sync_mode::never;
+        o.reader = !a.writes[k];
+        struct stat st{};
+        // A partition another shard has not made yet is opened once it has, at the next refresh.
+        if (::stat((o.dir + "/MANIFEST").c_str(), &st) == 0)
+            a.parts[k] = index::open(o, why);
+        else if (create && a.writes[k])
+        {
+            make_dirs(o.dir);
+            a.parts[k] = index::create(o, pk, why);
+        }
+        if (!a.parts[k] && !why.empty())
+            return false;
     }
+    return true;
+}
+
+void search_run::take_settings(api_index& a)
+{
+    jvalue s = default_settings();
+    const auto v = a.current();
+    jvalue parsed;
+    if (v && !v->settings_text.empty() && json::json_reader(v->settings_text).document(parsed))
+        s = parsed;
+    std::string text;
+    write_json(text, s);
+    a.settings_json = text;
+    const jvalue* t = value_at(s, "x-socketley-tenantFilter");
+    a.tenant_filter = t && t->k == jvalue::kind::string ? t->s : std::string();
+    const auto typed = std::make_shared<index_settings>(typed_settings(s));
+    for (auto& p : a.parts)
+        if (p)
+            p->adopt_settings(typed);
+}
+
+std::shared_ptr<const view> api_index::current() const
+{
+    for (const auto& p : parts)
+        if (p)
+            return p->current();
+    return nullptr;
+}
+
+std::vector<std::shared_ptr<const view>> api_index::views() const
+{
+    std::vector<std::shared_ptr<const view>> out;
+    for (const auto& p : parts)
+        if (p)
+            out.push_back(p->current());
+    return out;
+}
+
+std::shared_ptr<const view> api_index::view_of_key(std::string_view key) const
+{
+    const uint32_t k = partition_of(key, partitions);
+    return k < parts.size() && parts[k] ? parts[k]->current() : current();
+}
+
+uint64_t api_index::documents() const
+{
+    uint64_t n = 0;
+    for (const auto& p : parts)
+        if (p)
+            n += p->current()->size();
+    return n;
+}
+
+size_t api_index::memory() const
+{
+    size_t n = 0;
+    for (const auto& p : parts)
+        if (p)
+            n += p->current()->memory();
+    return n;
+}
+
+bool search_run::load_api_keys()
+{
     std::string keys;
-    if (read_whole_file(m_dir + "/keys.json", keys))
+    if (!read_whole_file(m_dir + "/keys.json", keys))
+        return false;
+    m_api_keys.clear();
     {
         jvalue k;
         if (json::json_reader(keys, json::json_policy{8, false, false, true}).document(k))
@@ -151,7 +198,137 @@ bool search_run::start(std::string& why)
                 m_api_keys.push_back(std::move(key));
             }
     }
-    else
+    struct stat st{};
+    m_keys_json_mtime = ::stat((m_dir + "/keys.json").c_str(), &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : -1;
+    return true;
+}
+
+bool search_run::answered_here(const request& r)
+{
+    const auto& p = r.parts;
+    if (p.size() == 1)
+        return p[0] == "health" || p[0] == "version" || p[0] == "multi-search";
+    return p.size() == 3 && p[0] == "indexes" && (p[2] == "search" || p[2] == "facet-search");
+}
+
+void search_run::forward_to_leader(const std::shared_ptr<socketley::http::server_conn>& c, const request& r,
+                                   const std::string& from)
+{
+    forwarded f;
+    f.method = r.method;
+    f.path = r.path;
+    f.query = r.query;
+    f.body = r.body;
+    f.content_type = r.content_type;
+    f.authorization = r.authorization;
+    f.origin = r.origin;
+    f.peer = r.forwarded_for;
+    f.include_metadata = r.include_metadata;
+    const auto give = [this, c, origin = r.origin](const response& out) {
+        c->waiting = false;
+        if (c->dead)
+            return;
+        answer(c, out, origin);
+        m_http.resume(c);
+    };
+    if (!m_peers)
+    {
+        response down;
+        down.status = 503;
+        down.body = api_fail("internal", "The shards cannot reach each other.").json();
+        answer(c, down, r.origin);
+        return;
+    }
+    c->waiting = true;
+    const int64_t started = now_ns();
+    request counted;
+    counted.method = r.method;
+    counted.parts = r.parts;
+    m_peers->call(0, encode_forward(f),
+                  [this, give, from, counted, started, alive = m_alive](bool ok, std::string_view reply) {
+        if (!*alive)
+            return;
+        response out;
+        std::string extra, body;
+        int status = 0;
+        if (!ok || !decode_answer(reply, status, extra, body))
+        {
+            out.status = 503;
+            out.body = api_fail("internal", "Shard 0, which keeps the tasks, did not answer.").json();
+        }
+        else
+        {
+            out.status = status;
+            out.extra = std::move(extra);
+            out.body = std::move(body);
+        }
+        count_request(counted, "meilisearch", out.status, started);
+        if (out.status == 403 && out.body.find("\"invalid_api_key\"") != std::string::npos)
+        {
+            m_wrong_keys.missed(from);
+            ++m_fig.keys_refused;
+        }
+        give(out);
+    });
+}
+
+std::vector<std::string> search_run::path_parts(const std::string& path)
+{
+    std::vector<std::string> parts;
+    size_t at = 0;
+    while (at < path.size())
+    {
+        while (at < path.size() && path[at] == '/')
+            ++at;
+        const size_t end = path.find('/', at);
+        if (at < path.size())
+            parts.push_back(url_decode(path.substr(at, end == std::string::npos ? std::string::npos : end - at)));
+        at = end == std::string::npos ? path.size() : end;
+    }
+    return parts;
+}
+
+bool search_run::start(std::string& why)
+{
+    m_dir = m_owner.data_dir();
+    m_nshards = std::max<uint32_t>(1, m_owner.get_shards());
+    m_shard = m_owner.get_shard_index();
+    make_dirs(m_dir + "/indexes");
+    m_origins_text = std::string(m_owner.get_origins());
+    m_origins = socketley::http::cors::origins::parse(m_origins_text.empty() ? "*" : m_origins_text);
+    m_origins_read = true;
+    if (!m_owner.get_keys_path().empty() && !reload_keys(why))
+        return false;
+    m_idp.configure(m_owner.get_idp(), m_owner.get_idp_audience());
+    // The indexes as the last run left them.
+    std::string meta;
+    if (read_whole_file(m_dir + "/indexes.json", meta))
+    {
+        jvalue m;
+        if (json::json_reader(meta).document(m))
+            for (const auto& [uid, info] : m.members)
+            {
+                auto a = std::make_unique<api_index>();
+                a->uid = uid;
+                if (const jvalue* c = value_at(info, "createdAt"))
+                    std::from_chars(c->s.data(), c->s.data() + c->s.size(), a->created_ns);
+                if (const jvalue* u = value_at(info, "updatedAt"))
+                    std::from_chars(u->s.data(), u->s.data() + u->s.size(), a->updated_ns);
+                if (const jvalue* p = value_at(info, "partitions"))
+                    std::from_chars(p->s.data(), p->s.data() + p->s.size(), a->partitions);
+                a->partitions = std::clamp<uint32_t>(a->partitions, 1, 64);
+                std::string err;
+                if (!open_parts(*a, std::nullopt, false, err) || !a->current())
+                {
+                    LOG_ERROR(("search " + std::string(m_owner.get_name()) + ": index " + uid + ": " + err).c_str());
+                    continue;
+                }
+                take_settings(*a);
+                m_indexes[uid] = std::move(a);
+            }
+    }
+    // Shard 0 keeps the keys; the others read what it wrote.
+    if (!load_api_keys() && m_shard == 0)
     {
         // Meilisearch's four default keys, made once.
         const int64_t now = now_ns();
@@ -190,8 +367,10 @@ bool search_run::start(std::string& why)
         if (!m_notify->open(m_dir, ".notify", m_owner.get_shard_index(), [](std::string_view) { return true; }, why))
             return false;
     }
-    load_tasks();
-    if (const std::string path(m_owner.get_schema_path()); !path.empty())
+    // Shard 0 keeps the tasks, and alone runs them.
+    if (m_shard == 0)
+        load_tasks();
+    if (const std::string path(m_owner.get_schema_path()); !path.empty() && m_shard == 0)
     {
         m_schema.set_path(path);
         if (!m_schema.refresh(read_schema, why))
@@ -203,6 +382,9 @@ bool search_run::start(std::string& why)
         why = "cannot open the task log in " + m_dir;
         return false;
     }
+    if (m_nshards > 1)
+        if (auto* mgr = m_owner.get_runtime_manager())
+            m_peers = std::make_unique<socketley::ipc::channel_transport>(&mgr->requests(), std::string(m_owner.get_name()));
     m_lane.name("search-write");
     if (!m_lane.attach(m_io))
         m_lane.stop();
@@ -222,6 +404,9 @@ void search_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    *m_alive = false;
+    if (m_peers)
+        m_peers->stop();
     m_http.stop();
     if (m_notify)
         m_notify->stop();
@@ -264,7 +449,9 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
             return;
         m_http.sweep(wall::now_sec_coarse(), idle_secs);
         for (auto& [uid, ix] : m_indexes)
-            ix->ix->collect();
+            for (auto& p : ix->parts)
+                if (p)
+                    p->collect();
         // Each index's bytes on disk, walked here once a tick rather than at each look at the stats.
         m_fig.disk.clear();
         for (const auto& [uid, ix] : m_indexes)
@@ -311,7 +498,7 @@ std::string search_run::stats() const
 {
     uint64_t docs = 0;
     for (const auto& [uid, ix] : m_indexes)
-        docs += ix->ix->current()->size();
+        docs += ix->documents();
     size_t pending = 0;
     for (const auto& t : m_tasks)
         pending += t->status == "enqueued" || t->status == "processing";
@@ -327,12 +514,14 @@ std::string search_run::stats() const
     // Each index: its documents, segments, bytes on disk as the last tick walked them and in memory.
     for (const auto& [uid, ix] : m_indexes)
     {
-        const auto v = ix->ix->current();
-        line("documents_", uid, v->size());
-        line("segments_", uid, v->segs.size());
+        size_t segs = 0;
+        for (const auto& v : ix->views())
+            segs += v->segs.size();
+        line("documents_", uid, ix->documents());
+        line("segments_", uid, segs);
         const auto d = m_fig.disk.find(uid);
         line("disk_bytes_", uid, d == m_fig.disk.end() ? 0 : d->second);
-        line("memory_bytes_", uid, v->memory());
+        line("memory_bytes_", uid, ix->memory());
     }
     std::map<std::string, uint64_t> by_status;
     for (const auto& t : m_tasks)
@@ -475,7 +664,7 @@ void search_run::save_meta()
             out += ',';
         first = false;
         out += jstr(uid) + ":{\"createdAt\":\"" + std::to_string(ix->created_ns) + "\",\"updatedAt\":\"" +
-               std::to_string(ix->updated_ns) + "\"}";
+               std::to_string(ix->updated_ns) + "\",\"partitions\":" + std::to_string(ix->partitions) + "}";
     }
     out += "}";
     const std::string path = m_dir + "/indexes.json";
@@ -603,6 +792,16 @@ std::optional<api_error> search_run::authenticate_key(const request& r, const st
     std::string why;
     if (!reload_keys(why))
         LOG_WARN(("search " + std::string(m_owner.get_name()) + ": " + why).c_str());
+    // A shard other than 0 takes the keys shard 0 made through /keys once it wrote them.
+    if (m_shard != 0)
+    {
+        struct stat st{};
+        const int64_t mt = ::stat((m_dir + "/keys.json").c_str(), &st) == 0
+                               ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec
+                               : -1;
+        if (mt != m_keys_json_mtime)
+            load_api_keys();
+    }
     if (r.authorization.rfind("Bearer", 0) != 0)
         return api_fail("missing_authorization_header",
                         "The Authorization header is missing. It must use the bearer authorization method.");
@@ -973,16 +1172,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             answer(c, wait, r.origin);
             continue;
         }
-        size_t at = 0;
-        while (at < r.path.size())
-        {
-            while (at < r.path.size() && r.path[at] == '/')
-                ++at;
-            const size_t end = r.path.find('/', at);
-            if (at < r.path.size())
-                r.parts.push_back(url_decode(r.path.substr(at, end == std::string::npos ? std::string::npos : end - at)));
-            at = end == std::string::npos ? r.path.size() : end;
-        }
+        r.parts = path_parts(r.path);
         // The API the request speaks: one --apis leaves out is not found, one named but not answered yet is 501.
         if (const std::string_view api = api_of(r, typesense_key); api != "meilisearch")
         {
@@ -995,6 +1185,12 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                                  .json();
             count_request(r, api, other.status, 0);
             answer(c, other, r.origin);
+            continue;
+        }
+        // With shards, every request but a search is shard 0's, which keeps the tasks, the keys and the indexes' list.
+        if (m_nshards > 1 && m_shard != 0 && !answered_here(r))
+        {
+            forward_to_leader(c, r, from);
             continue;
         }
         const int64_t started = now_ns();
@@ -1053,15 +1249,22 @@ void search_run::call(uint64_t ticket, std::string_view json)
         r.body = body->s;
         r.content_type = "application/json";
     }
-    size_t at = 0;
-    while (at < r.path.size())
+    r.parts = path_parts(r.path);
+    if (m_nshards > 1 && m_shard != 0 && !answered_here(r))
     {
-        while (at < r.path.size() && r.path[at] == '/')
-            ++at;
-        const size_t end = r.path.find('/', at);
-        if (at < r.path.size())
-            r.parts.push_back(url_decode(r.path.substr(at, end == std::string::npos ? std::string::npos : end - at)));
-        at = end == std::string::npos ? r.path.size() : end;
+        // A script's write goes to shard 0 as it was sent, waiting there for its task if it asked to.
+        if (!m_peers)
+        {
+            reply(503, api_fail("internal", "The shards cannot reach each other.").json());
+            return;
+        }
+        m_peers->call(0, std::string(call_marker) + std::string(json), [mgr, ticket](bool ok, std::string_view answer) {
+            mgr->requests().complete_deferred(
+                ticket, request_status::ok,
+                ok ? std::string(answer)
+                   : "{\"status\":503,\"body\":" + api_fail("internal", "Shard 0 did not answer.").json() + "}");
+        });
+        return;
     }
     const int64_t started = now_ns();
     const response out = route(r);
