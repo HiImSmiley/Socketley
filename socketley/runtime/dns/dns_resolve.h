@@ -149,6 +149,8 @@ public:
         uint64_t queries{0}, hits{0}, misses{0}, stale{0}, local{0}, blocked{0}, refused{0}, rate_limited{0},
             servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0}, machine_zones_read{0},
             lua_calls{0};
+        // SVCB answers of Discovery of Designated Resolvers (_dns.resolver.arpa, _dns.<domain>).
+        uint64_t ddr{0};
     };
     const counters& counted() const { return m_c; }
 
@@ -281,6 +283,13 @@ private:
     // Whether `name` is blocked for that client, with why: the policy's allow and deny, then the lists, none while
     // its group is paused.
     bool blocked(std::string_view name, char (&why)[160]) const;
+    // Discovery of Designated Resolvers (RFC 9462): the SVCB records of this resolver's encrypted transports, made at
+    // start from --dot, --doq, --doh and the first --domain (none without a domain, where no certificate names it),
+    // answered for _dns.resolver.arpa (opportunistic) and _dns.<domain> (verified discovery).
+    void build_ddr();
+    size_t ddr_answer(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp) const;
+    std::vector<std::string> m_ddr;
+    std::string m_ddr_name;
     // A blocked answer counted: in all, by the list or the policy that blocked it (the last blocked() said which),
     // and by the asking client's group.
     void count_blocked();

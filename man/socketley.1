@@ -16600,6 +16600,29 @@ answered here and never asked about:
 .B home.arpa
 and the reverse zones of the private, loopback, link\-local, shared and
 documentation blocks (RFC 6303) as names that do not exist.
+.B resolver.arpa
+is empty but for its SVCB question: with a
+.B \-\-domain
+and an encrypted transport,
+.B _dns.resolver.arpa
+(and
+.BI _dns. domain
+for a client that checks it against the certificate) is answered with an SVCB
+record for each of DoH
+.RB ( alpn=h2 ,
+.BR dohpath=/dns\-query{?dns} ),
+DoT
+.RB ( alpn=dot )
+and DoQ
+.RB ( alpn=doq ),
+their ports where they are not 443 and 853, and the addresses of
+.B \-\-publish
+and
+.B \-\-bind
+as hints: Discovery of Designated Resolvers (RFC 9462), by which Windows 11,
+iOS and macOS move from port 53 to an encrypted transport by themselves.
+Counted as
+.BR ddr_answers .
 .PP
 Every answer is validated (DNSSEC, RFC 4033 to 4035): each set checked with
 the keys of the zone that signs it, each zone's keys with the DS records its

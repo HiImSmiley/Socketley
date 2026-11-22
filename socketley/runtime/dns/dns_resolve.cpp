@@ -2,6 +2,7 @@
 #include "dns_instance.h"
 
 #include "../../shared/dns/special_use.h"
+#include "../../shared/dns/svcb.h"
 #include "../../shared/dns/text.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/ipc/memfd_region.h"
@@ -78,6 +79,9 @@ std::string_view runtime_option(const uint8_t* q, size_t len)
 
 constexpr uint32_t blocked_ttl = 10;
 constexpr uint32_t local_ttl = 300;
+// How long a client keeps what _dns.resolver.arpa said; a port moved by an edit and a restart reaches it within this.
+constexpr uint32_t ddr_ttl = 300;
+constexpr std::string_view resolver_arpa_dns{"\x04_dns\x08resolver\x04" "arpa\x00", 20};
 
 std::string_view trim(std::string_view s)
 {
@@ -375,6 +379,7 @@ bool resolve_role::start(std::string& why)
         return false;
     }
     m_block_from = std::string(m_owner.get_block_answer());
+    build_ddr();
 
     resolver_options o;
     const uint16_t port = settings::number<uint16_t>("SOCKETLEY_DNS_UPSTREAM_PORT").value_or(53);
@@ -1370,6 +1375,112 @@ size_t resolve_role::policy_answer(const query_view& q, const uint8_t* query,
     return finish_answer(q, out, at, cap, tcp, ede::none, {});
 }
 
+void resolve_role::build_ddr()
+{
+    m_ddr.clear();
+    m_ddr_name.clear();
+    // The resolver's name: the first --domain that is a name (not a *. pattern of device ids).
+    std::string domain;
+    for (std::string_view rest = m_owner.get_domains(); !rest.empty();)
+    {
+        const size_t comma = rest.find(',');
+        const std::string_view d = trim(rest.substr(0, comma));
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        if (!d.empty() && !d.starts_with("*."))
+        {
+            domain.assign(d);
+            break;
+        }
+    }
+    std::string target;
+    if (domain.empty() || !name_from_text(domain.back() == '.' ? domain : domain + ".", {}, target))
+        return;
+    // The addresses to try it at: --publish's, and --bind's when it names one.
+    svcb::record base;
+    base.target = target;
+    std::string csv(m_owner.get_publish());
+    if (!m_owner.get_bind_address().empty())
+        csv += (csv.empty() ? "" : ",") + std::string(m_owner.get_bind_address());
+    for (std::string_view rest = csv; !rest.empty();)
+    {
+        const size_t comma = rest.find(',');
+        const std::string a(trim(rest.substr(0, comma)));
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        in_addr a4{};
+        in6_addr a6{};
+        if (::inet_pton(AF_INET, a.c_str(), &a4) == 1 && a4.s_addr != 0 && base.ipv4hint.size() < 8)
+        {
+            std::array<uint8_t, 4> h{};
+            std::memcpy(h.data(), &a4, 4);
+            if (std::find(base.ipv4hint.begin(), base.ipv4hint.end(), h) == base.ipv4hint.end())
+                base.ipv4hint.push_back(h);
+        }
+        else if (::inet_pton(AF_INET6, a.c_str(), &a6) == 1 && !IN6_IS_ADDR_UNSPECIFIED(&a6) && base.ipv6hint.size() < 8)
+        {
+            std::array<uint8_t, 16> h{};
+            std::memcpy(h.data(), &a6, 16);
+            if (std::find(base.ipv6hint.begin(), base.ipv6hint.end(), h) == base.ipv6hint.end())
+                base.ipv6hint.push_back(h);
+        }
+    }
+    uint16_t priority = 1;
+    // DoH first, as the browsers and Windows ask for it; its port only where it is not 443, the entrance's.
+    if (m_owner.serves_doh())
+    {
+        svcb::record r = base;
+        r.priority = priority++;
+        r.alpn = {"h2"};
+        if (m_owner.doh_own_tls() && m_owner.get_doh_port() != 443)
+            r.port = m_owner.get_doh_port();
+        r.dohpath = "/dns-query{?dns}";
+        m_ddr.push_back(svcb::encode(r));
+    }
+    if (m_owner.get_dot_port())
+    {
+        svcb::record r = base;
+        r.priority = priority++;
+        r.alpn = {"dot"};
+        if (m_owner.get_dot_port() != 853)
+            r.port = m_owner.get_dot_port();
+        m_ddr.push_back(svcb::encode(r));
+    }
+    if (m_owner.get_doq_port())
+    {
+        svcb::record r = base;
+        r.priority = priority++;
+        r.alpn = {"doq"};
+        if (m_owner.get_doq_port() != 853)
+            r.port = m_owner.get_doq_port();
+        m_ddr.push_back(svcb::encode(r));
+    }
+    if (!m_ddr.empty())
+        m_ddr_name = std::string("\x04_dns", 5) + target;
+}
+
+size_t resolve_role::ddr_answer(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp) const
+{
+    std::memcpy(out, query, q.question_end);
+    finish_header(q, out, rcode::NOERROR, false);
+    size_t at = q.question_end;
+    uint16_t count = 0;
+    for (const std::string& rd : m_ddr)
+    {
+        if (at + 12 + rd.size() > cap)
+            break;
+        wr16(out + at, 0xC00C);
+        wr16(out + at + 2, type::SVCB);
+        wr16(out + at + 4, rclass::IN);
+        wr32(out + at + 6, ddr_ttl);
+        wr16(out + at + 10, static_cast<uint16_t>(rd.size()));
+        std::memcpy(out + at + 12, rd.data(), rd.size());
+        at += 12 + rd.size();
+        ++count;
+    }
+    wr16(out + 6, count);
+    wr16(out + 8, 0);
+    return finish_answer(q, out, at, cap, tcp, ede::none, {});
+}
+
 size_t resolve_role::block_with(const query_view& q, const uint8_t* query, std::string_view text, uint8_t* out,
                                 size_t cap, bool tcp) const
 {
@@ -1738,6 +1849,14 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
 
     // Names answered here and never asked about.
     m_how = "local";
+    // _dns.<domain> is asked by a client verifying what _dns.resolver.arpa said (RFC 9462 4.2): the same records.
+    if (q.qtype == type::SVCB && !m_ddr_name.empty() && q.name() == m_ddr_name)
+    {
+        ++m_c.local;
+        ++m_c.ddr;
+        n = ddr_answer(q, query, out, cap, tcp);
+        return outcome::answered;
+    }
     std::string_view zone;
     // A name the operator forwards is the forwarder's, a home network's reverse zone to its router most of all.
     switch (forwarded(q.name()) ? special_name::none : classify_special(q.name(), &zone))
@@ -1763,7 +1882,14 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
             return outcome::answered;
         case special_name::resolver:
             ++m_c.local;
-            n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+            // _dns.resolver.arpa's SVCB names this resolver's encrypted transports; the rest of the zone is empty.
+            if (q.qtype == type::SVCB && q.name() == resolver_arpa_dns && !m_ddr.empty())
+            {
+                ++m_c.ddr;
+                n = ddr_answer(q, query, out, cap, tcp);
+            }
+            else
+                n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
             return outcome::answered;
         case special_name::none:
             break;
@@ -2272,6 +2398,7 @@ std::string resolve_role::stats_lines() const
         << "cache_prefetch:" << m_c.prefetch << "\n"
         << "cache_bytes:" << m_cache.entries_bytes() << "\n"
         << "local_answers:" << m_c.local << "\n"
+        << "ddr_answers:" << m_c.ddr << "\n"
         << "blocked:" << m_c.blocked << "\n"
         << "rate_limited:" << m_c.rate_limited << "\n"
         << "resolver_servfail:" << m_c.servfail << "\n"
