@@ -45,6 +45,8 @@ public:
         uint64_t requests{0}, get{0}, post{0}, refused{0}, forbidden{0};
         // Of the requests, those asked in JSON (?name=&type=, doh_json.h).
         uint64_t json{0};
+        // Apple profiles handed out by their one-time links.
+        uint64_t profiles{0};
         // Of the requests, those the entrance handed over through the DoH mailbox.
         uint64_t direct{0};
         // Client connections the entrance handed over whole, and the HTTP/2 streams they opened.
@@ -70,6 +72,10 @@ private:
     struct h2_conn;
     struct h2_stream;
     void respond(conn& c, int status, std::string_view type, std::string_view body, uint32_t max_age = 0);
+    // A device's Apple profile at /profile/<token> (the `profile` verb's link): true when `path` is one, with the
+    // profile in `body`, or `body` empty for a token that is not there, has been fetched, or is a day old. The link's
+    // file is removed as it is read, and only the shard whose removal succeeds answers it, so it works once.
+    bool take_profile(std::string_view path, std::string& body);
     // The server a connection is of: the loopback listener's, or that of the connections handed over.
     socketley::http::conn_server& server_of(const conn& c);
 

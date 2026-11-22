@@ -404,11 +404,39 @@ std::string usage(std::string_view verb)
                "record del <name> [type [value]] | record list";
     if (verb == "device")
         return "usage: device add <name> [--group <group>] | device del <name> | device show <name> | device list";
+    if (verb == "profile")
+        return "usage: profile <device> [--dot]";
     return {};
 }
 
 constexpr std::string_view shard0_verbs[] = {"lookup", "lists", "log", "block", "allow", "pause",
-                                             "group", "client", "record", "device"};
+                                             "group", "client", "record", "device", "profile"};
+
+// 128 random bits in the 32 letters and digits of base32 (lower case), 26 of them: a label of a DoT name, a segment of
+// a DoH path, a token of a link. Empty when the system has no randomness to give.
+std::string random_label()
+{
+    uint8_t raw[16];
+    if (!socketley::random_bytes(raw, sizeof raw))
+        return {};
+    std::string id;
+    static constexpr char alphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const uint8_t b : raw)
+    {
+        acc = (acc << 8) | b;
+        bits += 8;
+        while (bits >= 5)
+        {
+            id += alphabet[(acc >> (bits - 5)) & 31];
+            bits -= 5;
+        }
+    }
+    if (bits > 0)
+        id += alphabet[(acc << (5 - bits)) & 31];
+    return id;
+}
 
 }   // namespace
 
@@ -762,6 +790,59 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
             std::move(done));
         return true;
     }
+    if (verb == "profile")
+    {
+        if (const std::string u = a.unknown({"--dot"}); !u.empty())
+            return refuse("profile does not take " + u), true;
+        if (a.plain.size() != 1)
+            return refuse("profile and a device's name"), true;
+        const std::string dev = a.plain[0];
+        const socketley::dns::policy_device* d = nullptr;
+        for (const auto& x : m_policy.device_list())
+            if (x.name == dev)
+                d = &x;
+        if (!d)
+            return refuse("no device is called " + dev + "; device add " + dev + " makes one"), true;
+        std::string domain(m_owner.get_domains().substr(0, m_owner.get_domains().find(',')));
+        if (domain.starts_with("*."))
+            domain.erase(0, 2);
+        if (domain.empty())
+            return refuse("profile names the resolver by its --domain, the name its certificate is for"), true;
+        // The link is fetched from the DoH listener, through the entrance or on its own TLS.
+        if (!m_owner.serves_doh())
+            return refuse("profile's link is fetched over DoH, and this resolver has no --doh"), true;
+        const bool dot = a.has("--dot");
+        if (dot && !m_owner.get_dot_port())
+            return refuse("profile --dot sets DoT, and this resolver has no --dot"), true;
+        const std::string port = m_owner.doh_own_tls() && m_owner.get_doh_port() != 443
+                                     ? ":" + std::to_string(m_owner.get_doh_port())
+                                     : std::string();
+        const std::string server = dot ? d->id + "." + domain : "https://" + domain + port + "/dns-query/" + d->id;
+        const std::string token = random_label();
+        if (token.empty())
+            return refuse("no randomness for a link"), true;
+        const std::string link = "https://" + domain + port + "/profile/" + token;
+        const std::string dir = profiles_dir();
+        off_loop(
+            [dir, token, dev, dot, server, link](bool&) -> std::string {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                ::chmod(dir.c_str(), 0700);
+                // Links not fetched within their day are swept as the next is made.
+                const auto now = std::filesystem::file_time_type::clock::now();
+                for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+                    if (std::error_code t; now - it->last_write_time(t) > std::chrono::hours(24) && !t)
+                        std::filesystem::remove(it->path(), t);
+                const std::string body = dev + "\n" + (dot ? "tls" : "https") + "\n" + server + "\n";
+                std::string why;
+                if (!socketley::replace_file(dir + "/" + token, body, socketley::durability::data, &why, 0600))
+                    return "error: the link could not be stored: " + why + "\n";
+                return "profile of " + dev + " (" + (dot ? "DoT" : "DoH") + "), a link that works once, for a day:\n" +
+                       link + "\n" + socketley::qr::terminal(link);
+            },
+            std::move(done));
+        return true;
+    }
     if (verb == "group" || verb == "client" || verb == "record" || verb == "device")
     {
         const std::string sub = a.plain.empty() ? std::string() : a.plain[0];
@@ -1005,25 +1086,9 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
         }
         const std::string group = a.get("--group");
         // 128 bits, in the 26 letters and digits of a name's label, so it fits a DoT name and a DoH path alike.
-        uint8_t raw[16];
-        if (!socketley::random_bytes(raw, sizeof raw))
+        const std::string id = random_label();
+        if (id.empty())
             return refuse("no randomness for a device's id"), true;
-        std::string id;
-        static constexpr char alphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
-        uint32_t acc = 0;
-        int bits = 0;
-        for (const uint8_t b : raw)
-        {
-            acc = (acc << 8) | b;
-            bits += 8;
-            while (bits >= 5)
-            {
-                id += alphabet[(acc >> (bits - 5)) & 31];
-                bits -= 5;
-            }
-        }
-        if (bits > 0)
-            id += alphabet[(acc << (5 - bits)) & 31];
         off_loop(
             [policy_path, dev, id, group, show](bool& changed) {
                 std::string out = edit_policy(

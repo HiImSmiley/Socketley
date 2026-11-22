@@ -2576,7 +2576,8 @@ std::string dns_instance::stats_lines() const
             << "doh_handed:" << d.handed << "\n"
             << "doh_h2_streams:" << d.h2_streams << "\n"
             << "doh_handed_refused:" << d.handed_refused << "\n"
-            << "doh_json:" << d.json << "\n";
+            << "doh_json:" << d.json << "\n"
+            << "doh_profiles:" << d.profiles << "\n";
     }
     return out.str();
 }

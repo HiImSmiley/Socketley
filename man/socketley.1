@@ -16945,6 +16945,26 @@ and the URL as a QR code in the terminal (light modules drawn, for a dark
 background).
 .B show
 says it again.
+.TP
+.BI "profile " device " \fR[\fB\-\-dot\fR]"
+A link to the device's Apple configuration profile
+.RI ( .mobileconfig ,
+payload
+.BR com.apple.dnsSettings.managed ,
+unsigned, so iOS and macOS install it after saying it is not verified) that
+sets the device's DNS to the resolver's DoH URL with its id, or with
+.B \-\-dot
+to DoT at the id's name. The link is
+.BI https:// domain /profile/ token
+on the DoH listener (through the entrance, or on its own TLS), with a token of
+128 random bits; it answers once, within a day, and is gone after
+.RI ( state\-dir /dns/ name .resolver/profiles/).
+Printed with its QR code. Requires
+.BR \-\-domain ,
+.B \-\-doh
+and, for
+.BR \-\-dot ,
+.BR \-\-dot .
 .SS Names runtimes are reached by
 Whenever the names of its runtimes change, the daemon writes them into
 .IR state\-dir /.dns/names .

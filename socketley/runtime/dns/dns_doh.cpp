@@ -3,6 +3,7 @@
 #include "dns_resolve.h"
 
 #include "../../shared/crypto/tls_context.h"
+#include "../../shared/dns/apple_profile.h"
 #include "../../shared/dns/doh_box.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/http/doh.h"
@@ -31,8 +32,11 @@
 #include <sys/un.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <ctime>
 
 #include <algorithm>
 #include <charconv>
@@ -590,6 +594,47 @@ void doh_server::take_connection(int fd, std::string_view alt_svc, std::string_v
     m_making_handed = false;
 }
 
+bool doh_server::take_profile(std::string_view path, std::string& body)
+{
+    static constexpr std::string_view prefix = "/profile/";
+    if (!path.starts_with(prefix))
+        return false;
+    body.clear();
+    const std::string_view token = path.substr(prefix.size());
+    // A token is 26 of base32's letters and digits; anything else names no file.
+    if (token.size() != 26 || !std::all_of(token.begin(), token.end(), [](char ch) {
+            return (ch >= 'a' && ch <= 'z') || (ch >= '2' && ch <= '7');
+        }))
+        return true;
+    const std::string file = m_role.profiles_dir() + "/" + std::string(token);
+    const int fd = ::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return true;
+    struct stat st{};
+    char buf[2048];
+    ssize_t n = -1;
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < static_cast<off_t>(sizeof buf) &&
+        ::time(nullptr) - st.st_mtime < 86400)
+        n = ::read(fd, buf, sizeof buf);
+    ::close(fd);
+    // Gone for every shard at once; one that finds it gone already answers 404.
+    if (::unlink(file.c_str()) != 0 || n <= 0)
+        return true;
+    const std::string_view text(buf, static_cast<size_t>(n));
+    const size_t a = text.find('\n'), b = a == std::string_view::npos ? a : text.find('\n', a + 1),
+                 c = b == std::string_view::npos ? b : text.find('\n', b + 1);
+    if (c == std::string_view::npos)
+        return true;
+    socketley::dns::apple_profile::spec sp;
+    sp.runtime = std::string(m_owner.get_name());
+    sp.device = std::string(text.substr(0, a));
+    sp.doh = text.substr(a + 1, b - a - 1) == "https";
+    sp.server = std::string(text.substr(b + 1, c - b - 1));
+    body = socketley::dns::apple_profile::make(sp);
+    ++m_c.profiles;
+    return true;
+}
+
 void doh_server::respond(conn& c, int status, std::string_view type, std::string_view body, uint32_t max_age)
 {
     std::string& o = c.out;
@@ -664,6 +709,16 @@ void doh_server::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         const bool ours = v.path == socketley::http::doh::path ||
                           (v.path.size() > socketley::http::doh::path.size() &&
                            v.path.substr(0, socketley::http::doh::path.size() + 1) == "/dns-query/");
+        if (std::string profile; take_profile(v.path, profile))
+        {
+            c->in.consume(v.head_len + v.body_len);
+            c->keep_alive = !v.close;
+            if (profile.empty())
+                respond(*c, 404, "text/plain", "this link was used already, or is older than a day\n");
+            else
+                respond(*c, 200, socketley::dns::apple_profile::media_type, profile);
+            continue;
+        }
         namespace doh_json = socketley::http::doh_json;
         const bool json = method == "GET" && (v.path == doh_json::path || (ours && doh_json::wanted(query, accept)));
         c->in.consume(v.head_len + v.body_len);
@@ -859,6 +914,22 @@ void doh_server::h2_ask(const std::shared_ptr<conn>& c, uint32_t sid)
     st.asked = true;
     ++m_c.requests;
     // "GET /dns-query?dns=... HTTP/1.1", as the driver writes the stream's pseudo-headers (shared/http/doh_h2.h).
+    {
+        const size_t sp1 = st.head.find(' ');
+        const size_t sp2 = sp1 == std::string::npos ? sp1 : st.head.find(' ', sp1 + 1);
+        if (sp2 != std::string::npos)
+        {
+            const std::string_view target = std::string_view(st.head).substr(sp1 + 1, sp2 - sp1 - 1);
+            if (std::string profile; take_profile(target.substr(0, target.find('?')), profile))
+            {
+                if (profile.empty())
+                    h2_answer(c, sid, 404, "text/plain", "this link was used already, or is older than a day\n", -1);
+                else
+                    h2_answer(c, sid, 200, socketley::dns::apple_profile::media_type, profile, -1);
+                return;
+            }
+        }
+    }
     doh::stream_question q;
     if (const int status = doh::take_stream(st.head, st.body, q); status != 0)
     {

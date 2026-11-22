@@ -153,6 +153,9 @@ public:
         uint64_t ddr{0};
     };
     const counters& counted() const { return m_c; }
+    std::string resolver_dir() const;
+    // A device's Apple profile link (`profile`) waits here, a file named by its token, until it is fetched once.
+    std::string profiles_dir() const { return resolver_dir() + "/profiles"; }
 
 private:
     struct exchange;
@@ -387,7 +390,6 @@ private:
     };
     std::vector<std::unique_ptr<verb_job>> m_jobs;
     void off_loop(std::function<std::string(bool& policy_changed)> work, verb_done then);
-    std::string resolver_dir() const;
     // A lookup's question answered as a client's would be, then said as text (dns_verbs.cpp).
     void lookup(const std::vector<std::string>& words, verb_done done);
     // The servers asked while a traced lookup runs, each a line; null while none does.
