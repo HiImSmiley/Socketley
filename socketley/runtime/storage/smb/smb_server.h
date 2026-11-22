@@ -153,6 +153,9 @@ public:
     // Ended at once, as a revocation ends it.
     void disconnect() { end(); }
     void count_answer(uint16_t command, uint32_t status);
+    // Whether a request it took is still to be answered: one being worked on, one waiting (a lock, CHANGE_NOTIFY),
+    // one not yet taken up.
+    bool owes_answers() const { return m_inflight > 0 || !m_pending.empty() || !m_arrivals.empty(); }
 
 private:
     struct tree

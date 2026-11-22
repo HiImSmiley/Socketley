@@ -59,6 +59,7 @@ public:
     void serve(const std::shared_ptr<http::server_conn>& c) override;
     void accepted(const std::shared_ptr<http::server_conn>& c) override;
     void closing(const std::shared_ptr<http::server_conn>& c) override;
+    bool exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const override;
 
 private:
     friend class quic_side;
@@ -83,6 +84,10 @@ private:
         void serve(const std::shared_ptr<http::server_conn>& c) override { m_l.serve(c); }
         void accepted(const std::shared_ptr<http::server_conn>& c) override { m_l.accepted(c); }
         void closing(const std::shared_ptr<http::server_conn>& c) override { m_l.closing(c); }
+        bool exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const override
+        {
+            return m_l.exchange_of(c, half_closed, answer_owed);
+        }
 
     private:
         listener& m_l;

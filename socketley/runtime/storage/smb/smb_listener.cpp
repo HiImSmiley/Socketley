@@ -392,6 +392,17 @@ size_t listener::sessions() const
     return n;
 }
 
+// SMB states what invariant (1b) needs: the client's FIN, and whether a request it sent is still to be answered.
+bool listener::exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const
+{
+    const auto* s = static_cast<const conn*>(&c);
+    if (!s->smb)
+        return false;
+    half_closed = c.read_eof || c.eof_seen;
+    answer_owed = s->smb->owes_answers();
+    return true;
+}
+
 void listener::describe(std::vector<session_view>& sessions, std::vector<open_view>& opens) const
 {
     const auto each = [&](const std::shared_ptr<http::server_conn>& c)

@@ -1,4 +1,5 @@
 #include "conn_server.h"
+#include "../util/invariants.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -496,8 +497,41 @@ bool conn_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
         else
             flush(c);
     }
+#ifdef SOCKETLEY_INVARIANTS
+    check_live(*c);
+#endif
     return true;
 }
+
+#ifdef SOCKETLEY_INVARIANTS
+// (1) and (1b) over a connection: its ring operations one half, the runtime's work for it (an answer made on a later
+// turn, one the runtime says it owes) the other, which nothing on the ring stands for.
+void conn_server::check_live(const server_conn& c) const
+{
+    skl_inv::half a{}, b{};
+    if (!c.dead)
+    {
+        a.present   = true;
+        a.in_flight = c.rd.pending || c.wr_pending || c.cn_pending || c.pl_pending;
+        a.queued    = c.unsent() > 0;
+        a.fd        = c.fd;
+    }
+    skl_inv::exchange x{};
+    bool half_closed = false, owed = false;
+    if (!c.dead && m_hooks.exchange_of(c, half_closed, owed))
+    {
+        x.stated      = true;
+        x.half_closed = half_closed;
+        x.answer_owed = owed;
+    }
+    if (!c.dead && (c.waiting || owed))
+    {
+        b.present   = true;
+        b.in_flight = true;
+    }
+    SKL_INV_PAIR_X("conn_server::on_cqe", a, b, x);
+}
+#endif
 
 void conn_server::arm_read(const std::shared_ptr<server_conn>& c)
 {

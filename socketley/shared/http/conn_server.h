@@ -172,6 +172,14 @@ public:
     virtual bool fin_at_once(const server_conn&) const { return true; }
     // A dial() came to `res`: 0 connected and reading, or a negative errno, after which the connection is let go.
     virtual void connected(const std::shared_ptr<server_conn>&, int /*res*/) {}
+    // What a connection waits for, as invariant (1b) reads it (AGENTS.md what_the_invariants_cannot_see): whether its
+    // client has half-closed and whether this runtime still owes it an answer; false for a runtime that does not say,
+    // and then (1b) is silent on its connections.
+    virtual bool exchange_of(const server_conn&, bool& half_closed, bool& answer_owed) const
+    {
+        (void)half_closed, (void)answer_owed;
+        return false;
+    }
 };
 
 // take_request() for the request at the front of `c.in`: one whose head is whole and whose body is not is shown to
@@ -373,6 +381,9 @@ private:
     bool m_ktls{false};
     size_t m_ktls_min{64u << 10};
     conn_hooks& m_hooks;
+#ifdef SOCKETLEY_INVARIANTS
+    void check_live(const server_conn& c) const;
+#endif
     size_t m_max_conns;
     bool m_bounded{false};
     size_t m_unfinished_max{unfinished_default};
