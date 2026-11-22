@@ -612,8 +612,12 @@ void search_run::run_batch(std::vector<task*> batch)
                     break;
                 pk_hint = t->primary_key;
             }
+            const bool may_acl = t->body.substr(0, t->body.find('\n')).find(" acl") != std::string::npos;
             for (auto& d : docs)
             {
+                // `_acl` from a writer without the master key is dropped, the index's default standing for it.
+                if (!may_acl)
+                    std::erase_if(d.members, [](const auto& m) { return m.first == "_acl"; });
                 // on_index changes a document or drops it before it is analysed; one that raised fails the batch.
                 if (scripted)
                 {

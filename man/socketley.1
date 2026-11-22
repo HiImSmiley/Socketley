@@ -22925,6 +22925,26 @@ admin keys and their tenant tokens work. A key of the file that is not admin
 searches and reads every index. Semantic and hybrid search, embedders and the
 Elasticsearch and Typesense APIs come later; an embedder is refused with a
 message.
+.PP
+A document may name who finds it in
+.BR _acl ,
+a list of tokens:
+.B anyone
+(any asker),
+.B signed\-in
+(any account of
+.BR \-\-idp ),
+.BI u: id
+(one account) and
+.BI k: key
+(the asker of one key, by its name). A search, its count and its facets
+then take only the documents whose
+.B _acl
+holds one of the asker's tokens; a document without
+.B _acl
+is found as before, and the master key finds every one.
+.B _acl
+is kept only from a write with the master key and dropped from any other.
 .TP
 .BI "\-\-keys " file
 The keys that may call it, absolute, one a line: name, secret of at least 16

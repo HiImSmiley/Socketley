@@ -1729,7 +1729,9 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
             return fail(err);
         t.type = "documentAdditionOrUpdate";
         t.received = docs.size();
-        t.body = kind + " " + std::string(1, delim) + (m == "PUT" ? " update" : " replace") + (skip ? " skip" : "") + "\n" + r.body;
+        // A document's `_acl` is kept only from a writer with the master key (8.4.1); `acl` in the head says so.
+        t.body = kind + " " + std::string(1, delim) + (m == "PUT" ? " update" : " replace") + (skip ? " skip" : "") +
+                 (w.master ? " acl" : "") + "\n" + r.body;
         t.details = "{\"receivedDocuments\":" + std::to_string(docs.size()) + ",\"indexedDocuments\":null}";
         ++m_owner.m_stat_writes;
         return enqueue(std::move(t));
@@ -1816,6 +1818,21 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
     }
     const auto v = ix->current();
     const index_settings& s = *v->settings;
+    // Rights: a document with `_acl` is found only by an asker holding one of its tokens (8.4.1); the master key sees
+    // every one, and one without `_acl` is found as before.
+    std::vector<std::string> tokens;
+    if (!w.master)
+    {
+        tokens.push_back("anyone");
+        if (w.key)
+            tokens.push_back("k:" + (w.key->name.empty() ? w.key->uid : w.key->name));
+        if (w.idp)
+        {
+            tokens.push_back("signed-in");
+            tokens.push_back("u:" + w.account.sub);
+        }
+        req.acl_tokens = &tokens;
+    }
     // An idp token's search is held to the index's tenantFilter, which may_index() found set.
     const schema_line* decl = declared(uid);
     const bool whole = decl && (decl->access == index_access::shared || open_to_anyone(decl->access));

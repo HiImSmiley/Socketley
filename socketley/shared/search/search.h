@@ -4,6 +4,7 @@
 // ranking rules one after the other as a bucket sort, ties in ordinal order. The hits come back as JSON objects
 // with what a Meilisearch hit carries: the displayed fields asked for, _formatted, _matchesPosition, the scores.
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -44,6 +45,15 @@ struct search_request
     // When ranking stops (steady clock, ns; 0 for never): what is not ranked by then follows in the order it has, as
     // Meilisearch does past searchCutoffMs.
     int64_t deadline_ns{0};
+    // Rights (8.4): the documents whose `_acl` holds one of these tokens, and with `acl_open` those with no `_acl`; null
+    // for no prefilter.
+    const std::vector<std::string>* acl_tokens{nullptr};
+    bool acl_open{true};
+    // A check of each candidate the tokens cannot decide (a policy's conditions): false leaves it out.  The hits are
+    // checked in ranking order; the total and the facets come from at most `recheck_limit` candidates checked, the
+    // total then a lower bound.
+    std::function<bool(ordinal)> recheck;
+    size_t recheck_limit{10000};
 };
 
 struct hit
@@ -75,6 +85,8 @@ struct search_result
     bool has_facets{false};
     // The deadline came before the ranking was done.
     bool cut{false};
+    // The total counts only the candidates checked, which were not all of them.
+    bool lower_bound{false};
     bitmap candidates;
 };
 

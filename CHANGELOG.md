@@ -261,6 +261,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   requests by operation, API and status; merges, the block cache, search and task times.
   `--shards n` keeps each new index in n partitions, each written by its own shard and read by all, so every
   shard answers searches over the whole index; shard 0 runs the tasks.
+  A document's `_acl` tokens (`anyone`, `signed-in`, `u:<id>`, `k:<key>`) limit who finds it, its count and its
+  facets with it; `searchCutoffMs` (1500 ms unset) and `--query-timeout` end the ranking early, marked by
+  `X-Socketley-Cutoff`.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search-repartition <search> <index> <n>`** (or `<search> repartition`): an index made again in n

@@ -1932,6 +1932,8 @@ void searcher::emit(std::vector<ordinal>& docs, std::vector<score_part>& stack)
             m_stop = true;
             return;
         }
+        if (m_r.recheck && !m_r.recheck(o))
+            continue;
         const auto dv = m_distinct_values.find("d");
         if (dv != m_distinct_values.end())
         {
@@ -1975,7 +1977,7 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
     }
     const bool distinct = m_distinct_values.count("d") != 0;
     // A whole bucket before the requested page needs no order inside it.
-    if (!distinct && !m_r.score_threshold && !m_r.show_score && !m_r.show_details &&
+    if (!distinct && !m_r.score_threshold && !m_r.show_score && !m_r.show_details && !m_r.recheck &&
         m_seen + docs.size() <= m_r.offset && m_out.size() + docs.size() <= m_r.offset)
     {
         m_seen += docs.size();
@@ -2913,6 +2915,22 @@ bool searcher::run(search_result& out, search_error& err)
         m_universe &= m_v.filtered(f, m_r.contains_enabled);
     if (m_r.allowed)
         m_universe &= *m_r.allowed;
+    // The asker's tokens against each document's `_acl`, before anything is counted.
+    if (m_r.acl_tokens)
+    {
+        const auto vals = m_v.values_of("_acl", false);
+        bitmap seen;
+        for (const std::string& t : *m_r.acl_tokens)
+        {
+            const std::string want = facet_norm(t);
+            const auto it = std::lower_bound(vals.strings.begin(), vals.strings.end(), want);
+            if (it != vals.strings.end() && *it == want)
+                seen |= vals.string_docs[static_cast<size_t>(it - vals.strings.begin())];
+        }
+        if (m_r.acl_open)
+            seen |= m_v.live - vals.exists;
+        m_universe &= seen;
+    }
     for (const qterm& t : m_q.negatives)
     {
         if (t.words.size() == 1)
@@ -3042,6 +3060,22 @@ bool searcher::run(search_result& out, search_error& err)
     bucket_sort(m_universe.to_vector(), 0, stack);
     out.total = m_universe.size() >= m_distinct_dropped ? m_universe.size() - m_distinct_dropped : 0;
     out.cut = m_cut;
+    // Counted and faceted over what was checked, never over what was not.
+    if (m_r.recheck)
+    {
+        std::vector<uint32_t> ok;
+        size_t looked = 0;
+        m_universe.each([&](uint32_t o) {
+            if (looked++ >= m_r.recheck_limit)
+                return false;
+            if (m_r.recheck(o))
+                ok.push_back(o);
+            return true;
+        });
+        out.candidates = bitmap::from_sorted(ok);
+        out.total = ok.size();
+        out.lower_bound = m_universe.size() > m_r.recheck_limit;
+    }
     if (m_stop && m_r.score_threshold)
         out.total = m_out.size();
     facets(out);
@@ -3184,6 +3218,7 @@ bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const sea
             return false;
         out.total += results[k].total;
         out.cut = out.cut || results[k].cut;
+        out.lower_bound = out.lower_bound || results[k].lower_bound;
         for (size_t i = 0; i < results[k].hits.size(); ++i)
         {
             hit& h = results[k].hits[i];
