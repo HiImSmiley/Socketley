@@ -10,6 +10,11 @@
 //   subscribe(runtime, topic, {group=, from=, batch=} | nil, fn)     -> id | nil, why; fn(records, partition, topic)
 //                                                                       returns false to be given them again
 //   unsubscribe(id)                                                 -> whether it was one
+//   produce_batch(runtime, topic, {{value=, key=, headers=}, ...} [, fn]) -> {{partition=, offset=} | {error=}, ...}
+//   topic(runtime, topic [, fn])                                    -> {id=, partitions=, config={k=v}} | nil, why
+//   create_topic(runtime, topic [, {partitions=, config={k=v}}] [, fn]) -> true | nil, why
+//   delete_topic(runtime, topic [, fn])                             -> true | nil, why
+// A call is made as `Runtime:<this runtime's name>`, which the channel stamps and an --acl of the stream judges.
 #ifndef SOCKETLEY_NO_LUA
 
 #include <cstdint>

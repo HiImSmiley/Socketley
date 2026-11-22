@@ -2638,6 +2638,48 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             });
             return;
         }
+        case verb::publish_batch:
+        {
+            std::string topic;
+            uint32_t n = 0;
+            if (!r.bytes(topic, 255) || !r.u32(n) || n > 100000)
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::write, acl_resource::topic, topic, why))
+                return answer(why);
+            if (n == 0)
+                return answer("");
+            // Each record placed as a publish of one is, through this shard's own channel; the answers in order.
+            struct gather
+            {
+                std::vector<std::string> lines;
+                size_t pending{0};
+            };
+            auto g = std::make_shared<gather>();
+            g->lines.resize(n);
+            g->pending = n;
+            std::vector<std::string> payloads;
+            payloads.reserve(n);
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                std::string key, value, headers;
+                bool key_null = true, value_null = false;
+                if (!r.bytes(key, 1u << 20) || !r.flag(key_null) || !r.bytes(value, m_owner.get_max_packet()) ||
+                    !r.bytes(headers, 1u << 20) || !r.flag(value_null))
+                    return answer("error: the command is cut off");
+                payloads.push_back(publish_request(topic, key, key_null, value, headers, value_null));
+            }
+            for (uint32_t i = 0; i < n; ++i)
+                ask(m_shard, std::move(payloads[i]), [this, g, i, ticket](bool ok, std::string_view reply) {
+                    g->lines[i] = ok ? std::string(reply) : std::string("error: the record was not taken");
+                    if (--g->pending > 0)
+                        return;
+                    std::string out;
+                    for (const auto& l : g->lines)
+                        out += l + "\n";
+                    complete(ticket, out);
+                });
+            return;
+        }
         case verb::acl_list:
             return answer(m_acl_all.text());
         case verb::verify:

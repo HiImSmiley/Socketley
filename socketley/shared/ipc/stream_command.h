@@ -3,6 +3,7 @@
 // opening with command_prefix, a verb byte, then its fields as socketley::bytes writes them.
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <string_view>
 
 #include "../util/byte_codec.h"
@@ -36,12 +37,37 @@ enum class verb : uint8_t
     group_delete = 21,   // group -> "ok" or "error: ...", at the group's shard
     acl_list = 22,       // -> the --acl file's rules and the API's, a line each as the file has them
     verify = 23,         // topic or "" -> a line per segment whose CRC fails, then "checked <segments> <batches>"
+    publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
+                         // -> a line each in order, "<p> <offset>" or "error: ..."
 };
 
 inline std::string command(verb v)
 {
     socketley::bytes::writer w(command_prefix);
     w.u8(static_cast<uint8_t>(v));
+    return w.take();
+}
+
+// Records another runtime hands a stream at once, each placed as publish_request() places one.
+struct batch_record
+{
+    std::string key, value, headers;
+    bool key_null{true}, value_null{false};
+};
+inline std::string publish_batch_request(std::string_view topic, const std::vector<batch_record>& records)
+{
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::publish_batch));
+    w.bytes(topic);
+    w.u32(static_cast<uint32_t>(records.size()));
+    for (const auto& r : records)
+    {
+        w.bytes(r.key);
+        w.flag(r.key_null);
+        w.bytes(r.value);
+        w.bytes(r.headers);
+        w.flag(r.value_null);
+    }
     return w.take();
 }
 

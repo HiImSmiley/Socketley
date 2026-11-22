@@ -7,6 +7,7 @@
 #include <iostream>
 #include <map>
 #include <unordered_map>
+#include <vector>
 
 #include "lua_context.h"
 #include "../runtime/runtime_instance.h"
@@ -16,7 +17,11 @@
 namespace
 {
 
-enum tag : int { tag_produce = 0, tag_read = 1, tag_topics = 2, tag_commit = 3, tag_lag = 4 };
+enum tag : int
+{
+    tag_produce = 0, tag_read = 1, tag_topics = 2, tag_commit = 3, tag_lag = 4, tag_produce_batch = 5, tag_topic = 6,
+    tag_create_topic = 7, tag_delete_topic = 8
+};
 
 constexpr const char* produce_usage =
     "usage: socketley.stream.produce(runtime, topic, value [, {key=, headers={name=value}}] [, callback])";
@@ -26,6 +31,12 @@ constexpr const char* topics_usage = "usage: socketley.stream.topics(runtime [, 
 constexpr const char* commit_usage =
     "usage: socketley.stream.commit(runtime, group, topic, partition, offset [, callback])";
 constexpr const char* lag_usage = "usage: socketley.stream.lag(runtime [, group] [, callback])";
+constexpr const char* produce_batch_usage =
+    "usage: socketley.stream.produce_batch(runtime, topic, {{value=, key=, headers={name=value}}, ...} [, callback])";
+constexpr const char* topic_usage = "usage: socketley.stream.topic(runtime, topic [, callback])";
+constexpr const char* create_topic_usage =
+    "usage: socketley.stream.create_topic(runtime, topic [, {partitions=, config={key=value}}] [, callback])";
+constexpr const char* delete_topic_usage = "usage: socketley.stream.delete_topic(runtime, topic [, callback])";
 constexpr const char* subscribe_usage =
     "usage: socketley.stream.subscribe(runtime, topic, {group=, from=\"latest\"|\"earliest\"|<ms>, batch=} | nil, "
     "function(records, partition, topic))";
@@ -38,6 +49,10 @@ const char* usage_of(int t)
         case tag_read: return read_usage;
         case tag_topics: return topics_usage;
         case tag_commit: return commit_usage;
+        case tag_produce_batch: return produce_batch_usage;
+        case tag_topic: return topic_usage;
+        case tag_create_topic: return create_topic_usage;
+        case tag_delete_topic: return delete_topic_usage;
         default: return lag_usage;
     }
 }
@@ -126,6 +141,32 @@ bool bytes_at(lua_State* L, int idx, std::string& out)
     size_t n = 0;
     const char* p = lua_tolstring(L, idx, &n);
     out.assign(p, n);
+    return true;
+}
+
+// The headers table at the top of the stack as "k=v" lines; false for a name with '=' or a line break.
+bool header_lines(lua_State* L, std::string& headers)
+{
+    if (lua_type(L, -1) != LUA_TTABLE)
+        return true;
+    lua_pushnil(L);
+    while (lua_next(L, -2) != 0)
+    {
+        std::string k, v;
+        if (lua_type(L, -2) == LUA_TSTRING && bytes_at(L, -1, v))
+        {
+            size_t n = 0;
+            const char* p = lua_tolstring(L, -2, &n);
+            k.assign(p, n);
+            if (k.find_first_of("=\n") != std::string::npos || v.find('\n') != std::string::npos)
+            {
+                lua_pop(L, 2);
+                return false;
+            }
+            headers += k + "=" + v + "\n";
+        }
+        lua_pop(L, 1);
+    }
     return true;
 }
 
@@ -437,8 +478,15 @@ void lua_stream_client::cancel()
 
 void lua_stream_client::install(sol::state& lua, sol::table& sk)
 {
-    static constexpr function fns[] = {{"produce", tag_produce}, {"read", tag_read}, {"topics", tag_topics},
-                                       {"commit", tag_commit}, {"lag", tag_lag}};
+    static constexpr function fns[] = {{"produce", tag_produce},
+                                       {"read", tag_read},
+                                       {"topics", tag_topics},
+                                       {"commit", tag_commit},
+                                       {"lag", tag_lag},
+                                       {"produce_batch", tag_produce_batch},
+                                       {"topic", tag_topic},
+                                       {"create_topic", tag_create_topic},
+                                       {"delete_topic", tag_delete_topic}};
     install_table(lua, sk, "stream", fns);
     lua_State* L = lua.lua_state();
     sol::table t = sk["stream"];
@@ -555,6 +603,103 @@ lua_stream_client::mode lua_stream_client::begin(lua_State* L, int t)
         if (logical != 1)
             return refuse(topics_usage);
         return send(L, t, target, sm::command(sm::verb::topics));
+    }
+    if (t == tag_topic || t == tag_delete_topic)
+    {
+        std::string topic;
+        if (logical != 2 || !bytes_at(L, 2, topic) || topic.empty())
+            return refuse(usage_of(t));
+        socketley::bytes::writer w(sm::command_prefix);
+        w.u8(static_cast<uint8_t>(t == tag_topic ? sm::verb::topic_show : sm::verb::topic_delete));
+        w.bytes(topic);
+        return send(L, t, target, w.take());
+    }
+    if (t == tag_create_topic)
+    {
+        std::string topic, conf;
+        int64_t parts = 0;
+        if (logical < 2 || logical > 3 || !bytes_at(L, 2, topic) || topic.empty())
+            return refuse(create_topic_usage);
+        if (logical == 3)
+        {
+            if (lua_type(L, 3) != LUA_TTABLE)
+                return refuse(create_topic_usage);
+            lua_getfield(L, 3, "partitions");
+            if (lua_type(L, -1) != LUA_TNIL && (!whole_at(L, -1, parts) || parts < 1 || parts > 10000))
+                return refuse("socketley.stream.create_topic: partitions= is a whole number from 1 to 10000");
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "config");
+            if (lua_type(L, -1) == LUA_TTABLE)
+            {
+                lua_pushnil(L);
+                while (lua_next(L, -2) != 0)
+                {
+                    std::string k, v;
+                    if (lua_type(L, -2) == LUA_TSTRING && bytes_at(L, -1, v))
+                    {
+                        size_t n = 0;
+                        const char* kp = lua_tolstring(L, -2, &n);
+                        k.assign(kp, n);
+                        if (k.find_first_of("=\n") == std::string::npos && v.find('\n') == std::string::npos)
+                            conf += k + "=" + v + "\n";
+                    }
+                    lua_pop(L, 1);
+                }
+            }
+            lua_pop(L, 1);
+        }
+        socketley::bytes::writer w(sm::command_prefix);
+        w.u8(static_cast<uint8_t>(sm::verb::topic_create));
+        w.bytes(topic);
+        w.u32(static_cast<uint32_t>(parts));
+        w.bytes(conf);
+        return send(L, t, target, w.take());
+    }
+    if (t == tag_produce_batch)
+    {
+        std::string topic;
+        if (logical != 3 || !bytes_at(L, 2, topic) || topic.empty() || lua_type(L, 3) != LUA_TTABLE)
+            return refuse(produce_batch_usage);
+        std::vector<sm::batch_record> records;
+        const size_t n = lua_objlen(L, 3);
+        if (n == 0 || n > 10000)
+            return refuse("socketley.stream.produce_batch: from 1 to 10000 records at once");
+        for (size_t i = 1; i <= n; ++i)
+        {
+            lua_rawgeti(L, 3, static_cast<int>(i));
+            sm::batch_record rec;
+            if (lua_type(L, -1) == LUA_TTABLE)
+            {
+                lua_getfield(L, -1, "value");
+                rec.value_null = lua_type(L, -1) == LUA_TNIL;
+                if (!rec.value_null && !bytes_at(L, -1, rec.value))
+                {
+                    lua_pop(L, 2);
+                    return refuse(produce_batch_usage);
+                }
+                lua_pop(L, 1);
+                lua_getfield(L, -1, "key");
+                rec.key_null = !bytes_at(L, -1, rec.key);
+                lua_pop(L, 1);
+                lua_getfield(L, -1, "headers");
+                const bool ok = header_lines(L, rec.headers);
+                lua_pop(L, 1);
+                if (!ok)
+                {
+                    lua_pop(L, 1);
+                    return refuse("socketley.stream.produce_batch: a header's name holds no '=' and no line break, "
+                                  "its value no line break");
+                }
+            }
+            else if (!bytes_at(L, -1, rec.value))
+            {
+                lua_pop(L, 1);
+                return refuse(produce_batch_usage);
+            }
+            lua_pop(L, 1);
+            records.push_back(std::move(rec));
+        }
+        return send(L, t, target, sm::publish_batch_request(topic, records));
     }
     if (t == tag_produce)
     {
@@ -677,9 +822,65 @@ int lua_stream_client::push_values(lua_State* L, int t, request_status st, std::
         }
         return 1;
     }
-    if (t == tag_commit)
+    if (t == tag_commit || t == tag_create_topic || t == tag_delete_topic)
     {
         lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (t == tag_produce_batch)
+    {
+        // A line a record, in order: "<partition> <offset>", or "error: ..." for one the stream did not take.
+        lua_newtable(L);
+        int i = 0;
+        each_line(reply, [&](std::string_view line) {
+            lua_createtable(L, 0, 2);
+            long long p = 0, off = 0;
+            if (line.starts_with("error: "))
+            {
+                lua_pushlstring(L, line.data() + 7, line.size() - 7);
+                lua_setfield(L, -2, "error");
+            }
+            else if (std::sscanf(std::string(line).c_str(), "%lld %lld", &p, &off) == 2)
+            {
+                lua_pushinteger(L, static_cast<lua_Integer>(p));
+                lua_setfield(L, -2, "partition");
+                lua_pushnumber(L, static_cast<lua_Number>(off));
+                lua_setfield(L, -2, "offset");
+            }
+            lua_rawseti(L, -2, ++i);
+        });
+        return 1;
+    }
+    if (t == tag_topic)
+    {
+        // "topic <name> id <id> partitions <n>", then "  k=v" settings and "  partition i leader s" lines.
+        lua_newtable(L);
+        lua_newtable(L);
+        each_line(reply, [&](std::string_view line) {
+            if (line.starts_with("topic "))
+            {
+                const size_t id = line.find(" id "), parts = line.find(" partitions ");
+                if (id != std::string_view::npos && parts != std::string_view::npos)
+                {
+                    const std::string_view idv = line.substr(id + 4, parts - id - 4);
+                    lua_pushlstring(L, idv.data(), idv.size());
+                    lua_setfield(L, -3, "id");
+                    int n = 0;
+                    std::from_chars(line.data() + parts + 12, line.data() + line.size(), n);
+                    lua_pushinteger(L, n);
+                    lua_setfield(L, -3, "partitions");
+                }
+            }
+            else if (line.starts_with("  ") && line.find('=') != std::string_view::npos &&
+                     !line.starts_with("  partition ") && !line.starts_with("  source state"))
+            {
+                const size_t eq = line.find('=');
+                lua_pushlstring(L, line.data() + 2, eq - 2);
+                lua_pushlstring(L, line.data() + eq + 1, line.size() - eq - 1);
+                lua_rawset(L, -3);
+            }
+        });
+        lua_setfield(L, -2, "config");
         return 1;
     }
     if (t == tag_lag)
