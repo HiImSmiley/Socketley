@@ -18122,7 +18122,33 @@ worker processes on its one port
 Each shard signs in, gives tokens and answers
 .B /userinfo
 with the same key. Shard 0 writes the accounts, as a provider with one shard
-does. Every other shard reads shard 0's journal from the same files before it
+does.
+.PP
+.B People search.
+.B GET /users?q=\fItext\fB&limit=\fIn\fR
+(up to 50, 10 unless given) with an access token of the provider finds
+accounts as a person types their name: from the first character, with typos
+forgiven, an exact username first, then the usernames it begins, then typos,
+then display names. An account sees each found account's
+.BR sub ,
+.BR username ,
+.B name
+and
+.BR picture ,
+searched by username and name, and only accounts that show themselves; an
+admin (group
+.BR admins )
+also their
+.BR email ,
+.B hidden
+and
+.BR disabled ,
+and every account. The account page's
+.B Show me in people search
+hides an account from everyone but admins. An account searches at most 60
+times a minute (429 past it); without a token the answer is 401. The
+accounts are kept in an index of the search library in memory, made at the
+first search and brought up to each change of an account before the next. Every other shard reads shard 0's journal from the same files before it
 answers. So a change made with
 .B idp\-user
 or on the account page holds at every shard once it is answered. A change made
@@ -26458,6 +26484,23 @@ for any other id, including a client_id whose connection has since closed. A
 script that holds an id after its connection has ended therefore cannot write to
 whichever client later received that descriptor.
 .SS Global Functions
+.TP
+.BI "socketley.idp.find_users(" idp ", " text " [, {limit = " n "}] [, " callback ])
+Finds accounts of the idp runtime named
+.I idp
+as its people search does
+.RB ( "GET /users" ),
+seen as an admin sees them: a list of tables with
+.BR sub ,
+.BR username ,
+.BR name ,
+.BR picture ,
+.BR email ,
+.B hidden
+and
+.BR disabled ,
+or nil and why. With a callback it returns at once and the callback gets the
+same; without, the script waits while the runtime goes on serving.
 .TP
 .B socketley.log(msg)
 Writes one line to the daemon's log at
