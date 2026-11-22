@@ -27,6 +27,20 @@ public:
     // is asked first and one that has not answered at all after it.
     static constexpr uint32_t unknown_rtt_ms = 376;
     static constexpr size_t cookie_len = 8;
+    // RFC 9539: how long a server whose port 853 failed is asked over port 53 alone before it is probed again (its
+    // "damping"), and how long a probe may be out before another may go.
+    static constexpr int64_t dot_damping_ms = 24 * 3600 * 1000;
+    static constexpr int64_t dot_probe_ms = 30 * 1000;
+
+    // What is known of a server's DNS over TLS on port 853 (RFC 9539 4.1's state): never tried, a probe out, a
+    // session that answered, or one that failed (then damped).
+    enum class dot_state : uint8_t
+    {
+        unknown,
+        probing,
+        works,
+        failed,
+    };
 
     struct entry
     {
@@ -40,6 +54,9 @@ public:
         // The server cookie it last gave (8 to 32 bytes), sent back with every question after.
         std::string server_cookie;
         int64_t used{0};
+        // A server that answered over DoT and when the probe went (a probe that never answered lets another go).
+        bool dot_works{false};
+        int64_t dot_probed_ms{0};
     };
 
     infra();
@@ -61,6 +78,13 @@ public:
     bool lame(const sockaddr_storage& addr, std::string_view zone, int64_t now_ms) const;
     void set_lame(const sockaddr_storage& addr, std::string_view zone, int64_t now_ms);
 
+    // RFC 9539: the DoT state of `addr` (the server's port 53 address); a failure is damped for dot_damping_ms, kept
+    // apart from the entries so the damping outlives an entry forgotten after keep_ms.
+    dot_state dot(const sockaddr_storage& addr, int64_t now_ms) const;
+    // A probe sent now; its outcome, or how a question over DoT went.
+    void dot_probing(const sockaddr_storage& addr, int64_t now_ms);
+    void dot_result(const sockaddr_storage& addr, bool ok, int64_t now_ms);
+
     // This resolver's client cookie for `addr`: a keyed hash of the address under a secret of its own, so a server
     // can tell this client from another and an off-path forger cannot guess it.
     void client_cookie(const sockaddr_storage& addr, uint8_t out[cookie_len]) const;
@@ -74,6 +98,7 @@ private:
 
     std::unordered_map<std::string, entry> m_hosts;
     std::unordered_map<std::string, int64_t> m_lame;
+    std::unordered_map<std::string, int64_t> m_dot_failed;   // until when
     sip_key m_secret;
 };
 

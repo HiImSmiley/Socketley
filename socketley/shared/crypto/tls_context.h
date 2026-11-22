@@ -90,6 +90,12 @@ public:
     // what decides whether the session kept by remember_session is offered.
     SSL* create_ssl_client(std::string_view expected_hostname) const;
 
+    // A client SSL that checks no certificate at all: only for opportunistic privacy (RFC 9539, DNS over TLS to an
+    // authoritative server whose name the address asked does not carry), where the alternative is cleartext and a
+    // failed handshake falls back to it. Never offers a kept session. Anything that must know its peer uses
+    // create_ssl_client.
+    SSL* create_ssl_unauthenticated() const;
+
     // Keep this connection's session so the next dial to the same peer resumes
     // it.  Called where the connection ends rather than where it is
     // established, because under TLS 1.3 the ticket that makes a session

@@ -207,6 +207,9 @@ public:
     // A copy of the root zone of its own (--local-root, RFC 8806), so the root's servers are not asked.
     void set_local_root(bool on) { m_local_root = on; }
     bool get_local_root() const { return m_local_root; }
+    // Authoritative servers probed on port 853 and asked over TLS where that answers (--dot-probe, RFC 9539).
+    void set_dot_probe(bool on) { m_dot_probe = on; }
+    bool get_dot_probe() const { return m_dot_probe; }
     void set_dot_port(uint16_t port) { m_dot_port = port; }
     uint16_t get_dot_port() const { return m_dot_port; }
     // DNS over QUIC (RFC 9250) on this UDP port, under --tls's certificate as --dot; 0 for none.
@@ -281,6 +284,7 @@ private:
     std::string m_keys_path;
     std::string m_trust_anchor;
     bool m_local_root{false};
+    bool m_dot_probe{false};
     bool m_mdns{false};
     std::string m_dnstap;
     std::string m_dns64;

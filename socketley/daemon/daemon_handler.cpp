@@ -5873,7 +5873,7 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                         fnv1a("--block-answer"), fnv1a("--maxmemory"), fnv1a("--logs"), fnv1a("--no-logs"),
                         fnv1a("--logs-keep"), fnv1a("--dot"), fnv1a("--doh"),
                         fnv1a("--policy"), fnv1a("--keys"), fnv1a("--trust-anchor"), fnv1a("--local-root"),
-                        fnv1a("--dns64"), fnv1a("--mdns"), fnv1a("--dnstap")};
+                        fnv1a("--dns64"), fnv1a("--mdns"), fnv1a("--dnstap"), fnv1a("--dot-probe")};
                     if (std::find(std::begin(resolver_flags), std::end(resolver_flags), pa.hashes[i]) ==
                         std::end(resolver_flags))
                     {

@@ -1893,6 +1893,10 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
         case fnv1a("--local-root"):
             dns->set_local_root(true);
             return 0;
+        // Opportunistic DNS over TLS to authoritative servers (RFC 9539).
+        case fnv1a("--dot-probe"):
+            dns->set_dot_probe(true);
+            return 0;
         // Trust anchors of its own: DS or DNSKEY lines.
         case fnv1a("--trust-anchor"):
         {

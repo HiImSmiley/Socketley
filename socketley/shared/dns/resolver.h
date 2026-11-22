@@ -52,6 +52,9 @@ struct server
     // An encrypted target's: the name its certificate is checked against, and the path a DoH query is posted to.
     std::string name;
     std::string path;
+    // A tls one asked opportunistically (RFC 9539): no certificate is checked, as an authoritative server's name is
+    // not known to the address asked; it keeps the answer from a passive observer and no more.
+    bool unauthenticated{false};
 };
 
 // Where the questions for a zone go instead of down from the root.
@@ -68,6 +71,10 @@ struct resolver_options
     std::vector<server> root;             // where iteration starts
     uint16_t port{53};                    // the port of every server a referral names
     bool minimise{true};
+    // RFC 9539: an authoritative server is probed on port 853 and, once a session there answered, asked over DoT
+    // (unauthenticated) until it fails, which damps it to port 53 for a day.
+    bool opportunistic_dot{false};
+    uint16_t dot_port{853};
     bool randomise_case{true};
     uint32_t max_ttl{86400};
     uint32_t max_negative_ttl{3600};
@@ -130,6 +137,17 @@ public:
     virtual bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) = 0;
     // `ticket` no longer wanted: whatever it holds is let go and nothing more is reported for it.
     virtual void cancel(uint64_t ticket) = 0;
+    // RFC 9539's probe: `query` also sent to `to` (port 853, tls, unauthenticated) beside its question over port 53,
+    // its answer not used; how the session went comes back by resolver::dot_probed() with `asked`, the port 53 address
+    // the question went to. False when no probe went.
+    virtual bool probe_dot(const server& to, const sockaddr_storage& asked, const uint8_t* query, size_t len)
+    {
+        (void)to;
+        (void)asked;
+        (void)query;
+        (void)len;
+        return false;
+    }
     // The root's DNSKEY set, validated by the anchors in force, with its signatures and the set's TTL: where RFC 5011's
     // state of each key is kept by whoever keeps it.
     virtual void root_keys(const std::vector<std::string>& keys, const std::vector<std::string>& sigs, uint32_t ttl)
@@ -162,6 +180,8 @@ public:
     // What came back for `ticket`, and that nothing will.
     void answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t now_ms);
     void failed(uint64_t ticket, int64_t now_ms);
+    // An RFC 9539 probe's outcome for the server whose port 53 address is `addr`.
+    void dot_probed(const sockaddr_storage& addr, bool ok, int64_t now_ms);
     // Deadlines that have passed acted on.
     void tick(int64_t now_ms);
     // When tick() next has something to do; 0 when nothing waits.
@@ -189,6 +209,8 @@ public:
         uint64_t edns_fallback{0}, no_case{0}, cookie_bad{0}, lame_skipped{0}, badcookie{0};
         // Questions that waited for a slot of their zone (max_per_zone).
         uint64_t zone_waits{0};
+        // RFC 9539: probes of port 853, those that answered, questions asked over DoT, and those that failed.
+        uint64_t dot_probes{0}, dot_probe_ok{0}, dot_queries{0}, dot_failed{0};
     };
     const counters& counted() const { return m_c; }
     // The NSEC, NSEC3 and wildcard records kept to answer from (RFC 8198).

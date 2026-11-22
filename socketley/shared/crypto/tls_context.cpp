@@ -1077,6 +1077,20 @@ SSL* tls_context::create_ssl_client(std::string_view expected_hostname) const
 #endif
 }
 
+SSL* tls_context::create_ssl_unauthenticated() const
+{
+#if SOCKETLEY_HAS_TLS
+    SSL* ssl = create_ssl();
+    if (!ssl)
+        return nullptr;
+    SSL_set_verify(ssl, SSL_VERIFY_NONE, nullptr);
+    SSL_set_connect_state(ssl);
+    return ssl;
+#else
+    return nullptr;
+#endif
+}
+
 void tls_context::remember_session(std::string_view peer_name, SSL* ssl)
 {
 #if SOCKETLEY_HAS_TLS

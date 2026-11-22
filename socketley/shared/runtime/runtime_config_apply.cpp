@@ -172,6 +172,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_trust_anchor(cfg.dns_trust_anchor);
     if (asked("local_root", cfg.dns_local_root))
         dns.set_local_root(cfg.dns_local_root);
+    if (asked("dot_probe", cfg.dns_dot_probe))
+        dns.set_dot_probe(cfg.dns_dot_probe);
     if (asked("mdns", cfg.dns_mdns))
         dns.set_mdns(cfg.dns_mdns);
     if (asked("dnstap", !cfg.dns_dnstap.empty()))

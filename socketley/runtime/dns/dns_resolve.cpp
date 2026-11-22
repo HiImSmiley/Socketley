@@ -548,6 +548,9 @@ bool resolve_role::start(std::string& why)
             }
         }
     }
+    // RFC 9539: authoritative servers asked over TLS where they answer on port 853.
+    o.opportunistic_dot = m_owner.get_dot_probe();
+    o.dot_port = settings::number<uint16_t>("SOCKETLEY_DNS_DOT_PORT").value_or(853);
     m_resolver = std::make_unique<resolver>(*this, &m_cache, std::move(o));
     // The key of this process's server cookies; without randomness, no cookies at all rather than guessable ones.
     if (uint64_t k[2]; socketley::random_bytes(k, sizeof k))
@@ -1363,6 +1366,8 @@ void resolve_role::tick()
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
         load_policy();
     flush_log();
+    if (!m_dot_probes.empty())
+        expire_probes();
     if (m_up)
         m_up->tick(now_ms());
     if (m_doq_up)
@@ -3113,6 +3118,71 @@ bool resolve_role::forwarded(std::string_view name) const
     return false;
 }
 
+// The pool of kept connections: tls://, https://, plain TCP (RFC 7766, kept and pipelined), and RFC 9539's DoT to
+// authoritative servers.
+upstream_pool& resolve_role::pool()
+{
+    if (!m_up)
+        m_up = std::make_unique<upstream_pool>(m_loop, m_handler, [this](uint64_t t, std::string_view msg) {
+            if (m_stopped)
+                return;
+            // A probe's answer: only that the session answered counts; the question had its own over port 53.
+            if (const auto p = m_dot_probes.find(t); p != m_dot_probes.end())
+            {
+                const sockaddr_storage asked = p->second.asked;
+                m_dot_probes.erase(p);
+                m_resolver->dot_probed(asked, !msg.empty(), now_ms());
+                return;
+            }
+            if (const auto it = m_tls_sent_ns.find(t); it != m_tls_sent_ns.end())
+            {
+                if (!msg.empty())
+                    m_upstream_rtt.observe(it->second, turn_clock::now_ns());
+                m_tls_sent_ns.erase(it);
+            }
+            if (msg.empty())
+            {
+                ++m_c.upstream_failed;
+                m_resolver->failed(t, now_ms());
+            }
+            else
+                m_resolver->answer(t, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), now_ms());
+            arm_timer();
+        });
+    return *m_up;
+}
+
+bool resolve_role::probe_dot(const server& to, const sockaddr_storage& asked, const uint8_t* query, size_t len)
+{
+    // A bound on probes out at once, so a burst of new servers opens no more sessions than this.
+    if (m_stopped || m_dot_probes.size() >= 64)
+        return false;
+    const uint64_t ticket = (uint64_t{1} << 63) | m_next_probe++;
+    if (!pool().send(ticket, to, query, len))
+        return false;
+    m_dot_probes.emplace(ticket, dot_probe{asked, now_ms()});
+    arm_timer();
+    return true;
+}
+
+void resolve_role::expire_probes()
+{
+    // A probe with no session after ten seconds (a port 853 that drops rather than refuses): failed, and damped.
+    const int64_t now = now_ms();
+    std::vector<uint64_t> gone;
+    for (const auto& [t, p] : m_dot_probes)
+        if (now - p.sent_ms > 10000)
+            gone.push_back(t);
+    for (const uint64_t t : gone)
+    {
+        const sockaddr_storage asked = m_dot_probes[t].asked;
+        m_dot_probes.erase(t);
+        if (m_up)
+            m_up->cancel(t);
+        m_resolver->dot_probed(asked, false, now);
+    }
+}
+
 bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp)
 {
     if (m_stopped)
@@ -3150,29 +3220,6 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
         arm_timer();
         return true;
     }
-    // The pool of kept connections: tls://, https://, and plain TCP (RFC 7766, kept and pipelined).
-    const auto pool = [&]() -> upstream_pool& {
-        if (!m_up)
-            m_up = std::make_unique<upstream_pool>(m_loop, m_handler, [this](uint64_t t, std::string_view msg) {
-                if (m_stopped)
-                    return;
-                if (const auto it = m_tls_sent_ns.find(t); it != m_tls_sent_ns.end())
-                {
-                    if (!msg.empty())
-                        m_upstream_rtt.observe(it->second, turn_clock::now_ns());
-                    m_tls_sent_ns.erase(it);
-                }
-                if (msg.empty())
-                {
-                    ++m_c.upstream_failed;
-                    m_resolver->failed(t, now_ms());
-                }
-                else
-                    m_resolver->answer(t, reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), now_ms());
-                arm_timer();
-            });
-        return *m_up;
-    };
     if (to.kind != upstream_kind::plain)
     {
         pool();
@@ -3463,6 +3510,10 @@ std::string resolve_role::stats_lines() const
         << "lame_answers:" << rc.lame << "\n"
         << "lame_skipped:" << rc.lame_skipped << "\n"
         << "zone_waits:" << rc.zone_waits << "\n"
+        << "dot_probes:" << rc.dot_probes << "\n"
+        << "dot_probe_ok:" << rc.dot_probe_ok << "\n"
+        << "dot_queries:" << rc.dot_queries << "\n"
+        << "dot_failed:" << rc.dot_failed << "\n"
         << "upstream_edns_fallback:" << rc.edns_fallback << "\n"
         << "upstream_no_0x20:" << rc.no_case << "\n"
         << "upstream_cookie_bad:" << rc.cookie_bad << "\n"

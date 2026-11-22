@@ -16586,6 +16586,22 @@ Counted as
 and
 .BR local_root_serial .
 .TP
+.B \-\-dot\-probe
+Opportunistic privacy to authoritative servers (RFC 9539): a server not tried
+yet is probed on port 853 with the same question over TLS beside its question
+over port 53, and once a session there answered, it is asked over TLS, a
+session kept per server, until it fails; a failure (or a probe without a
+session after ten seconds) has it asked over port 53 alone for a day. No
+certificate is checked, as the address asked carries no name to check it
+against: this keeps the questions from a passive observer and no more, and
+DNSSEC is what proves the answers. At most 64 probes are out at once. Counted
+as
+.BR dot_probes ,
+.BR dot_probe_ok ,
+.B dot_queries
+and
+.BR dot_failed .
+.TP
 .BI \-\-trust\-anchor " file"
 Trust anchors of its own, a DS or a DNSKEY record a line in zone file form
 .RB ( "example.lab. IN DS 12345 13 2 ..." ):
@@ -28702,6 +28718,13 @@ Inherited by worker processes, which have no command line of their own.
 A test aid: RFC 5011's hold\-down in seconds, how long a new root key is seen
 before a resolver trusts it. Default: 2592000, 30 days (see
 .BR anchors ).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_DOT_PORT
+A test aid: the port a resolver with
+.B \-\-dot\-probe
+asks authoritative servers on over TLS. Default: 853.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

@@ -85,6 +85,8 @@ struct resolver::job
     int64_t sent_ms{0};
     bool sent_edns{true};
     bool sent_case{true};
+    // Sent over DoT on port 853 to an authoritative server (RFC 9539), unauthenticated.
+    bool sent_dot{false};
     // A BADCOOKIE was answered by asking the same server again once with its new cookie.
     bool badcookie_retried{false};
     // Waiting for a slot of its zone (resolver_options::max_per_zone), with no question out.

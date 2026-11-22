@@ -35,6 +35,7 @@ std::string key_of(const server& to)
     std::string k(reinterpret_cast<const char*>(&to.addr), to.len);
     k += static_cast<char>(to.kind);
     k += to.name;
+    k += to.unauthenticated ? '?' : '!';
     return k;
 }
 
@@ -111,7 +112,7 @@ upstream_pool::link* upstream_pool::link_for(const server& to)
     }
     if (!plain)
     {
-        l->ssl = m_tls->create_ssl_client(to.name);
+        l->ssl = to.unauthenticated ? m_tls->create_ssl_unauthenticated() : m_tls->create_ssl_client(to.name);
         if (!l->ssl)
         {
             ::close(l->fd);

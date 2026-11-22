@@ -144,6 +144,7 @@ public:
 
     // resolver_transport
     bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) override;
+    bool probe_dot(const server& to, const sockaddr_storage& asked, const uint8_t* query, size_t len) override;
     void cancel(uint64_t ticket) override;
     void root_keys(const std::vector<std::string>& keys, const std::vector<std::string>& sigs, uint32_t ttl) override;
 
@@ -555,6 +556,16 @@ private:
     latency_histogram m_upstream_rtt;
     latency_histogram m_resolve_time;
     std::unordered_map<uint64_t, uint64_t> m_tls_sent_ns;
+    // RFC 9539 probes out: their ticket (the top bit set, apart from the resolver's) and the port 53 address probed.
+    struct dot_probe
+    {
+        sockaddr_storage asked;
+        int64_t sent_ms;
+    };
+    std::unordered_map<uint64_t, dot_probe> m_dot_probes;
+    void expire_probes();
+    uint64_t m_next_probe{0};
+    upstream_pool& pool();
     mutable std::array<uint64_t, 32> m_ede{};
 
     // A verb's work on a thread of its own (reading the logs, editing the policy), its answer given on the loop.
