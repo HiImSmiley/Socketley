@@ -19,9 +19,29 @@ struct plain_message
 // authentication identity is empty, other_user when the authorization identity names another user than the one
 // signing in, which no server here grants (RFC 4616 lets a client ask). An empty secret is the caller's to refuse.
 enum class plain_result : uint8_t { ok, malformed, empty_user, other_user };
-plain_result read_plain(std::string_view msg, plain_message& out);
+inline plain_result read_plain(std::string_view msg, plain_message& out)
+{
+    const size_t a = msg.find('\0');
+    if (a == std::string_view::npos)
+        return plain_result::malformed;
+    const size_t b = msg.find('\0', a + 1);
+    if (b == std::string_view::npos || msg.find('\0', b + 1) != std::string_view::npos)
+        return plain_result::malformed;
+    out.authz = std::string(msg.substr(0, a));
+    out.user = std::string(msg.substr(a + 1, b - a - 1));
+    out.secret = std::string(msg.substr(b + 1));
+    if (out.user.empty())
+        return plain_result::empty_user;
+    // RFC 4616 lets a client ask to act as another; nothing here grants that, so it must be empty or itself.
+    if (!out.authz.empty() && out.authz != out.user)
+        return plain_result::other_user;
+    return plain_result::ok;
+}
 // read_plain's ok with a secret: false for anything else.
-bool parse_plain(std::string_view msg, plain_message& out);
+inline bool parse_plain(std::string_view msg, plain_message& out)
+{
+    return read_plain(msg, out) == plain_result::ok && !out.secret.empty();
+}
 
 enum class scram_hash : uint8_t { sha256, sha512 };
 // "SCRAM-SHA-256" or "SCRAM-SHA-512"; false for any other mechanism name.
