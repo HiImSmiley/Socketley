@@ -271,6 +271,8 @@ inline constexpr setting table[] = {
      "waits for the first shard to fold it before it writes what it learned"},
     {"SOCKETLEY_MAIL_LET_GO_MS", kind::number, audience::test, 100, no_max, "600000",
      "milliseconds a mail runtime's shard other than the first keeps a user's index that nothing there asked for"},
+    {"SOCKETLEY_SEARCH_DOC_CACHE", kind::number, audience::tuning, 1, 1 << 20, "64",
+     "MiB of search documents opened from disk a process keeps, every search index of the process sharing them"},
     {"SOCKETLEY_MAIL_SEARCH_INDEX", kind::number, audience::test, 0, 1, "1",
      "0 keeps a mail runtime from making and reading its users' search indexes, so every search reads the messages"},
     {"SOCKETLEY_MAIL_JMAP_AUTH_MS", kind::number, audience::test, 0, no_max, "60000",

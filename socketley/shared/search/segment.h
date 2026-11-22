@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "bitmap.h"
+#include "doc_store.h"
 #include "text.h"
 #include "../json/json_doc.h"
 
@@ -83,7 +84,18 @@ struct segment
     // Documents, ascending by ordinal; a local number is an index into these.
     std::vector<ordinal> ordinals;
     std::vector<std::string> keys;    // primary key text
-    std::vector<std::string> docs;    // compact JSON
+    std::vector<std::string> docs;    // compact JSON, where the segment holds them in memory
+    // Where they stand in their file instead, once written beside the segment, and that file open (null until the index
+    // that read the segment opens it); `docs` is empty then.
+    doc_table doc_index;
+    std::shared_ptr<const doc_file> stored;
+    // The text of local document `l`, from memory or from its file.
+    doc_text doc(size_t l) const
+    {
+        if (stored)
+            return stored->get(static_cast<uint32_t>(l));
+        return l < docs.size() ? doc_text{nullptr, docs[l]} : doc_text{};
+    }
     // Ordinals this segment deletes in the segments before it (documents deleted, not replaced).
     std::vector<ordinal> tombstones;
     // Words in byte order, each with the documents holding it and the positions in each.
@@ -172,8 +184,10 @@ struct staged_doc
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
                                        field_map& fields, const text_cutter& cutter,
                                        const field_roles* roles = nullptr);
-// Several segments made into one, in order, the documents in `drop` and those each later one deletes left out.
+// Several segments made into one, in order, the documents in `drop` and those each later one deletes left out; their
+// text written to `sink` where given, else held in the segment.
 std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,
-                                        const std::vector<bitmap>& deleted, bool keep_tombstones);
+                                        const std::vector<bitmap>& deleted, bool keep_tombstones,
+                                        doc_writer* sink = nullptr);
 
 }   // namespace socketley::search

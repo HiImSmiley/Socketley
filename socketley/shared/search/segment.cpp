@@ -311,6 +311,7 @@ size_t segment::memory() const
         n += k.capacity() + sizeof(std::string);
     for (const auto& d : docs)
         n += d.capacity() + sizeof(std::string);
+    n += doc_index.memory() + (stored ? stored->memory() : 0);
     for (const auto& w : words)
         n += w.capacity() + sizeof(std::string);
     n += word_lcp.capacity() + lcp_block_min.capacity();
@@ -813,7 +814,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
 // ---- merging ----
 
 std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,
-                                        const std::vector<bitmap>& deleted, bool keep_tombstones)
+                                        const std::vector<bitmap>& deleted, bool keep_tombstones, doc_writer* sink)
 {
     auto seg = std::make_shared<segment>();
     // The documents that live, from every part, by ordinal; an ordinal lives in at most one part.
@@ -842,7 +843,11 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
         const segment& s = *parts[d.part];
         seg->ordinals.push_back(d.o);
         seg->keys.push_back(s.keys[d.local]);
-        seg->docs.push_back(s.docs[d.local]);
+        // Streamed into the merged segment's file where it has one, else held as the parts' were.
+        if (sink)
+            sink->add(s.doc(d.local).text);
+        else
+            seg->docs.emplace_back(s.doc(d.local).text);
         seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
         seg->field_words.insert(seg->field_words.end(), s.field_words.begin() + s.doc_fields[d.local],
                                 s.field_words.begin() + s.doc_fields[d.local + 1]);
@@ -1066,6 +1071,9 @@ namespace
 {
 
 constexpr char seg_magic[8] = {'S', 'K', 'L', 'S', 'E', 'G', '0', '1'};
+// A segment whose documents stand in a file of their own: no text beside the keys, its trigram section always there, a
+// flag before the run section, the documents' table last.
+constexpr char seg_magic2[8] = {'S', 'K', 'L', 'S', 'E', 'G', '0', '2'};
 
 void put_v(std::string& out, uint64_t v)
 {
@@ -1184,13 +1192,15 @@ bool ascending(const std::vector<uint32_t>& v, bool strict)
 
 void segment::write(std::string& out) const
 {
-    out.append(seg_magic, 8);
+    const bool outside = !doc_index.empty();
+    out.append(outside ? seg_magic2 : seg_magic, 8);
     const size_t body = out.size();
     put_u32s(out, ordinals, true);
     for (size_t i = 0; i < ordinals.size(); ++i)
     {
         put_s(out, keys[i]);
-        put_s(out, docs[i]);
+        if (!outside)
+            put_s(out, docs[i]);
     }
     put_u32s(out, tombstones, true);
     put_v(out, words.size());
@@ -1248,7 +1258,7 @@ void segment::write(std::string& out) const
     }
     // The trigram postings come last and only where there are any or run postings follow, so a segment written before
     // them reads as one; then the run postings, where it has them.
-    if (!gram_keys.empty() || has_runs)
+    if (!gram_keys.empty() || has_runs || outside)
     {
         put_u32s(out, gram_keys, true);
         put_u32s(out, gram_keys.empty() ? std::vector<uint32_t>{0} : gram_off, true);
@@ -1257,6 +1267,8 @@ void segment::write(std::string& out) const
             for (uint32_t i = gram_off[k], prev = 0; i < gram_off[k + 1]; prev = gram_docs[i++])
                 put_v(out, gram_docs[i] - prev);
     }
+    if (outside)
+        put_v(out, has_runs ? 1 : 0);
     if (has_runs)
     {
         put_v(out, runs.size());
@@ -1271,14 +1283,32 @@ void segment::write(std::string& out) const
         }
         put_u32s(out, cut, true);
     }
+    if (outside)
+    {
+        const doc_table& t = doc_index;
+        put_v(out, t.block_raw.size());
+        for (size_t b = 0; b < t.block_raw.size(); ++b)
+        {
+            put_v(out, t.block_at[b + 1] - t.block_at[b]);
+            put_v(out, t.block_raw[b]);
+            put_v(out, t.block_crc[b]);
+        }
+        for (size_t i = 0; i < t.doc_block.size(); ++i)
+        {
+            put_v(out, t.doc_block[i] - (i ? t.doc_block[i - 1] : 0));
+            put_v(out, t.doc_start[i]);
+            put_v(out, t.doc_len[i]);
+        }
+    }
     bytes::append32(out, crc::crc32c(std::string_view(out).substr(body)));
 }
 
 bool segment::read(std::string_view in, segment& out)
 {
     out = segment{};
-    if (in.size() < 12 || std::memcmp(in.data(), seg_magic, 8) != 0)
+    if (in.size() < 12 || (std::memcmp(in.data(), seg_magic, 8) != 0 && std::memcmp(in.data(), seg_magic2, 8) != 0))
         return false;
+    const bool outside = std::memcmp(in.data(), seg_magic2, 8) == 0;
     const std::string_view body = in.substr(8, in.size() - 12);
     if (bytes::load32(in.data() + in.size() - 4) != crc::crc32c(body))
         return false;
@@ -1289,7 +1319,8 @@ bool segment::read(std::string_view in, segment& out)
     for (size_t i = 0; i < out.ordinals.size() && r.ok; ++i)
     {
         out.keys.emplace_back(r.s());
-        out.docs.emplace_back(r.s());
+        if (!outside)
+            out.docs.emplace_back(r.s());
     }
     r.u32s(out.tombstones, true);
     const size_t nwords = r.count();
@@ -1353,7 +1384,7 @@ bool segment::read(std::string_view in, segment& out)
             return false;
         out.field_docs[static_cast<uint16_t>(id)] = static_cast<uint32_t>(n);
     }
-    if (r.ok && r.at < body.size())
+    if (r.ok && (outside || r.at < body.size()))
     {
         r.u32s(out.gram_keys, true);
         r.u32s(out.gram_off, true);
@@ -1376,7 +1407,7 @@ bool segment::read(std::string_view in, segment& out)
         if (out.gram_keys.empty())
             out.gram_off.clear();
     }
-    if (r.ok && r.at < body.size())
+    if (r.ok && (outside ? r.v() == 1 : r.at < body.size()))
     {
         const size_t n = r.count(3);
         out.runs.reserve(n);
@@ -1410,6 +1441,34 @@ bool segment::read(std::string_view in, segment& out)
             return false;
         out.has_runs = true;
         out.index_runs();
+    }
+    if (r.ok && outside)
+    {
+        doc_table& t = out.doc_index;
+        const size_t nb = r.count(3);
+        uint64_t at = 0;
+        t.block_at.push_back(0);
+        for (size_t b = 0; b < nb && r.ok; ++b)
+        {
+            at += r.v();
+            const uint64_t raw = r.v(), crc = r.v();
+            if (raw > 0xffffffffu || crc > 0xffffffffu)
+                return false;
+            t.block_at.push_back(at);
+            t.block_raw.push_back(static_cast<uint32_t>(raw));
+            t.block_crc.push_back(static_cast<uint32_t>(crc));
+        }
+        uint64_t block = 0;
+        for (size_t i = 0; i < out.ordinals.size() && r.ok; ++i)
+        {
+            block += r.v();
+            const uint64_t start = r.v(), len = r.v();
+            if (block >= nb || start + len > t.block_raw[block])
+                return false;
+            t.doc_block.push_back(static_cast<uint32_t>(block));
+            t.doc_start.push_back(static_cast<uint32_t>(start));
+            t.doc_len.push_back(static_cast<uint32_t>(len));
+        }
     }
     return r.ok && r.at == body.size();
 }

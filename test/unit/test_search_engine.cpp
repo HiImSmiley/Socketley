@@ -4,6 +4,8 @@
 #include "../../socketley/shared/search/index.h"
 #include "../../socketley/shared/search/search.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <random>
@@ -261,6 +263,127 @@ TEST_CASE("facets count over the candidates, the original of the lowest ordinal 
     CHECK(res.distribution[1].second == std::vector<std::pair<std::string, uint64_t>>{{"10", 2}, {"2.5", 1}});
     REQUIRE(res.stats.size() == 1);
     CHECK(res.stats[0].second.first == 2.5);
+}
+
+TEST_CASE("documents kept in a file beside the segment read back whole through a bounded cache, a damaged block as none")
+{
+    char tmpl[] = "/tmp/skl-docs-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    const std::string path = std::string(tmpl) + "/seg-1.d";
+    std::mt19937 rng(5);
+    std::vector<std::string> docs;
+    for (int i = 0; i < 3000; ++i)
+    {
+        // Mostly small, some past a block, one empty.
+        const size_t n = i == 7 ? 0 : i % 97 == 0 ? 40000 + rng() % 30000 : rng() % 900;
+        std::string d(n, ' ');
+        for (char& c : d)
+            c = static_cast<char>('a' + rng() % 26);
+        docs.push_back(std::move(d));
+    }
+    std::string file;
+    doc_writer w([&file](std::string_view b) {
+        file.append(b);
+        return true;
+    });
+    for (const auto& d : docs)
+        CHECK(w.add(d));
+    CHECK(w.finish());
+    doc_table t = w.take();
+    CHECK(t.doc_block.size() == docs.size());
+    CHECK(t.block_raw.size() > 50);
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f);
+        std::fwrite(file.data(), 1, file.size(), f);
+        std::fclose(f);
+    }
+    std::string why;
+    set_doc_cache_bytes(64 * 1024);
+    auto df = doc_file::open(path, t, why);
+    REQUIRE_MESSAGE(df, why);
+    for (int round = 0; round < 2; ++round)
+        for (size_t i = 0; i < docs.size(); i += 1 + (round ? rng() % 5 : 0))
+        {
+            const doc_text d = df->get(static_cast<uint32_t>(i));
+            CHECK(d.text == docs[i]);
+        }
+    // The bound holds, but for one block past it, the last read.
+    CHECK(doc_cache_held() <= 64 * 1024 + 80000);
+    // A table longer than the file is refused; a block whose bytes changed reads as no text.
+    doc_table longer = t;
+    longer.block_at.back() += 1;
+    CHECK(!doc_file::open(path, longer, why));
+    {
+        FILE* f = std::fopen(path.c_str(), "r+b");
+        REQUIRE(f);
+        std::fseek(f, static_cast<long>(t.block_at[3] + 2), SEEK_SET);
+        std::fputc('!', f);
+        std::fclose(f);
+    }
+    auto bad = doc_file::open(path, t, why);
+    REQUIRE(bad);
+    const uint32_t in3 = static_cast<uint32_t>(std::find(t.doc_block.begin(), t.doc_block.end(), 3u) - t.doc_block.begin());
+    CHECK(bad->get(in3).text.empty());
+    CHECK(bad->get(0).text == docs[0]);
+    set_doc_cache_bytes(64u << 20);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
+}
+
+TEST_CASE("an index on disk holds no document text in memory and reads every one back, after merges and a reopen")
+{
+    char tmpl[] = "/tmp/skl-search-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    search_index::options o;
+    o.dir = std::string(tmpl) + "/ix";
+    o.sync = false;
+    o.max_segments = 3;
+    std::string why;
+    auto ix = search_index::create(o, std::string("id"), why);
+    REQUIRE(ix);
+    std::map<std::string, std::string> live;
+    std::mt19937 rng(9);
+    for (int round = 0; round < 12; ++round)
+    {
+        std::vector<std::string> docs;
+        for (int k = 0; k < 40; ++k)
+        {
+            const std::string id = std::to_string(rng() % 300), body(rng() % 3000, static_cast<char>('a' + round));
+            docs.push_back("{\"id\":\"" + id + "\",\"t\":\"" + body + "\"}");
+            live[id] = docs.back();
+        }
+        add(*ix, docs);
+        if (auto m = ix->plan_merge())
+        {
+            REQUIRE(m->ok);
+            ix->publish_merge(*m);
+        }
+        ix->collect();
+    }
+    const auto check_all = [&](const search_index& x) {
+        const view& v = *x.current();
+        size_t held = 0;
+        for (const auto& s : v.segs)
+            for (const auto& d : s->docs)
+                held += d.size();
+        CHECK(held == 0);
+        for (const auto& [id, json] : live)
+        {
+            const auto o2 = v.find_key(id);
+            REQUIRE(o2);
+            const doc_text d = v.doc(*o2);
+            std::string got, want;
+            write_json(got, parse(std::string(d.text)));
+            write_json(want, parse(json));
+            CHECK(got == want);
+        }
+    };
+    check_all(*ix);
+    ix.reset();
+    auto again = search_index::open(o, why);
+    REQUIRE_MESSAGE(again, why);
+    check_all(*again);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
 
 TEST_CASE("an index on disk opens again as it was, segments merged as they pile up")

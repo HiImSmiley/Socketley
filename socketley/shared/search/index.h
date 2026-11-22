@@ -84,7 +84,7 @@ struct view
     // Where a live ordinal is: its segment and its local number; false where it is not in the view.
     bool locate(ordinal o, size_t& seg, size_t& local) const;
     // The document of a live ordinal as compact JSON; empty where there is none.
-    std::string_view doc(ordinal o) const;
+    doc_text doc(ordinal o) const;
     std::optional<ordinal> find_key(std::string_view key) const;
     // The documents per field name, for Meilisearch's fieldDistribution.
     std::map<std::string, uint64_t> field_distribution() const;
@@ -192,6 +192,8 @@ public:
 
 private:
     index(options o) : m_opts(std::move(o)) {}
+    // The document file `seg-<id>.d` opened for a segment written or read, its documents let go from memory.
+    bool attach_docs(segment& seg, uint64_t id, std::string& why) const;
     // The manifest and the segments it names read, those held already kept.
     bool load(std::string& why);
     // Whether the manifest's file differs from the one last read, noted as read.

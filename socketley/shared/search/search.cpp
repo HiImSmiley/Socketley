@@ -2567,7 +2567,9 @@ void collect_positions(const text_cutter& cut, const matcher& m, const jvalue& v
 
 std::string searcher::render(ordinal o, const std::vector<score_part>& parts)
 {
-    const std::string_view text = m_v.doc(o);
+    // Held while the text is read: it may stand in a block of the document cache.
+    const doc_text held = m_v.doc(o);
+    const std::string_view text = held.text;
     jvalue doc;
     json::json_reader(text, json::json_policy{64, true, false, false}).document(doc);
     const auto keep = [&](const std::string& name) { return displayed(m_s, name) && wanted(m_r.retrieve, name); };

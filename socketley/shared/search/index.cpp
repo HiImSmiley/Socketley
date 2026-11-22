@@ -4,6 +4,7 @@
 #include <array>
 #include <charconv>
 #include <iterator>
+#include <optional>
 #include <cmath>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -73,10 +74,10 @@ bool view::locate(ordinal o, size_t& seg, size_t& local) const
     return false;
 }
 
-std::string_view view::doc(ordinal o) const
+doc_text view::doc(ordinal o) const
 {
     size_t s = 0, l = 0;
-    return locate(o, s, l) ? std::string_view(segs[s]->docs[l]) : std::string_view();
+    return locate(o, s, l) ? segs[s]->doc(l) : doc_text{};
 }
 
 bitmap view::with_grams(std::string_view needle) const
@@ -461,6 +462,16 @@ std::string lower_ascii(std::string s)
 
 }   // namespace
 
+bool index::attach_docs(segment& seg, uint64_t id, std::string& why) const
+{
+    seg.stored = doc_file::open(m_opts.dir + "/" + seg_name(id) + ".d", std::move(seg.doc_index), why);
+    seg.doc_index = doc_table{};
+    if (!seg.stored)
+        return false;
+    std::vector<std::string>().swap(seg.docs);
+    return true;
+}
+
 bool index::write_file(const std::string& name, std::string_view data, std::string& why) const
 {
     if (m_opts.dir.empty())
@@ -590,7 +601,9 @@ bool index::load(std::string& why)
         }
         std::string bytes;
         auto seg = std::make_shared<segment>();
-        if (!read_whole_file(m_opts.dir + "/" + seg_name(id), bytes) || !segment::read(bytes, *seg))
+        std::string docs_why;
+        if (!read_whole_file(m_opts.dir + "/" + seg_name(id), bytes) || !segment::read(bytes, *seg) ||
+            (!seg->doc_index.empty() && !attach_docs(*seg, id, docs_why)))
         {
             why = "segment " + std::to_string(id) + " of " + m_opts.dir + " is damaged";
             return false;
@@ -794,7 +807,7 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
                 staged_doc d;
                 d.o = o;
                 d.key = v.segs[i]->keys[l];
-                json::json_reader(v.segs[i]->docs[l], json::json_policy{64, true, false, false}).document(d.doc);
+                json::json_reader(v.segs[i]->doc(l).text, json::json_policy{64, true, false, false}).document(d.doc);
                 touched[d.key] = state{o, true, true, out.docs.size(), true};
                 out.docs.push_back(std::move(d));
             }
@@ -923,11 +936,29 @@ built_batch index::build(staged_batch& staged) const
     b.manifest = manifest_text(ids, staged.fields, staged.settings_text, staged.primary_key);
     if (!m_opts.dir.empty())
     {
+        // The documents first, in a file of their own the segment then reads them from.
+        if (!seg->ordinals.empty())
+        {
+            std::string file;
+            doc_writer w([&file](std::string_view block) {
+                file.append(block);
+                return true;
+            });
+            for (const std::string& d : seg->docs)
+                w.add(d);
+            w.finish();
+            seg->doc_index = w.take();
+            if (!write_file(seg_name(b.seg_id) + ".d", file, b.error))
+                b.ok = false;
+        }
         std::string bytes;
         seg->write(bytes);
-        if ((!seg->ordinals.empty() || !seg->tombstones.empty()) && !write_file(seg_name(b.seg_id), bytes, b.error))
+        if (b.ok && (!seg->ordinals.empty() || !seg->tombstones.empty()) &&
+            !write_file(seg_name(b.seg_id), bytes, b.error))
             b.ok = false;
-        else if (!write_file("MANIFEST", b.manifest, b.error))
+        else if (b.ok && !write_file("MANIFEST", b.manifest, b.error))
+            b.ok = false;
+        if (b.ok && !seg->doc_index.empty() && !attach_docs(*seg, b.seg_id, b.error))
             b.ok = false;
     }
     b.seg = std::move(seg);
@@ -981,9 +1012,33 @@ std::optional<built_batch> index::plan_merge() const
     for (size_t k = best; k < best + width; ++k)
         gone.push_back(*v.deleted[k]);
     built_batch b;
-    auto merged = merge_segments(parts, gone, best > 0);
-    merged->index_keys();
     b.seg_id = m_next_seg;
+    // On disk, the merged documents go straight into their file, never all held at once.
+    replaced_writer docs_file;
+    std::optional<doc_writer> sink;
+    if (!m_opts.dir.empty())
+    {
+        if (!docs_file.open(m_opts.dir + "/" + seg_name(b.seg_id) + ".d"))
+        {
+            b.ok = false;
+            b.error = "the documents of a merged segment cannot be written in " + m_opts.dir;
+            return b;
+        }
+        sink.emplace([&docs_file](std::string_view block) { return docs_file.write(block); });
+    }
+    auto merged = merge_segments(parts, gone, best > 0, sink ? &*sink : nullptr);
+    if (sink)
+    {
+        const bool written = sink->finish();
+        merged->doc_index = sink->take();
+        if (!written || !docs_file.commit(m_opts.sync ? durability::data_and_dir : durability::none))
+        {
+            b.ok = false;
+            b.error = "the documents of a merged segment could not be written in " + m_opts.dir;
+            return b;
+        }
+    }
+    merged->index_keys();
     for (size_t k = best; k < best + width; ++k)
         b.merged.push_back(k);
     std::vector<uint64_t> ids;
@@ -1000,6 +1055,8 @@ std::optional<built_batch> index::plan_merge() const
         std::string bytes;
         merged->write(bytes);
         if (!write_file(seg_name(b.seg_id), bytes, b.error) || !write_file("MANIFEST", b.manifest, b.error))
+            b.ok = false;
+        else if (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error))
             b.ok = false;
     }
     b.seg = std::move(merged);
@@ -1039,7 +1096,10 @@ void index::collect()
     if (!m_retired_segs.empty() || m_opts.dir.empty())
         return;
     for (const uint64_t id : m_retired)
+    {
         ::unlink((m_opts.dir + "/" + seg_name(id)).c_str());
+        ::unlink((m_opts.dir + "/" + seg_name(id) + ".d").c_str());
+    }
     m_retired.clear();
 }
 
