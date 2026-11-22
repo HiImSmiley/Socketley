@@ -146,7 +146,7 @@ private:
                     const policy_view* view, int line, std::string& why, bool with_ptr = true);
     bool view_admits(const policy_view& v, size_t group, const sockaddr_storage& client) const;
 
-    std::vector<policy_group> m_groups{policy_group{"default", log_level::full, {}}};
+    std::vector<policy_group> m_groups{policy_group{"default", log_level::full, {}, {}, false}};
     std::vector<std::pair<ip_block, size_t>> m_clients;
     std::vector<policy_record> m_records;
     std::vector<policy_rule> m_rules;
