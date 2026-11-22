@@ -170,6 +170,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_keys_path(cfg.dns_keys);
     if (asked("trust_anchor", !cfg.dns_trust_anchor.empty()))
         dns.set_trust_anchor(cfg.dns_trust_anchor);
+    if (asked("local_root", cfg.dns_local_root))
+        dns.set_local_root(cfg.dns_local_root);
 }
 
 void apply_sync_config(sync_instance& sy, const runtime_config& cfg, bool by_presence)

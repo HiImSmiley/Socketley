@@ -138,6 +138,11 @@ bool parse_address(std::string_view s, uint16_t port, server& out)
 
 }   // namespace
 
+bool parse_server_address(std::string_view s, uint16_t port, server& out)
+{
+    return parse_address(s, port, out);
+}
+
 const char* transport_name(transport t)
 {
     switch (t)
@@ -566,6 +571,11 @@ bool resolve_role::start(std::string& why)
     load_5011();
     load_ntas();
     apply_trust();
+    if (m_owner.get_local_root())
+    {
+        load_root();
+        m_root_next_ms = m_root_zone ? 0 : 1;
+    }
     m_root_refresh_ms = now_ms() + 60 * 1000;
     if (m_lists_leader)
         load_lists();
@@ -1314,6 +1324,7 @@ void resolve_role::tick()
     follow_edit();
     follow_mesh();
     follow_trust();
+    follow_root();
     if (m_lists_leader)
         fetch_lists(false);
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
@@ -2525,6 +2536,8 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
 {
     if (m_stopped)
         return false;
+    if (m_root_zone && root_answer(ticket, to, query, len, tcp))
+        return true;
     if (to.kind == upstream_kind::quic || to.kind == upstream_kind::h3)
     {
         const char* ca = settings::text("SOCKETLEY_DNS_UPSTREAM_CA");
@@ -2684,6 +2697,7 @@ void resolve_role::quic_answer(uint64_t ticket, std::string_view msg)
 
 void resolve_role::cancel(uint64_t ticket)
 {
+    std::erase_if(m_root_answers, [&](const auto& a) { return a.first == ticket; });
     if (m_up)
         m_up->cancel(ticket);
     if (m_doq_up)
@@ -2836,6 +2850,9 @@ std::string resolve_role::stats_lines() const
         << "ddr_answers:" << m_c.ddr << "\n"
         << "rebinding_withheld:" << m_c.rebinding << "\n"
         << "nxdomain_cut:" << m_c.nxdomain_cut << "\n"
+        << "local_root_answers:" << m_c.local_root << "\n"
+        << "local_root_transfers:" << m_c.root_transfers << "\n"
+        << "local_root_serial:" << (m_root_zone ? m_root_zone->serial : 0) << "\n"
         << "blocked:" << m_c.blocked << "\n"
         << "rate_limited:" << m_c.rate_limited << "\n"
         << "resolver_servfail:" << m_c.servfail << "\n"

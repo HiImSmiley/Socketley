@@ -1850,6 +1850,10 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_logs_keep(secs);
             return 0;
         }
+        // A copy of the root zone of its own (RFC 8806).
+        case fnv1a("--local-root"):
+            dns->set_local_root(true);
+            return 0;
         // Trust anchors of its own: DS or DNSKEY lines.
         case fnv1a("--trust-anchor"):
         {

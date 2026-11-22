@@ -179,6 +179,9 @@ public:
         const auto held = config_lock();
         return m_trust_anchor;
     }
+    // A copy of the root zone of its own (--local-root, RFC 8806), so the root's servers are not asked.
+    void set_local_root(bool on) { m_local_root = on; }
+    bool get_local_root() const { return m_local_root; }
     void set_dot_port(uint16_t port) { m_dot_port = port; }
     uint16_t get_dot_port() const { return m_dot_port; }
     // DNS over QUIC (RFC 9250) on this UDP port, under --tls's certificate as --dot; 0 for none.
@@ -252,6 +255,7 @@ private:
     std::string m_policy;
     std::string m_keys_path;
     std::string m_trust_anchor;
+    bool m_local_root{false};
     uint16_t    m_doh_port{0};
     bool        m_doh_unix{false};
 

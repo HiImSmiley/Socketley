@@ -463,6 +463,7 @@ void resolve_role::off_loop(std::function<std::string(bool&)> work, verb_done th
 
 void resolve_role::finish_jobs()
 {
+    hand_root_answers();
     if (m_doq_up)
         m_doq_up->flush();
     if (m_h3_up)

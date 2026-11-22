@@ -1824,6 +1824,7 @@ flags_options() {
     echo "│ --policy <file>        │ Groups, clients, names of its own   │"
     echo "│ --keys <file>          │ TSIG keys of its rpz:// feeds       │"
     echo "│ --trust-anchor <file>  │ DS/DNSKEY anchors of its own        │"
+    echo "│ --local-root           │ The root zone of its own (RFC 8806) │"
     echo "│ --dot <port>           │ DNS over TLS (853), needs --tls     │"
     echo "│ --doq <port>           │ DNS over QUIC (853/udp), needs --tls│"
     echo "│ --doh <port|unix>      │ /dns-query on 127.0.0.1, --domain   │"

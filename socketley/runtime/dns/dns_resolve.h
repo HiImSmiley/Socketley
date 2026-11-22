@@ -33,6 +33,7 @@
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/util/top_k.h"
 #include "dns_upstream.h"
+#include "dns_zone.h"
 #include "../../shared/dns/doq.h"
 #include "../../shared/http/h3_client.h"
 
@@ -78,6 +79,8 @@ bool parse_recursion(std::string_view text, recursion_access& out, std::string& 
 // --forward's value read: `[zone=]target`, comma-separated, a target without a zone going with the zone before it;
 // a target is host[:port] (a forwarder, asked with RD) or ns://host[:port] (an authoritative server).
 bool parse_forward(std::string_view text, uint16_t default_port, std::vector<forward_rule>& out, std::string& why);
+// host:port, [v6]:port or a bare address, `port` when none is given; literal addresses only.
+bool parse_server_address(std::string_view s, uint16_t port, server& out);
 
 // What a blocked name is answered with (--block-answer).
 struct block_answer
@@ -160,6 +163,8 @@ public:
         uint64_t rebinding{0};
         // Names answered NXDOMAIN because an ancestor's NXDOMAIN is cached (RFC 8020).
         uint64_t nxdomain_cut{0};
+        // Questions to the root's servers answered from the local root zone, and its transfers.
+        uint64_t local_root{0}, root_transfers{0};
     };
     const counters& counted() const { return m_c; }
     std::string resolver_dir() const;
@@ -290,6 +295,25 @@ private:
         int64_t mtime_ns{0};
         bool operator==(const list_stamp&) const = default;
     };
+    // ─── The local root zone (dns_local_root.cpp, RFC 8806) ───
+    // The root zone transferred by shard 0 once a day (--local-root), checked by its ZONEMD and its signatures, kept
+    // in <resolver>/root.zone and loaded by every shard into the authoritative side's zone table: the resolver's
+    // questions to the root's servers are answered from it by answer(), and go out again once it is past its SOA
+    // expire or was never had.
+    std::shared_ptr<const zone> m_root_zone;
+    zone_set m_root_set;
+    int64_t m_root_until_s{0};
+    list_stamp m_root_stamp;
+    int64_t m_root_next_ms{0};
+    bool m_root_busy{false};
+    std::string m_root_status;
+    std::vector<std::pair<uint64_t, std::string>> m_root_answers;
+    std::string root_zone_path() const { return resolver_dir() + "/root.zone"; }
+    void follow_root();
+    void load_root();
+    // A question to a root server answered from the local zone: true when it was, the answer handed over next turn.
+    bool root_answer(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp);
+    void hand_root_answers();
     // ─── Trust (dns_trust.cpp) ───
     // RFC 5011: each root KSK seen, its state and since when (wall seconds); kept by shard 0 in <resolver>/anchors,
     // read by the others whenever it changes.

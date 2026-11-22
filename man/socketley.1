@@ -16436,6 +16436,21 @@ key, so a primary is given
 .BI base64( secret )
 as the key's secret. Read at each transfer, so an edit is in force at the next.
 .TP
+.B \-\-local\-root
+A copy of the root zone of its own (RFC 8806): shard 0 transfers it once a day
+from the root's transfer servers (the ICANN ones, then b, c, d, f, g and k),
+believes it only when its ZONEMD (RFC 8976) matches every record and the
+ZONEMD and the root's keys verify under the trust anchors, and keeps it in
+.IR state\-dir /dns/ name .resolver/root.zone ;
+every shard answers its questions to the root's servers from it, so a name
+under a TLD that does not exist costs no question to the root, and asks the
+root's servers again when the copy is past its SOA expire or none was had.
+Counted as
+.BR local_root_answers ,
+.B local_root_transfers
+and
+.BR local_root_serial .
+.TP
 .BI \-\-trust\-anchor " file"
 Trust anchors of its own, a DS or a DNSKEY record a line in zone file form
 .RB ( "example.lab. IN DS 12345 13 2 ..." ):
