@@ -24,6 +24,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/random_id.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/hex.h"
 #include "../../shared/util/utf8.h"
@@ -392,6 +393,8 @@ void web_front::route(const std::shared_ptr<wconn>& c, const web_request& rq)
         return v3(c, rq, path.substr(3));
     if (path == "/topics" || path.starts_with("/topics/"))
         return v2_topics(c, rq, path.substr(7));
+    if (path.starts_with("/consumers/"))
+        return v2_consumers(c, rq, path.substr(11));
     if (path == "/brokers" && rq.method == "GET")
     {
         std::string body = "{\"brokers\":[";
@@ -734,6 +737,273 @@ void web_front::v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq
     });
 }
 
+void web_front::v2_consumers(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest)
+{
+    const std::string type = "application/vnd.kafka.v2+json";
+    const size_t slash = rest.find('/');
+    const std::string group(rest.substr(0, slash));
+    rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash);
+    if (group.empty() || !m_run.may_as(c->principal, c->acl_peer, acl_op::read, acl_resource::group, group))
+        return respond(c, 403, R"({"error_code":40301,"message":"Not authorized to access group."})", type);
+    json::jvalue doc;
+    const bool has_body = !rq.body.empty() && json::json_reader(rq.body).document(doc);
+    if (rest.empty() || rest == "/")
+    {
+        if (rq.method != "POST")
+            return respond(c, 405, R"({"error_code":405,"message":"HTTP 405 Method Not Allowed"})", type);
+        rest_consumer rc;
+        rc.group = group;
+        rc.principal = c->principal;
+        if (has_body)
+        {
+            if (const auto n = json::string_of(doc, "name"); !n.empty())
+                rc.id = std::string(n);
+            if (const auto f = json::string_of(doc, "format"); !f.empty())
+                rc.format = std::string(f);
+            if (const auto r = json::string_of(doc, "auto.offset.reset"); r == "earliest" || r == "latest")
+                rc.reset = std::string(r);
+            if (const auto a = json::string_of(doc, "auto.commit.enable"); a == "false")
+                rc.auto_commit = false;
+        }
+        if (rc.format != "binary" && rc.format != "json")
+            return respond(c, 422, R"({"error_code":42204,"message":"format is binary or json; one with a schema needs a schema registry"})", type);
+        if (rc.id.empty())
+            rc.id = "rest-consumer-" + socketley::random_hex(8);
+        const std::string key = group + "/" + rc.id;
+        if (m_consumers.contains(key))
+            return respond(c, 409, R"({"error_code":40902,"message":"Consumer with specified consumer ID already exists in the specified consumer group."})", type);
+        if (m_consumers.size() >= 1000)
+            return respond(c, 429, R"({"error_code":42901,"message":"too many consumer instances on this shard"})", type);
+        rc.last_used_ms = wall::now_ms_coarse();
+        const std::string base = "/consumers/" + group + "/instances/" + rc.id;
+        const std::string id = rc.id;
+        m_consumers.emplace(key, std::move(rc));
+        return respond(c, 200, "{\"instance_id\":" + q(id) + ",\"base_uri\":" + q(base) + "}", type);
+    }
+    if (!rest.starts_with("/instances/"))
+        return respond(c, 404, R"({"error_code":404,"message":"HTTP 404 Not Found"})", type);
+    rest.remove_prefix(11);
+    const size_t s2 = rest.find('/');
+    const std::string id(rest.substr(0, s2));
+    rest = s2 == std::string_view::npos ? std::string_view{} : rest.substr(s2);
+    auto it = m_consumers.find(group + "/" + id);
+    if (it == m_consumers.end() || it->second.principal != c->principal)
+        return respond(c, 404, R"({"error_code":40403,"message":"Consumer instance not found."})", type);
+    rest_consumer& rc = it->second;
+    rc.last_used_ms = wall::now_ms_coarse();
+    if (rest.empty() && rq.method == "DELETE")
+    {
+        m_consumers.erase(it);
+        return respond(c, 204, "", type);
+    }
+    if (rest == "/subscription")
+    {
+        if (rq.method == "GET")
+        {
+            std::string body = "{\"topics\":[";
+            for (size_t i = 0; i < rc.topics.size(); ++i)
+                body += (i ? "," : "") + q(rc.topics[i]);
+            return respond(c, 200, body + "]}", type);
+        }
+        if (rq.method == "DELETE")
+        {
+            rc.topics.clear();
+            rc.pos.clear();
+            return respond(c, 204, "", type);
+        }
+        const json::jvalue* topics = has_body ? json::member(doc, "topics") : nullptr;
+        if (rq.method != "POST" || !topics || topics->k != json::jvalue::kind::array)
+            return respond(c, 422, R"({"error_code":42201,"message":"the body is {\"topics\": [...]}"})", type);
+        rc.topics.clear();
+        for (const auto& t : topics->items)
+            if (t.k == json::jvalue::kind::string)
+            {
+                if (!m_run.m_topics.find(t.s))
+                    return respond(c, 404, R"({"error_code":40401,"message":"Topic not found."})", type);
+                if (!m_run.may_as(c->principal, c->acl_peer, acl_op::read, acl_resource::topic, t.s))
+                    return respond(c, 403, R"({"error_code":40301,"message":"Not authorized to access topics."})", type);
+                rc.topics.push_back(t.s);
+            }
+        return respond(c, 204, "", type);
+    }
+    if (rest == "/records" && rq.method == "GET")
+    {
+        size_t max_bytes = 64u << 10;
+        if (const std::string mb = query_param(rq.query, "max_bytes"); !mb.empty())
+            max_bytes = std::clamp<size_t>(std::strtoull(mb.c_str(), nullptr, 10), 1024, 64u << 20);
+        return v2_records(c, rc, max_bytes);
+    }
+    // Commits: what a body names (each offset the last consumed, as the REST Proxy takes it), or every position read.
+    if (rest == "/offsets" && rq.method == "POST")
+    {
+        std::vector<std::tuple<std::string, int32_t, int64_t>> commits;
+        const json::jvalue* offs = has_body ? json::member(doc, "offsets") : nullptr;
+        if (offs && offs->k == json::jvalue::kind::array)
+            for (const auto& o : offs->items)
+                commits.emplace_back(std::string(json::string_of(o, "topic")), static_cast<int32_t>(json::int_of(o, "partition", 0)),
+                                     json::int_of(o, "offset", -1) + 1);
+        else
+            for (const auto& [tp, next] : rc.pos)
+                if (next >= 0)
+                    commits.emplace_back(tp.first, tp.second, next);
+        for (const auto& [t, p, off] : commits)
+        {
+            socketley::bytes::writer w(command_prefix);
+            w.u8(static_cast<uint8_t>(verb::commit));
+            w.bytes(rc.group);
+            w.bytes(t);
+            w.u32(static_cast<uint32_t>(p));
+            w.u64(static_cast<uint64_t>(off));
+            w.bytes(std::string());
+            m_run.ask(m_run.m_shard, w.take(), [](bool, std::string_view) {});
+        }
+        return respond(c, 200, "", type);
+    }
+    // Seeks: to given offsets, or to each named partition's beginning or end.
+    if ((rest == "/positions" || rest == "/positions/beginning" || rest == "/positions/end") && rq.method == "POST")
+    {
+        const json::jvalue* list = has_body ? json::member(doc, rest == "/positions" ? "offsets" : "partitions") : nullptr;
+        if (!list || list->k != json::jvalue::kind::array)
+            return respond(c, 422, R"({"error_code":42201,"message":"the body names the partitions"})", type);
+        for (const auto& o : list->items)
+        {
+            const std::pair<std::string, int32_t> tp{std::string(json::string_of(o, "topic")),
+                                                     static_cast<int32_t>(json::int_of(o, "partition", 0))};
+            rc.pos[tp] = rest == "/positions" ? json::int_of(o, "offset", 0) : rest == "/positions/beginning" ? -1 : -2;
+        }
+        return respond(c, 204, "", type);
+    }
+    respond(c, 404, R"({"error_code":404,"message":"HTTP 404 Not Found"})", type);
+}
+
+void web_front::v2_records(const std::shared_ptr<wconn>& c, rest_consumer& rc, size_t max_bytes)
+{
+    // Each subscribed partition read once from its position, here or where it is led, the answers gathered.
+    struct gather
+    {
+        std::weak_ptr<wconn> conn;
+        std::string key, body{"["}, format;
+        size_t pending{1}, bytes{0}, max_bytes{0};
+        bool first{true};
+    };
+    auto g = std::make_shared<gather>();
+    g->conn = c;
+    g->key = rc.group + "/" + rc.id;
+    g->format = rc.format;
+    g->max_bytes = max_bytes;
+    const auto take = [this, g](const std::string& topic, int32_t p, std::string_view reply) {
+        socketley::bytes::reader r(reply);
+        uint32_t n = 0;
+        uint64_t next = 0;
+        if (reply.starts_with("error: ") || !r.u32(n) || !r.u64(next))
+            return;
+        auto it = m_consumers.find(g->key);
+        int64_t last = -1;
+        for (uint32_t k = 0; k < n && g->bytes < g->max_bytes; ++k)
+        {
+            uint64_t off = 0, ts = 0;
+            std::string key, value;
+            if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 30) || !r.bytes(value, 1u << 30))
+                break;
+            std::string one = std::string(g->first ? "" : ",") + "{\"topic\":" + q(topic) + ",\"key\":";
+            const auto put = [&](const std::string& v) {
+                if (g->format == "binary")
+                    one += v.empty() ? std::string("null") : q(socketley::base64::encode(v));
+                else
+                {
+                    json::jvalue probe;
+                    one += !v.empty() && json::json_reader(v).document(probe) ? v : q(v);
+                }
+            };
+            put(key);
+            one += ",\"value\":";
+            put(value);
+            one += ",\"partition\":" + std::to_string(p) + ",\"offset\":" + std::to_string(off) + "}";
+            g->body += one;
+            g->bytes += one.size();
+            g->first = false;
+            last = static_cast<int64_t>(off);
+        }
+        if (it != m_consumers.end() && last >= 0)
+            it->second.pos[{topic, p}] = last + 1;
+    };
+    const auto done = [this, g] {
+        if (--g->pending > 0)
+            return;
+        auto cc = g->conn.lock();
+        if (!cc || cc->dead)
+            return;
+        auto it = m_consumers.find(g->key);
+        // auto.commit.enable: what was handed out is committed as the group's.
+        if (it != m_consumers.end() && it->second.auto_commit)
+            for (const auto& [tp, next] : it->second.pos)
+                if (next >= 0)
+                {
+                    socketley::bytes::writer w(command_prefix);
+                    w.u8(static_cast<uint8_t>(verb::commit));
+                    w.bytes(it->second.group);
+                    w.bytes(tp.first);
+                    w.u32(static_cast<uint32_t>(tp.second));
+                    w.u64(static_cast<uint64_t>(next));
+                    w.bytes(std::string());
+                    m_run.ask(m_run.m_shard, w.take(), [](bool, std::string_view) {});
+                }
+        respond(cc, 200, g->body + "]",
+                g->format == "binary" ? "application/vnd.kafka.binary.v2+json" : "application/vnd.kafka.json.v2+json");
+        if (cc->waiting)
+            finish(cc);
+    };
+    const group* grp = m_run.m_groups.find(rc.group);
+    for (const auto& topic : rc.topics)
+    {
+        const topic_meta* t = m_run.m_topics.find(topic);
+        if (!t)
+            continue;
+        for (size_t p = 0; p < t->owners.size(); ++p)
+        {
+            const std::pair<std::string, int32_t> tp{topic, static_cast<int32_t>(p)};
+            int64_t at = -3;
+            if (auto pit = rc.pos.find(tp); pit != rc.pos.end())
+                at = pit->second;
+            else if (grp)
+                if (auto ot = grp->offsets.find(topic); ot != grp->offsets.end())
+                    if (auto pc = ot->second.find(static_cast<int32_t>(p)); pc != ot->second.end())
+                        at = pc->second.offset;
+            const std::string from = at >= 0 ? std::to_string(at) : at == -1 ? "earliest" : at == -2 ? "latest" : rc.reset;
+            const uint32_t owner = static_cast<uint32_t>(t->owners[p]) % m_run.m_shards;
+            if (owner == m_run.m_shard)
+            {
+                partition* local = m_run.local(topic, static_cast<int32_t>(p));
+                if (!local)
+                    continue;
+                int64_t off = from == "earliest" ? local->log->start()
+                            : from == "latest"   ? local->log->high_watermark()
+                                                 : std::clamp<int64_t>(std::strtoll(from.c_str(), nullptr, 10),
+                                                                       local->log->start(), local->log->high_watermark());
+                if (at < 0)
+                    rc.pos[tp] = off;
+                uint32_t got = 0;
+                int64_t next = off;
+                take(topic, static_cast<int32_t>(p), m_run.consume_records(*local, off, 500, got, next));
+                continue;
+            }
+            socketley::bytes::writer w(command_prefix);
+            w.u8(static_cast<uint8_t>(verb::consume));
+            w.bytes(topic);
+            w.u32(static_cast<uint32_t>(p));
+            w.bytes(from);
+            w.u32(500);
+            ++g->pending;
+            m_run.ask(owner, w.take(), [take, done, topic, p](bool ok, std::string_view reply) {
+                if (ok)
+                    take(topic, static_cast<int32_t>(p), reply);
+                done();
+            });
+        }
+    }
+    done();
+}
+
 void web_front::produce(const std::shared_ptr<wconn>& c, const std::string& topic, std::vector<to_produce> records,
                         std::function<void(const std::shared_ptr<wconn>&, const std::vector<produced>&)> all)
 {
@@ -1005,6 +1275,8 @@ void web_front::took_records(const std::shared_ptr<wconn>& c, uint32_t part, std
 
 void web_front::tick(int64_t now_ms)
 {
+    // consumer.instance.timeout.ms: an instance not asked for five minutes is let go.
+    std::erase_if(m_consumers, [&](const auto& kv) { return now_ms - kv.second.last_used_ms > 300000; });
     const int64_t now_s = now_ms / 1000;
     std::vector<std::shared_ptr<wconn>> live;
     std::erase_if(m_streams, [&](const std::weak_ptr<wconn>& w) {

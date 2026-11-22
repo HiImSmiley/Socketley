@@ -84,6 +84,20 @@ private:
     // The REST Proxy.
     void v3(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest);
     void v2_topics(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest);
+    // REST Proxy v2 consumer instances: made by POST /consumers/<group>, subscribed, read with GET .../records,
+    // committed, sought and deleted; they live on the shard that made them, and one idle five minutes is let go.
+    struct rest_consumer
+    {
+        std::string group, id, format{"binary"}, reset{"latest"}, principal;
+        bool auto_commit{true};
+        std::vector<std::string> topics;
+        // Each partition's next offset; -1 earliest, -2 latest, absent: the group's committed or the reset.
+        std::map<std::pair<std::string, int32_t>, int64_t> pos;
+        int64_t last_used_ms{0};
+    };
+    std::map<std::string, rest_consumer> m_consumers;
+    void v2_consumers(const std::shared_ptr<wconn>& c, const web_request& rq, std::string_view rest);
+    void v2_records(const std::shared_ptr<wconn>& c, rest_consumer& rc, size_t max_bytes);
     std::string v3_topic(std::string_view topic) const;
     std::string v3_cluster() const;
     // Records produced to `topic`, each answered by `one` in the order given, then `all` with the answers.
