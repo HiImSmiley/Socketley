@@ -48,7 +48,7 @@ bool known_flag(std::string_view f)
 {
     return f == "--client" || f == "--trace" || f == "--clients" || f == "--blocked" || f == "--count" ||
            f == "--since" || f == "--update" || f == "--name" || f == "--limit" || f == "--after" || f == "--for" ||
-           f == "--group" || f == "--remove" || f == "--ttl";
+           f == "--group" || f == "--remove" || f == "--ttl" || f == "--dot";
 }
 
 // The words of a verb after its name, the flags taken out by name as they are asked for.

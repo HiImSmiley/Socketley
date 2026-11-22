@@ -149,7 +149,9 @@ has "plistlib reads it: a DoH profile" "$pl" "Configuration com.apple.dnsSetting
 expect "the link works once" "$("${C[@]}" -o /dev/null -w '%{http_code}' "$link")" "404"
 expect "a token of the wrong shape is 404" \
     "$("${C[@]}" -o /dev/null -w '%{http_code}' "https://dns.home.lab:8443/profile/../../etc/passwd")" "404"
-link=$("$BIN" home profile iphone --dot 2>/dev/null | grep -o 'https://[^ ]*' | head -1)
+pout=$("$BIN" home profile iphone --dot 2>&1)
+link=$(grep -o 'https://[^ ]*' <<<"$pout" | head -1)
+[ -n "$link" ] || bad "profile --dot gives a link" "$pout"
 "${C[@]}" -o "$T/p2" "$link"
 pl=$(python3 -c 'import plistlib,sys
 c=plistlib.load(open(sys.argv[1],"rb"))["PayloadContent"][0]
