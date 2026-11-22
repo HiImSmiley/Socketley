@@ -2762,6 +2762,8 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.browseable = r.browseable;
         s.grants     = grants;
         s.case_sensitive = r.case_sensitive;
+        if (!r.recycle_name.empty() && m_run.m_store.bucket_versioning(r.bucket) != versioning::off)
+            s.recycle = r.recycle_name;
         out.push_back(std::move(s));
     }
     return out;
@@ -3132,7 +3134,10 @@ void storage_backing::removed(const fs::who& w, const fs::share& s, std::string 
     wk->each = [stt](const version_item& it)
     {
         if (it.prefix)
-            return true;
+        {
+            stt->out.emplace_back(it.key, fs::version_entry{});
+            return stt->out.size() < 10000;
+        }
         if (it.latest)
         {
             stt->key = it.key;
@@ -3148,6 +3153,49 @@ void storage_backing::removed(const fs::who& w, const fs::share& s, std::string 
     };
     wk->done = [stt, cb](st r) { cb(err_of(r), std::move(stt->out)); };
     walk_versions(m_run, wk);
+}
+
+void storage_backing::purge(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "DELETE", s.bucket, key, "versionId"))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    versions(w, s, key, [this, s, key, cb](fs::fs_err e, std::vector<fs::version_entry> vs)
+    {
+        if (e != fs::fs_err::ok || vs.empty() || !vs.front().deleted)
+        {
+            cb(e != fs::fs_err::ok ? e : fs::fs_err::not_found);
+            return;
+        }
+        // Oldest first, the delete marker last: a purge cut short leaves the file in the recycle view, never back.
+        auto ids = std::make_shared<std::vector<std::string>>();
+        for (const fs::version_entry& v : vs)
+            ids->push_back(v.id);
+        auto next = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> wnext = next;
+        *next = [this, s, key, ids, cb, wnext]()
+        {
+            auto self = wnext.lock();
+            if (ids->empty())
+            {
+                cb(fs::fs_err::ok);
+                return;
+            }
+            const std::string id = ids->back();
+            ids->pop_back();
+            m_run.m_store.remove_version(s.bucket, key, id, [cb, self](remove_result rr)
+            {
+                if (rr.status != st::ok && rr.status != st::no_such_version)
+                    cb(err_of(rr.status));
+                else if (self)
+                    (*self)();
+            });
+        };
+        (*next)();
+    });
 }
 
 void storage_backing::list_at(const fs::who& w, const fs::share& s, std::string folder, int64_t at_ms, size_t max,

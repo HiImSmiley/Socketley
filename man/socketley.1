@@ -15673,6 +15673,27 @@ The addresses and blocks it is offered to, such as
 .BR 192.168.1.0/24 ;
 this machine and private networks only, since SMB is served to no one on the
 Internet.
+.TP
+.B recycle_name
+The name of the recycle view at the share's root,
+.B #recycle
+without it (the file cannot write that name, since
+.B #
+begins a comment), or
+.B off
+for none. In a bucket that keeps versions, the view is a folder listing the files
+whose latest version is a delete marker, in the folders they were in: one is read
+as it was, renamed out of the view to restore it (where it was, then where it was
+dropped), and deleted there for good, every version of it, which takes
+.BR s3:DeleteObjectVersion .
+Nothing is written into the view. In a bucket without versions there is none.
+.PP
+Previous Versions: a folder's handle lists the times the share changed at (up to
+128, spread over the span) and a file's the times of its own versions, each an
+.B @GMT-YYYY.MM.DD-HH.MM.SS
+name; a path with such a name in it, or a create with a TWrp context, opens what
+was there then, read only, a folder as the files it held. A bucket without
+versions has none.
 .PP
 A share name is up to 80 characters, none of
 .BR "\e / : * ? \(dq < > | [ ]" ,

@@ -164,6 +164,9 @@ private:
         // Opened as it was at a time (a TWrp context, a @GMT path): when, and a file's version read; never written.
         int64_t    at_ms{0};
         std::string version_id;
+        // Opened in the recycle view: a file behind its delete marker (version_id), which a rename restores and a
+        // delete purges, or a folder of the view.
+        bool       recycled{false};
         bool       committing{false};
         std::vector<std::function<void(uint32_t)>> after_commit;
         std::shared_ptr<fs::staging> staging;
@@ -326,6 +329,10 @@ private:
                    reply r);
     // The CREATE once its name is a path (a file opened by id has had its key looked up and written as one).
     // A CREATE of a file as it was at `at_ms` (a TWrp context): read only, the version then, no share modes.
+    // SET_INFO on a file of the recycle view: a rename out of it restores, a delete purges; nothing else.
+    void set_info_recycled(open& o, const set_info_req& q, reply r);
+    void create_recycled(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,
+                         bool view_root, reply r);
     void create_at_time(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,
                         int64_t at_ms, reply r);
     void do_create_named(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, create_req q,

@@ -27,6 +27,9 @@ struct share_rule
     // `case = sensitive`: names are looked up only as written (a share for Linux clients); `insensitive` (the default)
     // looks a missing name up again ignoring case.
     bool case_sensitive{false};
+    // `recycle_name`: the recycle view's name at the share's root in a bucket that keeps versions; `off` (empty) for
+    // none.
+    std::string recycle_name{"#recycle"};
     // The addresses it is offered to; empty for any the listener admits.
     std::vector<ip_block> from;
     // Users the share lets read, write (and remove), or do anything to its files, beside what IAM and the bucket's

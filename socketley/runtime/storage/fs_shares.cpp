@@ -81,8 +81,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "case", "encrypt", "versions", "recycle",
-    "recycle_name", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
+    "bind_user", "mesh_login", "encrypt", "versions", "recycle", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
     "audit", "av", "squash", "tls_user", "commit_after", "lock_home", "ftp_ports", "keytab"};
 
 }   // namespace
@@ -163,6 +162,16 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "comment")
             cur->comment = std::string(value);
+        else if (key == "recycle_name")
+        {
+            if (value == "off")
+                cur->recycle_name.clear();
+            else if (value.empty() || value.size() > 255 || value == "." || value == ".." ||
+                     value.find_first_of("\\/:*?\"<>|") != std::string_view::npos)
+                return fail("recycle_name is a folder name (no \\ / : * ? \" < > |) or off, not " + std::string(value));
+            else
+                cur->recycle_name = std::string(value);
+        }
         else if (key == "case")
         {
             if (value != "sensitive" && value != "insensitive")

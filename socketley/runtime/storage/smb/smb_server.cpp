@@ -1063,7 +1063,10 @@ void connection::let_go(open& o)
     }
     else if (o.delete_on_close)
     {
-        m_store.remove(who_of(o), *sh, o.key, false, [](fs::fs_err) {});
+        if (o.recycled)
+            m_store.purge(who_of(o), *sh, o.key, [](fs::fs_err) {});
+        else
+            m_store.remove(who_of(o), *sh, o.key, false, [](fs::fs_err) {});
         return;
     }
     if (!o.dirty)
@@ -1637,6 +1640,104 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
     do_create_named(w, h, sid, tid, std::move(q), std::move(r));
 }
 
+void connection::create_recycled(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
+                                 std::string key, bool view_root, reply r)
+{
+    // Nothing is made or written in the view: a file there is read, restored by a rename out of it, or purged by a
+    // delete.
+    if (q.disposition != disp_open ||
+        (q.desired_access & access_writes & ~(access_delete | uint32_t{0x100} | uint32_t{0x80})))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    session& s = m_sessions.at(sid);
+    const fs::share share = s.trees.at(tid).share;
+    if ((share.read_only || s.guest) && (q.desired_access & (access_delete | access_maximum | access_generic_all)))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    const fs::who who = s.who;
+    auto alive = m_alive;
+    const auto opened = [this, w, sid, tid, q, share, r](std::string k, bool dir, fs::node n, std::string version_id)
+    {
+        const auto si = m_sessions.find(sid);
+        if (si == m_sessions.end() || !si->second.trees.contains(tid))
+        {
+            r(status::network_name_deleted, {});
+            return;
+        }
+        if (dir ? (q.options & opt_non_directory) != 0 : (q.options & opt_directory) != 0)
+        {
+            r(dir ? status::file_is_a_directory : status::not_a_directory, {});
+            return;
+        }
+        open o;
+        o.id = {m_next_open, m_next_open};
+        ++m_next_open;
+        o.session = sid;
+        o.tree = tid;
+        o.key = dir && !k.empty() && k.back() != '/' ? k + "/" : k;
+        o.directory = dir;
+        o.access = q.desired_access;
+        o.recycled = true;
+        o.version_id = std::move(version_id);
+        o.delete_on_close = !dir && (q.options & opt_delete_on_close);
+        o.n = n;
+        o.n.err = fs::fs_err::ok;
+        o.n.directory = dir;
+        if (!o.n.file_id)
+            o.n.file_id = fs::default_file_id(share.bucket, o.key);
+        create_resp a;
+        a.action = action_opened;
+        a.basics = basics_of(o.n);
+        a.id = o.id;
+        w->last_id = o.id;
+        keep_open(std::move(o));
+        r(status::success, build_create(a));
+    };
+    if (view_root || (q.options & opt_directory))
+    {
+        opened(key, true, {}, {});
+        return;
+    }
+    // A file of the view is one whose latest version is a delete marker, opened as the version behind it.
+    m_store.versions(who, share, key, [this, alive, who, share, key, opened, r](fs::fs_err e,
+                                                                                std::vector<fs::version_entry> vs)
+    {
+        if (!*alive)
+            return;
+        if (e == fs::fs_err::ok && !vs.empty() && vs.front().deleted)
+            for (const fs::version_entry& v : vs)
+                if (!v.deleted)
+                {
+                    fs::node n;
+                    n.size = v.size;
+                    n.mtime_ms = v.mtime_ms;
+                    n.etag = v.etag;
+                    opened(key, false, n, v.id);
+                    return;
+                }
+        if (e == fs::fs_err::access)
+        {
+            r(status::access_denied, {});
+            return;
+        }
+        // A folder of the view when anything removed lies under it.
+        m_store.removed(who, share, key + "/", [alive, key, opened, r](fs::fs_err le,
+                                                                        std::vector<std::pair<std::string, fs::version_entry>> got)
+        {
+            if (!*alive)
+                return;
+            if (le == fs::fs_err::ok && !got.empty())
+                opened(key, true, {}, {});
+            else
+                r(status::object_name_not_found, {});
+        });
+    });
+}
+
 void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
                                 std::string key, int64_t at_ms, reply r)
 {
@@ -1767,6 +1868,19 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     int64_t gmt_ms = 0;
     bool at_gmt = false;
     fs::fs_err pe = fs::windows_path(q.name, path);
+    // The recycle view: its first name, in any case, and what lies under it as the keys it shows.
+    bool recycled = false;
+    if (pe == fs::fs_err::ok && !t.share.recycle.empty())
+    {
+        const size_t slash = path.find('/');
+        std::string first, view;
+        if (unicode::fold(std::string_view(path).substr(0, slash), first) && unicode::fold(t.share.recycle, view) &&
+            first == view)
+        {
+            recycled = true;
+            path = slash == std::string::npos ? std::string() : path.substr(slash + 1);
+        }
+    }
     if (pe == fs::fs_err::ok)
     {
         at_gmt = fs::strip_gmt_token(path, '/', gmt_ms);
@@ -1775,6 +1889,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     if (pe != fs::fs_err::ok)
     {
         r(status_of(pe), {});
+        return;
+    }
+    if (recycled)
+    {
+        create_recycled(w, sid, tid, std::move(q), std::move(key), path.empty(), std::move(r));
         return;
     }
     const bool ro = t.share.read_only || s.guest;
@@ -2860,6 +2979,16 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
                 done(status::file_closed);
                 return;
             }
+            // A delete in the recycle view takes every version: the file is gone for good.
+            if (p->recycled)
+            {
+                m_store.purge(who_of(*p), *sh, p->key, [this, alive, done](fs::fs_err e)
+                {
+                    if (*alive)
+                        done(e == fs::fs_err::ok ? status::success : status_of(e));
+                });
+                return;
+            }
             m_store.remove(who_of(*p), *sh, p->key, false, [alive, done](fs::fs_err e)
             {
                 if (*alive)
@@ -3175,6 +3304,17 @@ void connection::do_query_directory(uint64_t vid, std::string_view msg, reply r)
                 e.n.mtime_ms = o->n.mtime_ms;
                 o->listed.push_back(std::move(e));
             }
+        // The share's root shows its recycle view as a folder.
+        if (const fs::share* sh = share_of(*o); sh && !sh->recycle.empty() && !o->at_ms && !o->recycled &&
+                                                 o->key == sh->prefix)
+        {
+            fs::entry e;
+            e.name = sh->recycle;
+            e.n.err = fs::fs_err::ok;
+            e.n.directory = true;
+            e.n.file_id = fs::default_file_id(sh->bucket, sh->prefix + sh->recycle + "/");
+            o->listed.push_back(std::move(e));
+        }
     }
     fill_listing(vid, q, {}, 0, first, std::move(r));
 }
@@ -3261,8 +3401,31 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         p->list_after = std::move(next);
         fill_listing(vid, q, std::move(out), last, first, r);
     };
+    // A folder of the recycle view lists what was removed in it, and its folders, in one page.
+    if (o->recycled)
+        m_store.removed(who_of(*o), *sh, o->key,
+                        [on_page = std::move(on_page), bucket = sh->bucket, folder = o->key](
+                            fs::fs_err e, std::vector<std::pair<std::string, fs::version_entry>> got) mutable
+        {
+            std::vector<fs::entry> page;
+            for (auto& [k, v] : got)
+            {
+                fs::entry x;
+                const bool dir = !k.empty() && k.back() == '/';
+                x.name = k.substr(folder.size(), k.size() - folder.size() - (dir ? 1 : 0));
+                x.n.err = fs::fs_err::ok;
+                x.n.directory = dir;
+                x.n.size = v.size;
+                x.n.mtime_ms = v.mtime_ms;
+                x.n.etag = v.etag;
+                x.n.file_id = fs::default_file_id(bucket, k);
+                if (!x.name.empty())
+                    page.push_back(std::move(x));
+            }
+            on_page(e, std::move(page), {});
+        });
     // A folder opened at a time is listed as it was then, in one page.
-    if (o->at_ms)
+    else if (o->at_ms)
         m_store.list_at(who_of(*o), *sh, o->key, o->at_ms, 10000,
                         [on_page = std::move(on_page)](fs::fs_err e, std::vector<fs::entry> page) mutable
         {
@@ -3365,6 +3528,98 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
     r(status::not_supported, {});
 }
 
+void connection::set_info_recycled(open& o, const set_info_req& q, reply r)
+{
+    const fs::share* sh = share_of(o);
+    if (!sh)
+    {
+        r(status::file_closed, {});
+        return;
+    }
+    if (q.type != info_file || o.directory || !(o.access & (access_delete | access_generic_all | access_maximum)))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    if (q.info_class == fi_disposition || q.info_class == fi_disposition_ex)
+    {
+        if (q.buffer.empty())
+        {
+            r(status::info_length_mismatch, {});
+            return;
+        }
+        o.delete_on_close = (q.buffer[0] & 1) != 0;
+        r(status::success, build_set_info());
+        return;
+    }
+    if (q.info_class != fi_rename)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    if (q.buffer.size() < 20)
+    {
+        r(status::info_length_mismatch, {});
+        return;
+    }
+    const bool replace = q.buffer[0] != 0;
+    const uint32_t len = le32(q.buffer, 16);
+    std::string name, path, to;
+    if (len > q.buffer.size() - 20 || len % 2 || !unicode::from_utf16le(q.buffer.substr(20, len), name))
+    {
+        r(status::object_name_invalid, {});
+        return;
+    }
+    while (!name.empty() && name.front() == '\\')
+        name.erase(0, 1);
+    if (fs::fs_err e = fs::windows_path(name, path);
+        e != fs::fs_err::ok || (e = fs::path_to_key(path, '/', sh->prefix, false, to)) != fs::fs_err::ok)
+    {
+        r(status_of(e), {});
+        return;
+    }
+    // Into the view is no restore.
+    std::string first, view;
+    if (unicode::fold(std::string_view(path).substr(0, path.find('/')), first) && unicode::fold(sh->recycle, view) &&
+        first == view)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    const uint64_t vid = o.id.volatile_id;
+    const fs::share share = *sh;
+    const fs::who who = who_of(o);
+    const std::string key = o.key;
+    auto alive = m_alive;
+    // Restored where it was, then moved where it was dropped; the open reads the file it now is.
+    m_store.restore(who, share, key, o.version_id, [this, alive, vid, who, share, key, to, replace, r](fs::fs_err e)
+    {
+        if (!*alive)
+            return;
+        const auto done = [this, alive, vid, to, r](fs::fs_err e2)
+        {
+            if (!*alive)
+                return;
+            if (e2 == fs::fs_err::ok)
+                if (open* p = open_of(vid))
+                {
+                    p->key = to;
+                    p->recycled = false;
+                    p->version_id.clear();
+                    p->delete_on_close = false;
+                }
+            r(e2 == fs::fs_err::ok ? status::success : status_of(e2),
+              e2 == fs::fs_err::ok ? build_set_info() : std::string{});
+        };
+        if (e != fs::fs_err::ok || to == key)
+        {
+            done(e);
+            return;
+        }
+        m_store.move(who, share, key, to, replace, done);
+    });
+}
+
 void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, uint64_t vid, std::string_view msg,
                              reply r)
 {
@@ -3379,6 +3634,11 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
     if (o->at_ms)
     {
         r(status::media_write_protected, {});
+        return;
+    }
+    if (o->recycled)
+    {
+        set_info_recycled(*o, q, std::move(r));
         return;
     }
     if (q.type != info_file)
@@ -3892,7 +4152,7 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                 return true;
             }
             const uint32_t room = q.max_output;
-            m_store.snapshots(who_of(*o), *sh, 128, [this, alive, q, room, r](fs::fs_err e, std::vector<int64_t> times)
+            auto answer = [this, alive, q, room, r](fs::fs_err e, std::vector<int64_t> times)
             {
                 if (!*alive)
                     return;
@@ -3925,7 +4185,20 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
                 else
                     out.append(4, '\0');
                 r(status::success, build_ioctl(q.ctl_code, q.id, out));
-            });
+            };
+            // A file's handle: the times of its own versions (Previous Versions of one file); a folder's: the share's.
+            if (!o->directory)
+                m_store.versions(who_of(*o), *sh, o->key, [answer](fs::fs_err e, std::vector<fs::version_entry> vs) mutable
+                {
+                    std::vector<int64_t> times;
+                    for (const fs::version_entry& v : vs)
+                        if (!v.deleted && times.size() < 128 &&
+                            (times.empty() || times.back() != v.mtime_ms / 1000 * 1000))
+                            times.push_back(v.mtime_ms / 1000 * 1000);
+                    answer(e, std::move(times));
+                });
+            else
+                m_store.snapshots(who_of(*o), *sh, 128, std::move(answer));
             return true;
         }
         // A file marked sparse or not: kept as its FILE_ATTRIBUTE_SPARSE_FILE; its bytes are what they were either way.

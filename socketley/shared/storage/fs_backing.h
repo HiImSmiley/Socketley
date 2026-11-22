@@ -50,6 +50,9 @@ struct share
     // Names are looked up as they are written: a share for Linux clients (`case = sensitive`); otherwise a name
     // that is not there is looked up again ignoring case, as Windows and macOS clients expect.
     bool        case_sensitive{false};
+    // The recycle view's name at the share's root (`recycle_name`, "#recycle" by default): the files whose latest
+    // version is a delete marker, where they were; empty in a bucket that keeps no versions or with `off`.
+    std::string recycle{};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.
@@ -254,12 +257,20 @@ public:
         cb(fs_err::not_supported, 0);
     }
     // The files of `folder` (a key ending in '/', "" the share's root) whose latest version is a delete marker, as
-    // the recycle view lists them, each with the version a restore brings back.
+    // the recycle view lists them, each with the version a restore brings back; and the folders under it, each as its
+    // key ending in '/' with an empty version.
     virtual void removed(const who& w, const share& s, std::string folder,
                          std::function<void(fs_err, std::vector<std::pair<std::string, version_entry>>)> cb)
     {
         (void)w, (void)s, (void)folder;
         cb(fs_err::not_supported, {});
+    }
+    // Every version of `key` removed, so nothing of it is left to restore: a delete in the recycle view. Only a file
+    // whose latest version is a delete marker (not_found otherwise).
+    virtual void purge(const who& w, const share& s, std::string key, std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key;
+        cb(fs_err::not_supported);
     }
     // The files and folders of `folder` (a key ending in '/', "" the share's root) as they were at `at_ms`: each key's
     // newest version made at or before it, unless that is a delete marker (a folder opened at a time, Previous
