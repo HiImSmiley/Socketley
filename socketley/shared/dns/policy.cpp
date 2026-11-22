@@ -217,9 +217,11 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
                         g.forward = std::string(w.substr(8));
                     else if (w == "rebinding=block" || w == "rebinding=allow")
                         g.rebinding_block = w == "rebinding=block";
+                    else if (w == "aaaa=off" || w == "aaaa=on")
+                        g.aaaa_off = w == "aaaa=off";
                     else
-                        return fail("a group takes log=, block-answer=, forward= and rebinding=block|allow, not '" +
-                                    std::string(w) + "'");
+                        return fail("a group takes log=, block-answer=, forward=, rebinding=block|allow and aaaa=off, "
+                                    "not '" + std::string(w) + "'");
                 }
                 if (g.name == "default")
                     next.m_groups[0] = std::move(g);
@@ -235,18 +237,19 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
             if (pass == 0)
             {
                 if (kw != "client" && kw != "record" && kw != "hosts" && kw != "allow" && kw != "deny" &&
-                    kw != "rewrite" && kw != "pause" && kw != "device" && kw != "trust" && kw != "private")
+                    kw != "rewrite" && kw != "pause" && kw != "device" && kw != "trust" && kw != "private" &&
+                    kw != "dns64-exclude" && kw != "ecs")
                     return fail("'" + std::string(kw) + "' is not one of group, client, record, hosts, allow, deny, "
-                                                        "rewrite, pause, device, trust, private");
+                                                        "rewrite, pause, device, trust, private, dns64-exclude, ecs");
                 continue;
             }
-            if (kw == "private")
+            if (kw == "private" || kw == "dns64-exclude" || kw == "ecs")
             {
                 const std::string_view name = next_word(words);
                 std::string w;
                 if (name.empty() || !next_word(words).empty() || !to_wire(name, w))
-                    return fail("private needs one name, not '" + std::string(name) + "'");
-                next.m_private.push_back(std::move(w));
+                    return fail(std::string(kw) + " needs one name, not '" + std::string(name) + "'");
+                (kw == "private" ? next.m_private : kw == "ecs" ? next.m_ecs : next.m_dns64_exclude).push_back(std::move(w));
                 continue;
             }
             if (kw == "trust")
@@ -548,9 +551,9 @@ void policy::find(std::string_view qname, uint16_t qtype, size_t group, const so
         }
 }
 
-bool policy::private_ok(std::string_view qname) const
+bool policy::under(const std::vector<std::string>& names, std::string_view qname)
 {
-    for (const auto& p : m_private)
+    for (const auto& p : names)
     {
         if (qname.size() < p.size() || qname.substr(qname.size() - p.size()) != p)
             continue;

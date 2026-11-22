@@ -172,6 +172,8 @@ void apply_dns_config(dns_instance& dns, const runtime_config& cfg, bool by_pres
         dns.set_trust_anchor(cfg.dns_trust_anchor);
     if (asked("local_root", cfg.dns_local_root))
         dns.set_local_root(cfg.dns_local_root);
+    if (asked("dns64", !cfg.dns_dns64.empty()))
+        dns.set_dns64(cfg.dns_dns64);
 }
 
 void apply_sync_config(sync_instance& sy, const runtime_config& cfg, bool by_presence)

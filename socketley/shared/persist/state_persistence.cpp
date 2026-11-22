@@ -943,6 +943,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.dns_keys = d->get_keys_path();
             cfg.dns_trust_anchor = d->get_trust_anchor();
             cfg.dns_local_root = d->get_local_root();
+            cfg.dns_dns64 = d->get_dns64();
             break;
         }
         case runtime_sync:
@@ -1581,6 +1582,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("trust_anchor", cfg.dns_trust_anchor);
             if (cfg.dns_local_root)
                 append_bool_field("local_root", true);
+            if (!cfg.dns_dns64.empty())
+                append_str_field("dns64", cfg.dns_dns64);
             break;
         case runtime_sync:
             append_str_field("mode", sync_mode_name(static_cast<sync_mode>(cfg.mode)));
@@ -2131,6 +2134,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.dns_keys = json_get_string(d, "keys");
             cfg.dns_trust_anchor = json_get_string(d, "trust_anchor");
             cfg.dns_local_root = json_get_bool(d, "local_root");
+            cfg.dns_dns64 = json_get_string(d, "dns64");
             break;
         case runtime_sync:
         {

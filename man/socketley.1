@@ -16436,6 +16436,19 @@ key, so a primary is given
 .BI base64( secret )
 as the key's secret. Read at each transfer, so an edit is in force at the next.
 .TP
+.BR \-\-dns64 " [\fIprefix\fR]"
+DNS64 (RFC 6147) for networks that have IPv6 alone: a name with no AAAA of its
+own is given one made of each of its A records under the prefix (RFC 6052;
+.B 64:ff9b::/96
+unless given; 32, 40, 48, 56, 64 or 96 bits), with the A record's TTL; an AAAA
+in ::ffff:0:0/96 counts as none, a question with CD set and a name of a
+.B dns64\-exclude
+line are not synthesized for, and
+.B ipv4only.arpa
+(RFC 8880) gives its two addresses' AAAA, by which a client learns the prefix
+(RFC 7050). Counted as
+.BR dns64_synthesized .
+.TP
 .B \-\-local\-root
 A copy of the root zone of its own (RFC 8806): shard 0 transfers it once a day
 from the root's transfer servers (the ICANN ones, then b, c, d, f, g and k),
@@ -16867,7 +16880,7 @@ says who the resolver's clients are and which names it answers itself. It is
 read again within a second of being edited; a file that does not read is said
 in the log with its line, and the policy before it stays. A line is one of:
 .TP
-.BI "group " name " \fR[\fPlog=full|hash|none\fR] [\fPblock\-answer=" answer "\fR] [\fPforward=" target "\fR] [\fPrebinding=block|allow\fR]"
+.BI "group " name " \fR[\fPlog=full|hash|none\fR] [\fPblock\-answer=" answer "\fR] [\fPforward=" target "\fR] [\fPrebinding=block|allow\fR] [\fPaaaa=off\fR]"
 A group of clients:
 .B log=hash
 logs a keyed hash of a client's address in its place, under a new key every
@@ -16884,6 +16897,8 @@ is what its blocked names are answered with, as
 writes one, such as 1.1.1.3 or tls://1.1.1.3#family.cloudflare\-dns.com)
 sends the group's questions to that server alone, answered from nothing the
 others were answered and kept for no one;
+.B aaaa=off
+answers the group's AAAA questions empty, for a network with no IPv6 path;
 .B rebinding=block
 withholds an answer that gives a public name a private, loopback or
 link\-local address (an empty answer with Extended DNS Error 17, counted as
@@ -16895,6 +16910,18 @@ sends elsewhere and names of a
 .B private
 line are not checked. A client no line names is in the group
 .BR default .
+.TP
+.BI "dns64\-exclude " name
+No AAAA is synthesized under
+.B \-\-dns64
+for the name and those below it.
+.TP
+.BI "ecs " zone
+Names in the zone are asked of their servers with the client's network as an
+EDNS Client Subnet option (RFC 7871): its /24, or its /56, never its address,
+and only for a client with a public address; such an answer is that network's
+and is kept in no cache. Without such a line no client's network leaves the
+resolver, and a client's own ECS option is never passed on.
 .TP
 .BI "private " name
 The name and those below it may be answered with private addresses in a group

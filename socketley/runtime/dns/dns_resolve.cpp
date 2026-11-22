@@ -86,6 +86,7 @@ constexpr uint32_t blocked_ttl = 10;
 constexpr uint32_t local_ttl = 300;
 // How long a client keeps what _dns.resolver.arpa said; a port moved by an edit and a restart reaches it within this.
 constexpr uint32_t ddr_ttl = 300;
+constexpr std::string_view ipv4only_arpa{"\x08ipv4only\x04" "arpa\x00", 15};
 constexpr std::string_view resolver_arpa_dns{"\x04_dns\x08resolver\x04" "arpa\x00", 20};
 
 std::string_view trim(std::string_view s)
@@ -390,6 +391,17 @@ bool resolve_role::start(std::string& why)
         return false;
     }
     m_block_from = std::string(m_owner.get_block_answer());
+    if (const std::string p = m_owner.get_dns64(); !p.empty())
+    {
+        ip_block b;
+        if (!ip_block::parse(p, b) || b.family != AF_INET6)
+        {
+            why = "--dns64 requires an IPv6 prefix of 32, 40, 48, 56, 64 or 96 bits, such as 64:ff9b::/96";
+            return false;
+        }
+        std::memcpy(m_dns64_prefix, b.addr, 16);
+        m_dns64_len = b.bits;
+    }
     build_ddr();
 
     resolver_options o;
@@ -2039,6 +2051,48 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         ++m_c.local;
         return outcome::answered;
     }
+    // An IPv4-only network's group is given no AAAA, so its devices do not try a path they lack.
+    if (q.qtype == type::AAAA && m_group < m_policy.groups() && m_policy.group(m_group).aaaa_off)
+    {
+        ++m_c.local;
+        n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+        return outcome::answered;
+    }
+    // RFC 8880: ipv4only.arpa is answered here, its two addresses, and under --dns64 their AAAA, by which a client
+    // learns the prefix (RFC 7050).
+    if (q.name() == ipv4only_arpa)
+    {
+        ++m_c.local;
+        static constexpr uint8_t well_known[2][4] = {{192, 0, 0, 170}, {192, 0, 0, 171}};
+        std::memcpy(out, query, q.question_end);
+        finish_header(q, out, rcode::NOERROR, false);
+        size_t at = q.question_end;
+        uint16_t count = 0;
+        for (const auto& a : well_known)
+        {
+            uint8_t v6[16];
+            const bool six = q.qtype == type::AAAA && m_dns64_len;
+            if (q.qtype != type::A && !six)
+                break;
+            if (six)
+                dns64_embed(a, v6);
+            const uint16_t len = six ? 16 : 4;
+            if (at + 12 + len > cap)
+                break;
+            wr16(out + at, 0xC00C);
+            wr16(out + at + 2, six ? type::AAAA : type::A);
+            wr16(out + at + 4, rclass::IN);
+            wr32(out + at + 6, 86400);
+            wr16(out + at + 10, len);
+            std::memcpy(out + at + 12, six ? v6 : a, len);
+            at += 12 + len;
+            ++count;
+        }
+        wr16(out + 6, count);
+        wr16(out + 8, 0);
+        n = finish_answer(q, out, at, cap, tcp, ede::none, {});
+        return outcome::answered;
+    }
     // _dns.<domain> is asked by a client verifying what _dns.resolver.arpa said (RFC 9462 4.2): the same records.
     if (q.qtype == type::SVCB && !m_ddr_name.empty() && q.name() == m_ddr_name)
     {
@@ -2122,8 +2176,14 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         ++m_c.misses;
         return outcome::miss;
     }
-    // A group with a forwarder of its own is answered by it alone, never from what others were answered.
-    if (const size_t got = group_forward() ? 0 : from_cache(q, query, out, cap, tcp, false); got)
+    // A group with a forwarder of its own is answered by it alone, never from what others were answered; a name the
+    // policy sends with the client's network is that network's; an AAAA question --dns64 may synthesize for is
+    // answered from the cache only when it has an AAAA of its own.
+    const bool own_answer = group_forward() || !client_subnet(q.name(), peer).empty();
+    size_t got = own_answer ? 0 : from_cache(q, query, out, cap, tcp, false);
+    if (got && dns64_wanted(q) && (out[3] & 0x0F) == rcode::NOERROR && !has_aaaa(out, got))
+        got = 0;
+    if (got)
     {
         ++m_c.hits;
         m_how = "hit";
@@ -2336,10 +2396,142 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 out_len = local_answer(q, qb, rcode::NOERROR, 0, nullptr, 0, 0, ede::filtered,
                                        "a public name answered with a private address", buf.data(), buf.size(), tcp);
             }
+            else if (r.rcode == rcode::NOERROR && dns64_wanted(q) && !has_aaaa(buf.data(), out_len))
+            {
+                // No AAAA of its own: one made of each A under the --dns64 prefix (RFC 6147), handed on from there.
+                out_len = 0;
+                dns64_synthesize(q, kept, peer, via, later, asked);
+                return;
+            }
             hand_on();
         },
-        now_ms(), to);
+        now_ms(), to, client_subnet(q.name(), peer));
     arm_timer();
+}
+
+bool resolve_role::dns64_wanted(const query_view& q) const
+{
+    return m_dns64_len && q.qtype == type::AAAA && !q.cd && !m_policy.dns64_excluded(q.name());
+}
+
+bool resolve_role::has_aaaa(const uint8_t* msg, size_t n)
+{
+    // An AAAA in ::ffff:0:0/96 is none (RFC 6147 5.1.4).
+    static constexpr uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    record_reader rr(msg, n);
+    record_view r;
+    while (rr.next(r) && r.section == 0)
+        if (r.type == type::AAAA && r.rdlen == 16 && std::memcmp(rr.rdata(r), mapped, 12) != 0)
+            return true;
+    return false;
+}
+
+void resolve_role::dns64_embed(const uint8_t v4[4], uint8_t out[16]) const
+{
+    // RFC 6052 2.2: the prefix, the IPv4 address after it, bits 64 to 71 (the u octet) left zero.
+    std::memset(out, 0, 16);
+    const size_t whole = m_dns64_len / 8;
+    std::memcpy(out, m_dns64_prefix, whole);
+    size_t pos = whole;
+    for (int i = 0; i < 4; ++i)
+    {
+        if (pos == 8)
+            ++pos;
+        out[pos++] = v4[i];
+    }
+}
+
+void resolve_role::dns64_synthesize(const query_view& q, const std::string& kept, const sockaddr_storage& peer,
+                                    transport via, later_fn later, int64_t asked)
+{
+    m_resolver->resolve(
+        q.name(), type::A,
+        [this, q, kept, peer, via, later = std::move(later), asked](const resolution& ra) {
+            if (m_stopped)
+                return;
+            const bool tcp = is_stream(via);
+            const auto* qb = reinterpret_cast<const uint8_t*>(kept.data());
+            std::vector<uint8_t> a(tcp ? max_message : 4096);
+            const size_t an = ra.rcode == rcode::NOERROR ? compose(q, qb, ra, a.data(), a.size(), tcp) : 0;
+            std::vector<uint8_t> out(a.size());
+            std::memcpy(out.data(), qb, q.question_end);
+            finish_header(q, out.data(), rcode::NOERROR, false);
+            writer w(out.data(), out.size());
+            w.resume(q.question_end);
+            uint16_t count = 0;
+            uint32_t least = 600;
+            if (an)
+            {
+                record_reader rr(a.data(), an);
+                record_view r;
+                std::string data;
+                while (rr.next(r) && r.section == 0)
+                {
+                    if (r.type == type::A && r.rdlen == 4)
+                    {
+                        uint8_t v6[16];
+                        dns64_embed(rr.rdata(r), v6);
+                        w.name(r.owner_name());
+                        w.put16(type::AAAA);
+                        w.put16(rclass::IN);
+                        w.put32(r.ttl);
+                        w.put16(16);
+                        w.put(v6, 16);
+                        ++count;
+                        least = std::min(least, r.ttl);
+                    }
+                    else if (r.type == type::CNAME && expand_rdata(a.data(), an, r.type, r.rdata_at, r.rdlen, data))
+                    {
+                        w.name(r.owner_name());
+                        w.put16(type::CNAME);
+                        w.put16(rclass::IN);
+                        w.put32(r.ttl);
+                        const size_t len_at = w.size();
+                        w.put16(0);
+                        w.name(data, false);
+                        w.patch16(len_at, static_cast<uint16_t>(w.size() - len_at - 2));
+                        ++count;
+                    }
+                }
+            }
+            if (w.overflowed())
+                return later(nullptr, 0);
+            wr16(out.data() + 6, count);
+            wr16(out.data() + 8, 0);
+            wr16(out.data() + 10, 0);
+            const size_t n = finish_answer(q, out.data(), w.size(), out.size(), tcp, ede::none, {});
+            ++m_c.dns64;
+            if (m_log && n >= 4)
+                log_line(q, peer, via, out[3] & 0x0F, "dns64", now_ms() - asked);
+            later(out.data(), n);
+        },
+        now_ms(), nullptr, client_subnet(q.name(), peer));
+    arm_timer();
+}
+
+std::string resolve_role::client_subnet(std::string_view qname, const sockaddr_storage& peer) const
+{
+    // RFC 7871: only for a zone the policy names, only a public client's network, /24 or /56, never the address.
+    if (!m_policy.ecs_zone(qname) || !socketley::is_public_address(reinterpret_cast<const sockaddr*>(&peer)))
+        return {};
+    std::string o;
+    if (peer.ss_family == AF_INET)
+    {
+        const auto* a = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr);
+        bytes::append_be16(o, 1);
+        o += static_cast<char>(24);
+        o += '\0';
+        o.append(reinterpret_cast<const char*>(a), 3);
+    }
+    else if (peer.ss_family == AF_INET6)
+    {
+        const auto* a = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr);
+        bytes::append_be16(o, 2);
+        o += static_cast<char>(56);
+        o += '\0';
+        o.append(reinterpret_cast<const char*>(a), 7);
+    }
+    return o;
 }
 
 // ─── Upstream questions over the ring ───────────────────────────────────────
@@ -2850,6 +3042,7 @@ std::string resolve_role::stats_lines() const
         << "ddr_answers:" << m_c.ddr << "\n"
         << "rebinding_withheld:" << m_c.rebinding << "\n"
         << "nxdomain_cut:" << m_c.nxdomain_cut << "\n"
+        << "dns64_synthesized:" << m_c.dns64 << "\n"
         << "local_root_answers:" << m_c.local_root << "\n"
         << "local_root_transfers:" << m_c.root_transfers << "\n"
         << "local_root_serial:" << (m_root_zone ? m_root_zone->serial : 0) << "\n"

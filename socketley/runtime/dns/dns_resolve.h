@@ -165,6 +165,8 @@ public:
         uint64_t nxdomain_cut{0};
         // Questions to the root's servers answered from the local root zone, and its transfers.
         uint64_t local_root{0}, root_transfers{0};
+        // AAAA answers made of A records under --dns64.
+        uint64_t dns64{0};
     };
     const counters& counted() const { return m_c; }
     std::string resolver_dir() const;
@@ -252,6 +254,17 @@ private:
     std::vector<std::optional<server>> m_group_forward;
     // Whether an answer gives a public name a private or loopback address for a group with rebinding=block.
     bool rebinds(const query_view& q, const uint8_t* ans, size_t n);
+    // DNS64 (RFC 6147, --dns64): the prefix and its length in bits, 0 when off.
+    uint8_t m_dns64_prefix[16]{};
+    uint8_t m_dns64_len{0};
+    bool dns64_wanted(const query_view& q) const;
+    static bool has_aaaa(const uint8_t* msg, size_t n);
+    void dns64_embed(const uint8_t v4[4], uint8_t out[16]) const;
+    void dns64_synthesize(const query_view& q, const std::string& kept, const sockaddr_storage& peer, transport via,
+                          later_fn later, int64_t asked);
+    // The EDNS Client Subnet a question is asked with (the policy's ecs zones, a public client's /24 or /56), empty
+    // for none.
+    std::string client_subnet(std::string_view qname, const sockaddr_storage& peer) const;
     // RFC 8020: an ancestor of the name is in the cache as NXDOMAIN.
     bool nxdomain_above(const query_view& q);
     // RFC 8509: a validated sentinel name whose key tag says otherwise than the anchors in force -> SERVFAIL.

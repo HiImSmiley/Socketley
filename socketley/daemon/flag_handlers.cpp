@@ -1850,6 +1850,27 @@ int parse_dns_flags(dns_instance* dns, const parsed_args& pa, size_t& i, std::st
             dns->set_logs_keep(secs);
             return 0;
         }
+        // DNS64 (RFC 6147): the prefix given, or the well-known one (RFC 6052) when the next word is no prefix.
+        case fnv1a("--dns64"):
+        {
+            std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            if (v.empty() || v.starts_with('-'))
+            {
+                dns->set_dns64("64:ff9b::/96");
+                return 0;
+            }
+            socketley::ip_block b;
+            if (!socketley::ip_block::parse(v, b) || b.family != AF_INET6 ||
+                (b.bits != 32 && b.bits != 40 && b.bits != 48 && b.bits != 56 && b.bits != 64 && b.bits != 96) ||
+                v.find('/') == std::string_view::npos)
+            {
+                flag_out() << "--dns64 requires an IPv6 prefix of 32, 40, 48, 56, 64 or 96 bits, such as 64:ff9b::/96\n";
+                return 1;
+            }
+            ++i;
+            dns->set_dns64(v);
+            return 0;
+        }
         // A copy of the root zone of its own (RFC 8806).
         case fnv1a("--local-root"):
             dns->set_local_root(true);

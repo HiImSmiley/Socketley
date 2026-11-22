@@ -179,6 +179,17 @@ public:
         const auto held = config_lock();
         return m_trust_anchor;
     }
+    // DNS64 (--dns64, RFC 6147): the prefix AAAA answers are made under, as text; empty for none.
+    void set_dns64(std::string_view prefix)
+    {
+        const auto held = config_lock();
+        m_dns64 = std::string(prefix);
+    }
+    std::string get_dns64() const
+    {
+        const auto held = config_lock();
+        return m_dns64;
+    }
     // A copy of the root zone of its own (--local-root, RFC 8806), so the root's servers are not asked.
     void set_local_root(bool on) { m_local_root = on; }
     bool get_local_root() const { return m_local_root; }
@@ -256,6 +267,7 @@ private:
     std::string m_keys_path;
     std::string m_trust_anchor;
     bool m_local_root{false};
+    std::string m_dns64;
     uint16_t    m_doh_port{0};
     bool        m_doh_unix{false};
 

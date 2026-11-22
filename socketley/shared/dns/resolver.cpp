@@ -154,16 +154,23 @@ bool resolver::is_ancestor(uint64_t maybe, uint64_t of) const
     return false;
 }
 
-void resolver::resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms, const server* via)
+void resolver::resolve(std::string_view qname, uint16_t qtype, done_fn done, int64_t now_ms, const server* via,
+                       std::string_view ecs)
 {
-    spawn(qname, qtype, nullptr, waiter{std::move(done), 0, {}, {}, 0}, now_ms, via);
+    spawn(qname, qtype, nullptr, waiter{std::move(done), 0, {}, {}, 0}, now_ms, via, ecs);
     wake(now_ms);
 }
 
 uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr<budget> b, waiter w, int64_t now_ms,
-                         const server* via)
+                         const server* via, std::string_view ecs)
 {
     std::string key = question_key(qname, qtype);
+    // A question told a client's network joins only the same question for the same network.
+    if (!ecs.empty())
+    {
+        key += '#';
+        key += ecs;
+    }
     // A question for a forwarder of a script's joins only the same question for the same forwarder.
     if (via)
     {
@@ -190,6 +197,7 @@ uint64_t resolver::spawn(std::string_view qname, uint16_t qtype, std::shared_ptr
     j->b = b ? std::move(b) : std::make_shared<budget>();
     if (via)
         j->via = *via;
+    j->ecs = std::string(ecs);
     if (j->b->deadline == 0)
         j->b->deadline = now_ms + m_o.max_ms;
     // A DNSKEY set is what a zone's trust is made of, so it is judged by that, not through it.
@@ -616,7 +624,7 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
                 ++bit;
             }
         }
-    uint8_t msg[header_len + max_name + 4 + 11 + 4 + infra::cookie_len + 32];
+    uint8_t msg[header_len + max_name + 4 + 11 + 4 + infra::cookie_len + 32 + 4 + 20];
     writer w(msg, sizeof msg);
     w.put16(j.qid);
     // RD for a forwarder, and CD with it when validating here: its own verdict is not taken, the data is.
@@ -640,11 +648,19 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
         uint8_t cc[infra::cookie_len];
         m_infra.client_cookie(to.addr, cc);
         const std::string_view sc = known ? std::string_view(known->server_cookie) : std::string_view();
-        w.put16(static_cast<uint16_t>(4 + sizeof cc + sc.size()));
+        // The client's network (RFC 7871), to the zone's own servers and a forwarder, never the root's or a TLD's.
+        const bool ecs = !j.ecs.empty() && j.ecs.size() <= 20 && (j.recursive || label_count(j.zone) >= 2);
+        w.put16(static_cast<uint16_t>(4 + sizeof cc + sc.size() + (ecs ? 4 + j.ecs.size() : 0)));
         w.put16(opt_code::cookie);
         w.put16(static_cast<uint16_t>(sizeof cc + sc.size()));
         w.put(cc, sizeof cc);
         w.put(reinterpret_cast<const uint8_t*>(sc.data()), sc.size());
+        if (ecs)
+        {
+            w.put16(8);
+            w.put16(static_cast<uint16_t>(j.ecs.size()));
+            w.put(reinterpret_cast<const uint8_t*>(j.ecs.data()), j.ecs.size());
+        }
         w.patch16(10, 1);
     }
     const uint64_t ticket = m_next_ticket++;
@@ -1069,8 +1085,9 @@ void resolver::fail(job& j, uint16_t code, std::string_view why, int64_t now_ms)
 void resolver::finish(job& j, uint8_t rc, const std::vector<rr>& answer, const std::vector<rr>& authority,
                       uint16_t code, std::string_view text, bool cache_it, int64_t now_ms, security sec)
 {
-    // What a script's forwarder said is the script's client's, and never anyone else's from the cache.
-    if (j.via)
+    // What a script's forwarder said is the script's client's, and an answer for a client's network is that network's:
+    // neither is anyone else's from the cache.
+    if (j.via || !j.ecs.empty())
         cache_it = false;
     resolution r;
     r.rcode = rc;

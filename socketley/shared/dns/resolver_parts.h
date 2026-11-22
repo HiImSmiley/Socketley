@@ -64,6 +64,8 @@ struct resolver::job
     std::vector<ns> servers;
     // The forwarder a script sent this question to, which alone is asked.
     std::optional<server> via;
+    // The EDNS Client Subnet option's data it is asked with (RFC 7871), empty for none.
+    std::string ecs;
     int depth{0};
     int cnames{0};
     int minimise_labels{1};

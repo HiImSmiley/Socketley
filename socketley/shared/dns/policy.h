@@ -3,10 +3,11 @@
 // answers itself. A line a statement, # to the end of a line a comment:
 //
 //   group <name> [log=full|hash|none] [block-answer=<null|nxdomain|nodata|refused|address>]
-//         [forward=<target>] [rebinding=block|allow]
+//         [forward=<target>] [rebinding=block|allow] [aaaa=off]
 //                                              forward=: the group's questions asked of that server alone, never
 //                                              answered from or kept in the cache; rebinding=block: a public name
-//                                              answered with a private or loopback address is not given on
+//                                              answered with a private or loopback address is not given on;
+//                                              aaaa=off: AAAA questions answered empty (an IPv4-only network)
 //   client <address or block> <group>          the longest block that holds a client names its group
 //   record <name> <type> <value> [ttl=<seconds>] [clients=<group|local|lan|block>,...]
 //   hosts <file>                               every line of a hosts file, a record for each name
@@ -16,6 +17,9 @@
 //   pause [group=<g>] [until=<unix s>]         nothing blocked for the group, or for everyone
 //   device <name> <id> [group=<g>]             a client that names the id (DoT's SNI, DoH's path) is this device
 //   private <name>                             the name and those below it may answer with private addresses
+//   dns64-exclude <name>                       no AAAA synthesized for the name and those below it (--dns64)
+//   ecs <zone>                                 names in the zone asked of their servers with the client's /24 or /56
+//                                              (RFC 7871), for a client with a public address; never cached
 //   trust <list>                               a list (as --blocklist names it) whose answers may redirect: its
 //                                              $dnsrewrite addresses and RPZ local data are taken; any other list
 //                                              only blocks and allows
@@ -53,6 +57,7 @@ struct policy_group
     std::string block_answer;   // empty for the runtime's --block-answer
     std::string forward;        // a target as --forward writes one; empty for the resolver's own way
     bool rebinding_block{false};
+    bool aaaa_off{false};
 };
 
 struct policy_view
@@ -134,7 +139,11 @@ public:
     }
     const std::vector<std::string>& trusted() const { return m_trusted; }
     // Whether `qname` (lower case wire) is, or is below, a name of a `private` line.
-    bool private_ok(std::string_view qname) const;
+    bool private_ok(std::string_view qname) const { return under(m_private, qname); }
+    bool dns64_excluded(std::string_view qname) const { return under(m_dns64_exclude, qname); }
+    bool ecs_zone(std::string_view qname) const { return under(m_ecs, qname); }
+    // Whether `qname` is one of `names` or below one.
+    static bool under(const std::vector<std::string>& names, std::string_view qname);
 
     // The records for `qname` (lower case wire form) of `qtype` a client of `group` is given, a CNAME for any type;
     // `held` says whether the policy answers the name at all for that client, so a type it lacks is NODATA.
@@ -146,7 +155,7 @@ private:
                     const policy_view* view, int line, std::string& why, bool with_ptr = true);
     bool view_admits(const policy_view& v, size_t group, const sockaddr_storage& client) const;
 
-    std::vector<policy_group> m_groups{policy_group{"default", log_level::full, {}, {}, false}};
+    std::vector<policy_group> m_groups{policy_group{"default", log_level::full, {}, {}, false, false}};
     std::vector<std::pair<ip_block, size_t>> m_clients;
     std::vector<policy_record> m_records;
     std::vector<policy_rule> m_rules;
@@ -155,6 +164,8 @@ private:
     std::vector<policy_device> m_devices;
     std::vector<std::string> m_trusted;
     std::vector<std::string> m_private;   // lower case wire forms
+    std::vector<std::string> m_dns64_exclude;
+    std::vector<std::string> m_ecs;
 };
 
 }   // namespace socketley::dns

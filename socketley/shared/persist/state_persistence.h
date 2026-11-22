@@ -225,6 +225,7 @@ struct runtime_config
     std::string dns_keys;
     std::string dns_trust_anchor;
     bool dns_local_root{false};
+    std::string dns_dns64;
 
     // Sync
     std::string sync_dir;
