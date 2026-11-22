@@ -2909,6 +2909,29 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             sm->set_partitions(static_cast<uint32_t>(n));
             return 0;
         }
+        // The replication factor of a topic made without saying, Kafka's default.replication.factor.
+        case fnv1a("--replicas"):
+        {
+            uint64_t n = 0;
+            const auto r = std::from_chars(next.data(), next.data() + next.size(), n);
+            if (next.empty() || r.ec != std::errc() || r.ptr != next.data() + next.size() || n < 1 || n > 16)
+            {
+                flag_out() << "--replicas requires a count from 1 to 16\n";
+                return 1;
+            }
+            ++i;
+            sm->set_replicas(static_cast<uint32_t>(n));
+            return 0;
+        }
+        // Topics declared in a file, made and changed to match at start and whenever the file changes.
+        case fnv1a("--topics"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--topics requires the absolute path of a file of declared topics, `topic <name> [setting=value …]` a line\n";
+                return 1;
+            }
+            sm->set_topics(pa.args[++i]);
+            return 0;
         // One broker per shard on ports after -p, the default said aloud; --no-cluster makes them one, as the cache's.
         case fnv1a("--cluster"):
             sm->set_no_cluster(false);

@@ -13,6 +13,7 @@
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/duration_parse.h"
 #include "../../shared/util/hex.h"
 #include "../../shared/util/random_id.h"
 
@@ -144,6 +145,109 @@ std::string unescape(std::string_view s)
     return out;
 }
 }   // namespace
+
+bool parse_declared_topics(std::string_view text, std::vector<declared_topic>& out, std::string& why)
+{
+    std::vector<declared_topic> topics;
+    size_t line_no = 0;
+    while (!text.empty())
+    {
+        const size_t nl = text.find('\n');
+        std::string_view line = text.substr(0, nl);
+        text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+        ++line_no;
+        std::vector<std::string_view> w;
+        for (size_t at = 0; at < line.size();)
+        {
+            const size_t start = line.find_first_not_of(" \t\r", at);
+            if (start == std::string_view::npos || line[start] == '#')
+                break;
+            const size_t end = line.find_first_of(" \t\r", start);
+            w.push_back(line.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
+            at = end == std::string_view::npos ? line.size() : end;
+        }
+        if (w.empty())
+            continue;
+        const std::string at = "line " + std::to_string(line_no) + ": ";
+        if (w[0] != "topic" || w.size() < 2)
+            return why = at + "a line is `topic <name> [setting=value …]`", false;
+        declared_topic t;
+        t.name = std::string(w[1]);
+        t.line = line_no;
+        if (const std::string r = topic_store::name_refusal(t.name); !r.empty())
+            return why = at + r, false;
+        if (topic_is_daemons(t.name))
+            return why = at + t.name + " is the broker's own topic", false;
+        for (const auto& o : topics)
+            if (o.name == t.name)
+                return why = at + t.name + " is declared on line " + std::to_string(o.line) + " already", false;
+        bool inbox = false;
+        for (size_t i = 2; i < w.size(); ++i)
+            if (w[i].starts_with("inbox="))
+                inbox = true;
+        for (size_t i = 2; i < w.size(); ++i)
+        {
+            const std::string_view word = w[i];
+            const size_t eq = word.find('=');
+            if (eq == std::string_view::npos)
+            {
+                if (word == "compact")
+                    t.configs["cleanup.policy"] = "compact";
+                else if (word == "delete")
+                    t.remove = true;
+                else
+                    return why = at + "a setting is key=value, or the word compact or delete: " + std::string(word), false;
+                continue;
+            }
+            std::string key(word.substr(0, eq));
+            const std::string value(word.substr(eq + 1));
+            const auto count = [&](int32_t& n, int32_t max) {
+                int32_t v = 0;
+                const auto r = std::from_chars(value.data(), value.data() + value.size(), v);
+                if (r.ec != std::errc{} || r.ptr != value.data() + value.size() || v < 1 || v > max)
+                    return why = at + key + " is a count from 1 to " + std::to_string(max), false;
+                n = v;
+                return true;
+            };
+            if (key == "partitions")
+            {
+                if (!count(t.partitions, 10000))
+                    return false;
+                continue;
+            }
+            if (key == "replicas")
+            {
+                if (!count(t.replicas, 16))
+                    return false;
+                continue;
+            }
+            if (key == "keep")
+            {
+                uint64_t secs = 0;
+                if (value == "forever")
+                    t.configs["retention.ms"] = "-1";
+                else if (parse_duration_seconds(value, 1000ull * 365 * 86400, secs) != duration_parse::ok || secs < 60)
+                    return why = at + "keep is how long records are kept, at least 1m, as 30d or 1y, or forever", false;
+                else
+                    t.configs["retention.ms"] = std::to_string(secs * 1000);
+                continue;
+            }
+            if (inbox && !find_config_key(key) && find_config_key("inbox." + key))
+                key = "inbox." + key;
+            const config_key* ck = find_config_key(key);
+            if (!ck)
+                return why = at + "no topic setting named " + key, false;
+            if (const std::string r = config_value_refusal(*ck, value); !r.empty())
+                return why = at + r, false;
+            t.configs[key] = value;
+        }
+        if (t.remove && (t.partitions || t.replicas || !t.configs.empty()))
+            return why = at + "a topic to delete has no settings", false;
+        topics.push_back(std::move(t));
+    }
+    out = std::move(topics);
+    return true;
+}
 
 std::string config_value_refusal(const config_key& k, std::string_view value)
 {

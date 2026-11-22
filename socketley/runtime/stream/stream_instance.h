@@ -70,6 +70,12 @@ public:
     // Partitions of a topic created without saying how many (--partitions).
     void set_partitions(uint32_t n) { m_partitions = n; }
     uint32_t get_partitions() const { return m_partitions; }
+    // The replication factor of a topic created without saying (--replicas); 1 on a stream of one node.
+    void set_replicas(uint32_t n) { m_replicas = n; }
+    uint32_t get_replicas() const { return m_replicas; }
+    // Topics declared in a file, made and changed to match at start and whenever it changes (--topics).
+    void set_topics(std::string_view path) { m_topics = std::string(path); }
+    std::string_view get_topics() const { return m_topics; }
     // Topics made on first use, as Kafka's auto.create.topics.enable (--auto-create).
     void set_auto_create(bool on) { m_auto_create = on; }
     bool get_auto_create() const { return m_auto_create; }
@@ -116,6 +122,8 @@ private:
     uint32_t m_fsync_interval{1};
     uint32_t m_group_delay{3};
     uint32_t m_partitions{1};
+    uint32_t m_replicas{1};
+    std::string m_topics;
     bool m_auto_create{false};
     uint32_t m_max_packet{100u << 20};
     uint64_t m_max_bytes{0};

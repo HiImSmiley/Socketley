@@ -449,6 +449,10 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_group_delay_secs(cfg.stream_group_delay);
     if (asked("partitions", cfg.stream_partitions != 1))
         sm.set_partitions(cfg.stream_partitions);
+    if (asked("replicas", cfg.stream_replicas != 1))
+        sm.set_replicas(cfg.stream_replicas);
+    if (asked("topics", !cfg.stream_topics.empty()))
+        sm.set_topics(cfg.stream_topics);
     if (asked("auto_create", cfg.stream_auto_create))
         sm.set_auto_create(cfg.stream_auto_create);
     if (asked("max_packet", cfg.stream_max_packet != (100u << 20)))

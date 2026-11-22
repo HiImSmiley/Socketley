@@ -143,7 +143,15 @@ bool stream_run::start(std::string& why)
     if (!open_partitions(why) || !open_offsets(why))
         return false;
     if (m_shard == 0)
+    {
+        if (const std::string_view t = m_owner.get_topics(); !t.empty())
+        {
+            m_declared.set_path(std::string(t));
+            if (!apply_declared(why))
+                return false;
+        }
         write_partition_map();
+    }
 
     load_meta();
     if (!load_routes(true, &why))
@@ -396,6 +404,9 @@ void stream_run::tick()
         if (!m_owner.get_acl().empty())
             load_acl(false);
         load_meta();
+        if (m_shard == 0)
+            if (std::string why; !apply_declared(why))
+                LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why + "; the topics stay as they are").c_str());
         m_meter.sweep(now);
         load_routes(false);
         // A client that has not signed in within ten seconds of connecting is let go, and one whose token expired
@@ -1215,6 +1226,96 @@ void stream_run::tell_siblings()
     for (uint32_t s = 0; s < m_shards; ++s)
         if (s != m_shard)
             mgr->requests().post(this, 0, shard_target(m_owner.get_name(), s), payload, request_class::background);
+}
+
+void stream_run::grow_topic(topic_meta& t, int32_t count)
+{
+    std::vector<size_t> load(m_shards ? m_shards : 1, 0);
+    for (const auto& [n, other] : m_topics.all())
+        for (const int32_t o : other.owners)
+            ++load[static_cast<uint32_t>(o) % load.size()];
+    while (static_cast<int32_t>(t.owners.size()) < count)
+    {
+        const size_t s = static_cast<size_t>(std::min_element(load.begin(), load.end()) - load.begin());
+        t.owners.push_back(static_cast<int32_t>(s));
+        ++load[s];
+    }
+}
+
+bool stream_run::apply_declared(std::string& why)
+{
+    if (!m_declared.configured())
+        return true;
+    // refresh() reads only a file whose stamp moved; only what a fresh read gave is applied.
+    std::string w;
+    const uint64_t reads_before = m_declared_reads;
+    if (!m_declared.refresh(
+            [&](std::vector<declared_topic>& out, std::string_view text, std::string& e) {
+                ++m_declared_reads;
+                return parse_declared_topics(text, out, e);
+            },
+            w))
+    {
+        why = w;
+        return false;
+    }
+    if (m_declared_reads == reads_before)
+        return true;
+    const std::string me = "stream " + std::string(m_owner.get_name()) + ": --topics ";
+    bool changed = false;
+    for (const declared_topic& d : m_declared.value())
+    {
+        const std::string at = me + "line " + std::to_string(d.line) + ": ";
+        topic_meta* tm = m_topics.find_mut(d.name);
+        if (d.remove)
+        {
+            if (!tm)
+                continue;
+            std::string e;
+            if (delete_topic(d.name, e) != err::none)
+                LOG_ERROR((at + e).c_str());
+            else
+                LOG_INFO((at + "deleted " + d.name).c_str());
+            continue;
+        }
+        if (d.replicas > 1)
+        {
+            LOG_ERROR((at + d.name + " asks for " + std::to_string(d.replicas) +
+                       " replicas, and a stream without --nodes keeps one copy; it is left as it is").c_str());
+            continue;
+        }
+        if (!tm)
+        {
+            std::string e;
+            if (create_topic(d.name, d.partitions ? d.partitions : -1, d.configs, false, e) != err::none)
+                LOG_ERROR((at + e).c_str());
+            else
+                LOG_INFO((at + "made " + d.name).c_str());
+            continue;
+        }
+        if (d.partitions && d.partitions < static_cast<int32_t>(tm->owners.size()))
+            LOG_WARN((at + d.name + " has " + std::to_string(tm->owners.size()) + " partitions, more than the " +
+                      std::to_string(d.partitions) + " declared; a topic's partitions only grow").c_str());
+        else if (d.partitions > static_cast<int32_t>(tm->owners.size()))
+        {
+            grow_topic(*tm, d.partitions);
+            changed = true;
+        }
+        for (const auto& [k, v] : d.configs)
+            if (auto it = tm->configs.find(k); it == tm->configs.end() || it->second != v)
+            {
+                tm->configs[k] = v;
+                changed = true;
+            }
+    }
+    if (changed)
+    {
+        topics_saved();
+        std::string e;
+        if (!open_partitions(e))
+            LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + e).c_str());
+    }
+    return true;
 }
 
 int16_t stream_run::create_topic(std::string_view name, int32_t partitions,

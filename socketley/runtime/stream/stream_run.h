@@ -45,6 +45,7 @@
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/persist/segment_log.h"
+#include "../../shared/persist/watched_file.h"
 #include "../../shared/http/session_verifier.h"
 
 class stream_instance;
@@ -469,6 +470,11 @@ private:
     int16_t create_topic(std::string_view name, int32_t partitions, const std::map<std::string, std::string>& configs,
                          bool validate_only, std::string& why);
     int16_t delete_topic(std::string_view name, std::string& why);
+    // `t`'s partitions grown to `count`, each new one given the shard leading the fewest.
+    void grow_topic(topic_meta& t, int32_t count);
+    // --topics read again when it changed and the topics made, grown, set or deleted to match; false with `why` when
+    // the file is refused, what it declared before then standing.
+    bool apply_declared(std::string& why);
     // The topics file changed: partitions this shard now leads opened, those it no longer has closed.
     void topics_changed();
     void tell_siblings();
@@ -634,6 +640,9 @@ private:
     bool m_stopped{false};
     // The certificate every port presents with --tls, and with --ca the clients' it checks.
     tls_context m_tls;
+    // --topics, as last read.
+    socketley::watched<std::vector<declared_topic>> m_declared;
+    uint64_t m_declared_reads{0};
     bool m_mtls{false};
     // Client quotas, kept by shard 0 in <state>/stream/<name>/meta/quotas and metered by each shard on its own.
     quota_table m_quota;

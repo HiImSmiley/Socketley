@@ -2760,16 +2760,7 @@ bool stream_run::create_partitions(const std::shared_ptr<kconn>& c, int16_t v, i
         }
         else if (!q.validate_only)
         {
-            std::vector<size_t> load(m_shards, 0);
-            for (const auto& [n, other] : m_topics.all())
-                for (const int32_t o : other.owners)
-                    ++load[static_cast<uint32_t>(o) % m_shards];
-            while (static_cast<int32_t>(tm->owners.size()) < t.count)
-            {
-                const size_t s = static_cast<size_t>(std::min_element(load.begin(), load.end()) - load.begin());
-                tm->owners.push_back(static_cast<int32_t>(s));
-                ++load[s];
-            }
+            grow_topic(*tm, t.count);
             changed = true;
         }
         if (!why.empty())
@@ -2883,7 +2874,7 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
                 {"log.retention.ms", std::to_string(m_defaults.retention_ms)},
                 {"num.partitions", std::to_string(m_defaults.partitions)},
                 {"auto.create.topics.enable", m_owner.get_auto_create() ? "true" : "false"},
-                {"default.replication.factor", "1"},
+                {"default.replication.factor", std::to_string(m_owner.get_replicas())},
                 {"min.insync.replicas", "1"},
                 {"log.segment.bytes", std::to_string(m_defaults.segment_bytes)},
                 {"message.max.bytes", "1048588"},

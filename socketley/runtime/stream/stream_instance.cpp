@@ -59,6 +59,11 @@ std::string stream_instance::config_refusal() const
         return "stream: --fsync requires always, interval or never\n";
     if (m_web != 0 && (m_web == port || (get_shards() > 1 && !m_no_cluster && m_web > port && m_web <= port + get_shards())))
         return "stream: --web " + std::to_string(m_web) + " is a Kafka port of this stream; give it a port of its own\n";
+    if (m_replicas > 1)
+        return "stream: --replicas " + std::to_string(m_replicas) +
+               " needs as many nodes, and a stream without --nodes is one: every topic has one copy\n";
+    if (!m_topics.empty() && m_topics.front() != '/')
+        return "stream: --topics requires the absolute path of a file of declared topics, `topic <name> [setting=value …]` a line\n";
     if (m_partitions < 1 || m_partitions > 10000)
         return "stream: --partitions requires a count from 1 to 10000\n";
     return {};

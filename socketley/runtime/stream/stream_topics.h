@@ -121,6 +121,22 @@ private:
     uint64_t m_generation{next_generation()};
 };
 
+// A topic as a --topics file declares it: `topic <name> [setting=value …] [compact] [delete]` a line, '#' a comment.
+// Any Kafka topic key is a setting; besides them `partitions=<n>`, `replicas=<n>`, `keep=<duration>|forever`
+// (retention.ms), the word `compact` (cleanup.policy=compact), and the inbox's `header=`, `fields=`, `secret=`,
+// `prefix=`, `encoding=`, `tolerance=` for inbox.*. The word `delete` lets the topic go; nothing else does.
+struct declared_topic
+{
+    std::string name;
+    int32_t partitions{0};   // 0: the broker's --partitions when made, unchanged after
+    int32_t replicas{0};     // 0: the broker's --replicas
+    bool remove{false};
+    std::map<std::string, std::string> configs;
+    size_t line{0};
+};
+// The file's topics; false with `why` naming the line, the first refused.
+bool parse_declared_topics(std::string_view text, std::vector<declared_topic>& out, std::string& why);
+
 // The record Kafka keeps a committed offset in (__consumer_offsets key v1, value v3), so the file reads as Kafka's.
 std::string offset_key(std::string_view group, std::string_view topic, int32_t partition);
 std::string offset_value(int64_t offset, int32_t leader_epoch, std::string_view metadata, int64_t commit_ms);
