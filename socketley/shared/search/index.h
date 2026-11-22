@@ -207,6 +207,19 @@ public:
     size_t ram_bytes() const;
     // The first journal generation the manifest says a start replays.
     uint64_t journal_from() const { return m_journal_from; }
+
+    // What the index holds now.
+    struct figures
+    {
+        uint64_t documents{0};
+        size_t segments{0}, ram_segments{0};
+        size_t memory{0};
+        uint64_t generation{0};
+    };
+    figures stats() const;
+    // The index as it is now copied into `dir` (made if missing): each segment file linked, else copied, and the
+    // manifest naming them -- the RAM segments are the owner's journal's, so a snapshot after a flush holds them.
+    bool snapshot(const std::string& dir, std::string& why) const;
     // Makes a built batch what new views see.
     void publish(staged_batch& staged, built_batch& built);
     // A merge of the smallest neighbouring segments when there are too many, or nothing; blocking like build().

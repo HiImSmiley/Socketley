@@ -1393,6 +1393,51 @@ bool index::publish_merge(built_batch& built)
     return true;
 }
 
+index::figures index::stats() const
+{
+    figures f;
+    f.documents = m_view->size();
+    f.segments = m_view->segs.size();
+    f.ram_segments = m_ram_ids.size();
+    f.memory = m_view->memory();
+    f.generation = m_view->generation;
+    return f;
+}
+
+bool index::snapshot(const std::string& dir, std::string& why) const
+{
+    if (m_opts.dir.empty())
+    {
+        why = "an index in memory alone has no files to snapshot";
+        return false;
+    }
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+    {
+        why = "cannot make " + dir + ": " + std::strerror(errno);
+        return false;
+    }
+    for (const uint64_t id : disk_ids(m_seg_ids))
+        for (const std::string& name : {seg_name(id), seg_name(id) + ".d"})
+        {
+            const std::string from = m_opts.dir + "/" + name, to = dir + "/" + name;
+            struct stat st{};
+            if (::stat(from.c_str(), &st) != 0)
+                continue;
+            if (::link(from.c_str(), to.c_str()) == 0 || errno == EEXIST)
+                continue;
+            std::string bytes;
+            if (!read_whole_file(from, bytes) ||
+                !replace_file(to, bytes, m_opts.sync ? durability::data_and_dir : durability::none, &why))
+            {
+                if (why.empty())
+                    why = "cannot copy " + from;
+                return false;
+            }
+        }
+    return replace_file(dir + "/MANIFEST", current_manifest(), m_opts.sync ? durability::data_and_dir : durability::none,
+                        &why);
+}
+
 void index::collect()
 {
     // A segment some view still reads keeps its file until that view is gone.
