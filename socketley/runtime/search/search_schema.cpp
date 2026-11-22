@@ -148,6 +148,13 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                 if (v == "on")
                     add("x-socketley-decompound", "true");
             }
+            else if (k == "segmentation")
+            {
+                if (v.empty() || v[0] == '.' || v.size() > 128 ||
+                    v.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string_view::npos)
+                    return fail("segmentation= takes a file name in the runtime's dictionaries directory");
+                add("x-socketley-segmentation", "\"" + std::string(v) + "\"");
+            }
             else if (k == "partitions")
             {
                 uint32_t n = 0;
@@ -200,7 +207,7 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
             else
                 return fail("`" + std::string(k) +
                             "` is not a key: pk, search, filter, facets, sort, distinct, lang, typo, stemming, decompound, "
-                            "partitions, source, embedder, max_docs, max_bytes");
+                            "segmentation, partitions, source, embedder, max_docs, max_bytes");
         }
         // Stemming in the line's first language, which Snowball (or a light stemmer) must know.
         if (stem_on)
