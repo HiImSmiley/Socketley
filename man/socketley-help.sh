@@ -1134,6 +1134,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --idp idp --idp-audience app (accounts search, held to  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        x-socketley-tenantFilter), --schema file (index access  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        pk= search= filter= facets= sort= max_docs= max_bytes=) ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} CJK, Thai: x-socketley-segmentation names a jieba, MeCab or    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   word-list file in <dir>/dictionaries; Han in pairs without   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Vectors: embedders userProvided, openAi, ollama, rest (TEI);  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   hybrid search, /similar; vectors follow the words' indexing  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Scripts: socketley.search.search/add/delete/get(\"find\", ...)   ${CYAN}│${NC}"

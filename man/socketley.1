@@ -22990,8 +22990,8 @@ Documents are split into words as Meilisearch splits them: at its separators,
 a hard one (a full stop, a semicolon, a question mark) putting the next word
 eight positions on; each word is folded to lower case and loses its accents by
 the rules of its script. A run of Han or kana is taken in overlapping pairs of
-characters rather than by a dictionary, so Chinese and Japanese text is found
-by any two characters it holds. Results are ranked by Meilisearch's rules
+characters unless the index names a dictionary (below), so Chinese and
+Japanese text is found by any two characters it holds. Results are ranked by Meilisearch's rules
 \(em the words matched, typos, how near the words stand, the attribute and
 position they stand in, sort, exactness \(em with its scores and score details,
 and ties fall in the order the documents were added.
@@ -23439,6 +23439,39 @@ is found by
 and
 .BR Boot .
 .PP
+The index setting
+.B x\-socketley\-segmentation
+names a dictionary that runs of Han, kana, Hangul and Thai are cut by instead
+of pairs: a file in the runtime's
+.B dictionaries
+directory (under
+.B \-\-dir
+or the state directory), named without a path, or null for pairs again. Three
+formats are read, told by each line: jieba's
+.RI ( "word frequency tag" ,
+for Chinese), a MeCab dictionary's CSV (IPADIC, UniDic or mecab\-ko\-dic, the
+CSV files concatenated, for Japanese and Korean) and a list of words, one a
+line (Thai, Lao, Khmer, Myanmar). A run is cut by its most probable words, as
+jieba cuts; characters no word covers stay single for Han and are joined while
+they are of one script else. A MeCab word's reading is kept beside it, so
+.B とうきょう
+finds
+.BR 東京 .
+No dictionary comes with socketley (their licences and sizes vary); one that
+cannot be read is logged and the index cuts in pairs. A
+.B \-\-schema
+line asks for it with
+.BR segmentation= ,
+and on the Elasticsearch API an analysis that names
+.BR kuromoji ,
+.B nori
+or
+.B smartcn
+(as an analyzer or a
+.B *_tokenizer
+type) names the dictionary of that name. Changing it cuts every document
+again.
+.PP
 Two search parameters of socketley's own:
 .B x\-socketley\-disjunctiveFacets
 (a list of facets each counted as if its own filter were not there, as a
@@ -23537,7 +23570,9 @@ and
 .B stemming=on
 (in
 .BR lang= 's
-first language) and
+first language),
+.B segmentation=
+(a dictionary, above) and
 .BR partitions= ,
 1 to 64, are taken.
 .BI source=db:// db / collection

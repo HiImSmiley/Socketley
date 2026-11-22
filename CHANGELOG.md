@@ -271,6 +271,10 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   otherwise): `runs` finds `running`, the written form first.
   `x-socketley-decompound` keeps compounds by their parts too (`Hausboot` found by `Boot`), split by the
   index's own words.
+  `x-socketley-segmentation` cuts Chinese, Japanese, Korean and Thai by a dictionary the operator puts in the
+  runtime's `dictionaries` directory (jieba, MeCab's IPADIC, UniDic or mecab-ko-dic CSV, or a word list), a
+  Japanese word's reading beside it (`とうきょう` finds `東京`); `segmentation=` in a `--schema` line, and
+  `kuromoji`, `nori` or `smartcn` in an Elasticsearch analysis, name one too.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
   `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with
