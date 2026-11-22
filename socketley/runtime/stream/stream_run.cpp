@@ -17,6 +17,7 @@
 
 #include "../../shared/ipc/stream_command.h"
 #include "stream_instance.h"
+#include "stream_cluster.h"
 #include "stream_partitioner.h"
 #include "kafka/kafka_errors.h"
 #include "../../shared/net/peer_address.h"
@@ -158,7 +159,38 @@ bool stream_run::start(std::string& why)
 
     if (!m_topics.load(m_state_dir + "/meta/topics", why))
         return false;
-    if (m_shard == 0 && !open_meta(why))
+    if (m_shard == 0 && m_clustered)
+    {
+        // A cluster's topics are the controller's: its log, applied here as it commits, is what this node holds.
+        m_cluster = std::make_unique<stream_cluster>(*this, m_loop, m_nodes);
+        m_cluster->on_record = [this](std::string_view rec) { apply_meta_record(rec); };
+        m_cluster->records_now = [this] {
+            std::vector<std::string> out;
+            for (const auto& [name, t] : m_topics.all())
+                out.push_back("T " + topic_store::line_of(t));
+            return out;
+        };
+        m_cluster->on_snapshot = [this](const std::vector<std::string>& records) {
+            for (const auto& [name, t] : std::map<std::string, topic_meta>(m_topics.all()))
+                m_topics.erase(name);
+            m_meta_lines.clear();
+            for (const auto& rec : records)
+                apply_meta_record(rec);
+        };
+        m_cluster->on_leadership = [this](bool leader) {
+            // A leader that finds the controller's metadata empty and topics of its own (a stream made a cluster)
+            // proposes them, so the cluster starts with what the node held.
+            if (leader && m_meta_lines.empty() && !m_topics.all().empty())
+            {
+                std::string why;
+                save_topics(why);
+            }
+        };
+        mkdirs(m_state_dir + "/meta/controller");
+        if (!m_cluster->start(m_state_dir + "/meta/controller", why))
+            return false;
+    }
+    else if (m_shard == 0 && !open_meta(why))
         return false;
     if (!open_partitions(why) || !open_offsets(why))
         return false;
@@ -305,6 +337,35 @@ bool stream_run::start(std::string& why)
     return true;
 }
 
+void stream_run::serve_for_node(std::string principal, bool admin, std::string frame,
+                                std::function<void(bool, std::string_view)> done)
+{
+    auto c = std::make_shared<kconn>();
+    c->authed = true;
+    c->forwarded = true;
+    c->from_node = true;
+    c->principal = std::move(principal);
+    c->admin = admin;
+    c->in = std::move(frame);
+    c->on_done = std::move(done);
+    later([this, c] { run_forwarded(c); });
+}
+
+void stream_run::run_verb_local(std::string payload, std::function<void(bool, std::string_view)> done)
+{
+    const uint64_t ticket = local_ticket | m_next_cookie++;
+    m_local_asks.emplace(ticket, std::move(done));
+    later([this, ticket, payload = std::move(payload)] { command(ticket, payload); });
+}
+
+bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
+{
+    (void)from;
+    (void)tag;
+    (void)body;
+    return false;
+}
+
 void stream_run::serve_local(std::string frame, std::function<void(std::string_view)> done, std::string principal,
                              bool admin)
 {
@@ -352,6 +413,8 @@ void stream_run::stop()
         m_notify->stop();
     // Answers still waiting for a sync are let go: their connections close with the run.
     m_meta.close();
+    if (m_cluster)
+        m_cluster->stop();
     for (auto& [name, parts] : m_parts)
         for (auto& p : parts)
             if (p && p->log)
@@ -360,7 +423,7 @@ void stream_run::stop()
 
 bool stream_run::drained() const
 {
-    return m_loop.owner_drained(this) && m_ring.drained();
+    return m_loop.owner_drained(this) && m_ring.drained() && (!m_cluster || m_cluster->drained());
 }
 
 size_t stream_run::conn_count() const
@@ -464,6 +527,8 @@ void stream_run::tick()
         m_web->tick(now);
     pump_routes(now);
     pump_transforms(now);
+    if (m_cluster)
+        m_cluster->tick(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -1532,8 +1597,92 @@ bool stream_run::open_meta(std::string& why)
     return m_topics.save(why, socketley::durability::none);
 }
 
+void stream_run::when_meta_done(std::function<void(bool)> fn)
+{
+    if (!m_cluster)
+        return m_meta.when_durable(std::move(fn));
+    if (m_meta_inflight == 0)
+        return fn(!m_meta_failed);
+    m_meta_waiters.push_back(std::move(fn));
+}
+
+void stream_run::apply_meta_record(std::string_view rec)
+{
+    if (rec.starts_with("T "))
+    {
+        topic_meta t;
+        if (!topic_store::parse_line(rec.substr(2), t))
+            return;
+        m_meta_lines[t.name] = topic_store::line_of(t);
+        m_topics.put(std::move(t));
+    }
+    else if (rec.starts_with("D "))
+    {
+        const std::string name(rec.substr(2));
+        m_meta_lines.erase(name);
+        if (m_topics.find(name))
+        {
+            std::string why;
+            // A topic the controller let go: its partitions here go as delete_topic lets them go, without
+            // proposing again.
+            if (auto it = m_parts.find(name); it != m_parts.end())
+            {
+                for (auto& p : it->second)
+                    if (p && p->log)
+                    {
+                        p->log->destroy();
+                        m_ring.retire(std::move(p->log));
+                    }
+                m_parts.erase(it);
+            }
+            m_topics.erase(name);
+        }
+    }
+    std::string why;
+    m_topics.save(why, socketley::durability::none);
+    if (!open_partitions(why))
+        LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+    tell_siblings();
+}
+
 bool stream_run::save_topics(std::string& why)
 {
+    if (m_cluster)
+    {
+        // The records of what changed proposed to the controller; the topics as committed come back through
+        // apply_meta_record on every node, this one included.
+        std::vector<std::string> records;
+        std::map<std::string, std::string> now;
+        for (const auto& [name, t] : m_topics.all())
+        {
+            std::string line = topic_store::line_of(t);
+            if (auto it = m_meta_lines.find(name); it == m_meta_lines.end() || it->second != line)
+                records.push_back("T " + line);
+            now.emplace(name, std::move(line));
+        }
+        for (const auto& [name, line] : m_meta_lines)
+            if (!now.contains(name))
+                records.push_back("D " + name);
+        for (auto& rec : records)
+        {
+            ++m_meta_inflight;
+            m_cluster->propose(std::move(rec), [this, alive = m_alive](bool ok) {
+                if (!*alive)
+                    return;
+                if (!ok)
+                    m_meta_failed = true;
+                if (--m_meta_inflight > 0)
+                    return;
+                const bool all = !m_meta_failed;
+                m_meta_failed = false;
+                auto waiters = std::move(m_meta_waiters);
+                m_meta_waiters.clear();
+                for (auto& w : waiters)
+                    w(all);
+            });
+        }
+        return true;
+    }
     if (!m_meta.is_open())
         return m_topics.save(why);
     std::vector<std::string> records;
@@ -2844,6 +2993,15 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         const std::string& from = request_channel::serving().from;
         m_actor = from.empty() ? "Runtime:socketley" : "Runtime:" + from;
     }
+    // In a cluster, topics are made, changed and deleted at the controller's node: a command for that here, at a node
+    // that does not lead it, goes there.
+    if (m_cluster && m_shard == 0 && !m_cluster->is_leader() &&
+        (static_cast<verb>(v) == verb::topic_create || static_cast<verb>(v) == verb::topic_delete ||
+         static_cast<verb>(v) == verb::topic_alter))
+        return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view answer) {
+            if (*alive)
+                complete(ticket, answer);
+        });
     switch (static_cast<verb>(v))
     {
         case verb::topics_changed:
@@ -2930,7 +3088,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (e != err::none)
                 return answer("error: " + why);
             // Answered once the metadata journal has it on the disk.
-            return m_meta.when_durable([this, alive = m_alive, ticket](bool ok) {
+            return when_meta_done([this, alive = m_alive, ticket](bool ok) {
                 if (*alive)
                     complete(ticket, ok ? "ok" : "error: the topic was made, and the disk refused to keep it");
             });
@@ -2956,7 +3114,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             std::string why;
             if (delete_topic(name, why) != err::none)
                 return answer("error: " + why);
-            return m_meta.when_durable([this, alive = m_alive, ticket](bool ok) {
+            return when_meta_done([this, alive = m_alive, ticket](bool ok) {
                 if (*alive)
                     complete(ticket, ok ? "ok" : "error: the topic was deleted, and the disk refused to keep that");
             });
@@ -3086,7 +3244,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             topics_saved();
             if (std::string why; !open_partitions(why))
                 LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
-            return m_meta.when_durable([this, alive = m_alive, ticket](bool ok) {
+            return when_meta_done([this, alive = m_alive, ticket](bool ok) {
                 if (*alive)
                     complete(ticket, ok ? "ok" : "error: the change was made, and the disk refused to keep it");
             });

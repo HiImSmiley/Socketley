@@ -212,7 +212,7 @@ void stream_cluster::on_cqe(struct io_uring_cqe* cqe)
             l->max_first_frame = 256;
             int on = 1;
             if (::setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
-            socketley::socket_tuning::keepalive_dead_peer(l->fd);
+            socket_tuning::keepalive_dead_peer(l->fd);
             l->token = m_loop.register_owner(l.get());
             link* raw = l.get();
             m_in.push_back(std::move(l));
@@ -244,7 +244,7 @@ void stream_cluster::dial(const cluster_node& n)
         return;
     int on = 1;
     if (::setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
-    socketley::socket_tuning::keepalive_dead_peer(l->fd);
+    socket_tuning::keepalive_dead_peer(l->fd);
     l->token = m_loop.register_owner(l.get());
     l->queue = ipc_frame::encode("H" + greeting(n.name));
     l->conn_req = io_request{l.get(), nullptr, l->fd, 0, op_connect};
@@ -395,6 +395,26 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
                                  });
             return true;
         }
+        case 'V':
+        {
+            socketley::bytes::reader r(body);
+            uint64_t cookie = 0;
+            std::string payload;
+            if (!r.u64(cookie) || !r.bytes(payload, 256u << 20))
+                return false;
+            const uint32_t from = static_cast<uint32_t>(l.peer - 1);
+            m_run.run_verb_local(std::move(payload), [this, from, cookie](bool, std::string_view answer) {
+                if (link* back = to_node(from))
+                {
+                    socketley::bytes::writer w;
+                    w.u64(cookie);
+                    w.bytes(answer);
+                    send(*back, 'v', w.take());
+                }
+            });
+            return true;
+        }
+        case 'v':
         case 'k':
         {
             socketley::bytes::reader r(body);
@@ -510,6 +530,29 @@ int32_t stream_cluster::controller_broker() const
         return -1;
     const raft::node_id leader = m_group.core().leader();
     return leader == raft::no_node ? -1 : broker_of(static_cast<uint32_t>(leader - 1), 0);
+}
+
+void stream_cluster::ask_controller_verb(std::string payload, std::function<void(bool, std::string_view)> done)
+{
+    const raft::node_id leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
+    link* l = leader != raft::no_node ? to_node(static_cast<uint32_t>(leader - 1)) : nullptr;
+    if (!l)
+        return done(false, "error: no node leads the cluster's controller now; ask again");
+    const uint64_t cookie = m_next_cookie++;
+    m_asked[cookie] = std::move(done);
+    socketley::bytes::writer w;
+    w.u64(cookie);
+    w.bytes(payload);
+    send(*l, 'V', w.take());
+}
+
+bool stream_cluster::send_to(uint32_t node, char tag, std::string_view body)
+{
+    link* l = to_node(node);
+    if (!l)
+        return false;
+    send(*l, tag, body);
+    return true;
 }
 
 void stream_cluster::ask_controller(const kconn& from, std::string frame, std::function<void(bool, std::string_view)> done)

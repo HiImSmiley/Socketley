@@ -59,6 +59,8 @@ class stream_instance;
 namespace socketley::stream
 {
 
+class stream_cluster;
+
 // What a producer last wrote to a partition: its epoch and its last five batches, so a retry is answered with the
 // offsets the first try took and a gap is refused.
 struct producer_entry
@@ -179,6 +181,8 @@ struct kconn : socketley::http::server_conn
     bool muted{false};
     // Signed in by an idp token of an admin account, which without --acl may do the cluster's administration.
     bool idp_admin{false};
+    // Handed over by another node's shard 0 (the controller's node answers it).
+    bool from_node{false};
     // The idp account's groups at its sign-in, each a principal Group:<name> an --acl may name.
     std::vector<std::string> groups;
     // Signed in by an account whose --users or --keys line says admin, which without --acl administers the stream.
@@ -310,6 +314,7 @@ inline constexpr size_t max_fetch_sessions = 1000;
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
     friend class web_front;
+    friend class stream_cluster;
 
 public:
     stream_run(stream_instance& owner, event_loop& loop);
@@ -604,6 +609,22 @@ private:
     nodes_config m_nodes;
     bool m_clustered{false};
     uint32_t m_node_number{0};
+    // Shard 0's node link and controller, in a cluster.
+    std::unique_ptr<stream_cluster> m_cluster;
+    // A client's request another node's shard 0 handed this one (the controller's node), its answer to `done`.
+    void serve_for_node(std::string principal, bool admin, std::string frame, std::function<void(bool, std::string_view)> done);
+    // A stream command run here for another node, its answer to `done`.
+    void run_verb_local(std::string payload, std::function<void(bool, std::string_view)> done);
+    // A frame of the replication between nodes; false ends the link.
+    bool on_node_frame(uint32_t from, char tag, std::string_view body);
+    // A committed metadata record of the controller applied to the topics, saved for the siblings.
+    void apply_meta_record(std::string_view rec);
+    // `fn(ok)` once the metadata changes made so far are durable: the local journal's sync, or in a cluster their
+    // commit in the controller's log.
+    void when_meta_done(std::function<void(bool)> fn);
+    size_t m_meta_inflight{0};
+    bool m_meta_failed{false};
+    std::vector<std::function<void(bool)>> m_meta_waiters;
     uint16_t broker_port(uint32_t shard) const;
     std::string advertised_host(const kconn& c) const;
     // A script's read at the end of a partition, answered when records come or its wait runs out.

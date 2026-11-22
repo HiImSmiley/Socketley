@@ -16,6 +16,7 @@
 //   'p' u64 cookie, u8 ok              its answer, once the record is committed (or it is refused)
 //   'K' u64 cookie, principal, flags, frame   a client's Kafka request only the controller's node answers
 //   'k' u64 cookie, answer bytes
+//   'V' u64 cookie, stream command   'v' u64 cookie, its answer: a CLI's or a script's topic change at the controller
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -63,6 +64,10 @@ public:
     int32_t controller_broker() const;
     // A client's Kafka request handed to the controller's node, its answer's bytes to `done` (empty on failure).
     void ask_controller(const kconn& from, std::string frame, std::function<void(bool, std::string_view)> done);
+    // A stream command (the CLI's, a script's) only the controller's node runs, its answer to `done`.
+    void ask_controller_verb(std::string payload, std::function<void(bool, std::string_view)> done);
+    // A frame of the run's own to another node ('F' and after: replication), false when no link is up.
+    bool send_to(uint32_t node, char tag, std::string_view body);
 
     // Told every committed record, in order, on every node, the leader's own included.
     std::function<void(std::string_view record)> on_record;

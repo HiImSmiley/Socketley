@@ -16,6 +16,7 @@
 
 #include "../../shared/ipc/stream_command.h"
 #include "stream_instance.h"
+#include "stream_cluster.h"
 #include "kafka/kafka_errors.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
@@ -203,6 +204,29 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         c->client_id = std::string(client.substr(0, 256));
     m_frame = frame;
     m_actor = c->principal;
+    // In a cluster, what changes topics is answered at the controller's node: from shard 0 of any other, the request
+    // goes there whole and its answer comes back as this broker's.
+    if (m_cluster && m_shard == 0 && !c->from_node && !m_cluster->is_leader() &&
+        (api == 19 || api == 20 || api == 33 || api == 37 || api == 44))
+    {
+        std::weak_ptr<kconn> weak = c;
+        m_cluster->ask_controller(*c, std::string(frame), [this, alive = m_alive, weak](bool ok, std::string_view reply) {
+            if (!*alive)
+                return;
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            if (!ok || reply.size() < 8)
+            {
+                if (!cc->forwarded)
+                    server_of(cc)->close_conn(cc);
+                return;
+            }
+            cc->out.append(reply);
+            finish(cc);
+        });
+        return false;
+    }
     // A request that changes what the stream holds or who may do what is said in socketley.audit as it comes, by
     // the shard the client asked (one a sibling passed on is said there).
     switch (c->forwarded ? -1 : api)
@@ -2897,7 +2921,7 @@ template <class R>
 bool stream_run::answer_after_meta(const std::shared_ptr<kconn>& c, int16_t api, int16_t v, int32_t corr, R resp,
                                    std::deque<std::string> keep)
 {
-    if (!m_meta.is_open())
+    if (!m_meta.is_open() && !m_cluster)
     {
         respond(c, api, v, corr, resp);
         return true;
@@ -2905,7 +2929,7 @@ bool stream_run::answer_after_meta(const std::shared_ptr<kconn>& c, int16_t api,
     // The answer's views into `keep` stay where they are: a deque moved keeps its elements in place.
     auto held = std::make_shared<std::pair<R, std::deque<std::string>>>(std::move(resp), std::move(keep));
     std::weak_ptr<kconn> weak = c;
-    m_meta.when_durable([this, alive = m_alive, weak, api, v, corr, held](bool ok) {
+    when_meta_done([this, alive = m_alive, weak, api, v, corr, held](bool ok) {
         if (!*alive)
             return;
         if (!ok)
