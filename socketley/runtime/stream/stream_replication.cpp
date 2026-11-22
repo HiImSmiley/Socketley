@@ -4,6 +4,7 @@
 #include "stream_run.h"
 
 #include "stream_cluster.h"
+#include "stream_isr.h"
 #include "stream_instance.h"
 #include "kafka/kafka_errors.h"
 #include "../../shared/ipc/shard_target.h"
@@ -214,24 +215,31 @@ void stream_run::pump_fetchers(int64_t now_ms)
     }
 }
 
+namespace
+{
+// A leader's view of its followers as the pure functions take it.
+std::map<int32_t, isr::follower> followers_of(const partition& p)
+{
+    std::map<int32_t, isr::follower> out;
+    for (const auto& [b, end] : p.follower_leo)
+        out[b].end = end;
+    for (const auto& [b, ms] : p.follower_caught_ms)
+        out[b].caught_ms = ms;
+    return out;
+}
+}   // namespace
+
 void stream_run::advance_hw(partition& p)
 {
     const topic_meta* t = m_topics.find(p.topic);
     if (!t || !p.leader || static_cast<size_t>(p.index) >= t->owners.size())
         return;
-    const auto isr = isr_of(*t, static_cast<size_t>(p.index));
     if (replicas_of(*t, static_cast<size_t>(p.index)).size() <= 1)
         return;
-    const int32_t me = broker_id(m_shard);
-    int64_t hw = p.log->high_watermark();
-    for (const int32_t r : isr)
-    {
-        const int32_t b = leader_broker(r);
-        if (b == me)
-            continue;
-        auto it = p.follower_leo.find(b);
-        hw = std::min(hw, it == p.follower_leo.end() ? std::max<int64_t>(p.hw, p.log->start()) : it->second);
-    }
+    std::vector<int32_t> in_sync;
+    for (const int32_t r : isr_of(*t, static_cast<size_t>(p.index)))
+        in_sync.push_back(leader_broker(r));
+    const int64_t hw = isr::watermark(p.hw, p.log->high_watermark(), broker_id(m_shard), in_sync, followers_of(p));
     if (hw <= p.hw)
         return;
     p.hw = hw;
@@ -266,24 +274,15 @@ void stream_run::check_isr(int64_t now_ms)
             if (replicas.size() <= 1)
                 continue;
             const auto isr = isr_of(*t, static_cast<size_t>(p->index));
-            std::vector<int32_t> next;
+            std::vector<int32_t> reps, in_sync;
             for (const int32_t r : replicas)
-            {
-                const int32_t b = leader_broker(r);
-                const bool in = std::find(isr.begin(), isr.end(), r) != isr.end();
-                if (b == me)
-                {
-                    next.push_back(r);
-                    continue;
-                }
-                const auto caught = p->follower_caught_ms.find(b);
-                const auto leo = p->follower_leo.find(b);
-                if (in && (caught == p->follower_caught_ms.end() ? false : now_ms - caught->second > replica_lag_ms))
-                    continue;   // shrunk: it has not caught up for replica.lag.time.max.ms
-                if (in || (leo != p->follower_leo.end() && p->hw >= 0 && leo->second >= p->hw))
-                    next.push_back(r);
-            }
-            if (next == isr)
+                reps.push_back(leader_broker(r));
+            for (const int32_t r : isr)
+                in_sync.push_back(leader_broker(r));
+            const std::vector<int32_t> next =
+                isr::next_in_sync(now_ms, replica_lag_ms, p->hw, me, reps, in_sync, followers_of(*p));
+            (void)me;
+            if (next == in_sync)
                 continue;
             // The change proposed through shard 0, which holds the controller's link; its record comes back to all.
             socketley::bytes::writer w(command_prefix);
@@ -359,25 +358,14 @@ void stream_run::watch_nodes(int64_t now_ms)
                     }
                     continue;
                 }
-                int32_t next = -1;
-                for (const int32_t r : isr)
-                    if (!m_fenced.contains(node_of_broker(r)))
-                    {
-                        next = r;
-                        break;
-                    }
-                if (next < 0)
-                {
-                    const auto u = t->configs.find("unclean.leader.election.enable");
-                    if (u != t->configs.end() && u->second == "true")
-                        for (const int32_t r : replicas)
-                            if (!m_fenced.contains(node_of_broker(r)) && node_of_broker(r) != n.number)
-                            {
-                                next = r;
-                                isr = {r};
-                                break;
-                            }
-                }
+                const auto u = t->configs.find("unclean.leader.election.enable");
+                const bool unclean = u != t->configs.end() && u->second == "true";
+                const auto alive = [&](int32_t r) {
+                    return !m_fenced.contains(node_of_broker(r)) && node_of_broker(r) != n.number;
+                };
+                const int32_t next = isr::elect(replicas, isr, alive, unclean);
+                if (next >= 0 && std::find(isr.begin(), isr.end(), next) == isr.end())
+                    isr = {next};
                 if (next < 0)
                     continue;
                 t->owners[i] = next;
