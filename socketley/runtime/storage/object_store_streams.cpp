@@ -259,6 +259,62 @@ void object_store::stream_names(std::string_view bucket_name, uint64_t fid,
     }, [names, cb = std::move(cb)](st s) { cb(s, s == st::ok ? std::move(*names) : std::vector<std::string>()); });
 }
 
+void object_store::stream_fids(std::string_view bucket_name, int64_t before_ms,
+                               std::function<void(st, std::vector<uint64_t>)> cb)
+{
+    auto fids = std::make_shared<std::vector<uint64_t>>();
+    stream_job(bucket_name, [fids, before_ms](int bdir) -> st
+    {
+        const int sdir = ::openat(bdir, "streams", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (sdir < 0)
+            return errno == ENOENT ? st::ok : st::io_error;
+        DIR* top = ::fdopendir(sdir);
+        if (!top)
+        {
+            ::close(sdir);
+            return st::io_error;
+        }
+        while (const dirent* sub = ::readdir(top))
+        {
+            if (sub->d_name[0] == '.')
+                continue;
+            const int dfd = ::openat(::dirfd(top), sub->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd < 0)
+                continue;
+            DIR* d = ::fdopendir(dfd);
+            if (!d)
+            {
+                ::close(dfd);
+                continue;
+            }
+            while (const dirent* e = ::readdir(d))
+            {
+                // <16 hex>.<16 hex>
+                if (std::strlen(e->d_name) != 33 || e->d_name[16] != '.')
+                    continue;
+                struct stat sb{};
+                if (::fstatat(::dirfd(d), e->d_name, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
+                    static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000 >= before_ms)
+                    continue;
+                uint64_t fid = 0;
+                bool ok = true;
+                for (int i = 0; i < 16 && ok; ++i)
+                {
+                    const char c = e->d_name[i];
+                    const int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                    ok = v >= 0;
+                    fid = fid << 4 | static_cast<uint64_t>(v < 0 ? 0 : v);
+                }
+                if (ok && fid && (fids->empty() || fids->back() != fid))
+                    fids->push_back(fid);
+            }
+            ::closedir(d);
+        }
+        ::closedir(top);
+        return st::ok;
+    }, [fids, cb = std::move(cb)](st s) { cb(s, s == st::ok ? std::move(*fids) : std::vector<uint64_t>()); });
+}
+
 void object_store::streams_drop(std::string_view bucket_name, uint64_t fid)
 {
     if (!fid)

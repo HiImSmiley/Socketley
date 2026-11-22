@@ -620,6 +620,14 @@ void storage_run::sweep()
     // A drive's client keeps its connection quiet for hours between files, so only a long silence ends it.
     if (m_smb)
         m_smb->sweep(socketley::wall::now_sec_coarse(), std::max<int64_t>(idle, 7200));
+    // Ten minutes after the start, then once a day.
+    if (const int64_t now_ms = socketley::wall::now_ms_coarse(); m_orphan_sweep_ms == 0)
+        m_orphan_sweep_ms = now_ms + 10 * 60 * 1000;
+    else if (now_ms >= m_orphan_sweep_ms)
+    {
+        m_orphan_sweep_ms = now_ms + 24ll * 3600 * 1000;
+        sweep_orphan_streams();
+    }
     std::vector<std::shared_ptr<conn>> victims;
     std::vector<std::shared_ptr<conn>> sessions;
     auto judge = [&](const std::shared_ptr<conn>& c)

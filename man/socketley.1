@@ -35548,7 +35548,9 @@ a copy in the kernel
 copy within a network drive, a CopyObject and a drive's commit use it. A clone
 on XFS or btrfs takes about the time of its metadata; a copy on ext4 holds that
 thread for as long as the disk needs, and only the requests that wait for it
-wait.
+wait. Once a day (first ten minutes after the start) that thread also lists each
+bucket's stream area, and the streams of a file no shard holds any more, older
+than a day, are removed.
 .PP
 .B "What is NOT on this list, though it was suspected and measured."
 A static file server spends 7.3 per cent of its worker in the kernel clearing

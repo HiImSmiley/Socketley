@@ -4682,6 +4682,54 @@ void storage_backing::admit_file(const fs::who& w, const fs::share& s, const fil
     m_run.drive_hook_file(w, s, a, std::move(cb));
 }
 
+// ─── Streams of files that are gone ─────────────────────────────────────────
+
+void storage_run::sweep_orphan_streams()
+{
+    // A stream younger than a day may belong to a file still being made (its staging not committed yet).
+    const int64_t before = static_cast<int64_t>(m_store.now_ms()) - 24ll * 3600 * 1000;
+    for (const bucket_info& b : m_store.buckets())
+    {
+        const std::string bucket = b.name;
+        m_store.stream_fids(bucket, before, [this, bucket](st s, std::vector<uint64_t> fids)
+        {
+            if (s != st::ok || m_stopped)
+                return;
+            for (const uint64_t fid : fids)
+            {
+                if (!m_store.key_of_id(bucket, fid).empty())
+                    continue;
+                if (m_store.shards() <= 1)
+                {
+                    m_store.streams_drop(bucket, fid);
+                    continue;
+                }
+                struct seen
+                {
+                    bool found{false};
+                    bool all{true};
+                };
+                auto sn = std::make_shared<seen>();
+                bytes::writer q;
+                q.bytes(bucket);
+                q.u64(fid);
+                m_node.fs_each("i" + q.take(), [sn](uint32_t, bool ok, std::string_view reply)
+                {
+                    sn->all = sn->all && ok;
+                    sn->found = sn->found || !reply.empty();
+                }, [this, sn, bucket, fid]()
+                {
+                    if (!sn->found && sn->all && !m_stopped)
+                    {
+                        LOG_INFO(("storage: the streams of a file gone from bucket " + bucket + " removed").c_str());
+                        m_store.streams_drop(bucket, fid);
+                    }
+                });
+            }
+        });
+    }
+}
+
 // ─── The drives' stats (share_P76 8.7) ──────────────────────────────────────
 
 std::string storage_run::drive_stats()

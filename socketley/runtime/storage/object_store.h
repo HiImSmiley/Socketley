@@ -1139,6 +1139,9 @@ public:
     void stream_names(std::string_view bucket, uint64_t fid, std::function<void(st, std::vector<std::string>)> cb);
     // Every stream of the file `fid`, once the file itself is gone; nothing waits for it.
     void streams_drop(std::string_view bucket, uint64_t fid);
+    // The file ids this shard's stream area of `bucket` holds streams of, each stream file last changed before
+    // `before_ms` (ms since 1970): what the sweep for streams whose file is gone looks at.
+    void stream_fids(std::string_view bucket, int64_t before_ms, std::function<void(st, std::vector<uint64_t>)> cb);
     static std::string stream_rel_path(uint64_t fid, std::string_view name);
     // Where a call that blocks without an io_uring op runs (a clone, a ranged copy): the runtime's thread for them,
     // asked for when first needed; null from it, or none set, and a copy goes through the loop.

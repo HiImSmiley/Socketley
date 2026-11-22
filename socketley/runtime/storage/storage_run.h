@@ -871,6 +871,10 @@ public:
     void queue_write(const std::shared_ptr<conn>& c, std::string data);
     void pump_write(const std::shared_ptr<conn>& c);
     void sweep();
+    // Once a day: the streams of files that are gone (a removal that crashed before its streams went, a file removed
+    // by a node that never saw them), looked up on every shard first and kept when any does not answer.
+    void sweep_orphan_streams();
+    int64_t m_orphan_sweep_ms{0};
     void arm_sweep();
 
     // ── HTTP ────────────────────────────────────────────────────────────────
