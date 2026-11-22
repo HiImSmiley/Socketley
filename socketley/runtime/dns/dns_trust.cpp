@@ -18,6 +18,7 @@
 #include "../../shared/util/wall_clock.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <sstream>
 
 namespace socketley::dns
@@ -369,6 +370,27 @@ void resolve_role::follow_trust()
     {
         m_root_refresh_ms = now_ms() + 3600 * 1000;
         m_resolver->resolve(std::string_view("\0", 1), type::DNSKEY, [](const resolution&) {}, now_ms());
+        // RFC 8145 5: which root keys this resolver trusts, told to the root as a question of type NULL for
+        // _ta-<tag>[-<tag>...], the tags in lower case hex and ascending; the answer (NXDOMAIN) is of no use.
+        std::vector<uint16_t> tags;
+        for (const auto& ds : m_resolver->options().anchors)
+            if (ds.size() >= 2)
+                tags.push_back(rd16(reinterpret_cast<const uint8_t*>(ds.data())));
+        std::sort(tags.begin(), tags.end());
+        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+        if (!tags.empty())
+        {
+            std::string label = "_ta";
+            char hex[6];
+            for (const uint16_t t : tags)
+            {
+                std::snprintf(hex, sizeof hex, "-%04x", t);
+                label += hex;
+            }
+            std::string wire;
+            if (label.size() <= max_label && name_from_text(label + ".", {}, wire))
+                m_resolver->resolve(wire, 10, [](const resolution&) {}, now_ms());
+        }
         arm_timer();
     }
 }

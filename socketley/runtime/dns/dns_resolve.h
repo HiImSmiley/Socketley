@@ -158,6 +158,8 @@ public:
         uint64_t ddr{0};
         // Answers withheld because they would rebind a public name to a private address.
         uint64_t rebinding{0};
+        // Names answered NXDOMAIN because an ancestor's NXDOMAIN is cached (RFC 8020).
+        uint64_t nxdomain_cut{0};
     };
     const counters& counted() const { return m_c; }
     std::string resolver_dir() const;
@@ -245,6 +247,10 @@ private:
     std::vector<std::optional<server>> m_group_forward;
     // Whether an answer gives a public name a private or loopback address for a group with rebinding=block.
     bool rebinds(const query_view& q, const uint8_t* ans, size_t n);
+    // RFC 8020: an ancestor of the name is in the cache as NXDOMAIN.
+    bool nxdomain_above(const query_view& q);
+    // RFC 8509: a validated sentinel name whose key tag says otherwise than the anchors in force -> SERVFAIL.
+    bool sentinel_fails(const query_view& q, bool secure) const;
 
     // What each list held when last compiled, by the source's index.
     struct list_state

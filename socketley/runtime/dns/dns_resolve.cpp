@@ -2140,10 +2140,74 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
             n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::filtered,
                              "a public name answered with a private address", out, cap, tcp);
         }
+        else if (m_how == std::string_view("hit") && sentinel_fails(q, (out[3] & 0x20) != 0))
+        {
+            m_how = "sentinel";
+            n = local_answer(q, query, rcode::SERVFAIL, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
+        }
+        return outcome::answered;
+    }
+    // RFC 8020: a name whose ancestor is known not to exist does not exist either, and is not asked about.
+    if (!group_forward() && nxdomain_above(q))
+    {
+        ++m_c.nxdomain_cut;
+        m_how = "nxdomain-cut";
+        n = local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
         return outcome::answered;
     }
     ++m_c.misses;
     return outcome::miss;
+}
+
+bool resolve_role::nxdomain_above(const query_view& q)
+{
+    const std::string_view name = q.name();
+    if (name.size() <= 1)
+        return false;
+    uint8_t scratch[512];
+    cache::hit_info info;
+    // Each ancestor below the root, asked for the types a client asks most and this one's.
+    size_t at = 1 + static_cast<uint8_t>(name[0]);
+    for (int depth = 0; at < name.size() && name[at] && depth < 8; ++depth)
+    {
+        const std::string_view up = name.substr(at);
+        for (const uint16_t t : {q.qtype, type::A, type::AAAA})
+        {
+            info = cache::hit_info{};
+            std::memcpy(scratch, "\0\0\0\0\0\0\0\0\0\0\0\0", 12);
+            if (m_cache.lookup(cache::key{up, t, rclass::IN, 0}, scratch, 12, sizeof scratch, cache::now(), info, false) &&
+                info.rcode == rcode::NXDOMAIN)
+                return true;
+        }
+        at += 1 + static_cast<uint8_t>(name[at]);
+    }
+    return false;
+}
+
+bool resolve_role::sentinel_fails(const query_view& q, bool secure) const
+{
+    // RFC 8509: root-key-sentinel-is-ta-<tag> and root-key-sentinel-not-ta-<tag>, the tag five decimal digits, as the
+    // leftmost label of a name that validated.
+    if (!secure || !m_resolver)
+        return false;
+    const std::string_view name = q.name();
+    if (name.empty())
+        return false;
+    const std::string_view label = name.substr(1, static_cast<uint8_t>(name[0]));
+    constexpr std::string_view is = "root-key-sentinel-is-ta-", not_ = "root-key-sentinel-not-ta-";
+    const bool want_is = label.size() == is.size() + 5 && label.starts_with(is);
+    const bool want_not = label.size() == not_.size() + 5 && label.starts_with(not_);
+    if (!want_is && !want_not)
+        return false;
+    const std::string_view digits = label.substr(label.size() - 5);
+    unsigned tag = 0;
+    if (std::from_chars(digits.data(), digits.data() + 5, tag).ec != std::errc{} || tag > 65535)
+        return false;
+    bool anchor = false;
+    for (const auto& ds : m_resolver->options().anchors)
+        if (ds.size() >= 2 && rd16(reinterpret_cast<const uint8_t*>(ds.data())) == tag)
+            anchor = true;
+    return want_is ? !anchor : anchor;
 }
 
 void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_storage& peer, transport via,
@@ -2249,7 +2313,13 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 }
             }
             out_len = compose(q, qb, r, buf.data(), buf.size(), tcp);
-            if (rebinds(q, buf.data(), out_len))
+            if (sentinel_fails(q, r.ad))
+            {
+                how = "sentinel";
+                out_len = local_answer(q, qb, rcode::SERVFAIL, 0, nullptr, 0, 0, ede::none, {}, buf.data(), buf.size(),
+                                       tcp);
+            }
+            else if (rebinds(q, buf.data(), out_len))
             {
                 how = "rebinding";
                 out_len = local_answer(q, qb, rcode::NOERROR, 0, nullptr, 0, 0, ede::filtered,
@@ -2765,6 +2835,7 @@ std::string resolve_role::stats_lines() const
         << "local_answers:" << m_c.local << "\n"
         << "ddr_answers:" << m_c.ddr << "\n"
         << "rebinding_withheld:" << m_c.rebinding << "\n"
+        << "nxdomain_cut:" << m_c.nxdomain_cut << "\n"
         << "blocked:" << m_c.blocked << "\n"
         << "rate_limited:" << m_c.rate_limited << "\n"
         << "resolver_servfail:" << m_c.servfail << "\n"
