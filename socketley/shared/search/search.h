@@ -128,6 +128,11 @@ int compare_merge_values(const std::vector<merge_value>& av, double ascore, cons
 std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& v, const std::string& facet,
                                                                     const std::string& query, const bitmap& docs,
                                                                     size_t limit);
+// A facet whose values are paths ("Shoes > Running > Trail") counted at every level: each path prefix and the
+// documents of `docs` holding a value under it, ordered by the prefix; over partitions as below.
+std::vector<std::pair<std::string, uint64_t>> facet_hierarchy(const std::vector<std::shared_ptr<const view>>& parts,
+                                                              const std::string& facet, const bitmap& docs,
+                                                              std::string_view separator = " > ");
 // The same over an index's partitions, `docs` naming partition k's ordinal o as o * partitions + k.
 std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const std::vector<std::shared_ptr<const view>>& parts,
                                                                     const std::string& facet, const std::string& query,

@@ -1096,7 +1096,8 @@ bool read_search(const jvalue& body, search_request& out, api_error& err, std::s
         "cropMarker", "attributesToHighlight", "highlightPreTag", "highlightPostTag", "showMatchesPosition", "filter",
         "sort", "distinct", "facets", "matchingStrategy", "attributesToSearchOn", "rankingScoreThreshold", "locales",
         "hybrid", "vector", "retrieveVectors", "media", "personalize", "useNetwork", "showRankingScore",
-        "showRankingScoreDetails", "showPerformanceDetails", "inlineRule"};
+        "showRankingScoreDetails", "showPerformanceDetails", "inlineRule", "x-socketley-disjunctiveFacets",
+        "x-socketley-hierarchicalFacets"};
     const std::string prefix = where.empty() ? std::string() : "Inside `" + std::string(where) + "`: ";
     if (body.k != jvalue::kind::object)
     {

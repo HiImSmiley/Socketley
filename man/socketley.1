@@ -22926,6 +22926,16 @@ searches and reads every index. Semantic and hybrid search, embedders and the
 Elasticsearch and Typesense APIs come later; an embedder is refused with a
 message.
 .PP
+Two search parameters of socketley's own:
+.B x\-socketley\-disjunctiveFacets
+(a list of facets each counted as if its own filter were not there, as a
+refinement list wants) and
+.B x\-socketley\-hierarchicalFacets
+(fields whose values are paths such as
+.BR "Shoes > Running" ,
+each prefix counted, given back in
+.BR x\-socketley\-facetHierarchy ).
+.PP
 A document may name who finds it in
 .BR _acl ,
 a list of tokens:

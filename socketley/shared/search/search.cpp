@@ -3346,6 +3346,49 @@ std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const std::v
     return out;
 }
 
+std::vector<std::pair<std::string, uint64_t>> facet_hierarchy(const std::vector<std::shared_ptr<const view>>& parts,
+                                                              const std::string& facet, const bitmap& docs,
+                                                              std::string_view separator)
+{
+    const uint32_t n = static_cast<uint32_t>(parts.size());
+    std::vector<std::vector<uint32_t>> mine(n);
+    docs.each([&](uint32_t g) {
+        mine[n == 1 ? 0 : g % n].push_back(n == 1 ? g : g / n);
+        return true;
+    });
+    // Each prefix's documents joined, so a document under two values of one branch counts once there.
+    std::map<std::string, std::vector<bitmap>> by_prefix;
+    for (uint32_t k = 0; k < n; ++k)
+    {
+        const bitmap cand = bitmap::from_sorted(mine[k]);
+        const auto vals = parts[k]->values_of(facet, false);
+        for (size_t i = 0; i < vals.strings.size(); ++i)
+        {
+            const bitmap hit = vals.string_docs[i] & cand;
+            if (hit.empty())
+                continue;
+            const std::string& v = vals.originals[i];
+            for (size_t at = v.find(separator);; at = v.find(separator, at + separator.size()))
+            {
+                auto& slot = by_prefix[at == std::string::npos ? v : v.substr(0, at)];
+                slot.resize(n);
+                slot[k] |= hit;
+                if (at == std::string::npos)
+                    break;
+            }
+        }
+    }
+    std::vector<std::pair<std::string, uint64_t>> out;
+    for (const auto& [prefix, sets] : by_prefix)
+    {
+        uint64_t c = 0;
+        for (const bitmap& b : sets)
+            c += b.size();
+        out.push_back({prefix, c});
+    }
+    return out;
+}
+
 std::string retrieved(const view& v, std::string_view doc, const std::vector<std::string>& fields)
 {
     jvalue d;

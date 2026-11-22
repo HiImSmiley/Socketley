@@ -1964,6 +1964,36 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         err = api_fail(se.code, se.message);
         return false;
     }
+    // Disjunctive facets: a facet's counts as if its own filter were not there, so the values beside the chosen one
+    // still show what choosing them would give (InstantSearch's refinement lists).
+    if (const jvalue* dj = value_at(q, "x-socketley-disjunctiveFacets"); dj && dj->k == jvalue::kind::array)
+        for (const auto& name : dj->items)
+        {
+            search_request other = req;
+            std::erase_if(other.filters, [&](const filter_node& f) {
+                std::vector<const filter_node*> leaves;
+                filter_fields(f, leaves);
+                for (const filter_node* l : leaves)
+                    if (l->field == name.s)
+                        return true;
+                return false;
+            });
+            other.facets = {name.s};
+            other.offset = other.limit = 0;
+            other.page.reset();
+            other.hits_per_page.reset();
+            search_result counted;
+            search_error ignore;
+            if (!run_search(ix->views(), other, counted, ignore, uid))
+                continue;
+            std::erase_if(res.distribution, [&](const auto& d) { return d.first == name.s; });
+            std::erase_if(res.stats, [&](const auto& d) { return d.first == name.s; });
+            for (auto& d : counted.distribution)
+                res.distribution.push_back(std::move(d));
+            for (auto& d : counted.stats)
+                res.stats.push_back(std::move(d));
+            res.has_facets = true;
+        }
     ++m_owner.m_stat_searches;
     if (res.hits.empty() && res.total == 0)
     {
@@ -2013,6 +2043,20 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         for (size_t i = 0; i < res.stats.size(); ++i)
             out += (i ? "," : "") + jstr(res.stats[i].first) + ":{\"min\":" + fmt_f64(res.stats[i].second.first) +
                    ",\"max\":" + fmt_f64(res.stats[i].second.second) + "}";
+        out += "}";
+    }
+    // Hierarchical facets, each path prefix of a field's values counted ("a", "a > b", ...).
+    if (const jvalue* hf = value_at(q, "x-socketley-hierarchicalFacets"); hf && hf->k == jvalue::kind::array)
+    {
+        out += ",\"x-socketley-facetHierarchy\":{";
+        for (size_t i = 0; i < hf->items.size(); ++i)
+        {
+            out += (i ? "," : "") + jstr(hf->items[i].s) + ":{";
+            const auto levels = facet_hierarchy(ix->views(), hf->items[i].s, res.candidates);
+            for (size_t k = 0; k < levels.size(); ++k)
+                out += (k ? "," : "") + jstr(levels[k].first) + ":" + std::to_string(levels[k].second);
+            out += "}";
+        }
         out += "}";
     }
     out += ",\"requestUid\":" + jstr(uuid_v7());
