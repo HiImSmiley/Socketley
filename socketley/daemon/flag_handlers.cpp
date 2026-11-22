@@ -3483,6 +3483,17 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         case fnv1a("--acls"):
             stg->set_acls(true);
             return 0;
+        case fnv1a("--search"):
+        {
+            const std::string_view on = i + 1 < pa.count ? std::string_view(pa.args[i + 1]) : std::string_view{};
+            if (on != "on" && on != "off")
+            {
+                flag_out() << "--search requires on or off\n";
+                return 1;
+            }
+            stg->set_search_index(pa.args[++i] == "on");
+            return 0;
+        }
         // The one pair every request is signed with.
         case fnv1a("--access-key"):
         case fnv1a("--secret-key"):

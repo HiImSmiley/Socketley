@@ -218,6 +218,7 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   gathered for up to a second, staged and written off the loop without a sync, and a stop
   waits only for the batch under way. `stats` gives
   `search_indexed`, `search_unready`, `search_answered` and `search_batches`.
+  `--search off` keeps them off.
 
 - **SMB over QUIC** (`--smb 445,quic`, or `--smb quic` with no TCP port): the
   network drives on the storage runtime's own QUIC endpoint, its `-p` over UDP with

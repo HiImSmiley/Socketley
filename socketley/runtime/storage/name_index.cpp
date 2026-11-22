@@ -150,10 +150,10 @@ bool name_holds(std::string_view name, std::string_view folded)
     return false;
 }
 
-name_index::name_index(object_store& store, file_io& io) : m_store(store), m_io(io)
+name_index::name_index(object_store& store, file_io& io, bool wanted) : m_store(store), m_io(io)
 {
     m_pool.name("skl-names");
-    m_on = settings::number<int>("SOCKETLEY_STORAGE_SEARCH_INDEX").value_or(1) != 0 && m_pool.enabled() &&
+    m_on = wanted && settings::number<int>("SOCKETLEY_STORAGE_SEARCH_INDEX").value_or(1) != 0 && m_pool.enabled() &&
            m_pool.attach(io);
 }
 

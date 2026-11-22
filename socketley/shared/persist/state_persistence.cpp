@@ -1181,6 +1181,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.storage_anonymous = stg->get_anonymous();
             cfg.idp = std::string(stg->get_idp());
             cfg.storage_acls = stg->get_acls();
+            cfg.storage_search_off = !stg->get_search_index();
             cfg.storage_max_bytes = stg->get_max_bytes();
             cfg.storage_access_key = std::string(stg->get_access_key());
             cfg.storage_secret_key = std::string(stg->get_secret_key());
@@ -1499,6 +1500,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("anonymous", true);
             if (cfg.storage_acls)
                 append_bool_field("acls", true);
+            if (cfg.storage_search_off)
+                append_str_field("search", "off");
             if (cfg.storage_max_bytes > 0)
                 append_int_field("max_bytes", cfg.storage_max_bytes);
             if (!cfg.storage_access_key.empty())
@@ -2103,6 +2106,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.storage_anonymous = json_get_bool(d, "anonymous");
             cfg.idp = json_get_string(d, "idp");
             cfg.storage_acls = json_get_bool(d, "acls");
+            cfg.storage_search_off = json_get_string(d, "search") == "off";
             cfg.storage_max_bytes = json_get_size(d, "max_bytes");
             cfg.storage_access_key = json_get_string(d, "access_key");
             cfg.storage_secret_key = json_get_string(d, "secret_key");

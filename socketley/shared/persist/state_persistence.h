@@ -178,6 +178,8 @@ struct runtime_config
     std::string storage_dir;
     bool storage_anonymous = false;
     bool storage_acls = false;
+    // --search off; on, the default, is not written.
+    bool storage_search_off = false;
     uint64_t storage_max_bytes = 0;
     std::string storage_access_key;
     std::string storage_secret_key;

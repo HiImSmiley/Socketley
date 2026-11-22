@@ -310,7 +310,7 @@ constexpr row rows[] = {
     {"--mail-domain", "E", "list", "Mail domains", "The domains whose mail it takes; the zones of --dns where none is given.", "Mail", {}, "example.com"},
     {"--dns", "E", "text", "DNS runtime", "The dns runtime whose zones are its domains, given their MX, SPF, DKIM and DMARC records.", "Mail", {}, "ns"},
     {"--hostname", "E", "text", "Host name", "The name it greets with and its MX records name; mail.<first domain> unless given.", "Mail", {}, "mail.example.com"},
-    {"--search", "E", "choice", "Search index", "Keep each user's messages in a search index of their own, which IMAP SEARCH and JMAP Email/query read instead of the messages; on unless given.", "Mail", "on,off"},
+    {"--search", "ET", "choice", "Search index", "Keep a search index searches read instead of the data: mail each user's messages, for IMAP SEARCH and JMAP; storage each library's names, for the web interface's search. On unless given.", "Mail", "on,off"},
     {"--no-reply", "E", "switch", "No-reply sender", "Send as no-reply@<domain> where no sender is said, and take no mail to that address.", "Mail"},
     {"--idp", "E", "text", "Identity provider", "The idp runtime whose users have mailboxes here and sign in; a session ends once its account no longer stands.", "Mail", {}, "auth"},
     {"--idp-audience", "E", "list", "Token clients", "The idp's clients whose access tokens it takes; a token of any other is refused.", "Mail", {}, "spa"},

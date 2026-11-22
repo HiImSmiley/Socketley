@@ -121,7 +121,7 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
               [this](scrubber::finding f) { scrub_found(std::move(f)); }),
       m_compact(loop, m_io, m_store, m_hash),
       m_tier(loop, m_io, m_store, m_hash),
-      m_names(m_store, m_io),
+      m_names(m_store, m_io, owner.get_search_index()),
       m_transport(owner.get_runtime_manager() ? &owner.get_runtime_manager()->requests() : nullptr,
                   std::string(owner.get_name())),
       m_node(m_store, m_transport), m_auth(auth)

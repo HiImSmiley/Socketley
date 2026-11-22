@@ -2103,6 +2103,8 @@ lua_config() {
     echo "│                        │ each mapped to a user               │"
     echo "│ --tls-offloaded <ips>  │ Proxies terminating TLS in front;   │"
     echo "│                        │ their connections count as TLS      │"
+    echo "│ --search on|off        │ Libraries' name index (on), which   │"
+    echo "│                        │ the web interface's search reads    │"
     echo "│ --acls                 │ Buckets without ownership controls  │"
     echo "│                        │ take ACLs (ObjectWriter)            │"
     echo "│ --nodes <file>         │ Nodes that each keep every bucket:  │"

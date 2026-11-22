@@ -607,6 +607,8 @@ void apply_storage_config(storage_instance& stg, const runtime_config& cfg, bool
         stg.set_idp(cfg.idp);
     if (asked("acls", cfg.storage_acls))
         stg.set_acls(cfg.storage_acls);
+    if (asked("search", cfg.storage_search_off))
+        stg.set_search_index(!cfg.storage_search_off);
     if (asked("max_bytes", cfg.storage_max_bytes > 0))
         stg.set_max_bytes(cfg.storage_max_bytes);
     if (asked("access_key", !cfg.storage_access_key.empty()))
