@@ -2882,6 +2882,137 @@ void storage_backing::when_uncongested(std::function<void()> fn)
     m_run.m_uncongested.push_back(std::move(fn));
 }
 
+// ─── Extended attributes and named streams (fs_xattr) ───────────────────────
+
+void storage_backing::xattrs(const fs::who& w, const fs::share& s, std::string key,
+                             std::function<void(fs::fs_err, std::vector<std::pair<std::string, std::string>>)> cb)
+{
+    auto c = judge(w, s);
+    m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, cb](st r, const object_meta& m)
+    {
+        if (r != st::ok)
+        {
+            cb(err_of(r), {});
+            return;
+        }
+        if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &m))
+        {
+            cb(fs::fs_err::access, {});
+            return;
+        }
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& [n, v] : m.extra)
+            if (n.starts_with("x-amz-meta-") && n.size() > 11)
+                out.emplace_back(n.substr(11), v);
+        cb(fs::fs_err::ok, std::move(out));
+    });
+}
+
+void storage_backing::set_xattr(const fs::who& w, const fs::share& s, std::string key, std::string name,
+                                std::string value, std::function<void(fs::fs_err)> cb)
+{
+    // A name as S3 metadata takes it: no NUL, no control character, no ':' or space (an HTTP header's name).
+    const bool named = !name.empty() && name.size() <= 255 &&
+                       std::all_of(name.begin(), name.end(), [](char ch)
+                       {
+                           const auto u = static_cast<unsigned char>(ch);
+                           return u > 0x20 && u != 0x7f && ch != ':';
+                       });
+    if (!named || value.find('\0') != std::string::npos)
+    {
+        cb(fs::fs_err::name_invalid);
+        return;
+    }
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    std::transform(name.begin(), name.end(), name.begin(), [](char ch) { return static_cast<char>(std::tolower(
+        static_cast<unsigned char>(ch))); });
+    header_change ch;
+    ch.what  = header_change::kind::meta;
+    ch.value = value.empty() ? name : name + '\0' + value;
+    ch.who   = m_run.origin_of(*c);
+    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [cb](st r, std::string)
+    {
+        cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+    });
+}
+
+void storage_backing::read_stream(const fs::who& w, const fs::share& s, std::string key, std::string name,
+                                  std::function<void(fs::fs_err, std::string)> cb)
+{
+    auto c = judge(w, s);
+    m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, name, cb](st r, const object_meta& m)
+    {
+        if (r != st::ok)
+        {
+            cb(err_of(r), {});
+            return;
+        }
+        if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &m))
+        {
+            cb(fs::fs_err::access, {});
+            return;
+        }
+        m_run.m_store.stream_read(s.bucket, file_id_of(m, s.bucket, key), name, [cb](st r2, std::string data)
+        {
+            cb(err_of(r2), std::move(data));
+        });
+    });
+}
+
+void storage_backing::write_stream(const fs::who& w, const fs::share& s, std::string key, std::string name,
+                                   std::string data, bool remove, std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    m_run.m_store.stat_object(s.bucket, key, [this, s, key, name, data = std::move(data), remove, cb](
+                                                  st r, const object_meta& m) mutable
+    {
+        if (r != st::ok)
+        {
+            cb(err_of(r));
+            return;
+        }
+        const uint64_t fid = file_id_of(m, s.bucket, key);
+        if (remove)
+            m_run.m_store.stream_remove(s.bucket, fid, name, [cb](st r2) { cb(err_of(r2)); });
+        else
+            m_run.m_store.stream_write(s.bucket, fid, name, std::move(data), [cb](st r2)
+            {
+                cb(r2 == st::too_large ? fs::fs_err::too_large : err_of(r2));
+            });
+    });
+}
+
+void storage_backing::stream_names(const fs::who& w, const fs::share& s, std::string key,
+                                   std::function<void(fs::fs_err, std::vector<std::string>)> cb)
+{
+    auto c = judge(w, s);
+    m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, cb](st r, const object_meta& m)
+    {
+        if (r != st::ok)
+        {
+            cb(err_of(r), {});
+            return;
+        }
+        if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &m))
+        {
+            cb(fs::fs_err::access, {});
+            return;
+        }
+        m_run.m_store.stream_names(s.bucket, file_id_of(m, s.bucket, key),
+                                   [cb](st r2, std::vector<std::string> names) { cb(err_of(r2), std::move(names)); });
+    });
+}
+
 void storage_backing::folder_change(const fs::who& w, const fs::share& s, std::string folder,
                                     std::function<void(uint64_t)> cb)
 {

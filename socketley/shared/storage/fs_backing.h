@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "fs_handles.h"
@@ -203,6 +204,40 @@ public:
     virtual void when_uncongested(std::function<void()> fn) { fn(); }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
+    // A file's extended attributes (fs_xattr): its user metadata, user.<name> = x-amz-meta-<name>, within the store's
+    // 8 KiB for all of them (fs_err::too_large past it). `value` empty in set_xattr removes the attribute.
+    virtual void xattrs(const who& w, const share& s, std::string key,
+                        std::function<void(fs_err, std::vector<std::pair<std::string, std::string>>)> cb)
+    {
+        (void)w, (void)s, (void)key;
+        cb(fs_err::not_supported, {});
+    }
+    virtual void set_xattr(const who& w, const share& s, std::string key, std::string name, std::string value,
+                           std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)name, (void)value;
+        cb(fs_err::not_supported);
+    }
+    // A file's named stream (an alternate data stream, a resource fork, a dead property too large for its header):
+    // read whole, written whole (`remove` drops it), listed by name; kept by the file's id, so it moves with a rename.
+    virtual void read_stream(const who& w, const share& s, std::string key, std::string name,
+                             std::function<void(fs_err, std::string)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)name;
+        cb(fs_err::not_supported, {});
+    }
+    virtual void write_stream(const who& w, const share& s, std::string key, std::string name, std::string data,
+                              bool remove, std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)name, (void)data, (void)remove;
+        cb(fs_err::not_supported);
+    }
+    virtual void stream_names(const who& w, const share& s, std::string key,
+                              std::function<void(fs_err, std::vector<std::string>)> cb)
+    {
+        (void)w, (void)s, (void)key;
+        cb(fs_err::not_supported, {});
+    }
     // A folder's change value (fs_notify): larger after every change of anything below it, whichever protocol or shard
     // made it, and never smaller after a restart; what NFS's change attribute and a WebDAV folder's ETag are made of.
     // `folder` "" for the share's root (its prefix), else a key ending in '/'. 0 where the backing keeps none.

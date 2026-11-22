@@ -30,6 +30,16 @@ public:
     void when_uncongested(std::function<void()> fn) override;
     void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
     void resolve(const fs::who& w, const fs::share& s, std::string key, std::function<void(std::string)> cb) override;
+    void xattrs(const fs::who& w, const fs::share& s, std::string key,
+                std::function<void(fs::fs_err, std::vector<std::pair<std::string, std::string>>)> cb) override;
+    void set_xattr(const fs::who& w, const fs::share& s, std::string key, std::string name, std::string value,
+                   std::function<void(fs::fs_err)> cb) override;
+    void read_stream(const fs::who& w, const fs::share& s, std::string key, std::string name,
+                     std::function<void(fs::fs_err, std::string)> cb) override;
+    void write_stream(const fs::who& w, const fs::share& s, std::string key, std::string name, std::string data,
+                      bool remove, std::function<void(fs::fs_err)> cb) override;
+    void stream_names(const fs::who& w, const fs::share& s, std::string key,
+                      std::function<void(fs::fs_err, std::vector<std::string>)> cb) override;
     void folder_change(const fs::who& w, const fs::share& s, std::string folder,
                        std::function<void(uint64_t)> cb) override;
     void key_of_id(const fs::who& w, const fs::share& s, uint64_t fid,

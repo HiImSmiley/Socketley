@@ -2402,6 +2402,23 @@ st apply_header_change(object_meta& m, const header_change& c, int64_t now_ms)
             set_object_acl(m, c.value);
             break;
         }
+        case header_change::kind::meta:
+        {
+            const size_t nul = c.value.find('\0');
+            const std::string name = "x-amz-meta-" + c.value.substr(0, nul);
+            if (nul == 0 || c.value.empty())
+                return st::io_error;
+            erase_if(m.extra, [&name](const auto& e) { return e.first == name; });
+            if (nul != std::string::npos)
+                m.extra.emplace_back(name, c.value.substr(nul + 1));
+            size_t total = 0;
+            for (const auto& [n, v] : m.extra)
+                if (n.starts_with("x-amz-meta-"))
+                    total += n.size() + v.size();
+            if (total > max_meta_bytes)
+                return st::metadata_too_large;
+            break;
+        }
         case header_change::kind::fs:
         {
             // Not in the index's meta: the header's slot alone holds it, which a reader of the file decodes.
@@ -2516,7 +2533,7 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
             tags_written(tc, s, false);
             return;
         }
-        if (tc->change.what != header_change::kind::fs &&
+        if (tc->change.what != header_change::kind::fs && tc->change.what != header_change::kind::meta &&
             tags_of(tc->meta) == tags_of(*found) && retention_of(tc->meta) == retention_of(*found) &&
             legal_hold_of(tc->meta) == legal_hold_of(*found) &&
             replication_status_of(tc->meta) == replication_status_of(*found) &&
@@ -2579,9 +2596,11 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
                             tags_in_place(tc, std::move(slot), at);
                         return;
                     }
-                    // An ACL has no slot of its own, so its change writes the header again.
-                    std::string slot = tc->change.what == header_change::kind::acl ? std::string()
-                                                                                  : encode_tag_slot(d, tc->meta, at);
+                    // An ACL and user metadata have no slot of their own, so their change writes the header again.
+                    std::string slot = tc->change.what == header_change::kind::acl ||
+                                               tc->change.what == header_change::kind::meta
+                                           ? std::string()
+                                           : encode_tag_slot(d, tc->meta, at);
                     if (slot.empty())
                     {
                         tc->carry = slot_fields_to_carry(d);

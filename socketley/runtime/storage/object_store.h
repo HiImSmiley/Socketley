@@ -413,12 +413,13 @@ struct change_origin
 // A change of what a version keeps in its header's slots, made in place by the owner of its key.
 struct header_change
 {
-    enum class kind : uint8_t { tags, retention, legal_hold, replication, acl, fs };
+    enum class kind : uint8_t { tags, retention, legal_hold, replication, acl, fs, meta };
     kind        what{kind::tags};
     // The tags in the encoding of tags_of(), the retention in retention_extra's (empty to remove it), ON or OFF, the
     // replication status a version's replication came to, the ACL in encode_acl()'s (empty for the default), or the
     // file layer's fields in encode_fs_part()'s, which replace the header's whole fs part (8.2.1: file id, attributes,
-    // times, mode/uid/gid, link target, small streams).
+    // times, mode/uid/gid, link target, small streams), or a user metadata entry (x-amz-meta-<name>, a file's
+    // extended attribute user.<name>): "<name>\0<value>" to set it, "<name>" alone to remove it.
     std::string value;
     // The caller may shorten, remove or change a GOVERNANCE retention.
     bool        bypass{false};
