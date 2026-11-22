@@ -907,6 +907,9 @@ void stream_run::recover_producer(partition& p, const seglog::batch_view& b)
     if (b.producer_id < 0 || b.control())
         return;
     producer_entry& e = p.producers[b.producer_id];
+    // A batch the snapshot already holds, read again from the active segment after it.
+    if (b.producer_epoch == e.epoch && !e.recent.empty() && b.base_offset <= e.recent.back().base)
+        return;
     if (b.producer_epoch != e.epoch)
     {
         e.epoch = b.producer_epoch;
@@ -918,6 +921,61 @@ void stream_run::recover_producer(partition& p, const seglog::batch_view& b)
         e.recent.pop_front();
     e.last_ts = b.max_ts;
 }
+
+namespace
+{
+// A partition's producers as of an offset: for each, its id, epoch, last timestamp and its last batches.
+std::string producers_blob(const std::unordered_map<int64_t, producer_entry>& producers)
+{
+    socketley::bytes::writer w;
+    w.u32(1);   // the form's version
+    w.u32(static_cast<uint32_t>(producers.size()));
+    for (const auto& [pid, e] : producers)
+    {
+        w.u64(static_cast<uint64_t>(pid));
+        w.u32(static_cast<uint32_t>(static_cast<int32_t>(e.epoch)));
+        w.u64(static_cast<uint64_t>(e.last_ts));
+        w.u32(static_cast<uint32_t>(e.recent.size()));
+        for (const auto& b : e.recent)
+        {
+            w.u32(static_cast<uint32_t>(b.first_seq));
+            w.u32(static_cast<uint32_t>(b.last_seq));
+            w.u64(static_cast<uint64_t>(b.base));
+            w.u64(static_cast<uint64_t>(b.last));
+        }
+    }
+    return w.take();
+}
+
+bool producers_from(std::string_view blob, std::unordered_map<int64_t, producer_entry>& out)
+{
+    socketley::bytes::reader r(blob);
+    uint32_t version = 0, n = 0;
+    if (!r.u32(version) || version != 1 || !r.u32(n))
+        return false;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t pid = 0, ts = 0;
+        uint32_t epoch = 0, k = 0;
+        if (!r.u64(pid) || !r.u32(epoch) || !r.u64(ts) || !r.u32(k) || k > 5)
+            return false;
+        producer_entry e;
+        e.epoch = static_cast<int16_t>(static_cast<int32_t>(epoch));
+        e.last_ts = static_cast<int64_t>(ts);
+        for (uint32_t j = 0; j < k; ++j)
+        {
+            uint32_t first = 0, last = 0;
+            uint64_t base = 0, lo = 0;
+            if (!r.u32(first) || !r.u32(last) || !r.u64(base) || !r.u64(lo))
+                return false;
+            e.recent.push_back({static_cast<int32_t>(first), static_cast<int32_t>(last), static_cast<int64_t>(base),
+                                static_cast<int64_t>(lo)});
+        }
+        out[static_cast<int64_t>(pid)] = std::move(e);
+    }
+    return true;
+}
+}   // namespace
 
 bool stream_run::open_partitions(std::string& why)
 {
@@ -934,10 +992,22 @@ bool stream_run::open_partitions(std::string& why)
             p->index = static_cast<int32_t>(i);
             seglog::log::recovered rec;
             partition* raw = p.get();
-            p->log = seglog::log::open(m_ring, partition_dir(name, p->index), log_options(t, m_defaults), rec, why,
+            // The producers as the newest snapshot has them, then the active segment's batches on top.
+            const std::string dir = partition_dir(name, p->index);
+            int64_t snap_at = 0;
+            std::string blob;
+            if (seglog::latest_snapshot(dir, INT64_MAX, snap_at, blob) && !producers_from(blob, p->producers))
+                p->producers.clear();
+            p->log = seglog::log::open(m_ring, dir, log_options(t, m_defaults), rec, why,
                                        [this, raw](const seglog::batch_view& b) { recover_producer(*raw, b); });
             if (!p->log)
                 return false;
+            // At each roll the producers as of the log's end (Kafka's <offset>.snapshot), the newest two kept.
+            p->log->on_sealed([raw, dir](int64_t, int64_t end, const std::string&) {
+                if (!raw->producers.empty())
+                    seglog::write_snapshot(dir, end, producers_blob(raw->producers));
+                seglog::prune_snapshots(dir, INT64_MAX, 2);
+            });
             if (rec.torn_bytes)
             {
                 m_c.torn_bytes += rec.torn_bytes;
