@@ -32,14 +32,20 @@ ok()  { TOTAL=$((TOTAL+1)); PASS=$((PASS+1)); echo "  PASS: $1"; }
 bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 skip() { echo "  SKIP: $1"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }
 
-RUNTIMES="rootns labns exns unsns rs"
+# The zones' servers run under a daemon of their own: a resolver asks the zones its own daemon's dns runtimes serve of
+# them directly, as their authority (dns_resolve.cpp), which would take the forgers out of its path -- in the daemon's
+# feed from its next tick, so whether it did hung on whether that tick came before the resolver started.
+ZONES="rootns labns exns unsns"
+ZS="$T/zones.sock"
+Z() { SOCKETLEY_SOCKET="$ZS" "$BIN" "$@"; }
 FORGERS=""
 stop_forgers() { for p in $FORGERS; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done; FORGERS=""; }
 cleanup() {
     stop_forgers
-    for r in $RUNTIMES; do "$BIN" stop "$r" >/dev/null 2>&1 || true; done
+    "$BIN" stop rs >/dev/null 2>&1; "$BIN" remove rs >/dev/null 2>&1
+    for r in $ZONES; do Z stop "$r" >/dev/null 2>&1 || true; done
     sleep 0.2
-    for r in $RUNTIMES; do "$BIN" remove "$r" >/dev/null 2>&1 || true; done
+    for r in $ZONES; do Z remove "$r" >/dev/null 2>&1 || true; done
     daemon_stop
 }
 trap cleanup EXIT
@@ -52,11 +58,14 @@ export SOCKETLEY_DNS_ROOT_HINTS="127.0.0.30:$P"
 export SOCKETLEY_DNS_UPSTREAM_PORT="$P"
 export SOCKETLEY_DNS_TRUST_ANCHOR="$T/anchor"
 daemon_start "$BIN"
+SOCKETLEY_SOCKET="$ZS" "$BIN" daemon > "$T/zones-daemon.log" 2>&1 &
+for _ in $(seq 1 100); do grep -q "daemon started" "$T/zones-daemon.log" 2>/dev/null && break; sleep 0.1; done
+grep -q "daemon started" "$T/zones-daemon.log" || { echo "  FATAL: the zones' daemon did not start"; exit 2; }
 
 wait_port() { local a=$1 p=$2 i; for i in $(seq 1 100); do ss -lun 2>/dev/null | grep -q "$a:$p " && return 0; sleep 0.1; done; return 1; }
 ds_rr() {
     local line owner tag alg dt hex
-    line=$("$BIN" dnssec "$1" 2>/dev/null | awk '$3 == "DS" {print; exit}')
+    line=$(Z dnssec "$1" 2>/dev/null | awk '$3 == "DS" {print; exit}')
     read -r owner _ _ tag alg dt hex <<<"$line"
     [ -n "$hex" ] || return 1
     printf '%s IN DS \\# %d %04x%02x%02x%s\n' "$owner" $((4 + ${#hex} / 2)) "$tag" "$alg" "$dt" "$hex"
@@ -82,8 +91,8 @@ $TTL 600
 ns1        IN A   127.0.0.34
 www        IN A   192.0.2.3
 EOF
-"$BIN" create dns exns -p "$P" --bind 127.0.0.32 --zone "$T/example.zone" --dnssec --proxy none --rrl 0 -s >/dev/null 2>&1
-"$BIN" create dns unsns -p "$P" --bind 127.0.0.34 --zone "$T/unsigned.zone" --proxy none --rrl 0 -s >/dev/null 2>&1
+Z create dns exns -p "$P" --bind 127.0.0.32 --zone "$T/example.zone" --dnssec --proxy none --rrl 0 -s >/dev/null 2>&1
+Z create dns unsns -p "$P" --bind 127.0.0.34 --zone "$T/unsigned.zone" --proxy none --rrl 0 -s >/dev/null 2>&1
 wait_port 127.0.0.32 "$P" && wait_port 127.0.0.34 "$P" || { echo "  FATAL: the zones' servers did not bind"; exit 2; }
 ex_ds=$(ds_rr exns) || { echo "  FATAL: example.lab has no DS"; exit 2; }
 {
@@ -91,16 +100,16 @@ ex_ds=$(ds_rr exns) || { echo "  FATAL: example.lab has no DS"; exit 2; }
     printf 'example IN NS ns1.example\nns1.example IN A 127.0.0.36\n%s\n' "$ex_ds"
     printf 'unsigned IN NS ns1.unsigned\nns1.unsigned IN A 127.0.0.34\n'
 } > "$T/lab.zone"
-"$BIN" create dns labns -p "$P" --bind 127.0.0.31 --zone "$T/lab.zone" --dnssec --proxy none --rrl 0 -s >/dev/null 2>&1
+Z create dns labns -p "$P" --bind 127.0.0.31 --zone "$T/lab.zone" --dnssec --proxy none --rrl 0 -s >/dev/null 2>&1
 wait_port 127.0.0.31 "$P" || { echo "  FATAL: lab.'s server did not bind"; exit 2; }
 lab_ds=$(ds_rr labns) || { echo "  FATAL: lab. has no DS"; exit 2; }
 {
     printf '$ORIGIN .\n$TTL 86400\n@ IN SOA a.root.lab. hostmaster.lab. ( 1 1800 900 604800 86400 )\n  IN NS a.root.lab.\n'
     printf 'lab. IN NS ns.lab.\nns.lab. IN A 127.0.0.37\n%s\n' "$lab_ds"
 } > "$T/root.zone"
-"$BIN" create dns rootns -p "$P" --bind 127.0.0.30 --zone "$T/root.zone" --dnssec --proxy none --rrl 0 -s >/dev/null 2>&1
+Z create dns rootns -p "$P" --bind 127.0.0.30 --zone "$T/root.zone" --dnssec --proxy none --rrl 0 -s >/dev/null 2>&1
 wait_port 127.0.0.30 "$P" || { echo "  FATAL: the root's server did not bind"; exit 2; }
-"$BIN" dnssec rootns 2>/dev/null | awk '$3 == "DS"' > "$T/anchor"
+Z dnssec rootns 2>/dev/null | awk '$3 == "DS"' > "$T/anchor"
 [ -s "$T/anchor" ] || { echo "  FATAL: the root has no DS to anchor"; exit 2; }
 
 # forgers <rules for lab.'s server> -- <rules for example.lab's>: both relays, started afresh, with a fresh resolver.
