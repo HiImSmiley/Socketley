@@ -16,6 +16,7 @@
 
 #include "bitmap.h"
 #include "doc_store.h"
+#include "hnsw.h"
 #include "text.h"
 #include "../json/json_doc.h"
 
@@ -85,6 +86,8 @@ struct field_roles
     // words where one is named.
     bool decompound{false};
     std::string decompound_dict;
+    // The embedders whose vectors documents carry in `_vectors`, by name with their dimensions.
+    std::vector<std::pair<std::string, uint32_t>> embedders;
     // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
     bool positions{true};
     // A document whose stored form would pass this many bytes is indexed whole but stored as {"_cut":true}; 0 for no
@@ -96,6 +99,17 @@ struct field_roles
 struct segment
 {
     // Documents, ascending by ordinal; a local number is an index into these.
+    // Per embedder, its documents' vectors in a graph, ids the documents' ordinals; kept in `seg-N.v` beside it.
+    std::vector<std::pair<std::string, std::shared_ptr<const hnsw>>> vectors;
+    const hnsw* vectors_of(std::string_view embedder) const
+    {
+        for (const auto& [name, g] : vectors)
+            if (name == embedder)
+                return g.get();
+        return nullptr;
+    }
+    void write_vectors(std::string& out) const;
+    static bool read_vectors(std::string_view in, segment& out);
     std::vector<ordinal> ordinals;
     std::vector<std::string> keys;    // primary key text
     std::vector<std::string> docs;    // compact JSON, where the segment holds them in memory

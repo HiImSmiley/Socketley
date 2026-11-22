@@ -998,6 +998,7 @@ private:
     bool m_stop{false};
     bool m_cut{false};
     std::unique_ptr<stemmer> m_stems;
+    bitmap m_filtered;
     bitmap m_universe;
     // Distinct: the values kept so far.
     std::set<std::string> m_distinct_seen;
@@ -2996,6 +2997,8 @@ bool searcher::run(search_result& out, search_error& err)
             m_universe -= bitmap::from_sorted(drop);
         }
     }
+    // What the filters, rights and negatives leave, before the words narrow it: where the vectors look.
+    m_filtered = m_universe;
     if (!m_placeholder && !m_q.terms.empty())
     {
         build_nodes();
@@ -3102,6 +3105,75 @@ bool searcher::run(search_result& out, search_error& err)
     if (m_stop && m_r.score_threshold)
         out.total = m_out.size();
     facets(out);
+    // A vector given: the nearest documents among the candidates from each segment's graph, alone or mixed with the
+    // words' hits by the semantic ratio (a similarity in [-1, 1] counted as (s + 1) / 2).
+    if (!m_r.vector.empty() && !m_r.embedder.empty())
+    {
+        const size_t want = offset + limit;
+        // Every document the filters and rights leave, whatever its words.
+        const bitmap& pool = m_filtered;
+        std::vector<std::pair<double, ordinal>> sem;
+        for (size_t si = 0; si < m_v.segs.size(); ++si)
+            if (const hnsw* g = m_v.segs[si]->vectors_of(m_r.embedder))
+            {
+                const auto allow = [&](uint32_t o) { return pool.contains(o) && !m_v.deleted[si]->contains(o); };
+                const size_t ef = std::max<size_t>(want * 4, 64);
+                // A filter that leaves few is searched exactly, the graph's walk keeping too few of them.
+                const auto near = pool.size() < 2000 ? g->search_exact(m_r.vector, want, allow)
+                                                     : g->search(m_r.vector, want, ef, allow);
+                for (const auto& [o, s] : near)
+                    sem.push_back({(static_cast<double>(s) + 1.0) / 2.0, o});
+            }
+        std::sort(sem.begin(), sem.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        const double ratio = std::clamp(m_r.semantic_ratio, 0.0, 1.0);
+        const bool words = !m_placeholder && ratio < 1.0;
+        struct mixed
+        {
+            double score;
+            ordinal o;
+            size_t at;   // into m_out, or SIZE_MAX for a document only the vectors found
+            bool semantic;
+        };
+        std::vector<mixed> all;
+        std::unordered_map<ordinal, size_t> where;
+        if (words)
+            for (size_t i = 0; i < m_out.size() && i < want; ++i)
+            {
+                where[m_out[i].first] = all.size();
+                all.push_back({global_score(m_out[i].second) * (1.0 - ratio), m_out[i].first, i, false});
+            }
+        for (const auto& [score, o] : sem)
+        {
+            const double weighted = words ? score * ratio : score;
+            if (const auto it = where.find(o); it != where.end())
+            {
+                if (weighted > all[it->second].score)
+                {
+                    all[it->second].score = weighted;
+                    all[it->second].semantic = true;
+                }
+                continue;
+            }
+            where[o] = all.size();
+            all.push_back({weighted, o, SIZE_MAX, true});
+        }
+        std::stable_sort(all.begin(), all.end(), [](const mixed& a, const mixed& b) { return a.score > b.score; });
+        size_t semantic = 0;
+        for (size_t i = offset; i < all.size() && i < offset + limit; ++i)
+        {
+            hit h;
+            h.o = all[i].o;
+            h.score = all[i].score;
+            static const std::vector<score_part> none;
+            h.json = render(h.o, all[i].at == SIZE_MAX ? none : m_out[all[i].at].second);
+            semantic += all[i].semantic;
+            out.hits.push_back(std::move(h));
+        }
+        out.semantic_hits = semantic;
+        if (!words)
+            out.total = sem.size();
+        return true;
+    }
     for (size_t i = offset; i < m_out.size() && i < offset + limit; ++i)
     {
         hit h;

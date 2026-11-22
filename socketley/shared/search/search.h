@@ -54,6 +54,11 @@ struct search_request
     // total then a lower bound.
     std::function<bool(ordinal)> recheck;
     size_t recheck_limit{10000};
+    // Semantic search: the query's vector in the embedder's space; with words too, the two lists mixed by
+    // `semantic_ratio` (1: the vectors alone, 0: the words alone), as Meilisearch's hybrid search does.
+    std::vector<float> vector;
+    std::string embedder;
+    double semantic_ratio{0.5};
 };
 
 struct hit
@@ -87,6 +92,8 @@ struct search_result
     bool cut{false};
     // The total counts only the candidates checked, which were not all of them.
     bool lower_bound{false};
+    // Of the hits, those the vectors found (a hybrid or semantic search).
+    std::optional<size_t> semantic_hits;
     bitmap candidates;
 };
 

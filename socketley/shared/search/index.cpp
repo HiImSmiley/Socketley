@@ -578,6 +578,17 @@ std::string seg_name(uint64_t id)
     return "seg-" + std::to_string(id);
 }
 
+// A segment's vectors written beside it, where it has any; true where there are none.
+bool write_vectors_file(const std::string& dir, uint64_t id, const segment& seg, bool sync, std::string& why)
+{
+    if (seg.vectors.empty() || dir.empty())
+        return true;
+    std::string bytes;
+    seg.write_vectors(bytes);
+    return replace_file(dir + "/" + seg_name(id) + ".v", bytes, sync ? durability::data_and_dir : durability::none,
+                        &why);
+}
+
 std::string lower_ascii(std::string s)
 {
     for (char& c : s)
@@ -1135,6 +1146,8 @@ built_batch index::build(staged_batch& staged, bool ram) const
         }
         std::string bytes;
         seg->write(bytes);
+        if (b.ok && !write_vectors_file(m_opts.dir, b.seg_id, *seg, m_opts.sync, b.error))
+            b.ok = false;
         if (b.ok && (!seg->ordinals.empty() || !seg->tombstones.empty()) &&
             !write_file(seg_name(b.seg_id), bytes, b.error))
             b.ok = false;
@@ -1270,7 +1283,8 @@ std::optional<built_batch> index::plan_merge(bool write_manifest) const
     {
         std::string bytes;
         merged->write(bytes);
-        if (!write_file(seg_name(b.seg_id), bytes, b.error) ||
+        if (!write_vectors_file(m_opts.dir, b.seg_id, *merged, m_opts.sync, b.error) ||
+            !write_file(seg_name(b.seg_id), bytes, b.error) ||
             (write_manifest && !write_file("MANIFEST", b.manifest, b.error)))
             b.ok = false;
         else if (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error))
@@ -1347,7 +1361,8 @@ std::optional<built_batch> index::flush(uint64_t journal_from) const
     b.manifest = manifest_text(disk, *v.fields, v.settings_text, v.primary_key, journal_from);
     std::string bytes;
     merged->write(bytes);
-    if (!write_file(seg_name(b.seg_id), bytes, b.error) || !write_file("MANIFEST", b.manifest, b.error) ||
+    if (!write_vectors_file(m_opts.dir, b.seg_id, *merged, m_opts.sync, b.error) ||
+        !write_file(seg_name(b.seg_id), bytes, b.error) || !write_file("MANIFEST", b.manifest, b.error) ||
         (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error)))
         b.ok = false;
     b.seg = std::move(merged);
@@ -1388,6 +1403,7 @@ bool index::publish_merge(built_batch& built)
         {
             ::unlink((m_opts.dir + "/" + seg_name(built.seg_id)).c_str());
             ::unlink((m_opts.dir + "/" + seg_name(built.seg_id) + ".d").c_str());
+            ::unlink((m_opts.dir + "/" + seg_name(built.seg_id) + ".v").c_str());
         }
         return false;
     }
@@ -1434,7 +1450,7 @@ bool index::snapshot(const std::string& dir, std::string& why) const
         return false;
     }
     for (const uint64_t id : disk_ids(m_seg_ids))
-        for (const std::string& name : {seg_name(id), seg_name(id) + ".d"})
+        for (const std::string& name : {seg_name(id), seg_name(id) + ".d", seg_name(id) + ".v"})
         {
             const std::string from = m_opts.dir + "/" + name, to = dir + "/" + name;
             struct stat st{};
@@ -1469,6 +1485,7 @@ void index::collect()
     {
         ::unlink((m_opts.dir + "/" + seg_name(id)).c_str());
         ::unlink((m_opts.dir + "/" + seg_name(id) + ".d").c_str());
+        ::unlink((m_opts.dir + "/" + seg_name(id) + ".v").c_str());
     }
     m_retired.clear();
 }

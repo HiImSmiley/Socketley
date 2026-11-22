@@ -438,6 +438,9 @@ private:
 
     void member(const std::string& path, const jvalue& v, bool nested)
     {
+        // A document's vectors are no words nor facets: they go into the embedders' graphs.
+        if (!nested && path == "_vectors")
+            return;
         const uint16_t id = fid(path);
         switch (v.k)
         {
@@ -883,6 +886,38 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         seg->cut = std::move(b.cut);
         std::sort(seg->cut.begin(), seg->cut.end());
     }
+    // Each embedder's vectors from the documents' `_vectors`: an array of numbers, or {"embeddings": ...} holding one
+    // or several, as Meilisearch takes them.
+    if (roles)
+        for (const auto& [name, dims] : roles->embedders)
+        {
+            auto g = std::make_shared<hnsw>(dims, vec_metric::cosine);
+            std::vector<float> v;
+            for (const staged_doc& d : docs)
+            {
+                const jvalue* all = value_at(d.doc, "_vectors");
+                const jvalue* mine = all ? value_at(*all, name) : nullptr;
+                if (mine && mine->k == jvalue::kind::object)
+                    mine = value_at(*mine, "embeddings");
+                if (!mine || mine->k != jvalue::kind::array || mine->items.empty())
+                    continue;
+                const auto take = [&](const jvalue& arr) {
+                    v.clear();
+                    for (const jvalue& x : arr.items)
+                        if (x.k == jvalue::kind::number)
+                            v.push_back(std::strtof(x.s.c_str(), nullptr));
+                    if (v.size() == dims)
+                        g->add(d.o, v);
+                };
+                if (mine->items.front().k == jvalue::kind::array)
+                    for (const jvalue& one : mine->items)
+                        take(one);
+                else
+                    take(*mine);
+            }
+            if (g->size())
+                seg->vectors.push_back({name, std::move(g)});
+        }
     return seg;
 }
 
@@ -1137,6 +1172,27 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
                     seg->cut.push_back(o);
         std::sort(seg->cut.begin(), seg->cut.end());
     }
+    // Each embedder's graph built again from the parts' vectors that are kept.
+    std::vector<std::string> names;
+    for (const auto& part : parts)
+        for (const auto& [name, g] : part->vectors)
+            if (std::find(names.begin(), names.end(), name) == names.end())
+                names.push_back(name);
+    for (const std::string& name : names)
+    {
+        std::shared_ptr<hnsw> g;
+        for (size_t p = 0; p < parts.size(); ++p)
+            if (const hnsw* src = parts[p]->vectors_of(name))
+            {
+                if (!g)
+                    g = std::make_shared<hnsw>(src->dim(), src->metric());
+                for (size_t n = 0; n < src->size(); ++n)
+                    if (!deleted[p].contains(src->id_at(n)))
+                        g->add(src->id_at(n), src->vector_at(n));
+            }
+        if (g && g->size())
+            seg->vectors.push_back({name, std::move(g)});
+    }
     return seg;
 }
 
@@ -1264,6 +1320,45 @@ bool ascending(const std::vector<uint32_t>& v, bool strict)
 }
 
 }   // namespace
+
+void segment::write_vectors(std::string& out) const
+{
+    out.append("SKLVEC01", 8);
+    const size_t body = out.size();
+    put_v(out, vectors.size());
+    for (const auto& [name, g] : vectors)
+    {
+        put_s(out, name);
+        std::string bytes;
+        g->write(bytes);
+        put_s(out, bytes);
+    }
+    bytes::append32(out, crc::crc32c(std::string_view(out).substr(body)));
+}
+
+bool segment::read_vectors(std::string_view in, segment& out)
+{
+    if (in.size() < 12 || in.substr(0, 8) != "SKLVEC01")
+        return false;
+    const std::string_view body = in.substr(8, in.size() - 12);
+    uint32_t crc = 0;
+    for (int i = 0; i < 4; ++i)
+        crc |= static_cast<uint32_t>(static_cast<uint8_t>(in[in.size() - 4 + static_cast<size_t>(i)])) << (8 * i);
+    if (crc::crc32c(body) != crc)
+        return false;
+    reader r(body);
+    const size_t n = r.count();
+    for (size_t i = 0; i < n && r.ok; ++i)
+    {
+        std::string name = std::string(r.s());
+        const std::string_view bytes = r.s();
+        auto g = std::make_shared<hnsw>();
+        if (!r.ok || !g->read(bytes))
+            return false;
+        out.vectors.push_back({std::move(name), std::move(g)});
+    }
+    return r.ok && r.at == body.size();
+}
 
 void segment::write(std::string& out) const
 {
