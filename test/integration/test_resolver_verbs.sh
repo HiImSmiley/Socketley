@@ -112,7 +112,8 @@ has "another kept" "$("$BIN" rs lookup sip.example.lab)" "from the cache"
 "$BIN" rs flush
 out=$("$BIN" rs lookup sip.example.lab --trace)
 has "flush: every name gone" "$out" "resolved"
-has "--trace: the root asked" "$out" "asked 127.0.0.40 for"
+# example.lab is a zone of a runtime of this machine (labex), which a resolver asks directly, not from the root down.
+has "--trace: the zone's own server asked" "$out" "asked 127.0.0.42 for sip.example.lab. A"
 has "and the zone's server" "$out" "asked 127.0.0.42 for sip.example.lab. A"
 
 # ── top, log ────────────────────────────────────────────────────────────────
