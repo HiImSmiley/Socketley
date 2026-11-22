@@ -55,6 +55,8 @@ struct standing
     bool reset{false};
     // The sessions signed out one at a time, by the sid each names, while they would still verify.
     std::vector<std::string> ended;
+    // The account's groups as they are now, which a stream's --acl names as Group:<name>.
+    std::vector<std::string> groups;
 
     // Whether a sign-in given at `issued` milliseconds still holds.
     bool admits(int64_t issued) const { return !disabled && !reset && issued >= revoked_before; }
@@ -79,7 +81,8 @@ inline bool shapes_standing(std::string_view field)
 inline constexpr std::string_view standing_format = "socketley-idp-standing 1\n";
 
 // One account's line, `<id> <revoked_before> <flags>` and then each ended sid, the flags `a` admin, `d` disabled and
-// `r` reset, or `-`.
+// `r` reset, or `-`; its groups, when it has any, as one more word `groups=<a>,<b>` (a reader before them took it for
+// a sid no session names).
 void append_standing(std::string& out, std::string_view id, const standing& s);
 // The file whole, or false and `out` untouched when it is not one, so a reader keeps what it had.
 bool parse_standing(std::string_view text, standing_table& out);
@@ -115,6 +118,8 @@ public:
         bool service{false};
         // When the token expires, in seconds.
         int64_t expires{0};
+        // The account's groups as they are now.
+        std::vector<std::string> groups;
     };
 
     // The signed-in account a request's Cookie fields name, false when none does.

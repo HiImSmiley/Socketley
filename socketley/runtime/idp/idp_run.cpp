@@ -4760,6 +4760,15 @@ idp_run::standing_update idp_run::standing_changed()
         s.admin = a.in_group("admins");
         s.disabled = a.disabled();
         s.reset = a.field("reset") == "1";
+        // Its groups, a word each, for the runtimes that grant by them (a stream's Group:<name>).
+        for (std::string_view g = a.field("groups"); !g.empty();)
+        {
+            const size_t comma = g.find(',');
+            const std::string_view one = g.substr(0, comma);
+            if (!one.empty() && one.find_first_of(" \t\r\n,") == std::string_view::npos)
+                s.groups.emplace_back(one);
+            g = comma == std::string_view::npos ? std::string_view{} : g.substr(comma + 1);
+        }
         for (const auto& [k, v] : a.fields)
             if (k.starts_with(signed_out_prefix) && k.size() > signed_out_prefix.size())
                 s.ended.push_back(k.substr(signed_out_prefix.size()));

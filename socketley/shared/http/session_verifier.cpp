@@ -55,6 +55,12 @@ void append_standing(std::string& out, std::string_view id, const standing& s)
         out += '-';
     for (const std::string& sid : s.ended)
         out.append(" ").append(sid);
+    if (!s.groups.empty())
+    {
+        out.append(" groups=");
+        for (size_t i = 0; i < s.groups.size(); ++i)
+            out.append(i ? "," : "").append(s.groups[i]);
+    }
     out += '\n';
 }
 
@@ -88,7 +94,18 @@ bool parse_standing(std::string_view text, standing_table& out)
                 const std::string_view sid = rest.substr(0, sp);
                 if (sid.empty())
                     return false;
-                s.ended.emplace_back(sid);
+                if (sid.starts_with("groups="))
+                {
+                    for (std::string_view g = sid.substr(7); !g.empty();)
+                    {
+                        const size_t comma = g.find(',');
+                        if (comma != 0)
+                            s.groups.emplace_back(g.substr(0, comma));
+                        g = comma == std::string_view::npos ? std::string_view{} : g.substr(comma + 1);
+                    }
+                }
+                else
+                    s.ended.emplace_back(sid);
                 if (sp == std::string_view::npos)
                     break;
                 rest.remove_prefix(sp + 1);
@@ -246,6 +263,7 @@ bool session_verifier::verified(std::string_view token, bool bearer, int64_t now
         std::from_chars(e.data(), e.data() + e.size(), exp);
         out = who{c["sub"], c["preferred_username"], c["email_verified"] == "true" ? c["email"] : std::string(), s->admin,
                   issued_ms(c), c["sid"], false, exp};
+        out.groups = s->groups;
         return true;
     }
     return false;

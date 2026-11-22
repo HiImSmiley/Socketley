@@ -173,6 +173,36 @@ bool acl_table::allows(std::string_view principal, acl_op op, acl_resource kind,
     return allowed;
 }
 
+bool acl_table::allows(std::string_view principal, const std::vector<std::string>& groups, acl_op op,
+                       acl_resource kind, std::string_view name, const sockaddr* peer) const
+{
+    if (groups.empty())
+        return allows(principal, op, kind, name, peer);
+    bool allowed = false;
+    const auto is_one = [&](const std::string& p) {
+        if (principal_matches(p, principal))
+            return true;
+        for (const auto& g : groups)
+            if (principal_matches(p, "Group:" + g))
+                return true;
+        return false;
+    };
+    for (const auto& r : m_rules)
+    {
+        if (r.resource != kind || !is_one(r.principal))
+            continue;
+        if (!(r.name == "*" || (r.prefixed ? name.starts_with(r.name) : name == r.name)))
+            continue;
+        if (!r.any_host && (!peer || !r.host.contains(peer)))
+            continue;
+        if (!r.allow && (r.op == op || r.op == acl_op::all))
+            return false;
+        if (r.allow && implies(r.op, op))
+            allowed = true;
+    }
+    return allowed;
+}
+
 int8_t acl_table::kafka_op(acl_op op)
 {
     switch (op)

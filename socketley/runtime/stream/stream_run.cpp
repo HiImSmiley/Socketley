@@ -2025,11 +2025,11 @@ void stream_run::load_acl(bool first)
 
 bool stream_run::may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const
 {
-    return may_as(c.principal, c.peer, op, kind, name);
+    return may_as(c.principal, c.peer, op, kind, name, c.groups.empty() ? nullptr : &c.groups);
 }
 
 bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer, acl_op op, acl_resource kind,
-                        std::string_view name) const
+                        std::string_view name, const std::vector<std::string>* groups) const
 {
     if (m_owner.get_acl().empty())
         return true;
@@ -2040,6 +2040,10 @@ bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer
     key.push_back(static_cast<char>(op));
     key.push_back(static_cast<char>(kind));
     key.append(name).push_back('\0');
+    if (groups)
+        for (const auto& g : *groups)
+            key.append(g).push_back(',');
+    key.push_back('\0');
     if (peer.ss_family == AF_INET)
         key.append(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr), 4);
     else if (peer.ss_family == AF_INET6)
@@ -2049,7 +2053,8 @@ bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer
         m_acl_denied += it->second ? 0 : 1;
         return it->second;
     }
-    const bool ok = m_acl_all.allows(principal, op, kind, name, reinterpret_cast<const sockaddr*>(&peer));
+    const bool ok = groups ? m_acl_all.allows(principal, *groups, op, kind, name, reinterpret_cast<const sockaddr*>(&peer))
+                           : m_acl_all.allows(principal, op, kind, name, reinterpret_cast<const sockaddr*>(&peer));
     m_acl_denied += ok ? 0 : 1;
     // Bounded: a client naming endless topics fills it, and it starts over.
     if (m_acl_decisions.size() >= 65536)

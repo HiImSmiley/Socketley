@@ -178,6 +178,8 @@ struct kconn : socketley::http::server_conn
     bool muted{false};
     // Signed in by an idp token of an admin account, which without --acl may do the cluster's administration.
     bool idp_admin{false};
+    // The idp account's groups at its sign-in, each a principal Group:<name> an --acl may name.
+    std::vector<std::string> groups;
     // Signed in by an account whose --users or --keys line says admin, which without --acl administers the stream.
     bool admin{false};
     // Where the account it signed in with stands (1 --users, 2 --keys, 3 the SCRAM API), and a fingerprint of what its
@@ -708,7 +710,7 @@ private:
     // Whether the connection's principal may do `op` to the resource; everything when there is no --acl.
     bool may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const;
     bool may_as(std::string_view principal, const sockaddr_storage& peer, acl_op op, acl_resource kind,
-                std::string_view name) const;
+                std::string_view name, const std::vector<std::string>* groups = nullptr) const;
     // A word of the channel asked of shard `s`, `done` called with its answer on a later turn; this shard's own
     // asked under a local ticket, as the channel takes no word to the shard that sends it.
     void ask(uint32_t s, std::string payload, sub_done done);

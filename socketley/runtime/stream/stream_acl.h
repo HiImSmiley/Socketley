@@ -53,6 +53,10 @@ public:
     bool parse(std::string_view text, std::string& why);
     // Whether `principal` from `peer` may do `op` to the resource `name` of `kind`.
     bool allows(std::string_view principal, acl_op op, acl_resource kind, std::string_view name, const sockaddr* peer) const;
+    // The same for a principal that is also each of `groups` (Group:<name>): a deny of any of them wins, an allow of
+    // any of them allows.
+    bool allows(std::string_view principal, const std::vector<std::string>& groups, acl_op op, acl_resource kind,
+                std::string_view name, const sockaddr* peer) const;
     const std::vector<acl_rule>& rules() const { return m_rules; }
     bool empty() const { return m_rules.empty(); }
     void assign(std::vector<acl_rule> rules) { m_rules = std::move(rules); }

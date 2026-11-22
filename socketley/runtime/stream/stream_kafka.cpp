@@ -4148,6 +4148,7 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
         // A person's account is asked again every second; a service has none, and its token ends it.
         c->idp_sub = who.service ? std::string() : who.sub;
         c->idp_admin = !who.service && who.admin;
+        c->groups = who.service ? std::vector<std::string>{} : who.groups;
         c->idp_sid = who.sid;
         c->idp_signed_in_ms = who.issued_ms;
         answer(c, err::none, std::string(), std::string());
