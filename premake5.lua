@@ -733,6 +733,42 @@ project "test_shard_stats"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Test: request_call ───
+--
+-- Header-only: a request's replies from several shards, kept in order, failed under each rule, and read past once
+-- the requester is gone.
+
+project "test_request_call"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_request_call.cpp", "socketley/shared/ipc/request_call.h" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Test: the FastCGI client codec ───
 
 project "test_fastcgi"

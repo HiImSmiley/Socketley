@@ -24,6 +24,7 @@
 
 #include <deque>
 #include "../../shared/ipc/cache_shard_map.h"
+#include "../../shared/ipc/request_call.h"
 #include "cache_store.h"
 #include "cache_script.h"
 #include "../../shared/persist/mutation_journal.h"
@@ -713,60 +714,21 @@ private:
     // their exchange as `<len>\n<bytes>` because replies are not
     // self-delimiting -- with one command's answer assembled in the caller's
     // order rather than the order shards answered.
-    // The first element kept inline, because nearly every slot has one part and
-    // two vectors each were most of what a crossed pipeline allocated.
-    template <class T>
-    struct first_inline
+
+    // What a slot keeps to merge its parts by.
+    struct slot_tag
     {
-        T              first{};
-        std::vector<T> rest;
-        uint32_t       n{0};
-
-        size_t size() const { return n; }
-        bool empty() const { return n == 0; }
-        T&       operator[](size_t i)       { return i == 0 ? first : rest[i - 1]; }
-        const T& operator[](size_t i) const { return i == 0 ? first : rest[i - 1]; }
-        void assign(size_t count, const T& v)
-        {
-            n     = static_cast<uint32_t>(count);
-            first = v;
-            rest.assign(count > 1 ? count - 1 : 0, v);
-        }
-        void push_back(T v)
-        {
-            if (n == 0)
-                first = std::move(v);
-            else
-                rest.push_back(std::move(v));
-            ++n;
-        }
-
-        template <class Q, class E>
-        struct iter
-        {
-            Q*     q;
-            size_t i;
-            E& operator*() const { return (*q)[i]; }
-            iter& operator++() { ++i; return *this; }
-            bool operator!=(const iter& o) const { return i != o.i; }
-        };
-        iter<first_inline, T>             begin()       { return {this, 0}; }
-        iter<first_inline, T>             end()         { return {this, n}; }
-        iter<const first_inline, const T> begin() const { return {this, 0}; }
-        iter<const first_inline, const T> end()   const { return {this, n}; }
-    };
-
-    struct reply_slot
-    {
-        cache_merge               merge{cache_merge::single};
-        first_inline<std::string> parts;
-        first_inline<uint8_t>     part_filled;
-        uint32_t                  parts_left{0};
+        cache_merge merge{cache_merge::single};
         // Counted once in relayed_commands, however many of its parts crossed.
-        bool                      relayed{false};
+        bool        relayed{false};
     };
 
-    struct shard_batch
+    // A part whose shard failed answers with its error in its place, which the merge then reads like any other part.
+    using reply_call = socketley::ipc::request_call<slot_tag, socketley::ipc::partial_failure::in_place>;
+
+    // One per command since the batch opened, in the order the client gave them, and the crossings still owed an
+    // answer, one per shard rather than one per command or per part.
+    struct shard_batch : reply_call
     {
         // Which connection is waiting, as a descriptor checked against
         // m_conn_idx and the connection's own list, because the socket may
@@ -780,14 +742,6 @@ private:
 
         // What it charged the connection's crossing_bytes.
         size_t bytes{0};
-
-        // One per command since the batch opened, in the order the client gave
-        // them.
-        std::vector<reply_slot> slots;
-
-        // Crossings still owed an answer, one per shard rather than one per
-        // command or per part.
-        uint32_t outstanding{0};
 
         // The ticket this batch answers to instead of a socket, and what the
         // scratch connection produced ahead of the crossing.
@@ -824,12 +778,7 @@ private:
     void batch_fill_error(shard_batch& b, uint32_t slot, uint32_t part, std::string_view why);
 
     // One piece of the turn's crossing to a sibling: whose batch, which command, which part of its answer.
-    struct post_target
-    {
-        uint64_t batch{0};
-        uint32_t slot{0};
-        uint32_t part{0};
-    };
+    using post_target = socketley::ipc::call_target;
 
     // Every connection parsed in one turn shares one frame per sibling and protocol, posted once at the end of the turn
     // or sooner past these bounds, because the fixed cost of a crossing on both ends was paid per connection.
@@ -878,7 +827,10 @@ private:
     // Put a finished slot's pieces together under its merge rule, where false
     // means they did not have the shape the rule expects and is answered as an
     // error for that command.
-    bool slot_render(const reply_slot& sl, bool resp, std::string& out) const;
+    bool slot_render(const slot_tag& tag, const socketley::ipc::first_inline<std::string>& parts, bool resp,
+                     std::string& out) const;
+    // Every slot of a finished batch, a slot whose parts would not merge answered as an error.
+    void batch_render(const shard_batch& b, std::string& out) const;
 
     // True when no key names another shard, which is the case a hash tag is
     // written to produce.
@@ -974,12 +926,7 @@ private:
         std::string produced;
         produced.swap(conn->response_buf);
         conn->response_buf.swap(held);
-        reply_slot sl;
-        sl.merge = cache_merge::single;
-        sl.parts.push_back(std::move(produced));
-        sl.part_filled.push_back(1);
-        sl.parts_left = 0;
-        m_collect->slots.push_back(std::move(sl));
+        m_collect->answered(slot_tag{}, std::move(produced));
     }
 
     // Batches waiting on a sibling, by the id their connection holds.

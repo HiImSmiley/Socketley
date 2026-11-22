@@ -3582,14 +3582,7 @@ uint32_t cache_instance::slot_open(client_connection* conn, bool resp,
     if (!m_collect)
         open_collect(conn, resp);
 
-    const uint32_t idx = static_cast<uint32_t>(m_collect->slots.size());
-    reply_slot sl;
-    sl.merge = merge;
-    sl.parts.assign(parts, std::string{});
-    sl.part_filled.assign(parts, 0);
-    sl.parts_left = parts;
-    m_collect->slots.push_back(std::move(sl));
-    return idx;
+    return m_collect->open(slot_tag{merge, false}, parts);
 }
 
 void cache_instance::route_part(client_connection* conn, uint32_t owner,
@@ -3603,20 +3596,13 @@ void cache_instance::route_part(client_connection* conn, uint32_t owner,
         std::string produced;
         run_local_raw(conn, raw, resp, produced);
 
-        reply_slot& sl = m_collect->slots[slot];
-        sl.parts[part] = std::move(produced);
-        if (!sl.part_filled[part])
-        {
-            sl.part_filled[part] = 1;
-            if (sl.parts_left > 0)
-                --sl.parts_left;
-        }
+        m_collect->fill(slot, part, std::move(produced));
         return;
     }
 
-    if (reply_slot& sl = m_collect->slots[slot]; !sl.relayed && conn->fd >= 0 && !conn->cluster_port)
+    if (slot_tag& tag = m_collect->slots[slot].tag; !tag.relayed && conn->fd >= 0 && !conn->cluster_port)
     {
-        sl.relayed = true;
+        tag.relayed = true;
         ++m_stat_relayed_cmds;
     }
 
@@ -3637,14 +3623,14 @@ void cache_instance::route_part(client_connection* conn, uint32_t owner,
 // Put a finished slot's pieces together, where false is answered as an error
 // for that command because a merge that guesses produces a reply the client
 // cannot frame.
-bool cache_instance::slot_render(const reply_slot& sl, bool resp,
-                                 std::string& out) const
+bool cache_instance::slot_render(const slot_tag& tag, const socketley::ipc::first_inline<std::string>& parts,
+                                 bool resp, std::string& out) const
 {
-    switch (sl.merge)
+    switch (tag.merge)
     {
         case cache_merge::single:
-            if (!sl.parts.empty())
-                out.append(sl.parts[0]);
+            if (!parts.empty())
+                out.append(parts[0]);
             return true;
 
         case cache_merge::elements:
@@ -3654,10 +3640,10 @@ bool cache_instance::slot_render(const reply_slot& sl, bool resp,
             if (resp)
             {
                 out.push_back('*');
-                out.append(std::to_string(sl.parts.size()));
+                out.append(std::to_string(parts.size()));
                 out.append("\r\n", 2);
             }
-            for (const auto& p : sl.parts)
+            for (const auto& p : parts)
                 out.append(p);
             if (!resp)
                 out.append("end\n", 4);
@@ -3668,7 +3654,7 @@ bool cache_instance::slot_render(const reply_slot& sl, bool resp,
         {
             const std::string_view ok = resp ? std::string_view("+OK\r\n")
                                              : std::string_view("ok\n");
-            for (const auto& p : sl.parts)
+            for (const auto& p : parts)
                 if (p != ok)
                 {
                     // The first shard that refused, in its own words, because
@@ -3684,7 +3670,7 @@ bool cache_instance::slot_render(const reply_slot& sl, bool resp,
         case cache_merge::sum:
         {
             int64_t total = 0;
-            for (const auto& p : sl.parts)
+            for (const auto& p : parts)
             {
                 int64_t v = 0;
                 if (!parse_int_reply(p, resp, v))
@@ -3714,7 +3700,7 @@ bool cache_instance::slot_render(const reply_slot& sl, bool resp,
             {
                 int64_t     total = 0;
                 std::string body;
-                for (const auto& p : sl.parts)
+                for (const auto& p : parts)
                 {
                     int64_t          n = 0;
                     std::string_view elems;
@@ -3732,10 +3718,10 @@ bool cache_instance::slot_render(const reply_slot& sl, bool resp,
             // Text: each part is its shard's lines followed by `end`, and
             // there is one terminator for the runtime rather than one per
             // shard.
-            for (const auto& p : sl.parts)
+            for (const auto& p : parts)
                 if (!p.ends_with("end\n"))
                     return false;
-            for (const auto& p : sl.parts)
+            for (const auto& p : parts)
                 out.append(std::string_view(p).substr(0, p.size() - 4));
             out.append("end\n", 4);
             return true;
@@ -4916,20 +4902,16 @@ void cache_instance::route_flush(client_connection* conn)
         if (mk.bytes == SIZE_MAX)
             continue;
         const turn_crossing& tc = m_turn_cross[static_cast<size_t>(sh) * 2 + resp];
-        ++batch->outstanding;
+        batch->expect();
         bytes += tc.payload.size() - mk.bytes;
         m_turn_cross_any = true;
     }
 
-    if (batch->outstanding == 0 && conn->batches.empty())
+    if (batch->complete() && conn->batches.empty())
     {
         // Nothing crossed and nothing older is out, so the connection never
         // waits.
-        for (const reply_slot& sl : batch->slots)
-            if (!slot_render(sl, batch->resp, conn->response_buf))
-                append_error_reply(conn->response_buf, batch->resp,
-                                   "this cache's shards answered in a shape "
-                                   "this build cannot put back together");
+        batch_render(*batch, conn->response_buf);
         for (cross_mark& mk : m_route_mark)
             mk = cross_mark{};
         return;
@@ -4943,7 +4925,7 @@ void cache_instance::route_flush(client_connection* conn)
         batch->head.swap(conn->response_buf);
     }
 
-    batch->done  = batch->outstanding == 0;
+    batch->done  = batch->complete();
     batch->bytes = bytes;
     conn->batches.push_back(id);
     conn->crossing_bytes += bytes;
@@ -5020,16 +5002,16 @@ void cache_instance::post_turn_crossings()
 
 void cache_instance::batch_fill_error(shard_batch& b, uint32_t slot, uint32_t part, std::string_view why)
 {
-    if (slot >= b.slots.size())
-        return;
-    reply_slot& sl = b.slots[slot];
-    if (part >= sl.parts.size() || sl.part_filled[part])
-        return;
-    sl.parts[part].clear();
-    append_error_reply(sl.parts[part], b.resp, why);
-    sl.part_filled[part] = 1;
-    if (sl.parts_left > 0)
-        --sl.parts_left;
+    b.fail(slot, part, [&](std::string& in) { append_error_reply(in, b.resp, why); });
+}
+
+void cache_instance::batch_render(const shard_batch& b, std::string& out) const
+{
+    b.render(out, [&](const slot_tag& tag, const socketley::ipc::first_inline<std::string>& parts) {
+        if (!slot_render(tag, parts, b.resp, out))
+            append_error_reply(out, b.resp,
+                               "this cache's shards answered in a shape this build cannot put back together");
+    });
 }
 
 void cache_instance::batch_drop(client_connection* conn)
@@ -5058,11 +5040,7 @@ void cache_instance::batch_finish(uint64_t id)
 
         std::string out;
         out.swap(b.head);
-        for (const reply_slot& sl : b.slots)
-            if (!slot_render(sl, b.resp, out))
-                append_error_reply(out, b.resp,
-                                   "this cache's shards answered in a shape this "
-                                   "build cannot put back together");
+        batch_render(b, out);
 
         if (m_deferred_inflight == b.ticket)
             m_deferred_inflight = 0;
@@ -5097,11 +5075,7 @@ void cache_instance::batch_finish(uint64_t id)
         }
         if (!head->second.done)
             break;
-        for (const reply_slot& sl : head->second.slots)
-            if (!slot_render(sl, head->second.resp, conn->response_buf))
-                append_error_reply(conn->response_buf, head->second.resp,
-                                   "this cache's shards answered in a shape this "
-                                   "build cannot put back together");
+        batch_render(head->second, conn->response_buf);
         conn->crossing_bytes -= std::min(conn->crossing_bytes, head->second.bytes);
         m_batches.erase(head);
         conn->batches.erase(conn->batches.begin());
@@ -5171,77 +5145,26 @@ void cache_instance::settle_post(const posted_group& grp, request_status st, std
 {
     std::vector<uint64_t> touched;
     touched.swap(m_reply_touched);
-    touched.clear();
-
-    uint64_t     cur_id = 0;
-    shard_batch* cur    = nullptr;
-    auto batch_of = [&](uint64_t id) -> shard_batch* {
-        if (id != cur_id || touched.empty())
-        {
-            cur_id = id;
-            const auto bit = m_batches.find(id);
-            cur = bit == m_batches.end() ? nullptr : &bit->second;
-            // A batch that went while this crossed is skipped, its frames still read past.
-            if (cur)
-                touched.push_back(id);
-        }
-        return cur;
-    };
 
     // One frame per command sent in the order they were sent, with unfilled pieces answered rather than left, because
     // a piece nobody fills is a client that never hears back.
     const char* p   = reply.data();
     const char* end = reply.data() + reply.size();
-    size_t      i   = 0;
-    if (st == request_status::ok)
-    {
-        for (; i < grp.targets.size(); ++i)
-        {
-            std::string_view one;
-            if (!shard_frame_take(p, end, one))
-                break;
-
-            const post_target& t = grp.targets[i];
-            shard_batch* b = batch_of(t.batch);
-            if (!b || t.slot >= b->slots.size())
-                continue;
-            reply_slot& sl = b->slots[t.slot];
-            if (t.part >= sl.parts.size() || sl.part_filled[t.part])
-                continue;
-
-            sl.parts[t.part].assign(one);
-            sl.part_filled[t.part] = 1;
-            if (sl.parts_left > 0)
-                --sl.parts_left;
-        }
-        if (i < grp.targets.size())
-            why = "the shard that owns this key answered in a framing this build does not read";
-    }
-    for (; i < grp.targets.size(); ++i)
-    {
-        const post_target& t = grp.targets[i];
-        if (shard_batch* b = batch_of(t.batch))
-            batch_fill_error(*b, t.slot, t.part, why);
-    }
-
-    // After every fill, because finishing a batch runs its connection's next commands, and those may close another
-    // connection whose batch this frame also answered.
-    for (const uint64_t id : touched)
-    {
-        const auto bit = m_batches.find(id);
-        if (bit == m_batches.end())
-            continue;
-        shard_batch& b = bit->second;
-        if (b.outstanding > 0)
-            --b.outstanding;
-        if (b.outstanding == 0)
-        {
+    socketley::ipc::settle_crossing(
+        grp.targets, st == request_status::ok, [&](std::string_view& one) { return shard_frame_take(p, end, one); },
+        why, "the shard that owns this key answered in a framing this build does not read",
+        [&](uint64_t id) -> shard_batch* {
+            const auto bit = m_batches.find(id);
+            return bit == m_batches.end() ? nullptr : &bit->second;
+        },
+        [&](shard_batch& b, uint32_t slot, uint32_t part, std::string_view w) { batch_fill_error(b, slot, part, w); },
+        [&](uint64_t id) {
             if (later)
                 m_finish_due.push_back(id);
             else
                 batch_finish(id);
-        }
-    }
+        },
+        touched);
 
     if (m_reply_touched.empty())
         m_reply_touched.swap(touched);
@@ -5252,7 +5175,7 @@ void cache_instance::finish_due()
     std::vector<uint64_t> due;
     due.swap(m_finish_due);
     for (const uint64_t id : due)
-        if (const auto bit = m_batches.find(id); bit != m_batches.end() && bit->second.outstanding == 0)
+        if (const auto bit = m_batches.find(id); bit != m_batches.end() && bit->second.complete())
             batch_finish(id);
 }
 
