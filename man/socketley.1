@@ -22894,7 +22894,8 @@ included, and the keys made there are derived from the first admin key as
 Meilisearch derives them from its master key, so the SDKs' default search and
 admin keys and their tenant tokens work. A key of the file that is not admin
 searches and reads every index. Semantic and hybrid search, embedders and the
-Elasticsearch API come later; an embedder is refused with a message.
+Elasticsearch and Typesense APIs come later; an embedder is refused with a
+message.
 .TP
 .BI "\-\-keys " file
 The keys that may call it, absolute, one a line: name, secret of at least 16
@@ -22910,7 +22911,63 @@ Only for a port no other machine reaches; not with
 .TP
 .BI "\-\-origins " list
 The web origins a browser may call it from, comma\-separated, or * (any), which
-is what it answers unless given, as Meilisearch does.
+is what it answers unless given, as Meilisearch does. A request from an origin
+the list does not name is refused with 403, its preflight as well. Read again
+when an edit changes it.
+.TP
+.BI "\-\-apis " list
+The search APIs its port speaks, comma\-separated:
+.BR meilisearch ,
+.B elasticsearch
+and
+.BR typesense ;
+.B meilisearch
+unless given, and always named. Each request is judged by what it is: the
+.B X\-TYPESENSE\-API\-KEY
+header or the paths
+.BR /collections ,
+.B /multi_search
+and
+.B /aliases
+are Typesense's, the paths of the Meilisearch API are Meilisearch's, and
+.BR "GET /" ,
+a path starting with
+.B /_
+or
+.BR /<index>/_ ,
+and
+.B PUT
+or
+.B DELETE
+of
+.B /<index>
+are Elasticsearch's. A request of an API the list leaves out is 404; one of
+an API it names that this version does not answer yet is 501.
+.TP
+.BI "\-\-cache " size
+The documents read from the indexes' files kept in memory, the most recently
+used first; 64M unless given, 1M to 1T. Applied when an edit changes it.
+.TP
+.BI "\-\-max\-bytes " size
+The most the indexes may take on the disk together. A document or settings
+write made once they take that much fails with
+.BR no_space_left_on_device ,
+as Meilisearch fails one on a full disk; reads and deletions go on.
+.TP
+.BI "\-\-notify\-targets " file
+Where each task's end is told, in the format of storage's
+.B \-\-notify\-targets
+(a webhook, or another runtime's stream, channel or topic): an event
+.B task.succeeded
+or
+.B task.failed
+with the index, the task's uid and type and, when it failed, its error, and
+.B quota.reached
+when
+.B \-\-max\-bytes
+turned a write away. Events wait in an outbox under
+.B \-\-dir
+until delivered.
 .TP
 .BI "\-\-dir " directory
 Where the indexes, the task log and the keys made through the API are kept,

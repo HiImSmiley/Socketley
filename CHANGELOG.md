@@ -247,6 +247,12 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
 - **IMAP SEARCH=FUZZY** (RFC 6203): `FUZZY` before a text key finds its words with typos forgiven and accents and
   case folded, as a search runtime does, and `RETURN (RELEVANCY)` scores what it finds; a search without `FUZZY`
   looks for the string as written, as before.
+- **A search runtime's `--apis`, `--cache`, `--max-bytes` and `--notify-targets`**: each request is judged
+  Meilisearch, Elasticsearch or Typesense by its path and headers, an API `--apis` leaves out answering 404;
+  `--cache` bounds the documents kept in memory and is applied live; a write past `--max-bytes` fails with
+  `no_space_left_on_device`; `--notify-targets` is told `task.succeeded`, `task.failed` and `quota.reached`.
+  `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
+  15 minutes bar it for 15.
 - **`socketley search <runtime> <index> [query]`** (or `<runtime> search ...`): an index searched from the command
   line, `--filter`, `--limit` and `--json` as the API takes them; `search-drop` and `search-repair` drop an index or
   rewrite its segments into one, and wait until it is done.
