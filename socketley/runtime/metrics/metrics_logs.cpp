@@ -463,6 +463,58 @@ bool log_expr(lexer& lx, logql& q, std::string& why)
         return why = "parse error : queries require at least one regexp or equality matcher", false;
     for (;;)
     {
+        // A parser stage or a label filter after one: `| json`, `| logfmt`, `| name op value`.
+        if (lx.ws(), lx.at < lx.s.size() && lx.s[lx.at] == '|' && lx.at + 1 < lx.s.size() && lx.s[lx.at + 1] != '=' &&
+                         lx.s[lx.at + 1] != '~')
+        {
+            ++lx.at;
+            std::string name;
+            if (!lx.ident(name))
+                return why = "parse error : syntax error: expecting json, logfmt or a label filter after |", false;
+            if (name == "json" || name == "logfmt")
+            {
+                q.parse = name == "json" ? logql::parser::json : logql::parser::logfmt;
+                continue;
+            }
+            if (q.parse == logql::parser::none)
+                return why = "parse error : a label filter needs | json or | logfmt before it", false;
+            logql::label_filter lf;
+            lf.name = name;
+            for (const char* op : {"=~", "!~", "==", "!=", ">=", "<=", "=", ">", "<"})
+                if (lx.eat(op))
+                {
+                    lf.op = op;
+                    break;
+                }
+            if (lf.op.empty())
+                return why = "parse error : syntax error: expecting a comparison after " + name, false;
+            if (!lx.string(lf.value))
+            {
+                // A number, compared as one.
+                lx.ws();
+                const size_t b = lx.at;
+                while (lx.at < lx.s.size() && (std::isdigit(static_cast<unsigned char>(lx.s[lx.at])) || lx.s[lx.at] == '.' ||
+                                               lx.s[lx.at] == '-' || lx.s[lx.at] == 'e' || lx.s[lx.at] == 'E'))
+                    ++lx.at;
+                lf.value.assign(lx.s.substr(b, lx.at - b));
+                const auto r = std::from_chars(lf.value.data(), lf.value.data() + lf.value.size(), lf.number);
+                if (lf.value.empty() || r.ec != std::errc{})
+                    return why = "parse error : syntax error: a label filter takes a quoted string or a number", false;
+                lf.numeric = true;
+            }
+            else if (lf.op == ">" || lf.op == ">=" || lf.op == "<" || lf.op == "<=")
+                return why = "parse error : " + lf.op + " compares numbers", false;
+            if (lf.op == "=~" || lf.op == "!~")
+            {
+                lf.re = std::make_shared<regex>();
+                if (std::string w; !lf.re->compile(lf.value, w))
+                    return why = "parse error : invalid regex " + lf.value + ": " + w, false;
+            }
+            q.label_filters.push_back(std::move(lf));
+            if (q.label_filters.size() > logql_max_filters)
+                return why = "parse error : more than " + std::to_string(logql_max_filters) + " label filters", false;
+            continue;
+        }
         logql::filter f;
         if (lx.eat("|="))
             f.k = logql::filter::kind::contains;
@@ -686,7 +738,88 @@ void log_labels(const log_view& l, std::string_view instance, label_set& out)
         out.push_back({"name", std::string(l.runtime)});
 }
 
-bool logql_matches(const logql& q, const label_set& labels, std::string_view text)
+namespace
+{
+
+std::string label_name(std::string_view n)
+{
+    std::string out;
+    for (const char c : n)
+        out += std::isalnum(static_cast<unsigned char>(c)) || c == '_' ? c : '_';
+    if (out.empty() || std::isdigit(static_cast<unsigned char>(out[0])))
+        out.insert(out.begin(), '_');
+    return out;
+}
+
+void add_label(label_set& labels, size_t fixed, std::string name, std::string value)
+{
+    for (size_t i = 0; i < fixed; ++i)
+        if (labels[i].name == name)
+        {
+            name += "_extracted";
+            break;
+        }
+    labels.push_back({std::move(name), std::move(value)});
+}
+
+void json_labels_of(const json::jvalue& v, const std::string& at, label_set& labels, size_t fixed)
+{
+    for (const auto& [k, x] : v.members)
+    {
+        const std::string name = at.empty() ? label_name(k) : at + "_" + label_name(k);
+        switch (x.k)
+        {
+            case json::jvalue::kind::object: json_labels_of(x, name, labels, fixed); break;
+            case json::jvalue::kind::string:
+            case json::jvalue::kind::number: add_label(labels, fixed, name, x.s); break;
+            case json::jvalue::kind::boolean: add_label(labels, fixed, name, x.b ? "true" : "false"); break;
+            case json::jvalue::kind::null: add_label(labels, fixed, name, ""); break;
+            default: break;
+        }
+    }
+}
+
+void logfmt_labels_of(std::string_view t, label_set& labels, size_t fixed)
+{
+    size_t i = 0;
+    while (i < t.size())
+    {
+        while (i < t.size() && t[i] == ' ')
+            ++i;
+        const size_t k0 = i;
+        while (i < t.size() && t[i] != '=' && t[i] != ' ')
+            ++i;
+        std::string key(t.substr(k0, i - k0));
+        std::string value;
+        if (i < t.size() && t[i] == '=')
+        {
+            ++i;
+            if (i < t.size() && t[i] == '"')
+            {
+                for (++i; i < t.size() && t[i] != '"'; ++i)
+                {
+                    if (t[i] == '\\' && i + 1 < t.size())
+                        ++i;
+                    value += t[i];
+                }
+                ++i;
+            }
+            else
+            {
+                const size_t v0 = i;
+                while (i < t.size() && t[i] != ' ')
+                    ++i;
+                value.assign(t.substr(v0, i - v0));
+            }
+        }
+        if (!key.empty())
+            add_label(labels, fixed, label_name(key), std::move(value));
+    }
+}
+
+}   // namespace
+
+bool logql_matches(const logql& q, label_set& labels, std::string_view text)
 {
     if (q.over)
         return false;
@@ -719,6 +852,48 @@ bool logql_matches(const logql& q, const label_set& labels, std::string_view tex
         if (!ok)
             return false;
     }
+    if (q.parse == logql::parser::none)
+        return true;
+    // The line's fields as labels, a line that does not parse marked as Loki marks it.
+    const size_t fixed = labels.size();
+    if (q.parse == logql::parser::json)
+    {
+        json::jvalue v;
+        if (json::json_reader(text, json::json_policy{16, true, false, false}).document(v))
+            json_labels_of(v, "", labels, fixed);
+        else
+            labels.push_back({"__error__", "JSONParserErr"});
+    }
+    else
+        logfmt_labels_of(text, labels, fixed);
+    for (const auto& lf : q.label_filters)
+    {
+        const std::string_view v = label_value(labels, lf.name);
+        bool ok = false;
+        if (lf.numeric)
+        {
+            double d = 0;
+            const auto r = std::from_chars(v.data(), v.data() + v.size(), d);
+            const bool num = !v.empty() && r.ec == std::errc{};
+            ok = num && (lf.op == ">"    ? d > lf.number
+                         : lf.op == ">=" ? d >= lf.number
+                         : lf.op == "<"  ? d < lf.number
+                         : lf.op == "<=" ? d <= lf.number
+                         : lf.op == "!=" ? d != lf.number
+                                         : d == lf.number);
+        }
+        else if (lf.re)
+        {
+            q.work += (v.size() + 1) * lf.re->program_size();
+            ok = lf.re->matches(v) == (lf.op == "=~");
+        }
+        else
+            ok = (v == lf.value) == (lf.op == "=" || lf.op == "==");
+        if (!ok)
+            return false;
+    }
+    std::sort(labels.begin() + static_cast<ptrdiff_t>(fixed), labels.end(),
+              [](const label& a, const label& b) { return a.name < b.name; });
     return true;
 }
 

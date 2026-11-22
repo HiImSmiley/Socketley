@@ -106,6 +106,19 @@ struct logql
         std::shared_ptr<regex> re;
     };
     std::vector<filter> filters;
+    // `| json` or `| logfmt`: each field of a line a label of it (nested JSON joined by `_`; a name a stream label
+    // has already gets `_extracted`), and the label filters after it on them: = != =~ !~ on text, > >= < <= == !=
+    // on numbers.
+    enum class parser : uint8_t { none, json, logfmt };
+    parser parse{parser::none};
+    struct label_filter
+    {
+        std::string name, op, value;
+        bool numeric{false};
+        double number{0};
+        std::shared_ptr<regex> re;
+    };
+    std::vector<label_filter> label_filters;
 
     // count_over_time, rate, bytes_over_time or bytes_rate; empty for a log query.
     std::string fn;
@@ -132,7 +145,8 @@ bool parse_logql(std::string_view q, logql& out, bool& is_log, std::string& why)
 
 // The labels of a line, sorted.
 void log_labels(const log_view& l, std::string_view instance, label_set& out);
-bool logql_matches(const logql& q, const label_set& labels, std::string_view text);
+// Whether the line passes, `labels` gaining what a `| json` or `| logfmt` stage extracts from it.
+bool logql_matches(const logql& q, label_set& labels, std::string_view text);
 // The trigrams each of a query's line filters must find (`|=` and `|~`; none for `!=`, `!~` or a text under three
 // bytes), for log_store::scan.
 std::vector<std::vector<uint32_t>> logql_needles(const logql& q);
