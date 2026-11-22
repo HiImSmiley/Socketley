@@ -666,31 +666,41 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     // RFC 9539: an authoritative server known to answer on port 853 is asked there; one not tried yet is probed beside
     // this question, which still goes over port 53.
     j.sent_dot = false;
+    j.sent_quic = false;
     server dot;
     if (!j.recursive && m_o.opportunistic_dot && to.kind == upstream_kind::plain)
     {
-        const infra::dot_state st = m_infra.dot(to.addr, now_ms);
-        if (st == infra::dot_state::works || st == infra::dot_state::unknown)
+        const infra::dot_state sq = m_infra.dot(to.addr, true, now_ms);
+        const infra::dot_state st = m_infra.dot(to.addr, false, now_ms);
+        dot.addr = to.addr;
+        dot.len = to.len;
+        dot.unauthenticated = true;
+        if (dot.addr.ss_family == AF_INET)
+            reinterpret_cast<sockaddr_in&>(dot.addr).sin_port = htons(m_o.dot_port);
+        else
+            reinterpret_cast<sockaddr_in6&>(dot.addr).sin6_port = htons(m_o.dot_port);
+        // DoQ first where it answers: a stream a question, no head-of-line wait behind a slow one.
+        if (sq == infra::dot_state::works || st == infra::dot_state::works)
         {
-            dot.addr = to.addr;
-            dot.len = to.len;
-            dot.kind = upstream_kind::tls;
-            dot.unauthenticated = true;
-            if (dot.addr.ss_family == AF_INET)
-                reinterpret_cast<sockaddr_in&>(dot.addr).sin_port = htons(m_o.dot_port);
-            else
-                reinterpret_cast<sockaddr_in6&>(dot.addr).sin6_port = htons(m_o.dot_port);
-            if (st == infra::dot_state::works)
-            {
-                j.sent_dot = true;
-                ++m_c.dot_queries;
-            }
-            else if (m_io.probe_dot(dot, to.addr, msg, w.size()))
-            {
-                m_infra.dot_probing(to.addr, now_ms);
-                ++m_c.dot_probes;
-            }
+            j.sent_dot = true;
+            j.sent_quic = sq == infra::dot_state::works;
+            dot.kind = j.sent_quic ? upstream_kind::quic : upstream_kind::tls;
+            ++m_c.dot_queries;
+            if (j.sent_quic)
+                ++m_c.doq_queries;
         }
+        else
+            for (const bool quic : {true, false})
+                if ((quic ? sq : st) == infra::dot_state::unknown)
+                {
+                    server probe = dot;
+                    probe.kind = quic ? upstream_kind::quic : upstream_kind::tls;
+                    if (m_io.probe_dot(probe, to.addr, msg, w.size()))
+                    {
+                        m_infra.dot_probing(to.addr, quic, now_ms);
+                        ++m_c.dot_probes;
+                    }
+                }
     }
     const uint64_t ticket = m_next_ticket++;
     j.ticket = ticket;
@@ -716,7 +726,7 @@ bool resolver::send(job& j, size_t si, size_t ai, bool tcp, int64_t now_ms)
     if (!m_io.send(ticket, j.sent_dot ? dot : j.servers[si].addrs[ai], msg, w.size(), tcp))
     {
         if (j.sent_dot)
-            m_infra.dot_result(to.addr, false, now_ms);
+            m_infra.dot_result(to.addr, j.sent_quic, false, now_ms);
         release(ticket);
         j.ticket = 0;
         next(j, now_ms);
@@ -756,17 +766,17 @@ void resolver::failed(uint64_t ticket, int64_t now_ms)
     if (j->sent_dot)
     {
         ++m_c.dot_failed;
-        m_infra.dot_result(j->servers[j->srv].addrs[j->addr].addr, false, now_ms);
+        m_infra.dot_result(j->servers[j->srv].addrs[j->addr].addr, j->sent_quic, false, now_ms);
     }
     next(*j, now_ms);
     wake(now_ms);
 }
 
-void resolver::dot_probed(const sockaddr_storage& addr, bool ok, int64_t now_ms)
+void resolver::dot_probed(const sockaddr_storage& addr, bool quic, bool ok, int64_t now_ms)
 {
     if (ok)
         ++m_c.dot_probe_ok;
-    m_infra.dot_result(addr, ok, now_ms);
+    m_infra.dot_result(addr, quic, ok, now_ms);
 }
 
 void resolver::release(uint64_t ticket)
@@ -1292,7 +1302,7 @@ void resolver::tick(int64_t now_ms)
             if (j->sent_dot)
             {
                 ++m_c.dot_failed;
-                m_infra.dot_result(j->servers[j->srv].addrs[j->addr].addr, false, now_ms);
+                m_infra.dot_result(j->servers[j->srv].addrs[j->addr].addr, j->sent_quic, false, now_ms);
             }
         }
         attempt_failed(*j, now_ms);

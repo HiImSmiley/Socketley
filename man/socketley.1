@@ -16624,18 +16624,21 @@ form.
 .TP
 .B \-\-dot\-probe
 Opportunistic privacy to authoritative servers (RFC 9539): a server not tried
-yet is probed on port 853 with the same question over TLS beside its question
-over port 53, and once a session there answered, it is asked over TLS, a
-session kept per server, until it fails; a failure (or a probe without a
-session after ten seconds) has it asked over port 53 alone for a day. No
-certificate is checked, as the address asked carries no name to check it
+yet is probed on port 853 with the same question over TLS (DoT) and over QUIC
+(DoQ) beside its question over port 53, and once a session there answered, it
+is asked over DoQ, or DoT where only that answered, a session kept per server,
+until it fails; a failure (or a probe without a session after ten seconds) has
+that transport left alone for a day. No certificate is checked and no name
+sent, as the address asked carries no name to check it
 against: this keeps the questions from a passive observer and no more, and
 DNSSEC is what proves the answers. At most 64 probes are out at once. Counted
 as
 .BR dot_probes ,
 .BR dot_probe_ok ,
 .B dot_queries
-and
+(of them
+.B doq_queries
+over QUIC) and
 .BR dot_failed .
 .TP
 .BI \-\-trust\-anchor " file"
@@ -28760,7 +28763,7 @@ Inherited by worker processes, which have no command line of their own.
 .B SOCKETLEY_DNS_DOT_PORT
 A test aid: the port a resolver with
 .B \-\-dot\-probe
-asks authoritative servers on over TLS. Default: 853.
+asks authoritative servers on over TLS and QUIC. Default: 853.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
@@ -30114,7 +30117,8 @@ and of
 .BR \-\-dot\-probe :
 .BR socketley_dns_authority_dot_probes_total ,
 .BR socketley_dns_authority_dot_probe_ok_total ,
-.B socketley_dns_authority_dot_queries_total
+.BR socketley_dns_authority_dot_queries_total ,
+.B socketley_dns_authority_doq_queries_total
 and
 .B socketley_dns_authority_dot_failed_total
 .IP \(bu 2

@@ -115,40 +115,44 @@ void infra::set_lame(const sockaddr_storage& addr, std::string_view zone, int64_
     m_lame[std::move(k)] = now_ms + keep_ms;
 }
 
-infra::dot_state infra::dot(const sockaddr_storage& addr, int64_t now_ms) const
+infra::dot_state infra::dot(const sockaddr_storage& addr, bool quic, int64_t now_ms) const
 {
-    if (const auto it = m_dot_failed.find(key_of(addr)); it != m_dot_failed.end() && now_ms < it->second)
+    if (const auto it = m_dot_failed.find(key_of(addr) + (quic ? 'q' : 't'));
+        it != m_dot_failed.end() && now_ms < it->second)
         return dot_state::failed;
     const entry* e = find(addr, now_ms);
     if (!e)
         return dot_state::unknown;
-    if (e->dot_works)
+    if (quic ? e->doq_works : e->dot_works)
         return dot_state::works;
-    if (e->dot_probed_ms != 0 && now_ms - e->dot_probed_ms < dot_probe_ms)
+    const int64_t probed = quic ? e->doq_probed_ms : e->dot_probed_ms;
+    if (probed != 0 && now_ms - probed < dot_probe_ms)
         return dot_state::probing;
     return dot_state::unknown;
 }
 
-void infra::dot_probing(const sockaddr_storage& addr, int64_t now_ms)
-{
-    get(addr, now_ms).dot_probed_ms = now_ms;
-}
-
-void infra::dot_result(const sockaddr_storage& addr, bool ok, int64_t now_ms)
+void infra::dot_probing(const sockaddr_storage& addr, bool quic, int64_t now_ms)
 {
     entry& e = get(addr, now_ms);
-    e.dot_works = ok;
-    e.dot_probed_ms = 0;
+    (quic ? e.doq_probed_ms : e.dot_probed_ms) = now_ms;
+}
+
+void infra::dot_result(const sockaddr_storage& addr, bool quic, bool ok, int64_t now_ms)
+{
+    entry& e = get(addr, now_ms);
+    (quic ? e.doq_works : e.dot_works) = ok;
+    (quic ? e.doq_probed_ms : e.dot_probed_ms) = 0;
+    const std::string k = key_of(addr) + (quic ? 'q' : 't');
     if (ok)
     {
-        m_dot_failed.erase(key_of(addr));
+        m_dot_failed.erase(k);
         return;
     }
     if (m_dot_failed.size() >= max_entries)
         std::erase_if(m_dot_failed, [&](const auto& p) { return now_ms >= p.second; });
     if (m_dot_failed.size() >= max_entries)
         m_dot_failed.clear();
-    m_dot_failed[key_of(addr)] = now_ms + dot_damping_ms;
+    m_dot_failed[k] = now_ms + dot_damping_ms;
 }
 
 void infra::client_cookie(const sockaddr_storage& addr, uint8_t out[cookie_len]) const

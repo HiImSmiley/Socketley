@@ -225,7 +225,7 @@ inline constexpr setting table[] = {
     {"SOCKETLEY_DNS_HOLDDOWN_S", kind::number, audience::test, 1, 31536000, "2592000",
      "the RFC 5011 hold-down in seconds: how long a new root key is seen before a resolver trusts it"},
     {"SOCKETLEY_DNS_DOT_PORT", kind::number, audience::test, 1, 65535, "853",
-     "the port a resolver with --dot-probe asks authoritative servers on over TLS (RFC 9539)"},
+     "the port a resolver with --dot-probe asks authoritative servers on over TLS and QUIC (RFC 9539)"},
     {"SOCKETLEY_DNS_ROOT_XFR", kind::text, audience::test, 0, 0, "the root's transfer servers",
      "where a resolver with --local-root transfers the root zone from: addresses, with :port, comma-separated"},
     {"SOCKETLEY_DNS_UPSTREAM_CA", kind::text, audience::test, 0, 0, "the system's roots",

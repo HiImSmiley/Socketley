@@ -71,8 +71,9 @@ struct resolver_options
     std::vector<server> root;             // where iteration starts
     uint16_t port{53};                    // the port of every server a referral names
     bool minimise{true};
-    // RFC 9539: an authoritative server is probed on port 853 and, once a session there answered, asked over DoT
-    // (unauthenticated) until it fails, which damps it to port 53 for a day.
+    // RFC 9539: an authoritative server is probed on port 853 over TLS and QUIC and, once a session there answered,
+    // asked over DoQ (or DoT when only that answered), unauthenticated, until it fails, which damps that transport
+    // for a day.
     bool opportunistic_dot{false};
     uint16_t dot_port{853};
     bool randomise_case{true};
@@ -137,7 +138,7 @@ public:
     virtual bool send(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp) = 0;
     // `ticket` no longer wanted: whatever it holds is let go and nothing more is reported for it.
     virtual void cancel(uint64_t ticket) = 0;
-    // RFC 9539's probe: `query` also sent to `to` (port 853, tls, unauthenticated) beside its question over port 53,
+    // RFC 9539's probe: `query` also sent to `to` (port 853, tls or quic, unauthenticated) beside its question over port 53,
     // its answer not used; how the session went comes back by resolver::dot_probed() with `asked`, the port 53 address
     // the question went to. False when no probe went.
     virtual bool probe_dot(const server& to, const sockaddr_storage& asked, const uint8_t* query, size_t len)
@@ -180,8 +181,8 @@ public:
     // What came back for `ticket`, and that nothing will.
     void answer(uint64_t ticket, const uint8_t* msg, size_t len, int64_t now_ms);
     void failed(uint64_t ticket, int64_t now_ms);
-    // An RFC 9539 probe's outcome for the server whose port 53 address is `addr`.
-    void dot_probed(const sockaddr_storage& addr, bool ok, int64_t now_ms);
+    // An RFC 9539 probe's outcome for the server whose port 53 address is `addr`, over DoQ with `quic`, else DoT.
+    void dot_probed(const sockaddr_storage& addr, bool quic, bool ok, int64_t now_ms);
     // Deadlines that have passed acted on.
     void tick(int64_t now_ms);
     // When tick() next has something to do; 0 when nothing waits.
@@ -211,6 +212,8 @@ public:
         uint64_t zone_waits{0};
         // RFC 9539: probes of port 853, those that answered, questions asked over DoT, and those that failed.
         uint64_t dot_probes{0}, dot_probe_ok{0}, dot_queries{0}, dot_failed{0};
+        // Of dot_queries, those asked over DoQ.
+        uint64_t doq_queries{0};
     };
     const counters& counted() const { return m_c; }
     // The NSEC, NSEC3 and wildcard records kept to answer from (RFC 8198).

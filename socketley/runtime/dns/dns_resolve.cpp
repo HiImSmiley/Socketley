@@ -3140,7 +3140,7 @@ upstream_pool& resolve_role::pool()
             {
                 const sockaddr_storage asked = p->second.asked;
                 m_dot_probes.erase(p);
-                m_resolver->dot_probed(asked, !msg.empty(), now_ms());
+                m_resolver->dot_probed(asked, false, !msg.empty(), now_ms());
                 return;
             }
             if (const auto it = m_tls_sent_ns.find(t); it != m_tls_sent_ns.end())
@@ -3167,9 +3167,10 @@ bool resolve_role::probe_dot(const server& to, const sockaddr_storage& asked, co
     if (m_stopped || m_dot_probes.size() >= 64)
         return false;
     const uint64_t ticket = (uint64_t{1} << 63) | m_next_probe++;
-    if (!pool().send(ticket, to, query, len))
+    const bool quic = to.kind == upstream_kind::quic;
+    if (quic ? !doq().send(ticket, to.addr, to.len, to.name, query, len, true) : !pool().send(ticket, to, query, len))
         return false;
-    m_dot_probes.emplace(ticket, dot_probe{asked, now_ms()});
+    m_dot_probes.emplace(ticket, dot_probe{asked, now_ms(), quic});
     arm_timer();
     return true;
 }
@@ -3184,11 +3185,13 @@ void resolve_role::expire_probes()
             gone.push_back(t);
     for (const uint64_t t : gone)
     {
-        const sockaddr_storage asked = m_dot_probes[t].asked;
+        const dot_probe p = m_dot_probes[t];
         m_dot_probes.erase(t);
-        if (m_up)
+        if (p.quic && m_doq_up)
+            m_doq_up->cancel(t);
+        else if (!p.quic && m_up)
             m_up->cancel(t);
-        m_resolver->dot_probed(asked, false, now);
+        m_resolver->dot_probed(p.asked, p.quic, false, now);
     }
 }
 
@@ -3203,13 +3206,7 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
         const char* ca = settings::text("SOCKETLEY_DNS_UPSTREAM_CA");
         bool sent = false;
         if (to.kind == upstream_kind::quic)
-        {
-            if (!m_doq_up)
-                m_doq_up = std::make_unique<doq_client>(m_loop, m_handler,
-                                                        [this](uint64_t t, std::string_view m) { quic_answer(t, m); },
-                                                        ca ? ca : "");
-            sent = m_doq_up->send(ticket, to.addr, to.len, to.name, query, len);
-        }
+            sent = doq().send(ticket, to.addr, to.len, to.name, query, len, to.unauthenticated);
         else
         {
             if (!m_h3_up)
@@ -3312,10 +3309,30 @@ bool resolve_role::send(uint64_t ticket, const server& to, const uint8_t* query,
     return true;
 }
 
+doq_client& resolve_role::doq()
+{
+    if (!m_doq_up)
+    {
+        const char* ca = settings::text("SOCKETLEY_DNS_UPSTREAM_CA");
+        m_doq_up = std::make_unique<doq_client>(m_loop, m_handler,
+                                                [this](uint64_t t, std::string_view m) { quic_answer(t, m); },
+                                                ca ? ca : "");
+    }
+    return *m_doq_up;
+}
+
 void resolve_role::quic_answer(uint64_t ticket, std::string_view msg)
 {
     if (m_stopped)
         return;
+    // An RFC 9539 probe over DoQ: only that the session answered counts.
+    if (const auto p = m_dot_probes.find(ticket); p != m_dot_probes.end())
+    {
+        const sockaddr_storage asked = p->second.asked;
+        m_dot_probes.erase(p);
+        m_resolver->dot_probed(asked, true, !msg.empty(), now_ms());
+        return;
+    }
     if (const auto it = m_tls_sent_ns.find(ticket); it != m_tls_sent_ns.end())
     {
         if (!msg.empty())
@@ -3523,6 +3540,7 @@ std::string resolve_role::stats_lines() const
         << "dot_probe_ok:" << rc.dot_probe_ok << "\n"
         << "dot_queries:" << rc.dot_queries << "\n"
         << "dot_failed:" << rc.dot_failed << "\n"
+        << "doq_queries:" << rc.doq_queries << "\n"
         << "upstream_edns_fallback:" << rc.edns_fallback << "\n"
         << "upstream_no_0x20:" << rc.no_case << "\n"
         << "upstream_cookie_bad:" << rc.cookie_bad << "\n"

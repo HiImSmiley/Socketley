@@ -54,9 +54,10 @@ public:
         // The server cookie it last gave (8 to 32 bytes), sent back with every question after.
         std::string server_cookie;
         int64_t used{0};
-        // A server that answered over DoT and when the probe went (a probe that never answered lets another go).
-        bool dot_works{false};
-        int64_t dot_probed_ms{0};
+        // A server that answered over DoT and over DoQ, and when each probe went (one that never answered lets
+        // another go).
+        bool dot_works{false}, doq_works{false};
+        int64_t dot_probed_ms{0}, doq_probed_ms{0};
     };
 
     infra();
@@ -78,12 +79,12 @@ public:
     bool lame(const sockaddr_storage& addr, std::string_view zone, int64_t now_ms) const;
     void set_lame(const sockaddr_storage& addr, std::string_view zone, int64_t now_ms);
 
-    // RFC 9539: the DoT state of `addr` (the server's port 53 address); a failure is damped for dot_damping_ms, kept
-    // apart from the entries so the damping outlives an entry forgotten after keep_ms.
-    dot_state dot(const sockaddr_storage& addr, int64_t now_ms) const;
-    // A probe sent now; its outcome, or how a question over DoT went.
-    void dot_probing(const sockaddr_storage& addr, int64_t now_ms);
-    void dot_result(const sockaddr_storage& addr, bool ok, int64_t now_ms);
+    // RFC 9539: the state of `addr` (the server's port 53 address) over DoT, or over DoQ with `quic`; a failure is
+    // damped for dot_damping_ms, kept apart from the entries so the damping outlives an entry forgotten after keep_ms.
+    dot_state dot(const sockaddr_storage& addr, bool quic, int64_t now_ms) const;
+    // A probe sent now; its outcome, or how a question over that transport went.
+    void dot_probing(const sockaddr_storage& addr, bool quic, int64_t now_ms);
+    void dot_result(const sockaddr_storage& addr, bool quic, bool ok, int64_t now_ms);
 
     // This resolver's client cookie for `addr`: a keyed hash of the address under a secret of its own, so a server
     // can tell this client from another and an off-path forger cannot guess it.

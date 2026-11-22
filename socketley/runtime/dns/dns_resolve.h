@@ -576,7 +576,9 @@ private:
     {
         sockaddr_storage asked;
         int64_t sent_ms;
+        bool quic;
     };
+    doq_client& doq();
     std::unordered_map<uint64_t, dot_probe> m_dot_probes;
     void expire_probes();
     uint64_t m_next_probe{0};

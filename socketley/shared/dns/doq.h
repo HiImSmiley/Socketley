@@ -79,9 +79,10 @@ public:
     doq_client(const doq_client&) = delete;
     doq_client& operator=(const doq_client&) = delete;
 
-    // `query` to the server at `to`, its certificate checked against `name`; false when it could not be sent at all.
+    // `query` to the server at `to`, its certificate checked against `name` -- or, `unauthenticated`, no certificate
+    // checked at all (RFC 9539 to an authoritative server); false when it could not be sent at all.
     bool send(uint64_t ticket, const sockaddr_storage& to, socklen_t to_len, const std::string& name,
-              const uint8_t* query, size_t len);
+              const uint8_t* query, size_t len, bool unauthenticated = false);
     void cancel(uint64_t ticket);
     bool owns(const io_request* req) const;
     void completion(io_request* req, int res);

@@ -80,6 +80,10 @@ void completion_retired(io_request* req, int res);
 endpoint_ptr open_client(const options& o, app& a, event_loop& loop, std::string& err);
 std::shared_ptr<conn> dial(endpoint& e, const sockaddr_storage& to, socklen_t to_len, const std::string& name,
                            std::string& why);
+// A dial that checks no certificate and sends no name: only for opportunistic privacy (RFC 9539, DNS over QUIC to an
+// authoritative server), where the alternative is cleartext and a failed handshake falls back to it.
+std::shared_ptr<conn> dial_unauthenticated(endpoint& e, const sockaddr_storage& to, socklen_t to_len,
+                                           std::string& why);
 
 // Once per turn of the loop, after the completions: every connection whose state moved writes its packets.
 void flush(endpoint& e);

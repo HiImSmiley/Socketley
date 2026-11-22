@@ -451,6 +451,8 @@ constexpr field dns_fields[] = {
             "RFC 9539 probes a DNS over TLS session answered."),
     counter("dot_queries", "socketley_dns_authority_dot_queries_total",
             "Questions to authoritative servers asked over DNS over TLS (RFC 9539)."),
+    counter("doq_queries", "socketley_dns_authority_doq_queries_total",
+            "Of the questions to authoritative servers over encryption (RFC 9539), those over DNS over QUIC."),
     counter("dot_failed", "socketley_dns_authority_dot_failed_total",
             "Questions to authoritative servers over DNS over TLS whose session failed; the server is asked over port 53 for a day."),
     counter("rate_limited", "socketley_dns_rate_limited_total", "Questions past a client's --rate-limit."),

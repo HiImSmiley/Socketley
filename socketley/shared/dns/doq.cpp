@@ -503,7 +503,7 @@ doq_client::~doq_client()
 }
 
 bool doq_client::send(uint64_t ticket, const sockaddr_storage& to, socklen_t to_len, const std::string& name,
-                      const uint8_t* query, size_t len)
+                      const uint8_t* query, size_t len, bool unauthenticated)
 {
     if (len < 12 || len > 65535)
         return false;
@@ -526,11 +526,13 @@ bool doq_client::send(uint64_t ticket, const sockaddr_storage& to, socklen_t to_
         return false;
     std::string key(reinterpret_cast<const char*>(&to), to_len);
     key += name;
+    key += unauthenticated ? '?' : '!';
     auto it = m->links.find(key);
     if (it == m->links.end() || it->second->dead)
     {
         std::string why;
-        auto qc = quic::dial(*m->ep, to, to_len, name, why);
+        auto qc = unauthenticated ? quic::dial_unauthenticated(*m->ep, to, to_len, why)
+                                  : quic::dial(*m->ep, to, to_len, name, why);
         if (!qc)
             return false;
         auto cc = std::make_unique<cconn>();

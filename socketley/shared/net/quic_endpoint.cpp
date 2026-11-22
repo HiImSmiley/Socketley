@@ -223,7 +223,8 @@ struct endpoint
     void read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage& local, socklen_t local_len,
                    const sockaddr_storage& remote, socklen_t remote_len, const uint8_t* data, size_t len,
                    uint8_t ecn = 0);
-    std::shared_ptr<conn> dial(const sockaddr_storage& to, socklen_t to_len, const std::string& name, std::string& why);
+    std::shared_ptr<conn> dial(const sockaddr_storage& to, socklen_t to_len, const std::string& name, std::string& why,
+                               bool unauthenticated = false);
     void packet(const sockaddr_storage& local, socklen_t local_len, const sockaddr_storage& remote,
                             socklen_t remote_len, const uint8_t* data, size_t len, bool forwarded, uint8_t ecn = 0);
     void retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& local, socklen_t local_len,
@@ -1538,7 +1539,7 @@ endpoint_ptr open(const options& o, app& a, event_loop& loop, std::string& err)
 // ─── The client role ────────────────────────────────────────────────────────
 
 std::shared_ptr<conn> endpoint::dial(const sockaddr_storage& to, socklen_t to_len, const std::string& name,
-                                     std::string& why)
+                                     std::string& why, bool unauthenticated)
 {
     if (!cctx || stopped)
     {
@@ -1636,9 +1637,16 @@ std::shared_ptr<conn> endpoint::dial(const sockaddr_storage& to, socklen_t to_le
     }
     SSL_set_app_data(hc->ssl, &hc->ref);
     SSL_set_connect_state(hc->ssl);
-    // The server's certificate is checked against the name the target gives, which is also what SNI says.
-    SSL_set_tlsext_host_name(hc->ssl, name.c_str());
-    SSL_set1_host(hc->ssl, name.c_str());
+    // The server's certificate is checked against the name the target gives, which is also what SNI says -- unless
+    // the dial asked for none (RFC 9539's opportunistic privacy to an authoritative server, whose name the address
+    // does not carry): then no certificate is checked and no name sent.
+    if (unauthenticated)
+        SSL_set_verify(hc->ssl, SSL_VERIFY_NONE, nullptr);
+    else
+    {
+        SSL_set_tlsext_host_name(hc->ssl, name.c_str());
+        SSL_set1_host(hc->ssl, name.c_str());
+    }
     const std::string_view proto = a->alpn();
     std::string wire(1, static_cast<char>(proto.size()));
     wire += proto;
@@ -1693,6 +1701,12 @@ std::shared_ptr<conn> dial(endpoint& e, const sockaddr_storage& to, socklen_t to
                            std::string& why)
 {
     return e.dial(to, to_len, name, why);
+}
+
+std::shared_ptr<conn> dial_unauthenticated(endpoint& e, const sockaddr_storage& to, socklen_t to_len,
+                                           std::string& why)
+{
+    return e.dial(to, to_len, {}, why, true);
 }
 
 bool owns(const endpoint& e, const io_request* req)
