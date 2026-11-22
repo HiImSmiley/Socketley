@@ -50,6 +50,7 @@
 #include "../../shared/net/endpoint.h"
 #include "../../shared/net/unix_listener.h"
 #include "../../shared/ipc/worker_protocol.h"
+#include "../../shared/json/json_escape.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/ring_read.h"
@@ -2652,6 +2653,25 @@ void dns_run::probe_done()
     const std::string text = checks_text(m_checks);
     for (auto& w : std::exchange(m_check_waiters, {}))
         w(text);
+    // Each zone's checks for daemon.events, retained under dns/<name>/zones/<zone>.
+    for (const auto& [zone, cs] : m_checks)
+    {
+        std::string j = "{\"zone\":" + socketley::json::quote(zone) + ",\"checks\":{";
+        bool all = true;
+        for (size_t i = 0; i < cs.size(); ++i)
+        {
+            all = all && cs[i].ok;
+            j += std::string(i ? "," : "") + socketley::json::quote(cs[i].name) + ":{\"ok\":" +
+                 (cs[i].ok ? "true" : "false") + ",\"detail\":" + socketley::json::quote(cs[i].detail) + "}";
+        }
+        j += std::string("},\"ok\":") + (all ? "true" : "false") + "}";
+        if (!m_owner.send_to_daemon(worker_proto::frame(
+                worker_proto::frame_type::alert_note,
+                worker_proto::encode_alert_note(4 /* metrics::notify_events */,
+                                                "dns/" + std::string(m_owner.get_name()) + "/zones/" + zone, j, {}))))
+        {
+        }
+    }
 }
 
 std::string dns_run::checks_text(const zone_checks& c)

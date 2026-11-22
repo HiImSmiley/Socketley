@@ -86,6 +86,8 @@ struct field
     bool             prefix{false};
     // Named and still in the catch-all as well, because a series the catch-all carried before stays.
     bool             also_stat{false};
+    // A histogram of fine_latency_histogram's buckets (a microsecond first) rather than latency_histogram's.
+    bool             fine{false};
 };
 
 struct type_entry

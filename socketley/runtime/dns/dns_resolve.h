@@ -327,6 +327,8 @@ private:
     // A question to a root server answered from the local zone: true when it was, the answer handed over next turn.
     bool root_answer(uint64_t ticket, const server& to, const uint8_t* query, size_t len, bool tcp);
     void hand_root_answers();
+    // An event for daemon.events, retained under dns/<name>/<sub> (shard 0's to tell).
+    void event(std::string_view sub, std::string json) const;
     // ─── Trust (dns_trust.cpp) ───
     // RFC 5011: each root KSK seen, its state and since when (wall seconds); kept by shard 0 in <resolver>/anchors,
     // read by the others whenever it changes.

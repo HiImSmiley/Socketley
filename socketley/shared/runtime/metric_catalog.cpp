@@ -40,6 +40,14 @@ constexpr field histogram(std::string_view key, std::string_view name, std::stri
     return field{key, family{name, kind::histogram, help}};
 }
 
+// One of fine_latency_histogram's lines: its first bucket a microsecond, for what is answered from memory.
+constexpr field fine_histogram(std::string_view key, std::string_view name, std::string_view help)
+{
+    field f{key, family{name, kind::histogram, help}};
+    f.fine = true;
+    return f;
+}
+
 // A figure of a family several figures share, told apart by one label.
 constexpr field member(std::string_view key, const family& f, std::string_view label, std::string_view value)
 {
@@ -948,10 +956,11 @@ void emit_histogram(const field& f, uint16_t index, const source& r, sink_ref ou
         if (!f.label_name.empty())
             ls[n++] = {f.label_name, f.label_value};
         uint64_t seen = 0;
+        const auto& le = f.fine ? fine_latency_histogram::le : latency_histogram::le;
         for (int b = 0; b < latency_histogram::buckets; ++b)
         {
             seen += s.h.bucket(b);
-            ls[n] = {"le", latency_histogram::le[static_cast<size_t>(b)]};
+            ls[n] = {"le", le[static_cast<size_t>(b)]};
             out(series::of(f.fam, std::span<const label>(ls, n + 1), seen, "_bucket"));
         }
         const std::span<const label> plain(ls, n);

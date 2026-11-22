@@ -5,6 +5,10 @@
 //
 // The line is `key:<sum_ns> <c0> <c1> ... <c19>`, each count the bucket's own and not cumulative, so the line of a
 // second shard is added to the first's bucket by bucket.
+//
+// The first bucket is 2^FirstShift microseconds: 64 for what waits on a network (latency_histogram), 1 for what a
+// loop answers from memory (fine_latency_histogram), whose hits would all fall in a first bucket of 64. The same 20
+// buckets either way, so the line and its parsing are the same; the catalog says which a figure is.
 #include <array>
 #include <bit>
 #include <charconv>
@@ -15,19 +19,28 @@
 namespace socketley
 {
 
-class latency_histogram
+// The upper bounds as the exposition format's `le` label spells them, seconds, ascending, ending in +Inf.
+inline constexpr std::array<std::string_view, 20> histogram_le_64us = {
+    "0.000064", "0.000128", "0.000256", "0.000512", "0.001024", "0.002048", "0.004096",
+    "0.008192", "0.016384", "0.032768", "0.065536", "0.131072", "0.262144", "0.524288",
+    "1.048576", "2.097152", "4.194304", "8.388608", "16.777216", "+Inf"};
+inline constexpr std::array<std::string_view, 20> histogram_le_1us = {
+    "0.000001", "0.000002", "0.000004", "0.000008", "0.000016", "0.000032", "0.000064",
+    "0.000128", "0.000256", "0.000512", "0.001024", "0.002048", "0.004096", "0.008192",
+    "0.016384", "0.032768", "0.065536", "0.131072", "0.262144", "+Inf"};
+
+template <int FirstShift>
+class basic_latency_histogram
 {
 public:
     // Bucket i holds what is at most 2^(i + first_shift) microseconds, the last one what is longer than them all.
-    static constexpr int first_shift = 6;
+    static constexpr int first_shift = FirstShift;
     static constexpr int finite = 19;
     static constexpr int buckets = finite + 1;
+    static_assert(FirstShift == 0 || FirstShift == 6, "a histogram's first bucket is 1 or 64 microseconds");
 
-    // The upper bounds as the exposition format's `le` label spells them, seconds, ascending, ending in +Inf.
-    static constexpr std::array<std::string_view, buckets> le = {
-        "0.000064", "0.000128", "0.000256", "0.000512", "0.001024", "0.002048", "0.004096",
-        "0.008192", "0.016384", "0.032768", "0.065536", "0.131072", "0.262144", "0.524288",
-        "1.048576", "2.097152", "4.194304", "8.388608", "16.777216", "+Inf"};
+    static constexpr const std::array<std::string_view, buckets>& le =
+        FirstShift == 0 ? histogram_le_1us : histogram_le_64us;
 
     static constexpr uint64_t bound_us(int i) noexcept { return uint64_t{1} << (i + first_shift); }
 
@@ -54,7 +67,7 @@ public:
             observe_ns(end_ns > start_ns ? end_ns - start_ns : 0);
     }
 
-    void merge(const latency_histogram& o) noexcept
+    void merge(const basic_latency_histogram& o) noexcept
     {
         for (size_t i = 0; i < buckets; ++i)
             m_count[i] += o.m_count[i];
@@ -86,11 +99,11 @@ public:
     }
 
     // A stats line's value read back, false for one that is not exactly a sum and a count per bucket.
-    static bool parse(std::string_view v, latency_histogram& out) noexcept
+    static bool parse(std::string_view v, basic_latency_histogram& out) noexcept
     {
         const char* p = v.data();
         const char* const end = p + v.size();
-        latency_histogram h;
+        basic_latency_histogram h;
         for (int i = -1; i < buckets; ++i)
         {
             if (i >= 0)
@@ -126,5 +139,8 @@ private:
     std::array<uint64_t, buckets> m_count{};
     uint64_t m_sum_ns{0};
 };
+
+using latency_histogram = basic_latency_histogram<6>;
+using fine_latency_histogram = basic_latency_histogram<0>;
 
 }   // namespace socketley

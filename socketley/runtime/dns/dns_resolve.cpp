@@ -28,6 +28,8 @@
 #include "../../shared/crypto/jws.h"
 #include "../../shared/crypto/service_keys.h"
 #include "../../shared/http/https_client.h"
+#include "../../shared/json/json_escape.h"
+#include "../../shared/ipc/worker_protocol.h"
 #include "../../shared/persist/paths.h"
 
 #include <filesystem>
@@ -1366,6 +1368,16 @@ void resolve_role::tick()
             m_list_state = std::move(m_build->states);
             for (auto& st : m_list_state)
                 st.compiled_ms = wall::now_ms();
+            {
+                std::string j = "{\"rules\":" + std::to_string(m_filter.rules()) + ",\"lists\":[";
+                for (size_t i = 0; i < m_list_state.size() && i < m_list_names.size(); ++i)
+                    j += std::string(i ? "," : "") + "{\"source\":" + socketley::json::quote(m_list_names[i]) +
+                         ",\"rules\":" + std::to_string(m_list_state[i].rules) +
+                         (m_list_state[i].why.empty() ? std::string()
+                                                      : ",\"why\":" + socketley::json::quote(m_list_state[i].why)) +
+                         "}";
+                event("lists", j + "]}");
+            }
             LOG_INFO(("dns " + std::string(m_owner.get_name()) + ": " + std::to_string(m_filter.rules()) +
                       " rules from " + std::to_string(m_list_names.size()) + " lists").c_str());
         }
@@ -2407,6 +2419,18 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
         },
         now_ms(), to, client_subnet(q.name(), peer));
     arm_timer();
+}
+
+void resolve_role::event(std::string_view sub, std::string json) const
+{
+    if (!m_lists_leader)
+        return;
+    const std::string topic = "dns/" + std::string(m_owner.get_name()) + "/" + std::string(sub);
+    if (!m_owner.send_to_daemon(worker_proto::frame(worker_proto::frame_type::alert_note,
+                                                    worker_proto::encode_alert_note(4 /* metrics::notify_events */,
+                                                                                    topic, json, {}))))
+    {
+    }
 }
 
 bool resolve_role::dns64_wanted(const query_view& q) const

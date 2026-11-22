@@ -327,6 +327,12 @@ void resolve_role::root_keys(const std::vector<std::string>& keys, const std::ve
     save_5011();
     m_anchors_stamp = stamp_of(anchors_path());
     apply_trust();
+    std::string j = "{\"keys\":[";
+    for (size_t i = 0; i < m_5011.size(); ++i)
+        j += std::string(i ? "," : "") + "{\"tag\":" + std::to_string(key_tag(unrevoked(m_5011[i].dnskey))) +
+             ",\"state\":\"" + state_name(static_cast<uint8_t>(m_5011[i].st)) + "\",\"since\":" +
+             std::to_string(m_5011[i].since) + "}";
+    event("anchors", j + "]}");
 }
 
 void resolve_role::load_ntas()

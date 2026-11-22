@@ -10710,8 +10710,18 @@ void daemon_handler::on_metrics_alert(proxy_supervisor* from, std::string_view p
     const runtime_instance* p = from ? from->placeholder() : nullptr;
     uint8_t to = 0;
     std::string_view sub, event, body;
+    if (!p || !worker_proto::decode_alert_note(payload, to, sub, event, body))
+        return;
+    // A dns runtime tells events alone (its lists, its trust anchors, its zones' checks), under dns/<name>/.
+    if (p->get_type() == runtime_dns)
+    {
+        const std::string mine = "dns/" + std::string(p->get_name()) + "/";
+        if (m_events && (to & socketley::metrics::notify_events) && sub.starts_with(mine))
+            send_event(std::string(sub), std::string(event));
+        return;
+    }
     // Only a metrics runtime raises alerts, so a frame from any other worker is not taken.
-    if (!p || p->get_type() != runtime_metrics || !worker_proto::decode_alert_note(payload, to, sub, event, body))
+    if (p->get_type() != runtime_metrics)
         return;
     const bool hook = m_alert_hook && (to & socketley::metrics::notify_webhook);
     const bool mail = m_alert_mail && (to & socketley::metrics::notify_mail);

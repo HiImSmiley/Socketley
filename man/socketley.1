@@ -26408,6 +26408,14 @@ The daemon also publishes each alert while it holds, on
 as the JSON that the
 .B alert
 field above carries, and clears it when the alert clears.
+A dns runtime's shard 0 adds, retained:
+.BI socketley/dns/ name /lists
+when its lists are compiled (the rules in force, each source's rules and why
+one failed),
+.BI socketley/dns/ name /anchors
+when a root key changes its RFC 5011 state, and
+.BI socketley/dns/ name /zones/ zone
+after each check of a zone from outside (each check ok or not, and why).
 .IP
 When it is
 .BI stream:// runtime
