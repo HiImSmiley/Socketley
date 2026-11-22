@@ -4378,6 +4378,147 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         conn->write_buf = out;
         return 0;
     }
+    if (verb == "group" && pa.count == 5 && pa.args[3] == "delete")
+    {
+        auto w = start(sm::verb::group_delete);
+        w.bytes(pa.args[4]);
+        if (!ask(0, w.take(), reply))
+            return 2;
+        return reply == "ok" ? 0 : told(reply);
+    }
+    // Kafka's kafka-consumer-groups.sh --reset-offsets: what each partition's committed offset would become, and with
+    // --execute committed, which a group with members refuses.
+    if (verb == "group" && pa.count >= 5 && pa.args[3] == "reset")
+    {
+        const std::string group(pa.args[4]);
+        std::string topic, to;
+        int64_t shift = 0;
+        bool shifting = false, execute = false;
+        const int64_t now_ms = socketley::wall::now_ms();
+        for (size_t i = 5; i < pa.count; ++i)
+        {
+            const std::string_view f = pa.args[i];
+            if (f == "--execute")
+            {
+                execute = true;
+                continue;
+            }
+            const std::string v = value_of(i);
+            uint64_t secs = 0;
+            int64_t ms = 0;
+            if (f == "--topic" && !v.empty())
+                topic = v;
+            else if (f == "--to" && (v == "earliest" || v == "latest" || (!v.empty() && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))))
+                to = v;
+            else if (f == "--to" && socketley::civil::parse_when(v, now_ms, ms))
+                to = "@" + std::to_string(ms);
+            else if (f == "--shift" && !v.empty() && std::from_chars(v.data() + (v[0] == '-' || v[0] == '+'), v.data() + v.size(), shift).ec == std::errc())
+            {
+                if (v[0] == '-')
+                    shift = -shift;
+                shifting = true;
+            }
+            else if (f == "--by" && parse_duration_seconds(v, 100ull * 365 * 86400, secs) == duration_parse::ok)
+                to = "@" + std::to_string(now_ms - static_cast<int64_t>(secs) * 1000);
+            else
+            {
+                conn->write_buf = "group reset <group> --topic <topic> --to earliest|latest|<offset>|<time> | --shift <n> | "
+                                  "--by <duration> [--execute]\n";
+                return 1;
+            }
+        }
+        if (topic.empty() || (to.empty() && !shifting) || (!to.empty() && shifting))
+        {
+            conn->write_buf = "group reset needs --topic and one of --to, --shift or --by\n";
+            return 1;
+        }
+        std::map<uint32_t, int64_t> current;
+        {
+            auto w = start(sm::verb::lag_all);
+            w.bytes(group);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            for (size_t i = 0; i < reply.size();)
+            {
+                const size_t nl = std::min(reply.find('\n', i), reply.size());
+                const std::string line = reply.substr(i, nl - i);
+                i = nl + 1;
+                char t[256] = {};
+                unsigned p = 0;
+                long long c = 0;
+                if (std::sscanf(line.c_str(), "%*[^\t]\t%255[^\t]\t%u\t%lld", t, &p, &c) == 3 && topic == t)
+                    current[p] = c;
+            }
+        }
+        // Each partition's offset for a position: the run's own reading of it, a consume of nothing from there.
+        const auto offset_at = [&](uint32_t part, uint32_t shard, const std::string& from, int64_t& out) {
+            auto w = start(sm::verb::consume);
+            w.bytes(topic);
+            w.u32(part);
+            w.bytes(from);
+            w.u32(0);
+            if (!ask(shard, w.take(), reply) || reply.starts_with("error: "))
+                return false;
+            socketley::bytes::reader r(reply);
+            uint32_t n = 0;
+            uint64_t next = 0;
+            if (!r.u32(n) || !r.u64(next))
+                return false;
+            out = static_cast<int64_t>(next);
+            return true;
+        };
+        std::string out = "TOPIC\tPARTITION\tCURRENT\tNEW\n";
+        std::vector<std::pair<uint32_t, int64_t>> plan;
+        for (uint32_t p = 0;; ++p)
+        {
+            auto where = start(sm::verb::where);
+            where.bytes(topic);
+            where.u32(p);
+            where.bytes("");
+            where.flag(false);
+            if (!ask(0, where.take(), reply))
+                return 2;
+            uint32_t part = 0, shard = 0;
+            if (reply.starts_with("error: ") || std::sscanf(reply.c_str(), "%u %u", &part, &shard) != 2 || shard >= shards)
+            {
+                if (p > 0)
+                    break;
+                return told(reply);
+            }
+            int64_t lo = 0, hi = 0, target = 0;
+            if (!offset_at(part, shard, "earliest", lo) || !offset_at(part, shard, "latest", hi))
+                return told("error: partition " + std::to_string(part) + " could not be read");
+            const auto cur = current.find(part);
+            if (shifting)
+                target = std::clamp((cur != current.end() && cur->second >= 0 ? cur->second : lo) + shift, lo, hi);
+            else if (!offset_at(part, shard, to, target))
+                return told("error: partition " + std::to_string(part) + " could not be read");
+            out += topic + "\t" + std::to_string(part) + "\t" +
+                   (cur != current.end() && cur->second >= 0 ? std::to_string(cur->second) : std::string("-")) + "\t" +
+                   std::to_string(target) + "\n";
+            plan.emplace_back(part, target);
+        }
+        if (!execute)
+        {
+            conn->write_buf = out + "(nothing changed: --execute commits these)\n";
+            return 0;
+        }
+        for (const auto& [part, target] : plan)
+        {
+            auto cw = start(sm::verb::commit);
+            cw.bytes(group);
+            cw.bytes(topic);
+            cw.u32(part);
+            cw.u64(static_cast<uint64_t>(target));
+            cw.bytes("");
+            if (!ask(0, cw.take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+        }
+        conn->write_buf = out;
+        return 0;
+    }
     if (verb == "group" && pa.count == 5 && pa.args[3] == "show")
     {
         for (size_t s = 0; s < shards; ++s)
@@ -4403,8 +4544,9 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 return 2;
             return told(reply);
         }
-        if (sub == "create")
+        if (sub == "create" || sub == "alter")
         {
+            const bool alter = sub == "alter";
             uint32_t parts = 0;
             std::string conf;
             for (size_t i = 5; i < pa.count; ++i)
@@ -4436,6 +4578,17 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 }
                 else if (f == "--compact")
                     conf += "cleanup.policy=compact\n";
+                else if (f == "--replicas" && !alter)
+                {
+                    // One copy on a stream of one node: the count asked for checked, not kept.
+                    const std::string v = value_of(i);
+                    if (v != "1")
+                    {
+                        conn->write_buf = "--replicas " + v + " needs as many nodes, and this stream is one: every topic "
+                                          "has one copy\n";
+                        return 1;
+                    }
+                }
                 else if (f == "--config")
                 {
                     const std::string v = value_of(i);
@@ -4452,7 +4605,7 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                     return 1;
                 }
             }
-            auto w = start(sm::verb::topic_create);
+            auto w = start(alter ? sm::verb::topic_alter : sm::verb::topic_create);
             w.bytes(topic);
             w.u32(parts);
             w.bytes(conf);
@@ -4460,6 +4613,44 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 return 2;
             return reply == "ok" ? 0 : told(reply);
         }
+    }
+    if (verb == "acl" && pa.count == 4 && pa.args[3] == "list")
+    {
+        if (!ask(0, start(sm::verb::acl_list).take(), reply))
+            return 2;
+        return told(reply);
+    }
+    // Every sealed segment's batches checked against their CRCs, each shard its own partitions'.
+    if (verb == "verify" && pa.count <= 4)
+    {
+        std::string out;
+        uint64_t segments = 0, batches = 0;
+        for (size_t sh = 0; sh < shards; ++sh)
+        {
+            auto w = start(sm::verb::verify);
+            w.bytes(pa.count == 4 ? pa.args[3] : std::string_view());
+            if (!ask(sh, w.take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+            for (size_t i = 0; i < reply.size();)
+            {
+                const size_t nl = std::min(reply.find('\n', i), reply.size());
+                const std::string line = reply.substr(i, nl - i);
+                i = nl + 1;
+                unsigned long long sg = 0, bt = 0;
+                if (std::sscanf(line.c_str(), "checked %llu segments, %llu batches", &sg, &bt) == 2)
+                {
+                    segments += sg;
+                    batches += bt;
+                }
+                else if (!line.empty())
+                    out += line + "\n";
+            }
+        }
+        conn->write_buf = out + "checked " + std::to_string(segments) + " sealed segments, " + std::to_string(batches) +
+                          " batches" + (out.empty() ? ", every CRC good\n" : "\n");
+        return out.empty() ? 0 : 1;
     }
     if (verb == "produce" && pa.count >= 5)
     {
