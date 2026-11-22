@@ -1,4 +1,5 @@
 #include "metrics_logs.h"
+#include "../../shared/dns/query_log.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -194,15 +195,14 @@ void log_store::close()
 
 void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each) const
 {
-    // The directories read: the store's own, and each resolver's query log, each with the job its lines are.
-    struct source
+    // The store's own day files, and each resolver's query log (a segment log, read whole in the range first).
+    const auto files = day_files(m_dir);
+    struct owned
     {
-        std::string dir;
-        std::string_view job;
-        std::vector<std::pair<int64_t, std::string>> files;
+        int64_t t;
+        std::string runtime, text;
     };
-    std::vector<source> sources;
-    sources.push_back({m_dir, "socketley", day_files(m_dir)});
+    std::vector<owned> dns;
     if (!m_dns_root.empty())
         if (DIR* d = ::opendir(m_dns_root.c_str()))
         {
@@ -215,61 +215,73 @@ void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::funct
                 if (DIR* r = ::opendir(rdir.c_str()))
                 {
                     while (const dirent* q = ::readdir(r))
-                        if (std::string_view(q->d_name).starts_with("querylog-"))
-                        {
-                            const std::string qdir = rdir + "/" + q->d_name;
-                            sources.push_back({qdir, "socketley-dns", day_files(qdir)});
-                        }
+                        if (std::string_view(q->d_name).starts_with("queries-"))
+                            socketley::dns::query_log::read(rdir + "/" + q->d_name, mint,
+                                                            [&](int64_t t, std::string_view rt, std::string_view text) {
+                                                                if (t <= maxt)
+                                                                    dns.push_back({t, std::string(rt), std::string(text)});
+                                                                return true;
+                                                            });
                     ::closedir(r);
                 }
             }
             ::closedir(d);
         }
     std::vector<int64_t> days;
-    for (const auto& src : sources)
-        for (const auto& f : src.files)
-            if (f.first <= maxt && f.first + a_day > mint)
-                days.push_back(f.first);
+    for (const auto& f : files)
+        if (f.first <= maxt && f.first + a_day > mint)
+            days.push_back(f.first);
+    for (const auto& o : dns)
+        days.push_back(day_of(o.t));
     std::sort(days.begin(), days.end());
     days.erase(std::unique(days.begin(), days.end()), days.end());
     if (backward)
         std::reverse(days.begin(), days.end());
+    std::stable_sort(dns.begin(), dns.end(), [](const owned& x, const owned& y) { return x.t < y.t; });
+    // A line of the day: one of the store's records (at, len in `data`), or one of the resolvers' (owned index).
     struct line
     {
         int64_t t;
-        size_t src;
+        bool own;
         size_t at, len;
     };
-    std::vector<std::string> data(sources.size());
     std::vector<std::pair<size_t, size_t>> recs;
+    std::string data;
     std::vector<line> lines;
     for (const int64_t day : days)
     {
         lines.clear();
-        for (size_t i = 0; i < sources.size(); ++i)
+        data.clear();
+        const auto it = std::find_if(files.begin(), files.end(), [&](const auto& f) { return f.first == day; });
+        if (it != files.end())
         {
-            data[i].clear();
-            const auto it = std::find_if(sources[i].files.begin(), sources[i].files.end(),
-                                         [&](const auto& f) { return f.first == day; });
-            if (it == sources[i].files.end())
-                continue;
-            read_file(sources[i].dir + "/" + it->second, recs, data[i]);
+            read_file(m_dir + "/" + it->second, recs, data);
             for (const auto& r : recs)
             {
                 int64_t t = 0;
-                std::memcpy(&t, data[i].data() + r.first, 8);
+                std::memcpy(&t, data.data() + r.first, 8);
                 if (t >= mint && t <= maxt)
-                    lines.push_back({t, i, r.first, r.second});
+                    lines.push_back({t, true, r.first, r.second});
             }
         }
-        // One source's lines are in order already; several are merged by time, the store's first at a tie.
-        if (sources.size() > 1)
-            std::stable_sort(lines.begin(), lines.end(), [](const line& a, const line& b) { return a.t < b.t; });
+        const auto lo = std::lower_bound(dns.begin(), dns.end(), day, [](const owned& o, int64_t d) { return o.t < d; });
+        for (auto o = lo; o != dns.end() && o->t < day + a_day; ++o)
+            lines.push_back({o->t, false, static_cast<size_t>(o - dns.begin()), 0});
+        std::stable_sort(lines.begin(), lines.end(), [](const line& x, const line& y) { return x.t < y.t; });
         const auto one = [&](const line& l) {
-            const char* p = data[l.src].data() + l.at;
             log_view v;
             v.t = l.t;
-            v.job = sources[l.src].job;
+            if (!l.own)
+            {
+                const owned& o = dns[l.at];
+                v.job = "socketley-dns";
+                v.level = levels[1];
+                v.runtime = o.runtime;
+                v.text = o.text;
+                return each(v);
+            }
+            const char* p = data.data() + l.at;
+            v.job = "socketley";
             const uint8_t lv = static_cast<uint8_t>(p[8]);
             v.level = levels[lv < 4 ? lv : 1];
             uint16_t rl = 0;

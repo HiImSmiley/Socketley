@@ -208,68 +208,22 @@ void scan_logs(const std::string& dir, int64_t from_ms, int64_t after_ms,
         int64_t ms;
         std::string text;
     };
+    // Every shard's log read whole from `from_ms` on, then put in time order across the shards.
+    std::vector<line> lines;
     std::error_code ec;
-    std::vector<std::string> files;
     for (const auto& shard : std::filesystem::directory_iterator(dir, ec))
     {
-        if (!shard.path().filename().string().starts_with("querylog-"))
+        if (!shard.path().filename().string().starts_with("queries-"))
             continue;
-        std::error_code ec2;
-        for (const auto& f : std::filesystem::directory_iterator(shard.path(), ec2))
-        {
-            const std::string n = f.path().filename().string();
-            int64_t day = 0;
-            if (!n.ends_with(".log") ||
-                std::from_chars(n.data(), n.data() + n.size() - 4, day).ptr != n.data() + n.size() - 4)
-                continue;
-            if (day + query_log::a_day_ms > from_ms)
-                files.push_back(f.path().string());
-        }
+        query_log::read(shard.path().string(), from_ms, [&](int64_t ms, std::string_view, std::string_view text) {
+            if (ms > after_ms)
+                lines.push_back({ms, std::string(text)});
+            return true;
+        });
     }
-    // A day's files of every shard read together, so the lines come out in time order across shards.
-    std::map<std::string, std::vector<std::string>> by_day;
-    for (const auto& f : files)
-        by_day[std::filesystem::path(f).filename().string()].push_back(f);
-    std::vector<std::pair<int64_t, std::string>> days;
-    for (auto& [name, fs] : by_day)
-    {
-        int64_t day = 0;
-        std::from_chars(name.data(), name.data() + name.size() - 4, day);
-        for (auto& f : fs)
-            days.emplace_back(day, std::move(f));
-    }
-    std::sort(days.begin(), days.end());
-    for (size_t i = 0; i < days.size();)
-    {
-        size_t j = i;
-        std::vector<line> lines;
-        for (; j < days.size() && days[j].first == days[i].first; ++j)
-        {
-            std::string data;
-            if (!socketley::read_file(days[j].second, data, socketley::read_options{true, size_t(4) << 30, true}))
-                continue;
-            for (size_t at = 0; at + 8 + 11 <= data.size();)
-            {
-                uint32_t len = 0, crc = 0;
-                std::memcpy(&len, data.data() + at, 4);
-                std::memcpy(&crc, data.data() + at + 4, 4);
-                if (len < 11 || data.size() - at - 8 < len ||
-                    crc::crc32c(static_cast<const void*>(data.data() + at + 8), len) != crc)
-                    break;
-                int64_t ms = 0;
-                uint16_t rl = 0;
-                std::memcpy(&ms, data.data() + at + 8, 8);
-                std::memcpy(&rl, data.data() + at + 17, 2);
-                if (11u + rl <= len && ms >= from_ms && ms > after_ms)
-                    lines.push_back({ms, std::string(data.data() + at + 8 + 11 + rl, len - 11 - rl)});
-                at += 8 + len;
-            }
-        }
-        std::stable_sort(lines.begin(), lines.end(), [](const line& a, const line& b) { return a.ms < b.ms; });
-        for (const auto& l : lines)
-            each(l.ms, l.text);
-        i = j;
-    }
+    std::stable_sort(lines.begin(), lines.end(), [](const line& x, const line& y) { return x.ms < y.ms; });
+    for (const auto& l : lines)
+        each(l.ms, l.text);
 }
 
 // The value of `key=` in a log line, empty when it has none.

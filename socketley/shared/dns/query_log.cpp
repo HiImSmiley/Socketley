@@ -1,17 +1,15 @@
 #include "query_log.h"
 
-#include "../persist/private_dir.h"
 #include "../persist/read_file.h"
-#include "../util/crc.h"
+#include "../persist/segment_log.h"
+#include "../persist/segment_log_batch.h"
 #include "../util/logging.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
-#include <cerrno>
-#include <charconv>
-#include <cstring>
-#include <dirent.h>
-#include <fcntl.h>
-#include <unistd.h>
+#include <filesystem>
+#include <vector>
 
 namespace socketley::dns
 {
@@ -19,180 +17,159 @@ namespace socketley::dns
 namespace
 {
 
-constexpr size_t record_head = 8;
-constexpr size_t max_text = 64u << 10;
-// Past this much gathered and not yet written, lines are dropped and counted rather than held without end.
-constexpr size_t max_pending = 8u << 20;
+constexpr size_t max_text = 4096;
+// Past this a batch goes at once rather than at the turn's end.
+constexpr size_t batch_cap = 1u << 20;
 
-int64_t day_of(int64_t t)
+// A ring that still owes completions when its log is let go, kept for the process's life where they can find it:
+// freeing it under an answer the ring has yet to give would hand that answer freed memory.
+std::vector<std::unique_ptr<seglog::ring_owner>>& kept_rings()
 {
-    return (t >= 0 ? t / query_log::a_day_ms : (t - query_log::a_day_ms + 1) / query_log::a_day_ms) *
-           query_log::a_day_ms;
+    static auto* const v = new std::vector<std::unique_ptr<seglog::ring_owner>>();
+    return *v;
+}
+
+seglog::options options_for(int64_t keep_ms)
+{
+    seglog::options o;
+    o.segment_bytes = 64ull << 20;
+    // A segment a day at most, so retention by time lets go of whole days.
+    o.segment_ms = query_log::a_day_ms;
+    o.sync = seglog::sync_policy::interval;
+    o.flush_ms = 1000;
+    // Kept for keep_ms after the day it was asked on: a segment goes once its newest line is that much older.
+    o.retention_ms = keep_ms + query_log::a_day_ms;
+    o.room_bytes = 0;
+    return o;
 }
 
 }   // namespace
 
-query_log::query_log(event_loop& loop, io_handler* owner) : m_io(std::make_unique<file_io>(loop, owner)) {}
+query_log::query_log(event_loop& loop, io_handler*) : m_loop(loop) {}
 
 query_log::~query_log()
 {
-    if (m_fd >= 0)
-        ::close(m_fd);
+    if (!m_ring)
+        return;
+    if (m_log)
+        m_ring->retire(std::move(m_log));
+    m_ring->reap();
+    if (!m_ring->drained())
+        kept_rings().push_back(std::move(m_ring));
 }
 
 bool query_log::open(const std::string& dir, std::string_view runtime, int64_t keep_s, std::string& why)
 {
-    if (!private_dir(dir, true))
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    // What a household asks is personal data: the directory is this user's alone.
+    ::chmod(dir.c_str(), 0700);
+    m_runtime = std::string(runtime);
+    m_keep_ms = keep_s * 1000;
+    m_ring = std::make_unique<seglog::ring_owner>(m_loop);
+    seglog::log::recovered rec;
+    m_log = seglog::log::open(*m_ring, dir, options_for(m_keep_ms), rec, why);
+    if (!m_log)
     {
-        why = dir + " is not a directory of this user's alone";
+        why = "the query log " + dir + " cannot be used: " + why;
         return false;
     }
-    m_dir = dir;
-    m_runtime = std::string(runtime.substr(0, 255));
-    m_keep_ms = keep_s * 1000;
+    m_c.torn_cut += rec.torn_bytes ? 1 : 0;
     return true;
 }
 
-bool query_log::open_day(int64_t day, std::string& why)
+void query_log::set_keep(int64_t keep_s)
 {
-    if (m_fd >= 0)
-        ::close(m_fd);
-    m_fd = -1;
-    const std::string path = m_dir + "/" + std::to_string(day) + ".log";
-    // What a crash cut short is cut back to the last whole record, so the next one starts where a reader can find it.
-    std::string data;
-    uint64_t good = 0;
-    if (read_file(path, data, read_options{true, size_t(1) << 32, true}))
-    {
-        while (good + record_head <= data.size())
-        {
-            uint32_t len = 0, crc = 0;
-            std::memcpy(&len, data.data() + good, 4);
-            std::memcpy(&crc, data.data() + good + 4, 4);
-            if (len < 11 || len > max_text + 512 || good + record_head + len > data.size() ||
-                crc::crc32c(static_cast<const void*>(data.data() + good + record_head), size_t(len)) != crc)
-                break;
-            good += record_head + len;
-        }
-    }
-    m_fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (m_fd < 0)
-    {
-        why = path + ": " + std::strerror(errno);
-        return false;
-    }
-    if (good < data.size())
-    {
-        ++m_c.torn_cut;
-        if (::ftruncate(m_fd, static_cast<off_t>(good)) != 0) {}
-    }
-    m_day = day;
-    m_off = good;
-    return true;
+    m_keep_ms = keep_s * 1000;
+    if (m_log)
+        m_log->set_options(options_for(m_keep_ms));
+}
+
+bool query_log::busy() const
+{
+    return m_log && m_log->needs_turn();
 }
 
 void query_log::add(int64_t wall_ms, std::string_view text)
 {
-    if (m_dir.empty())
+    if (!m_log)
         return;
-    if (m_pending.size() > max_pending)
+    if (m_log->offline())
     {
         ++m_c.dropped;
         return;
     }
     text = text.substr(0, max_text);
-    // In this machine's byte order, as the metrics reader takes it back; the files never leave it.
-    const uint16_t rl = static_cast<uint16_t>(m_runtime.size());
-    const uint32_t len = static_cast<uint32_t>(11 + m_runtime.size() + text.size());
-    const size_t at = m_pending.size();
-    m_pending.resize(at + record_head + 11);
-    char* p = m_pending.data() + at;
-    std::memcpy(p, &len, 4);
-    std::memcpy(p + record_head, &wall_ms, 8);
-    p[record_head + 8] = 1;   // info
-    std::memcpy(p + record_head + 9, &rl, 2);
-    m_pending += m_runtime;
-    m_pending += text;
-    const uint32_t crc = crc::crc32c(static_cast<const void*>(m_pending.data() + at + record_head), size_t(len));
-    std::memcpy(m_pending.data() + at + 4, &crc, 4);
+    if (!m_batch)
+        m_batch = std::make_unique<seglog::batch_builder>(wall_ms);
+    m_batch->add(wall_ms, m_runtime, false, text, false);
     ++m_c.lines;
+    if (m_batch->bytes() >= batch_cap)
+        flush(wall_ms);
 }
 
 void query_log::flush(int64_t wall_ms)
 {
-    if (m_dir.empty() || m_writing || m_pending.empty())
+    if (!m_log)
         return;
-    // A record goes in the file of the day it was gathered on; a new day opens a new file, once.
-    const int64_t day = day_of(wall_ms);
-    if (day != m_day)
+    if (m_batch && m_batch->count() > 0)
     {
-        std::string why;
-        if (!open_day(day, why))
+        std::string b = m_batch->finish();
+        const size_t n = b.size();
+        seglog::log::appended out;
+        if (m_log->append_copy(std::move(b), wall_ms, out))
         {
-            LOG_WARN(("dns query log: " + why + "; lines are dropped").c_str());
-            m_c.dropped += 1;
-            m_pending.clear();
-            m_day = day;
-            return;
+            m_c.bytes += n;
+            m_ring->want_turn(m_log.get());
         }
-        retain(wall_ms);
+        else
+            ++m_c.failed;
+        m_batch.reset();
     }
-    if (m_fd < 0)
+    m_ring->end_of_turn(wall_ms);
+    m_ring->reap();
+    // Once an hour, the segments past the keep let go.
+    if (wall_ms - m_retained_ms >= 3600 * 1000)
     {
-        m_pending.clear();
-        return;
-    }
-    m_out.swap(m_pending);
-    m_pending.clear();
-    m_writing = true;
-    const uint64_t at = m_off;
-    m_off += m_out.size();
-    if (!m_io->pwrite(m_fd, m_out.data(), static_cast<uint32_t>(m_out.size()), at, [this](int64_t res) {
-            m_writing = false;
-            if (res < 0)
-                ++m_c.failed;
-            else
-                m_c.bytes += static_cast<uint64_t>(res);
-            m_out.clear();
-        }))
-    {
-        m_writing = false;
-        m_off = at;
-        ++m_c.failed;
-        m_out.clear();
+        m_retained_ms = wall_ms;
+        m_log->retain(wall_ms);
     }
 }
 
-void query_log::retain(int64_t wall_ms)
+void query_log::read(const std::string& dir, int64_t from_ms,
+                     const std::function<bool(int64_t ms, std::string_view runtime, std::string_view text)>& each)
 {
-    const int64_t today = day_of(wall_ms);
-    if (today == m_retained_day)
-        return;
-    m_retained_day = today;
-    // Whole days, as their files, once they lie wholly past the retention.
-    if (DIR* d = ::opendir(m_dir.c_str()))
+    // The segments by their first offset, which is their order in time.
+    std::vector<std::filesystem::path> segs;
+    std::error_code ec;
+    for (const auto& f : std::filesystem::directory_iterator(dir, ec))
+        if (f.path().extension() == ".log")
+            segs.push_back(f.path());
+    std::sort(segs.begin(), segs.end());
+    std::string data;
+    for (const auto& path : segs)
     {
-        while (const dirent* e = ::readdir(d))
+        if (!socketley::read_file(path.string(), data, socketley::read_options{true, size_t(4) << 30, true}))
+            continue;
+        for (size_t at = 0; at + seglog::batch_prefix <= data.size();)
         {
-            const std::string_view n = e->d_name;
-            if (!n.ends_with(".log"))
-                continue;
-            int64_t day = 0;
-            const auto r = std::from_chars(n.data(), n.data() + n.size() - 4, day);
-            if (r.ec == std::errc() && r.ptr == n.data() + n.size() - 4 && day + a_day_ms + m_keep_ms < wall_ms &&
-                day != today)
-                if (::unlinkat(::dirfd(d), std::string(n).c_str(), 0) != 0) {}
+            seglog::batch_view b;
+            const char* why = nullptr;
+            if (!seglog::batch_view::parse(data.data() + at, data.size() - at, b, why) || !b.crc_ok(data.data() + at))
+                break;   // a torn or damaged end
+            if (b.max_ts >= from_ms && !b.control())
+            {
+                bool more = true;
+                seglog::for_each_record(data.data() + at, b, [&](const seglog::record_view& r) {
+                    if (more && r.timestamp >= from_ms)
+                        more = each(r.timestamp, r.key, r.value);
+                });
+                if (!more)
+                    return;
+            }
+            at += b.size();
         }
-        ::closedir(d);
     }
-}
-
-bool query_log::on_cqe(struct io_uring_cqe* cqe, uint8_t type)
-{
-    if (!file_io::owns_type(type))
-        return false;
-    m_io->on_cqe(cqe);
-    return true;
 }
 
 }   // namespace socketley::dns

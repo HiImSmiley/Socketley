@@ -16449,18 +16449,24 @@ resolver:
 .BI st= how
 (hit, miss, stale, local, blocked, limited, refused, servfail, error)
 .BI ms= time .
-The lines are kept a file a day under
-.IR state\-dir /dns/ name .resolver/querylog\- shard /,
-in the record format of a metrics runtime's logs, readable by this user alone.
-They are written through the event loop's ring once a second, never with a
-write that waits. A file a crash cut short is cut back to its last whole line
-before more are added.
+The lines are kept as a segment log under
+.IR state\-dir /dns/ name .resolver/queries\- shard /,
+readable by this user alone: Kafka's record batches in numbered segments, as a
+stream runtime keeps a topic (a record a line, its timestamp the time asked,
+its key the runtime), so
+.B kafka\-dump\-log.sh
+reads them too; a segment a day at most, let go whole once its last line is
+older than the day and
+.BR \-\-logs\-keep .
+They are written through the event loop's ring once a turn, never with a write
+that waits, and synced once a second. An end a crash cut short is cut back to
+its last whole batch when the log opens.
 .B \-\-no\-logs
 keeps none. What a household asks is personal data; keep it no longer than it
 is needed.
 .TP
 .BI \-\-logs\-keep " duration"
-How long a day's file is kept after the day, at least 1h. Default: 7d.
+How long a day's lines are kept after the day, at least 1h. Default: 7d.
 .TP
 .BI \-\-policy " file"
 The resolver's policy: groups of clients, the names it answers itself, and how

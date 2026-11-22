@@ -562,7 +562,7 @@ bool resolve_role::start(std::string& why)
         // A directory a shard, so no two processes write one file; private, since what a household asks is theirs.
         const std::string dir = (socketley_paths::resolve().state_dir / "dns" /
                                  (std::string(m_owner.get_name()) + ".resolver") /
-                                 ("querylog-" + std::to_string(m_owner.get_shard_index())))
+                                 ("queries-" + std::to_string(m_owner.get_shard_index())))
                                     .string();
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(dir).parent_path(), ec);
