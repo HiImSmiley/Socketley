@@ -253,6 +253,7 @@ constexpr row rows[] = {
     {"--cluster", "L", "switch", "A broker per shard", "Each shard a broker on a port of its own after -p (the default above one shard).", "Stream"},
     {"--no-cluster", "L", "switch", "One broker", "Every shard answers as one broker on -p, passing on what another shard leads.", "Stream"},
     {"--notify-targets", "L", "path", "Event targets", "Who is told of the stream's own events (a topic made, grown or deleted, the logs full): webhooks and other runtimes, one `name url` per line.", "Stream", {}, "/etc/socketley/stream.targets"},
+    {"--nodes", "L", "path", "Cluster nodes", "The cluster this stream is a node of: self, node <name> <client host:port> <node host:port> [rack=] [ca=], voters and key lines.", "Stream", {}, "/etc/socketley/stream.nodes"},
     {"--principal-rules", "L", "text", "Certificate principals", "How a client certificate's subject becomes its principal, as Kafka's ssl.principal.mapping.rules: RULE:pattern/replacement/[L|U] and DEFAULT; its common name unless given.", "Stream", {}, "RULE:^CN=([^,]+),.*$/$1/L,DEFAULT"},
     {"--dns", "L", "text", "DNS runtime", "The dns runtime whose entrance's certificate the Kafka ports present under --tls when no --cert is given.", "Stream", {}, "ns"},
     {"--replicas", "L", "int", "Replicas", "Copies of a topic made without saying how many; 1 on a stream of one node.", "Stream", {}, "1"},

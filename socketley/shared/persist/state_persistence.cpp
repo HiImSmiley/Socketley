@@ -1084,6 +1084,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_dns = std::string(sm->get_dns());
             cfg.stream_notify = std::string(sm->get_notify_targets());
             cfg.stream_principal_rules = std::string(sm->get_principal_rules());
+            cfg.stream_nodes = std::string(sm->get_nodes());
             cfg.stream_topics = std::string(sm->get_topics());
             cfg.stream_auto_create = sm->get_auto_create();
             cfg.stream_max_packet = sm->get_max_packet();
@@ -1811,6 +1812,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("notify_targets", cfg.stream_notify);
             if (!cfg.stream_principal_rules.empty())
                 append_str_field("principal_rules", cfg.stream_principal_rules);
+            if (!cfg.stream_nodes.empty())
+                append_str_field("nodes", cfg.stream_nodes);
             if (cfg.stream_replicas != 1)
                 append_int_field("replicas", cfg.stream_replicas);
             if (!cfg.stream_topics.empty())
@@ -2357,6 +2360,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.stream_dns = json_get_string(d, "dns");
             cfg.stream_notify = json_get_string(d, "notify_targets");
             cfg.stream_principal_rules = json_get_string(d, "principal_rules");
+            cfg.stream_nodes = json_get_string(d, "nodes");
             cfg.stream_topics = json_get_string(d, "topics");
             cfg.stream_auto_create = json_get_bool(d, "auto_create");
             cfg.stream_max_packet = json_get_uint32(d, "max_packet", 100u << 20);

@@ -109,6 +109,13 @@ bool stream_run::start(std::string& why)
     if (const char* lose = socketley::settings::text("SOCKETLEY_STREAM_LOSE_ANSWERS"))
         m_lose_prefix = lose;
     m_shards = std::max<uint32_t>(1, m_owner.get_shards());
+    if (const std::string_view nodes = m_owner.get_nodes(); !nodes.empty())
+    {
+        if (!load_nodes(std::string(nodes), m_nodes, why))
+            return false;
+        m_clustered = m_nodes.nodes.size() > 1;
+        m_node_number = m_nodes.self_node()->number;
+    }
     m_one_broker = m_shards > 1 && m_owner.get_no_cluster();
     m_port = m_owner.effective_port();
     m_state_dir = stream_state_dir(m_owner.get_name());
@@ -1062,6 +1069,24 @@ void stream_run::send_frame(const std::shared_ptr<kconn>& c, int16_t, int16_t, i
 std::string stream_run::partition_dir(std::string_view topic, int32_t index) const
 {
     return m_data_dir + "/" + std::string(topic) + "-" + std::to_string(index);
+}
+
+std::vector<stream_run::broker_entry> stream_run::cluster_brokers(const kconn* c) const
+{
+    std::vector<broker_entry> out;
+    const uint32_t per = m_one_broker ? 1u : m_shards;
+    const cluster_node* me = m_nodes.self_node();
+    for (uint32_t s = 0; s < per; ++s)
+        out.push_back({broker_id(s), c ? advertised_host(*c) : std::string(), broker_port(s), me ? me->rack : std::string()});
+    for (const auto& n : m_nodes.nodes)
+    {
+        if (me && n.number == me->number)
+            continue;
+        for (uint32_t s = 0; s < per; ++s)
+            out.push_back({broker_of(n.number, m_one_broker ? 0 : s), n.client_host,
+                           static_cast<uint16_t>(per > 1 ? n.client_port + 1 + s : n.client_port), n.rack});
+    }
+    return out;
 }
 
 uint16_t stream_run::broker_port(uint32_t shard) const

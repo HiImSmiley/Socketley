@@ -36,6 +36,7 @@
 #include "stream_scram.h"
 #include "stream_topics.h"
 #include "stream_principal_map.h"
+#include "stream_nodes.h"
 #include "stream_web.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
@@ -576,7 +577,23 @@ private:
     void recover_producer(partition& p, const seglog::batch_view& b);
 
     // Brokers as the metadata names them.
-    int32_t broker_id(uint32_t shard) const { return m_one_broker ? 0 : static_cast<int32_t>(shard); }
+    int32_t broker_id(uint32_t shard) const
+    {
+        return broker_of(m_node_number, m_one_broker ? 0 : shard);
+    }
+    // The cluster (--nodes): every node's brokers as clients reach them, this node's own first-hand; one node
+    // without it. Each node runs as many shards as this one.
+    struct broker_entry
+    {
+        int32_t id;
+        std::string host;
+        uint16_t port;
+        std::string rack;
+    };
+    std::vector<broker_entry> cluster_brokers(const kconn* c) const;
+    nodes_config m_nodes;
+    bool m_clustered{false};
+    uint32_t m_node_number{0};
     uint16_t broker_port(uint32_t shard) const;
     std::string advertised_host(const kconn& c) const;
     // A script's read at the end of a partition, answered when records come or its wait runs out.

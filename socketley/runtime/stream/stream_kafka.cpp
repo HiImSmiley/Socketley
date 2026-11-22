@@ -709,14 +709,16 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
     if (!q.decode(r, v))
         return bad_request(c);
     k::MetadataResponse resp;
+    std::deque<std::string> keep_meta;
     const std::string host = advertised_host(*c);
-    for (uint32_t s = 0; s < (m_one_broker ? 1u : m_shards); ++s)
+    for (const auto& be : cluster_brokers(c.get()))
     {
         auto& b = resp.brokers.emplace_back();
-        b.node_id = broker_id(s);
-        b.host = host;
-        b.port = broker_port(s);
-        b.rack_null = true;
+        b.node_id = be.id;
+        b.host = keep_meta.emplace_back(be.host);
+        b.port = be.port;
+        b.rack = keep_meta.emplace_back(be.rack);
+        b.rack_null = be.rack.empty();
     }
     resp.cluster_id = m_cluster_id;
     resp.cluster_id_null = false;
@@ -3482,13 +3484,15 @@ bool stream_run::describe_cluster(const std::shared_ptr<kconn>& c, int16_t v, in
     resp.cluster_id = m_cluster_id;
     resp.controller_id = 0;
     resp.cluster_authorized_operations = INT32_MIN;
-    for (uint32_t s = 0; s < (m_one_broker ? 1u : m_shards); ++s)
+    std::deque<std::string> keep_hosts;
+    for (const auto& be : cluster_brokers(c.get()))
     {
         auto& b = resp.brokers.emplace_back();
-        b.broker_id = broker_id(s);
-        b.host = host;
-        b.port = broker_port(s);
-        b.rack_null = true;
+        b.broker_id = be.id;
+        b.host = keep_hosts.emplace_back(be.host.empty() ? host : be.host);
+        b.port = be.port;
+        b.rack = keep_hosts.emplace_back(be.rack);
+        b.rack_null = be.rack.empty();
     }
     respond(c, 60, v, corr, resp);
     return true;

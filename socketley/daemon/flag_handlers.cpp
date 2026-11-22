@@ -2909,6 +2909,15 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
             sm->set_partitions(static_cast<uint32_t>(n));
             return 0;
         }
+        // The cluster this stream is a node of: self, node, voters and key lines, as storage's --nodes has them.
+        case fnv1a("--nodes"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--nodes requires the absolute path of a file of the cluster's nodes\n";
+                return 1;
+            }
+            sm->set_nodes(pa.args[++i]);
+            return 0;
         // Kafka's ssl.principal.mapping.rules: RULE:pattern/replacement/[L|U] and DEFAULT, comma-separated.
         case fnv1a("--principal-rules"):
             if (next.empty())

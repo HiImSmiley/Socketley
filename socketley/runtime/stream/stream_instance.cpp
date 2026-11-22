@@ -1,5 +1,6 @@
 #include "stream_instance.h"
 #include "stream_principal_map.h"
+#include "stream_nodes.h"
 #include "../../shared/persist/sync_mode.h"
 
 #include "../../shared/ipc/stream_command.h"
@@ -61,9 +62,19 @@ std::string stream_instance::config_refusal() const
         return "stream: --fsync requires always, interval or never\n";
     if (m_web != 0 && (m_web == port || (get_shards() > 1 && !m_no_cluster && m_web > port && m_web <= port + get_shards())))
         return "stream: --web " + std::to_string(m_web) + " is a Kafka port of this stream; give it a port of its own\n";
-    if (m_replicas > 1)
-        return "stream: --replicas " + std::to_string(m_replicas) +
-               " needs as many nodes, and a stream without --nodes is one: every topic has one copy\n";
+    size_t nodes = 1;
+    if (!m_nodes.empty())
+    {
+        if (m_nodes.front() != '/')
+            return "stream: --nodes requires the absolute path of a file of the cluster's nodes\n";
+        socketley::stream::nodes_config cfg;
+        if (std::string why; !socketley::stream::load_nodes(m_nodes, cfg, why))
+            return "stream: --nodes " + why + "\n";
+        nodes = cfg.nodes.size();
+    }
+    if (m_replicas > nodes)
+        return "stream: --replicas " + std::to_string(m_replicas) + " needs as many nodes, and this stream has " +
+               std::to_string(nodes) + (m_nodes.empty() ? " (no --nodes)" : "") + "\n";
     if (!m_principal_rules.empty())
     {
         if (get_ca_path().empty())

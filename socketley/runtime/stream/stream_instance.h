@@ -73,6 +73,9 @@ public:
     // Who is told of the stream's own events: topics made, grown and deleted, the logs full (--notify-targets).
     void set_notify_targets(std::string_view path) { m_notify = std::string(path); }
     std::string_view get_notify_targets() const { return m_notify; }
+    // The cluster this stream is a node of (--nodes, P2): a file of its nodes, voters and key.
+    void set_nodes(std::string_view path) { m_nodes = std::string(path); }
+    std::string_view get_nodes() const { return m_nodes; }
     // How a client certificate's subject becomes its principal, Kafka's ssl.principal.mapping.rules
     // (--principal-rules); empty for its common name.
     void set_principal_rules(std::string_view r) { m_principal_rules = std::string(r); }
@@ -140,6 +143,7 @@ private:
     std::string m_dns;
     std::string m_notify;
     std::string m_principal_rules;
+    std::string m_nodes;
     std::string m_topics;
     bool m_auto_create{false};
     uint32_t m_max_packet{100u << 20};
