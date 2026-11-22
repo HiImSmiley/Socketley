@@ -21394,6 +21394,19 @@ that is over
 and
 .B !~
 read every line;
+.B "| json"
+and
+.B "| logfmt"
+make a line's fields its labels (nested JSON joined by
+.BR _ ,
+a name a stream already has given
+.BR _extracted ,
+a line that is no JSON marked
+.BR __error__=JSONParserErr ),
+for label filters after them
+.RB ( "| status >= 500" ,
+.BR "| path =~ \(dq/api.*\(dq" )
+and for the groupings of metric queries;
 .IP \(bu 2
 .BR /metrics ,
 with the runtime's own figures.
