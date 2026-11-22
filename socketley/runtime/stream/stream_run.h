@@ -805,7 +805,6 @@ private:
     std::string m_acl_api_stamp;
     scram_store m_scram;
     std::string m_scram_stamp;
-    uint64_t m_acl_denied{0};
     std::string m_users_stamp;
     // A hash no password matches, checked for a name nobody has so it costs what a real one does.
     std::string m_stand_in_hash;
