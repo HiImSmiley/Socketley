@@ -446,7 +446,11 @@ bool search_run::ts_document(const jvalue& meta, jvalue& doc, bool whole, std::s
         if (!good)
         {
             why = "Field `" + name + "` must be " +
-                  (type == "string" ? std::string("a string") : type.ends_with("[]") ? "an array of " + type.substr(0, type.size() - 2) : "a " + type) + ".";
+                  (type == "string" ? std::string("a string")
+                   : type.ends_with("[]") ? "an array of " + type.substr(0, type.size() - 2)
+                   : type.starts_with("int") || type.starts_with("o") ? "an " + type
+                                                                       : "a " + type) +
+                  ".";
             return false;
         }
     }

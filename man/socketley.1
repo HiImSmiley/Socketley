@@ -22997,7 +22997,52 @@ are the master key: an admin key may do everything,
 included, and the keys made there are derived from the first admin key as
 Meilisearch derives them from its master key, so the SDKs' default search and
 admin keys and their tenant tokens work. A key of the file that is not admin
-searches and reads every index. The Typesense API comes later.
+searches and reads every index.
+.PP
+.B TYPESENSE.
+With
+.B \-\-apis
+naming
+.BR typesense ,
+the port answers Typesense's clients (its SDKs, Laravel Scout's driver,
+typesense\-instantsearch\-adapter), told apart by the
+.B X\-TYPESENSE\-API\-KEY
+header and the paths
+.BR /collections ,
+.B /multi_search
+and
+.BR /aliases :
+collections with their fields (checked on every write as Typesense checks
+them), documents one by one or by
+.B import
+(JSONL, a line of answer each,
+.BR action=create|upsert|update|emplace )
+and
+.BR export ,
+deletion by
+.BR filter_by ,
+searches with
+.BR q ,
+.BR query_by ,
+.BR filter_by ,
+.BR sort_by ,
+.BR facet_by ,
+.BR group_by ,
+paging and highlights,
+.B /multi_search
+(with
+.BR union ),
+synonyms, overrides (pinned and hidden documents per query, with a filter
+and a time), aliases, and
+.B /keys
+with Typesense's scoped keys, whose embedded
+.B filter_by
+joins every search's. A search runs as a Meilisearch search of the same index,
+so keys, tenant tokens and rights hold alike; a
+.B sort_by
+without
+.B _text_match
+first still ranks by the words before its fields.
 .PP
 .B ELASTICSEARCH.
 The same port answers Elasticsearch's clients (the official ones of version
