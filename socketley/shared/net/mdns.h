@@ -47,6 +47,9 @@ struct record
 // `name` (lower case wire, ending in .local) of `qtype` asked on the link: the records of the first answer that has
 // any of the name, true when one came within `timeout_ms`; the TTLs already cut to 10 s (RFC 6762 5.1).
 bool one_shot(std::string_view name, uint16_t qtype, int timeout_ms, std::vector<record>& out);
+// One answer's records of `name` of `qtype` (ANY for all) taken into `out`, as one_shot() takes them: the answer section
+// alone, data with its names expanded, TTLs cut to 10 s. For a fuzzer, and one_shot itself.
+void take_answer(const uint8_t* buf, size_t n, std::string_view name, uint16_t qtype, std::vector<record>& out);
 
 class responder
 {
@@ -61,6 +64,12 @@ public:
     // The services to answer and announce, replacing those before (the gone ones said goodbye to).
     void set_services(std::vector<service> s);
     void stop();
+
+    // The answer to question `q` of `n` bytes, empty for none; `legacy` for a querier on a port other than 5353,
+    // answered under its ID with its question; `unicast` says it goes back to the querier. No socket is touched:
+    // answer() sends what this makes, and a fuzzer asks it with set_identity() in place of start().
+    std::string reply(const uint8_t* q, size_t n, bool legacy, bool& unicast);
+    void set_identity(std::string host_label, std::vector<std::pair<int, uint32_t>> ifaces);
 
     struct counters
     {

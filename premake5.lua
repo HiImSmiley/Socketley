@@ -2677,6 +2677,25 @@ project "fuzz_dns_filter"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: multicast DNS, the responder's replies and a one-shot querier's answers ───
+
+project "fuzz_mdns"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_mdns.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/net/mdns.cpp",
+        "socketley/shared/dns/wire.cpp"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: DNSSEC validation of the sets an upstream sends, and its budget ───
 
 project "fuzz_dns_validator"

@@ -165,23 +165,28 @@ bool one_shot(std::string_view name, uint16_t qtype, int timeout_ms, std::vector
         if (n < static_cast<ssize_t>(dns::header_len) || !(buf[2] & 0x80) || ntohs(from.sin_port) != port ||
             !local_source(from.sin_addr.s_addr) || (dns::rd16(buf) != id && dns::rd16(buf) != 0))
             continue;
-        dns::record_reader rr(buf, static_cast<size_t>(n));
-        dns::record_view r;
-        while (rr.next(r))
-        {
-            if (r.section != 0 || r.owner_name() != name || (qtype != dns::type::ANY && r.type != qtype))
-                continue;
-            record x;
-            x.owner.assign(r.owner_name());
-            x.type = r.type;
-            x.ttl = std::min<uint32_t>(r.ttl, 10);
-            if (!dns::expand_rdata(buf, static_cast<size_t>(n), r.type, r.rdata_at, r.rdlen, x.rdata))
-                x.rdata.assign(reinterpret_cast<const char*>(rr.rdata(r)), r.rdlen);
-            out.push_back(std::move(x));
-        }
+        take_answer(buf, static_cast<size_t>(n), name, qtype, out);
     }
     ::close(fd);
     return !out.empty();
+}
+
+void take_answer(const uint8_t* buf, size_t n, std::string_view name, uint16_t qtype, std::vector<record>& out)
+{
+    dns::record_reader rr(buf, n);
+    dns::record_view r;
+    while (rr.next(r))
+    {
+        if (r.section != 0 || r.owner_name() != name || (qtype != dns::type::ANY && r.type != qtype))
+            continue;
+        record x;
+        x.owner.assign(r.owner_name());
+        x.type = r.type;
+        x.ttl = std::min<uint32_t>(r.ttl, 10);
+        if (!dns::expand_rdata(buf, n, r.type, r.rdata_at, r.rdlen, x.rdata))
+            x.rdata.assign(reinterpret_cast<const char*>(rr.rdata(r)), r.rdlen);
+        out.push_back(std::move(x));
+    }
 }
 
 responder::~responder()
@@ -380,14 +385,46 @@ void responder::announce(const std::vector<service>& list, uint32_t ttl)
 
 void responder::answer(const uint8_t* q, size_t n, const sockaddr_in& from, int ifindex)
 {
-    if (n < dns::header_len || (q[2] & 0x80) || ((q[2] >> 3) & 0x0F) != 0)
+    bool unicast = false;
+    const std::string msg = reply(q, n, ntohs(from.sin_port) != port, unicast);
+    if (msg.empty())
         return;
-    const bool legacy = ntohs(from.sin_port) != port;
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    if (unicast)
+        to = from;
+    else
+    {
+        to.sin_port = htons(port);
+        to.sin_addr.s_addr = htonl(group_addr);
+        for (const auto& [idx, addr] : m_ifaces)
+            if (idx == ifindex)
+            {
+                ip_mreqn m{};
+                m.imr_ifindex = idx;
+                m.imr_address.s_addr = addr;
+                ::setsockopt(m_fd, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m);
+            }
+    }
+    if (::sendto(m_fd, msg.data(), msg.size(), 0, reinterpret_cast<const sockaddr*>(&to), sizeof to) >= 0)
+        ++m_c.answers;
+}
+
+void responder::set_identity(std::string host_label, std::vector<std::pair<int, uint32_t>> ifaces)
+{
+    m_host = std::move(host_label);
+    m_ifaces = std::move(ifaces);
+}
+
+std::string responder::reply(const uint8_t* q, size_t n, bool legacy, bool& unicast)
+{
+    unicast = legacy;
+    if (n < dns::header_len || (q[2] & 0x80) || ((q[2] >> 3) & 0x0F) != 0)
+        return {};
     const uint16_t qd = dns::rd16(q + 4);
     size_t at = dns::header_len;
     std::string body;
     uint16_t count = 0;
-    bool unicast = legacy;
     std::string questions;
     for (uint16_t i = 0; i < qd; ++i)
     {
@@ -395,7 +432,7 @@ void responder::answer(const uint8_t* q, size_t n, const sockaddr_in& from, int 
         size_t next = 0;
         const size_t nl = dns::read_name(q, n, at, nm, next);
         if (nl == 0 || next + 4 > n)
-            return;
+            return {};
         const std::string_view name(reinterpret_cast<const char*>(nm), nl);
         const uint16_t qtype = dns::rd16(q + next), qclass = dns::rd16(q + next + 2);
         unicast = unicast || (qclass & 0x8000);
@@ -420,7 +457,7 @@ void responder::answer(const uint8_t* q, size_t n, const sockaddr_in& from, int 
         at = next + 4;
     }
     if (count == 0)
-        return;
+        return {};
     std::string msg(dns::header_len, '\0');
     auto* h = reinterpret_cast<uint8_t*>(msg.data());
     // A legacy query is answered under its ID with its question; a multicast answer carries neither.
@@ -433,25 +470,7 @@ void responder::answer(const uint8_t* q, size_t n, const sockaddr_in& from, int 
     dns::wr16(h + 2, 0x8400);
     dns::wr16(h + 6, count);
     msg += body;
-    sockaddr_in to{};
-    to.sin_family = AF_INET;
-    if (unicast)
-        to = from;
-    else
-    {
-        to.sin_port = htons(port);
-        to.sin_addr.s_addr = htonl(group_addr);
-        for (const auto& [idx, addr] : m_ifaces)
-            if (idx == ifindex)
-            {
-                ip_mreqn m{};
-                m.imr_ifindex = idx;
-                m.imr_address.s_addr = addr;
-                ::setsockopt(m_fd, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m);
-            }
-    }
-    if (::sendto(m_fd, msg.data(), msg.size(), 0, reinterpret_cast<const sockaddr*>(&to), sizeof to) >= 0)
-        ++m_c.answers;
+    return msg;
 }
 
 void responder::run()
