@@ -178,7 +178,11 @@ void object_store::move_slot(std::shared_ptr<move_state> mv)
                     return;
                 }
                 uint64_t at = 0;
-                auto slot = std::make_shared<std::string>(encode_rename_slot(d, mv->to, mv->from, at));
+                // The file keeps the id it had under its old key (8.2.1): in the slot for a start that reads the
+                // header, and in the meta the new key's owner indexes it with.
+                const uint64_t fid = file_id_of(mv->meta, mv->bname, mv->from);
+                set_file_id(mv->meta, fid);
+                auto slot = std::make_shared<std::string>(encode_rename_slot(d, mv->to, mv->from, at, fid));
                 if (slot->empty())
                 {
                     move_end(mv, st::not_supported);

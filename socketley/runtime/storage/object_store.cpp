@@ -3046,8 +3046,9 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
     cs->cb         = std::move(cb);
     cs->who        = std::move(who);
     cs->algo       = algo;
-    // The copy is a new object, whose version only its owner gives.
+    // The copy is a new object, whose version only its owner gives, and a new file with an id of its own.
     clear_version_extra(cs->meta);
+    erase_if(cs->meta.extra, [](const auto& e) { return e.first == file_id_extra; });
     ++db->active_ops;
     ++m_inflight;
 

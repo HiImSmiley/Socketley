@@ -7,6 +7,8 @@
 #include <mutex>
 #include <unordered_map>
 
+#include <openssl/sha.h>
+
 #include "compression.h"
 #include "../../shared/util/crc.h"
 #include "../../shared/util/byte_codec.h"
@@ -660,6 +662,58 @@ const std::string* extra_of(const object_meta& m, std::string_view name)
     return nullptr;
 }
 
+}   // namespace
+
+uint64_t default_file_id(std::string_view bucket, std::string_view key)
+{
+    std::string in;
+    in.reserve(bucket.size() + 1 + key.size());
+    in.append(bucket);
+    in.push_back('\0');
+    in.append(key);
+    unsigned char md[SHA256_DIGEST_LENGTH];
+    ::SHA256(reinterpret_cast<const unsigned char*>(in.data()), in.size(), md);
+    uint64_t id = 0;
+    for (int i = 0; i < 8; ++i)
+        id = id << 8 | md[i];
+    return id ? id : 1;
+}
+
+bool recorded_file_id(const object_meta& m, uint64_t& id)
+{
+    const std::string* v = extra_of(m, file_id_extra);
+    if (!v || v->size() != 16)
+        return false;
+    uint64_t x = 0;
+    const auto [end, ec] = std::from_chars(v->data(), v->data() + v->size(), x, 16);
+    if (ec != std::errc{} || end != v->data() + v->size() || x == 0)
+        return false;
+    id = x;
+    return true;
+}
+
+uint64_t file_id_of(const object_meta& m, std::string_view bucket, std::string_view key)
+{
+    uint64_t id = 0;
+    return recorded_file_id(m, id) ? id : default_file_id(bucket, key);
+}
+
+void set_file_id(object_meta& m, uint64_t id)
+{
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(id));
+    for (auto& [n, v] : m.extra)
+        if (n == file_id_extra)
+        {
+            v.assign(hex, 16);
+            return;
+        }
+    m.extra.emplace_back(std::string(file_id_extra), std::string(hex, 16));
+}
+
+namespace
+{
+
 // Hands each item of a comma-separated list to `take`, false when one is refused.
 template <typename F>
 bool each_item(std::string_view v, F take)
@@ -1198,6 +1252,10 @@ decoded_header decode_object_header(std::string_view bytes)
         else
             read_fs_field(d.fs, tag, v);
     }
+    // A rename writes the id into the slot alone, the header's own fields staying the old key's: the index takes it
+    // from there, so a start that reads the headers keeps it.
+    if (uint64_t recorded = 0; d.fs.file_id && !recorded_file_id(d.meta, recorded))
+        set_file_id(d.meta, d.fs.file_id);
     if (!d.lock_slot)
     {
         set_tags_extra(d.meta, tags);
@@ -1276,18 +1334,28 @@ std::string encode_tag_slot(const decoded_header& d, const object_meta& want, ui
     return slot_with(d, want, d.slot_kind, d.slot_fields, at);
 }
 
-std::string encode_rename_slot(const decoded_header& d, std::string_view key, std::string_view from, uint64_t& at)
+std::string encode_rename_slot(const decoded_header& d, std::string_view key, std::string_view from, uint64_t& at,
+                               uint64_t file_id)
 {
     std::string fields;
     put_field(fields, static_cast<uint8_t>(slot_field::key), key);
     if (!from.empty())
         put_field(fields, static_cast<uint8_t>(slot_field::moved_from), from);
+    bool has_id = false;
     for (reader f{d.slot_fields}; !f.in.empty();)
     {
         const uint8_t tag = static_cast<uint8_t>(f.raw(1)[0]);
         const std::string_view v = f.str();
+        has_id = has_id || tag == static_cast<uint8_t>(slot_field::file_id);
         if (tag != static_cast<uint8_t>(slot_field::key) && tag != static_cast<uint8_t>(slot_field::moved_from))
             put_field(fields, tag, v);
+    }
+    // The id the file had under its old key, which it keeps under the new one (8.2.1).
+    if (file_id && !has_id)
+    {
+        char b[8];
+        bytes::store64(b, file_id);
+        put_field(fields, static_cast<uint8_t>(slot_field::file_id), std::string_view(b, 8));
     }
     return slot_with(d, d.meta, std::max(d.slot_kind, fields_slot_kind), fields, at);
 }
@@ -1306,9 +1374,9 @@ std::string slot_fields_to_carry(const decoded_header& d)
 }
 
 std::string encode_object_header_carrying(std::string_view key, const object_meta& m, std::string_view fields,
-                                          bool& carried)
+                                          bool& carried, size_t min_len)
 {
-    std::string h = encode_object_header(key, m);
+    std::string h = encode_object_header(key, m, min_len);
     carried = true;
     if (fields.empty())
         return h;

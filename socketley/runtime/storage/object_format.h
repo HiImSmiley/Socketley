@@ -320,6 +320,18 @@ std::string_view storage_class_of(const object_meta& m);
 // The extra entry a multipart object's part sizes are kept in: one size when
 // every part but the last has it, else every size, comma-separated.
 inline constexpr std::string_view part_sizes_extra = "x-socketley-part-sizes";
+// The file id the file layer gave the object (8.2.1), 16 hex digits: written the first time the file layer changes
+// or renames it, so it stays the same through renames; never shown as a header.
+inline constexpr std::string_view file_id_extra = "x-socketley-fid";
+
+// The first 64 bits of SHA-256(bucket, key), never 0: the id of a file the file layer has not changed or renamed yet.
+uint64_t default_file_id(std::string_view bucket, std::string_view key);
+// The id `m` records, false for one with none.
+bool recorded_file_id(const object_meta& m, uint64_t& id);
+// The id a file is known by: the recorded one, else the default of its key.
+uint64_t file_id_of(const object_meta& m, std::string_view bucket, std::string_view key);
+// Records `id` in `m` (in place of any other), at a fixed width, so a header's length does not depend on it.
+void set_file_id(object_meta& m, uint64_t id);
 // The longest list kept, so the header stays within its bounds; a longer one is not recorded.
 inline constexpr size_t max_part_sizes_bytes = 4096;
 
@@ -643,14 +655,15 @@ std::string encode_tag_slot(const decoded_header& d, const object_meta& want, ui
 std::string encode_tag_slot(const decoded_header& d, std::string_view tags, uint64_t& at);
 // The slot that renames the object `d` decoded to `key`, from `from` while the file is still at that key's path
 // (empty once it is not), keeping its tags, lock, replication status and other fields; empty when there is no room.
-std::string encode_rename_slot(const decoded_header& d, std::string_view key, std::string_view from, uint64_t& at);
+std::string encode_rename_slot(const decoded_header& d, std::string_view key, std::string_view from, uint64_t& at,
+                               uint64_t file_id = 0);
 // The fields of `d`'s slot that a header written again must carry (the fs part and those this version does not know),
 // without the key and a rename in flight, which the new header's own key replaces.
 std::string slot_fields_to_carry(const decoded_header& d);
 // encode_object_header() with `fields` in a slot of its padding, so a header written again (an ACL, tags past the
 // slot's room) keeps them; `carried` false when there was no room, and the header is then without them.
 std::string encode_object_header_carrying(std::string_view key, const object_meta& m, std::string_view fields,
-                                          bool& carried);
+                                          bool& carried, size_t min_len = 0);
 // The fs part alone, in the fields' own encoding, for a header change that carries it to the key's owner.
 std::string encode_fs_part(const decoded_header::fs_fields& fs);
 // False for bytes that are no field list.

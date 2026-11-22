@@ -104,9 +104,10 @@ bool ip_of(const std::string& text, client_ip& out)
     return true;
 }
 
+// A folder's or an implicit name's id, as a file's before the file layer records one (8.2.1).
 uint64_t id_of(std::string_view bucket, std::string_view key)
 {
-    return std::hash<std::string>{}(std::string(bucket) + '\n' + std::string(key)) | 1;
+    return default_file_id(bucket, key);
 }
 
 fs::node file_node(std::string_view bucket, std::string_view key, const object_meta& m)
@@ -116,7 +117,7 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
     n.size     = m.size;
     n.mtime_ms = m.mtime_ms;
     n.etag     = m.etag();
-    n.file_id  = id_of(bucket, key);
+    n.file_id  = file_id_of(m, bucket, key);
     return n;
 }
 
@@ -713,6 +714,9 @@ public:
             m_under_off = o.data_off;
             m_under_size = o.meta.size;
             m_under_meta = o.meta;
+            m_under_fs = encode_fs_part(o.fs);
+            if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
+                set_file_id(m_base, fid);
             m_prior_known = false;
             m_size = o.meta.size;
             if (::ftruncate(m_fd, static_cast<off_t>(m_hdr + m_size)) < 0)
@@ -1227,7 +1231,9 @@ private:
                 end_in_place(cb, me);
                 return;
             }
-            auto header = std::make_shared<std::string>(encode_object_header(m_key, meta, m_hdr));
+            bool carried = true;
+            auto header = std::make_shared<std::string>(
+                encode_object_header_carrying(m_key, meta, m_under_fs, carried, m_hdr));
             // A header that outgrew its room is the copying commit's to make.
             if (header->size() != m_hdr)
             {
@@ -1295,7 +1301,9 @@ private:
     void apply_in_place(object_meta meta, std::shared_ptr<std::vector<part_digest>> parts, uint64_t part,
                         std::function<void(fs::fs_err)> cb)
     {
-        auto header = std::make_shared<std::string>(encode_object_header(m_key, meta, m_under_off));
+        bool carried = true;
+        auto header = std::make_shared<std::string>(
+            encode_object_header_carrying(m_key, meta, m_under_fs, carried, m_under_off));
         auto plan = std::make_shared<apply_plan>();
         auto src = std::make_shared<std::vector<uint64_t>>();
         plan->key = m_key;
@@ -1831,6 +1839,8 @@ private:
         return true;
     }
     object_meta  m_under_meta;
+    // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
+    std::string  m_under_fs;
     std::map<uint64_t, uint64_t> m_written;
     // The parts' digests of that version, once known, and what the last commit made, which a staging made anew is
     // read over.
@@ -2861,6 +2871,9 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         object_meta base;
         m_run.replication_mark(s.bucket, key, base, false, false);
         reserve_checksum(base, default_checksum_algo);
+        // The file layer changes the object: its id is written down now (8.2.1), the key's until the object below it
+        // says another (a file renamed before), at one width so the header's room does not depend on which.
+        set_file_id(base, default_file_id(s.bucket, key));
         const bool in_place = !m_run.m_store.bucket_encrypts(s.bucket);
         const bool versioned = m_run.m_store.bucket_versioning(s.bucket) != versioning::off;
         // Room for what the commit adds: the parts' size and, in a versioned bucket, the version it is given.
