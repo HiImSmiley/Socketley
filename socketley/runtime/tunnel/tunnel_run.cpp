@@ -42,6 +42,8 @@ constexpr size_t max_legs = 4096;
 constexpr size_t max_head = 16 * 1024;
 constexpr int64_t ping_every = 15;
 constexpr int64_t silent_limit = 45;
+// An agent's dial the edge has not answered with its upgrade in this long is given up and made again.
+constexpr int64_t answer_limit = 30;
 constexpr int64_t max_backoff = 30;
 // A share holds two hours unless asked for less or more, a day at most, and each person and the edge hold only so many.
 constexpr int64_t share_default_s = 2 * 3600;
@@ -183,6 +185,7 @@ struct upstream_conn : http::server_conn
     SSL* ssl{nullptr};
     bool handshaken{false};
     std::string head;
+    int64_t dialled_at{wall::now_sec()};
     ~upstream_conn() override
     {
         if (ssl)
@@ -606,6 +609,9 @@ void tunnel_run::tick()
         }
         if (now - l->last_heard > silent_limit)
         {
+            LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": the link " +
+                      (m_edge ? "of \"" + l->who + "\"" : "to " + m_host) + " was silent for " +
+                      std::to_string(silent_limit) + " s and is closed").c_str());
             if (auto t = l->transport.lock())
                 transports.close_conn(t);
             continue;
@@ -631,8 +637,23 @@ void tunnel_run::tick()
         reload_agents();
         m_front->srv.sweep(now, 30);
     }
-    else if (m_up->srv.empty() && now >= m_next_dial)
-        dial_edge();
+    else
+    {
+        // A dial whose upgrade never came would hold the agent off the edge for good, since a new dial waits for none.
+        std::vector<std::shared_ptr<http::server_conn>> unanswered;
+        m_up->srv.for_each([&](const std::shared_ptr<http::server_conn>& c) {
+            if (const auto& u = static_cast<const upstream_conn&>(*c); !u.l && now - u.dialled_at > answer_limit)
+                unanswered.push_back(c);
+        });
+        for (const auto& c : unanswered)
+        {
+            LOG_INFO(("tunnel " + std::string(m_owner.get_name()) + ": " + m_host + " did not answer within " +
+                      std::to_string(answer_limit) + " s; dialling again").c_str());
+            m_up->srv.close_conn(c);
+        }
+        if (m_up->srv.empty() && now >= m_next_dial)
+            dial_edge();
+    }
     // The legs keep their streams open, so no sweep closes them; what a burst left in a quiet one is given back.
     for (auto& [name, h] : m_listeners)
         h->srv.trim(now);
