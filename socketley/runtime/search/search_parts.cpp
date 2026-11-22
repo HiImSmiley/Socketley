@@ -398,7 +398,7 @@ void search_run::repartition(std::vector<task*> batch, batch_fail fail_all, batc
         });
     jvalue s;
     json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(s);
-    auto settings = std::make_shared<index_settings>(typed_settings(s));
+    auto settings = std::make_shared<index_settings>(typed_settings(s, dictionaries_dir()));
     const std::string settings_text = ix->settings_json;
     auto b = std::make_shared<std::vector<task*>>(std::move(batch));
     m_lane.submit(0, [dir = index_dir(tmp)] { remove_tree(dir); }, [=, this, a = std::shared_ptr<api_index>(std::move(a))]() mutable {
@@ -477,7 +477,7 @@ void search_run::on_apply(uint64_t ticket, std::string_view payload)
     {
         jvalue s;
         json::json_reader(a.settings, json::json_policy{64, true, false, false}).document(s);
-        settings = std::make_shared<index_settings>(typed_settings(s));
+        settings = std::make_shared<index_settings>(typed_settings(s, dictionaries_dir()));
         settings_text = a.settings;
     }
     // The changes read back, each to the partition its key gives; a filter or a clear to every one.

@@ -608,7 +608,26 @@ bool search_run::es_exists(const std::string& uid, const std::string& key) const
     return v && v->find_key(key).has_value();
 }
 
-std::vector<uint64_t> search_run::es_create_index(const std::string& uid, const jvalue* mappings)
+// The dictionary an index's analysis asks for by its tokenizer or analyzer: kuromoji (Japanese), nori (Korean) or
+// smartcn (Chinese), a file of that name in the dictionaries directory; empty for none.
+static std::string es_segmentation(const jvalue* settings)
+{
+    const jvalue* idx = settings ? es_at(*settings, "index") : nullptr;
+    const jvalue* analysis = settings ? es_at(idx ? *idx : *settings, "analysis") : nullptr;
+    if (!analysis)
+        return {};
+    for (const char* group : {"analyzer", "tokenizer"})
+        if (const jvalue* g = es_at(*analysis, group); g && g->k == jvalue::kind::object)
+            for (const auto& [name, spec] : g->members)
+                for (const char* key : {"type", "tokenizer"})
+                    if (const jvalue* t = es_at(spec, key))
+                        for (const char* family : {"kuromoji", "nori", "smartcn"})
+                            if (const std::string v = text_of(*t); v == family || v == std::string(family) + "_tokenizer")
+                                return family;
+    return {};
+}
+
+std::vector<uint64_t> search_run::es_create_index(const std::string& uid, const jvalue* mappings, const jvalue* settings)
 {
     std::vector<uint64_t> tasks;
     task t;
@@ -650,6 +669,13 @@ std::vector<uint64_t> search_run::es_create_index(const std::string& uid, const 
     }
     if (!dates.items.empty())
         patch.members.emplace_back("x-socketley-dates", dates);
+    if (const std::string family = es_segmentation(settings); !family.empty())
+    {
+        jvalue sg;
+        sg.k = jvalue::kind::string;
+        sg.s = family;
+        patch.members.emplace_back("x-socketley-segmentation", sg);
+    }
     if (!mapping.members.empty())
         patch.members.emplace_back("x-socketley-mapping", mapping);
     if (!patch.members.empty())
@@ -672,6 +698,7 @@ void search_run::es_auto_create(const std::string& uid, std::vector<uint64_t>& t
         return;
     // An index template whose pattern matches gives the new index its mapping.
     const jvalue* mappings = nullptr;
+    const jvalue* settings = nullptr;
     int best = -1;
     for (const auto& [name, tpl] : m_es_templates)
     {
@@ -687,10 +714,11 @@ void search_run::es_auto_create(const std::string& uid, std::vector<uint64_t>& t
             if (const jvalue* t = es_at(tpl, "template"))
             {
                 mappings = es_at(*t, "mappings");
+                settings = es_at(*t, "settings");
                 best = prio;
             }
     }
-    for (const uint64_t u : es_create_index(uid, mappings))
+    for (const uint64_t u : es_create_index(uid, mappings, settings))
         tasks.push_back(u);
     m_es_creating.insert(uid);
 }
@@ -2069,7 +2097,7 @@ search_run::response search_run::route_es(request& r)
             if (const jvalue* settings = es_at(body, "settings"))
                 if (const std::string bad = es_check_analysis(*settings); !bad.empty())
                     return fail(400, "illegal_argument_exception", bad);
-            const auto tasks = es_create_index(uid, es_at(body, "mappings"));
+            const auto tasks = es_create_index(uid, es_at(body, "mappings"), es_at(body, "settings"));
             m_es_creating.insert(uid);
             if (const jvalue* als = es_at(body, "aliases"); als && als->k == jvalue::kind::object)
             {
@@ -2297,7 +2325,8 @@ std::string search_run::es_check_analysis(const jvalue& settings) const
     if (!analysis)
         return {};
     static constexpr std::string_view tokenizers[] = {"standard", "whitespace", "letter", "lowercase", "classic",
-                                                       "uax_url_email", "icu_tokenizer", "keyword"};
+                                                       "uax_url_email", "icu_tokenizer", "keyword",
+                                                       "kuromoji_tokenizer", "nori_tokenizer", "smartcn_tokenizer"};
     static constexpr std::string_view filters[] = {"lowercase", "asciifolding", "icu_folding", "trim", "unique",
                                                     "elision", "cjk_width"};
     for (const char* group : {"analyzer", "tokenizer", "filter", "char_filter", "normalizer"})
@@ -2308,7 +2337,8 @@ std::string search_run::es_check_analysis(const jvalue& settings) const
                 const std::string type = t ? text_of(*t) : std::string();
                 if (std::string_view(group) == "analyzer")
                 {
-                    if (type != "custom" && type != "standard" && type != "simple" && !type.empty())
+                    if (type != "custom" && type != "standard" && type != "simple" && type != "kuromoji" &&
+                        type != "nori" && type != "smartcn" && !type.empty())
                         return "analyzer [" + name + "] of type [" + type +
                                "] is not served: socketley cuts text as its index does (lower case, marks folded)";
                     if (const jvalue* tk = es_at(spec, "tokenizer"))

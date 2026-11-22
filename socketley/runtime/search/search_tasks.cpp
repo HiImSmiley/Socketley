@@ -514,7 +514,7 @@ void search_run::run_batch(std::vector<task*> batch)
                             json::json_reader(entry->current()->settings_text).document(parsed))
                             s = parsed;
                         write_json(entry->settings_json, s);
-                        entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                        entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s, dictionaries_dir())));
                         // The journal moved with the directory; what it holds is made again here.
                         if (!attach_journal(*entry, why))
                             LOG_WARN(("search: index " + n + ": " + why).c_str());
@@ -743,7 +743,7 @@ void search_run::run_batch(std::vector<task*> batch)
         }
         std::string text;
         write_json(text, new_settings);
-        settings = std::make_shared<index_settings>(typed_settings(new_settings));
+        settings = std::make_shared<index_settings>(typed_settings(new_settings, dictionaries_dir()));
         settings_text = text;
     }
     else if (head.type == "indexUpdate")
@@ -971,7 +971,7 @@ void search_run::run_batch(std::vector<task*> batch)
                         json::json_reader(entry->current()->settings_text).document(parsed))
                         s = parsed;
                     write_json(entry->settings_json, s);
-                    entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
+                    entry->parts[0]->adopt_settings(std::make_shared<index_settings>(typed_settings(s, dictionaries_dir())));
                     if (!attach_journal(*entry, why))
                         LOG_WARN(("search: index " + rename_to + ": " + why).c_str());
                     m_indexes[rename_to] = std::move(entry);

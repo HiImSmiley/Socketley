@@ -22,8 +22,8 @@ jvalue default_settings();
 // `patch` (a whole settings object, or one key's value with `key` set) checked and merged into `settings`; a null
 // value sets that key back to its default. False with `err` at the first fault.
 bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key, api_error& err);
-// The library's settings from a full settings object.
-index_settings typed_settings(const jvalue& settings);
+// The library's settings from a full settings object; `dictionaries` the directory x-socketley-segmentation names a file of.
+index_settings typed_settings(const jvalue& settings, std::string_view dictionaries = {});
 // The setting names, in Meilisearch's order, and the path segment of each (`ranking-rules`).
 const std::vector<std::pair<std::string, std::string>>& setting_names();
 // What a PUT, PATCH or DELETE of a settings path takes: PATCH for the objects, PUT for the rest.

@@ -208,7 +208,7 @@ void search_run::take_settings(api_index& a)
     a.settings_json = text;
     const jvalue* t = value_at(s, "x-socketley-tenantFilter");
     a.tenant_filter = t && t->k == jvalue::kind::string ? t->s : std::string();
-    const auto typed = std::make_shared<index_settings>(typed_settings(s));
+    const auto typed = std::make_shared<index_settings>(typed_settings(s, dictionaries_dir()));
     for (auto& p : a.parts)
         if (p)
             p->adopt_settings(typed);

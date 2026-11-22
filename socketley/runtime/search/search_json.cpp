@@ -793,7 +793,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     for (const auto& [name, value] : patch.members)
     {
         bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound" ||
-                     name == "x-socketley-dates" || name == "x-socketley-mapping" || name == "x-socketley-typesense";
+                     name == "x-socketley-segmentation" || name == "x-socketley-dates" || name == "x-socketley-mapping" || name == "x-socketley-typesense";
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
         if (!known)
@@ -835,6 +835,25 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
             else
             {
                 err = api_fail("bad_request", type_error(".x-socketley-dates", "an array of strings", value));
+                return false;
+            }
+            continue;
+        }
+        // socketley's own: the dictionary Han, kana, Hangul and Thai are cut by, a file's name in the runtime's
+        // dictionaries directory (never a path, so a client cannot have any other file read), or null for pairs.
+        if (name == "x-socketley-segmentation")
+        {
+            const bool plain = value.k == jvalue::kind::string && !value.s.empty() && value.s.size() <= 128 &&
+                               value.s[0] != '.' && value.s.find_first_not_of(
+                                   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == std::string::npos;
+            if (value.k == jvalue::kind::null)
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-segmentation"; });
+            else if (plain)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("bad_request", type_error(".x-socketley-segmentation",
+                                                         "a dictionary's file name (letters, digits, `.`, `_`, `-`)", value));
                 return false;
             }
             continue;
@@ -904,9 +923,11 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     return true;
 }
 
-index_settings typed_settings(const jvalue& s)
+index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
 {
     index_settings t;
+    if (const jvalue* sg = value_at(s, "x-socketley-segmentation"); sg && sg->k == jvalue::kind::string && !dictionaries.empty())
+        t.segmentation = std::string(dictionaries) + "/" + sg->s;
     const auto list = [&](const char* name) {
         std::vector<std::string> out;
         if (const jvalue* v = value_at(s, name); v && v->k == jvalue::kind::array)

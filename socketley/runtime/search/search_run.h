@@ -315,7 +315,8 @@ private:
     std::optional<std::string> es_conflict(const es_doc_state& st, const std::string& id,
                                            const std::map<std::string, std::string>& params, const json::jvalue* meta,
                                            int64_t& version) const;
-    std::vector<uint64_t> es_create_index(const std::string& uid, const json::jvalue* mappings);
+    std::vector<uint64_t> es_create_index(const std::string& uid, const json::jvalue* mappings,
+                                          const json::jvalue* settings = nullptr);
     void es_auto_create(const std::string& uid, std::vector<uint64_t>& tasks);
     uint64_t es_delete_index(const std::string& uid);
     std::map<std::string, std::string> es_types(const api_index& ix) const;
@@ -541,6 +542,8 @@ private:
     response search_answer(const jvalue& q, const std::string& uid, bool include_metadata, const search_result& res,
                            std::string body, int64_t t0);
     std::string m_dir;
+    // Where the operator puts the dictionaries x-socketley-segmentation names.
+    std::string dictionaries_dir() const { return m_dir + "/dictionaries"; }
 
     std::map<std::string, std::unique_ptr<api_index>> m_indexes;
     std::deque<std::unique_ptr<task>> m_tasks;            // every kept task, ascending by uid
