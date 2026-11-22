@@ -458,8 +458,12 @@ std::string responder::reply(const uint8_t* q, size_t n, bool legacy, bool& unic
     }
     if (count == 0)
         return {};
+    // The header whole before anything is appended: an append may move the string, and a pointer taken into it before
+    // then wrote the flags and the count into freed memory, the reply going out with neither.
     std::string msg(dns::header_len, '\0');
     auto* h = reinterpret_cast<uint8_t*>(msg.data());
+    dns::wr16(h + 2, 0x8400);
+    dns::wr16(h + 6, count);
     // A legacy query is answered under its ID with its question; a multicast answer carries neither.
     if (legacy)
     {
@@ -467,8 +471,6 @@ std::string responder::reply(const uint8_t* q, size_t n, bool legacy, bool& unic
         dns::wr16(h + 4, qd);
         msg += questions;
     }
-    dns::wr16(h + 2, 0x8400);
-    dns::wr16(h + 6, count);
     msg += body;
     return msg;
 }
