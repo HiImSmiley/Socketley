@@ -678,6 +678,13 @@ private:
     static constexpr uint8_t from_users = 1, from_keys = 2, from_api = 3, from_idp = 4;
     // Signed in as `user`; false when the stream's script's on_auth refused it, the connection then not signed in.
     bool sign_in(const std::shared_ptr<kconn>& c, std::string user, uint8_t from);
+    // socketley.audit (P2): who changed what, and who was refused administering, a record each keyed by the principal,
+    // gathered here and published each second through this shard's own channel.
+    void audit(std::string_view action, std::string_view resource, bool allowed) const;
+    void flush_audit();
+    mutable std::vector<std::string> m_audit_pending;
+    // Who the request being served is: a client's principal, or Runtime:<name> for another runtime's.
+    std::string m_actor;
     // The stream's own script told: on_topic(event, topic), on_group(event, group).
     void tell_script(bool topic, std::string_view event, std::string_view name);
     // A fingerprint of what `user`'s line in its table holds now, 0 when it has none.

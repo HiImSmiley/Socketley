@@ -1259,9 +1259,45 @@ bool stream_run::admin_may(const kconn& c, acl_op op) const
 bool stream_run::administers(const kconn& c, acl_op op, acl_resource res, std::string_view name) const
 {
     // With --acl the file's say, as Kafka's authorizer's; without it an admin account's alone, never an address's.
-    if (!m_owner.get_acl().empty())
-        return may(c, op, res, name);
-    return c.admin || c.idp_admin;
+    const bool ok = !m_owner.get_acl().empty() ? may(c, op, res, name) : (c.admin || c.idp_admin);
+    if (!ok)
+        audit("refused", std::string(res == acl_resource::topic ? "topic:" : res == acl_resource::group ? "group:" : "") +
+                             std::string(name), false);
+    return ok;
+}
+
+void stream_run::audit(std::string_view action, std::string_view resource, bool allowed) const
+{
+    // The audit topic's own records are not audited, nor anything before a principal is known.
+    if (resource == "topic:socketley.audit" || m_audit_pending.size() >= 10000)
+        return;
+    std::string j = "{\"time\":" + std::to_string(wall::now_ms()) + ",\"principal\":";
+    socketley::json::quote_into(j, m_actor);
+    j += ",\"action\":";
+    socketley::json::quote_into(j, action);
+    j += ",\"resource\":";
+    socketley::json::quote_into(j, resource);
+    j += ",\"allowed\":";
+    j += allowed ? "true" : "false";
+    j += ",\"shard\":" + std::to_string(m_shard) + "}";
+    m_audit_pending.push_back(std::move(j));
+}
+
+void stream_run::flush_audit()
+{
+    if (m_audit_pending.empty())
+        return;
+    auto pending = std::move(m_audit_pending);
+    m_audit_pending.clear();
+    std::vector<batch_record> records;
+    records.reserve(pending.size());
+    for (auto& j : pending)
+    {
+        batch_record rec;
+        rec.value = std::move(j);
+        records.push_back(std::move(rec));
+    }
+    ask(m_shard, publish_batch_request("socketley.audit", records), [](bool, std::string_view) {});
 }
 
 void stream_run::load_quotas()
