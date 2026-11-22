@@ -282,6 +282,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   external versions. `--keep 14d` deletes indexes named by a day once that day is older.
   A `--schema` line's `source=db://<db>/<collection>` makes the index follow that collection (live changes, a
   saved cursor, a reset's leftovers deleted); `embedder=ollama:<model>` gives it an embedder.
+- **`search://<runtime>/<index>` in `--notify-targets`**: every runtime's events can go into a search index, one
+  document each.
   Embedders that compute vectors over HTTP: `openAi` (and every service speaking its API), `ollama` and `rest`
   (Text Embeddings Inference among them), with `documentTemplate` (a part of Liquid). Documents are found by their
   words at once and get their vectors after, in batches with retries and a cache by text; a changed document or

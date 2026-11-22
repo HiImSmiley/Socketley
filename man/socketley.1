@@ -9868,6 +9868,13 @@ is made on first use.
 mails each event to those addresses through that mail runtime, with a subject
 that says what the event is.
 The delivery counts as answered once the message is in the spool.
+.IP \(bu 2
+.BI search:// runtime / index
+adds each event to that index of a search runtime as a document keyed by
+.B id
+(the event's number where it carries none), so the events can be searched,
+filtered and counted. The delivery counts as answered once the document's task
+is enqueued.
 .IP
 Such a line takes no
 .BR ca= .
