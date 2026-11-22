@@ -1061,6 +1061,9 @@ public:
     void op_dav(const std::shared_ptr<conn>& c);
     void dav_body(const std::shared_ptr<conn>& c);
     void dav_propfind(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key);
+    // PROPPATCH kept (share_P76 13, WebDAV): Windows' Win32 times and attributes into the header's fs part, every
+    // other property as text in the file's stream dav:props, which PROPFIND of the file gives back.
+    void dav_proppatch(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key);
     void dav_collection(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key);
     void dav_tree(const std::shared_ptr<conn>& c, std::string bucket, std::string prefix, std::string dst_bucket,
                   std::string dst_prefix, bool keep_source);

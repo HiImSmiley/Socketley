@@ -14753,7 +14753,7 @@ They are served on the S3 port and use the S3 runtime's users, policies and
 versioning:
 .TP
 .B /~dav/
-A WebDAV drive (classes 1 and 2) for Windows, macOS, Linux file managers, rclone and phones.
+A WebDAV drive (classes 1, 2 and 3) for Windows, macOS, Linux file managers, rclone and phones.
 It signs in with HTTP Basic: the access key is the user name and its secret is the
 password.
 A runtime without credentials asks for none.
@@ -14776,10 +14776,27 @@ tags and encryption. The rename is judged as the copy and removal it stands for.
 A crash during it leaves the object under exactly one of the two keys, which the
 next start settles. While a folder is being moved, an S3 listing may show some
 keys under the old folder and some under the new.
-Every other COPY or MOVE copies: it reads each object whole, so an object larger
-than 256 MiB, or one stored under a client's own key, is not copied, and the
-answer is
+Every other COPY or MOVE copies, and the store makes the copy: on XFS or btrfs a
+clone of the object's blocks, elsewhere a copy in the kernel, so no byte passes
+through the runtime whatever the size. An object stored sealed, compressed or in
+a tier is read whole and stored again instead, so one of those larger than
+256 MiB, or one stored under a client's own key, is not copied, and the answer is
 .BR 500 .
+.IP
+PROPPATCH keeps what it sets. Windows' own
+.BR Win32CreationTime ,
+.B Win32LastAccessTime
+and
+.B Win32FileAttributes
+become the file's creation time, access time and attributes, which an SMB client
+sees too; its last-modified time stays the object's. Every other property is
+kept as text beside the file and moves with it, and a PROPFIND of the file
+returns it; a property whose value is XML keeps only its text. A folder's
+PROPFIND answers RFC 4331's
+.B quota\-available\-bytes
+and
+.BR quota\-used\-bytes ,
+the space a drive reports.
 A COPY or MOVE with
 .B Overwrite: F
 is answered
@@ -14787,7 +14804,7 @@ is answered
 when its Destination holds a file, or, for a folder, any object under it.
 Otherwise the COPY or MOVE replaces the destination.
 .IP
-Locks are enforced (RFC 4918 classes 1 and 2): LOCK takes an exclusive or a shared
+Locks are enforced (RFC 4918 class 2): LOCK takes an exclusive or a shared
 write lock on a file, on a folder at depth 0, or on a folder and everything under
 it at depth infinity, and answers its token. A PUT, DELETE, MOVE, COPY onto it,
 MKCOL or PROPPATCH of what a lock covers is answered

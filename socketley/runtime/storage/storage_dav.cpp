@@ -4,9 +4,11 @@
 // operation for, a folder's listing, making, removal, copy and move, is done here over the keys under it.
 #include "storage_run.h"
 #include "storage_dav.h"
+#include "storage_fs.h"
 #include "storage_instance.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 
 
@@ -14,7 +16,9 @@
 #include "s3_names.h"
 #include "s3_xml.h"
 #include "sse.h"
+#include "../../shared/http/conditional.h"
 #include "../../shared/http/dav_xml.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/storage/fs_names.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/persist/state_persistence.h"
@@ -70,6 +74,63 @@ void file_response(std::string& x, std::string_view href, std::string_view name,
                    std::string_view locks = {})
 {
     http::dav::file_response(x, href, name, m.size, m.content_type.str(), m.etag(), m.mtime_ms, locks);
+}
+
+// Dead properties as the stream dav:props keeps them: namespace, name and text of each.
+struct dead_prop
+{
+    std::string ns, name, value;
+};
+constexpr std::string_view dead_props_stream = "dav:props";
+constexpr std::string_view ns_win32 = "urn:schemas-microsoft-com:";
+
+std::string encode_dead(const std::vector<dead_prop>& props)
+{
+    bytes::writer w;
+    w.u32(static_cast<uint32_t>(props.size()));
+    for (const dead_prop& p : props)
+    {
+        w.bytes(p.ns);
+        w.bytes(p.name);
+        w.bytes(p.value);
+    }
+    return w.take();
+}
+
+std::vector<dead_prop> decode_dead(std::string_view in)
+{
+    std::vector<dead_prop> out;
+    bytes::reader r(in);
+    uint32_t n = 0;
+    if (!r.u32(n))
+        return out;
+    for (uint32_t i = 0; i < n && i < 4096; ++i)
+    {
+        dead_prop p;
+        if (!r.bytes(p.ns, 4096) || !r.bytes(p.name, 4096) || !r.bytes(p.value, 1u << 20))
+            break;
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
+// The properties as elements of a PROPFIND's prop, each in its own namespace.
+std::string dead_xml(const std::vector<dead_prop>& props)
+{
+    std::string x;
+    for (const dead_prop& p : props)
+    {
+        x += "<x:";
+        x += p.name;
+        x += " xmlns:x=\"";
+        xml_escape_to(x, p.ns);
+        x += "\">";
+        xml_escape_to(x, p.value);
+        x += "</x:";
+        x += p.name;
+        x += '>';
+    }
+    return x;
 }
 
 }   // namespace
@@ -560,7 +621,7 @@ void storage_run::op_dav(const std::shared_ptr<conn>& c)
     if (r.method == "OPTIONS")
     {
         response resp;
-        resp.headers.emplace_back("DAV", "1, 2");
+        resp.headers.emplace_back("DAV", "1, 2, 3");
         resp.headers.emplace_back("MS-Author-Via", "DAV");
         resp.headers.emplace_back("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK");
         send_response(c, std::move(resp));
@@ -756,12 +817,7 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
     {
         if (!dav_may_change(c, bucket, key, false, false))
             return;
-        // Properties are not kept; each one asked for is answered as set, as clients that stamp times expect.
-        std::string x(multistatus_head);
-        x += "<D:response><D:href>";
-        xml_escape_to(x, dav_href(bucket, key, c->dav_share.get()));
-        x += "</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
-        app_reply(c, 207, std::move(x), "application/xml; charset=utf-8");
+        dav_proppatch(c, bucket, key);
         return;
     }
     if (m == "LOCK")
@@ -1259,11 +1315,30 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
     // The listing under the path as a folder, and the file of its name when it has no slash.
     auto list_folder = [this, weak, bucket, children](std::string prefix, bool must_exist)
     {
+        // RFC 4331: what the folder's bucket may still take and holds, as a drive's free space is told (fs_space),
+        // known before the folder is listed.
+        auto quota = std::make_shared<std::string>();
+        auto then = std::make_shared<std::function<void()>>();
+        if (m_fs_backing)
+        {
+            fs::share sh;
+            sh.bucket = bucket;
+            m_fs_backing->space(fs::who{}, sh, [quota, then](uint64_t total, uint64_t free)
+            {
+                if (total)
+                    *quota = "<D:quota-available-bytes>" + std::to_string(free) + "</D:quota-available-bytes>"
+                             "<D:quota-used-bytes>" + std::to_string(total - free) + "</D:quota-used-bytes>";
+                if (*then)
+                    (*then)();
+                else
+                    *then = [] {};
+            });
+        }
         list_query q;
         q.prefix    = prefix;
         q.delimiter = "/";
         q.max_keys  = children ? 1000 : 1;
-        auto answer = [this, weak, bucket, prefix, children, must_exist](st s, list_page p)
+        auto answer = [this, weak, bucket, prefix, children, must_exist, quota](st s, list_page p)
         {
             auto cc = weak.lock();
             if (!cc || cc->dead)
@@ -1278,7 +1353,7 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
             // A share's own folder is the share, by its name.
             const std::string_view shown = v && prefix == v->prefix ? std::string_view(v->name)
                                            : prefix.empty() ? std::string_view(bucket) : last_name(prefix);
-            dir_response(x, dav_href(bucket, prefix, v), shown, 0, {}, dav_lockdiscovery(bucket, prefix, v));
+            dir_response(x, dav_href(bucket, prefix, v), shown, 0, {}, dav_lockdiscovery(bucket, prefix, v) + *quota);
             if (children)
             {
                 // A child's locks are told only where it has one, which keeps a large folder's listing as it was.
@@ -1297,10 +1372,18 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
             app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
         };
         // Its children are every page of the folder; the folder alone is whether it has one entry.
-        if (children)
-            app_list(bucket, std::move(q), std::move(answer));
+        auto go = [this, bucket, q, answer, children]() mutable
+        {
+            if (children)
+                app_list(bucket, std::move(q), std::move(answer));
+            else
+                m_node.list(bucket, q, std::move(answer));
+        };
+        // Now when the space is known already (one shard answers at once), else when it is.
+        if (!m_fs_backing || *then)
+            go();
         else
-            m_node.list(bucket, q, std::move(answer));
+            *then = std::move(go);
     };
     if (key.empty() || key.back() == '/')
     {
@@ -1318,11 +1401,165 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
             list_folder(key + "/", true);
             return;
         }
+        // Its properties PROPPATCH kept, beside the ones every file has.
+        m_store.stream_read(bucket, file_id_of(m, bucket, key), std::string(dead_props_stream),
+                            [this, weak, bucket, key, m](st, std::string kept)
+        {
+            auto c2 = weak.lock();
+            if (!c2 || c2->dead)
+                return;
+            std::string x(multistatus_head);
+            file_response(x, dav_href(bucket, key, c2->dav_share.get()), last_name(key), m,
+                          dav_lockdiscovery(bucket, key, c2->dav_share.get()) + dead_xml(decode_dead(kept)));
+            x += "</D:multistatus>";
+            app_reply(c2, 207, std::move(x), "application/xml; charset=utf-8");
+        });
+    });
+}
+
+void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::string& bucket, const std::string& key)
+{
+    xml::node doc;
+    if (!xml::reader(c->body).document(doc) || doc.name != "propertyupdate" || doc.ns != "DAV:")
+    {
+        app_reply(c, 400, "A PROPPATCH's body is a well-formed DAV:propertyupdate.\n");
+        return;
+    }
+    struct change
+    {
+        dead_prop p;
+        bool remove{false};
+    };
+    auto changes = std::make_shared<std::vector<change>>();
+    for (const xml::node& op : doc.kids)
+    {
+        if (op.ns != "DAV:" || (op.name != "set" && op.name != "remove"))
+            continue;
+        if (const xml::node* prop = op.child("prop", "DAV:"))
+            for (const xml::node& p : prop->kids)
+                changes->push_back({{p.ns, p.name, p.text}, op.name == "remove"});
+    }
+    std::weak_ptr<conn> weak = c;
+    // Each property answered as set (or removed), as one multistatus: a property kept only as text is still kept.
+    const auto answer = [this, weak, bucket, key, changes](int status)
+    {
+        auto cc = weak.lock();
+        if (!cc || cc->dead)
+            return;
+        if (status != 207)
+        {
+            app_reply(cc, status, status == 404 ? "Not found.\n" : "The properties could not be kept.\n");
+            return;
+        }
         std::string x(multistatus_head);
-        file_response(x, dav_href(bucket, key, cc->dav_share.get()), last_name(key), m,
-                      dav_lockdiscovery(bucket, key, cc->dav_share.get()));
-        x += "</D:multistatus>";
+        x += "<D:response><D:href>";
+        xml_escape_to(x, dav_href(bucket, key, cc->dav_share.get()));
+        x += "</D:href><D:propstat><D:prop>";
+        for (const change& ch : *changes)
+        {
+            x += "<x:";
+            x += ch.p.name;
+            x += " xmlns:x=\"";
+            xml_escape_to(x, ch.p.ns);
+            x += "\"/>";
+        }
+        x += "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
         app_reply(cc, 207, std::move(x), "application/xml; charset=utf-8");
+    };
+    m_store.open_object(bucket, key, 0, [this, bucket, key, changes, answer](open_result o)
+    {
+        if (o.fd >= 0)
+            m_loop.close_fd(o.fd);
+        if (o.status != st::ok)
+        {
+            answer(o.status == st::no_such_key ? 404 : 500);
+            return;
+        }
+        // Windows' own: times and attributes the file layer keeps for every protocol; its last-modified time is the
+        // object's and is not set this way.
+        decoded_header::fs_fields fs = o.fs;
+        bool fs_changed = false;
+        std::vector<dead_prop> dead_set;
+        std::vector<std::pair<std::string, std::string>> dead_removed;
+        for (const change& ch : *changes)
+        {
+            if (ch.p.ns == ns_win32)
+            {
+                const auto ns_of = [](std::string_view v) -> int64_t
+                {
+                    const int64_t s = http::parse_http_date(v);
+                    return s > 0 ? s * 1000000000 : 0;
+                };
+                if (ch.p.name == "Win32CreationTime")
+                    fs.created_ns = ch.remove ? 0 : ns_of(ch.p.value), fs_changed = true;
+                else if (ch.p.name == "Win32LastAccessTime")
+                    fs.accessed_ns = ch.remove ? 0 : ns_of(ch.p.value), fs_changed = true;
+                else if (ch.p.name == "Win32FileAttributes")
+                {
+                    uint32_t a = 0;
+                    const auto [end, ec] = std::from_chars(ch.p.value.data(), ch.p.value.data() + ch.p.value.size(), a, 16);
+                    if (ec == std::errc{} && !ch.remove)
+                    {
+                        fs.attrs = a;
+                        fs.has_attrs = true;
+                        fs_changed = true;
+                    }
+                }
+                if (ch.p.name.starts_with("Win32"))
+                    continue;
+            }
+            if (ch.remove)
+                dead_removed.emplace_back(ch.p.ns, ch.p.name);
+            else
+                dead_set.push_back(ch.p);
+        }
+        const uint64_t fid = file_id_of(o.meta, bucket, key);
+        const auto dead_step = [this, bucket, fid, dead_set, dead_removed, answer]()
+        {
+            if (dead_set.empty() && dead_removed.empty())
+            {
+                answer(207);
+                return;
+            }
+            m_store.stream_read(bucket, fid, std::string(dead_props_stream),
+                                [this, bucket, fid, dead_set, dead_removed, answer](st, std::string kept)
+            {
+                std::vector<dead_prop> props = decode_dead(kept);
+                const auto drop = [&props](std::string_view ns, std::string_view name)
+                {
+                    std::erase_if(props, [&](const dead_prop& p) { return p.ns == ns && p.name == name; });
+                };
+                for (const auto& [ns, name] : dead_removed)
+                    drop(ns, name);
+                for (const dead_prop& p : dead_set)
+                {
+                    drop(p.ns, p.name);
+                    props.push_back(p);
+                }
+                const auto done = [answer](st r) { answer(r == st::ok || r == st::no_such_key ? 207 : 500); };
+                if (props.empty())
+                    m_store.stream_remove(bucket, fid, std::string(dead_props_stream), done);
+                else
+                    m_store.stream_write(bucket, fid, std::string(dead_props_stream), encode_dead(props), done);
+            });
+        };
+        if (!fs_changed)
+        {
+            dead_step();
+            return;
+        }
+        header_change hc;
+        hc.what  = header_change::kind::fs;
+        hc.value = encode_fs_part(fs);
+        m_store.change_header(bucket, key, {}, std::move(hc), [dead_step, answer](st r, std::string)
+        {
+            if (r != st::ok && r != st::metadata_too_large)
+            {
+                answer(500);
+                return;
+            }
+            dead_step();
+        });
     });
 }
 
@@ -1511,7 +1748,35 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
     };
     w->copy = [this, raw, done, remove_then_done](const list_entry& e, const std::string& dst_key, uint64_t held)
     {
-        // A copy reads the object whole, so one past the bound, or one only its client's key opens, is not copied.
+        // A plain object is the store's to copy, cloned or copied in the kernel and never held here, of any size.
+        if (!is_encrypted(e.meta) && !is_compressed(e.meta) && !is_tiered(e.meta))
+        {
+            object_meta meta;
+            meta.content_type = e.meta.content_type;
+            for (const auto& [k, v] : e.meta.extra)
+                if (k.starts_with("x-amz-meta-") || k == "cache-control" || k == "content-disposition" ||
+                    k == "content-encoding" || k == "content-language" || k == "expires")
+                    meta.extra.push_back({k, v});
+            set_tags_extra(meta, tags_of(e.meta));
+            const std::string src_key = e.key;
+            const auto cc = raw->who.lock();
+            m_store.copy(raw->bucket, e.key, std::string(), raw->dst_bucket, dst_key, std::move(meta),
+                         checksum_algo::none,
+                         [this, raw, done, remove_then_done, src_key, dst_key, held, hold = raw->self.lock()](put_result pr)
+            {
+                if (pr.status == st::ok)
+                    notify_put(raw->dst_bucket, dst_key, pr.meta);
+                else
+                    ++raw->failed;
+                if (pr.status == st::ok && !raw->keep_source)
+                    remove_then_done(src_key, held);
+                else
+                    done(held);
+            }, cc ? origin_of(*cc) : change_origin{});
+            return;
+        }
+        // One stored sealed, packed or in a tier is read whole and put again, so one past the bound, or one only its
+        // client's key opens, is not copied.
         if (e.meta.size > tree_object_max || sse_mode_of(e.meta) == sse_mode::c)
         {
             ++raw->failed;
@@ -1585,7 +1850,10 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
             raw->again = false;
             while (raw->inflight < 32 && raw->at < raw->keys.size())
             {
-                const uint64_t held = raw->removing || raw->renames ? 0 : raw->keys[raw->at].meta.size;
+                // Only a copy read whole holds its bytes here (one stored sealed, packed or in a tier).
+                const object_meta& km = raw->keys[raw->at].meta;
+                const bool whole = is_encrypted(km) || is_compressed(km) || is_tiered(km);
+                const uint64_t held = raw->removing || raw->renames || !whole ? 0 : km.size;
                 if (raw->inflight > 0 && raw->inflight_bytes + held > tree_object_max)
                     break;
                 ++raw->inflight;
