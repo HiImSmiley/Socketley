@@ -14912,6 +14912,19 @@ It returns folders first, at most 200 results, with
 .B "more"
 set to true when there were more or a library was too large to list whole.
 A file is listed only where the user may read it.
+Each result carries
+.BR match ,
+the byte ranges of its key where the text stands in its name, which the page
+marks.
+With
+.B &versions
+every version is searched instead, the older ones and delete markers too,
+each with its
+.BR version ,
+.B latest
+and
+.BR deleted ;
+without it only the current files are.
 Each library's names are kept in a search index per shard, in
 .IR dir /.search/ bucket / shard /,
 written only by the shard that owns the keys: each key put, replaced, renamed or
