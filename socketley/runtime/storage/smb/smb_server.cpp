@@ -1410,7 +1410,17 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         // A new session, which the CHALLENGE answers.
         session s;
         s.began_ms = m_now() / 10000;
-        s.id = m_next_session++;
+        // The shard on top, random bits below it (no session of another connection is guessed), a count at the bottom
+        // so two of this connection's never meet.
+        {
+            const std::string rnd = random_bytes(8);
+            uint64_t v = 0;
+            for (const char ch : rnd)
+                v = v << 8 | static_cast<uint8_t>(ch);
+            s.id = static_cast<uint64_t>(m_cfg.shard) << 56 | (v & 0x00FFFFFFFFFF0000ull) | (m_next_session++ & 0xFFFF);
+            if (s.id == ~uint64_t{0} || s.id == 0)
+                s.id = static_cast<uint64_t>(m_cfg.shard) << 56 | 1;
+        }
         s.preauth = m_preauth;
         if (m_dialect == dialect_311)
             s.preauth = preauth_next(s.preauth, msg);

@@ -41,7 +41,16 @@ struct server_config
     bool encrypt{true};
     bool encrypt_required{false};
     uint64_t start_time{0};
+    // The shard this server runs on, which every session ID it gives carries in its top byte (8.1): a reconnect or a
+    // bound channel that lands on another shard knows where its session is.
+    uint8_t shard{0};
 };
+
+// The shard a session ID was given on.
+inline uint8_t shard_of_session(uint64_t id)
+{
+    return static_cast<uint8_t>(id >> 56);
+}
 
 class connection
 {

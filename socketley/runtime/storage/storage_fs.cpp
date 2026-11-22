@@ -4438,6 +4438,7 @@ bool storage_run::fs_start(std::string& err)
     cfg.guests = m_owner.get_anonymous();
     cfg.encrypt_required = m_owner.smb_seal();
     cfg.start_time = 116444736000000000ull + static_cast<uint64_t>(m_store.now_ms()) * 10000;
+    cfg.shard = static_cast<uint8_t>(m_store.shard());
     // --max-connections bounds it when given; otherwise a thousand drives per shard, far past a household or an office.
     const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
     m_smb = std::make_shared<smb::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns);
