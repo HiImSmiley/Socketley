@@ -214,8 +214,10 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   interface's search asks every shard at once and each answers from its own keys' names, by
   trigrams, where it listed every library whole. The shard that owns a key writes it as it
   changes, on a thread of its own, and a start fills in a store made before the indexes; a
-  library not yet filled in is listed as before. The answers are the same. `stats` gives
-  `search_indexed`, `search_unready` and `search_answered`.
+  library not yet filled in is listed as before. The answers are the same. Changes are
+  gathered for up to a second, staged and written off the loop without a sync, and a stop
+  waits only for the batch under way. `stats` gives
+  `search_indexed`, `search_unready`, `search_answered` and `search_batches`.
 
 - **SMB over QUIC** (`--smb 445,quic`, or `--smb quic` with no TCP port): the
   network drives on the storage runtime's own QUIC endpoint, its `-p` over UDP with

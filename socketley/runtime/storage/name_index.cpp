@@ -533,6 +533,9 @@ void name_index::commit(const std::string& name, bucket_ix& b)
             ++m_batches;
             b.now = b.ix->current();
             b.ready = b.ready || j->ready;
+            // A stop's drain runs this too, and gives the thread nothing more to wait out.
+            if (m_stopping->load(std::memory_order_relaxed))
+                return;
             // Segments merged as they pile up, the index lent to the thread meanwhile.
             j->ix = std::move(b.ix);
             b.busy = true;
@@ -628,7 +631,7 @@ void name_index::answer(std::string_view request, std::function<void(std::string
         }
         reply(out.take());
     };
-    if (!any)
+    if (!any || m_stopping->load(std::memory_order_relaxed))
     {
         finish();
         return;

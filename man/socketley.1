@@ -14884,8 +14884,11 @@ A file is listed only where the user may read it.
 Each library's names are kept in a search index per shard, in
 .IR dir /.search/ bucket / shard /,
 written only by the shard that owns the keys: each key put, replaced, renamed or
-removed, a delete marker among them, is written with the next batch, built on a
-thread of the shard's own.
+removed, a delete marker among them, is gathered for up to a second into one
+batch, staged and written on a thread of the shard's own, without a sync, since
+every start brings the index up to the keys again.
+A stop begins no more of it and waits only for the batch under way, which it
+does not sync.
 A start brings every library's index up to the keys the shard holds, a page of
 keys at a time, which fills in a store made before the indexes.
 A search asks every shard at once; each answers the folder and file names of its
@@ -15763,9 +15766,11 @@ For the name indexes:
 .B search_indexed
 (names the shard's indexes hold),
 .B search_unready
-(libraries whose index on the shard does not answer yet) and
+(libraries whose index on the shard does not answer yet),
 .B search_answered
-(libraries a search the shard took was answered for from the indexes).
+(libraries a search the shard took was answered for from the indexes) and
+.B search_batches
+(batches written to them).
 There is also one line
 .BI error_ Code
 for every S3 error code the runtime has answered, such as
