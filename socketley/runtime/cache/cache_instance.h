@@ -1,4 +1,5 @@
 #pragma once
+#include "cache_ft.h"
 #include "../../shared/loop/fd_table.h"
 #include "../../shared/net/async_resolver.h"
 #include "../../shared/net/rate_bucket.h"
@@ -1230,6 +1231,8 @@ private:
     void log_lua_mutation(std::initializer_list<std::string_view> parts);
 
     uint32_t m_shard_n{1};
+    // FT.*: made at the first such command.
+    std::unique_ptr<cache_ft> m_ft;
     // What --maxmemory asked for, the whole runtime's; the store holds this shard's share.
     size_t m_max_memory{0};
     uint32_t m_shard_i{0};

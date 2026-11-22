@@ -10218,6 +10218,21 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // for a command that does not exist and wrong for a real one.
     const uint32_t cmd_hash = fnv1a_lower(args[0]);
 
+    // The Redis Query Engine (FT.*), its indexes over this cache's hashes; one shard's keys alone are not the whole
+    // keyspace a search means, so it is served unsharded.
+    if (args[0].size() > 3 && (args[0][0] | 0x20) == 'f' && (args[0][1] | 0x20) == 't' && args[0][2] == '.')
+    {
+        if (m_shard_n > 1)
+        {
+            resp::encode_error_into(rb, "FT.* is served by a cache of one shard; this one has several");
+            return;
+        }
+        if (!m_ft)
+            m_ft = std::make_unique<cache_ft>(m_store, m_persistent_path.empty() ? std::string() : m_persistent_path + ".ft");
+        m_ft->command(args, argc, rb);
+        return;
+    }
+
     // Whoever is watching what this may touch cannot commit any more.  Before
     // the switch and not inside forty cases, because a write that forgot to
     // say so is a transaction committing over a change it never saw -- and
@@ -12744,6 +12759,9 @@ void cache_instance::drop_watches(int fd)
 
 void cache_instance::note_write_for_watch(uint32_t h, std::string_view* args, int argc)
 {
+    // The FT.* indexes note the keys a write may change, to take them up before they answer next.
+    if (m_ft && m_ft->any())
+        m_ft->noted(h, args, argc);
     // Nobody is watching, which is nearly always, and this is the whole cost
     // of carrying the feature for everybody who does not use it.
     if (SOCKETLEY_LIKELY(m_watching.empty()))

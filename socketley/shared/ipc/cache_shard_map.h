@@ -331,6 +331,14 @@ constexpr cache_cmd_class cache_classify(uint32_t h)
         case fnv1a("replicate"):
             return cache_cmd_class::stateful;
 
+        // FT.* is answered where it is asked: a cache that serves it has one shard.
+        case fnv1a("ft.create"):  case fnv1a("ft.search"):   case fnv1a("ft.aggregate"):
+        case fnv1a("ft.info"):    case fnv1a("ft.dropindex"): case fnv1a("ft._list"):
+        case fnv1a("ft.alter"):   case fnv1a("ft.synupdate"): case fnv1a("ft.syndump"):
+        case fnv1a("ft.dictadd"): case fnv1a("ft.dictdel"):  case fnv1a("ft.dictdump"):
+        case fnv1a("ft.explain"): case fnv1a("ft.explaincli"):
+            return cache_cmd_class::connection;
+
         default:
             return cache_cmd_class::unknown;
     }
