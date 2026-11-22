@@ -251,6 +251,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   Meilisearch, Elasticsearch or Typesense by its path and headers, an API `--apis` leaves out answering 404;
   `--cache` bounds the documents kept in memory and is applied live; a write past `--max-bytes` fails with
   `no_space_left_on_device`; `--notify-targets` is told `task.succeeded`, `task.failed` and `quota.reached`.
+  `--idp` lets an idp's accounts search with their access tokens, each held to the index's
+  `x-socketley-tenantFilter` with the account put in.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search <runtime> <index> [query]`** (or `<runtime> search ...`): an index searched from the command

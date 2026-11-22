@@ -20,9 +20,9 @@ std::string search_instance::config_refusal() const
 {
     if (!get_listen_path().empty())
         return "search: --listen unix: is not served; the runtime listens on its port\n";
-    if (m_keys.empty() && !m_anonymous)
-        return "search: give --keys, the file of the keys that may ask (an admin key is the master key), or "
-               "--anonymous for a port only this machine reaches\n";
+    if (m_keys.empty() && m_idp.empty() && !m_anonymous)
+        return "search: give --keys, the file of the keys that may ask (an admin key is the master key), --idp, "
+               "whose accounts search, or --anonymous for a port only this machine reaches\n";
     if (m_anonymous && !m_keys.empty())
         return "search: --anonymous lets anyone ask, so it does not go with --keys\n";
     if (m_anonymous && !m_idp.empty())

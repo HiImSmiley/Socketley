@@ -716,7 +716,11 @@ void search_run::run_batch(std::vector<task*> batch)
         }
         lib->publish(*staged, *built);
         if (settings)
+        {
             write_json(ix->settings_json = std::string(), new_settings);
+            const jvalue* t = value_at(new_settings, "x-socketley-tenantFilter");
+            ix->tenant_filter = t && t->k == jvalue::kind::string ? t->s : std::string();
+        }
         for (task* t : *b)
         {
             std::string d = t->details;

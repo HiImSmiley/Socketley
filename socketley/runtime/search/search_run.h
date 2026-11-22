@@ -17,6 +17,7 @@
 #include "../../shared/http/cors.h"
 #include "../../shared/http/key_bar.h"
 #include "../../shared/http/notifier.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
@@ -49,6 +50,9 @@ struct api_index
     std::string settings_json;
     // The experimental foreignKeys setting, kept as given.
     std::string foreign_keys{"[]"};
+    // The x-socketley-tenantFilter setting: the filter an idp token's search is held to, {sub}, {username}, {email},
+    // {groups} and {admin} put in; empty when idp tokens may not search the index.
+    std::string tenant_filter;
 };
 
 struct api_key
@@ -133,6 +137,9 @@ private:
         // A tenant token's rules: index pattern -> filter JSON (empty for none).
         bool tenant{false};
         std::vector<std::pair<std::string, std::string>> rules;
+        // An access token of --idp: it searches an index whose x-socketley-tenantFilter it is held to.
+        bool idp{false};
+        socketley::idp::session_verifier::who account;
     };
     std::optional<api_error> authenticate(const request& r, const std::string& action, who& w);
     std::optional<api_error> may_index(const who& w, const std::string& uid, bool search);
@@ -140,6 +147,8 @@ private:
     std::string master_key() const;
     std::string key_of(const api_key& k) const;
     std::optional<api_error> tenant_token(std::string_view token, who& w);
+    // The filter an idp token's search of `ix` is held to: its tenantFilter with the account put in.
+    static std::string idp_filter(const api_index& ix, const who& w);
 
     // ---- the API ----
     response r_indexes(request& r, who& w);
@@ -226,6 +235,8 @@ private:
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
 
+    // The sign-ins of --idp, whose access tokens search as tenant tokens.
+    socketley::idp::session_verifier m_idp;
     // Tasks done and the bound reached, told to the targets of --notify-targets.
     std::unique_ptr<socketley::notifier> m_notify;
     std::vector<std::string> m_notify_names;

@@ -751,7 +751,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     }
     for (const auto& [name, value] : patch.members)
     {
-        bool known = false;
+        bool known = name == tenant_filter_setting;
         for (const auto& [n, path] : setting_names())
             known = known || n == name;
         if (!known)
@@ -766,6 +766,20 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     jvalue next = settings;
     for (const auto& [name, value] : patch.members)
     {
+        // socketley's own: a filter as a string, shown only once set, so a Meilisearch client never sees it.
+        if (name == tenant_filter_setting)
+        {
+            if (value.k == jvalue::kind::null)
+                std::erase_if(next.members, [](const auto& m) { return m.first == tenant_filter_setting; });
+            else if (value.k == jvalue::kind::string)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("invalid_settings_tenant_filter", type_error("." + name, "a string", value));
+                return false;
+            }
+            continue;
+        }
         jvalue* cur = field_of(next, name);
         if (setting_takes_patch(name))
         {

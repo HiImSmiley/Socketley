@@ -71,6 +71,7 @@ bool search_run::start(std::string& why)
     m_origins_read = true;
     if (!m_owner.get_keys_path().empty() && !reload_keys(why))
         return false;
+    m_idp.configure(m_owner.get_idp(), m_owner.get_idp_audience());
     // The indexes as the last run left them.
     std::string meta;
     if (read_whole_file(m_dir + "/indexes.json", meta))
@@ -104,6 +105,8 @@ bool search_run::start(std::string& why)
                 std::string text;
                 write_json(text, s);
                 a->settings_json = text;
+                if (const jvalue* t = value_at(s, "x-socketley-tenantFilter"); t && t->k == jvalue::kind::string)
+                    a->tenant_filter = t->s;
                 a->ix->adopt_settings(std::make_shared<index_settings>(typed_settings(s)));
                 m_indexes[uid] = std::move(a);
             }
@@ -455,7 +458,7 @@ std::optional<api_error> search_run::authenticate(const request& r, const std::s
         return std::nullopt;
     }
     const bool keys_route = action.rfind("keys.", 0) == 0;
-    if (m_owner.get_anonymous() || (m_file_keys.empty() && m_owner.get_keys_path().empty()))
+    if (m_owner.get_anonymous() || (m_file_keys.empty() && m_owner.get_keys_path().empty() && !m_idp.enabled()))
     {
         if (keys_route)
             return api_fail("missing_master_key", "Meilisearch is running without a master key. To access this API "
@@ -490,11 +493,11 @@ std::optional<api_error> search_run::authenticate(const request& r, const std::s
                 return invalid;
             return std::nullopt;
         }
-    if (master_key().empty())
-        return invalid;
     const int64_t now_s = wall::now_sec();
+    // The keys made through /keys are derived from the master key, so none holds without one.
+    const bool derived = !master_key().empty();
     for (const auto& k : m_api_keys)
-        if (socketley::crypto::secure_equal(key_of(k), token))
+        if (derived && socketley::crypto::secure_equal(key_of(k), token))
         {
             if (k.expires_s && now_s >= k.expires_s)
                 return invalid;
@@ -507,8 +510,51 @@ std::optional<api_error> search_run::authenticate(const request& r, const std::s
             return std::nullopt;
         }
     if (action == "search" && std::count(token.begin(), token.end(), '.') == 2)
+    {
+        // An access token of --idp, which no key signed; one that is neither is a tenant token's error.
+        if (m_idp.enabled() && m_idp.check_bearer(token, w.account))
+        {
+            w.idp = true;
+            return std::nullopt;
+        }
+        if (master_key().empty())
+            return invalid;
         return tenant_token(token, w);
+    }
     return invalid;
+}
+
+std::string search_run::idp_filter(const api_index& ix, const who& w)
+{
+    const auto quoted = [](std::string_view v) {
+        std::string q = "\"";
+        for (const char c : v)
+        {
+            if (c == '"' || c == '\\')
+                q += '\\';
+            q += c;
+        }
+        return q + "\"";
+    };
+    const std::string& t = ix.tenant_filter;
+    std::string out;
+    for (size_t i = 0; i < t.size();)
+    {
+        const auto put = [&](std::string_view name, const std::string& with) {
+            if (t.compare(i, name.size(), name) != 0)
+                return false;
+            out += with;
+            i += name.size();
+            return true;
+        };
+        // The groups wait for the standing file to carry them (mesh L1b); until then an account is in none.
+        if (put("{sub}", quoted(w.account.sub)) || put("{username}", quoted(w.account.username)) ||
+            put("{email}", quoted(w.account.email)) || put("{groups}", "[]") ||
+            put("{admin}", w.account.admin ? "true" : "false"))
+            continue;
+        out += t[i++];
+    }
+    return out;
 }
 
 std::optional<api_error> search_run::tenant_token(std::string_view token, who& w)
@@ -592,6 +638,14 @@ std::optional<api_error> search_run::tenant_token(std::string_view token, who& w
 std::optional<api_error> search_run::may_index(const who& w, const std::string& uid, bool search)
 {
     (void)search;
+    if (w.idp)
+    {
+        const api_index* ix = find_index(uid);
+        if (ix && ix->tenant_filter.empty())
+            return api_fail("invalid_api_key", "The index `" + uid + "` has no `" + std::string(tenant_filter_setting) +
+                                                   "`, so an idp token cannot search it.");
+        return std::nullopt;
+    }
     if (w.master || w.search_only || !w.key)
         return std::nullopt;
     if (w.tenant)

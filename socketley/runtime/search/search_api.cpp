@@ -1653,6 +1653,21 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
     }
     const auto v = ix->ix->current();
     const index_settings& s = *v->settings;
+    // An idp token's search is held to the index's tenantFilter, which may_index() found set.
+    if (w.idp)
+    {
+        if (ix->tenant_filter.empty())
+        {
+            err = api_fail("invalid_api_key", "The index `" + uid + "` has no `" + std::string(tenant_filter_setting) +
+                                                  "`, so an idp token cannot search it.");
+            return false;
+        }
+        jvalue f;
+        f.k = jvalue::kind::string;
+        f.s = idp_filter(*ix, w);
+        if (!read_filter(f, req.filters, err, "invalid_search_filter"))
+            return false;
+    }
     // A tenant token's rule for this index: the exact uid, else the longest pattern.
     if (w.tenant)
     {

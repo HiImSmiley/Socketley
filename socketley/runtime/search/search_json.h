@@ -14,6 +14,9 @@ namespace socketley::search
 
 using json::jvalue;
 
+// socketley's setting of the filter an idp token's search of the index is held to, absent until set.
+inline constexpr std::string_view tenant_filter_setting = "x-socketley-tenantFilter";
+
 // The settings of a new index, in Meilisearch's order.
 jvalue default_settings();
 // `patch` (a whole settings object, or one key's value with `key` set) checked and merged into `settings`; a null

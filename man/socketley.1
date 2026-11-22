@@ -22909,6 +22909,28 @@ then answers
 Only for a port no other machine reaches; not with
 .BR \-\-keys .
 .TP
+.BI "\-\-idp " runtime
+.TQ
+.BI "\-\-idp\-audience " clients
+Accounts of that idp runtime search with the access token it gave one of
+.B \-\-idp\-audience
+(comma\-separated client ids), as Meilisearch's tenant tokens search: an
+index answers them only once its settings hold
+.BR x\-socketley\-tenantFilter ,
+a filter with
+.BR {sub} ,
+.BR {username} ,
+.BR {email} ,
+.B {groups}
+and
+.B {admin}
+put in for the account, which every search of theirs is held to, such as
+.BR "owner = {sub}" .
+The setting is socketley's own: a Meilisearch client that does not set it
+never sees it. An account is in no group yet. With
+.B \-\-idp
+alone, no key is given and only searches are answered.
+.TP
 .BI "\-\-origins " list
 The web origins a browser may call it from, comma\-separated, or * (any), which
 is what it answers unless given, as Meilisearch does. A request from an origin
