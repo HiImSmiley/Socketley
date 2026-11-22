@@ -261,6 +261,14 @@ uint32_t postings_cursor::block_max() const
     return m_doc == end ? 0 : get32(m_b, m_skip_at + static_cast<size_t>(m_block) * skip_entry + 12);
 }
 
+uint32_t postings_cursor::max_freq() const
+{
+    uint32_t m = 0;
+    for (uint32_t b = 0; b < m_blocks; ++b)
+        m = std::max(m, get32(m_b, m_skip_at + static_cast<size_t>(b) * skip_entry + 12));
+    return m;
+}
+
 std::vector<uint32_t> postings_cursor::positions() const
 {
     std::vector<uint32_t> out;

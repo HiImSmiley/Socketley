@@ -42,8 +42,9 @@ public:
     uint32_t freq() const;
     // The current document's positions.
     std::vector<uint32_t> positions() const;
-    // The largest frequency of the block the current document is in.
+    // The largest frequency of the block the current document is in, and of the whole list.
     uint32_t block_max() const;
+    uint32_t max_freq() const;
 
 private:
     bool load(uint32_t b);
