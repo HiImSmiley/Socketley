@@ -1132,15 +1132,40 @@ void cache_ft::aggregate(ft_index& f, const std::string_view* args, int argc, st
             return true;
         const std::string key = key_out(k->s);
         const auto gv = m_store.hget(key, gf ? gf->name : group);
-        acc& a = groups[gv ? std::string(*gv) : std::string()];
-        ++a.count;
-        for (const reducer& r : reducers)
-            if (!r.field.empty())
+        // A TAG field's document is in the group of each of its tags, as Redis groups them.
+        std::vector<std::string> keys_of_doc;
+        if (gv && gf && gf->k == field::kind::tag)
+        {
+            size_t at = 0;
+            while (at <= gv->size())
             {
-                const field* rf = field_of(f, r.field);
-                if (const auto x = m_store.hget(key, rf ? rf->name : r.field))
-                    a.values[r.field].push_back(std::atof(std::string(*x).c_str()));
+                const size_t e = std::min(gv->find(gf->separator, at), gv->size());
+                std::string t(gv->substr(at, e - at));
+                while (!t.empty() && t.front() == ' ')
+                    t.erase(0, 1);
+                while (!t.empty() && t.back() == ' ')
+                    t.pop_back();
+                if (!t.empty())
+                    keys_of_doc.push_back(gf->case_sensitive ? t : lower(t));
+                if (e >= gv->size())
+                    break;
+                at = e + 1;
             }
+        }
+        else
+            keys_of_doc.push_back(gv ? std::string(*gv) : std::string());
+        for (const std::string& gk : keys_of_doc)
+        {
+            acc& a = groups[gk];
+            ++a.count;
+            for (const reducer& r : reducers)
+                if (!r.field.empty())
+                {
+                    const field* rf = field_of(f, r.field);
+                    if (const auto x = m_store.hget(key, rf ? rf->name : r.field))
+                        a.values[r.field].push_back(std::atof(std::string(*x).c_str()));
+                }
+        }
         return true;
     });
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> rows;
