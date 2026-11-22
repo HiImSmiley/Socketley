@@ -330,6 +330,7 @@ class stream_run : public io_handler, public socketley::http::conn_hooks, public
 {
     friend class web_front;
     friend class stream_cluster;
+    friend class replica_fetcher;
 
 public:
     stream_run(stream_instance& owner, event_loop& loop);
