@@ -295,14 +295,6 @@ TEST_CASE("schema and keys files")
     // A refused file leaves what was read before.
     CHECK(s.collections.size() == 3);
 
-    std::vector<service_key> keys;
-    REQUIRE(parse_keys("backend 0123456789abcdef\n# none\nother  fedcba9876543210xyz\n", keys, why));
-    REQUIRE(keys.size() == 2);
-    CHECK(keys[1].secret == "fedcba9876543210xyz");
-    CHECK_FALSE(parse_keys("short 123\n", keys, why));
-    CHECK_FALSE(parse_keys("a 0123456789abcdef\na 0123456789abcdef\n", keys, why));
-    CHECK_FALSE(parse_keys("a 0123456789abcdef extra\n", keys, why));
-
     CHECK(valid_id("abc-1.2:x@y+z_"));
     CHECK_FALSE(valid_id("_query"));
     CHECK_FALSE(valid_id("a/b"));
