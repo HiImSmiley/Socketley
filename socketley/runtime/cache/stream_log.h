@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-#include "heap_cost.h"
+#include "../../shared/util/heap_cost.h"
 
 struct stream_id
 {

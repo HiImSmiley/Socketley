@@ -18,7 +18,7 @@
 #include "key_table.h"
 #include "zskiplist.h"
 #include "stream_log.h"
-#include "heap_cost.h"
+#include "../../shared/util/heap_cost.h"
 
 #include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
