@@ -32,6 +32,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include "backlog_gate.h"
 #include "file_io.h"
 #include "eventfd_wake.h"
 
@@ -146,6 +147,40 @@ public:
         }
         if (wake_one)
             m_cv.notify_one();
+    }
+
+    // submit(), unless the lane has `cap` pieces waiting or running already: then false, nothing queued, and the
+    // caller holds its producer back until a completion of that lane has run (a reader of a file feeding a digest, a
+    // copy of a file range by range). One warning per stall, as backlog_gate gives it. Called from the loop's thread.
+    bool try_submit(uint32_t lane_no, size_t cap, work w, completion done)
+    {
+        if (m_stopped)
+            return false;
+        if (m_threads != 0)
+        {
+            const uint32_t sn = lane_no % static_cast<uint32_t>(m_strands.size());
+            size_t pending = 0;
+            {
+                std::lock_guard<std::mutex> g(m_mu);
+                pending = m_strands[sn].q.size() + (m_strands[sn].active ? 1 : 0);
+            }
+            if (!m_capped.admit(pending, 1, cap, "hash pool: a lane is at its cap; its producer waits",
+                                "piece(s) were held back"))
+                return false;
+        }
+        submit(lane_no, std::move(w), std::move(done));
+        return true;
+    }
+
+    // How many pieces the lane has waiting, its running one counted (and one more while the strand waits for a thread):
+    // what try_submit compares with the cap.
+    size_t lane_backlog(uint32_t lane_no)
+    {
+        if (m_threads == 0)
+            return 0;
+        std::lock_guard<std::mutex> g(m_mu);
+        const strand& st = m_strands[lane_no % static_cast<uint32_t>(m_strands.size())];
+        return st.q.size() + (st.active ? 1 : 0);
     }
 
     // Queues `done` for drain() from any thread, for work that finishes what other work was submitted for.
@@ -308,6 +343,7 @@ private:
     bool                    m_stopped{false};
     uint32_t                m_next_lane{0};
     uint64_t                m_submitted{0};
+    backlog_gate            m_capped;
     std::mutex              m_done_mu;
     std::vector<completion> m_done;
     std::atomic<bool>       m_wake_pending{false};

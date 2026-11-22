@@ -195,6 +195,7 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
     m_tier.set_day_ms(m_lc_day_ms);
     m_rid_seq = random_u64();
     m_store.set_hash_pool(&m_hash);
+    m_store.set_blocking_pool([this]() { return blocking_pool(); });
     if (!m_hash.attach(m_io))
     {
         LOG_WARN("storage: the digest threads cannot be waited for, so bodies are hashed on the loop");
@@ -804,6 +805,8 @@ void storage_run::stop()
     m_ldap_pool.retire(m_loop);
     // A name index's batch being written is waited out; one not begun is written again from the keys at the next start.
     m_names.stop(m_loop);
+    // So is a clone or a ranged copy under way, each step of which is bounded (64 MiB at a time).
+    m_blocking.retire(m_loop);
 
     // Marked clean only when nothing is half done, which is decided inside.
     m_store.close(true);
@@ -3039,6 +3042,22 @@ void storage_run::tend_sync_runners()
         }
         ::closedir(d);
     }
+}
+
+
+hash_pool* storage_run::blocking_pool()
+{
+    if (!m_blocking_attached)
+    {
+        m_blocking.name("skl-blocking");
+        m_blocking_attached = m_blocking.attach(m_io);
+        if (!m_blocking_attached)
+        {
+            LOG_WARN("storage: the blocking-call thread cannot be waited for; clones and ranged copies use the ring");
+            m_blocking.stop();
+        }
+    }
+    return m_blocking_attached && m_blocking.enabled() ? &m_blocking : nullptr;
 }
 
 }   // namespace socketley::storage

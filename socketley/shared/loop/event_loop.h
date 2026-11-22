@@ -353,6 +353,8 @@ public:
     bool submit_file_write(int fd, const char* buf, uint32_t len, uint64_t offset,
                            io_request* req, bool link, int rw_flags = 0);
     bool submit_fsync(int fd, bool datasync, io_request* req, bool link);
+    // fallocate(2) of `len` bytes at `offset` with `mode` (0, FALLOC_FL_KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE).
+    bool submit_fallocate(int fd, int mode, uint64_t offset, uint64_t len, io_request* req);
     bool submit_renameat(int olddir, const char* oldpath, int newdir, const char* newpath,
                          io_request* req, bool link);
     bool submit_unlinkat(int dir, const char* path, io_request* req, int flags = 0);

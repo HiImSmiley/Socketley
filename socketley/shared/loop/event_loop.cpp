@@ -2399,6 +2399,18 @@ bool event_loop::submit_fsync(int fd, bool datasync, io_request* req, bool link)
     return true;
 }
 
+bool event_loop::submit_fallocate(int fd, int mode, uint64_t offset, uint64_t len, io_request* req)
+{
+    struct io_uring_sqe* sqe = get_sqe();
+    if (!sqe) return false;
+
+    io_uring_prep_fallocate(sqe, fd, mode, offset, len);
+    io_uring_sqe_set_data(sqe, req);
+    req->type = op_file_fallocate;
+    arm(req, raw_target(fd));
+    return true;
+}
+
 bool event_loop::submit_renameat(int olddir, const char* oldpath, int newdir, const char* newpath,
                                  io_request* req, bool link)
 {

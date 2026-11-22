@@ -7,6 +7,8 @@
 #include <mutex>
 
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -3216,9 +3218,79 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
                             (*finish)({st::io_error, cs->meta});
                     };
 
+                    // A body whose digests are the source's own goes through the file system where it can: cloned
+                    // whole (both data offsets are whole blocks, header_len a multiple of object_header_align, and
+                    // the range ends at the source's end), else copied in the kernel 64 MiB at a time, else, or from
+                    // where either stopped, through the pump. A body that is hashed anew is read by the pump anyway.
+                    const auto body = [this, alive, cs, finish, pump]()
+                    {
+                        hash_pool* pool = cs->rehash || !m_blocking ? nullptr : m_blocking();
+                        if (!pool || cs->meta.size == 0)
+                        {
+                            if (cs->meta.size)
+                                ++m_totals.copies_pumped;
+                            (*pump)();
+                            return;
+                        }
+                        struct by_kernel
+                        {
+                            bool     cloned{false};
+                            uint64_t done{0};
+                            int      err{0};
+                        };
+                        auto k = std::make_shared<by_kernel>();
+                        const int src = cs->src_fd, dst = cs->dst_fd;
+                        const uint64_t src_off = cs->src_off, dst_off = cs->hdr_len, n = cs->meta.size;
+                        pool->submit(0, [k, src, dst, src_off, dst_off, n]()
+                        {
+                            struct file_clone_range r{};
+                            r.src_fd      = src;
+                            r.src_offset  = src_off;
+                            r.src_length  = n;
+                            r.dest_offset = dst_off;
+                            if (::ioctl(dst, FICLONERANGE, &r) == 0)
+                            {
+                                k->cloned = true;
+                                k->done   = n;
+                                return;
+                            }
+                            loff_t in = static_cast<loff_t>(src_off), out = static_cast<loff_t>(dst_off);
+                            while (k->done < n)
+                            {
+                                const ssize_t w = ::copy_file_range(src, &in, dst, &out,
+                                    static_cast<size_t>(std::min<uint64_t>(n - k->done, 64ull << 20)), 0);
+                                if (w > 0)
+                                {
+                                    k->done += static_cast<uint64_t>(w);
+                                    continue;
+                                }
+                                k->err = w == 0 ? EIO : errno;
+                                break;
+                            }
+                        }, [this, alive, cs, finish, pump, k]()
+                        {
+                            if (!*alive)
+                                return;
+                            if (k->err == ENOSPC || k->err == EDQUOT)
+                            {
+                                (*finish)({st::storage_full, cs->meta});
+                                return;
+                            }
+                            if (k->cloned)
+                                ++m_totals.copies_cloned;
+                            else if (k->done == cs->meta.size)
+                                ++m_totals.copies_ranged;
+                            else
+                                ++m_totals.copies_pumped;
+                            // What the kernel copied is on the file; the pump goes on from there, or straight to the
+                            // sync and the commit when it was all.
+                            cs->copied = k->done;
+                            (*pump)();
+                        });
+                    };
                     const bool qh = m_io->pwrite(cs->dst_fd, header->data(),
                                                  static_cast<uint32_t>(header->size()), 0,
-                        [alive, cs, finish, header, pump](int64_t rh)
+                        [alive, cs, finish, header, body](int64_t rh)
                         {
                             if (!*alive)
                                 return;
@@ -3227,7 +3299,7 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
                                 (*finish)({errno_status(rh), cs->meta});
                                 return;
                             }
-                            (*pump)();
+                            body();
                         });
                     if (!qh)
                         (*finish)({st::io_error, cs->meta});

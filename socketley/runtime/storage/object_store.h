@@ -301,6 +301,11 @@ struct store_totals
     uint64_t tag_rewrites{0};
     // Renames made without a copy.
     uint64_t moves{0};
+    // Copies of an object's body (CopyObject, a WebDAV COPY or a MOVE that copies): cloned by the file system
+    // (FICLONERANGE), copied in the kernel by ranges (copy_file_range), or read and written through the loop.
+    uint64_t copies_cloned{0};
+    uint64_t copies_ranged{0};
+    uint64_t copies_pumped{0};
     // Object and version files whose headers the start read, zero when every journal was trusted.
     uint64_t start_files_read{0};
     // Empty files every bucket's pool holds ready for a small put, durable in pool/.
@@ -1089,6 +1094,9 @@ public:
 
     // Where a body's digests are taken when it is big; null takes them in line.
     void set_hash_pool(hash_pool* pool) { m_hash = pool; }
+    // Where a call that blocks without an io_uring op runs (a clone, a ranged copy): the runtime's thread for them,
+    // asked for when first needed; null from it, or none set, and a copy goes through the loop.
+    void set_blocking_pool(std::function<hash_pool*()> pool) { m_blocking = std::move(pool); }
     hash_pool* hashes() const { return m_hash; }
     // False once the store is gone, for work of a caller's that outlives a callback.
     const std::shared_ptr<bool>& alive_token() const { return m_alive; }
@@ -1391,6 +1399,7 @@ private:
     std::unordered_map<std::string, std::vector<std::function<void(st)>>, string_hash, string_equal> m_creating;
     shard_peers* m_peers{nullptr};
     hash_pool*   m_hash{nullptr};
+    std::function<hash_pool*()> m_blocking;
     std::function<bool(std::string_view)> m_drop_guard;
     std::function<void(const std::string&)> m_forget_listener;
     std::function<void(const std::string&, const std::string&)> m_key_listener;

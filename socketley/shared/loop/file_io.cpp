@@ -33,6 +33,8 @@ struct file_io::op
     const char* wbuf{nullptr};
     uint32_t    len{0};
     uint64_t    off{0};
+    // A fallocate's length, which a range of a large file needs past 32 bits.
+    uint64_t    len64{0};
     // What a write has put on disk so far, because a short write continues.
     uint32_t    written{0};
 
@@ -104,6 +106,9 @@ bool file_io::submit(op* o)
             break;
         case op_file_poll:
             queued = m_loop->submit_poll_add(o->fd, static_cast<unsigned>(o->flags), &o->req);
+            break;
+        case op_file_fallocate:
+            queued = m_loop->submit_fallocate(o->fd, o->flags, o->off, o->len64, &o->req);
             break;
         default:
             break;
@@ -205,6 +210,24 @@ bool file_io::fsync(int fd, bool datasync, done cb)
     o->kind = op_fsync;
     o->fd = fd;
     o->datasync = datasync;
+    o->cb = std::move(cb);
+    if (!submit(o))
+    {
+        delete o;
+        return false;
+    }
+    m_live.insert(o);
+    return true;
+}
+
+bool file_io::fallocate(int fd, int mode, uint64_t off, uint64_t len, done cb)
+{
+    auto* o = new op;
+    o->kind = op_file_fallocate;
+    o->fd = fd;
+    o->flags = mode;
+    o->off = off;
+    o->len64 = len;
     o->cb = std::move(cb);
     if (!submit(o))
     {

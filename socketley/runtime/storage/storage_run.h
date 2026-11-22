@@ -704,6 +704,9 @@ public:
     uint64_t hot_bytes() const { return m_store.hot_bytes(); }
     // Pieces of digest work handed to the helper threads.
     uint64_t hash_handoffs() const { return m_hash.submitted(); }
+    // The blocking-call thread (m_blocking), attached on first use; null where it cannot be waited for, and the caller
+    // then takes its fallback through the loop's ring.
+    hash_pool* blocking_pool();
     shard_node& node() { return m_node; }
     file_io& io() { return m_io; }
     // An authenticator the run keeps for as long as it lives, because a
@@ -1597,6 +1600,11 @@ private:
     std::unique_ptr<oidc_verifier> m_oidc;
     // The thread an LDAP bind waits on, apart from the digests', since a bind may take seconds.
     hash_pool         m_ldap_pool{1};
+    // The thread for file calls that block and have no io_uring op: a clone (FICLONE, FICLONERANGE), a copy in the
+    // kernel by ranges (copy_file_range), SEEK_DATA/SEEK_HOLE. Never a lane of m_hash, whose threads compute: a clone of
+    // a large file on a slow disk holds its thread for seconds, and a digest behind it would wait as long.
+    hash_pool         m_blocking{1};
+    bool              m_blocking_attached{false};
     bool              m_ldap_attached{false};
     // Passwords the directory refused, by client address, on the bar every other sign-in keeps.
     socketley::failure_bar m_ldap_misses{10, std::chrono::minutes(15)};

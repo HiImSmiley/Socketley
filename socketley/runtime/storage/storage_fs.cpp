@@ -284,6 +284,15 @@ public:
                 part_ready(p);
     }
 
+    // Where a copy of file ranges runs (copy_file_range, a clone, or the bytes through a thread where neither works):
+    // the runtime's thread for blocking calls, never a lane of the digest threads; those only where it has none.
+    hash_pool& copier()
+    {
+        if (hash_pool* p = m_run.blocking_pool())
+            return *p;
+        return m_run.m_hash;
+    }
+
     // Defined after storage_handle, whose file it copies from.
     void copy_from(std::shared_ptr<fs::handle> src, uint64_t from, uint64_t len, uint64_t off,
                    std::function<void(fs::fs_err)> cb) override;
@@ -349,7 +358,7 @@ public:
         auto failed = std::make_shared<int>(0);
         const int dst = m_fd;
         const uint64_t base = m_hdr + off;
-        m_run.m_hash.submit(m_lane, [v, failed, dst, base, from]()
+        copier().submit(m_lane, [v, failed, dst, base, from]()
         {
             for (const copy_view::piece& pc : v->pieces)
             {
@@ -1644,7 +1653,7 @@ private:
         auto self = shared_from_this();
         const int src = m_under, dst = m_fd;
         const uint64_t src_off = m_under_off, dst_off = m_hdr;
-        m_run.m_hash.submit(m_lane, [gaps, failed, src, dst, src_off, dst_off]()
+        copier().submit(m_lane, [gaps, failed, src, dst, src_off, dst_off]()
         {
             for (const auto& [a, b] : gaps)
             {

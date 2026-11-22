@@ -265,10 +265,12 @@ enum op_type : uint8_t
     // A wait a file_io started, which names no descriptor and so always ends.
     op_file_timer            = 32,
     // A readiness wait a file_io started, which reports to its callback and not to a connection's handler.
-    op_file_poll             = 33
+    op_file_poll             = 33,
+    // Space given to a file, or a range made a hole or zeros, a file_io started (fallocate(2) on the ring).
+    op_file_fallocate        = 34
 };
 
-inline constexpr uint8_t op_type_count = 34;
+inline constexpr uint8_t op_type_count = 35;
 
 // For diagnostics only, because a count says an owner cannot be released yet
 // and the kind says where to look.
@@ -308,6 +310,7 @@ inline const char* io_op_name(uint8_t t)
         case op_io_splice:               return "io-splice";
         case op_file_timer:              return "file-timer";
         case op_file_poll:               return "file-poll";
+        case op_file_fallocate:          return "file-fallocate";
         default:                         return "unknown";
     }
 }
