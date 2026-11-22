@@ -203,8 +203,9 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         c->client_id = std::string(client.substr(0, 256));
     m_frame = frame;
     m_actor = c->principal;
-    // A request that changes what the stream holds or who may do what is said in socketley.audit as it comes.
-    switch (api)
+    // A request that changes what the stream holds or who may do what is said in socketley.audit as it comes, by
+    // the shard the client asked (one a sibling passed on is said there).
+    switch (c->forwarded ? -1 : api)
     {
         case 19: case 20: case 21: case 30: case 31: case 33: case 37: case 42: case 44: case 47: case 49: case 51:
             for (const auto& s : k::api_specs)
