@@ -91,6 +91,12 @@ public:
     void end_of_turn(int64_t now_ms);
     // A log's read_async come back.
     void read_done(char* p, int res);
+    // Under `interval`, a log written past its last sync: one syncfs a shard covers every such log once the earliest
+    // is due (flush.ms), run where the rooms are (room_runner), so a shard of many partitions syncs once, not each.
+    void note_unsynced(log* l);
+    // Whether this ring syncs `interval` logs by syncfs (it has a thread to run it on); else each log syncs its own.
+    bool syncs_by_fs() const { return static_cast<bool>(room_runner); }
+    uint64_t syncfs_runs{0};
 
     // Where a log's room of zeros is written: `work` run off the loop, `done` back on it; unset, no log makes one.
     std::function<void(std::function<void()> work, std::function<void()> done)> room_runner;
@@ -106,6 +112,13 @@ public:
     int64_t inline_off_until_ms{0};
 
 private:
+    void interval_sync(int64_t now_ms);
+    std::vector<log*> m_unsynced;
+    // The logs a running syncfs covers and what each had written when it began.
+    std::vector<std::pair<log*, int64_t>> m_syncing;
+    bool m_syncfs_busy{false};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+
     event_loop& m_loop;
     std::vector<std::unique_ptr<log>> m_retired;
     std::vector<log*> m_turn;

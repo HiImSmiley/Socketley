@@ -131,14 +131,80 @@ void ring_owner::want_turn(log* l)
 
 void ring_owner::forget(log* l)
 {
+    std::erase(m_unsynced, l);
+    for (auto& s : m_syncing)
+        if (s.first == l)
+            s.first = nullptr;
     if (!l->m_in_turn)
         return;
     l->m_in_turn = false;
     std::erase(m_turn, l);
 }
 
+void ring_owner::note_unsynced(log* l)
+{
+    if (std::find(m_unsynced.begin(), m_unsynced.end(), l) == m_unsynced.end())
+        m_unsynced.push_back(l);
+}
+
+void ring_owner::interval_sync(int64_t now_ms)
+{
+    if (m_syncfs_busy || m_unsynced.empty())
+        return;
+    bool due = false;
+    int fd = -1;
+    for (log* l : m_unsynced)
+        if (now_ms - l->m_last_sync_ms >= l->m_opt.flush_ms)
+            due = true;
+    if (!due)
+        return;
+    // Every log written past its sync rides along: one syncfs covers the filesystem, the earliest due or not.
+    for (log* l : m_unsynced)
+    {
+        m_syncing.emplace_back(l, l->m_written);
+        if (fd < 0 && !l->m_segs.empty())
+            fd = ::dup(l->m_segs.back().fd);
+    }
+    m_unsynced.clear();
+    m_syncfs_busy = true;
+    auto ok = std::make_shared<bool>(false);
+    std::weak_ptr<bool> alive = m_alive;
+    room_runner(
+        [fd, ok] {
+            *ok = fd >= 0 && ::syncfs(fd) == 0;
+            if (fd >= 0)
+                ::close(fd);
+        },
+        [this, ok, alive, now_ms] {
+            if (!alive.lock())
+                return;
+            m_syncfs_busy = false;
+            ++syncfs_runs;
+            ++fsyncs;
+            auto syncing = std::move(m_syncing);
+            m_syncing.clear();
+            for (auto& [l, written] : syncing)
+            {
+                if (!l)
+                    continue;
+                if (!*ok)
+                {
+                    ++write_errors;
+                    l->go_offline("syncfs failed: " + std::string(std::strerror(errno)));
+                    continue;
+                }
+                l->m_synced = std::max(l->m_synced, written);
+                l->m_last_sync_ms = now_ms;
+                if (l->m_written > l->m_synced)
+                    note_unsynced(l);
+            }
+        });
+}
+
 void ring_owner::end_of_turn(int64_t now_ms)
 {
+    if (!m_unsynced.empty() && syncs_by_fs())
+        interval_sync(now_ms);
     if (m_turn.empty())
         return;
     // Taken out first: a log asks to be visited again by want_turn(), during its turn or later.
@@ -889,7 +955,9 @@ bool log::needs_turn() const
 {
     if (m_offline || m_destroyed || in_flight())
         return false;
-    return !m_queued.empty() || (m_opt.sync == sync_policy::interval && m_written > m_synced);
+    // Under `interval` a ring that syncs by syncfs keeps the log among its unsynced; one that does not visits it.
+    return !m_queued.empty() ||
+           (m_opt.sync == sync_policy::interval && m_written > m_synced && !m_ring.syncs_by_fs());
 }
 
 void log::when_durable(int64_t end, std::function<void(bool)> fn)
@@ -909,7 +977,8 @@ void log::end_of_turn(int64_t now_ms)
     if (m_offline || m_destroyed || in_flight())
         return;
     const bool always = m_opt.sync == sync_policy::always;
-    const bool sync_due = m_opt.sync == sync_policy::interval && m_written > m_synced && now_ms - m_last_sync_ms >= m_opt.flush_ms;
+    const bool sync_due = m_opt.sync == sync_policy::interval && !m_ring.syncs_by_fs() && m_written > m_synced &&
+                          now_ms - m_last_sync_ms >= m_opt.flush_ms;
     if (m_queued.empty() && !sync_due)
         return;
     const size_t n = std::min(m_queued.size(), chain_max);
@@ -1073,6 +1142,8 @@ void log::flight_done(flight* f)
     if (!done->writes.empty())
     {
         m_written = done->end;
+        if (m_opt.sync == sync_policy::interval && m_ring.syncs_by_fs() && m_written > m_synced)
+            m_ring.note_unsynced(this);
         const pending& last = done->writes.back();
         for (const auto& s : m_segs)
             if (s.fd == last.fd)
