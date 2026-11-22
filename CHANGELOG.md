@@ -116,6 +116,11 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
   `net use ... /TRANSPORT:QUIC`, Samba 4.23's smbclient with
   `client smb transports = quic`.
 
+- **SMB over QUIC through the entrance**: a storage runtime with `--domain` and
+  `--smb quic` but no `--tls` is reached on the entrance's QUIC port, which
+  terminates QUIC with its own certificate and relays the connection's one
+  stream to the runtime, the client's address with it.
+
 - **JMAP SearchSnippet/get** marks what a filter looks for: each Email's subject and a preview of up to 255 bytes of
   its text around the first match, with `<mark>` around each and the rest escaped as HTML, where it answered null.
 - **IMAP SEARCH=FUZZY** (RFC 6203): `FUZZY` before a text key finds its words with typos forgiven and accents and

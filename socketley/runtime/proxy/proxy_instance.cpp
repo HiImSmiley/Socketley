@@ -2,6 +2,7 @@
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/loop/conn_alloc.h"
 #include "proxy_instance.h"
+#include "../../shared/net/quic_relay.h"
 #include "../../shared/net/orderly_close.h"
 #include "../../shared/loop/blocking_write.h"
 #include "../../shared/loop/event_loop.h"
@@ -6061,6 +6062,7 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> exact;
     std::vector<std::pair<std::string, entrance_route>> wild;
     std::vector<std::string> zones;
+    std::unordered_map<std::string, std::string, string_hash, string_equal> smb;
     for (size_t p = 0; p < text.size();)
     {
         size_t nl = text.find('\n', p);
@@ -6070,6 +6072,15 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
         p = nl + 1;
         if (line.starts_with("zone ") && line.size() > 5)
             zones.emplace_back(line.substr(5));
+        // `smb <name> unix:<node>`: SMB over QUIC for that name, relayed to a storage's node.
+        if (line.starts_with("smb "))
+        {
+            const std::string_view rest = line.substr(4);
+            const size_t sp = rest.find(' ');
+            if (sp != std::string_view::npos && rest.substr(sp + 1).starts_with("unix:"))
+                smb[std::string(rest.substr(0, sp))] = std::string(rest.substr(sp + 6));
+            continue;
+        }
         if (!line.starts_with("route "))
             continue;   // a zone line, or one this version does not know
 
@@ -6127,6 +6138,7 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
     m_entrance_exact = std::move(exact);
     m_entrance_wild = std::move(wild);
     m_entrance_zones = std::move(zones);
+    m_entrance_smb = std::move(smb);
     if (m_entrance_auto_cert)
         entrance_certify();
 }

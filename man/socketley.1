@@ -9949,6 +9949,27 @@ sends on it what it would on TCP; any other stream it opens is stopped. No
 0-RTT data is taken, since an SMB request is not safe to replay. Sessions are
 signed, and sealed when asked, over QUIC as over TCP.
 .IP
+Without
+.BR \-\-tls ,
+a runtime with
+.B \-\-domain
+is reached over QUIC through the entrance (a proxy with
+.B \-\-tls
+and no backend): the entrance terminates QUIC on its own port with its
+certificate, and hands the one stream of a connection whose ALPN is
+.B smb
+and whose server name is this runtime's to a node beside the daemon's socket,
+which only the daemon's user can open, behind a line naming the client's
+address. That address is the one a share's
+.B from
+and the count of failed sign-ins see.
+.B \-\-smb quic
+with neither
+.B \-\-tls
+nor
+.B \-\-domain
+is refused.
+.IP
 .B edit
 changes it while the runtime is stopped, or with
 .BR \-\-restart ;

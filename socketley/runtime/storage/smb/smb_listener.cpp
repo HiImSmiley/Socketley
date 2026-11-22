@@ -5,9 +5,12 @@
 #include <time.h>
 
 #include <deque>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <unordered_set>
 
 #include "../../../shared/net/peer_address.h"
+#include "../../../shared/net/quic_relay.h"
 #include "../../../shared/util/logging.h"
 #if SOCKETLEY_HTTP3
 #include "../../../shared/net/quic_conn.h"
@@ -365,7 +368,8 @@ public:
 #endif   // SOCKETLEY_HTTP3
 
 listener::listener(event_loop& loop, runtime_instance& rt, fs::backing& store, server_config cfg, size_t max_conns)
-    : m_loop(loop), m_store(store), m_cfg(std::move(cfg)), m_server(loop, this, rt, *this, max_conns)
+    : m_loop(loop), m_rt(rt), m_store(store), m_cfg(std::move(cfg)), m_max_conns(max_conns),
+      m_server(loop, this, rt, *this, max_conns)
 {
 }
 
@@ -378,10 +382,23 @@ listener::~listener()
 void listener::on_cqe(struct io_uring_cqe* cqe)
 {
     auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
-    if (!req || m_server.on_cqe(req, cqe))
+    if (!req || m_server.on_cqe(req, cqe) || (m_relay && m_relay->on_cqe(req, cqe)))
         return;
     // A buffer the ring lent to a completion nobody can take is still the ring's.
     m_loop.return_cqe_buf(cqe, req);
+}
+
+bool listener::listen_relay(const std::string& path, std::string& why)
+{
+    if (!m_relay)
+    {
+        m_relay_hooks = std::make_unique<relay_hooks>(*this);
+        m_relay = std::make_unique<http::conn_server>(m_loop, this, m_rt, *m_relay_hooks, m_max_conns);
+    }
+    if (!m_relay->listen_unix(path, why))
+        return false;
+    m_relay->start_accepting();
+    return true;
 }
 
 bool listener::listen(const std::string& host, uint16_t port, std::string& why)
@@ -395,20 +412,32 @@ bool listener::listen(const std::string& host, uint16_t port, std::string& why)
 void listener::stop()
 {
     m_server.stop();
+    if (m_relay)
+        m_relay->stop();
 }
 
 
-size_t listener::connections() const { return m_server.size() + (m_quic ? m_quic->connections() : 0); }
-bool listener::drained() const { return m_server.empty() && (!m_quic || m_quic->connections() == 0); }
+size_t listener::connections() const
+{
+    return m_server.size() + (m_relay ? m_relay->size() : 0) + (m_quic ? m_quic->connections() : 0);
+}
+bool listener::drained() const
+{
+    return m_server.empty() && (!m_relay || m_relay->empty()) && (!m_quic || m_quic->connections() == 0);
+}
 
 void listener::sweep(int64_t now, int64_t idle_secs)
 {
     m_server.sweep(now, idle_secs);
+    if (m_relay)
+        m_relay->sweep(now, idle_secs);
     if (m_quic)
         m_quic->tick();
     // Taken first: a tick may end its connection, which leaves the server's set of them.
     std::vector<std::shared_ptr<http::server_conn>> all;
     m_server.for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
+    if (m_relay)
+        m_relay->for_each([&all](const std::shared_ptr<http::server_conn>& c) { all.push_back(c); });
     for (const auto& c : all)
         if (auto* s = static_cast<conn*>(c.get()); s->smb && !c->dead)
             s->smb->tick();
@@ -417,12 +446,15 @@ void listener::sweep(int64_t now, int64_t idle_secs)
 size_t listener::sessions() const
 {
     size_t n = m_quic ? m_quic->sessions() : 0;
-    m_server.for_each([&n](const std::shared_ptr<http::server_conn>& c)
+    const auto count = [&n](const std::shared_ptr<http::server_conn>& c)
     {
         const auto* s = static_cast<const conn*>(c.get());
         if (s->smb)
             n += s->smb->sessions();
-    });
+    };
+    m_server.for_each(count);
+    if (m_relay)
+        m_relay->for_each(count);
     return n;
 }
 
@@ -452,6 +484,20 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
     if (m_on_accept)
         m_on_accept();
     auto* c = static_cast<conn*>(sc.get());
+    // A connection an entrance relays from QUIC is its client's once the preamble names it (serve()), and only a
+    // process of this runtime's own user may hand one over: the node is in the daemon's 0700 directory, and the peer
+    // is asked besides.
+    if (c->relayed)
+    {
+        ucred cred{};
+        socklen_t len = sizeof cred;
+        if (::getsockopt(c->fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || cred.uid != ::getuid())
+        {
+            c->refused = true;
+            m_relay->close_conn(sc);
+        }
+        return;
+    }
     // NTLM's exchange can be cracked offline by whoever records it, so a peer on the internet is closed before it
     // negotiates (share_P76 9.1).
     if (!admits(c->peer))
@@ -463,8 +509,19 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         m_server.close_conn(sc);
         return;
     }
+    start_smb(sc, peer_text(c->peer));
+}
+
+http::conn_server& listener::server_of(const http::server_conn& c)
+{
+    return static_cast<const conn&>(c).relayed ? *m_relay : m_server;
+}
+
+void listener::start_smb(const std::shared_ptr<http::server_conn>& sc, std::string peer)
+{
+    auto* c = static_cast<conn*>(sc.get());
     std::weak_ptr<http::server_conn> weak = sc;
-    c->smb = open_connection(peer_text(c->peer),
+    c->smb = open_connection(std::move(peer),
         [weak](std::string frame)
         {
             auto cc = weak.lock();
@@ -487,14 +544,14 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
                 cc->keep_alive = false;
             else
                 send_out(*cc, std::move(frame));
-            m_server.flush(cc);
+            server_of(*cc).flush(cc);
         },
         [this, weak]()
         {
             auto cc = weak.lock();
             if (!cc || cc->dead || !cc->waiting)
                 return;
-            m_server.resume(cc);
+            server_of(*cc).resume(cc);
         });
 }
 
@@ -519,8 +576,25 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
     auto* c = static_cast<conn*>(sc.get());
     if (c->refused || c->dead)
         return;
-    if (!c->smb)
+    if (!c->smb && !c->relayed)
         accepted(sc);
+    if (!c->smb && c->relayed)
+    {
+        // `QUIC-RELAY <client> <server name>`, then the client's stream as it came.
+        size_t len = 0;
+        std::string client, name;
+        const auto st = quic::parse_relay_preamble(c->in.view(), len, client, name);
+        if (st == quic::preamble_status::need_more)
+            return;
+        if (st == quic::preamble_status::bad)
+        {
+            c->keep_alive = false;
+            c->in.clear();
+            return;
+        }
+        c->in.consume(len);
+        start_smb(sc, client);
+    }
     if (!c->smb)
         return;
     while (http::conn_server::takes_more(*c) && !c->smb->busy())

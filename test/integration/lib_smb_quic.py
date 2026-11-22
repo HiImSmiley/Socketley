@@ -6,9 +6,11 @@
 #                                  -- the framing is TCP's (MS-SMB2 2.1), so smbclient and smbprotocol run over it
 #                                  unchanged. Prints "ready" once it listens.
 #   alpn QUIC_PORT CA PROTO        the ALPN the server chose for an offer of PROTO alone, or "refused"
+# QUIC_SNI in the environment names the server name every mode asks for (localhost without it).
 #   second QUIC_PORT CA            two streams opened; prints what became of the second ("reset <code>") and whether
 #                                  the first is still open
 import asyncio
+import os
 import sys
 
 from aioquic.asyncio import connect
@@ -17,8 +19,12 @@ from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated, StreamDataReceived, StreamReset
 
 
+# The server name a client asks for: SNI, which an entrance routes by. QUIC_SNI, or localhost.
+SNI = os.environ.get("QUIC_SNI", "localhost")
+
+
 def config(ca, alpn):
-    c = QuicConfiguration(is_client=True, alpn_protocols=[alpn], server_name="localhost")
+    c = QuicConfiguration(is_client=True, alpn_protocols=[alpn], server_name=SNI)
     c.load_verify_locations(ca)
     c.max_data = 64 << 20
     c.max_stream_data = 32 << 20

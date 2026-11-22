@@ -31,6 +31,8 @@
 #include "../../shared/util/transparent_string.h"
 #include "proxy_auth.h"
 
+namespace socketley::quic { class relay; }
+
 struct runtime_endpoint;
 
 class runtime_manager;
@@ -1415,6 +1417,9 @@ private:
     // The entrance's HTTP/3 tally, the endpoint, and the object it is told about streams through.
     struct h3_tally { uint64_t conns{0}, streams{0}, retries{0}, forwarded{0}; };
     h3_tally m_h3t{};
+    // ALPN smb on the HTTP/3 endpoint, each connection's stream relayed to a storage's node (shared/net/quic_relay.h);
+    // before m_h3, whose stop tells it of every connection.
+    std::unique_ptr<socketley::quic::relay> m_smb_relay;
     std::unique_ptr<socketley::h3::endpoint, socketley::h3::endpoint_free> m_h3;
     std::unique_ptr<socketley::h3::host> m_h3_host;
     // Streams whose answer QUIC has drained, resumed after the endpoint's turn rather than inside its walk.
@@ -1439,6 +1444,8 @@ private:
     // wildcard covers, and again when that set changes.
     bool m_entrance_auto_cert{false};
     std::vector<std::string> m_entrance_zones;
+    // The entrance table's SMB over QUIC: a server name to the node of the storage it relays to.
+    std::unordered_map<std::string, std::string, string_hash, string_equal> m_entrance_smb;
     std::vector<std::string> m_entrance_cert_names;
 
     // The last snapshot the manager published, immutable and shared and read

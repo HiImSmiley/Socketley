@@ -115,8 +115,10 @@ public:
     std::string smb_host() const;
     // `--smb ...,seal`: every session is sealed, and one that cannot seal is refused.
     bool smb_seal() const;
-    // `--smb ...,quic`: SMB on the runtime's QUIC endpoint too, under ALPN "smb".
+    // `--smb ...,quic`: SMB over QUIC under ALPN "smb" -- on the runtime's own QUIC endpoint with --tls, and without
+    // it from the entrance, which relays the stream to the node smb_relay_socket() names.
     bool smb_quic() const;
+    static std::string smb_relay_socket(std::string_view runtime_name);
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.
     void set_tiers_file(std::string_view f) { m_tiers_file = std::string(f); }
     std::string_view get_tiers_file() const { return m_tiers_file; }

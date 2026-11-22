@@ -28,6 +28,9 @@ public:
     // The port on `host`, an IPv4 or IPv6 address, or with none on every address of both, every shard's at once;
     // false with `why` when it cannot be had.
     bool listen(const std::string& host, uint16_t port, std::string& why);
+    // The node an entrance hands SMB over QUIC to (quic_relay.h): every connection on it begins with the preamble
+    // that names its client, and only a process of this user may open one. false with `why` when it cannot be bound.
+    bool listen_relay(const std::string& path, std::string& why);
     void stop();
     void on_cqe(struct io_uring_cqe* cqe) override;
     // Told of each connection taken, so the worker's sweep, which closes the silent ones, runs while there are any.
@@ -60,20 +63,47 @@ private:
     // when it takes frames again, and its work under the listener's bound.
     std::unique_ptr<connection> open_connection(std::string peer, connection::send_fn send, connection::send_fn push,
                                                 std::function<void()> idle);
+    // The connection's smb::connection, its answers written back on the server it came by.
+    void start_smb(const std::shared_ptr<http::server_conn>& sc, std::string peer);
+    http::conn_server& server_of(const http::server_conn& c);
+    // What the relay node's server asks: the port's own answers, its connections marked as relayed.
+    class relay_hooks final : public http::conn_hooks
+    {
+    public:
+        explicit relay_hooks(listener& l) : m_l(l) {}
+        std::shared_ptr<http::server_conn> make_conn() override
+        {
+            auto c = m_l.make_conn();
+            static_cast<conn&>(*c).relayed = true;
+            return c;
+        }
+        void serve(const std::shared_ptr<http::server_conn>& c) override { m_l.serve(c); }
+        void accepted(const std::shared_ptr<http::server_conn>& c) override { m_l.accepted(c); }
+        void closing(const std::shared_ptr<http::server_conn>& c) override { m_l.closing(c); }
+
+    private:
+        listener& m_l;
+    };
 
     struct conn : http::server_conn
     {
         std::unique_ptr<smb::connection> smb;
         bool refused{false};
+        // Came by the relay node, its client named by the preamble.
+        bool relayed{false};
     };
 
     event_loop&       m_loop;
+    runtime_instance& m_rt;
     fs::backing&      m_store;
     server_config     m_cfg;
+    size_t            m_max_conns;
     std::function<void()> m_on_accept;
     connection::offload_fn m_offload;
     connection::offload_fn m_check_offload;
     http::conn_server m_server;
+    std::unique_ptr<relay_hooks> m_relay_hooks;
+    std::unique_ptr<http::conn_server> m_relay;
     // Work under way on every connection against the store's request_budget(), and the connections that wait for room.
     size_t            m_work{0};
     std::vector<std::function<void()>> m_open_waiters;

@@ -24,6 +24,7 @@
 #include "../../shared/util/logging.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/net/unix_listener.h"
+#include "../../shared/persist/paths.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
 
@@ -91,6 +92,12 @@ bool storage_instance::smb_seal() const
     return socketley::storage::smb::parse_smb_flag(m_smb, f) && f.seal;
 }
 
+std::string storage_instance::smb_relay_socket(std::string_view runtime_name)
+{
+    return socketley::unix_sock::companion_path(socketley_paths::resolve().socket_path.string(),
+                                                std::string(runtime_name) + ".smb");
+}
+
 bool storage_instance::smb_quic() const
 {
     socketley::storage::smb::smb_flag f;
@@ -107,10 +114,14 @@ std::string storage_instance::config_refusal() const
         return "storage: a runtime with no credentials serves nobody; pass --access-key and "
                "--secret-key or --credentials to require signed requests, or --anonymous to "
                "accept every request without authentication\n";
-    // SMB over QUIC is the runtime's QUIC endpoint, which is its -p over UDP with the certificate of --tls.
-    if (smb_quic() && (!get_tls() || !get_listen_path().empty()))
-        return "storage: --smb quic serves SMB on this runtime's QUIC endpoint, its -p over UDP with the certificate "
-               "of --tls, so it needs --tls and a port\n";
+    // SMB over QUIC is the runtime's own QUIC endpoint (its -p over UDP, with the certificate of --tls), or without
+    // --tls the entrance's, which finds the runtime by its --domain.
+    if (smb_quic() && get_tls() && !get_listen_path().empty())
+        return "storage: --smb quic with --tls serves SMB on this runtime's QUIC endpoint, its -p over UDP, so it "
+               "needs a port\n";
+    if (smb_quic() && !get_tls() && get_domain().empty())
+        return "storage: --smb quic needs --tls, for this runtime's own QUIC endpoint, or a --domain an entrance "
+               "relays SMB over QUIC to\n";
     if (!m_cluster_file.empty())
     {
         socketley::storage::cluster_config cluster;

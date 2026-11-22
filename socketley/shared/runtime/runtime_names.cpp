@@ -279,9 +279,34 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
         }
     }
     std::sort(routes.begin(), routes.end());
+    // SMB over QUIC, for the storage runtimes without a QUIC endpoint of their own that serve it: the entrance relays
+    // the one stream of a connection whose ALPN is smb to the node of the runtime the server name is.
+    std::vector<std::pair<std::string, std::string>> smb;
+    for (const runtime_instance* r : all)
+    {
+        if (!r || r->get_type() != runtime_storage || r->get_tls())
+            continue;
+        const auto& st = static_cast<const storage_instance&>(*r);
+        if (!st.smb_quic())
+            continue;
+        const std::string node = storage_instance::smb_relay_socket(r->get_name());
+        if (node.empty())
+            continue;
+        for (const auto& n : own(*r, /*with_buckets=*/false))
+        {
+            if (n.find('.') != std::string::npos)
+                smb.emplace_back(n, node);
+            else
+                for (const auto& z : zones)
+                    smb.emplace_back(n + "." + z, node);
+        }
+    }
+    std::sort(smb.begin(), smb.end());
     std::string out;
     for (const auto& z : zones)
         out += "zone " + z + "\n";
+    for (const auto& [name, node] : smb)
+        out += "smb " + name + " unix:" + node + "\n";
     for (auto& [name, addrs] : routes)
     {
         std::sort(addrs.begin(), addrs.end());

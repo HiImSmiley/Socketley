@@ -2730,7 +2730,17 @@ bool storage_run::fs_start(std::string& err)
                 m_hash.submit(m_hash.next_lane(), std::move(work), std::move(done));
             });
     }
-    // `--smb quic` alone: the drive is the QUIC endpoint's, which h3_open() gives it.
+    // Without --tls, SMB over QUIC comes from the entrance, through a node only this user can reach; one shard
+    // binds it, as a node has one listener, and every shard's work reaches the store the same way.
+    if (m_owner.smb_quic() && !m_owner.get_tls() && m_owner.get_shard_index() == 0)
+    {
+        std::string why;
+        const std::string node = storage_instance::smb_relay_socket(m_owner.get_name());
+        if (node.empty() || !m_smb->listen_relay(node, why))
+            LOG_WARN(("storage " + std::string(m_owner.get_name()) + ": SMB over QUIC is not relayed from the "
+                      "entrance -- " + (node.empty() ? std::string("no node directory") : why)).c_str());
+    }
+    // `--smb quic` alone: the drive is the QUIC endpoint's or the entrance's, which give it its connections.
     if (!port)
         return true;
     std::string why;

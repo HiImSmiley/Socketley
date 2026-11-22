@@ -20,6 +20,8 @@
 #include <sys/socket.h>
 
 #include "../../shared/http/h3_endpoint.h"
+#include "../../shared/net/quic_relay.h"
+#include "../../shared/crypto/tls_context.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/settings.h"
 
@@ -78,6 +80,33 @@ bool proxy_instance::h3_open(uint16_t port)
     o.max_head   = proxy_client_connection::MAX_HEADER_SIZE;
     o.max_streams = h3_max_live;
     o.who        = "proxy " + std::string(get_name());
+    // SMB over QUIC beside HTTP/3 (share_P76 5.3): a connection under ALPN smb whose server name the table relays to a
+    // storage gets its stream handed to that storage's node; any other is refused at its handshake's end.
+    if (!m_smb_relay)
+        m_smb_relay = std::make_unique<socketley::quic::relay>(*m_loop, "smb",
+            [this](socketley::quic::conn& c, std::string& path)
+            {
+                entrance_load(std::chrono::milliseconds(1000));
+                const char* sni = c.ssl ? tls_context::server_name(c.ssl) : nullptr;
+                if (!sni)
+                    return false;
+                std::string name(sni);
+                for (char& ch : name)
+                    ch = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+                if (const auto it = m_entrance_smb.find(name); it != m_entrance_smb.end())
+                {
+                    path = it->second;
+                    return true;
+                }
+                if (const size_t dot = name.find('.'); dot != std::string::npos)
+                    if (const auto it = m_entrance_smb.find("*" + name.substr(dot)); it != m_entrance_smb.end())
+                    {
+                        path = it->second;
+                        return true;
+                    }
+                return false;
+            });
+    o.beside = m_smb_relay.get();
     m_h3_host = std::make_unique<proxy_h3_host>(*this);
     std::string err;
     m_h3 = socketley::h3::open(o, *m_h3_host, *m_loop, err);
