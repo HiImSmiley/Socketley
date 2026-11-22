@@ -1125,6 +1125,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --fsync always|interval|never, --max-packet 100M,       ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --query-timeout 5s, --cache 64M (documents in memory),  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --max-bytes size (writes fail past it),                 ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --keep 14d (indexes named by a day go after it),        ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --apis meilisearch,elasticsearch (both by default; the  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        ES subset: _bulk, _search with the Query DSL, aggs)     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --notify-targets file (task.succeeded, task.failed,     ${CYAN}│${NC}"

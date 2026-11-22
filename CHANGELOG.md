@@ -278,7 +278,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `_msearch`, scroll and point in time with the Query DSL (match, phrase, multi_match, query_string, bool, term(s),
   range with date math, prefix, wildcard, regexp, fuzzy, dis_max, boosting, function_score, knn) scored by BM25,
   and aggregations (terms, ranges, histograms, date_histogram, stats, cardinality, top_hits); Basic, ApiKey and
-  Bearer over `--keys`.
+  Bearer over `--keys`; `_reindex`, `_analyze`, knn over `dense_vector`, `geo_point` queries, `if_seq_no` and
+  external versions. `--keep 14d` deletes indexes named by a day once that day is older.
   Embedders that compute vectors over HTTP: `openAi` (and every service speaking its API), `ollama` and `rest`
   (Text Embeddings Inference among them), with `documentTemplate` (a part of Liquid). Documents are found by their
   words at once and get their vectors after, in batches with retries and a cache by text; a changed document or

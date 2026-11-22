@@ -22955,9 +22955,17 @@ aliases and index templates (applied to indexes made by a write);
 .B _bulk
 (an error per item),
 .BR _mget ,
-.B _delete_by_query
+.BR _delete_by_query ,
+.B _update_by_query
 and
-.BR _update_by_query ;
+.B _reindex
+(no scripts);
+.BR _analyze ;
+versions:
+.B if_seq_no
+and
+.B version_type=external
+refuse a stale write with 409;
 .BR _search ,
 .B _count
 and
@@ -23045,7 +23053,18 @@ of any kind (Painless,
 ingest pipelines, snapshots, ILM, SQL and the security API beyond
 .BR _security/_authenticate ;
 an analyzer, tokenizer or filter the index's own cutting cannot be is refused
-with its name, and geo queries are refused for now. A
+with its name. A mapping's
+.B dense_vector
+field is searched by
+.B knn
+(as a query, or beside one with the scores summed) and its first
+.B geo_point
+by
+.BR geo_distance ,
+.B geo_bounding_box
+and
+.BR geo_polygon .
+A
 .B keyword
 compares as Meilisearch's facets do, regardless of case, and time zones are
 offsets such as
@@ -23387,6 +23406,19 @@ of
 .B /<index>
 are Elasticsearch's. A request of an API the list leaves out is 404; one of
 an API it names that this version does not answer yet is 501.
+.TP
+.BI "\-\-keep " duration
+How long an index named by a day
+.RB ( logs\-2026.11.22 ,
+.BR events_2026\-11\-22 )
+is kept after that day, at least
+.BR 1h ,
+as
+.BR 14d ,
+or
+.B forever
+(unless given): past it the whole index goes, as the daily indexes of
+Fluent Bit and Vector roll over without ILM.
 .TP
 .BI "\-\-cache " size
 The documents read from the indexes' files kept in memory, the most recently
