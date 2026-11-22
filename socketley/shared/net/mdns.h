@@ -11,6 +11,8 @@
 //
 // Blocking and on threads of their own (a one-shot waits up to a second; the responder lives as long as the runtime):
 // what the rest of a dns runtime does stays on its loop. IPv4 alone for now.
+#include <netinet/in.h>
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -68,7 +70,7 @@ public:
 
 private:
     void run();
-    void answer(const uint8_t* q, size_t n, const struct sockaddr_in& from, int ifindex);
+    void answer(const uint8_t* q, size_t n, const ::sockaddr_in& from, int ifindex);
     void announce(const std::vector<service>& s, uint32_t ttl);
     // The records of `name` of `qtype` (ANY for all) into a writer's buffer; how many.
     std::string records_for(std::string_view name, uint16_t qtype, uint32_t ttl, uint16_t& count) const;
