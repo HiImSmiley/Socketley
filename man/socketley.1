@@ -20002,7 +20002,8 @@ name has it;
 .IP \(bu 2
 BINARY, which returns a part with its transfer encoding undone;
 .IP \(bu 2
-OBJECTID, whose MAILBOXID a RENAME keeps;
+OBJECTID, whose MAILBOXID a RENAME keeps and whose THREADID is the message's
+conversation, the same as JMAP's threadId, for FETCH and SEARCH;
 .IP \(bu 2
 METADATA (RFC 5464): entries of the server and of each folder, kept in the
 index, at most 1000 per user of 64 KiB each, and at most 256 named in one
@@ -20050,6 +20051,9 @@ EmailSubmission/set, with its onSuccessUpdateEmail and onSuccessDestroyEmail.
 .PP
 Email/get and Email/parse take at most 256 properties, each once, and an
 Email/query filter at most 256 conditions; an IMAP FETCH names at most 256 items.
+Email/queryChanges answers what moved since a queryState of the user's last
+16 queries (removed and added, as RFC 8620 5.6 has them); an older state is
+cannotCalculateChanges, which a client answers by querying again.
 A /get takes at most 1000 ids and answers each once, however often it is given.
 What the back\-references of one request copy is at most its maxSizeRequest,
 10 MiB; a call past that is answered requestTooLarge.
