@@ -194,41 +194,101 @@ void log_store::close()
 
 void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each) const
 {
-    auto files = day_files(m_dir);
-    if (backward)
-        std::reverse(files.begin(), files.end());
-    std::vector<std::pair<size_t, size_t>> recs;
-    std::string data;
-    for (const auto& [day, name] : files)
+    // The directories read: the store's own, and each resolver's query log, each with the job its lines are.
+    struct source
     {
-        if (day > maxt || day + a_day <= mint)
-            continue;
-        read_file(m_dir + "/" + name, recs, data);
-        const auto one = [&](const std::pair<size_t, size_t>& r) {
-            const char* p = data.data() + r.first;
+        std::string dir;
+        std::string_view job;
+        std::vector<std::pair<int64_t, std::string>> files;
+    };
+    std::vector<source> sources;
+    sources.push_back({m_dir, "socketley", day_files(m_dir)});
+    if (!m_dns_root.empty())
+        if (DIR* d = ::opendir(m_dns_root.c_str()))
+        {
+            while (const dirent* e = ::readdir(d))
+            {
+                const std::string_view n = e->d_name;
+                if (!n.ends_with(".resolver"))
+                    continue;
+                const std::string rdir = m_dns_root + "/" + std::string(n);
+                if (DIR* r = ::opendir(rdir.c_str()))
+                {
+                    while (const dirent* q = ::readdir(r))
+                        if (std::string_view(q->d_name).starts_with("querylog-"))
+                        {
+                            const std::string qdir = rdir + "/" + q->d_name;
+                            sources.push_back({qdir, "socketley-dns", day_files(qdir)});
+                        }
+                    ::closedir(r);
+                }
+            }
+            ::closedir(d);
+        }
+    std::vector<int64_t> days;
+    for (const auto& src : sources)
+        for (const auto& f : src.files)
+            if (f.first <= maxt && f.first + a_day > mint)
+                days.push_back(f.first);
+    std::sort(days.begin(), days.end());
+    days.erase(std::unique(days.begin(), days.end()), days.end());
+    if (backward)
+        std::reverse(days.begin(), days.end());
+    struct line
+    {
+        int64_t t;
+        size_t src;
+        size_t at, len;
+    };
+    std::vector<std::string> data(sources.size());
+    std::vector<std::pair<size_t, size_t>> recs;
+    std::vector<line> lines;
+    for (const int64_t day : days)
+    {
+        lines.clear();
+        for (size_t i = 0; i < sources.size(); ++i)
+        {
+            data[i].clear();
+            const auto it = std::find_if(sources[i].files.begin(), sources[i].files.end(),
+                                         [&](const auto& f) { return f.first == day; });
+            if (it == sources[i].files.end())
+                continue;
+            read_file(sources[i].dir + "/" + it->second, recs, data[i]);
+            for (const auto& r : recs)
+            {
+                int64_t t = 0;
+                std::memcpy(&t, data[i].data() + r.first, 8);
+                if (t >= mint && t <= maxt)
+                    lines.push_back({t, i, r.first, r.second});
+            }
+        }
+        // One source's lines are in order already; several are merged by time, the store's first at a tie.
+        if (sources.size() > 1)
+            std::stable_sort(lines.begin(), lines.end(), [](const line& a, const line& b) { return a.t < b.t; });
+        const auto one = [&](const line& l) {
+            const char* p = data[l.src].data() + l.at;
             log_view v;
-            std::memcpy(&v.t, p, 8);
-            if (v.t < mint || v.t > maxt)
-                return true;
+            v.t = l.t;
+            v.job = sources[l.src].job;
             const uint8_t lv = static_cast<uint8_t>(p[8]);
             v.level = levels[lv < 4 ? lv : 1];
             uint16_t rl = 0;
             std::memcpy(&rl, p + 9, 2);
-            if (11u + rl > r.second)
+            if (11u + rl > l.len)
                 return true;
             v.runtime = std::string_view(p + 11, rl);
-            v.text = std::string_view(p + 11 + rl, r.second - 11 - rl);
+            v.text = std::string_view(p + 11 + rl, l.len - 11 - rl);
             return each(v);
         };
         if (backward)
         {
-            for (size_t i = recs.size(); i-- > 0;)
-                if (!one(recs[i]))
+            for (size_t i = lines.size(); i-- > 0;)
+                if (!one(lines[i]))
                     return;
         }
         else
-            for (const auto& r : recs)
-                if (!one(r))
+            for (const auto& l : lines)
+                if (!one(l))
                     return;
     }
 }
@@ -583,7 +643,7 @@ void log_labels(const log_view& l, std::string_view instance, label_set& out)
 {
     out.clear();
     out.push_back({"instance", std::string(instance)});
-    out.push_back({"job", "socketley"});
+    out.push_back({"job", l.job.empty() ? std::string("socketley") : std::string(l.job)});
     out.push_back({"level", std::string(l.level)});
     if (!l.runtime.empty())
         out.push_back({"name", std::string(l.runtime)});
@@ -738,15 +798,13 @@ void log_label_values(const log_store& s, std::string_view instance, std::string
                       std::string& out)
 {
     std::vector<std::string> vals;
-    if (name == "job")
-        vals.push_back("socketley");
-    else if (name == "instance")
+    if (name == "instance")
         vals.emplace_back(instance);
-    else if (name == "level" || name == "name")
+    else if (name == "level" || name == "name" || name == "job")
     {
         std::map<std::string, bool> seen;
         s.scan(start, end, true, [&](const log_view& l) {
-            const std::string_view v = name == "level" ? l.level : l.runtime;
+            const std::string_view v = name == "level" ? l.level : name == "job" ? l.job : l.runtime;
             if (!v.empty())
                 seen.emplace(std::string(v), true);
             return seen.size() < 10'000;

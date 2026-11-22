@@ -4,7 +4,9 @@
 //
 // A file is records of `u32 length | u32 crc32c | i64 ms | u8 level | u16 runtime length | runtime | text`; a torn
 // tail is where a crash cut it and reads as its end. A line's labels are job="socketley", instance, name (the runtime,
-// absent for the daemon's own) and level.
+// absent for the daemon's own) and level. The query logs of this machine's resolvers (dns_query_log, the same records
+// a day a file, <state>/dns/<name>.resolver/querylog-<shard>/) are read beside them, read-only, as job="socketley-dns"
+// with the resolver's name: a question a line.
 //
 // LogQL taken: a selector `{label="v", label!="v", label=~"re", label!~"re"}`, line filters `|= "s"`, `!= "s"`,
 // `|~ "re"`, `!~ "re"` (a regex found anywhere in the line), and over them `count_over_time(...[d])`,
@@ -27,6 +29,8 @@ namespace socketley::metrics
 struct log_view
 {
     int64_t t{0};
+    // "socketley" for the store's own lines, "socketley-dns" for a resolver's query log.
+    std::string_view job;
     std::string_view level;
     std::string_view runtime;
     std::string_view text;
@@ -58,7 +62,11 @@ public:
     void retain(int64_t now);
     void close();
 
-    // The lines in [mint, maxt] that `keep` takes, newest first when `backward`, `each` until it says stop.
+    // The resolvers' query logs under `dns_root` (<state>/dns) read beside the store's own lines.
+    void follow_dns(std::string dns_root) { m_dns_root = std::move(dns_root); }
+
+    // The lines in [mint, maxt] that `keep` takes, newest first when `backward`, `each` until it says stop; the
+    // store's own and the resolvers', merged a day at a time in time order.
     void scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each) const;
     int64_t last_t() const { return m_last_t; }
     const log_stats& stats() const { return m_st; }
@@ -69,6 +77,7 @@ private:
     size_t read_file(const std::string& path, std::vector<std::pair<size_t, size_t>>& recs, std::string& data) const;
 
     std::string m_dir;
+    std::string m_dns_root;
     int64_t m_keep_ms{0};
     bool m_open{false};
     int m_fd{-1};

@@ -20872,6 +20872,23 @@ and
 is the runtime the line is about: the one that wrote it, or the one that a
 daemon line names.
 A start never collects a line twice.
+The query logs of this machine's resolvers are read beside them, where each
+resolver keeps them and for as long as its
+.B \-\-logs\-keep
+says, labelled
+.B job="socketley\-dns"
+and the resolver's
+.BR name :
+a question a line, so
+.B {job="socketley\-dns",name="home"} |= "blocked"
+and
+.B sum by (name) (count_over_time({job="socketley\-dns"}[5m]))
+work in Grafana. Whoever holds a key of the metrics runtime reads what a
+household asks; a group logged with
+.B log=hash
+or
+.B log=none
+is so there too.
 .B socketley_log_lines_total
 counts the lines by
 .B name

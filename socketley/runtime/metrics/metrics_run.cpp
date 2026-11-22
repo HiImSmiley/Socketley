@@ -1,4 +1,5 @@
 #include "metrics_run.h"
+#include "../../shared/persist/paths.h"
 #include "../../shared/persist/private_dir.h"
 
 #include <algorithm>
@@ -159,6 +160,8 @@ bool metrics_run::start(std::string& why)
     }
     if (m_owner.get_logs())
     {
+        // The machine's resolvers' query logs read beside its own lines, as job="socketley-dns".
+        m_logs.follow_dns((socketley_paths::resolve().state_dir / "dns").string());
         if (!m_logs.open(dir + "/logs", static_cast<int64_t>(m_owner.get_logs_keep()) * 1000, why))
             return false;
         m_local.keep_logs(&m_logs);
