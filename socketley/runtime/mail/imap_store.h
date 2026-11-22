@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <list>
 #include <map>
@@ -157,6 +158,14 @@ public:
     // A message's conversation as JMAP's threadId and IMAP's THREADID (RFC 8474) name it: T and its hash, the
     // message's own until know_threads() has read the conversation.
     static std::string thread_id(const imap_message& m);
+    // A user's last Email/query lists, by filter, sort and collapsing with the state each was made at, for
+    // Email/queryChanges whatever connection asks; 16 a user, the oldest going first.
+    struct query_memo
+    {
+        std::string key, state;
+        std::vector<std::string> ids;
+    };
+    std::deque<query_memo>& query_memos(const std::string& user) { return m_query_memos[user]; }
     // The number its EMAILID spells in hex, which a search looks a message up by without making the string.
     static uint64_t email_hash(std::string_view key);
 
@@ -283,6 +292,8 @@ public:
     }
 
 private:
+    std::unordered_map<std::string, std::deque<query_memo>> m_query_memos;
+
     // A descriptor closed with what holds it.
     struct kept_fd
     {

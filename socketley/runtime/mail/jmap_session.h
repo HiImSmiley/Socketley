@@ -245,14 +245,7 @@ private:
     std::string m_login;
     // Every message of the user has its conversation known for this request, read once where one was not.
     bool m_threads_ready{false};
-    // The last queries' whole lists, by filter, sort and collapsing with the state they were made at, for
-    // Email/queryChanges; a few kept, the oldest going first.
-    struct query_memo
-    {
-        std::string key, state;
-        std::vector<std::string> ids;
-    };
-    std::deque<query_memo> m_query_memo;
+
     // `then` once every message of the user has its conversation.
     void with_threads(std::function<void()> then);
     // The EventSource this connection is: what it was last told, how often to ping, and whether to stop after a state.

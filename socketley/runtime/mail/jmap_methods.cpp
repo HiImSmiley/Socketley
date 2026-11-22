@@ -1687,7 +1687,7 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
         }
         // The whole list kept with the state it was made at, so a later queryChanges can say what moved.
         {
-            query_memo memo;
+            imap_store::query_memo memo;
             memo.key = json::written(filter ? *filter : jvalue{}) + "\n" +
                        json::written(json::member(j->args, "sort") ? *json::member(j->args, "sort") : jvalue{}) +
                        (collapsing ? "\n1" : "\n0");
@@ -1695,10 +1695,11 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
             memo.ids.reserve(hits.size());
             for (const cand* c : hits)
                 memo.ids.push_back(c->id);
-            std::erase_if(m_query_memo, [&](const query_memo& m) { return m.key == memo.key && m.state == memo.state; });
-            m_query_memo.push_back(std::move(memo));
-            if (m_query_memo.size() > 16)
-                m_query_memo.pop_front();
+            auto& memos = m_store.query_memos(m_user);
+            std::erase_if(memos, [&](const imap_store::query_memo& m) { return m.key == memo.key && m.state == memo.state; });
+            memos.push_back(std::move(memo));
+            if (memos.size() > 16)
+                memos.pop_front();
         }
         int64_t position = json::int_of(j->args, "position", 0);
         if (const std::string_view anchor = json::string_of(j->args, "anchor"); !anchor.empty())
@@ -1734,9 +1735,10 @@ void jmap_session::email_query_changes(const jvalue& args, std::function<void(an
     const std::string key = json::written(filter ? *filter : jvalue{}) + "\n" +
                             json::written(json::member(args, "sort") ? *json::member(args, "sort") : jvalue{}) +
                             (collapsing ? "\n1" : "\n0");
-    const auto old = std::find_if(m_query_memo.begin(), m_query_memo.end(),
-                                  [&](const query_memo& m) { return m.key == key && m.state == since; });
-    if (old == m_query_memo.end())
+    auto& memos = m_store.query_memos(m_user);
+    const auto old = std::find_if(memos.begin(), memos.end(),
+                                  [&](const imap_store::query_memo& m) { return m.key == key && m.state == since; });
+    if (old == memos.end())
         return done({{"error", "{\"type\":\"cannotCalculateChanges\"}"}});
     std::vector<std::string> before = old->ids;
     // The query as it stands now, whose whole list the run keeps; its answer itself is not wanted.
@@ -1748,9 +1750,10 @@ void jmap_session::email_query_changes(const jvalue& args, std::function<void(an
         if (!a.empty() && a.front().first == "error")
             return done(std::move(a));
         const std::string state = email_state(m_store, m_user);
-        const auto cur = std::find_if(m_query_memo.begin(), m_query_memo.end(),
-                                      [&](const query_memo& m) { return m.key == key && m.state == state; });
-        if (cur == m_query_memo.end())
+        auto& now_memos = m_store.query_memos(m_user);
+        const auto cur = std::find_if(now_memos.begin(), now_memos.end(),
+                                      [&](const imap_store::query_memo& m) { return m.key == key && m.state == state; });
+        if (cur == now_memos.end())
             return done({{"error", "{\"type\":\"cannotCalculateChanges\"}"}});
         const std::vector<std::string>& after = cur->ids;
         // removed: what left and what moved; added: what came and what moved, each at its place in the new list.
