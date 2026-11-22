@@ -2446,7 +2446,17 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (std::string why; !runtime_may(acl_op::create, acl_resource::topic, name, why))
                 return answer(why);
             if (m_shard != 0)
-                return answer("error: topics are made on shard 0");
+            {
+                // Asked of another shard (a script's call lands on any): passed to shard 0, which keeps the topics.
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), 0), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: shard 0, which keeps the topics, could not be reached");
+                }
+                return;
+            }
             std::map<std::string, std::string> configs;
             for (size_t at = 0; at < conf.size();)
             {
@@ -2476,7 +2486,17 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (std::string why; !runtime_may(acl_op::del, acl_resource::topic, name, why))
                 return answer(why);
             if (m_shard != 0)
-                return answer("error: topics are deleted on shard 0");
+            {
+                // Asked of another shard (a script's call lands on any): passed to shard 0, which keeps the topics.
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), 0), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: shard 0, which keeps the topics, could not be reached");
+                }
+                return;
+            }
             std::string why;
             if (delete_topic(name, why) != err::none)
                 return answer("error: " + why);
@@ -2559,7 +2579,17 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (std::string why; !runtime_may(acl_op::alter, acl_resource::topic, name, why))
                 return answer(why);
             if (m_shard != 0)
-                return answer("error: topics are changed on shard 0");
+            {
+                // Asked of another shard (a script's call lands on any): passed to shard 0, which keeps the topics.
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), 0), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: shard 0, which keeps the topics, could not be reached");
+                }
+                return;
+            }
             topic_meta* tm = m_topics.find_mut(name);
             if (!tm)
                 return answer("error: no topic named " + name);
