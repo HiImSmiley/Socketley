@@ -2627,7 +2627,8 @@ project "fuzz_dns_resolver"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/shared/dns/wire.cpp", "socketley/shared/dns/message.cpp", "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
-        "socketley/shared/dns/filter.cpp", "socketley/shared/dns/resolver.cpp", "socketley/shared/dns/infra.cpp",
+        "socketley/shared/dns/filter.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/dns/resolver.cpp",
+        "socketley/shared/dns/infra.cpp",
         "socketley/shared/dns/resolver_validate.cpp", "socketley/shared/dns/denial_cache.cpp", "socketley/shared/dns/validator.cpp",
         "socketley/shared/dns/canonical.cpp", "socketley/shared/dns/policy.cpp", "socketley/shared/dns/text.cpp"
     }
@@ -2669,6 +2670,7 @@ project "fuzz_dns_filter"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/shared/dns/filter.cpp",
+        "socketley/shared/util/regex.cpp",
         "socketley/shared/dns/wire.cpp"
     }
 
@@ -4601,6 +4603,7 @@ project "test_dns_core"
         "socketley/shared/dns/special_use.cpp",
         "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
         "socketley/shared/dns/filter.cpp",
+        "socketley/shared/util/regex.cpp",
         "socketley/shared/dns/policy.cpp",
         "socketley/shared/dns/text.cpp",
         "socketley/shared/http/doh.cpp",

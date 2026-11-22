@@ -1484,10 +1484,12 @@ size_t resolve_role::ddr_answer(const query_view& q, const uint8_t* query, uint8
 size_t resolve_role::block_with(const query_view& q, const uint8_t* query, std::string_view text, uint8_t* out,
                                 size_t cap, bool tcp) const
 {
-    // The client's group may say how its blocked names are answered.
+    // The client's group may say how its blocked names are answered, and the rule's $dnsrewrite before it.
     block_answer ba = m_block;
     if (const std::string& g = m_policy.group(m_group < m_policy.groups() ? m_group : 0).block_answer; !g.empty())
         parse_block_answer(g, ba);
+    if (!m_block_rewrite.empty())
+        parse_block_answer(m_block_rewrite, ba);
     static constexpr uint8_t zeros[16]{};
     switch (ba.what)
     {
@@ -1566,10 +1568,12 @@ void resolve_role::set_client(const sockaddr_storage& peer, std::string_view dev
 {
     m_device = device.empty() ? nullptr : m_policy.device(device);
     m_group = m_device ? m_device->group : m_policy.group_of(peer);
+    m_client = peer;
 }
 
-bool resolve_role::blocked(std::string_view name, char (&why)[160]) const
+bool resolve_role::blocked(std::string_view name, char (&why)[160], uint16_t qtype) const
 {
+    m_block_rewrite.clear();
     const int64_t now_s = wall::now_sec();
     if (m_policy.rules() && m_policy.paused(m_group, now_s))
         return false;
@@ -1583,9 +1587,18 @@ bool resolve_role::blocked(std::string_view name, char (&why)[160]) const
     }
     if (!m_filter.attached())
         return false;
-    const filter_view::verdict fv = m_filter.check(name);
+    // Who asks, for $dnstype, $client and $ctag.
+    filter_context ctx;
+    ctx.qtype = qtype;
+    ctx.client = m_client.ss_family ? &m_client : nullptr;
+    if (m_policy.groups())
+        ctx.group = m_policy.group(m_group < m_policy.groups() ? m_group : 0).name;
+    if (m_device)
+        ctx.device = m_device->name;
+    const filter_view::verdict fv = m_filter.check(name, &ctx);
     if (fv.what != filter_view::verdict_kind::blocked)
         return false;
+    m_block_rewrite.assign(fv.rewrite);
     const std::string list = fv.list < m_list_names.size() ? m_list_names[fv.list] : std::string("a list");
     std::snprintf(why, sizeof why, "blocked by %s line %u", list.c_str(), fv.line);
     m_block_source = static_cast<int64_t>(fv.list);
@@ -1901,7 +1914,7 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         n = local_answer(q, query, rcode::NXDOMAIN, 0, nullptr, 0, 0, ede::none, {}, out, cap, tcp);
         return outcome::answered;
     }
-    if (char why[160]; blocked(q.name(), why))
+    if (char why[160]; blocked(q.name(), why, q.qtype))
     {
         count_blocked();
         m_how = "blocked";
@@ -1940,7 +1953,7 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
             char why[160];
             while (rr.next(r) && r.section == 0)
                 if (r.type == type::CNAME && expand_rdata(out, got, r.type, r.rdata_at, r.rdlen, target) &&
-                    blocked(target, why))
+                    blocked(target, why, q.qtype))
                 {
                     count_blocked();
                     m_how = "blocked";
@@ -2029,7 +2042,7 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
             char why[160];
             if (m_filter.attached() || m_policy.rules())
                 for (const std::string& name : r.chain)
-                    if (blocked(name, why))
+                    if (blocked(name, why, q.qtype))
                     {
                         count_blocked();
                         how = "blocked";

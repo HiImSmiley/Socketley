@@ -151,6 +151,7 @@ want fuzz_dns && build fuzz_dns "$ROOT/test/fuzz/fuzz_dns.cpp" "$ROOT/socketley/
 want fuzz_dns_resolver && build fuzz_dns_resolver "$ROOT/test/fuzz/fuzz_dns_resolver.cpp" \
     "$ROOT/socketley/shared/dns/wire.cpp" "$ROOT/socketley/shared/dns/message.cpp" "$ROOT/socketley/shared/dns/cache.cpp" \
     "$ROOT/socketley/shared/dns/filter.cpp" "$ROOT/socketley/shared/dns/resolver.cpp" "$ROOT/socketley/shared/dns/infra.cpp" \
+    "$ROOT/socketley/shared/util/regex.cpp" \
     "$ROOT/socketley/shared/dns/resolver_validate.cpp" "$ROOT/socketley/shared/dns/validator.cpp" \
     "$ROOT/socketley/shared/dns/canonical.cpp" "$ROOT/socketley/shared/dns/denial_cache.cpp" \
     "$ROOT/socketley/shared/dns/policy.cpp" "$ROOT/socketley/shared/dns/text.cpp" \
@@ -224,7 +225,7 @@ want fuzz_doq && build fuzz_doq "${QUIC[@]}" "$ROOT/test/fuzz/fuzz_doq.cpp" "${Q
 want fuzz_dns_cache && build fuzz_dns_cache "$ROOT/test/fuzz/fuzz_dns_cache.cpp" -std=c++23 \
     "$ROOT/socketley/shared/dns/cache.cpp" "$ROOT/socketley/shared/dns/wire.cpp" "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_dns_filter && build fuzz_dns_filter "$ROOT/test/fuzz/fuzz_dns_filter.cpp" -std=c++23 \
-    "$ROOT/socketley/shared/dns/filter.cpp" "$ROOT/socketley/shared/dns/wire.cpp"
+    "$ROOT/socketley/shared/dns/filter.cpp" "$ROOT/socketley/shared/dns/wire.cpp" "$ROOT/socketley/shared/util/regex.cpp"
 want fuzz_dns_validator && build fuzz_dns_validator "$ROOT/test/fuzz/fuzz_dns_validator.cpp" -std=c++23 \
     "$ROOT/socketley/shared/dns/validator.cpp" "$ROOT/socketley/shared/dns/canonical.cpp" \
     "$ROOT/socketley/shared/dns/message.cpp" "$ROOT/socketley/shared/dns/wire.cpp" -lcrypto

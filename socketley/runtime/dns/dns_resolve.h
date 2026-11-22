@@ -285,7 +285,11 @@ private:
     void set_client(const sockaddr_storage& peer, std::string_view device);
     // Whether `name` is blocked for that client, with why: the policy's allow and deny, then the lists, none while
     // its group is paused.
-    bool blocked(std::string_view name, char (&why)[160]) const;
+    bool blocked(std::string_view name, char (&why)[160], uint16_t qtype) const;
+    // The $dnsrewrite of the rule blocked() last blocked by, which block_with() answers with; empty for none.
+    mutable std::string m_block_rewrite;
+    // The client set_client() named, for the lists' $client.
+    sockaddr_storage m_client{};
     // Discovery of Designated Resolvers (RFC 9462): the SVCB records of this resolver's encrypted transports, made at
     // start from --dot, --doq, --doh and the first --domain (none without a domain, where no certificate names it),
     // answered for _dns.resolver.arpa (opportunistic) and _dns.<domain> (verified discovery).

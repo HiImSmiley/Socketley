@@ -16297,10 +16297,34 @@ fetches every URL now. A line is a hosts line
 .BI *. name
 (every name below it), or
 .BI || name ^
-(the name and every name below it). Lines that begin with # or ! are
-comments. Lines with modifiers
-.RB ( $ ),
-regular expressions and element hiding are skipped and counted. The lists are
+(the name and every name below it), a pattern
+.RB ( ||ad*.example^ ,
+.B *
+any run of characters), or a regular expression
+.RB ( /^ads?[0-9]*\e./ ,
+RE2 syntax in linear time, searched in the name), each allowing with
+.B @@
+before it. Lines that begin with # or ! are comments. AdGuard's DNS modifiers
+follow
+.BR $ ,
+comma\-separated:
+.B important
+(wins over an allowing rule without it),
+.B badfilter
+(takes away the rule written the same without it, in any list),
+.BR dnstype=A|~AAAA ,
+.B client=
+(addresses, blocks or device names,
+.B ~
+for all but),
+.B ctag=
+(the client's policy group),
+.B denyallow=
+(names, and those below them, the rule does not touch) and
+.B dnsrewrite=
+(an address, NXDOMAIN, REFUSED, NOERROR, or NOERROR;A;\fIaddress\fR and
+NOERROR;AAAA;\fIaddress\fR: the answer instead of the block answer). Element
+hiding, paths and a browser's modifiers are skipped and counted. The lists are
 read and compiled away from the queries when the runtime starts, and again
 once a second finds a file edited, replaced or removed; until the first are in
 place nothing is blocked, and the old lists answer until the new ones are.
