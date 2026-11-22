@@ -2950,6 +2950,38 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 });
             return;
         }
+        case verb::routes_list:
+        {
+            std::string out;
+            for (size_t i = 0; i < m_routes.size(); ++i)
+            {
+                uint64_t behind = 0;
+                for (const auto& [k, c] : m_route_cursors)
+                    if (std::get<0>(k) == i && c.next >= 0)
+                        if (const partition* p = local(std::get<1>(k), std::get<2>(k)))
+                            behind += static_cast<uint64_t>(std::max<int64_t>(0, p->log->high_watermark() - c.next));
+                const route_count& n = m_route_counts[i];
+                out += std::to_string(i + 1) + "\t" + m_routes[i].text + "\t" + std::to_string(n.delivered) + "\t" +
+                       std::to_string(n.retried) + "\t" + std::to_string(n.dead) + "\t" + std::to_string(behind) +
+                       "\t" + n.last_error + "\n";
+            }
+            return answer(out);
+        }
+        case verb::route_retry:
+        {
+            uint32_t n = 0;
+            if (!r.u32(n) || n == 0 || n > m_routes.size())
+                return answer("error: no rule numbered " + std::to_string(n));
+            for (auto& [k, c] : m_route_cursors)
+                if (std::get<0>(k) == n - 1)
+                {
+                    c.retry_at_ms = 0;
+                    c.tries = 0;
+                    c.pause.reset();
+                }
+            pump_routes(wall::now_ms_coarse());
+            return answer("ok");
+        }
         case verb::lag_time:
         {
             std::string topic;
@@ -3434,6 +3466,13 @@ std::string stream_run::stats() const
     st::put(out, "route_delivered", delivered);
     st::put(out, "route_retried", retried);
     st::put(out, "route_dead_letters", dead);
+    for (size_t i = 0; i < m_route_counts.size(); ++i)
+    {
+        const std::string n = std::to_string(i + 1);
+        st::put(out, "route_delivered." + n, m_route_counts[i].delivered);
+        st::put(out, "route_failed." + n, m_route_counts[i].retried);
+        st::put(out, "route_dlq." + n, m_route_counts[i].dead);
+    }
     st::put(out, "throttled", m_c.throttled);
     st::put(out, "throttle_ms", m_c.throttle_ms);
     st::put(out, "copied_bytes", m_c.copied_bytes);

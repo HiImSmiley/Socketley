@@ -383,6 +383,20 @@ void stream_run::save_route_cursors()
         m_routes_dirty = false;
         m_routes_saved_ms = wall::now_ms_coarse();
     }
+    // Each rule's place as the committed offsets of a group __route.<n>, so `lag`, kafka-consumer-groups and the
+    // lag figures see how far behind a rule is; the file above is what a start goes on from.
+    for (const auto& [k, c] : m_route_cursors)
+        if (std::get<0>(k) < m_routes.size() && c.next >= 0)
+        {
+            socketley::bytes::writer w(command_prefix);
+            w.u8(static_cast<uint8_t>(verb::commit));
+            w.bytes("__route." + std::to_string(std::get<0>(k) + 1));
+            w.bytes(std::get<1>(k));
+            w.u32(static_cast<uint32_t>(std::get<2>(k)));
+            w.u64(static_cast<uint64_t>(c.next));
+            w.bytes(std::string());
+            ask(m_shard, w.take(), [](bool, std::string_view) {});
+        }
 }
 
 }   // namespace socketley::stream

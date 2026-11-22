@@ -37,6 +37,8 @@ enum class verb : uint8_t
     group_delete = 21,   // group -> "ok" or "error: ...", at the group's shard
     acl_list = 22,       // -> the --acl file's rules and the API's, a line each as the file has them
     verify = 23,         // topic or "" -> a line per segment whose CRC fails, then "checked <segments> <batches>"
+    routes_list = 26,    // -> a line a rule: n, text, delivered, retried, dead letters, records behind, last error
+    route_retry = 27,    // n -> "ok": the rule's waits and tries cleared, what it stands at sent again now
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

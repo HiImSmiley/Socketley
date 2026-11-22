@@ -4606,6 +4606,171 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             return reply == "ok" ? 0 : told(reply);
         }
     }
+    // The --routes rules, each shard's counts added: delivered, retried, dead letters, records behind, last error.
+    if (verb == "routes" && pa.count == 3)
+    {
+        std::map<uint32_t, std::vector<std::string>> rows;
+        std::map<uint32_t, std::array<uint64_t, 4>> sums;
+        for (size_t s = 0; s < shards; ++s)
+        {
+            if (!ask(s, start(sm::verb::routes_list).take(), reply))
+                return 2;
+            for (size_t i = 0; i < reply.size();)
+            {
+                const size_t nl = std::min(reply.find('\n', i), reply.size());
+                const std::string line = reply.substr(i, nl - i);
+                i = nl + 1;
+                std::vector<std::string> f;
+                for (size_t j = 0; j <= line.size();)
+                {
+                    const size_t tab = std::min(line.find('\t', j), line.size());
+                    f.push_back(line.substr(j, tab - j));
+                    j = tab + 1;
+                }
+                if (f.size() < 7)
+                    continue;
+                const auto n = static_cast<uint32_t>(std::strtoul(f[0].c_str(), nullptr, 10));
+                auto& sum = sums[n];
+                for (int k = 0; k < 4; ++k)
+                    sum[static_cast<size_t>(k)] += std::strtoull(f[static_cast<size_t>(k) + 2].c_str(), nullptr, 10);
+                auto& row = rows[n];
+                if (row.empty())
+                    row = {f[1], f[6]};
+                else if (row[1].empty())
+                    row[1] = f[6];
+            }
+        }
+        std::string out = "RULE\tDELIVERED\tRETRIED\tDEAD\tBEHIND\tLAST ERROR\tTEXT\n";
+        for (const auto& [n, row] : rows)
+        {
+            const auto& s = sums[n];
+            out += std::to_string(n) + "\t" + std::to_string(s[0]) + "\t" + std::to_string(s[1]) + "\t" +
+                   std::to_string(s[2]) + "\t" + std::to_string(s[3]) + "\t" + (row[1].empty() ? "-" : row[1]) + "\t" +
+                   row[0] + "\n";
+        }
+        conn->write_buf = out;
+        return 0;
+    }
+    if (verb == "route" && pa.count == 5 && pa.args[3] == "retry")
+    {
+        uint32_t n = 0;
+        const std::string_view v = pa.args[4];
+        if (std::from_chars(v.data(), v.data() + v.size(), n).ec != std::errc() || n == 0)
+        {
+            conn->write_buf = "route retry requires a rule's number, as `routes` lists them\n";
+            return 1;
+        }
+        for (size_t s = 0; s < shards; ++s)
+        {
+            auto w = start(sm::verb::route_retry);
+            w.u32(n);
+            if (!ask(s, w.take(), reply))
+                return 2;
+            if (reply.starts_with("error: "))
+                return told(reply);
+        }
+        return 0;
+    }
+    // A topic's dead letters: listed with why each was given up and where it came from, or sent again, to the topic
+    // it came from or --to another, its own headers kept and the dead letter's taken off.
+    if (verb == "dlq" && pa.count >= 5 && (pa.args[4] == "list" || pa.args[4] == "replay"))
+    {
+        std::string topic(pa.args[3]);
+        if (!topic.ends_with(".dlq"))
+            topic += ".dlq";
+        const bool replay = pa.args[4] == "replay";
+        std::string to;
+        for (size_t i = 5; i < pa.count; ++i)
+            if (pa.args[i] == "--to")
+                to = value_of(i);
+            else
+            {
+                conn->write_buf = "dlq <topic> list | replay [--to <topic>]\n";
+                return 1;
+            }
+        std::string out;
+        uint64_t sent = 0;
+        for (uint32_t p = 0;; ++p)
+        {
+            auto where = start(sm::verb::where);
+            where.bytes(topic);
+            where.u32(p);
+            where.bytes("");
+            where.flag(false);
+            if (!ask(0, where.take(), reply))
+                return 2;
+            uint32_t part = 0, shard = 0;
+            if (reply.starts_with("error: ") || std::sscanf(reply.c_str(), "%u %u", &part, &shard) != 2 || shard >= shards)
+            {
+                if (p > 0)
+                    break;
+                return told(reply);
+            }
+            std::string from = "earliest";
+            for (;;)
+            {
+                auto w = start(sm::verb::consume);
+                w.bytes(topic);
+                w.u32(part);
+                w.bytes(from);
+                w.u32(500);
+                w.u32(0);
+                w.u32(0);
+                w.u32(1);
+                if (!ask(shard, w.take(), reply))
+                    return 2;
+                if (reply.starts_with("error: "))
+                    return told(reply);
+                socketley::bytes::reader r(reply);
+                uint32_t n = 0;
+                uint64_t next = 0;
+                if (!r.u32(n) || !r.u64(next))
+                    return told("error: the records did not arrive whole");
+                for (uint32_t k = 0; k < n; ++k)
+                {
+                    uint64_t off = 0, ts = 0;
+                    std::string key, value;
+                    uint32_t hn = 0;
+                    if (!r.u64(off) || !r.u64(ts) || !r.bytes(key, 1u << 30) || !r.bytes(value, 1u << 30) || !r.u32(hn))
+                        return told("error: the records did not arrive whole");
+                    std::string reason, origin, kept;
+                    for (uint32_t j = 0; j < hn; ++j)
+                    {
+                        std::string hk, hv;
+                        if (!r.bytes(hk, 1u << 20) || !r.bytes(hv, 1u << 30))
+                            return told("error: the records did not arrive whole");
+                        if (hk == "socketley-dlq-reason")
+                            reason = hv;
+                        else if (hk == "socketley-origin")
+                            origin = hv;
+                        else if (!hk.starts_with("socketley-") && hk.find_first_of("=\n") == std::string::npos &&
+                                 hv.find('\n') == std::string::npos)
+                            kept += hk + "=" + hv + "\n";
+                    }
+                    if (!replay)
+                    {
+                        out += std::to_string(part) + ":" + std::to_string(off) + "\t" + origin + "\t" + reason + "\t" +
+                               value + "\n";
+                        continue;
+                    }
+                    std::string target = to.empty() ? origin.substr(0, origin.find('/')) : to;
+                    if (target.empty())
+                        return told("error: the record at " + std::to_string(part) + ":" + std::to_string(off) +
+                                    " names no topic it came from; give --to");
+                    if (!ask(0, sm::publish_request(target, key, false, value, kept), reply))
+                        return 2;
+                    if (reply.starts_with("error: "))
+                        return told(reply);
+                    ++sent;
+                }
+                if (n == 0 || next <= std::strtoull(from == "earliest" ? "0" : from.c_str(), nullptr, 10))
+                    break;
+                from = std::to_string(next);
+            }
+        }
+        conn->write_buf = replay ? "sent again: " + std::to_string(sent) + "\n" : out;
+        return 0;
+    }
     if (verb == "acl" && pa.count == 4 && pa.args[3] == "list")
     {
         if (!ask(0, start(sm::verb::acl_list).take(), reply))

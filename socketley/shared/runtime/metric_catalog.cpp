@@ -789,7 +789,17 @@ constexpr family stream_group_lag_seconds{"socketley_stream_group_lag_seconds", 
                                           "How far a group is behind each topic in record time, its most lagging "
                                           "partition's."};
 
+constexpr family stream_route_delivered{"socketley_stream_route_delivered_total", kind::counter,
+                                        "Records a --routes rule handed on, by rule number."};
+constexpr family stream_route_failed{"socketley_stream_route_failed_total", kind::counter,
+                                     "Deliveries of a rule that failed and were tried again."};
+constexpr family stream_route_dlq{"socketley_stream_route_dlq_total", kind::counter,
+                                  "Records a rule wrote to <topic>.dlq."};
+
 constexpr field stream_fields[] = {
+    labeled("route_delivered.", stream_route_delivered, "route"),
+    labeled("route_failed.", stream_route_failed, "route"),
+    labeled("route_dlq.", stream_route_dlq, "route"),
     labeled("group_lag_seconds.", stream_group_lag_seconds, "group", "topic"),
     labeled("auth_failed.", stream_auth_failed, "mechanism"),
     gauge("connections", "socketley_stream_connections", "Client connections a stream holds now."),
