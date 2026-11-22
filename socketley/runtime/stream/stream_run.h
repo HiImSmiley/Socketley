@@ -140,6 +140,16 @@ struct kconn : socketley::http::server_conn
     bool on_own{false};
     // `pieces` are being sent, and no request is read until they have gone.
     bool pumping{false};
+    // Reads of the front piece out of the disk, in flight or done and waiting for an earlier one: given to `out` in
+    // their order, each moved, not copied. `cold_ahead` is how far past the piece's position they reach.
+    struct cold_read
+    {
+        std::string buf;
+        bool done{false};
+        bool ok{true};
+    };
+    std::deque<std::shared_ptr<cold_read>> cold;
+    uint64_t cold_ahead{0};
     // A request a sibling shard passed on, answered into `out` and not to a socket.
     bool forwarded{false};
     // The SASL mechanism SaslHandshake agreed (0 none, 1 PLAIN, 2 SCRAM-SHA-256, 3 SCRAM-SHA-512, 4 OAUTHBEARER),
@@ -386,6 +396,9 @@ private:
     static constexpr size_t max_pipelined = 128;
     // The next piece after `out`: false when none is left.
     bool pump(const std::shared_ptr<kconn>& c);
+    // Reads of the front piece out of the disk: as many more as there is room for; and those done, in their order.
+    void cold_fill(const std::shared_ptr<kconn>& c);
+    void cold_deliver(const std::shared_ptr<kconn>& c);
     void pump_later(const std::shared_ptr<kconn>& c);
     // Run once the loop turn ends, so no answer re-enters what produced it.
     void later(std::function<void()> fn) { m_later.push_back(std::move(fn)); }

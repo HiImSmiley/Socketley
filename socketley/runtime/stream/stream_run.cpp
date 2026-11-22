@@ -45,6 +45,9 @@ namespace
 constexpr uint32_t unauthed_max = 1u << 20;
 // Bytes of a cold span read through the ring at a time.
 constexpr uint32_t cold_chunk = 1u << 20;
+// Reads of cold_chunk a connection keeps out at once, so one behind the page cache reads at the disk's pace, not
+// a chunk's round trip.
+constexpr size_t cold_window = 4;
 constexpr int64_t retain_every_ms = 30000;
 
 uint64_t fnv(std::string_view s, uint64_t h = 0xcbf29ce484222325ull)
@@ -682,6 +685,12 @@ bool stream_run::pump(const std::shared_ptr<kconn>& c)
             c->pieces.pop_front();
             continue;
         }
+        // Reads of this piece out: more of them if there is room, and their answers go in their order.
+        if (!c->cold.empty())
+        {
+            cold_fill(c);
+            return true;
+        }
         // In the clear, or once the kernel holds a TLS connection's key, the bytes go by sendfile; else they are
         // encrypted here, so they come through memory.
         if ((!c->ssl || socketley::http::conn_server::kernel_sends(*c)) && !socketley::file_send::cold(p.fd, p.pos, p.len))
@@ -704,45 +713,93 @@ bool stream_run::pump(const std::shared_ptr<kconn>& c)
             c->pieces.pop_front();
             continue;
         }
-        // Out of the page cache: read through the ring, so the loop does not wait on the disk.
-        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(p.len, cold_chunk));
-        auto buf = std::make_shared<std::string>(n, '\0');
-        std::weak_ptr<kconn> weak = c;
+        // Out of the page cache: read through the ring, so the loop does not wait on the disk, several reads ahead, the
+        // kernel told to read the rest of the piece meanwhile.
+        if (c->cold_ahead == 0)
+            (void)::posix_fadvise(p.fd, static_cast<off_t>(p.pos), static_cast<off_t>(p.len), POSIX_FADV_WILLNEED);
+        cold_fill(c);
+        return true;
+    }
+    return false;
+}
+
+void stream_run::cold_fill(const std::shared_ptr<kconn>& c)
+{
+    if (c->dead || c->pieces.empty() || c->pieces.front().fd < 0)
+        return;
+    const piece& p = c->pieces.front();
+    // At most cold_window reads out, and no more ahead than they would hold beside what is still to be sent.
+    uint64_t out_bytes = 0;
+    for (const auto& r : c->cold)
+        out_bytes += r->buf.size();
+    while (c->cold.size() < cold_window && c->cold_ahead < p.len &&
+           out_bytes + c->unsent() < static_cast<uint64_t>(cold_window) * cold_chunk)
+    {
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(p.len - c->cold_ahead, cold_chunk));
+        auto r = std::make_shared<kconn::cold_read>();
+        // Sized without being cleared: the read fills every byte it returns, and what it does not is cut off.
+        r->buf.resize_and_overwrite(n, [](char*, size_t k) { return k; });
         // The read's own descriptor, so a connection closed meanwhile does not leave the ring reading a closed one.
         const int rfd = ::dup(p.fd);
         if (rfd < 0)
         {
             server_of(c)->close_conn(c);
-            return true;
+            return;
         }
-        if (!m_io.pread(rfd, buf->data(), n, p.pos, [this, weak, buf, rfd](int64_t res) {
+        std::weak_ptr<kconn> weak = c;
+        if (!m_io.pread(rfd, r->buf.data(), n, p.pos + c->cold_ahead, [this, weak, r, rfd, n](int64_t res) {
                 ::close(rfd);
+                r->done = true;
+                // A short read is a file shorter than the length already promised: the connection cannot go on.
+                r->ok = res == static_cast<int64_t>(n);
                 auto cc = weak.lock();
-                if (!cc || cc->dead || cc->pieces.empty())
+                if (!cc || cc->dead)
                     return;
-                piece& f = cc->pieces.front();
-                if (res <= 0)
-                {
-                    server_of(cc)->close_conn(cc);
-                    return;
-                }
-                const auto got = static_cast<uint64_t>(res);
-                f.pos += got;
-                f.len -= std::min(f.len, got);
-                if (f.len == 0)
-                    cc->pieces.pop_front();
-                buf->resize(static_cast<size_t>(got));
-                m_c.copied_bytes += got;
-                cc->out.append(*buf);
-                server_of(cc)->flush(cc);
+                cold_deliver(cc);
             }))
         {
             ::close(rfd);
             server_of(c)->close_conn(c);
+            return;
         }
-        return true;
+        c->cold.push_back(std::move(r));
+        c->cold_ahead += n;
+        out_bytes += n;
     }
-    return false;
+}
+
+void stream_run::cold_deliver(const std::shared_ptr<kconn>& c)
+{
+    bool gave = false, finished = false;
+    while (!c->cold.empty() && c->cold.front()->done)
+    {
+        auto r = std::move(c->cold.front());
+        c->cold.pop_front();
+        if (!r->ok || c->pieces.empty())
+        {
+            server_of(c)->close_conn(c);
+            return;
+        }
+        piece& f = c->pieces.front();
+        const uint64_t got = r->buf.size();
+        f.pos += got;
+        f.len -= std::min(f.len, got);
+        c->cold_ahead -= std::min(c->cold_ahead, got);
+        m_c.copied_bytes += got;
+        c->queue_out(std::move(r->buf));
+        gave = true;
+        if (f.len == 0)
+        {
+            // The piece is whole; the next is pump's to look at once this has gone.
+            c->pieces.pop_front();
+            finished = true;
+            break;
+        }
+    }
+    if (!finished)
+        cold_fill(c);
+    if (gave)
+        server_of(c)->flush(c);
 }
 
 void stream_run::pump_later(const std::shared_ptr<kconn>& c)
