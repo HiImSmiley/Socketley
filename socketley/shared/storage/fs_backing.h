@@ -74,6 +74,18 @@ struct node
     int64_t     changed_ms{0};
 };
 
+// Who a file is shown to belong to and who may do what with it, which SMB's Security Descriptor is computed from
+// (grant_* bits): the bucket's owner (empty for the default owner), the caller's id and what it may do with the key
+// (IAM, the bucket's policy and the share together), and the users and `group:<name>`s the share file names, "*" for
+// every signed-in user.
+struct rights_view
+{
+    std::string owner;
+    std::string caller;
+    uint8_t     caller_grants{0};
+    std::vector<std::pair<std::string, uint8_t>> named;
+};
+
 // One version of a file (fs_versions): what Previous Versions, `@GMT` and the recycle view are made of.
 struct version_entry
 {
@@ -263,6 +275,11 @@ public:
                          std::function<void(fs_err, std::vector<std::pair<std::string, version_entry>>)> cb)
     {
         (void)w, (void)s, (void)folder;
+        cb(fs_err::not_supported, {});
+    }
+    virtual void rights(const who& w, const share& s, std::string key, std::function<void(fs_err, rights_view)> cb)
+    {
+        (void)w, (void)s, (void)key;
         cb(fs_err::not_supported, {});
     }
     // Every version of `key` removed, so nothing of it is left to restore: a delete in the recycle view. Only a file

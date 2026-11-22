@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "smb_codec.h"
 
@@ -55,5 +56,46 @@ struct volume
     uint64_t    caller_free_units{0};
 };
 std::string fs_info(uint8_t info_class, const volume& v);
+
+// ─── Security descriptors (MS-DTYP 2.4), self-relative, as QUERY_INFO/SET_INFO SECURITY carry them ─────────────
+// A SID: its identifier authority (1 the world, 5 NT) and sub-authorities, at most 15.
+struct sid
+{
+    uint64_t authority{0};
+    std::vector<uint32_t> subs;
+    bool operator==(const sid&) const = default;
+};
+// An ACE: ACCESS_ALLOWED (0) or ACCESS_DENIED (1) with its mask and SID; any other type is kept by its type alone.
+struct ace
+{
+    uint8_t  type{0};
+    uint8_t  flags{0};
+    uint32_t mask{0};
+    sid      who;
+};
+struct security_desc
+{
+    uint16_t control{0};
+    bool     has_owner{false}, has_group{false}, has_dacl{false}, has_sacl{false};
+    sid      owner, group;
+    std::vector<ace> dacl;
+};
+// SECURITY_INFORMATION bits a query or a set names (MS-DTYP 2.4.7).
+inline constexpr uint32_t sec_owner = 1, sec_group = 2, sec_dacl = 4, sec_sacl = 8;
+inline constexpr uint8_t ace_allowed = 0, ace_denied = 1;
+inline constexpr uint8_t ace_object_inherit = 1, ace_container_inherit = 2;
+inline constexpr uint16_t se_dacl_present = 0x0004, se_self_relative = 0x8000;
+// FILE_GENERIC_READ|EXECUTE, Modify (read, write, delete), Full Control.
+inline constexpr uint32_t mask_read = 0x001200A9, mask_modify = 0x001301BF, mask_full = 0x001F01FF;
+
+std::string sid_bytes(const sid& s);
+std::string sid_text(const sid& s);
+// The parts of `d` that `additional` names (owner, group, DACL; a SACL is never given), self-relative.
+std::string build_security(const security_desc& d, uint32_t additional);
+// A self-relative descriptor read whole, every offset and size checked; false for anything malformed.
+bool parse_security(std::string_view in, security_desc& out);
+// Whether two descriptors say the same in the parts `additional` names: the same owner, group, and the same ACEs
+// (type, mask, SID) in any order and of any inheritance flags.
+bool same_security(const security_desc& a, const security_desc& b, uint32_t additional);
 
 }   // namespace socketley::storage::smb

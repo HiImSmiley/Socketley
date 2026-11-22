@@ -52,6 +52,8 @@ public:
                       uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb) override;
     void removed(const fs::who& w, const fs::share& s, std::string folder,
                  std::function<void(fs::fs_err, std::vector<std::pair<std::string, fs::version_entry>>)> cb) override;
+    void rights(const fs::who& w, const fs::share& s, std::string key,
+                std::function<void(fs::fs_err, fs::rights_view)> cb) override;
     void purge(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb) override;
     void list_at(const fs::who& w, const fs::share& s, std::string folder, int64_t at_ms, size_t max,
                  std::function<void(fs::fs_err, std::vector<fs::entry>)> cb) override;

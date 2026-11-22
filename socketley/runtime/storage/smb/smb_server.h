@@ -331,6 +331,12 @@ private:
     // A CREATE of a file as it was at `at_ms` (a TWrp context): read only, the version then, no share modes.
     // SET_INFO on a file of the recycle view: a rename out of it restores, a delete purges; nothing else.
     void set_info_recycled(open& o, const set_info_req& q, reply r);
+    // The Security Descriptor a file is shown with, computed from what the rights let whom do (share_P76 6.2): owner
+    // the bucket's owner, Administrators and the share file's users and groups beside the caller; SIDs in a domain of
+    // the server's GUID, a user's RID from its name.
+    security_desc computed_security(const fs::rights_view& v, bool directory) const;
+    sid user_sid(std::string_view name) const;
+    void security_of(open& o, uint32_t additional, std::function<void(uint32_t, security_desc)> cb);
     void create_recycled(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,
                          bool view_root, reply r);
     void create_at_time(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,

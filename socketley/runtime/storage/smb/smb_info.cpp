@@ -1,5 +1,8 @@
 #include "smb_info.h"
 
+#include <algorithm>
+#include <tuple>
+
 #include "../../../shared/util/unicode.h"
 
 namespace socketley::storage::smb
@@ -220,9 +223,10 @@ std::string fs_info(uint8_t c, const volume& v)
             break;
         case fs_attribute:
         {
-            // Case preserved, Unicode on disk, sparse files: an NTFS that a client treats as one.
+            // Case preserved, Unicode on disk, ACLs (computed, shown on the Security tab), sparse files, object IDs,
+            // extended attributes: an NTFS that a client treats as one.
             const std::string name = wide("NTFS");
-            put32(out, 0x2 | 0x4 | 0x40);
+            put32(out, 0x2 | 0x4 | 0x8 | 0x40 | 0x10000 | 0x800000);
             put32(out, 255);
             put32(out, static_cast<uint32_t>(name.size()));
             out += name;
@@ -252,6 +256,195 @@ std::string fs_info(uint8_t c, const volume& v)
             return {};
     }
     return out;
+}
+
+// ─── Security descriptors ───────────────────────────────────────────────────
+
+std::string sid_bytes(const sid& s)
+{
+    std::string out;
+    out += '\x01';
+    out += static_cast<char>(s.subs.size());
+    for (int i = 5; i >= 0; --i)
+        out += static_cast<char>((s.authority >> (8 * i)) & 0xff);
+    for (const uint32_t v : s.subs)
+        put32(out, v);
+    return out;
+}
+
+std::string sid_text(const sid& s)
+{
+    std::string out = "S-1-" + std::to_string(s.authority);
+    for (const uint32_t v : s.subs)
+        out += "-" + std::to_string(v);
+    return out;
+}
+
+namespace
+{
+
+std::string acl_bytes(const std::vector<ace>& aces)
+{
+    std::string body;
+    for (const ace& a : aces)
+    {
+        const std::string who = sid_bytes(a.who);
+        body += static_cast<char>(a.type);
+        body += static_cast<char>(a.flags);
+        put16(body, static_cast<uint16_t>(8 + who.size()));
+        put32(body, a.mask);
+        body += who;
+    }
+    std::string out;
+    out += '\x02';
+    out += '\0';
+    put16(out, static_cast<uint16_t>(8 + body.size()));
+    put16(out, static_cast<uint16_t>(aces.size()));
+    put16(out, 0);
+    return out + body;
+}
+
+uint16_t rd16(std::string_view s, size_t at)
+{
+    return static_cast<uint16_t>(static_cast<uint8_t>(s[at]) | static_cast<uint8_t>(s[at + 1]) << 8);
+}
+
+uint32_t rd32(std::string_view s, size_t at)
+{
+    return static_cast<uint32_t>(rd16(s, at)) | static_cast<uint32_t>(rd16(s, at + 2)) << 16;
+}
+
+// A SID at `at` of `in`, no further than `end`; its length in `len`.
+bool read_sid(std::string_view in, size_t at, size_t end, sid& out, size_t& len)
+{
+    if (at > end || end > in.size() || end - at < 8 || in[at] != 1)
+        return false;
+    const size_t n = static_cast<uint8_t>(in[at + 1]);
+    if (n > 15 || end - at < 8 + 4 * n)
+        return false;
+    out.authority = 0;
+    for (size_t i = 0; i < 6; ++i)
+        out.authority = out.authority << 8 | static_cast<uint8_t>(in[at + 2 + i]);
+    out.subs.clear();
+    for (size_t i = 0; i < n; ++i)
+        out.subs.push_back(rd32(in, at + 8 + 4 * i));
+    len = 8 + 4 * n;
+    return true;
+}
+
+bool read_acl(std::string_view in, size_t at, std::vector<ace>& out)
+{
+    if (at > in.size() || in.size() - at < 8 || (in[at] != 2 && in[at] != 4))
+        return false;
+    const size_t size = rd16(in, at + 2), count = rd16(in, at + 4);
+    if (size < 8 || size > in.size() - at)
+        return false;
+    const size_t end = at + size;
+    size_t p = at + 8;
+    out.clear();
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (end - p < 4)
+            return false;
+        ace a;
+        a.type = static_cast<uint8_t>(in[p]);
+        a.flags = static_cast<uint8_t>(in[p + 1]);
+        const size_t len = rd16(in, p + 2);
+        if (len < 4 || len > end - p)
+            return false;
+        if (a.type == ace_allowed || a.type == ace_denied)
+        {
+            size_t sl = 0;
+            if (len < 16 || !read_sid(in, p + 8, p + len, a.who, sl))
+                return false;
+            a.mask = rd32(in, p + 4);
+        }
+        out.push_back(std::move(a));
+        p += len;
+    }
+    return true;
+}
+
+}   // namespace
+
+std::string build_security(const security_desc& d, uint32_t additional)
+{
+    std::string owner, group, dacl;
+    if ((additional & sec_owner) && d.has_owner)
+        owner = sid_bytes(d.owner);
+    if ((additional & sec_group) && d.has_group)
+        group = sid_bytes(d.group);
+    if ((additional & sec_dacl) && d.has_dacl)
+        dacl = acl_bytes(d.dacl);
+    std::string out;
+    out += '\x01';
+    out += '\0';
+    put16(out, static_cast<uint16_t>(d.control | se_self_relative | (dacl.empty() ? 0 : se_dacl_present)));
+    uint32_t at = 20;
+    const auto place = [&at](const std::string& part) -> uint32_t
+    {
+        if (part.empty())
+            return 0;
+        const uint32_t here = at;
+        at += static_cast<uint32_t>(part.size());
+        return here;
+    };
+    const uint32_t o_owner = place(owner), o_group = place(group), o_dacl = place(dacl);
+    put32(out, o_owner);
+    put32(out, o_group);
+    put32(out, 0);
+    put32(out, o_dacl);
+    return out + owner + group + dacl;
+}
+
+bool parse_security(std::string_view in, security_desc& out)
+{
+    out = {};
+    if (in.size() < 20 || in[0] != 1)
+        return false;
+    out.control = rd16(in, 2);
+    if (!(out.control & se_self_relative))
+        return false;
+    const uint32_t o_owner = rd32(in, 4), o_group = rd32(in, 8), o_sacl = rd32(in, 12), o_dacl = rd32(in, 16);
+    size_t len = 0;
+    if (o_owner && !(out.has_owner = read_sid(in, o_owner, in.size(), out.owner, len)))
+        return false;
+    if (o_group && !(out.has_group = read_sid(in, o_group, in.size(), out.group, len)))
+        return false;
+    std::vector<ace> sacl;
+    if (o_sacl && !(out.has_sacl = read_acl(in, o_sacl, sacl)))
+        return false;
+    if ((out.control & se_dacl_present) && o_dacl && !(out.has_dacl = read_acl(in, o_dacl, out.dacl)))
+        return false;
+    // DACL present with no list is a NULL DACL: everyone may do anything, which no computed descriptor says.
+    if ((out.control & se_dacl_present) && !o_dacl)
+        out.has_dacl = true;
+    return true;
+}
+
+bool same_security(const security_desc& a, const security_desc& b, uint32_t additional)
+{
+    if ((additional & sec_owner) && (a.has_owner != b.has_owner || !(a.owner == b.owner)))
+        return false;
+    if ((additional & sec_group) && (a.has_group != b.has_group || !(a.group == b.group)))
+        return false;
+    if (additional & sec_dacl)
+    {
+        if (a.has_dacl != b.has_dacl || a.dacl.size() != b.dacl.size())
+            return false;
+        using key = std::tuple<uint8_t, uint32_t, uint64_t, std::vector<uint32_t>>;
+        const auto keys = [](const std::vector<ace>& v)
+        {
+            std::vector<key> k;
+            for (const ace& x : v)
+                k.emplace_back(x.type, x.mask, x.who.authority, x.who.subs);
+            std::sort(k.begin(), k.end());
+            return k;
+        };
+        if (keys(a.dacl) != keys(b.dacl))
+            return false;
+    }
+    return true;
 }
 
 }   // namespace socketley::storage::smb

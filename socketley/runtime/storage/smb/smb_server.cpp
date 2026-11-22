@@ -3525,7 +3525,115 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         });
         return;
     }
+    if (q.type == info_security)
+    {
+        // A SACL needs SeSecurityPrivilege, which no user of a drive holds.
+        if (q.additional & sec_sacl)
+        {
+            r(status::privilege_not_held, {});
+            return;
+        }
+        const uint32_t room = q.output_length, additional = q.additional;
+        security_of(*o, additional, [r, room, additional](uint32_t st, security_desc d)
+        {
+            if (st != status::success)
+            {
+                r(st, {});
+                return;
+            }
+            const std::string bytes = build_security(d, additional);
+            // Too small a buffer is told the size it needs (MS-SMB2 3.3.5.20.3), as a client asks first with little.
+            if (bytes.size() > room)
+            {
+                std::string e;
+                put16(e, 9);
+                e.append(2, '\0');
+                put32(e, 4);
+                put32(e, static_cast<uint32_t>(bytes.size()));
+                r(status::buffer_too_small, e);
+                return;
+            }
+            r(status::success, build_buffer_resp(bytes));
+        });
+        return;
+    }
     r(status::not_supported, {});
+}
+
+sid connection::user_sid(std::string_view name) const
+{
+    // Every signed-in user (`*`): Authenticated Users.
+    if (name == "*")
+        return {5, {11}};
+    const auto part = [this](size_t at)
+    {
+        uint32_t v = 0;
+        for (size_t i = 0; i < 4; ++i)
+            v |= static_cast<uint32_t>(m_cfg.guid[at + i]) << (8 * i);
+        return v;
+    };
+    // The default owner is the domain's Administrator (500); a user or a group:<name> a RID from its name, the same on
+    // every shard, node and start, past the well-known ones.
+    const uint32_t rid = name.empty() ? 500
+                                      : 1000 + static_cast<uint32_t>(fs::default_file_id("sid", name) % 0x7FFFF000u);
+    return {5, {21, part(0), part(4), part(8), rid}};
+}
+
+security_desc connection::computed_security(const fs::rights_view& v, bool directory) const
+{
+    security_desc d;
+    d.has_owner = d.has_group = d.has_dacl = true;
+    d.owner = user_sid(v.owner);
+    d.group = user_sid({});
+    d.group.subs.back() = 513;
+    const uint8_t flags = directory ? ace_object_inherit | ace_container_inherit : 0;
+    const auto mask_of = [](uint8_t g)
+    {
+        return (g & fs::grant_admin) ? mask_full : (g & fs::grant_write) ? mask_modify : (g & fs::grant_read) ? mask_read : 0u;
+    };
+    const auto add = [&d, flags](sid who, uint32_t mask)
+    {
+        if (!mask)
+            return;
+        for (ace& a : d.dacl)
+            if (a.who == who)
+            {
+                a.mask |= mask;
+                return;
+            }
+        d.dacl.push_back({ace_allowed, flags, mask, std::move(who)});
+    };
+    add(d.owner, mask_full);
+    add({5, {32, 544}}, mask_full);
+    if (!v.caller.empty())
+        add(user_sid(v.caller), mask_of(v.caller_grants));
+    for (const auto& [name, g] : v.named)
+        add(user_sid(name), mask_of(g));
+    return d;
+}
+
+void connection::security_of(open& o, uint32_t additional, std::function<void(uint32_t, security_desc)> cb)
+{
+    (void)additional;
+    const fs::share* sh = share_of(o);
+    if (!sh || o.pipe)
+    {
+        cb(sh ? status::invalid_device_request : status::file_closed, {});
+        return;
+    }
+    auto alive = m_alive;
+    const bool dir = o.directory;
+    m_store.rights(who_of(o), *sh, o.key, [this, alive, dir, cb](fs::fs_err e, fs::rights_view v)
+    {
+        if (!*alive)
+            return;
+        if (e != fs::fs_err::ok)
+        {
+            cb(status_of(e), {});
+            return;
+        }
+        cb(status::success, computed_security(v, dir));
+    });
 }
 
 void connection::set_info_recycled(open& o, const set_info_req& q, reply r)
@@ -3639,6 +3747,33 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
     if (o->recycled)
     {
         set_info_recycled(*o, q, std::move(r));
+        return;
+    }
+    // A Security Descriptor is taken only when it says what the rights already do: they are changed in IAM, the
+    // share file or the dashboard, not by a client (share_P76 6.2, reason 10); `robocopy /COPYALL` fails honestly here.
+    if (q.type == info_security)
+    {
+        security_desc asked;
+        if (!parse_security(q.buffer, asked))
+        {
+            r(status::invalid_security_descr, {});
+            return;
+        }
+        if (q.additional & sec_sacl)
+        {
+            r(status::privilege_not_held, {});
+            return;
+        }
+        const uint32_t parts = q.additional & (sec_owner | sec_group | sec_dacl);
+        security_of(*o, parts, [asked, parts, r](uint32_t st, security_desc have)
+        {
+            if (st != status::success)
+                r(st, {});
+            else if (same_security(asked, have, parts))
+                r(status::success, build_set_info());
+            else
+                r(status::access_denied, {});
+        });
         return;
     }
     if (q.type != info_file)

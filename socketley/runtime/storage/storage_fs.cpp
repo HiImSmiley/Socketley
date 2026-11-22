@@ -2731,6 +2731,8 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
                 s.name     = b.name;
                 s.bucket   = b.name;
                 s.guest_ok = anonymous;
+                if (m_run.m_store.bucket_versioning(b.name) != versioning::off)
+                    s.recycle = "#recycle";
                 out.push_back(std::move(s));
             }
         return out;
@@ -3153,6 +3155,37 @@ void storage_backing::removed(const fs::who& w, const fs::share& s, std::string 
     };
     wk->done = [stt, cb](st r) { cb(err_of(r), std::move(stt->out)); };
     walk_versions(m_run, wk);
+}
+
+void storage_backing::rights(const fs::who& w, const fs::share& s, std::string key,
+                             std::function<void(fs::fs_err, fs::rights_view)> cb)
+{
+    auto c = judge(w, s);
+    fs::rights_view v;
+    v.owner = std::string(m_run.m_store.bucket_owner(s.bucket));
+    if (!c->anonymous && c->user)
+        v.caller = c->user->id;
+    if (m_run.app_allowed(c, "GET", s.bucket, key))
+        v.caller_grants |= fs::grant_read;
+    if (m_run.app_allowed(c, "PUT", s.bucket, key) && m_run.app_allowed(c, "DELETE", s.bucket, key))
+        v.caller_grants |= fs::grant_write;
+    if ((c->user && c->user->id == v.owner) || (c->share_grants & fs::grant_admin))
+        v.caller_grants |= fs::grant_admin;
+    if (const share_set* file = m_run.current_shares())
+        for (const share_rule& r : file->shares)
+            if (r.name == s.name)
+            {
+                const auto add = [&v](const std::vector<std::string>& who, uint8_t g)
+                {
+                    for (const std::string& n : who)
+                        v.named.emplace_back(n, g);
+                };
+                add(r.read, fs::grant_read);
+                add(r.write, fs::grant_read | fs::grant_write);
+                add(r.admin, fs::grant_read | fs::grant_write | fs::grant_admin);
+                break;
+            }
+    cb(fs::fs_err::ok, std::move(v));
 }
 
 void storage_backing::purge(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb)
