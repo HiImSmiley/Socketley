@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""The tables of socketley/shared/util/unicode.cpp from the Unicode Character Database.
+"""The tables of socketley/shared/util/unicode.cpp, and of the search library's segmenter, from the Unicode
+Character Database.
 
     scripts/gen_unicode.py <ucd-dir> > socketley/shared/util/unicode_tables.inc
+    scripts/gen_unicode.py --segment <ucd-dir> > socketley/shared/search/segment_tables.inc
+
+The second takes auxiliary/WordBreakProperty.txt, emoji/emoji-data.txt, Scripts.txt and EastAsianWidth.txt, each
+under its own name in <ucd-dir>.
 
 <ucd-dir> holds UnicodeData.txt, CaseFolding.txt, DerivedNormalizationProps.txt and CompositionExclusions.txt of one
 version (https://www.unicode.org/Public/<version>/ucd/); the version is read from CaseFolding.txt's first line.
@@ -173,5 +178,62 @@ def main():
     print("\n".join(out))
 
 
+WORD_BREAK = ["Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Regional_Indicator", "Format", "Katakana",
+              "Hebrew_Letter", "ALetter", "Single_Quote", "Double_Quote", "MidNumLet", "MidLetter", "MidNum",
+              "Numeric", "ExtendNumLet", "WSegSpace"]
+
+
+def merged(pairs):
+    """(first, last, value) ranges, adjacent ones of one value joined."""
+    out = []
+    for a, b, v in sorted(pairs):
+        if out and out[-1][1] == a - 1 and out[-1][2] == v:
+            out[-1][1] = b
+        else:
+            out.append([a, b, v])
+    return out
+
+
+def segment():
+    ucd = Path(sys.argv[2])
+    first = (ucd / "WordBreakProperty.txt").read_text(encoding="utf-8").splitlines()[0]
+    version = re.search(r"(\d+\.\d+\.\d+)", first).group(1)
+    wb = [(*cp_range(f[0]), WORD_BREAK.index(f[1])) for f in read_lines(ucd / "WordBreakProperty.txt")]
+    pict = [(*cp_range(f[0]), 1) for f in read_lines(ucd / "emoji-data.txt") if f[1] == "Extended_Pictographic"]
+    scripts = sorted({f[1] for f in read_lines(ucd / "Scripts.txt")})
+    scripts = ["Unknown"] + [x for x in scripts if x != "Unknown"]
+    sc = [(*cp_range(f[0]), scripts.index(f[1])) for f in read_lines(ucd / "Scripts.txt")]
+    wide = [(*cp_range(f[0]), 1) for f in read_lines(ucd / "EastAsianWidth.txt") if f[1] in ("W", "F")]
+    out = []
+    w = out.append
+    w(f"// Generated from Unicode {version} by scripts/gen_unicode.py --segment; do not edit.")
+    w("// Word break properties (UAX #29), Extended_Pictographic, scripts and East Asian wide characters.")
+    w("")
+    w(f'inline constexpr char segment_unicode[] = "{version}";')
+    w("")
+    w("struct prop_range { uint32_t first, last; uint8_t value; };")
+
+    def table(name, rows_, per=4):
+        w(f"inline constexpr prop_range {name}[] = {{")
+        items = [f"{{0x{a:X}, 0x{b:X}, {v}}}," for a, b, v in merged(rows_)]
+        for i in range(0, len(items), per):
+            w("    " + " ".join(items[i:i + per]))
+        w("};")
+        w("")
+
+    table("word_break_ranges", wb)
+    table("pictographic_ranges", pict)
+    table("script_ranges", sc)
+    table("wide_ranges", wide)
+    w("inline constexpr const char* script_names[] = {")
+    for i in range(0, len(scripts), 6):
+        w("    " + " ".join(f'"{x}",' for x in scripts[i:i + 6]))
+    w("};")
+    print("\n".join(out))
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 2 and sys.argv[1] == "--segment":
+        segment()
+    else:
+        main()
