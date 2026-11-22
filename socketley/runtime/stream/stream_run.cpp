@@ -476,6 +476,7 @@ void stream_run::tick()
         if (!m_owner.get_acl().empty())
             load_acl(false);
         load_meta();
+        flush_audit();
         std::erase_if(m_conn_rate, [&](const auto& kv) { return kv.second.first != now / 1000; });
         std::erase_if(m_pid_rate, [&](const auto& kv) { return now - kv.second.first >= 60000; });
         if (struct statvfs fs{}; ::statvfs(m_data_dir.c_str(), &fs) == 0)
@@ -2166,6 +2167,8 @@ bool stream_run::sign_in(const std::shared_ptr<kconn>& c, std::string user, uint
 
 void stream_run::tell_script(bool topic, std::string_view event, std::string_view name)
 {
+    if (topic)
+        audit("topic." + std::string(event), "topic:" + std::string(name), true);
 #ifndef SOCKETLEY_NO_LUA
     lua_context* lua = m_owner.lua();
     if (!lua || !(topic ? lua->has_on_topic() : lua->has_on_group()))
@@ -2514,6 +2517,10 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     if (!r.marker(command_prefix) || !r.u8(v))
         return answer("error: no stream command");
     std::string name;
+    {
+        const std::string& from = request_channel::serving().from;
+        m_actor = from.empty() ? "Runtime:socketley" : "Runtime:" + from;
+    }
     switch (static_cast<verb>(v))
     {
         case verb::topics_changed:

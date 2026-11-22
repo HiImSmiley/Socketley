@@ -202,6 +202,18 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     if (c->client_id.empty() && !client_null)
         c->client_id = std::string(client.substr(0, 256));
     m_frame = frame;
+    m_actor = c->principal;
+    // A request that changes what the stream holds or who may do what is said in socketley.audit as it comes.
+    switch (api)
+    {
+        case 19: case 20: case 21: case 30: case 31: case 33: case 37: case 42: case 44: case 47: case 49: case 51:
+            for (const auto& s : k::api_specs)
+                if (s.key == api)
+                    audit(std::string("request.") + s.name, "cluster", true);
+            break;
+        default:
+            break;
+    }
     // producer_byte_rate is metered by the bytes a produce brings, here where the connection is.
     if (api == 0 && !c->forwarded && !m_quota.all().empty())
         c->throttle_ms = std::max(c->throttle_ms, quota_record(*c, quota_kind::produce, static_cast<double>(frame.size())));
