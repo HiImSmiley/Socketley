@@ -236,7 +236,6 @@ private:
     };
     std::unordered_map<std::string, mesh_name> m_mesh_names;   // lower case wire
     std::vector<std::string> m_mesh_domains;                    // lower case wire
-    std::map<std::string, list_stamp> m_mesh_stamps;
     void follow_mesh();
     // A member's name answered: true with the answer in `n`.
     bool mesh_answer(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp, size_t& n);
@@ -284,6 +283,8 @@ private:
         int64_t mtime_ns{0};
         bool operator==(const list_stamp&) const = default;
     };
+    // The mesh runtimes' files as follow_mesh() last read them.
+    std::map<std::string, list_stamp> m_mesh_stamps;
     std::string m_lists_from;
     // With --shards, shard 0 compiles the lists and writes their image here (lists.image, headed by the flags it came
     // from and the lists' names); the others read it when it changes, and never compile.
