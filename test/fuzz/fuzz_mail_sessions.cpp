@@ -39,6 +39,8 @@
 #include "../../socketley/runtime/mail/imap_order.h"
 #include "../../socketley/runtime/mail/imap_session.h"
 #include "../../socketley/runtime/mail/imap_store.h"
+#include "../../socketley/runtime/mail/mail_search.h"
+#include "../../socketley/runtime/mail/mail_text.h"
 #include "../../socketley/runtime/mail/jmap_session.h"
 #include "../../socketley/runtime/mail/dav.h"
 #include "../../socketley/runtime/mail/mail_mime.h"
@@ -102,7 +104,52 @@ constexpr size_t max_messages = 64;
 constexpr size_t max_object = 1u << 20;
 }
 
-imap_store::imap_store(mail_run& run) : m_run(run) {}
+imap_store::imap_store(mail_run& run) : m_run(run), m_search(std::make_unique<mail_search>(*this, run)) {}
+
+// The user's search index as the runtime keeps it, made here in memory from the messages the store holds, so the
+// sessions judge kept documents as they do there; a user holding an odd number of messages has none, so the search
+// that reads each message is fuzzed as well.
+mail_search::mail_search(imap_store& store, mail_run& run) : m_store(store), m_run(run) {}
+
+mail_search::~mail_search()
+{
+    *m_alive = false;
+}
+
+void mail_search::tick(int64_t) {}
+
+std::shared_ptr<const mail_search::held> mail_search::of(const std::string& name)
+{
+    std::vector<socketley::search::write_op> ops;
+    std::vector<uint64_t> hashes;
+    for (const auto& f : m_store.known(name))
+        for (const auto& m : f->msgs)
+            if (const auto it = g_objects.find(m.key); it != g_objects.end())
+            {
+                socketley::search::write_op op;
+                op.doc = kept_document(imap_store::email_hash(m.key), *it->second);
+                ops.push_back(std::move(op));
+                hashes.push_back(imap_store::email_hash(m.key));
+            }
+    if (ops.empty() || ops.size() % 2)
+        return nullptr;
+    std::string why;
+    auto ix = socketley::search::index::create({}, std::string("id"), why);
+    ix->adopt_settings(kept_settings());
+    auto staged = ix->stage(ops, std::string("id"), kept_settings());
+    auto built = ix->build(staged);
+    ix->publish(staged, built);
+    auto h = std::make_shared<held>();
+    h->v = ix->current();
+    for (const uint64_t x : hashes)
+    {
+        char hex[17];
+        std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(x));
+        if (const auto o = h->v->find_key(hex))
+            h->by_hash[x] = *o;
+    }
+    return h;
+}
 
 imap_store::~imap_store()
 {
@@ -451,7 +498,7 @@ uint64_t imap_store::quota(const std::string&) const
 }
 
 void imap_store::body(const std::string& key, uint64_t, std::function<void(std::shared_ptr<const std::string>)> done,
-                      bool)
+                      bool, bool)
 {
     answer([key, done = std::move(done)] {
         const auto it = g_objects.find(key);

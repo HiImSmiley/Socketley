@@ -2,11 +2,14 @@
 
 #include <unordered_set>
 
+#include "../../shared/search/search.h"
 #include "../../shared/search/text.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -419,6 +422,320 @@ void each_text(std::string_view msg, const mime::part& root,
                const std::function<void(const std::string& text, const mime::part& part)>& take)
 {
     decoded_texts(msg, root, take);
+}
+
+kept_fields kept_of(std::string_view msg, const mime::part* root)
+{
+    kept_fields k;
+    const std::string_view head = header_block(msg);
+    k.head = std::string(head);
+    bool first = true;
+    for (const auto& [b, e] : written_ranges(msg, root))
+    {
+        const size_t from = std::max(b, head.size());
+        if (e <= from)
+            continue;
+        if (!first || from != head.size())
+            k.rest += '\0';
+        first = false;
+        k.rest.append(msg.substr(from, e - from));
+    }
+    for (const auto& [n, v] : split_headers(head))
+        if (v.find("=?") != std::string_view::npos)
+            k.decoded_headers.append(mime::decode_words(v)).append("\n");
+    if (root)
+    {
+        bool any = false;
+        decoded_texts(msg, *root, [&](const std::string& t, const mime::part&) {
+            if (any)
+                k.body += '\0';
+            any = true;
+            k.body += t;
+        });
+    }
+    return k;
+}
+
+message_text message_text::kept(std::string_view head, std::string_view rest, std::string_view body)
+{
+    message_text t;
+    t.m_head = head;
+    t.m_rest = rest;
+    t.m_body = body;
+    t.m_kept = true;
+    return t;
+}
+
+bool message_text::header_has(std::string_view name, std::string_view needle) const
+{
+    return mail::header_has(m_head, name, needle);
+}
+
+bool message_text::body_has(std::string_view needle) const
+{
+    if (!m_kept)
+        return mail::body_has(m_msg, m_head, m_root, needle);
+    return contains_ci(m_rest, needle) || contains_ci(m_body, needle);
+}
+
+bool message_text::text_has(std::string_view needle) const
+{
+    if (!m_kept)
+        return mail::text_has(m_msg, m_head, m_root, needle);
+    if (contains_ci(m_head, needle) || contains_ci(m_rest, needle))
+        return true;
+    // Where the rest goes on from the header, a needle may stand across the two.
+    if (needle.size() > 1 && !m_rest.empty() && m_rest.front() != '\0')
+    {
+        const size_t n = needle.size() - 1;
+        std::string seam(m_head.substr(m_head.size() - std::min(n, m_head.size())));
+        seam.append(m_rest.substr(0, std::min(n, m_rest.size())));
+        if (contains_ci(seam, needle))
+            return true;
+    }
+    return mail::header_has(m_head, {}, needle) || contains_ci(m_body, needle);
+}
+
+void message_text::header_texts(std::string_view name, std::vector<std::string>& out) const
+{
+    mail::header_texts(m_head, name, out);
+}
+
+void message_text::body_texts(std::vector<std::string>& out) const
+{
+    if (!m_kept)
+        return mail::body_texts(m_msg, m_root, out);
+    if (m_body.empty())
+        return;
+    for (size_t at = 0;;)
+    {
+        const size_t nul = m_body.find('\0', at);
+        out.emplace_back(m_body.substr(at, nul == std::string_view::npos ? std::string_view::npos : nul - at));
+        if (nul == std::string_view::npos)
+            break;
+        at = nul + 1;
+    }
+}
+
+namespace
+{
+
+std::string hex_of(uint64_t h)
+{
+    char b[17];
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
+    return b;
+}
+
+json::jvalue str(std::string s)
+{
+    json::jvalue v;
+    v.k = json::jvalue::kind::string;
+    v.s = std::move(s);
+    return v;
+}
+
+}   // namespace
+
+std::shared_ptr<const search::index_settings> kept_settings()
+{
+    static const auto s = [] {
+        auto x = std::make_shared<search::index_settings>();
+        // FUZZY forgives typos and no more: a word is no start of a longer one.
+        x->prefix_search = false;
+        x->roles.words = std::vector<std::string>{"head", "dh", "body"};
+        x->roles.facets = std::vector<std::string>{};
+        x->roles.grams = {"head", "rest", "dh", "body", "seam"};
+        x->roles.runs = {"head", "rest", "dh", "body", "seam", "subject", "from", "to", "cc", "bcc"};
+        return x;
+    }();
+    return s;
+}
+
+json::jvalue kept_document(uint64_t hash, std::string_view msg)
+{
+    const mime::part root = mime::parse(msg);
+    kept_fields k = kept_of(msg, &root);
+    json::jvalue d;
+    d.k = json::jvalue::kind::object;
+    d.members.emplace_back("id", str(hex_of(hash)));
+    d.members.emplace_back("head", str(std::move(k.head)));
+    d.members.emplace_back("rest", str(std::move(k.rest)));
+    d.members.emplace_back("dh", str(std::move(k.decoded_headers)));
+    d.members.emplace_back("body", str(std::move(k.body)));
+    // Where the rest goes on from the header, the bytes on either side of where they meet, at least two and the whole
+    // run each side ends in, so a string standing across them has its trigrams and its run in the index too.
+    const std::string h = d.members[1].second.s;
+    std::string seam;
+    if (const std::string& r = d.members[2].second.s; !r.empty() && r.front() != '\0')
+    {
+        size_t back = 0, ahead = 0;
+        while (back < h.size() && search::run_byte(static_cast<unsigned char>(h[h.size() - 1 - back])))
+            ++back;
+        while (ahead < r.size() && search::run_byte(static_cast<unsigned char>(r[ahead])))
+            ++ahead;
+        back = std::min(std::max<size_t>(back, 2), h.size());
+        seam = h.substr(h.size() - back) + r.substr(0, std::max<size_t>(ahead, 2));
+    }
+    if (!seam.empty())
+        d.members.emplace_back("seam", str(std::move(seam)));
+    // The values of the headers IMAP searches by name, as written and decoded, a line each, so such a search is
+    // answered by their runs.
+    static constexpr std::string_view named[] = {"subject", "from", "to", "cc", "bcc"};
+    std::string values[std::size(named)];
+    for (const auto& [n, v] : split_headers(h))
+    {
+        std::string_view nn = n;
+        while (!nn.empty() && (nn.back() == ' ' || nn.back() == '\t'))
+            nn.remove_suffix(1);
+        for (size_t i = 0; i < std::size(named); ++i)
+            if (socketley::ascii::iequals(nn, named[i]))
+            {
+                values[i].append(v).append("\n");
+                if (v.find("=?") != std::string_view::npos)
+                    values[i].append(mime::decode_words(v)).append("\n");
+            }
+    }
+    for (size_t i = 0; i < std::size(named); ++i)
+        if (!values[i].empty())
+            d.members.emplace_back(std::string(named[i]), str(std::move(values[i])));
+    // A text part as written that decoding leaves as it was is kept once, as the body, the rest said to be the same:
+    // the text, its runs and its trigrams are not held twice.
+    if (d.members[2].second.s == d.members[4].second.s)
+    {
+        d.members[2].second.s.clear();
+        d.members.emplace_back("rest_is_body", json::jvalue{});
+        d.members.back().second.k = json::jvalue::kind::boolean;
+        d.members.back().second.b = true;
+    }
+    return d;
+}
+
+bool kept_doc::read(std::string_view json_text)
+{
+    json::json_policy p;
+    p.check_utf8 = false;
+    if (json_text.empty() || !json::json_reader(json_text, p).document(doc))
+        return false;
+    bool same = false;
+    for (const auto& [n, v] : doc.members)
+        if (n == "head")
+            head = v.s;
+        else if (n == "rest")
+            rest = v.s;
+        else if (n == "body")
+            body = v.s;
+        else if (n == "rest_is_body")
+            same = v.k == json::jvalue::kind::boolean && v.b;
+    if (same)
+        rest = body;
+    return true;
+}
+
+search::bitmap fuzzy_candidates(const search::view& v, std::string_view query, const std::vector<std::string>& fields)
+{
+    search::bitmap out = v.live;
+    std::vector<search::piece> pieces;
+    v.cutter->cut_into(query, pieces);
+    for (const search::piece& p : pieces)
+    {
+        if (p.kind != search::piece_kind::word || p.lemma.empty() || out.empty())
+            continue;
+        search::search_request r;
+        r.q = std::string(query.substr(p.start, p.len));
+        r.limit = 0;
+        r.strategy = search::matching::all;
+        r.search_on = fields;
+        search::search_result res;
+        search::search_error err;
+        if (!search::run_search(v, r, res, err, "mail"))
+            return v.live;
+        out &= res.candidates;
+    }
+    return out;
+}
+
+bool fuzzy_typos(const search::view& v, std::string_view query, const std::vector<std::string>& fields,
+                 search::bitmap& docs, std::vector<uint8_t>& typos, search::bitmap& unsure)
+{
+    constexpr uint8_t none = 255;
+    docs.clear();
+    typos.clear();
+    std::vector<std::string> wanted;
+    v.cutter->cut(query, [&](const search::piece& p) {
+        if (p.kind == search::piece_kind::word && !p.lemma.empty())
+            wanted.push_back(p.lemma);
+    });
+    // A word near the longest the index keeps may be within reach of one it left out.
+    for (const auto& w : wanted)
+        if (w.size() > 240)
+            return false;
+    if (wanted.empty() || v.live.empty())
+        return true;
+    std::vector<uint16_t> fids;
+    for (const auto& f : fields)
+        if (const int id = v.fields->find(f); id >= 0)
+            fids.push_back(static_cast<uint16_t>(id));
+    for (size_t i = 0; i < v.segs.size(); ++i)
+    {
+        const search::segment& s = *v.segs[i];
+        if (!s.has_runs)
+            unsure |= s.all() - *v.deleted[i];
+        else if (!s.cut.empty())
+            unsure |= search::bitmap::from_sorted(s.cut) - *v.deleted[i];
+    }
+    // Per ordinal, the typos the words so far spent, and those of the word now walked.
+    const size_t n = static_cast<size_t>(v.live.max()) + 1;
+    typos.assign(n, 0);
+    std::vector<uint8_t> cur;
+    std::vector<std::pair<const std::string*, uint32_t>> found;
+    for (size_t wi = 0; wi < wanted.size(); ++wi)
+    {
+        const std::vector<uint32_t> a = points_of(wanted[wi]);
+        const uint32_t budget = a.size() < 5 ? 0 : a.size() < 9 ? 1 : 2;
+        cur.assign(n, none);
+        for (size_t i = 0; i < v.segs.size(); ++i)
+        {
+            const search::segment& s = *v.segs[i];
+            if (!s.has_runs)
+                continue;
+            found.clear();
+            search::typo_walk_segment(s, a, budget, false, found);
+            for (const auto& [word, dist] : found)
+            {
+                const auto b0 = static_cast<unsigned char>((*word)[0]);
+                // A first code point other than the word's spends a typo, as fuzzy_score() counts it.
+                const uint32_t t = dist + (points_of(std::string_view(*word).substr(0, b0 < 0x80 ? 1 : 4))[0] != a[0]);
+                const auto k = static_cast<size_t>(word - s.words.data());
+                for (uint32_t e = s.word_post[k]; e < s.word_post[k + 1]; ++e)
+                {
+                    const search::ordinal o = s.post_doc[e];
+                    if (o >= n || cur[o] <= t)
+                        continue;
+                    // An occurrence counts where one of its positions is in a field asked for.
+                    bool in = false;
+                    for (uint32_t q = s.post_pos[e]; q < s.post_pos[e + 1] && !in; ++q)
+                        in = std::find(fids.begin(), fids.end(), search::pos_fid(s.positions[q])) != fids.end();
+                    if (in && !v.deleted[i]->contains(o))
+                        cur[o] = static_cast<uint8_t>(t);
+                }
+            }
+        }
+        for (size_t o = 0; o < n; ++o)
+            typos[o] = cur[o] == none || typos[o] == none ? none : static_cast<uint8_t>(std::min(254, typos[o] + cur[o]));
+    }
+    std::vector<search::ordinal> in;
+    for (size_t o = 0; o < n; ++o)
+        if (typos[o] != none)
+            in.push_back(static_cast<search::ordinal>(o));
+    docs = search::bitmap::from_sorted(in);
+    return true;
+}
+
+const std::vector<std::string>& fuzzy_fields(std::string_view key)
+{
+    static const std::vector<std::string> head{"head", "dh"}, body{"body"}, all{"head", "dh", "body"};
+    return key == "BODY" ? body : key == "TEXT" ? all : head;
 }
 
 }   // namespace socketley::mail

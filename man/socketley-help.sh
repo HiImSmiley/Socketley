@@ -1950,6 +1950,8 @@ flags_options() {
     echo "│ --submission <port>    │ Users send with STARTTLS, e.g. 587  │"
     echo "│ --submissions <port>   │ Users send over TLS, e.g. 465       │"
     echo "│ --imap --imaps <port>  │ IMAP4rev1, STARTTLS or TLS          │"
+    echo "│                        │ SEARCH and FUZZY from each user's   │"
+    echo "│                        │ own search index                    │"
     echo "│ --pop3 --pop3s <port>  │ POP3, STLS or TLS                   │"
     echo "│ --jmap <port>          │ JMAP, CalDAV and CardDAV over HTTPS │"
     echo "│ --web <port>           │ Webmail on 127.0.0.1, for the       │"

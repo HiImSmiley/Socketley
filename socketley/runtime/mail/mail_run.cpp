@@ -1,4 +1,5 @@
 #include "mail_run.h"
+#include "mail_search.h"
 #include "mail_text.h"
 #include "mail_content.h"
 #include "mail_setup.h"
@@ -4359,6 +4360,8 @@ std::string mail_run::stats() const
         put(out, "imap_folds_lost", m_imap->folds_lost());
         put(out, "imap_journal_writes", m_imap->journal_writes());
         put(out, "imap_listings", m_imap->listings());
+        put(out, "imap_search_indexed", m_imap->search().indexed());
+        put(out, "imap_search_judged", m_imap->search().judged());
     }
     if (m_mailboxes && m_mailboxes->enabled())
     {

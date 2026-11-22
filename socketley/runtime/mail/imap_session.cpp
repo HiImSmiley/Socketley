@@ -5,13 +5,16 @@
 #include <cstdio>
 #include <cctype>
 #include <cstring>
+#include <charconv>
 #include <ctime>
+#include <optional>
 #include <set>
 #include <utility>
 
 #include "imap_order.h"
 #include "imap_utf7.h"
 #include "mail_compose.h"
+#include "mail_search.h"
 #include "mail_text.h"
 #include "../../shared/util/ascii.h"
 #include "../../shared/util/base64.h"
@@ -2583,55 +2586,51 @@ namespace
 {
 
 // How near a fuzzy text criterion comes to a message: fuzzy_score() over the texts its key reads.
-int fuzzy_of(const crit& c, std::string_view msg, std::string_view head, const mime::part* root)
+int fuzzy_of(const crit& c, const message_text& t)
 {
     std::vector<std::string> texts;
     const std::string_view k = c.key;
     if (k == "HEADER")
-        header_texts(head, c.arg, texts);
+        t.header_texts(c.arg, texts);
     else if (k == "BODY" || k == "TEXT")
     {
         if (k == "TEXT")
-            header_texts(head, {}, texts);
-        body_texts(msg, root, texts);
+            t.header_texts({}, texts);
+        t.body_texts(texts);
     }
     else
-        header_texts(head, k, texts);
+        t.header_texts(k, texts);
     return fuzzy_score(texts, k == "HEADER" ? c.arg2 : c.arg);
 }
 
-bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view msg, std::string_view head,
-             const mime::part* root);
+bool matches(const crit& c, const imap_message& m, size_t idx, const message_text& t);
 
 // A found message's relevancy: the least score of the fuzzy criteria it met, the best of an OR's that it met, and 100
 // where nothing in the search was fuzzy.
-int relevancy_of(const crit& c, const imap_message& m, size_t idx, std::string_view msg, std::string_view head,
-                 const mime::part* root)
+int relevancy_of(const crit& c, const imap_message& m, size_t idx, const message_text& t)
 {
     if (c.key == "AND")
     {
         int least = 100;
         for (const auto& k : c.kids)
-            least = std::min(least, relevancy_of(k, m, idx, msg, head, root));
+            least = std::min(least, relevancy_of(k, m, idx, t));
         return least;
     }
     if (c.key == "OR")
     {
         int best = 0;
         for (const auto& k : c.kids)
-            if (matches(k, m, idx, msg, head, root))
-                best = std::max(best, relevancy_of(k, m, idx, msg, head, root));
+            if (matches(k, m, idx, t))
+                best = std::max(best, relevancy_of(k, m, idx, t));
         return std::max(best, 1);
     }
     if (c.fuzzy && c.key != "NOT")
-        return std::max(1, fuzzy_of(c, msg, head, root));
+        return std::max(1, fuzzy_of(c, t));
     return 100;
 }
 
-// Whether message `m`, number `idx` in the session's view, its bytes `msg`, its header `head` and its structure `root`
-// where a criterion reads decoded text, meets `c`.
-bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view msg, std::string_view head,
-             const mime::part* root)
+// Whether message `m`, number `idx` in the session's view, whose text a criterion reads is `t`, meets `c`.
+bool matches(const crit& c, const imap_message& m, size_t idx, const message_text& t)
 {
     const int64_t day = m.date_ms / 86400000;
     // A view, so each comparison below is of lengths first and not of a string against a C string's strlen.
@@ -2639,14 +2638,14 @@ bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view 
     if (k == "AND")
     {
         for (const auto& x : c.kids)
-            if (!matches(x, m, idx, msg, head, root))
+            if (!matches(x, m, idx, t))
                 return false;
         return true;
     }
     if (k == "NOT")
-        return !matches(c.kids[0], m, idx, msg, head, root);
+        return !matches(c.kids[0], m, idx, t);
     if (k == "OR")
-        return matches(c.kids[0], m, idx, msg, head, root) || matches(c.kids[1], m, idx, msg, head, root);
+        return matches(c.kids[0], m, idx, t) || matches(c.kids[1], m, idx, t);
     if (k == "SET" || k == "UID")
         return std::binary_search(c.set.begin(), c.set.end(), idx);
     if (k == "ALL" || k == "SAVEDATESUPPORTED")
@@ -2707,10 +2706,10 @@ bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view 
     int64_t sent = day;
     if (k.starts_with("SENT"))
     {
-        int64_t t = 0;
+        int64_t when = 0;
         int zone = 0;
-        if (mime::parse_date(header_value(head, "Date"), t, zone))
-            sent = (t + static_cast<int64_t>(zone) * 60) / 86400;
+        if (mime::parse_date(header_value(t.head(), "Date"), when, zone))
+            sent = (when + static_cast<int64_t>(zone) * 60) / 86400;
     }
     if (k == "BEFORE" || k == "SENTBEFORE")
         return (k == "BEFORE" ? day : sent) < c.day;
@@ -2720,15 +2719,15 @@ bool matches(const crit& c, const imap_message& m, size_t idx, std::string_view 
         return (k == "SINCE" ? day : sent) >= c.day;
     if (c.fuzzy && (k == "HEADER" || k == "FROM" || k == "TO" || k == "CC" || k == "BCC" || k == "SUBJECT" ||
                     k == "BODY" || k == "TEXT"))
-        return fuzzy_of(c, msg, head, root) > 0;
+        return fuzzy_of(c, t) > 0;
     if (k == "HEADER")
-        return header_has(head, c.arg, c.arg2);
+        return t.header_has(c.arg, c.arg2);
     if (k == "FROM" || k == "TO" || k == "CC" || k == "BCC" || k == "SUBJECT")
-        return header_has(head, k, c.arg);
+        return t.header_has(k, c.arg);
     if (k == "BODY")
-        return body_has(msg, head, root, c.arg);
+        return t.body_has(c.arg);
     if (k == "TEXT")
-        return text_has(msg, head, root, c.arg);
+        return t.text_has(c.arg);
     return false;
 }
 
@@ -2755,13 +2754,45 @@ bool filters_out(const crit& c)
 // What a trigram filter can say of a criterion, read off it once for every message a search tries.
 struct probe
 {
-    enum class kind : uint8_t { exact, all, either, maybe, grams };
+    // A runs probe is a grams probe the search index answers exactly; negate is a NOT, its criterion's probe its kid.
+    enum class kind : uint8_t { exact, all, either, maybe, grams, fuzzy, runs, negate };
     kind k{kind::maybe};
     // The criterion an exact probe judges, which the search that made the probe holds.
     const crit* c{nullptr};
     std::vector<probe> kids;
     std::vector<uint64_t> grams;
+    // Of a grams or fuzzy probe, the documents of the user's search index that may meet it; of a runs probe those that
+    // do, and in `unsure` those its runs cannot say of.
+    search::bitmap docs, unsure;
+    // The kept fields a runs probe looks in.
+    const std::vector<std::string>* fields{nullptr};
+    // Of a fuzzy probe the index answers exactly (`docs` those that meet it, `unsure` those it cannot say of), the
+    // typos each document spends.
+    bool exact_fuzzy{false};
+    std::vector<uint8_t> typos;
 };
+
+// The fields of the kept document whose runs answer a criterion exactly, null where none does: its needle has a byte
+// that is no run byte, or it names a header whose values are not kept apart.
+const std::vector<std::string>* run_fields(const crit& c)
+{
+    static const std::vector<std::string> body{"rest", "body"}, text{"head", "rest", "seam", "dh", "body"},
+        subject{"subject"}, from{"from"}, to{"to"}, cc{"cc"}, bcc{"bcc"};
+    const std::string_view needle = needle_of(c);
+    if (needle.empty() ||
+        !std::all_of(needle.begin(), needle.end(), [](char x) { return search::run_byte(static_cast<unsigned char>(x)); }))
+        return nullptr;
+    const std::string_view k = c.key == "HEADER" ? std::string_view(c.arg) : std::string_view(c.key);
+    using socketley::ascii::iequals;
+    if (c.key == "BODY")
+        return &body;
+    if (c.key == "TEXT")
+        return &text;
+    for (const auto* f : {&subject, &from, &to, &cc, &bcc})
+        if (iequals(k, f->front()))
+            return f;
+    return nullptr;
+}
 
 probe probe_of(const crit& c)
 {
@@ -2776,12 +2807,221 @@ probe probe_of(const crit& c)
             p.kids.push_back(probe_of(k));
     }
     // A NOT of what a filter says may be there cannot be ruled out by it, nor a word forgiven its typos.
-    else if (c.key != "NOT" && !c.fuzzy)
+    else if (c.key == "NOT")
     {
-        p.k = probe::kind::grams;
+        p.k = probe::kind::negate;
+        p.kids.push_back(probe_of(c.kids[0]));
+    }
+    else if (c.fuzzy)
+        p.k = probe::kind::fuzzy;
+    else
+    {
+        p.fields = run_fields(c);
+        p.k = p.fields ? probe::kind::runs : probe::kind::grams;
         p.grams = trigrams_of(needle_of(c));
     }
     return p;
+}
+
+// The documents of a search index that may meet each grams and fuzzy probe of `p`.
+void probe_index(probe& p, const search::view& v)
+{
+    for (auto& k : p.kids)
+        probe_index(k, v);
+    if (p.k == probe::kind::grams)
+        p.docs = v.with_grams(needle_of(*p.c));
+    else if (p.k == probe::kind::runs)
+        p.docs = v.with_runs(needle_of(*p.c), *p.fields, p.unsure);
+    else if (p.k == probe::kind::fuzzy)
+    {
+        // BODY reads the kept body's words alone, so the index's words say exactly what fuzzy_score() would.
+        static const std::vector<std::string> body{"body"};
+        if (p.c->key == "BODY" && fuzzy_typos(v, p.c->arg, body, p.docs, p.typos, p.unsure))
+            p.exact_fuzzy = true;
+        else
+            p.docs = fuzzy_candidates(v, p.c->key == "HEADER" ? p.c->arg2 : p.c->arg, fuzzy_fields(p.c->key));
+    }
+}
+
+// Whether a criterion asks for a string with a NUL, which the text the index keeps cannot answer.
+bool asks_nul(const crit& c)
+{
+    if (needle_of(c).find('\0') != std::string_view::npos)
+        return true;
+    return std::any_of(c.kids.begin(), c.kids.end(), [](const crit& k) { return asks_nul(k); });
+}
+
+// The documents of `v` that may meet what `p` was read off: those of its grams and fuzzy probes, combined as their
+// criteria are, every document where a criterion is not judged by the index.
+// The documents that meet what `p` was read off, where the index alone says so of every document.
+std::optional<search::bitmap> met(const probe& p, const search::view& v)
+{
+    switch (p.k)
+    {
+    case probe::kind::runs:
+    case probe::kind::fuzzy:
+        if (p.unsure.empty() && (p.k == probe::kind::runs || p.exact_fuzzy))
+            return p.docs;
+        return std::nullopt;
+    case probe::kind::negate:
+        if (auto in = met(p.kids[0], v))
+            return v.live - *in;
+        return std::nullopt;
+    case probe::kind::all:
+    case probe::kind::either:
+    {
+        search::bitmap out = p.k == probe::kind::all ? v.live : search::bitmap{};
+        for (const auto& k : p.kids)
+        {
+            auto in = met(k, v);
+            if (!in)
+                return std::nullopt;
+            if (p.k == probe::kind::all)
+                out &= *in;
+            else
+                out |= *in;
+        }
+        return out;
+    }
+    default: return std::nullopt;
+    }
+}
+
+search::bitmap candidates(const probe& p, const search::view& v)
+{
+    switch (p.k)
+    {
+    case probe::kind::all:
+    {
+        search::bitmap out = v.live;
+        for (const auto& k : p.kids)
+            if (k.k != probe::kind::exact && k.k != probe::kind::maybe)
+                out &= candidates(k, v);
+        return out;
+    }
+    case probe::kind::runs:
+        return p.docs | p.unsure;
+    case probe::kind::fuzzy:
+        return p.exact_fuzzy ? p.docs | p.unsure : p.docs;
+    case probe::kind::negate:
+        if (auto in = met(p.kids[0], v))
+            return v.live - *in;
+        return v.live;
+    case probe::kind::either:
+    {
+        search::bitmap out;
+        for (const auto& k : p.kids)
+            out |= candidates(k, v);
+        return out;
+    }
+    case probe::kind::grams:
+        return p.docs;
+    case probe::kind::exact:
+    case probe::kind::maybe:
+        break;
+    }
+    return v.live;
+}
+
+// The ordinal of a message the search index does not hold, in a search's list of what it visits.
+constexpr search::ordinal unheld = UINT32_MAX;
+
+// Whether relevancy_of() reads a criterion's text: where a criterion it scores is FUZZY.
+bool scores_text(const crit& c)
+{
+    if (c.key == "AND" || c.key == "OR")
+        return std::any_of(c.kids.begin(), c.kids.end(), scores_text);
+    return c.fuzzy && c.key != "NOT";
+}
+
+int decide(const probe& p, const imap_message& m, size_t idx, search::ordinal o);
+
+// relevancy_of() from the index alone, for a message it says meets `p`: false where only the kept text can say.
+bool relevancy_doc(const probe& p, const imap_message& m, size_t idx, search::ordinal o, int& out)
+{
+    const crit& c = *p.c;
+    // A probe judged without the text has no kids of its own; met without a FUZZY in it, it scores 100.
+    if (p.k == probe::kind::exact)
+    {
+        out = 100;
+        return !scores_text(c);
+    }
+    if (c.key == "AND" || c.key == "OR")
+    {
+        const bool all = c.key == "AND";
+        int best = all ? 100 : 0;
+        for (const auto& k : p.kids)
+        {
+            int r = 0;
+            if (!all)
+            {
+                const int d = decide(k, m, idx, o);
+                if (d < 0)
+                    return false;
+                if (d == 0)
+                    continue;
+            }
+            if (!relevancy_doc(k, m, idx, o, r))
+                return false;
+            best = all ? std::min(best, r) : std::max(best, r);
+        }
+        out = all ? best : std::max(best, 1);
+        return true;
+    }
+    if (!c.fuzzy || c.key == "NOT")
+    {
+        out = 100;
+        return true;
+    }
+    if (p.k != probe::kind::fuzzy || !p.exact_fuzzy || p.unsure.contains(o))
+        return false;
+    if (o >= p.typos.size() || p.typos[o] == 255)
+        return false;
+    out = static_cast<int>(std::max<int64_t>(1, 100 - 25 * static_cast<int64_t>(p.typos[o])));
+    return true;
+}
+
+// What the index says of the message of ordinal `o` in it meeting the criterion of `p`: 1 it does, 0 it does not, -1
+// only its kept text can say.
+int decide(const probe& p, const imap_message& m, size_t idx, search::ordinal o)
+{
+    switch (p.k)
+    {
+    case probe::kind::exact:
+        return matches(*p.c, m, idx, message_text{}) ? 1 : 0;
+    case probe::kind::all:
+    case probe::kind::either:
+    {
+        // AND: 0 at the first 0; OR: 1 at the first 1.
+        const int stop = p.k == probe::kind::all ? 0 : 1;
+        int out = 1 - stop;
+        for (const auto& k : p.kids)
+        {
+            const int d = decide(k, m, idx, o);
+            if (d == stop)
+                return stop;
+            if (d < 0)
+                out = -1;
+        }
+        return out;
+    }
+    case probe::kind::negate:
+    {
+        const int d = decide(p.kids[0], m, idx, o);
+        return d < 0 ? -1 : 1 - d;
+    }
+    case probe::kind::runs:
+        return p.docs.contains(o) ? 1 : p.unsure.contains(o) ? -1 : 0;
+    case probe::kind::fuzzy:
+        if (p.exact_fuzzy)
+            return p.unsure.contains(o) ? -1 : p.docs.contains(o) ? 1 : 0;
+        return p.docs.contains(o) ? -1 : 0;
+    case probe::kind::grams:
+        return p.docs.contains(o) ? -1 : 0;
+    case probe::kind::maybe:
+        break;
+    }
+    return -1;
 }
 
 // Whether message `m`, whose trigram filter is `filter`, may meet the criterion of `p`: false only where it cannot.
@@ -2791,20 +3031,86 @@ bool may_meet(const probe& p, const imap_message& m, size_t idx, std::string_vie
     switch (p.k)
     {
     case probe::kind::exact:
-        return matches(*p.c, m, idx, {}, {}, nullptr);
+        return matches(*p.c, m, idx, message_text{});
     case probe::kind::all:
         return std::all_of(p.kids.begin(), p.kids.end(), may);
     case probe::kind::either:
         return std::any_of(p.kids.begin(), p.kids.end(), may);
     case probe::kind::grams:
+    case probe::kind::runs:
         return may_hold(filter, p.grams);
+    case probe::kind::fuzzy:
     case probe::kind::maybe:
+    case probe::kind::negate:
         break;
     }
     return true;
 }
 
 }   // namespace
+
+// Defined beside its one user, so what links the sessions alone (fuzz_mail_sessions) has it.
+const mail_search::held::folder_map& mail_search::held::map_of(const imap_folder& f) const
+{
+    folder_map& m = folders[&f];
+    if (m.folder == &f && m.uidvalidity == f.uidvalidity && m.version == f.version)
+        return m;
+    m.folder = &f;
+    m.uidvalidity = f.uidvalidity;
+    m.version = f.version;
+    m.by_uid.clear();
+    m.by_ord.clear();
+    m.by_uid.reserve(f.msgs.size());
+    for (const imap_message& msg : f.msgs)
+    {
+        const auto it = by_hash.find(imap_store::email_hash(msg.key));
+        m.by_uid.emplace_back(msg.uid, it == by_hash.end() ? UINT32_MAX : it->second);
+        if (it != by_hash.end())
+            m.by_ord.emplace_back(it->second, msg.uid);
+    }
+    std::sort(m.by_ord.begin(), m.by_ord.end());
+    return m;
+}
+
+void imap_session::view_ordinals::positions(uint32_t o, const std::vector<uint32_t>& view, std::vector<uint32_t>& out) const
+{
+    for (auto it = std::lower_bound(map->by_ord.begin(), map->by_ord.end(), std::make_pair(o, uint32_t{0}));
+         it != map->by_ord.end() && it->first == o; ++it)
+        if (const auto at = std::lower_bound(view.begin(), view.end(), it->second); at != view.end() && *at == it->second)
+            out.push_back(static_cast<uint32_t>(at - view.begin()));
+}
+
+const imap_session::view_ordinals& imap_session::ordinals_of(const std::shared_ptr<const mail_search::held>& h)
+{
+    const mail_search::held::folder_map& map = h->map_of(*m_folder);
+    uint64_t sum = 1469598103934665603ull ^ reinterpret_cast<uintptr_t>(m_folder.get());
+    for (const uint32_t u : m_view)
+        sum = (sum ^ u) * 1099511628211ull;
+    const std::shared_ptr<const void> now = h;
+    const bool same = !m_ords.held.owner_before(now) && !now.owner_before(m_ords.held) && !m_ords.held.expired();
+    if (same && sum == m_ords.sum && m_ords.map == &map && m_ords.version == map.version)
+        return m_ords;
+    m_ords.held = now;
+    m_ords.sum = sum;
+    m_ords.map = &map;
+    m_ords.version = map.version;
+    m_ords.unindexed.clear();
+    m_ords.at.assign(m_view.size(), UINT32_MAX);
+    // Both ascending by UID: one pass over the two.
+    size_t k = 0;
+    for (uint32_t idx = 0; idx < m_view.size(); ++idx)
+    {
+        while (k < map.by_uid.size() && map.by_uid[k].first < m_view[idx])
+            ++k;
+        if (k == map.by_uid.size() || map.by_uid[k].first != m_view[idx])
+            continue;
+        if (map.by_uid[k].second == UINT32_MAX)
+            m_ords.unindexed.push_back(idx);
+        else
+            m_ords.at[idx] = map.by_uid[k].second;
+    }
+    return m_ords;
+}
 
 void imap_session::cmd_search(const std::string& tag, const std::vector<token>& a, size_t from, bool uid)
 {
@@ -2894,6 +3200,13 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
         bool unfiltered{false};
         // RETURN (RELEVANCY)'s score of each hit, beside it.
         std::vector<int> scores;
+        // The user's search index as the search began, whose messages are judged on what it kept, and the view's
+        // positions the search visits: the index's candidates and the messages it does not hold.
+        std::shared_ptr<const mail_search::held> held;
+        std::vector<std::pair<uint32_t, search::ordinal>> visit;
+        bool visiting{false};
+        // Whether a criterion is FUZZY, so a hit's relevancy needs its text.
+        bool fuzzy{false};
     };
     auto j = std::make_shared<job>();
     j->all = std::move(all);
@@ -2904,6 +3217,67 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
         j->sieve = probe_of(j->all);
         m_store.read_text_filters(m_owner);
     }
+    if (content && !asks_nul(j->all))
+        if (auto h = m_store.search().of(m_owner); h && !h->by_hash.empty())
+        {
+            if (!filtering)
+                j->sieve = probe_of(j->all);
+            probe_index(j->sieve, *h->v);
+            j->held = std::move(h);
+            j->fuzzy = scores_text(j->all);
+            const view_ordinals& vo = ordinals_of(j->held);
+            const bool relevant = std::find(want.begin(), want.end(), "RELEVANCY") != want.end();
+            j->visiting = true;
+            // Where the index decides the whole search for every message of the view, the answer is read off it in one
+            // pass, no message visited.
+            if (const auto decided = vo.unindexed.empty() && !(relevant && j->fuzzy)
+                                         ? met(j->sieve, *j->held->v) : std::nullopt)
+            {
+                // A few found are looked up by ordinal; many, by a pass over the view.
+                if (decided->size() * 8 < vo.at.size())
+                {
+                    std::vector<uint32_t> at;
+                    decided->each([&](uint32_t o) {
+                        vo.positions(o, m_view, at);
+                        return true;
+                    });
+                    std::sort(at.begin(), at.end());
+                    for (const uint32_t idx : at)
+                        j->hits.push_back(uid ? m_view[idx] : idx + 1);
+                }
+                else
+                    for (uint32_t idx = 0; idx < vo.at.size(); ++idx)
+                        if (vo.at[idx] != unheld && decided->contains(vo.at[idx]))
+                            j->hits.push_back(uid ? m_view[idx] : idx + 1);
+                if (relevant)
+                    j->scores.assign(j->hits.size(), 100);
+                m_store.search().note_judged(vo.at.size() - vo.unindexed.size());
+            }
+            else
+            {
+                const search::bitmap cand = candidates(j->sieve, *j->held->v);
+                j->visit.reserve(vo.unindexed.size() + std::min<size_t>(cand.size(), vo.at.size()));
+                if (cand.size() * 8 < vo.at.size())
+                {
+                    for (const uint32_t idx : vo.unindexed)
+                        j->visit.emplace_back(idx, unheld);
+                    std::vector<uint32_t> at;
+                    cand.each([&](uint32_t o) {
+                        at.clear();
+                        vo.positions(o, m_view, at);
+                        for (const uint32_t idx : at)
+                            j->visit.emplace_back(idx, o);
+                        return true;
+                    });
+                    std::sort(j->visit.begin(), j->visit.end());
+                }
+                else
+                    // In the view's order, so nothing to sort: every message the index does not hold, and its candidates.
+                    for (uint32_t idx = 0; idx < vo.at.size(); ++idx)
+                        if (vo.at[idx] == unheld || cand.contains(vo.at[idx]))
+                            j->visit.emplace_back(idx, vo.at[idx]);
+            }
+        }
     // A search of headers reads the headers alone; one of the text, the whole message.
     const bool whole = j->all.decoded();
     const bool modseq = asks_modseq(j->all);
@@ -2919,22 +3293,62 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
             return;
         j->looping = true;
         size_t stretch = 0;
-        while (j->at < m_view.size())
+        while (j->at < (j->visiting ? j->visit.size() : m_view.size()))
         {
-            const size_t idx = j->at;
-            imap_message* m = m_folder->by_uid(m_view[idx]);
+            const size_t idx = j->visiting ? j->visit[j->at].first : j->at;
+            imap_message* m = idx < m_view.size() ? m_folder->by_uid(m_view[idx]) : nullptr;
             if (!m)
             {
                 ++j->at;
                 continue;
             }
-            // Past a stretch answered at once from what is held, the rest waits for the loop's next turn.
-            if (++stretch > 2000)
+            // Past a stretch answered at once from what is held, the rest waits for the loop's next turn; a message the
+            // index decides costs a sixteenth of one whose text is looked at.
+            if (stretch > 2000 * 16)
             {
                 j->looping = false;
                 m_hooks.later([self] { (*self)(); });
                 return;
             }
+            // A message the search index holds is judged by it where it can say, else on what it kept; never read.
+            if (j->held && !j->bytes && j->visit[j->at].second != unheld)
+            {
+                const search::ordinal o = j->visit[j->at].second;
+                const int said = decide(j->sieve, *m, idx, o);
+                stretch += 1;
+                int score = 100;
+                if (said >= 0 && !(said == 1 && relevancy && j->fuzzy && !relevancy_doc(j->sieve, *m, idx, o, score)))
+                {
+                    m_store.search().note_judged();
+                    if (said == 1)
+                    {
+                        if (relevancy)
+                            j->scores.push_back(score);
+                        j->hits.push_back(uid ? m->uid : static_cast<uint32_t>(idx + 1));
+                        j->top_modseq = std::max(j->top_modseq, m->modseq);
+                    }
+                    ++j->at;
+                    continue;
+                }
+                stretch += 15;
+                kept_doc kept;
+                if (kept.read(j->held->v->doc(o)))
+                {
+                    m_store.search().note_judged();
+                    const message_text text = kept.text();
+                    if (matches(j->all, *m, idx, text))
+                    {
+                        if (relevancy)
+                            j->scores.push_back(relevancy_of(j->all, *m, idx, text));
+                        j->hits.push_back(uid ? m->uid : static_cast<uint32_t>(idx + 1));
+                        j->top_modseq = std::max(j->top_modseq, m->modseq);
+                    }
+                    ++j->at;
+                    continue;
+                }
+            }
+            if (!j->bytes)
+                stretch += 16;
             // A message its trigram filter rules out is passed without being read; one without a filter is given one.
             if (filtering && !j->bytes)
             {
@@ -3006,10 +3420,11 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
                 may = may_meet(j->sieve, *m, idx, f);
                 m_store.keep_text_filter(m_owner, j->id, std::move(f));
             }
-            if (may && matches(j->all, *m, idx, msg, head, root.get()))
+            const message_text text(msg, head, root.get());
+            if (may && matches(j->all, *m, idx, text))
             {
                 if (relevancy)
-                    j->scores.push_back(relevancy_of(j->all, *m, idx, msg, head, root.get()));
+                    j->scores.push_back(relevancy_of(j->all, *m, idx, text));
                 j->hits.push_back(uid ? m->uid : static_cast<uint32_t>(idx + 1));
                 j->top_modseq = std::max(j->top_modseq, m->modseq);
             }
@@ -3065,8 +3480,13 @@ void imap_session::cmd_search(const std::string& tag, const std::vector<token>& 
         else if (!esearch)
         {
             std::string out = "SEARCH";
+            out.reserve(8 + j->hits.size() * 7);
             for (const uint32_t h : j->hits)
-                out += " " + std::to_string(h);
+            {
+                char num[16];
+                num[0] = ' ';
+                out.append(num, static_cast<size_t>(std::to_chars(num + 1, num + sizeof num, h).ptr - num));
+            }
             if (modseq && !j->hits.empty())
                 out += " (MODSEQ " + std::to_string(j->top_modseq) + ")";
             untagged(out);
@@ -3258,7 +3678,7 @@ void imap_session::cmd_order(const std::string& tag, const std::vector<token>& a
                 may = may_meet(j->sieve, *m, idx, f);
                 m_store.keep_text_filter(m_owner, j->id, std::move(f));
             }
-            if (may && matches(j->all, *m, idx, msg, head, root.get()))
+            if (may && matches(j->all, *m, idx, message_text(msg, head, root.get())))
             {
                 imap_order::entry e;
                 e.number = uid ? m->uid : static_cast<uint32_t>(idx + 1);

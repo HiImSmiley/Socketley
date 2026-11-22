@@ -135,6 +135,13 @@ Three refusals are new, and a setup that relied on what they refuse needs a chan
 
 - **JMAP SearchSnippet/get** marks what a filter looks for: each Email's subject and a preview of up to 255 bytes of
   its text around the first match, with `<mark>` around each and the rest escaped as HTML, where it answered null.
+- **A search index per mail user**: IMAP SEARCH and JMAP Email/query judge the
+  messages a user's own index holds without reading them from the storage. A
+  string of letters and digits in BODY, TEXT, SUBJECT, FROM, TO, CC or BCC is
+  answered by the index alone, FUZZY BODY with its RELEVANCY score too; other
+  strings are looked up by trigrams and checked on the text the index kept. One
+  shard writes each user's index and fills in mailboxes made before it; the
+  answers are the ones reading the messages gives.
 - **IMAP SEARCH=FUZZY** (RFC 6203): `FUZZY` before a text key finds its words with typos forgiven and accents and
   case folded, as a search runtime does, and `RETURN (RELEVANCY)` scores what it finds; a search without `FUZZY`
   looks for the string as written, as before.

@@ -7,9 +7,12 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "mail_mime.h"
+#include "../../shared/json/json_doc.h"
+#include "../../shared/search/index.h"
 
 namespace socketley::mail
 {
@@ -45,5 +48,65 @@ void header_texts(std::string_view head, std::string_view name, std::vector<std:
 void body_texts(std::string_view msg, const mime::part* root, std::vector<std::string>& out);
 // Whether a message whose filter is `filter` may hold the needle whose trigrams are `grams`.
 bool may_hold(std::string_view filter, const std::vector<uint64_t>& grams);
+
+// What the search index keeps of a message, all a search reads of it: its header as written; the rest of what is
+// searched as written, a NUL between ranges and first where it does not go on from the header; the decoded values of
+// the header fields that have encoded words, a line each; the text parts decoded, a NUL between them.
+struct kept_fields
+{
+    std::string head, rest, decoded_headers, body;
+};
+kept_fields kept_of(std::string_view msg, const mime::part* root);
+
+// What a search reads of one message: its bytes, or what the index kept of them, which answer every question alike for
+// a needle without a NUL.
+class message_text
+{
+public:
+    message_text() = default;
+    message_text(std::string_view msg, std::string_view head, const mime::part* root)
+        : m_msg(msg), m_head(head), m_root(root)
+    {
+    }
+    // From what the index kept; the strings outlive it.
+    static message_text kept(std::string_view head, std::string_view rest, std::string_view body);
+
+    std::string_view head() const { return m_head; }
+    bool header_has(std::string_view name, std::string_view needle) const;
+    bool body_has(std::string_view needle) const;
+    bool text_has(std::string_view needle) const;
+    void header_texts(std::string_view name, std::vector<std::string>& out) const;
+    void body_texts(std::vector<std::string>& out) const;
+
+private:
+    std::string_view m_msg, m_head;
+    const mime::part* m_root{nullptr};
+    bool m_kept{false};
+    std::string_view m_rest, m_body;
+};
+
+// What the index kept of one message, read from its document.
+struct kept_doc
+{
+    json::jvalue doc;
+    std::string_view head, rest, body;
+    bool read(std::string_view json_text);
+    message_text text() const { return message_text::kept(head, rest, body); }
+};
+// The document a message whose EMAILID spells `hash` is kept as in its user's search index.
+json::jvalue kept_document(uint64_t hash, std::string_view msg);
+// The settings every user's search index has.
+std::shared_ptr<const search::index_settings> kept_settings();
+// The documents of `v` that may hold every word of `query` in `fields`, each within its typos: what FUZZY's
+// fuzzy_score() can find, and maybe more.
+search::bitmap fuzzy_candidates(const search::view& v, std::string_view query, const std::vector<std::string>& fields);
+// FUZZY's answer for `fields` from the index's words alone, by fuzzy_score()'s rule: the documents whose fields hold, for
+// every word of `query`, a word within its typos, in `docs`, and per ordinal the least typos that spends in all (at most
+// 254; 255 for a document not found).  Documents whose words the index does not all hold are put in `unsure` instead.
+// False where the index cannot say of any document.
+bool fuzzy_typos(const search::view& v, std::string_view query, const std::vector<std::string>& fields,
+                 search::bitmap& docs, std::vector<uint8_t>& typos, search::bitmap& unsure);
+// The fields of a kept document FUZZY reads for an IMAP search key.
+const std::vector<std::string>& fuzzy_fields(std::string_view key);
 
 }   // namespace socketley::mail

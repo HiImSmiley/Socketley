@@ -30,6 +30,7 @@ namespace socketley::mail
 {
 
 class mail_run;
+class mail_search;
 
 enum : uint8_t
 {
@@ -113,10 +114,20 @@ public:
     std::vector<std::string> folder_names(const std::string& user);
     // The folders themselves, with what other shards logged read in first, for NOTIFY to see what changed.
     std::vector<std::shared_ptr<imap_folder>> known(const std::string& user);
+    // The same for the search index, which does not count as a use: a user nothing else asks for is let go as before.
+    std::vector<std::shared_ptr<imap_folder>> known_unused(const std::string& user);
     // The user's folders, those the bucket has and those made empty here.
     void folders(const std::string& user, std::function<void(std::vector<std::string>)> done);
     // The user's folders listed and each brought up to the bucket at most once a minute, for a client that never SELECTs.
     void freshen(const std::string& user, std::function<void()> done);
+    // The user's search index, and the directory it is kept in.
+    mail_search& search() { return *m_search; }
+    std::string search_dir(const std::string& user) const { return path_of(user) + ".search"; }
+    // The users whose folders this shard holds.
+    std::vector<std::string> held_users() const;
+    bool holds_user(const std::string& user) const;
+    // A user read only for the search index let go again where nothing here uses it.
+    void let_go(const std::string& user);
     // The trigram filters of the user's messages read in as far as any shard wrote them, before a search asks for them.
     void read_text_filters(const std::string& user);
     // A message's trigram filter by the hash its EMAILID spells, empty where none was made yet.
@@ -175,9 +186,10 @@ public:
     bool reserve(const std::string& user, uint64_t bytes);
     void unreserve(const std::string& user, uint64_t bytes);
 
-    // A message's bytes, from the cache or the bucket; kept in the cache only where `keep`.
+    // A message's bytes, from the cache or the bucket; kept in the cache only where `keep`, and counted among IMAP's
+    // reads only where `counted` (the search index's are not).
     void body(const std::string& key, uint64_t size, std::function<void(std::shared_ptr<const std::string>)> done,
-              bool keep = true);
+              bool keep = true, bool counted = true);
     // Its header block alone, read from its start, what ENVELOPE, SORT and a header SEARCH need; the whole message
     // where the header is longer than the first read.
     void head(const std::string& key, uint64_t size, std::function<void(std::shared_ptr<const std::string>)> done);
@@ -443,6 +455,8 @@ private:
     uint64_t m_hits{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     static constexpr size_t cache_max = 64u << 20;
+    // Made last, as it reads the rest of the store.
+    std::unique_ptr<mail_search> m_search;
 };
 
 }   // namespace socketley::mail

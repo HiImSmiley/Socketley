@@ -16,6 +16,7 @@
 
 #include "mail_account.h"
 #include "imap_store.h"
+#include "mail_search.h"
 #include "../../shared/util/transparent_string.h"
 
 namespace socketley::mail
@@ -172,6 +173,22 @@ private:
     std::string m_rights;
     bool m_readonly{false};
     std::vector<uint32_t> m_view;
+    // The view's messages by their ordinal in the user's search index, and those it does not hold, made again when the
+    // view or the index changed: a search visits the index's candidates and those, not every message.
+    struct view_ordinals
+    {
+        std::weak_ptr<const void> held;
+        uint64_t sum{0}, version{0};
+        // The folder's messages in the index, as the shard's sessions share them.
+        const mail_search::held::folder_map* map{nullptr};
+        std::vector<uint32_t> unindexed;
+        // Per position of the view, its message's ordinal, or UINT32_MAX where the index does not hold it.
+        std::vector<uint32_t> at;
+        // The view's positions of an ordinal's messages, ascending, appended to `out`.
+        void positions(uint32_t o, const std::vector<uint32_t>& view, std::vector<uint32_t>& out) const;
+    };
+    view_ordinals m_ords;
+    const view_ordinals& ordinals_of(const std::shared_ptr<const mail_search::held>& h);
     uint64_t m_seen_version{0};
     // CONDSTORE and QRESYNC enabled (RFC 7162), and the mod-sequence of the last flags the session was told.
     bool m_compressing{false};

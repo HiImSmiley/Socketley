@@ -375,6 +375,51 @@ TEST_CASE("search: what a client looks for is found decoded, and what an attachm
     CHECK(text_has(msg, head, &root, "report.bin"));
 }
 
+TEST_CASE("search: what the index keeps of a message answers every search as the message itself does")
+{
+    const std::vector<std::string> msgs = {
+        search_message(),
+        "From: a@x.test\r\nSubject: seam test\r\n\r\nSeamword starts the body\r\n",
+        "To: a@x.test,\r\n\tbob@example.test\r\nSubject: Project\r\n Phoenix\r\nContent-Type: application/pdf\r\n\r\nJVBERi0=\r\n",
+    };
+    for (const std::string& msg : msgs)
+    {
+        const std::string_view head = header_block(msg);
+        const mime::part root = mime::parse(msg);
+        const message_text read(msg, head, &root);
+        const kept_fields k = kept_of(msg, &root);
+        const message_text kept = message_text::kept(k.head, k.rest, k.body);
+        CHECK(kept.head() == head);
+        // And as the index's document, written and read back: a text written as decoded is kept once.
+        std::string json;
+        socketley::search::write_json(json, kept_document(1, msg));
+        kept_doc doc;
+        REQUIRE(doc.read(json));
+        const message_text stored = doc.text();
+        CHECK(stored.head() == head);
+        std::vector<std::string> a, b;
+        read.body_texts(a);
+        kept.body_texts(b);
+        CHECK(a == b);
+        // Every needle of one to twenty bytes the message holds, and a few it does not.
+        std::vector<std::string> needles = {"zzz", "seam test\r\n\r\nSeam", "test\r\n\r\nSeamword", "Project Phoenix",
+                                            "c2VjcmV0", "jürgen", "Grüße aus Köln"};
+        for (size_t at = 0; at < msg.size(); at += 7)
+            for (size_t n = 1; n <= 20 && at + n <= msg.size(); n += 3)
+                needles.push_back(msg.substr(at, n));
+        for (const std::string& n : needles)
+        {
+            INFO(n);
+            CHECK(read.text_has(n) == kept.text_has(n));
+            CHECK(read.body_has(n) == kept.body_has(n));
+            CHECK(read.text_has(n) == stored.text_has(n));
+            CHECK(read.body_has(n) == stored.body_has(n));
+            for (const char* name : {"", "From", "To", "Subject"})
+                CHECK(read.header_has(name, n) == kept.header_has(name, n));
+        }
+    }
+}
+
 TEST_CASE("search: contains_ci finds just what a plain scan with letters of either case alike finds")
 {
     // Few letters, both cases and a byte past ASCII, so needles repeat themselves and their first letter is everywhere.

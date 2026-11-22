@@ -19231,6 +19231,27 @@ for every shard.
 The filter rules out the messages that cannot hold the string asked for, so a
 search reads only the messages that may.
 .PP
+Each user's messages are also kept in a search index of their own, in
+.IB state /mail/ name .imap/ user .search/ .
+It holds what a search reads of each message: the header, the values of
+Subject, From, To, Cc and Bcc, the text parts as written and decoded, their
+words, every trigram of them and every stretch of letters and digits.
+One shard writes a user's index, the one the user's name hashes to.
+It adds the messages the user's folders gained and drops those they lost, a
+delivery, an APPEND, a COPY or an expunge alike, within a second while the user
+is in use there.
+Mailboxes made before the index are filled in after a start, one user at a time.
+The other shards read the index as that shard writes it.
+SEARCH and JMAP's Email/query judge a message the index holds by what it kept,
+without reading the message from the storage, and give the same answers.
+A string of letters and digits is answered by the stretches of them the index
+holds for each field, the named headers among them, without reading anything it
+kept; any other string is looked up by its trigrams and checked on what was kept.
+FUZZY BODY is answered by the words of the text parts and their typos, its
+RELEVANCY score among them.
+A message the index does not hold yet, or one over 64 MiB, is searched as
+before.
+.PP
 A user's
 .B mail_quota
 field in the idp runtime
@@ -19987,9 +20008,13 @@ its appends to the users' journals
 .RB ( imap_journal_writes ),
 its listings of a folder in the bucket
 .RB ( imap_listings ),
-and the folds of a journal into its snapshot it began and those that another
+the folds of a journal into its snapshot it began and those that another
 shard's fold came before
-.RB ( imap_folds ", " imap_folds_lost ).
+.RB ( imap_folds ", " imap_folds_lost ),
+the messages it added to the users' search indexes
+.RB ( imap_search_indexed ),
+and the messages a search judged by what an index kept
+.RB ( imap_search_judged ).
 .SH TUNNEL FLAGS
 A
 .B tunnel
@@ -28348,6 +28373,14 @@ the first, keeps a user's index in memory after nothing on that shard asked for
 it.
 The index is read again from its files when it is next asked for. Default: ten
 minutes.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_MAIL_SEARCH_INDEX
+A test aid: 0 keeps a mail runtime from making and reading its users' search
+indexes, so every IMAP SEARCH and JMAP Email/query reads the messages it judges
+from the storage, as it did before the index.
+Default: 1, the index on.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

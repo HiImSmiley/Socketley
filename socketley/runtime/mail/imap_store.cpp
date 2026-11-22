@@ -1,5 +1,6 @@
 #include "imap_store.h"
 #include "mail_delivery.h"
+#include "mail_search.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -644,7 +645,33 @@ imap_message* imap_folder::by_uid(uint32_t uid)
     return it != msgs.end() && it->uid == uid ? &*it : nullptr;
 }
 
-imap_store::imap_store(mail_run& run) : m_run(run) {}
+imap_store::imap_store(mail_run& run) : m_run(run), m_search(std::make_unique<mail_search>(*this, run)) {}
+
+bool imap_store::holds_user(const std::string& name) const
+{
+    const auto it = m_users.find(name);
+    return it != m_users.end() && it->second.loaded;
+}
+
+void imap_store::let_go(const std::string& name)
+{
+    const auto it = m_users.find(name);
+    if (it == m_users.end() || !unused(it->second))
+        return;
+    if (it->second.loaded)
+        m_let_go[name] = marks_of(it->second.folders);
+    m_filter_bytes -= it->second.filters_bytes;
+    m_users.erase(it);
+}
+
+std::vector<std::string> imap_store::held_users() const
+{
+    std::vector<std::string> out;
+    for (const auto& [name, u] : m_users)
+        if (u.loaded)
+            out.push_back(name);
+    return out;
+}
 
 imap_store::~imap_store()
 {
@@ -1718,6 +1745,7 @@ void imap_store::tick(int64_t)
                 ::unlink((u.base + ".fold").c_str());
         }
     }
+    m_search->tick(now);
     // Past what every user's filters may take together, the least lately searched user's are read again when asked.
     while (m_filter_bytes > filters_most_bytes)
     {
@@ -1774,6 +1802,16 @@ bool imap_store::unused(const user_state& u) const
     return std::all_of(u.folders.begin(), u.folders.end(), [](const auto& kv) {
         return kv.second.use_count() == 1 && kv.second->waiting.empty() && !kv.second->syncing;
     });
+}
+
+std::vector<std::shared_ptr<imap_folder>> imap_store::known_unused(const std::string& name)
+{
+    const auto it = m_users.find(name);
+    const int64_t was = it != m_users.end() ? it->second.used_ms : 0;
+    auto out = known(name);
+    if (was)
+        m_users[name].used_ms = was;
+    return out;
 }
 
 std::vector<std::shared_ptr<imap_folder>> imap_store::known(const std::string& name)
@@ -2272,11 +2310,11 @@ void imap_store::evict()
 }
 
 void imap_store::body(const std::string& key, uint64_t size, std::function<void(std::shared_ptr<const std::string>)> done,
-                      bool keep)
+                      bool keep, bool counted)
 {
     if (const cached* c = m_cache.find(key); c && c->bytes)
     {
-        ++m_hits;
+        m_hits += counted;
         done(touch(key).bytes);
         return;
     }
@@ -2284,7 +2322,7 @@ void imap_store::body(const std::string& key, uint64_t size, std::function<void(
     waiting.push_back(std::move(done));
     if (waiting.size() > 1)
         return;
-    ++m_gets;
+    m_gets += counted;
     auto data = std::make_shared<std::string>();
     const auto finish = [this, key, keep](std::shared_ptr<const std::string> b) {
         if (b && keep)

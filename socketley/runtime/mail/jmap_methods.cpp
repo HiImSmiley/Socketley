@@ -12,6 +12,7 @@
 #include "imap_utf7.h"
 #include "mail_compose.h"
 #include "mail_mime.h"
+#include "mail_search.h"
 #include "mail_text.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/base64.h"
@@ -480,9 +481,11 @@ struct probe
     kind k{kind::all};
     std::vector<probe> kids;
     std::vector<uint64_t> grams;
+    // Of a grams probe, the documents of the user's search index that may hold its string.
+    search::bitmap docs;
 };
 
-probe probe_of(const jvalue& f, int depth = 0)
+probe probe_of(const jvalue& f, int depth = 0, const search::view* v = nullptr)
 {
     probe p;
     if (const jvalue* conds = json::member(f, "conditions"); conds && conds->k == jvalue::kind::array)
@@ -495,17 +498,48 @@ probe probe_of(const jvalue& f, int depth = 0)
         {
             p.k = op == "OR" ? probe::kind::either : probe::kind::all;
             for (const auto& x : conds->items)
-                p.kids.push_back(probe_of(x, depth + 1));
+                p.kids.push_back(probe_of(x, depth + 1, v));
         }
         return p;
     }
-    needles_of(f, [&](std::string_view v) {
+    needles_of(f, [&](std::string_view n) {
         probe g;
         g.k = probe::kind::grams;
-        g.grams = trigrams_of(v);
+        g.grams = trigrams_of(n);
         p.kids.push_back(std::move(g));
     });
+    if (v)
+    {
+        // A header is read unfolded, so a string with a space or a tab may stand across a fold, which no trigram of
+        // the header as written holds; any other is held as written.
+        size_t k = 0;
+        const auto body = [&](std::string_view n) {
+            return n.data() == json::string_of(f, "text").data() || n.data() == json::string_of(f, "body").data();
+        };
+        needles_of(f, [&](std::string_view n) {
+            probe& g = p.kids[k++];
+            g.docs = !body(n) && n.find_first_of(" \t") != std::string_view::npos ? v->live : v->with_grams(n);
+        });
+    }
     return p;
+}
+
+// Whether the Email of ordinal `o` in the index whose documents `p` was given may meet what `p` was read off.
+bool may_meet_doc(const probe& p, search::ordinal o)
+{
+    const auto may = [&](const probe& k) { return may_meet_doc(k, o); };
+    switch (p.k)
+    {
+    case probe::kind::all:
+        return std::all_of(p.kids.begin(), p.kids.end(), may);
+    case probe::kind::either:
+        return std::any_of(p.kids.begin(), p.kids.end(), may);
+    case probe::kind::grams:
+        return p.docs.contains(o);
+    case probe::kind::maybe:
+        break;
+    }
+    return true;
 }
 
 // Whether an Email whose trigram filter is `filter` may meet what `p` was read off: false only where it cannot.
@@ -528,14 +562,14 @@ bool may_meet(const probe& p, std::string_view filter)
 
 // Whether an Email meets a FilterCondition or a FilterOperator, read off the index and what was read of it: `whole` its
 // bytes and `root` their structure where a condition reads the body.
-bool meets(const jvalue& f, const query_cand& c, std::string_view whole, const mime::part* root, int depth = 0)
+bool meets(const jvalue& f, const query_cand& c, const message_text& t, const mime::part* root, int depth = 0)
 {
     if (const jvalue* conds = json::member(f, "conditions"); conds && conds->k == jvalue::kind::array)
     {
         const std::string_view op = json::string_of(f, "operator");
         size_t yes = 0;
         for (const auto& x : conds->items)
-            yes += depth < 16 && meets(x, c, whole, root, depth + 1);
+            yes += depth < 16 && meets(x, c, t, root, depth + 1);
         return op == "OR" ? yes > 0 : op == "NOT" ? yes == 0 : yes == conds->items.size();
     }
     if (const jvalue* v = json::member(f, "inMailbox"); v && v->k == jvalue::kind::string && v->s != c.mailbox)
@@ -570,9 +604,9 @@ bool meets(const jvalue& f, const query_cand& c, std::string_view whole, const m
         if (v.empty() || (hv->items.size() > 1 && !contains_ci(v, hv->items[1].s)))
             return false;
     }
-    if (const std::string_view b = json::string_of(f, "body"); !b.empty() && !body_has(whole, header_block(whole), root, b))
+    if (const std::string_view b = json::string_of(f, "body"); !b.empty() && !t.body_has(b))
         return false;
-    if (const std::string_view t = json::string_of(f, "text"); !t.empty() && !text_has(whole, header_block(whole), root, t))
+    if (const std::string_view x = json::string_of(f, "text"); !x.empty() && !t.text_has(x))
         return false;
     if (const jvalue* a = json::member(f, "hasAttachment"); a && a->k == jvalue::kind::boolean)
     {
@@ -1409,6 +1443,11 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
         // read had none yet.
         bool filtering{false}, unfiltered{false};
         probe sieve;
+        // The user's search index as the query began, whose Emails are judged on what it kept, and what it says of
+        // the filter; a filter on attachments reads each Email still.
+        std::shared_ptr<const mail_search::held> held;
+        probe indexed;
+        bool attach{false};
     };
     const jvalue* collapse = json::member(args, "collapseThreads");
     const bool collapsing = collapse && collapse->k == jvalue::kind::boolean && collapse->b;
@@ -1448,6 +1487,8 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
         for (const char* k : {"text", "body", "hasAttachment"})
             if (json::member(f, k))
                 j->whole = true;
+        if (json::member(f, "hasAttachment"))
+            j->attach = true;
     };
     if (filter)
         needs(*filter);
@@ -1473,6 +1514,22 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
         j->sieve = probe_of(*filter);
         m_store.read_text_filters(m_user);
     }
+    bool nul = false;
+    std::function<void(const jvalue&, int)> nuls = [&](const jvalue& f, int depth) {
+        needles_of(f, [&](std::string_view n) { nul = nul || n.find('\0') != std::string_view::npos; });
+        if (const jvalue* conds = json::member(f, "conditions"); conds && conds->k == jvalue::kind::array && depth < 16)
+            for (const auto& x : conds->items)
+                nuls(x, depth + 1);
+    };
+    if (filter)
+        nuls(*filter, 0);
+    if ((j->head || j->whole) && !j->attach && !nul)
+        if (auto h = m_store.search().of(m_user); h && !h->by_hash.empty())
+        {
+            if (filter)
+                j->indexed = probe_of(*filter, 0, h->v.get());
+            j->held = std::move(h);
+        }
     auto step = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak = step;
     *step = [this, j, weak, done, alive = m_alive] {
@@ -1489,9 +1546,29 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
             cand& c = j->all[i];
             if (!j->head && !j->whole)
             {
-                c.hit = !filter || meets(*filter, c, {}, nullptr);
+                c.hit = !filter || meets(*filter, c, message_text{}, nullptr);
                 continue;
             }
+            // An Email the search index holds is judged on what it kept, and not read.
+            if (j->held)
+                if (const auto at = j->held->by_hash.find(imap_store::email_hash(c.m.key)); at != j->held->by_hash.end())
+                {
+                    kept_doc kept;
+                    if (filter && !may_meet_doc(j->indexed, at->second))
+                    {
+                        m_store.search().note_judged();
+                        continue;
+                    }
+                    if (kept.read(j->held->v->doc(at->second)))
+                    {
+                        m_store.search().note_judged();
+                        c.head = std::string(kept.head);
+                        c.hit = !filter || meets(*filter, c, kept.text(), nullptr);
+                        if (!c.hit || j->sort_by == "receivedAt" || j->sort_by == "size")
+                            std::string().swap(c.head);
+                        continue;
+                    }
+                }
             // An Email its trigram filter rules out is passed without being read; one without a filter is given one.
             if (j->filtering)
             {
@@ -1517,7 +1594,7 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
                     may = may_meet(j->sieve, tf);
                     m_store.keep_text_filter(m_user, imap_store::email_hash(c.m.key), std::move(tf));
                 }
-                c.hit = may && (!filter || meets(*filter, c, whole, root.get()));
+                c.hit = may && (!filter || meets(*filter, c, message_text(whole, header_block(whole), root.get()), root.get()));
                 // The header is kept only where the sort reads it.
                 if (!c.hit || j->sort_by == "receivedAt" || j->sort_by == "size")
                     std::string().swap(c.head);

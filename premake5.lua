@@ -2164,8 +2164,9 @@ project "fuzz_mail_sessions"
         "socketley/runtime/mail/mail_text.cpp",
         "socketley/runtime/mail/smtp_session.cpp",
         "socketley/runtime/mail/mail_setup.cpp",
-        "socketley/shared/search/text.cpp",
+        "socketley/shared/search/**.cpp",
         "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
         "socketley/shared/util/base64.cpp"
     }
     links(tls_libs())
