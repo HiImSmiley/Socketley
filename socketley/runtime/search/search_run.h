@@ -253,6 +253,8 @@ private:
         ordinal o{0};
         double score{0};
         std::vector<es_sort_value> keys;
+        // collapse: the hit's value of the collapsed field.
+        std::optional<std::string> group;
     };
     struct es_result
     {
@@ -265,6 +267,8 @@ private:
         std::string aggregations;
         bool has_aggs{false};
         bool keep_all{false};   // every hit kept in order, for a scroll
+        std::string collapse_field;
+        std::string suggest;    // the inside of the answer's `suggest`, where one was asked
     };
     struct es_scroll_state
     {

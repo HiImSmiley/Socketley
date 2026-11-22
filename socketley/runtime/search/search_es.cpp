@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <set>
 #include <tuple>
 
 #include "../../shared/json/json_escape.h"
@@ -1080,7 +1081,45 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
                                                : 10;
     out.from = from;
     out.size = size;
-    if (out.keep_all)
+    // collapse: the hits in order, the first of each value of the field kept (one group for those without it).
+    if (const jvalue* col = es_at(body, "collapse"); col && es_at(*col, "field"))
+    {
+        out.collapse_field = text_of(*es_at(*col, "field"));
+        std::map<const view*, std::unordered_map<ordinal, std::string>> values;
+        for (es_hit& h : out.hits)
+        {
+            auto [it, fresh] = values.try_emplace(h.v.get());
+            if (fresh)
+            {
+                es_context c;
+                c.v = h.v.get();
+                const view::field_values fv = h.v->values_of(es_field(c, out.collapse_field), false);
+                for (size_t i = 0; i < fv.strings.size(); ++i)
+                    fv.string_docs[i].each([&](uint32_t o) {
+                        it->second.emplace(o, fv.originals[i]);
+                        return true;
+                    });
+                for (size_t i = 0; i < fv.numbers.size(); ++i)
+                    fv.number_docs[i].each([&](uint32_t o) {
+                        it->second.emplace(o, number_value(fv.numbers[i]));
+                        return true;
+                    });
+            }
+            if (const auto v = it->second.find(h.o); v != it->second.end())
+                h.group = v->second;
+        }
+        std::stable_sort(out.hits.begin(), out.hits.end(), before);
+        std::set<std::string> seen;
+        bool none_seen = false;
+        std::erase_if(out.hits, [&](const es_hit& h) {
+            if (!h.group)
+                return std::exchange(none_seen, true);
+            return !seen.insert(*h.group).second;
+        });
+        if (!out.keep_all && out.hits.size() > from + size)
+            out.hits.resize(from + size);
+    }
+    else if (out.keep_all)
         std::stable_sort(out.hits.begin(), out.hits.end(), before);
     else
     {
@@ -1090,6 +1129,82 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
     }
     for (const es_hit& h : out.hits)
         out.max_score = std::max(out.max_score, h.score);
+    // suggest (term): for each word of the text, the words of the field within two edits that live documents hold,
+    // nearest first, then the most frequent: only what a search could find is offered.
+    if (const jvalue* sg = es_at(body, "suggest"); sg && sg->k == jvalue::kind::object && !targets.empty())
+    {
+        const jvalue* global_text = es_at(*sg, "text");
+        for (const auto& [name, spec] : sg->members)
+        {
+            if (name == "text")
+                continue;
+            const jvalue* term = es_at(spec, "term");
+            const jvalue* t = es_at(spec, "text") ? es_at(spec, "text") : global_text;
+            if (!term || !t)
+                continue;
+            const std::string field = es_at(*term, "field") ? text_of(*es_at(*term, "field")) : std::string();
+            const size_t want = es_at(*term, "size") ? static_cast<size_t>(std::atol(text_of(*es_at(*term, "size")).c_str())) : 5;
+            const std::string mode = es_at(*term, "suggest_mode") ? text_of(*es_at(*term, "suggest_mode")) : "missing";
+            const std::string text = text_of(*t);
+            std::vector<piece> pieces;
+            targets.front()->current()->cutter->cut_into(text, pieces);
+            std::string entries;
+            for (const piece& pc : pieces)
+            {
+                if (pc.kind != piece_kind::word)
+                    continue;
+                // How many live documents hold a word in the field, over every index searched.
+                const auto freq = [&](const std::string& w) {
+                    uint64_t n = 0;
+                    for (api_index* ix : targets)
+                        for (const auto& v : ix->views())
+                        {
+                            const int fid = field.empty() ? -1 : v->fields->find(field);
+                            for (size_t si = 0; si < v->segs.size(); ++si)
+                            {
+                                const segment& sgm = *v->segs[si];
+                                const size_t wi = sgm.first_word_at_or_after(w);
+                                if (wi >= sgm.words.size() || sgm.words[wi] != w)
+                                    continue;
+                                for (uint32_t e = sgm.word_post[wi]; e < sgm.word_post[wi + 1]; ++e)
+                                {
+                                    const ordinal o = sgm.post_doc[e];
+                                    if (!v->live.contains(o) || v->deleted[si]->contains(o))
+                                        continue;
+                                    bool in_field = fid < 0;
+                                    for (uint32_t p = sgm.post_pos[e]; !in_field && p < sgm.post_pos[e + 1]; ++p)
+                                        in_field = pos_fid(sgm.positions[p]) == static_cast<uint16_t>(fid);
+                                    n += in_field;
+                                }
+                            }
+                        }
+                    return n;
+                };
+                std::map<std::string, std::pair<double, uint64_t>> opts;
+                if (mode == "always" || freq(pc.lemma) == 0)
+                    for (const auto& v : targets.front()->views())
+                        for (const auto& [w, weight] : fuzzy_words(*v, pc.lemma, 2, 1, 20))
+                            if (w != pc.lemma && !opts.count(w))
+                                if (const uint64_t f = freq(w))
+                                    opts.emplace(w, std::make_pair(weight, f));
+                std::vector<std::pair<std::string, std::pair<double, uint64_t>>> sorted(opts.begin(), opts.end());
+                std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+                    return a.second.first != b.second.first ? a.second.first > b.second.first
+                                                            : a.second.second > b.second.second;
+                });
+                if (sorted.size() > want)
+                    sorted.resize(want);
+                std::string options;
+                for (const auto& [w, sf] : sorted)
+                    options += (options.empty() ? "" : ",") + std::string("{\"text\":") + q(w) + ",\"score\":" +
+                               java_double(sf.first) + ",\"freq\":" + std::to_string(sf.second) + "}";
+                entries += (entries.empty() ? "" : ",") + std::string("{\"text\":") + q(text.substr(pc.start, pc.len)) +
+                           ",\"offset\":" + std::to_string(pc.start) + ",\"length\":" + std::to_string(pc.len) +
+                           ",\"options\":[" + options + "]}";
+            }
+            out.suggest += (out.suggest.empty() ? "" : ",") + q(name) + ":[" + entries + "]";
+        }
+    }
     out.sorted_by_score = sorts.size() == 1 && sorts[0].field == "_score";
     out.sorts = sorts;
     if (aggs)
@@ -1139,6 +1254,8 @@ std::string search_run::es_hit_json(const es_hit& h, const source_filter_spec& s
                       (res.sorted_by_score ? java_double(h.score) : std::string("null"));
     if (!f.none)
         out += ",\"_source\":" + src;
+    if (h.group && !res.collapse_field.empty())
+        out += ",\"fields\":{" + q(res.collapse_field) + ":[" + q(*h.group) + "]}";
     if (!res.sorted_by_score)
     {
         out += ",\"sort\":[";
@@ -1317,6 +1434,8 @@ std::string search_run::es_result_json(const es_result& res, const jvalue& body,
                       ",\"hits\":[" + hits + "]}";
     if (res.has_aggs)
         out += ",\"aggregations\":{" + res.aggregations + "}";
+    if (!res.suggest.empty())
+        out += ",\"suggest\":{" + res.suggest + "}";
     return out + "}";
 }
 
