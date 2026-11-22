@@ -2304,6 +2304,22 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
     std::string kept(reinterpret_cast<const char*>(query), q.question_end);
     // A rewritten name is resolved as its target, for the answer made of both; the script's route before the policy's.
     set_client(peer, device);
+#ifndef SOCKETLEY_NO_LUA
+    // on_query waits: the question goes on when it returns.
+    if (m_script_wait && m_script_wait->id == q.id && m_script_wait->qname == q.name())
+    {
+        std::shared_ptr<script_wait> w = std::move(m_script_wait->w);
+        m_script_wait.reset();
+        w->then = [this, whole = std::string(reinterpret_cast<const char*>(query), len), peer, via,
+                   later = std::move(later), device = std::string(device)](const std::shared_ptr<script_wait>& self) {
+            if (!m_stopped)
+                script_resumed(*self, whole, peer, via, later, device);
+        };
+        if (w->done)
+            w->then(w);
+        return;
+    }
+#endif
     std::optional<script_route> route;
     if (m_route && m_route->id == q.id && m_route->qname == q.name())
         route = std::move(m_route);

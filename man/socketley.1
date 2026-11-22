@@ -16876,6 +16876,14 @@ takes) asks that server for it alone: what it says is the script's client's
 and goes into no cache, and its referrals into no delegation, anyone else is
 answered from. A callback that raises, or a rewrite or forward that does not
 read, is said in the log and the question answered as without it.
+.B on_query
+may wait: it runs on a coroutine, so a call that waits there
+.RB ( socketley.dns.resolve ,
+.BR socketley.http ,
+.BR socketley.db ,
+\&...) lets the runtime go on answering, and the question is answered by what
+it returns once it does, or as without it after the script's callback
+deadline.
 .PP
 Every runtime's script asks names with
 .BR "socketley.dns.resolve(name, type [, fn])" ,
@@ -16918,7 +16926,16 @@ and
 (a list of
 .B name
 and
-.BR count ),
+.BR count )
+and
+.B stats(runtime)
+(its figures, every shard's added up:
+.BR resolver_queries ,
+.BR cache_hits ,
+.BR blocked ,
+and the rest
+.B socketley stats
+shows),
 each with a callback last or waiting where a callback may, as
 .B socketley.db
 does.

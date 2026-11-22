@@ -402,6 +402,26 @@ private:
         std::optional<server> forward;
     };
     std::optional<script_route> m_route;
+    // An on_query that stopped on an await (socketley.dns.resolve, socketley.http, ...): the question waits beside it,
+    // and is answered by what it returns, or resolved as without it, once it does. What it returned is kept
+    // type-erased (a sol::table) so this header needs no Lua.
+    struct script_wait
+    {
+        bool done{false};
+        bool has{false};
+        std::shared_ptr<void> result;
+        std::function<void(const std::shared_ptr<script_wait>&)> then;
+    };
+    // Set by lua_on_query for the resolve() that follows the miss it answered, matched as m_route is.
+    struct script_pending
+    {
+        uint16_t id{0};
+        std::string qname;
+        std::shared_ptr<script_wait> w;
+    };
+    std::optional<script_pending> m_script_wait;
+    void script_resumed(script_wait& w, const std::string& whole, const sockaddr_storage& peer, transport via,
+                        later_fn later, const std::string& device);
     // The group of the client whose answer is being made, for its block answer and its log line, and its device.
     size_t m_group{0};
     const policy_device* m_device{nullptr};

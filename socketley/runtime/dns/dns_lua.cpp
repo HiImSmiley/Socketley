@@ -8,6 +8,7 @@
 
 #ifndef SOCKETLEY_NO_LUA
 #include "../../shared/lua/lua_context.h"
+#include "../../shared/lua/lua_suspend.h"
 #include "../../shared/util/logging.h"
 
 #include <arpa/inet.h>
@@ -187,12 +188,63 @@ bool resolve_role::lua_on_query(const query_view& q, const sockaddr_storage& pee
     if (!f.valid())
         return false;
     ++m_c.lua_calls;
-    const sol::protected_function_result r = f(question_table(L, q, peer, m_via));
-    if (lua_diag::raised(r, m_owner.get_name(), "on_query", "; the question is answered as without it"))
+    // On a coroutine, so an on_query that waits on socketley.dns.resolve or socketley.http lets the runtime go on
+    // answering; what it returns comes to `w`, now or when it resumes. A raise or a timeout is the suspender's to say.
+    auto w = std::make_shared<script_wait>();
+    auto& sus = lua->suspender();
+    sus.set_next_result([w](lua_State* th, int count, const char* error) {
+        w->done = true;
+        if (!error && th && count >= 1 && lua_type(th, 1) == LUA_TTABLE)
+        {
+            w->result = std::make_shared<sol::table>(th, 1);
+            w->has = true;
+        }
+        if (w->then)
+            w->then(w);
+    });
+    lua_suspender::id_t id = 0;
+    const auto ran = sus.start(f, "on_query", lua->callback_timeout_ms(), id, question_table(L, q, peer, m_via));
+    if (ran == lua_suspender::outcome::suspended)
+    {
+        m_script_wait = script_pending{q.id, std::string(q.name()), w};
+        m_how = "script";
+        o = outcome::miss;
+        n = 0;
+        return true;
+    }
+    if (!w->has)
         return false;
-    if (r.get_type() != sol::type::table)
-        return false;
-    return lua_hooks::verdict(*this, r.get<sol::table>(), q, query, out, cap, tcp, n, o, "on_query");
+    return lua_hooks::verdict(*this, *std::static_pointer_cast<sol::table>(w->result), q, query, out, cap, tcp, n, o,
+                              "on_query");
+}
+
+void resolve_role::script_resumed(script_wait& w, const std::string& whole, const sockaddr_storage& peer,
+                                  transport via, later_fn later, const std::string& device)
+{
+    query_view q;
+    const auto* msg = reinterpret_cast<const uint8_t*>(whole.data());
+    if (read_query(msg, whole.size(), q) != query_verdict::ok)
+        return later(nullptr, 0);
+    set_client(peer, device);
+    m_via = via;
+    const bool tcp = is_stream(via);
+    std::vector<uint8_t> buf(tcp ? max_message : 4096);
+    size_t n = 0;
+    outcome o = outcome::miss;
+    if (w.has && lua_hooks::verdict(*this, *std::static_pointer_cast<sol::table>(w.result), q, msg, buf.data(),
+                                    buf.size(), tcp, n, o, "on_query"))
+    {
+        if (o == outcome::answered)
+        {
+            if (m_log && n >= 4)
+                log_line(q, peer, via, buf[3] & 0x0F, m_how, 0);
+            return later(buf.data(), n);
+        }
+        if (o == outcome::dropped)
+            return later(nullptr, 0);
+    }
+    // No verdict, or one that sends the question on (m_route): resolved as any other.
+    resolve(msg, whole.size(), peer, via, std::move(later), device);
 }
 
 void resolve_role::lua_on_answer(const query_view& q, const sockaddr_storage& peer, const uint8_t* query, uint8_t* out,

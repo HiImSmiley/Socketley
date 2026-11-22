@@ -411,6 +411,8 @@ std::string usage(std::string_view verb)
         return "usage: anchors";
     if (verb == "cache")
         return "usage: cache <name>";
+    if (verb == "stats")
+        return "usage: stats";
     if (verb == "nta")
         return "usage: nta add <zone> [--for <duration>] | nta del <zone> | nta list";
     return {};
@@ -491,7 +493,7 @@ void resolve_role::finish_jobs()
 bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
 {
     const std::string& verb = call.words[0];
-    const bool mine = verb == "flush" || verb == "top" ||
+    const bool mine = verb == "flush" || verb == "top" || verb == "stats" ||
                       std::find(std::begin(shard0_verbs), std::end(shard0_verbs), verb) != std::end(shard0_verbs);
     if (!mine)
         return false;
@@ -516,7 +518,7 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
     }
     // What lives in the resolver's files is shard 0's alone to say.
     const bool first = m_owner.get_shard_index() == 0;
-    if (call.pass == wp::verb_pass::part && !first && verb != "flush" && !top_of_all)
+    if (call.pass == wp::verb_pass::part && !first && verb != "flush" && verb != "stats" && !top_of_all)
     {
         done({});
         return true;
@@ -527,6 +529,12 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
     if (verb == "lookup")
     {
         lookup(call.words, std::move(done));
+        return true;
+    }
+    // Each shard's figures, joined in shard order, for socketley.dns.stats to add up.
+    if (verb == "stats")
+    {
+        done(stats_lines());
         return true;
     }
     if (verb == "flush")

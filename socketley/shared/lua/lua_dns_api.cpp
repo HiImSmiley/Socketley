@@ -1,6 +1,9 @@
 #ifndef SOCKETLEY_NO_LUA
 #include "lua_dns_api.h"
 
+#include <charconv>
+#include <map>
+
 #include <arpa/inet.h>
 #include <chrono>
 #include <iostream>
@@ -232,7 +235,7 @@ int lua_dns_client::resolve(lua_State* L)
 namespace
 {
 
-enum verb_tag : int { v_block, v_allow, v_record, v_flush, v_device, v_top };
+enum verb_tag : int { v_block, v_allow, v_record, v_flush, v_device, v_top, v_stats };
 
 constexpr const char* verb_usage[] = {
     "usage: socketley.dns.block(runtime, name [, {for=, group=, remove=}] [, callback])",
@@ -240,7 +243,8 @@ constexpr const char* verb_usage[] = {
     "usage: socketley.dns.record(runtime, name, type, value [, {ttl=, clients=}] [, callback])",
     "usage: socketley.dns.flush(runtime [, name] [, callback])",
     "usage: socketley.dns.device(runtime, name [, {group=}] [, callback])",
-    "usage: socketley.dns.top(runtime [, {blocked=, clients=, count=}] [, callback])"};
+    "usage: socketley.dns.top(runtime [, {blocked=, clients=, count=}] [, callback])",
+    "usage: socketley.dns.stats(runtime [, callback])"};
 
 // The string or number of option `name` of the table at `t`, false for one of another type.
 bool opt_text(lua_State* L, int t, const char* name, std::string& out)
@@ -280,7 +284,8 @@ lua_dns_verbs::lua_dns_verbs(lua_context& ctx, runtime_instance& owner)
 void lua_dns_verbs::install(sol::state& lua, sol::table& sk)
 {
     static constexpr function fns[] = {{"block", v_block},   {"allow", v_allow},   {"record", v_record},
-                                       {"flush", v_flush},   {"device", v_device}, {"top", v_top}};
+                                       {"flush", v_flush},   {"device", v_device}, {"top", v_top},
+                                       {"stats", v_stats}};
     install_table(lua, sk, "dns", fns);
 }
 
@@ -345,6 +350,11 @@ lua_dns_verbs::mode lua_dns_verbs::begin(lua_State* L, int tag)
                 words.insert(words.end(), {"--clients", clients});
             break;
         }
+        case v_stats:
+            words = {"stats"};
+            if (logical > 1)
+                return refuse(usage);
+            break;
         case v_flush:
             words = {"flush"};
             if (logical > 2 || (logical == 2 && !word(2)))
@@ -412,6 +422,32 @@ int lua_dns_verbs::push_values(lua_State* L, int tag, request_status st, std::st
                 each(l.substr(0, tab), l.substr(tab + 1));
         }
     };
+    // The runtime's figures, each shard's added up: { resolver_queries=, cache_hits=, blocked=, ... }.
+    if (tag == v_stats)
+    {
+        std::map<std::string, double> sums;
+        for (std::string_view rest = reply; !rest.empty();)
+        {
+            const size_t nl = rest.find('\n');
+            const std::string_view l = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+            const size_t colon = l.find(':');
+            if (colon == std::string_view::npos || l.substr(colon + 1).find(' ') != std::string_view::npos)
+                continue;   // a histogram or a top line, not one figure
+            double v = 0;
+            const std::string_view num = l.substr(colon + 1);
+            const auto r = std::from_chars(num.data(), num.data() + num.size(), v);
+            if (r.ec == std::errc{} && r.ptr == num.data() + num.size())
+                sums[std::string(l.substr(0, colon))] += v;
+        }
+        lua_createtable(L, 0, static_cast<int>(sums.size()));
+        for (const auto& [k, v] : sums)
+        {
+            lua_pushnumber(L, v);
+            lua_setfield(L, -2, k.c_str());
+        }
+        return 1;
+    }
     if (tag == v_device)
     {
         lua_createtable(L, 0, 3);
