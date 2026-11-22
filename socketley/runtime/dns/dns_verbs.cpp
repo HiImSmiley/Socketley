@@ -9,6 +9,7 @@
 #include "dns_instance.h"
 
 #include "../../shared/dns/text.h"
+#include "../../shared/dns/validator.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/ipc/worker_protocol.h"
 #include "../../shared/net/ip_block.h"
@@ -408,13 +409,15 @@ std::string usage(std::string_view verb)
         return "usage: profile <device> [--dot]";
     if (verb == "anchors")
         return "usage: anchors";
+    if (verb == "cache")
+        return "usage: cache <name>";
     if (verb == "nta")
         return "usage: nta add <zone> [--for <duration>] | nta del <zone> | nta list";
     return {};
 }
 
 constexpr std::string_view shard0_verbs[] = {"lookup", "lists", "log", "block", "allow", "pause",
-                                             "group", "client", "record", "device", "profile", "anchors", "nta"};
+                                             "group", "client", "record", "device", "profile", "anchors", "nta", "cache"};
 
 // 128 random bits in the 32 letters and digits of base32 (lower case), 26 of them: a label of a DoT name, a segment of
 // a DoH path, a token of a link. Empty when the system has no randomness to give.
@@ -793,6 +796,37 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
                     changed);
             },
             std::move(done));
+        return true;
+    }
+    if (verb == "cache")
+    {
+        if (a.plain.size() != 1 || !a.flags.empty())
+            return refuse("cache and one name"), true;
+        std::string w;
+        if (!host_to_wire(policy_name(a.plain[0]), w))
+            return refuse("'" + a.plain[0] + "' is not a name"), true;
+        // Each type a client asks for, with and without DO: what the shared cache holds, its time left and verdict.
+        std::string out;
+        std::vector<uint8_t> buf(max_message);
+        static constexpr uint16_t types[] = {type::A,     type::AAAA,   type::CNAME, type::MX,     type::TXT,
+                                             type::NS,    type::SOA,    type::SRV,   type::PTR,    type::HTTPS,
+                                             type::SVCB,  type::CAA,    type::DS,    type::DNSKEY, type::DNAME};
+        for (const uint16_t t : types)
+            for (const uint8_t flags : {uint8_t(0), cache::key_do})
+            {
+                cache::hit_info info;
+                std::memset(buf.data(), 0, 12);
+                const size_t n = m_cache.lookup(cache::key{w, t, rclass::IN, flags}, buf.data(), 12, buf.size(),
+                                                cache::now(), info, true);
+                if (n == 0 && !info.too_large)
+                    continue;
+                out += to_text(w) + "\t" + type_text(t) + (flags ? " +do" : "") + "\t" + rcode_text(info.rcode) +
+                       "\t" + std::to_string(info.an) + " answer(s)\t" +
+                       (info.how == cache::found::stale ? std::string("stale") : std::to_string(info.ttl_left) + " s left") +
+                       "\t" + std::string(security_name(static_cast<security>(info.status))) + (info.ad ? " ad" : "") +
+                       "\n";
+            }
+        done(out.empty() ? "nothing for " + to_text(w) + " in the cache\n" : out);
         return true;
     }
     if (verb == "anchors")

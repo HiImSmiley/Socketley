@@ -628,7 +628,7 @@ cli_commands() {
     echo -e "${BOLD}<dns> log [--follow] [--client a] [--blocked] [--name glob] [--since d] [--limit n]${NC}"
     echo -e "${BOLD}<dns> block|allow [<name> [--for d] [--group g]] | --remove <name> | pause [--for d] | pause off${NC}"
     echo -e "${BOLD}<dns> group add|set|del|list | client set|del|list | record add|del|list | device add|del|show|list | profile <device> [--dot]${NC}"
-    echo -e "${BOLD}<dns> anchors | nta add <zone> [--for d] | nta del <zone> | nta list${NC}"
+    echo -e "${BOLD}<dns> anchors | nta add <zone> [--for d] | nta del <zone> | nta list | cache <name>${NC}"
     echo "  A resolver's verbs: what a client is answered and why, its cache emptied,"
     echo "  the names asked most, its lists, its query log, and its policy edited a"
     echo "  line at a time and in force at once. device add gives a phone an id for"
