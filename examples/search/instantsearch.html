@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- A shop front over shop.sh's index with InstantSearch and instant-meilisearch, unchanged: point the host at the
+     search runtime and give it the Default Search API Key shop.sh prints. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shop search</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css">
+</head>
+<body>
+  <div id="box"></div>
+  <div style="display:flex;gap:24px">
+    <aside><h3>Brand</h3><div id="brand"></div><h3>Colour</h3><div id="color"></div></aside>
+    <main><div id="hits"></div></main>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/@meilisearch/instant-meilisearch@0.24.0/dist/instant-meilisearch.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/instantsearch.js@4.75.0/dist/instantsearch.production.min.js"></script>
+  <script>
+    const { searchClient } = instantMeiliSearch('http://localhost:7700', 'PUT-THE-SEARCH-KEY-HERE');
+    const search = instantsearch({ indexName: 'products', searchClient });
+    search.addWidgets([
+      instantsearch.widgets.searchBox({ container: '#box' }),
+      // Each refinement list counts its values as if its own choice were not made, so the others stay choosable.
+      instantsearch.widgets.refinementList({ container: '#brand', attribute: 'brand' }),
+      instantsearch.widgets.refinementList({ container: '#color', attribute: 'color' }),
+      instantsearch.widgets.hits({
+        container: '#hits',
+        templates: { item: (h, { html, components }) => html`<b>${components.Highlight({ hit: h, attribute: 'title' })}</b> ${h.price} €` },
+      }),
+    ]);
+    search.start();
+  </script>
+</body>
+</html>

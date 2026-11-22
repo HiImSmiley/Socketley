@@ -18,7 +18,9 @@ examples/
 ├── mcp/            # An MCP server an AI client asks, its tools in a script
 ├── web/            # A static site, and a deploy that swaps releases with no restart
 ├── stream/         # A Kafka-compatible event log: shop events, MQTT history, kcat, Python and Lua
-├── search/         # Product search over the Meilisearch API: typos, facets, sorting, a browser's key
+├── search/         # Product search over the Meilisearch API: typos, facets, sorting, a browser's key;
+│                   # an InstantSearch front, Laravel Scout's settings, indexes declared with --schema,
+│                   # callbacks, an idp's accounts searching their own notes, four shards
 ├── mesh/           # A private WireGuard network: a coordination, a server that joins it, an ESP32 as a member
 ├── lua-config/     # Lua configuration and scripting
 ├── cluster/        # Several daemons discovering each other
