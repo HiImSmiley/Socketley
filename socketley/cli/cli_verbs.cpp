@@ -38,6 +38,7 @@ constexpr verb verbs[] = {
     {"search", "search", "search", shape::name_rest, {}, "search <index> [query] [--filter <f>] [--limit <n>] [--json]"},
     {"search", "drop", "search-drop", shape::name_rest, {}, "drop <index>"},
     {"search", "repair", "search-repair", shape::name_rest, {}, "repair <index>"},
+    {"search", "repartition", "search-repartition", shape::name_rest, {}, "repartition <index> <partitions>"},
     {"mqtt", "pub", "mqtt-pub", shape::name_rest, {}, "pub [--qos 0|1|2] [--retain] <topic> [payload]"},
     {"mqtt", "sub", "mqtt-sub", shape::name_rest, {}, "sub <filter> [--count <n>]"},
     {"mqtt", "sessions", "mqtt-sessions", shape::name_rest, {}, "sessions"},

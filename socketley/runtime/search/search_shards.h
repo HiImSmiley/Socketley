@@ -66,6 +66,8 @@ struct part_refresh
 {
     std::string uid;
     bool gone{false};
+    // Its partitions are other files now (a repartition), so each shard opens them anew.
+    bool reopen{false};
     uint32_t partitions{1};
     int64_t created_ns{0}, updated_ns{0};
     std::string settings;

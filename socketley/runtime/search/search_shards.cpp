@@ -149,6 +149,7 @@ std::string encode_refresh(const part_refresh& x)
     auto w = opened(shard_kind::refresh);
     w.bytes(x.uid);
     w.flag(x.gone);
+    w.flag(x.reopen);
     w.u32(x.partitions);
     w.u64(static_cast<uint64_t>(x.created_ns));
     w.u64(static_cast<uint64_t>(x.updated_ns));
@@ -162,7 +163,7 @@ bool decode_refresh(std::string_view in, part_refresh& out)
     socketley::bytes::reader r(in);
     uint64_t c = 0, u = 0;
     if (!open_as(r, shard_kind::refresh) || !r.bytes(out.uid, name_cap) || !r.flag(out.gone) ||
-        !r.u32(out.partitions) || !r.u64(c) || !r.u64(u) || !r.bytes(out.settings, field_cap) ||
+        !r.flag(out.reopen) || !r.u32(out.partitions) || !r.u64(c) || !r.u64(u) || !r.bytes(out.settings, field_cap) ||
         !r.bytes(out.features, field_cap) || r.left() != 0)
         return false;
     out.created_ns = static_cast<int64_t>(c);

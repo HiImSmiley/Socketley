@@ -415,6 +415,11 @@ void search_run::run_batch(std::vector<task*> batch)
         return;
     }
 
+    if (head.type == "indexRepartition")
+    {
+        repartition(std::move(batch), fail_all, done_all);
+        return;
+    }
     if (head.type == "indexSwap" && m_nshards > 1)
     {
         fail_all(batch, api_fail("internal", "Swapping indexes kept in partitions over shards is not done yet; run the "

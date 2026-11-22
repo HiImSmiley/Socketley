@@ -1110,6 +1110,31 @@ search_run::response search_run::route(request& r)
             return fail(*e);
         return r_search(r, w, uid);
     }
+    // socketley's own: the index made again in another number of partitions, as a task.
+    if (what == "x-socketley-repartition" && p.size() == 3)
+    {
+        if (m != "POST")
+            return method_not("POST");
+        if (auto e = auth("indexes.update"))
+            return fail(*e);
+        if (auto e = may_index(w, uid, false))
+            return fail(*e);
+        if (!find_index(uid))
+            return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
+        bool good = false;
+        const jvalue body = parse_json(r.body.empty() ? std::string_view("{}") : std::string_view(r.body), good);
+        const jvalue* n = good ? value_at(body, "partitions") : nullptr;
+        uint32_t parts = 0;
+        if (!n || n->k != jvalue::kind::number ||
+            std::from_chars(n->s.data(), n->s.data() + n->s.size(), parts).ec != std::errc{} || parts < 1 || parts > 64)
+            return fail(api_fail("bad_request", "`partitions` takes a count from 1 to 64."));
+        task t;
+        t.type = "indexRepartition";
+        t.index_uid = uid;
+        t.body = std::to_string(parts);
+        t.details = "{\"partitions\":" + std::to_string(parts) + "}";
+        return enqueue(std::move(t));
+    }
     if (what == "facet-search" && p.size() == 3)
     {
         if (m != "POST")

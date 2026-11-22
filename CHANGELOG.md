@@ -263,6 +263,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   shard answers searches over the whole index; shard 0 runs the tasks.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
+- **`socketley search-repartition <search> <index> <n>`** (or `<search> repartition`): an index made again in n
+  partitions beside the one searches read, then put in its place and opened anew by every shard.
 - **`socketley search-reindex <mail|storage> [user]`** (or `<runtime> reindex`): a mail runtime's search indexes
   or a storage's name indexes made again from what each shard holds, in the background; searches meanwhile are
   answered as with `--search off`.

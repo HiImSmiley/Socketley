@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -247,6 +248,16 @@ private:
                          bool force_pk, std::shared_ptr<const index_settings> settings,
                          std::optional<std::string> settings_text, std::string filter_text, batch_fail fail_all,
                          batch_done done_all);
+    // Each partition of `uid` (P of them) given its share of `ops`, here or on the shard that writes it; `done` once
+    // all answered, with the first fault.
+    void distribute(const std::string& uid, uint32_t P, std::vector<write_op> ops, std::optional<std::string> pk,
+                    bool force_pk, std::shared_ptr<const index_settings> settings,
+                    std::optional<std::string> settings_text, std::string filter_text, applied_fn done);
+    // An index made again in another number of partitions (`socketley search-repartition`): built beside it from
+    // its documents, put in its place, and opened anew by every shard.
+    void repartition(std::vector<task*> batch, batch_fail fail_all, batch_done done_all);
+    // The indexes a refresh tells every shard to open anew.
+    std::set<std::string, std::less<>> m_reopen;
     part_refresh refresh_of(const std::string& uid) const;
     void take_refresh(const part_refresh& r);
     // Every shard, this one first, reads the index again and takes what it now is; `then` once all have.

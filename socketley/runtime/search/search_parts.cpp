@@ -227,6 +227,53 @@ void search_run::run_partitioned(std::vector<task*> batch, std::vector<write_op>
                     return;
                 }
             }
+    auto b = std::make_shared<std::vector<task*>>(batch);
+    distribute(uid, P, std::move(ops), pk, force_pk, settings, settings_text, std::move(filter_text),
+               [this, b, uid, settings_text, fail_all, done_all](std::string code, std::string error, uint64_t deleted) {
+        if (!code.empty())
+        {
+            fail_all(*b, api_fail(code, error));
+            return;
+        }
+        if (api_index* ix = find_index(uid))
+            ix->updated_ns = now_ns();
+        if (api_index* ix = find_index(uid); ix && settings_text)
+        {
+            jvalue s;
+            json::json_reader(*settings_text, json::json_policy{64, true, false, false}).document(s);
+            ix->settings_json = *settings_text;
+            const jvalue* t = value_at(s, "x-socketley-tenantFilter");
+            ix->tenant_filter = t && t->k == jvalue::kind::string ? t->s : std::string();
+        }
+        // Every shard reads the partitions again before the task is answered, so a search after it finds what it did.
+        refresh_everywhere(uid, [this, b, deleted, done_all]() {
+            for (task* t : *b)
+            {
+                std::string d = t->details;
+                if (t->type == "documentAdditionOrUpdate")
+                {
+                    const std::string slot = "\"indexedDocuments\":null";
+                    if (const size_t at = d.find(slot); at != std::string::npos)
+                        d.replace(at, slot.size(), "\"indexedDocuments\":" + std::to_string(t->received));
+                }
+                else if (t->type == "documentDeletion")
+                {
+                    const std::string slot = "\"deletedDocuments\":null";
+                    if (const size_t at = d.find(slot); at != std::string::npos)
+                        d.replace(at, slot.size(), "\"deletedDocuments\":" + std::to_string(deleted));
+                }
+                finish(*t, d, {});
+            }
+            done_all(*b);
+        });
+    });
+}
+
+void search_run::distribute(const std::string& uid, uint32_t P, std::vector<write_op> ops,
+                            std::optional<std::string> pk, bool force_pk,
+                            std::shared_ptr<const index_settings> settings, std::optional<std::string> settings_text,
+                            std::string filter_text, applied_fn done)
+{
     // Each partition's share; a filter or a clear goes to every one.
     std::vector<std::vector<write_op>> per(P);
     for (write_op& op : ops)
@@ -245,46 +292,7 @@ void search_run::run_partitioned(std::vector<task*> batch, std::vector<write_op>
         uint64_t deleted{0};
     };
     auto j = std::make_shared<join>();
-    auto b = std::make_shared<std::vector<task*>>(batch);
-    auto finished = [this, j, b, uid, settings_text, fail_all, done_all]() {
-        if (!j->code.empty())
-        {
-            fail_all(*b, api_fail(j->code, j->error));
-            return;
-        }
-        if (api_index* ix = find_index(uid))
-            ix->updated_ns = now_ns();
-        if (api_index* ix = find_index(uid); ix && settings_text)
-        {
-            jvalue s;
-            json::json_reader(*settings_text, json::json_policy{64, true, false, false}).document(s);
-            ix->settings_json = *settings_text;
-            const jvalue* t = value_at(s, "x-socketley-tenantFilter");
-            ix->tenant_filter = t && t->k == jvalue::kind::string ? t->s : std::string();
-        }
-        // Every shard reads the partitions again before the task is answered, so a search after it finds what it did.
-        refresh_everywhere(uid, [this, j, b, done_all]() {
-            for (task* t : *b)
-            {
-                std::string d = t->details;
-                if (t->type == "documentAdditionOrUpdate")
-                {
-                    const std::string slot = "\"indexedDocuments\":null";
-                    if (const size_t at = d.find(slot); at != std::string::npos)
-                        d.replace(at, slot.size(), "\"indexedDocuments\":" + std::to_string(t->received));
-                }
-                else if (t->type == "documentDeletion")
-                {
-                    const std::string slot = "\"deletedDocuments\":null";
-                    if (const size_t at = d.find(slot); at != std::string::npos)
-                        d.replace(at, slot.size(), "\"deletedDocuments\":" + std::to_string(j->deleted));
-                }
-                finish(*t, d, {});
-            }
-            done_all(*b);
-        });
-    };
-    const auto answered = [j, finished](std::string code, std::string error, uint64_t deleted) {
+    const auto answered = [j, done](std::string code, std::string error, uint64_t deleted) {
         if (!code.empty() && j->code.empty())
         {
             j->code = std::move(code);
@@ -292,7 +300,7 @@ void search_run::run_partitioned(std::vector<task*> batch, std::vector<write_op>
         }
         j->deleted += deleted;
         if (--j->pending == 0)
-            finished();
+            done(j->code, j->error, j->deleted);
     };
     // By shard: the partitions it writes.
     std::vector<std::vector<uint32_t>> owned(m_nshards);
@@ -352,6 +360,89 @@ void search_run::run_partitioned(std::vector<task*> batch, std::vector<write_op>
             answered(std::move(code), std::move(error), deleted);
         });
     }
+}
+
+void search_run::repartition(std::vector<task*> batch, batch_fail fail_all, batch_done done_all)
+{
+    task& head = *batch.front();
+    const std::string uid = head.index_uid;
+    uint32_t P = 0;
+    std::from_chars(head.body.data(), head.body.data() + head.body.size(), P);
+    api_index* ix = find_index(uid);
+    if (!ix)
+    {
+        fail_all(batch, api_fail("index_not_found", "Index `" + uid + "` not found."));
+        return;
+    }
+    const std::string details = "{\"partitions\":" + std::to_string(P) + "}";
+    if (P == ix->partitions)
+    {
+        finish(head, details, {});
+        done_all(batch);
+        return;
+    }
+    // The index made again beside it under a name no index can have, every document given to its new partition.
+    const std::string tmp = uid + ".repartition";
+    auto a = std::make_unique<api_index>();
+    a->uid = tmp;
+    a->partitions = P;
+    a->created_ns = ix->created_ns;
+    a->settings_json = ix->settings_json;
+    const auto pk = ix->current()->primary_key;
+    std::vector<write_op> ops;
+    for (const auto& v : ix->views())
+        v->live.each([&](uint32_t o) {
+            write_op op;
+            json::json_reader(v->doc(o).text, json::json_policy{128, true, false, false}).document(op.doc);
+            ops.push_back(std::move(op));
+            return true;
+        });
+    jvalue s;
+    json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(s);
+    auto settings = std::make_shared<index_settings>(typed_settings(s));
+    const std::string settings_text = ix->settings_json;
+    auto b = std::make_shared<std::vector<task*>>(std::move(batch));
+    m_lane.submit(0, [dir = index_dir(tmp)] { remove_tree(dir); }, [=, this, a = std::shared_ptr<api_index>(std::move(a))]() mutable {
+        std::string why;
+        if (!open_parts(*a, pk, true, why))
+        {
+            fail_all(*b, api_fail("index_creation_failed", why));
+            return;
+        }
+        m_indexes[tmp] = std::make_unique<api_index>(std::move(*a));
+        distribute(tmp, P, std::move(ops), pk, false, settings, settings_text, {},
+                   [this, b, uid, tmp, P, details, fail_all, done_all](std::string code, std::string error, uint64_t) {
+            // The new index's partitions are let go everywhere before its files are taken away or moved.
+            m_indexes.erase(tmp);
+            refresh_everywhere(tmp, [this, b, uid, tmp, P, details, code, error, fail_all, done_all]() {
+                if (!code.empty())
+                {
+                    m_lane.submit(0, [dir = index_dir(tmp)] { remove_tree(dir); },
+                                  [b, code, error, fail_all]() { fail_all(*b, api_fail(code, error)); });
+                    return;
+                }
+                const std::string dir = index_dir(uid), moved = index_dir(tmp);
+                m_lane.submit(0, [dir, moved] {
+                    ::rename(dir.c_str(), (dir + ".old").c_str());
+                    ::rename(moved.c_str(), dir.c_str());
+                }, [this, b, uid, P, details, dir, done_all]() {
+                    // Every shard opens the index again where its new partitions are; the old ones go after.
+                    if (api_index* ix = find_index(uid))
+                        ix->partitions = P;
+                    m_reopen.insert(uid);
+                    refresh_everywhere(uid, [this, b, uid, details, dir, done_all]() {
+                        m_reopen.erase(uid);
+                        save_meta();
+                        m_lane.submit(0, [dir] { remove_tree(dir + ".old"); }, [this, b, details, done_all]() {
+                            for (task* t : *b)
+                                finish(*t, details, {});
+                            done_all(*b);
+                        });
+                    });
+                });
+            });
+        });
+    });
 }
 
 void search_run::on_apply(uint64_t ticket, std::string_view payload)
@@ -442,6 +533,7 @@ part_refresh search_run::refresh_of(const std::string& uid) const
         r.gone = true;
     else
     {
+        r.reopen = m_reopen.contains(uid);
         r.partitions = it->second->partitions;
         r.created_ns = it->second->created_ns;
         r.updated_ns = it->second->updated_ns;
@@ -477,6 +569,12 @@ void search_run::take_refresh(const part_refresh& r)
         ix = entry.get();
         m_indexes[r.uid] = std::move(entry);
     }
+    if (r.reopen)
+    {
+        ix->parts.clear();
+        ix->writes.clear();
+    }
+    ix->partitions = r.partitions;
     ix->created_ns = r.created_ns;
     ix->updated_ns = r.updated_ns;
     std::string why;

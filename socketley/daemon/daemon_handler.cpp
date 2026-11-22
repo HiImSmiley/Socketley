@@ -1661,7 +1661,8 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("db-query"):      return cmd_db_query(conn, pa);
         case fnv1a("search"):        return cmd_search(conn, pa);
         case fnv1a("search-drop"):
-        case fnv1a("search-repair"): return cmd_search_index(conn, pa);
+        case fnv1a("search-repair"):
+        case fnv1a("search-repartition"): return cmd_search_index(conn, pa);
         case fnv1a("dnssec"):        return cmd_dnssec(conn, pa);
         case fnv1a("tunnel"):        return cmd_tunnel(conn, pa);
         case fnv1a("stream"):        return cmd_stream(conn, pa);
@@ -3868,7 +3869,9 @@ int daemon_handler::cmd_search(ipc_connection* conn, const parsed_args& pa)
 int daemon_handler::cmd_search_index(ipc_connection* conn, const parsed_args& pa)
 {
     const std::string_view verb = pa.args[0];
-    if (pa.count != 3)
+    const bool repartition = verb == "search-repartition";
+    if (pa.count != (repartition ? 4u : 3u) ||
+        (repartition && (pa.args[3].empty() || pa.args[3].find_first_not_of("0123456789") != std::string_view::npos)))
     {
         conn->write_buf = command_usage::line(verb);
         return 1;
@@ -3890,10 +3893,17 @@ int daemon_handler::cmd_search_index(ipc_connection* conn, const parsed_args& pa
     const bool drop = verb == "search-drop";
     std::string payload(socketley::search::call_marker);
     payload += drop ? "{\"method\":\"DELETE\",\"path\":" : "{\"method\":\"POST\",\"path\":";
-    socketley::json::quote_into(payload, "/indexes/" + search_segment(pa.args[2]) + (drop ? "" : "/compact"));
+    socketley::json::quote_into(payload, "/indexes/" + search_segment(pa.args[2]) +
+                                             (drop ? "" : repartition ? "/x-socketley-repartition" : "/compact"));
+    if (repartition)
+    {
+        payload += ",\"body\":";
+        socketley::json::quote_into(payload, "{\"partitions\":" + std::string(pa.args[3]) + "}");
+    }
     payload += ",\"wait\":true}";
     std::string reply;
-    if (!ask_worker(conn, name, payload, reply, std::chrono::milliseconds(60000)))
+    // A repartition reads and writes the whole index, so it is waited for longer.
+    if (!ask_worker(conn, name, payload, reply, std::chrono::milliseconds(repartition ? 3600000 : 60000)))
         return 2;
     socketley::json::jvalue v;
     const socketley::json::jvalue* answer = nullptr;

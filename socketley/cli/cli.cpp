@@ -770,6 +770,7 @@ int cli_dispatch(int argc, char** argv)
         case fnv1a("search"):
         case fnv1a("search-drop"):
         case fnv1a("search-repair"):
+        case fnv1a("search-repartition"):
             return cli_forward(argc, argv);
         // A mail's or a storage's built-in index made again: `<runtime> reindex`, the runtime after the command.
         case fnv1a("search-reindex"):
