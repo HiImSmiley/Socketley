@@ -1,4 +1,5 @@
 #pragma once
+#include "../../shared/persist/segment_log_batch.h"
 // What a stream knows of its topics, shared by every shard: each topic's id, its partitions and the shard that leads
 // each, and the settings given it, kept in <state>/stream/<name>/meta/topics, which shard 0 writes and the others
 // read again when it tells them it changed.
@@ -38,6 +39,10 @@ inline bool config_is_operators(std::string_view name)
 }
 // Why `value` is no value for the setting, empty when it is.
 std::string config_value_refusal(const config_key& k, std::string_view value);
+
+struct topic_meta;
+// The codec compression.type names for batches the stream builds itself (none for producer and uncompressed).
+socketley::seglog::codec built_codec(const topic_meta& t);
 
 struct topic_meta
 {

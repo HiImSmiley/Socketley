@@ -2129,7 +2129,10 @@ void stream_run::append_one(partition& p, std::string_view key, bool key_null, s
     seglog::batch_builder bb(now);
     bb.add(now, key, key_null, value, value_null, hv);
     seglog::log::appended a;
-    if (!p.log->append_copy(bb.finish(), now, a))
+    // A topic whose compression.type names a codec has the stream's own batches written in it, as Kafka does.
+    const topic_meta* tm = m_topics.find(p.topic);
+    const seglog::codec c = tm ? built_codec(*tm) : seglog::codec::none;
+    if (!p.log->append_copy(c == seglog::codec::none ? bb.finish() : bb.finish_packed(c), now, a))
     {
         answer("error: " + p.topic + "/" + std::to_string(p.index) + " is offline: " + p.log->offline_why());
         return;
