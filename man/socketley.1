@@ -1763,6 +1763,20 @@ The same as
 The same as
 \fIsearch\fB repair \fIindex\fR.
 .TP
+.IB mail " reindex \fR[\fIuser\fR]"
+.TQ
+.IB storage " reindex"
+Makes a mail runtime's search index of every user (or of one), or a storage
+runtime's name index of every library, again from what it holds, each shard
+its share, and says how many it took. Each index is taken away and filled
+anew in the background; until a user's or a library's is full again, its
+searches are answered as with
+.BR "\-\-search off" .
+.TP
+.BI "search\-reindex " "runtime \fR[\fIuser\fR]"
+The same as
+\fIruntime\fB reindex\fR.
+.TP
 .IB metrics " query \fIpromql\fR [\fB\-\-at \fItime\fR] | query_range \fIpromql\fR [\fB\-\-start\fR] [\fB\-\-end\fR] [\fB\-\-step\fR] | series \fIselector\fR | targets | rules | alerts [\fB\-\-recent\fR] | logs [\fIlogql\fR] [\fB\-\-since\fR] [\fB\-\-limit\fR] | stats [\fB\-\-json\fR]"
 Asks a metrics runtime what it holds, the way Grafana asks its Prometheus API.
 .IP

@@ -55,6 +55,9 @@ public:
     void changed(const std::string& bucket, const std::string& key);
     // A bucket this shard let go of, whose index goes with it.
     void forget(const std::string& bucket);
+    // Every bucket's index made again from this shard's keys: each taken away and opened anew, then walked; until a
+    // bucket's walk is done its searches list it as before.  How many buckets.
+    size_t reindex();
 
     // A search of `buckets` for names holding `folded`, at most `limit` hits in all, the buckets in the order given.
     static std::string encode_query(std::string_view folded, uint32_t limit, const std::vector<std::string>& buckets);

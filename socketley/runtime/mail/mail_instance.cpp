@@ -1,9 +1,13 @@
 #include "mail_instance.h"
 
 #include <charconv>
+#include <cstdlib>
 #include <filesystem>
 
+#include "imap_store.h"
 #include "mail_run.h"
+#include "../../shared/ipc/worker_protocol.h"
+#include "mail_search.h"
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/read_file.h"
@@ -309,4 +313,44 @@ void mail_instance::listen_addresses(std::vector<std::string>& out) const
 uint16_t mail_instance::effective_port() const
 {
     return get_port() ? get_port() : 25;
+}
+
+namespace
+{
+
+// The count each shard gave, summed by shard 0's join.
+size_t reindex_parts(const worker_proto::verb_call& call)
+{
+    size_t n = 0;
+    for (const std::string& p : call.parts)
+        n += static_cast<size_t>(std::strtoull(p.c_str(), nullptr, 10));
+    return n;
+}
+
+}   // namespace
+
+bool mail_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call)
+{
+    if (call.words.empty() || call.words[0] != "reindex")
+        return false;
+    if (call.words.size() > 2)
+    {
+        answer_verb(ticket, "error: usage: reindex [user]");
+        return true;
+    }
+    if (!get_search_index())
+    {
+        answer_verb(ticket, "error: " + std::string(get_name()) + " keeps no search index; edit it with --search on");
+        return true;
+    }
+    if (call.pass == worker_proto::verb_pass::join)
+    {
+        answer_verb(ticket, std::to_string(reindex_parts(call)) + " mailboxes to index again");
+        return true;
+    }
+    const std::string user = call.words.size() == 2 ? call.words[1] : std::string();
+    const size_t n = m_run && m_run->imap() ? m_run->imap()->search().reindex(user) : 0;
+    answer_verb(ticket, call.pass == worker_proto::verb_pass::part ? std::to_string(n)
+                                                                    : std::to_string(n) + " mailboxes to index again");
+    return true;
 }

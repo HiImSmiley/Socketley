@@ -735,6 +735,7 @@ public:
     }
     const compactor& compaction() const { return m_compact; }
     const name_index& names() const { return m_names; }
+    name_index& names() { return m_names; }
     // The tiers a bucket's lifecycle may move versions to, each named as the storage class its rules give.
     void set_tiers(std::vector<replication_target> tiers)
     {

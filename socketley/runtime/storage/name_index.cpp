@@ -258,6 +258,24 @@ void name_index::forget(const std::string& bucket)
     }, [] {});
 }
 
+size_t name_index::reindex()
+{
+    if (!m_started)
+        return 0;
+    // The removal goes on the write lane, ahead of the open that follows it there, and work under way for the old
+    // state is told apart by its generation.
+    size_t n = 0;
+    for (const bucket_info& bi : m_store.buckets())
+    {
+        forget(bi.name);
+        state(bi.name);
+        m_work.insert(bi.name);
+        ++n;
+    }
+    schedule();
+    return n;
+}
+
 name_index::bucket_ix& name_index::state(const std::string& bucket)
 {
     bucket_ix& b = m_buckets[bucket];

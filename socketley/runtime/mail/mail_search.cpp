@@ -206,10 +206,95 @@ void mail_search::refresh(const std::string& name, user& u)
         });
 }
 
+std::vector<std::string> mail_search::listed_users() const
+{
+    std::vector<std::string> out;
+    const std::string dir = m_store.list_path("");
+    if (DIR* d = ::opendir(dir.c_str()))
+    {
+        while (const dirent* e = ::readdir(d))
+        {
+            std::string n = e->d_name;
+            if (n.empty() || n.front() == '.' || n.size() <= 4 || n.compare(n.size() - 4, 4, ".log") != 0)
+                continue;
+            n.resize(n.size() - 4);
+            // The file's name back to the user's, each %XX a byte; a name it does not give back is no user's.
+            std::string name;
+            const auto hex = [](char c) {
+                return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+            };
+            for (size_t i = 0; i < n.size(); ++i)
+                if (n[i] == '%' && i + 2 < n.size() && hex(n[i + 1]) >= 0 && hex(n[i + 2]) >= 0)
+                {
+                    name += static_cast<char>(hex(n[i + 1]) << 4 | hex(n[i + 2]));
+                    i += 2;
+                }
+                else if (n[i] != '%')
+                    name += n[i];
+            if (writes(name) && m_store.search_dir(name) == dir + n + std::string(imap_store::search_suffix))
+                out.push_back(std::move(name));
+        }
+        ::closedir(d);
+    }
+    return out;
+}
+
+size_t mail_search::reindex(const std::string& only)
+{
+    if (!indexing() || !m_run.owner().get_search_index())
+        return 0;
+    size_t n = 0;
+    if (!only.empty())
+    {
+        if (writes(only))
+            n += m_rebuild.insert(only).second;
+    }
+    else
+        for (std::string& name : listed_users())
+            n += m_rebuild.insert(std::move(name)).second;
+    return n;
+}
+
+void mail_search::take_away(int64_t now_ms)
+{
+    for (auto it = m_rebuild.begin(); it != m_rebuild.end();)
+    {
+        user& u = m_users[*it];
+        // One out on the pool is come back to on a later turn.
+        if (u.busy || u.reconciling || u.reading)
+        {
+            ++it;
+            continue;
+        }
+        const bool filters_gone = u.filters_gone;
+        u = user{};
+        u.filters_gone = filters_gone;
+        u.used_ms = now_ms;
+        u.busy = true;
+        m_log_stamps.erase(*it);
+        // The files go on the pool; the user's next reconcile, once they are gone, makes the index anew.
+        m_run.pool().submit(
+            m_run.cpu_lane(),
+            [dir = dir_of(*it)] {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            },
+            [this, name = *it, alive = m_alive] {
+                if (!*alive)
+                    return;
+                user& v = m_users[name];
+                v.busy = false;
+                v.checked_ms = 0;
+            });
+        it = m_rebuild.erase(it);
+    }
+}
+
 void mail_search::tick(int64_t now_ms)
 {
     if (!indexing() || !m_run.owner().get_search_index())
         return;
+    take_away(now_ms);
     // A user no search asked for a while is let go, unless this shard is bringing its index up to its folders.
     for (auto it = m_users.begin(); it != m_users.end();)
     {
@@ -235,33 +320,7 @@ void mail_search::tick(int64_t now_ms)
     if (m_backlog.empty() && now_ms - m_backlog_ms >= 60000)
     {
         m_backlog_ms = now_ms;
-        const std::string dir = m_store.list_path("");
-        if (DIR* d = ::opendir(dir.c_str()))
-        {
-            while (const dirent* e = ::readdir(d))
-            {
-                std::string n = e->d_name;
-                if (n.empty() || n.front() == '.' || n.size() <= 4 || n.compare(n.size() - 4, 4, ".log") != 0)
-                    continue;
-                n.resize(n.size() - 4);
-                // The file's name back to the user's, each %XX a byte; a name it does not give back is no user's.
-                std::string name;
-                const auto hex = [](char c) {
-                    return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
-                };
-                for (size_t i = 0; i < n.size(); ++i)
-                    if (n[i] == '%' && i + 2 < n.size() && hex(n[i + 1]) >= 0 && hex(n[i + 2]) >= 0)
-                    {
-                        name += static_cast<char>(hex(n[i + 1]) << 4 | hex(n[i + 2]));
-                        i += 2;
-                    }
-                    else if (n[i] != '%')
-                        name += n[i];
-                if (writes(name) && m_store.search_dir(name) == dir + n + std::string(imap_store::search_suffix))
-                    m_backlog.push_back(std::move(name));
-            }
-            ::closedir(d);
-        }
+        m_backlog = listed_users();
     }
     while (!m_backlog.empty())
     {

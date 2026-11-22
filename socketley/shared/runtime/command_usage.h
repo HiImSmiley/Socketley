@@ -53,6 +53,7 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "search")        return "search <search> <index> [query] [--filter <f>] [--limit <n>] [--json]";
     if (verb == "search-drop")   return "search-drop <search> <index>";
     if (verb == "search-repair") return "search-repair <search> <index>";
+    if (verb == "search-reindex") return "search-reindex <mail|storage> [user]";
     if (verb == "db-query")   return "db-query <db> <collection> ['{\"where\":..,\"sort\":..,\"limit\":..,\"skip\":..}']";
     if (verb == "mqtt-pub")      return "mqtt-pub <mqtt> [--qos 0|1|2] [--retain] <topic> [payload]";
     if (verb == "mqtt-sub")      return "mqtt-sub <mqtt> <filter> [--count <n>]";

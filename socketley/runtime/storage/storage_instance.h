@@ -161,6 +161,8 @@ public:
 
     size_t get_connection_count() const override;
     std::string stats_lines() const override;
+    // `reindex`: the built-in search index made again, every shard its share; `socketley search-reindex <name>`.
+    bool run_verb(uint64_t ticket, const worker_proto::verb_call& call) override;
     std::string config_refusal() const override;
     void refresh_cached_limits() override;
 

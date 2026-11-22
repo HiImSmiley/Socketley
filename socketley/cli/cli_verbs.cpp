@@ -78,6 +78,8 @@ constexpr verb verbs[] = {
     {"tunnel", "list", "tunnel", shape::name_verb_rest, {}, "list"},
     {"tunnel", "shares", "tunnel", shape::name_verb_rest, {}, "shares"},
     {"tunnel", "revoke", "tunnel", shape::name_verb_rest, {}, "revoke <agent>"},
+    {"mail", "reindex", "verb", shape::name_verb_rest, {}, "reindex [user]"},
+    {"storage", "reindex", "verb", shape::name_verb_rest, {}, "reindex"},
     {"mail", "send", "send", shape::name_rest, {}, "send --to <address> [--subject ..] [--text ..] | --template <file> .."},
     {"mail", "queue", "mail", shape::name_verb_rest, {}, "queue [filter]"},
     {"mail", "show", "mail", shape::name_verb_rest, {}, "show <id>"},

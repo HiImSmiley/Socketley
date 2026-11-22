@@ -310,7 +310,7 @@ cli_commands() {
     echo "  rpush lpop rpop lrange sadd srem smembers hset hget hgetall publish"
     echo "  flush memory send ...   db: query backup restore   mqtt: pub sub"
     echo "  sessions kick retained   idp: user login logout ssh-cert ssh-ca"
-    echo "  search: search drop repair"
+    echo "  search: search drop repair   mail, storage: reindex"
     echo "  dns: dnssec lookup flush top lists log block allow pause group client"
     echo "  record device   tunnel: invite set list shares revoke   mail: send queue"
     echo "  show flush ... sieve   metrics: query query_range series targets"
@@ -4118,6 +4118,7 @@ OTHER
   db-backup | db-restore         a db runtime to a file, or back from one
   db-query <db> <collection>     the documents a query of a db runtime finds
   search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair
+  search-reindex <mail|storage>  a mail's or a storage's built-in index made again ([user] for one mailbox)
   mail [<mail>]                  what a mail runtime is and how it does (the name where there are more)
   mail <mail> queue|show|flush   its spool; dns [--check], trace, usage, suppressed, forgive, unsubscribed
   mail <mail> sieve <user> ...   a user's Sieve filters: list, get, put, check, activate

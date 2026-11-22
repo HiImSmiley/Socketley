@@ -59,6 +59,9 @@ public:
 
     // Whether this runtime keeps the indexes (--search on, and not kept off by the test aid).
     bool on() const;
+    // Every user this shard writes, or `only`, indexed again from their folders: each index taken away once nothing
+    // of it is out on the pool, then filled anew; how many users.
+    size_t reindex(const std::string& only);
     uint64_t indexed() const { return m_indexed; }
     uint64_t judged() const { return m_judged; }
     void note_judged(uint64_t n = 1) { m_judged += n; }
@@ -86,6 +89,11 @@ private:
         bool filters_gone{false};
     };
     bool writes(const std::string& name) const;
+    // The users whose journal is under the store's directory and whose index this shard writes.
+    std::vector<std::string> listed_users() const;
+    // The users reindex() named whose index is still to be taken away.
+    std::unordered_set<std::string> m_rebuild;
+    void take_away(int64_t now_ms);
     std::string dir_of(const std::string& name) const;
     // The user's journal file as it is now, in one number.
     uint64_t log_stamp(const std::string& name) const;

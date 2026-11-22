@@ -771,6 +771,20 @@ int cli_dispatch(int argc, char** argv)
         case fnv1a("search-drop"):
         case fnv1a("search-repair"):
             return cli_forward(argc, argv);
+        // A mail's or a storage's built-in index made again: `<runtime> reindex`, the runtime after the command.
+        case fnv1a("search-reindex"):
+        {
+            if (argc < 3)
+            {
+                std::cout << "usage: socketley search-reindex <mail|storage> [user]\n";
+                return 1;
+            }
+            std::vector<char*> w = {argv[0], argv[2], const_cast<char*>("reindex")};
+            for (int i = 3; i < argc; ++i)
+                w.push_back(argv[i]);
+            w.push_back(nullptr);
+            return cli_runtime_verb(static_cast<int>(w.size()) - 1, w.data());
+        }
         case fnv1a("metrics"):
             // `socketley metrics query ...` is the runtime named metrics; `metrics <metrics> query` is the older form.
             if (argc >= 3 && cli_names_runtime("metrics", argv[2]))

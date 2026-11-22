@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
@@ -18,6 +19,7 @@
 #include "sse.h"
 #include "shard_wire.h"
 #include "storage_run.h"
+#include "../../shared/ipc/worker_protocol.h"
 #include "smb/smb_flag.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/loop/event_loop.h"
@@ -765,4 +767,43 @@ std::string storage_instance::stats_lines() const
     std::string text = out.str();
     c.request_latency.put(text, "request_latency");
     return text;
+}
+
+namespace
+{
+
+// The count each shard gave, summed by shard 0's join.
+size_t reindex_parts(const worker_proto::verb_call& call)
+{
+    size_t n = 0;
+    for (const std::string& p : call.parts)
+        n += static_cast<size_t>(std::strtoull(p.c_str(), nullptr, 10));
+    return n;
+}
+
+}   // namespace
+
+bool storage_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call)
+{
+    if (call.words.empty() || call.words[0] != "reindex")
+        return false;
+    if (call.words.size() != 1)
+    {
+        answer_verb(ticket, "error: usage: reindex");
+        return true;
+    }
+    if (!get_search_index())
+    {
+        answer_verb(ticket, "error: " + std::string(get_name()) + " keeps no name index; edit it with --search on");
+        return true;
+    }
+    if (call.pass == worker_proto::verb_pass::join)
+    {
+        answer_verb(ticket, std::to_string(reindex_parts(call)) + " library indexes to make again");
+        return true;
+    }
+    const size_t n = m_run ? m_run->names().reindex() : 0;
+    answer_verb(ticket, call.pass == worker_proto::verb_pass::part ? std::to_string(n)
+                                                                    : std::to_string(n) + " library indexes to make again");
+    return true;
 }

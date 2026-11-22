@@ -182,6 +182,8 @@ public:
     bool runs_drained() override;
     size_t get_connection_count() const override;
     std::string stats_lines() const override;
+    // `reindex`: the built-in search index made again, every shard its share; `socketley search-reindex <name>`.
+    bool run_verb(uint64_t ticket, const worker_proto::verb_call& call) override;
     // `socketley send`, `socketley mail`, socketley.mail.send and a notification's mail reach the worker as requests.
     request_sink* as_request_sink() override { return sink_or(this); }
     bool serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload) override;
