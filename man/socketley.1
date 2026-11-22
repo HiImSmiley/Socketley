@@ -23357,10 +23357,26 @@ and
 .BR lang= 's
 first language) and
 .BR partitions= ,
-1 to 64, are taken;
-.BR source= ,
-.B embedder=
-and other partitions are refused for now. Read again when it changes: an
+1 to 64, are taken.
+.BI source=db:// db / collection
+makes the index follow that collection of a db runtime of the daemon: shard 0
+asks the db for its changes by name (no key), each page a task in order, an
+owner's document given its owner's token in an index of
+.B owner
+access, and where the index stands kept in
+.BI sources/ index
+under
+.BR \-\-dir ,
+so a start goes on from there; a db that no longer holds the changes after it
+sends the collection whole, and what that copy does not bring is deleted.
+.B stats
+gives each source's state.
+.BI embedder=ollama: model\fR[\fB@\fIurl\fR]
+or
+.BI embedder=openAi: model @ url
+gives the index the embedder
+.BR default .
+Read again when it changes: an
 index a new line names is made, a changed line's settings are applied as a
 task, and a line taken out deletes nothing. A file that is not one is
 refused at start, and after a change keeps what was read before.
@@ -23368,6 +23384,7 @@ refused at start, and after a change keeps what was read before.
 .nf
 movies public pk=id search=title,overview filter=genre facets=year sort=year
 mail   private pk=id max_docs=1000000 max_bytes=10G
+shop   public search=name filter=color source=db://data/products embedder=ollama:nomic\-embed\-text
 .fi
 .TP
 .BI "\-\-origins " list

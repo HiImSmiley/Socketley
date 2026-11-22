@@ -280,6 +280,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   and aggregations (terms, ranges, histograms, date_histogram, stats, cardinality, top_hits); Basic, ApiKey and
   Bearer over `--keys`; `_reindex`, `_analyze`, knn over `dense_vector`, `geo_point` queries, `if_seq_no` and
   external versions. `--keep 14d` deletes indexes named by a day once that day is older.
+  A `--schema` line's `source=db://<db>/<collection>` makes the index follow that collection (live changes, a
+  saved cursor, a reset's leftovers deleted); `embedder=ollama:<model>` gives it an embedder.
   Embedders that compute vectors over HTTP: `openAi` (and every service speaking its API), `ollama` and `rest`
   (Text Embeddings Inference among them), with `documentTemplate` (a part of Liquid). Documents are found by their
   words at once and get their vectors after, in batches with retries and a cache by text; a changed document or
