@@ -1062,6 +1062,13 @@ void connection::let_go(open& o)
     const fs::share* sh = share_of(o);
     if (o.pipe || o.directory || !sh)
         return;
+    release(m_store, o, *sh, who_of(o));
+}
+
+void connection::release(fs::backing& m_store, open& o, const fs::share& share_ref, const fs::who& who_ref)
+{
+    const fs::share* sh = &share_ref;
+    const auto who_of = [&who_ref](const open&) { return who_ref; };
     // As a CLOSE would: removed when it was to be (when this was its last open), its writes made the object
     // otherwise. A staging holds itself through its commit, so neither waits for this connection.
     if (o.handle)
@@ -1122,8 +1129,29 @@ void connection::closing()
 {
     // Nothing more is answered on a connection that is gone.
     m_pending.clear();
+    const uint64_t now = m_now() / 10000 - 11644473600000ull;
     for (auto& [vid, o] : m_opens)
+    {
+        // A durable open waits for its client to come back, for its time; then it is let go of as here.
+        const fs::share* sh = share_of(o);
+        if (o.durable && !o.delete_on_close && sh && m_cfg.durable &&
+            m_cfg.durable->parked.size() < durable_table::max_parked)
+        {
+            durable_table::entry e;
+            e.user = who_of(o).user;
+            e.create_guid = o.create_guid;
+            e.expires_ms = now + o.durable_ms;
+            const fs::share share = *sh;
+            const fs::who who = who_of(o);
+            auto parked = std::make_shared<open>(std::move(o));
+            fs::backing* store = &m_store;
+            e.release = [store, parked, share, who]() { release(*store, *parked, share, who); };
+            e.open = parked;
+            m_cfg.durable->parked[parked->id.persistent] = std::move(e);
+            continue;
+        }
         let_go(o);
+    }
     m_opens.clear();
     m_sessions.clear();
 }
@@ -1601,6 +1629,81 @@ uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::strin
     return sid;
 }
 
+bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q,
+                                   reply& r)
+{
+    // DHnC: the file id (16 bytes); DH2C: the file id, the CreateGuid and flags (36).
+    uint64_t persistent = 0;
+    std::string guid;
+    bool asked = false, v2 = false;
+    for (const create_context& c : q.contexts)
+        if (c.name == "DH2C" && c.data.size() >= 36)
+        {
+            persistent = le64(c.data, 0);
+            guid.assign(c.data.substr(16, 16));
+            asked = v2 = true;
+        }
+        else if (c.name == "DHnC" && c.data.size() >= 16)
+        {
+            persistent = le64(c.data, 0);
+            asked = true;
+        }
+    if (!asked)
+        return false;
+    session& s = m_sessions.at(sid);
+    const auto it = m_cfg.durable ? m_cfg.durable->parked.find(persistent) : decltype(m_cfg.durable->parked)::iterator{};
+    // MS-SMB2 3.3.5.9.7/12: only the same user takes it back, and a v2 open only with its CreateGuid.
+    if (!m_cfg.durable || it == m_cfg.durable->parked.end() || it->second.user != s.who.user ||
+        (v2 && it->second.create_guid != guid) || (!v2 && !it->second.create_guid.empty()))
+    {
+        r(status::object_name_not_found, {});
+        return true;
+    }
+    auto parked = std::static_pointer_cast<open>(it->second.open);
+    m_cfg.durable->parked.erase(it);
+    open o = std::move(*parked);
+    o.session = sid;
+    o.tree = tid;
+    o.id.volatile_id = m_next_open++;
+    const uint64_t vid = o.id.volatile_id;
+    create_resp a;
+    a.action = action_opened;
+    a.basics = basics_of(o.n);
+    a.id = o.id;
+    if (o.leased)
+    {
+        a.oplock = oplock_lease;
+        lease_ctx l = o.lease;
+        l.state = o.cached;
+        a.contexts.emplace_back("RqLs", build_lease_ctx(l));
+    }
+    else if (o.oplock)
+        a.oplock = oplock_of_cached(o.cached);
+    a.contexts.emplace_back(v2 ? "DH2C" : "DHnC", std::string());
+    auto alive = m_alive;
+    if (o.handle)
+    {
+        o.handle->on_break([this, alive, vid](const fs::lease_break& b)
+        {
+            if (*alive)
+                send_break(vid, b);
+        });
+        o.handle->on_flush([this, alive, vid](std::function<void()> done)
+        {
+            if (!*alive)
+            {
+                done();
+                return;
+            }
+            commit(vid, [done](uint32_t) { done(); });
+        });
+    }
+    w->last_id = o.id;
+    keep_open(std::move(o));
+    r(status::success, build_create(a));
+    return true;
+}
+
 void connection::kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg,
                                 std::string token, std::string mech, reply r)
 {
@@ -1843,6 +1946,8 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         open_pipe(w, sid, tid, q, std::move(r));
         return;
     }
+    if (durable_reconnect(w, sid, tid, q, r))
+        return;
     // A file opened by its id: its key looked up first, then the CREATE as if the client had named it, opening only
     // what is there (MS-SMB2 3.3.5.9: no file is made by id).
     if (q.file_id)
@@ -2784,10 +2889,48 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             // An id that is the same for the key at every open, which a client takes for its inode number.
             if (!o.n.file_id)
                 o.n.file_id = stable_id(share.bucket, o.key);
+            // Durable (MS-SMB2 3.3.5.9.6, 3.3.5.9.10): a file whose client caches its handle (a lease with H, a batch
+            // oplock) is kept through a lost connection when asked, under a persistent id no other open shares.
+            std::string durable_ctx_name, durable_ctx;
+            if (m_cfg.durable && !dir && !o.stream.size() &&
+                ((leased && (got.lease_state & fs::cache_handle)) ||
+                 (!leased && oplock && oplock_of_cached(got.lease_state) == oplock_batch)))
+            {
+                for (const create_context& c : q.contexts)
+                    if (c.name == "DH2Q" && c.data.size() >= 32)
+                    {
+                        const uint32_t asked_ms = le32(c.data, 0);
+                        o.durable = true;
+                        o.durable_ms = asked_ms ? std::min<uint32_t>(asked_ms, 300000) : 60000;
+                        o.create_guid.assign(c.data.substr(16, 16));
+                        durable_ctx_name = "DH2Q";
+                        put32(durable_ctx, o.durable_ms);
+                        put32(durable_ctx, 0);
+                        break;
+                    }
+                    else if (c.name == "DHnQ" && c.data.size() >= 16)
+                    {
+                        o.durable = true;
+                        o.durable_ms = 60000;
+                        durable_ctx_name = "DHnQ";
+                        durable_ctx.assign(8, '\0');
+                        break;
+                    }
+            }
+            if (o.durable)
+            {
+                const std::string rnd = random_bytes(8);
+                uint64_t v = 0;
+                for (const char ch : rnd)
+                    v = v << 8 | static_cast<uint8_t>(ch);
+                o.id.persistent = v ? v : 1;
+            }
             create_resp a;
             a.action = action;
             a.basics = basics_of(now);
             a.id = o.id;
+            if (o.durable)
+                a.contexts.emplace_back(durable_ctx_name, durable_ctx);
             // AlSi: the room a new file asked for is what it is said to take until it is written (no space is held:
             // a file's bytes go to a staging file that grows as they come).
             for (const create_context& c : q.contexts)

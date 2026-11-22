@@ -15806,7 +15806,12 @@ connection 64 sessions and 1,024 requests that wait (locks, CHANGE_NOTIFY, a CRE
 waiting for a lease's break), a LOCK names at most 64 ranges and a file holds at
 most 4,096 byte-range locks; past each, STATUS_INSUFFICIENT_RESOURCES. A 3.0
 client's VALIDATE_NEGOTIATE_INFO that differs from what it negotiated ends the
-connection. A 3.x
+connection. A file a client asks to be durable for (DHnQ, DH2Q) while it caches
+its handle (a lease with H, a batch oplock) outlives a lost connection: kept,
+share modes, lease and unsaved writes, 60 seconds or the v2 timeout asked (300 at
+most), and taken back by the same user's reconnect (DHnC, DH2C, a v2 one by its
+CreateGuid) on the same worker; its time up, it is closed and its writes
+committed. A 3.x
 session is sealed with AES-128-GCM, AES-256-GCM or AES-CCM, so nothing it says or
 reads goes over the wire in the clear, when its client asks for it, and every
 session is with

@@ -362,6 +362,9 @@ bool listener::drained() const
 
 void listener::sweep(int64_t now, int64_t idle_secs)
 {
+    // Durable opens whose clients did not come back in their time.
+    if (m_cfg.durable)
+        m_cfg.durable->expire(static_cast<uint64_t>(now) * 1000);
     m_server.sweep(now, idle_secs);
     if (m_relay)
         m_relay->sweep(now, idle_secs);

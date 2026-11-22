@@ -4743,6 +4743,7 @@ bool storage_run::fs_start(std::string& err)
     cfg.shard = static_cast<uint8_t>(m_store.shard());
     m_smb_counters = std::make_shared<smb::smb_counters>();
     cfg.counters = m_smb_counters;
+    cfg.durable = std::make_shared<smb::durable_table>();
     // --max-connections bounds it when given; otherwise a thousand drives per shard, far past a household or an office.
     const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
     m_smb = std::make_shared<smb::listener>(m_loop, m_owner, *m_fs_backing, cfg, max_conns);

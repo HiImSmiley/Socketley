@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "smb_codec.h"
@@ -57,6 +58,37 @@ struct smb_counters
     uint64_t breaks{0};
 };
 
+// Opens kept while their client is away (durable handles, MS-SMB2 3.3.5.9.6/7/10/12), by persistent id: who may take
+// one back, the v2 CreateGuid it was made with, until when, and how it is let go of when its time is up. One table
+// per shard, which every connection of the shard parks in and reconnects from.
+struct durable_table
+{
+    struct entry
+    {
+        std::shared_ptr<void> open;
+        std::string user;
+        std::string create_guid;
+        uint64_t    expires_ms{0};
+        std::function<void()> release;
+    };
+    std::unordered_map<uint64_t, entry> parked;
+    static constexpr size_t max_parked = 16384;
+
+    void expire(uint64_t now_ms)
+    {
+        for (auto it = parked.begin(); it != parked.end();)
+            if (now_ms >= it->second.expires_ms)
+            {
+                auto release = std::move(it->second.release);
+                it = parked.erase(it);
+                if (release)
+                    release();
+            }
+            else
+                ++it;
+    }
+};
+
 struct server_config
 {
     // The server's names, as NTLM's CHALLENGE and a share's UNC path give them.
@@ -76,6 +108,8 @@ struct server_config
     uint8_t shard{0};
     // Where its connections count what they do; none counts nothing.
     std::shared_ptr<smb_counters> counters;
+    // Durable opens kept while their client reconnects; none keeps none.
+    std::shared_ptr<durable_table> durable;
 };
 
 // The shard a session ID was given on.
@@ -230,6 +264,10 @@ private:
         // Opened in the recycle view: a file behind its delete marker (version_id), which a rename restores and a
         // delete purges, or a folder of the view.
         bool       recycled{false};
+        // A durable open (DHnQ, DH2Q): kept for `durable_ms` when its connection is lost, a v2 one by its CreateGuid.
+        bool       durable{false};
+        uint32_t   durable_ms{0};
+        std::string create_guid;
         // A named stream of the file (`name:stream`, share_P76 8.2.5): its bytes held here whole, written to the
         // stream area at a FLUSH or the CLOSE when changed.
         std::string stream;
@@ -390,6 +428,8 @@ private:
     void do_smb1_negotiate(bool any, reply r);
     void do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r);
     // The sign-in of session `sid` ended, held or not, and answered.
+    // A durable open's reconnect (DHnC, DH2C) from this session: the parked open taken back, answered as its CREATE.
+    bool durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, const create_req& q, reply& r);
     void kerberos_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, std::string token,
                         std::string mech, reply r);
     // A session made for a Kerberos sign-in (none past the limits: 0), its first request hashed in.
@@ -476,6 +516,9 @@ private:
     open* open_of(uint64_t vid);
     // An open the client leaves without a CLOSE (a disconnect, LOGOFF, TREE_DISCONNECT), settled as its CLOSE would be.
     void let_go(open& o);
+    // What let_go does, with the share and the user given: an open whose connection is gone (a durable one
+    // whose time ran out) is let go of so too.
+    static void release(fs::backing& store, open& o, const fs::share& share, const fs::who& who);
     const fs::share* share_of(const open& o);
     fs::who who_of(const open& o);
     info_entry entry_of(const open& o) const;
