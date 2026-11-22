@@ -1211,6 +1211,8 @@ public:
     void ui_library(const std::shared_ptr<conn>& c);
     // Files and folders whose name holds a text, in every library the user lists, /~ui/search.
     void ui_search(const std::shared_ptr<conn>& c);
+    // ?versions: every version whose name holds the text, the older ones and delete markers too, bucket by bucket.
+    void ui_search_versions(const std::shared_ptr<conn>& c, std::string q, std::vector<std::string> buckets);
     // How full each library the user lists is, and an admin's quota on one, /~ui/usage.
     void ui_usage(const std::shared_ptr<conn>& c);
     // When and where the photos directly in a folder were taken, as their EXIF says, /~ui/taken; what was read is kept

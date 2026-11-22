@@ -1306,6 +1306,28 @@ std::string search_family(std::string_view type, std::string_view key)
 
 }   // namespace
 
+namespace
+{
+
+// Where the folded text stands in a key's last name, as byte ranges of the key, for the hit's highlighting.
+std::string match_ranges(std::string_view key, std::string_view q)
+{
+    std::string out = "[";
+    if (q.empty())
+        return out + "]";
+    const size_t slash = key.size() > 1 ? key.substr(0, key.size() - 1).rfind('/') : std::string_view::npos;
+    const size_t from = slash == std::string_view::npos ? 0 : slash + 1;
+    std::string folded(key);
+    for (char& ch : folded)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+    for (size_t at = folded.find(q, from); at != std::string::npos; at = folded.find(q, at + q.size()))
+        out += (out.size() > 1 ? ",[" : "[") + std::to_string(at) + "," + std::to_string(at + q.size()) + "]";
+    return out + "]";
+}
+
+}   // namespace
+
 void storage_run::ui_search(const std::shared_ptr<conn>& c)
 {
     s3_request& r = c->req;
@@ -1328,6 +1350,16 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
     if (q.size() < 2 || q.size() > 200)
     {
         app_reply(c, 400, "Search for two characters or more.\n");
+        return;
+    }
+    if (r.has_query("versions"))
+    {
+        std::vector<std::string> buckets;
+        const std::string only(r.get_query("bucket"));
+        for (const bucket_info& b : m_store.buckets())
+            if ((only.empty() || b.name == only) && lists_bucket(c, b))
+                buckets.push_back(b.name);
+        ui_search_versions(c, q, std::move(buckets));
         return;
     }
     struct hunt
@@ -1371,7 +1403,7 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
         socketley::json::quote_into(h.folders, bucket);
         h.folders += ",\"key\":";
         socketley::json::quote_into(h.folders, path);
-        h.folders += ",\"dir\":true}";
+        h.folders += ",\"dir\":true,\"match\":" + match_ranges(path, h.q) + "}";
         ++h.found;
     };
     const auto add_file = [](hunt& h, const std::string& bucket, const std::string& key, const object_meta& m)
@@ -1394,7 +1426,7 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
         socketley::json::quote_into(h.files, key);
         h.files += ",\"size\":" + std::to_string(m.size) + ",\"modified\":" + std::to_string(m.mtime_ms) + ",\"type\":";
         socketley::json::quote_into(h.files, m.content_type.str());
-        h.files += "}";
+        h.files += ",\"match\":" + match_ranges(key, h.q) + "}";
         ++h.found;
     };
     // Bucket `i`'s hits from every shard's index, merged in key order as one listing gives them, or false where a
@@ -1554,6 +1586,91 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
         all_in();
     });
     m_node.search_each(ask, [one](uint32_t, bool ok, std::string_view reply) { one(ok, reply); }, all_in);
+}
+
+void storage_run::ui_search_versions(const std::shared_ptr<conn>& c, std::string q, std::vector<std::string> buckets)
+{
+    // Each bucket's versions a page at a time, every shard's through the node, until 200 are found.
+    struct hunt
+    {
+        std::string q;
+        std::vector<std::string> buckets;
+        size_t at{0};
+        version_query vq;
+        std::string out;
+        size_t found{0};
+        bool more{false};
+        std::function<void()> step;
+    };
+    constexpr size_t limit = 200;
+    auto h = std::make_shared<hunt>();
+    h->q = std::move(q);
+    h->buckets = std::move(buckets);
+    std::weak_ptr<conn> weak = c;
+    h->step = [this, weak, wh = std::weak_ptr<hunt>(h), limit]() {
+        auto h = wh.lock();
+        auto cc = weak.lock();
+        if (!h || !cc || cc->dead)
+            return;
+        if (h->at >= h->buckets.size() || h->found >= limit)
+        {
+            app_reply(cc, 200,
+                      "{\"results\":[" + h->out + "],\"more\":" + (h->more || h->found >= limit ? "true" : "false") + "}",
+                      "application/json");
+            return;
+        }
+        const std::string bucket = h->buckets[h->at];
+        h->vq.max_keys = 1000;
+        m_node.list_versions(bucket, h->vq, [this, weak, h, bucket, limit](st s, version_page p) {
+            auto cc = weak.lock();
+            if (!cc || cc->dead)
+                return;
+            if (s == st::ok)
+                for (const version_item& it : p.items)
+                {
+                    if (h->found >= limit)
+                    {
+                        h->more = true;
+                        break;
+                    }
+                    if (it.prefix)
+                        continue;
+                    const size_t slash = it.key.rfind('/');
+                    std::string name = it.key.substr(slash == std::string::npos ? 0 : slash + 1);
+                    for (char& ch : name)
+                        if (ch >= 'A' && ch <= 'Z')
+                            ch = static_cast<char>(ch - 'A' + 'a');
+                    if (name.find(h->q) == std::string::npos || !app_allowed(cc, "GET", bucket, it.key, {}, &it.meta))
+                        continue;
+                    h->out += h->out.empty() ? "{\"bucket\":" : ",{\"bucket\":";
+                    socketley::json::quote_into(h->out, bucket);
+                    h->out += ",\"key\":";
+                    socketley::json::quote_into(h->out, it.key);
+                    h->out += ",\"version\":";
+                    socketley::json::quote_into(h->out, version_id_of(it.meta));
+                    h->out += std::string(",\"latest\":") + (it.latest ? "true" : "false") +
+                              ",\"deleted\":" + (is_delete_marker(it.meta) ? "true" : "false") +
+                              ",\"size\":" + std::to_string(it.meta.size) +
+                              ",\"modified\":" + std::to_string(it.meta.mtime_ms) + ",\"type\":";
+                    socketley::json::quote_into(h->out, it.meta.content_type.str());
+                    h->out += ",\"match\":" + match_ranges(it.key, h->q) + "}";
+                    ++h->found;
+                }
+            // The next page of this bucket where it had more, else the next bucket.
+            if (s == st::ok && p.truncated && !p.items.empty() && h->found < limit)
+            {
+                h->vq.key_marker = p.items.back().key;
+                h->vq.version_marker = std::string(version_id_of(p.items.back().meta));
+            }
+            else
+            {
+                h->vq = version_query{};
+                ++h->at;
+            }
+            h->step();
+        });
+    };
+    h->step();
 }
 
 // GET lists every library the user lists with its owner, its bytes and objects (summed from its listing, which

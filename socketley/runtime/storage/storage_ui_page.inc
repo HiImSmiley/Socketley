@@ -928,13 +928,27 @@ function setView(v) { view = v; store.set('skl-view', v); crumbs(); render(); }
 $('#sort').onchange = () => { sortBy = $('#sort').value; store.set('skl-sort', sortBy); render(); };
 // The box filters the folder open at once, and from two characters on also asks every library, a moment after the
 // last key.
-let searchT = 0, found = null, foundFor = '', facetType = '', facetAge = '';
+let searchT = 0, found = null, foundFor = '', facetType = '', facetAge = '', withVersions = false;
+// A name with what the search found in it marked, built from text nodes so nothing in it is read as markup.
+function marked(name, q) {
+  const span = el('span');
+  const low = name.toLowerCase();
+  let at = 0;
+  for (let i = q ? low.indexOf(q) : -1; i >= 0; i = low.indexOf(q, i + q.length)) {
+    if (i > at) span.append(document.createTextNode(name.slice(at, i)));
+    span.append(el('mark', { text: name.slice(i, i + q.length) }));
+    at = i + q.length;
+  }
+  if (at < name.length) span.append(document.createTextNode(name.slice(at)));
+  return span;
+}
 // The search over every library, with the type and age chosen among its facets.
 async function runSearch(q) {
   try {
     let u = '/~ui/search?q=' + encodeURIComponent(q);
     if (facetType) u += '&type=' + encodeURIComponent(facetType);
     if (facetAge) u += '&modified=' + encodeURIComponent(facetAge);
+    if (withVersions) u += '&versions=1';
     const r = await api('GET', u);
     if (!r.ok || q !== query) return;
     found = await r.json(); foundFor = q;
@@ -975,7 +989,10 @@ function searchSection() {
     it.kind = it.dir ? 'dir' : kind(it.name, it.type);
     const th = el('span', { class: 'th' }, ico(ICON[it.kind]));
     lazyThumb(th, it, 64);
-    const tr = el('tr', { class: 'r' }, el('td', { class: 'nm' }, el('div', { class: 'nmw' }, th, el('span', { text: it.name + (it.dir ? '/' : '') }))),
+    const label = marked(it.name + (it.dir ? '/' : ''), query);
+    if (x.version !== undefined && (!x.latest || x.deleted))
+      label.append(el('span', { class: 'mut', text: x.deleted ? ' \u00b7 deleted' : ' \u00b7 earlier version' }));
+    const tr = el('tr', { class: 'r' }, el('td', { class: 'nm' }, el('div', { class: 'nmw' }, th, label)),
       el('td', { class: 'hide', text: segs.slice(0, -1).join(' / ') }), el('td', { text: it.dir ? '' : human(it.size) }));
     tr.onclick = () => { if (it.dir) { go(it.segs); return; } const sibs = list.filter(y => !y.dir).map(y => { const sg = [y.bucket, ...y.key.split('/')]; return { name: sg[sg.length - 1], segs: sg, size: y.size, type: y.type, dir: false, kind: kind(sg[sg.length - 1], y.type) }; }); open(Object.assign(it, { _list: sibs })); };
     B.append(tr);
@@ -986,6 +1003,10 @@ function searchSection() {
   const f = found.facets || {};
   for (const row of [facetRow('type', f.type, facetType, v => { facetType = v; }), facetRow('modified', f.modified, facetAge, v => { facetAge = v; })])
     if (row) sec.append(row);
+  // The versions a file had are searched too where asked; the current ones alone by default.
+  const vb = el('button', { class: 'chip' + (withVersions ? ' on' : ''), text: 'Older versions' });
+  vb.onclick = () => { withVersions = !withVersions; runSearch(query); };
+  sec.append(el('div', { class: 'facets' }, vb));
   sec.append(T);
   return sec;
 }
