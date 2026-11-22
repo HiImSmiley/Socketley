@@ -57,6 +57,9 @@ bool conn_server::bind_one(int family, const sockaddr* a, socklen_t len, uint16_
         out = -1;
         return false;
     }
+    // Nodelay and keepalive on the listener, which every accepted socket takes from it: a client gone without a FIN
+    // (a machine switched off, a cable pulled) is closed by the keepalive's probes, not left until --idle-timeout.
+    socket_tuning::tcp_listener_defaults(out, 0, 0);
     if (!m_rt.apply_congestion(out))
     {
         why = "--congestion " + m_rt.get_congestion() + " was refused";
@@ -122,7 +125,8 @@ bool conn_server::listen_tcp(uint32_t addr, uint16_t port, bool shared, std::str
         m_listen_fd = -1;
         return false;
     }
-    // --congestion, which every accepted socket inherits from the listener.
+    // Nodelay, keepalive and --congestion, which every accepted socket inherits from the listener.
+    socket_tuning::tcp_listener_defaults(m_listen_fd, 0, 0);
     if (!m_rt.apply_congestion(m_listen_fd))
     {
         why = "--congestion " + m_rt.get_congestion() + " was refused";
@@ -201,6 +205,8 @@ std::shared_ptr<server_conn> conn_server::dial(const sockaddr_storage& addr, soc
     {
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        // A dialled peer that goes without a FIN is found by the same probes as an accepted one.
+        socket_tuning::keepalive_dead_peer(fd);
         // A dialled connection sends as much as an accepted one, so --congestion is its too; a refusal is said once,
         // here when no listener said it at the start.
         if (socket_tuning::congestion(fd, m_rt.get_congestion()) != 0 && m_listen_fd < 0 &&
@@ -340,8 +346,7 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
             c->fd = fd;
             socklen_t len = sizeof c->peer;
             if (::getpeername(fd, reinterpret_cast<sockaddr*>(&c->peer), &len) < 0) {}
-            int one = 1;
-            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            // Nodelay and keepalive came with the socket from its listener (tcp_listener_defaults).
             c->last = wall::now_sec_coarse();
             if (m_tls && !(c->ssl = m_tls->create_ssl_server()))
             {
