@@ -8,6 +8,7 @@
 #include <unordered_set>
 
 #include "mail_compose.h"
+#include "mail_html.h"
 #include "mail_mime.h"
 #include "mail_text.h"
 #include "../../shared/persist/replaced_file.h"
@@ -93,55 +94,6 @@ struct tokenizer
     }
 };
 
-// An HTML part's text: its tags gone, a style or a script with them, the commonest entities read.
-std::string html_text(std::string_view h)
-{
-    std::string out;
-    for (size_t i = 0; i < h.size();)
-    {
-        if (h[i] == '<')
-        {
-            const size_t close = h.find('>', i);
-            if (close == std::string_view::npos)
-                break;
-            std::string tag(h.substr(i + 1, std::min<size_t>(close - i - 1, 7)));
-            socketley::ascii::lower_in_place(tag);
-            size_t next = close + 1;
-            for (const std::string_view skip : {std::string_view("style"), std::string_view("script")})
-                if (tag.starts_with(skip))
-                {
-                    // Its closing tag, in any case, found where it lies rather than in a lowered copy of the rest.
-                    size_t end = h.find("</", close);
-                    while (end != std::string_view::npos &&
-                           !socketley::ascii::iequals(h.substr(end + 2, skip.size()), skip))
-                        end = h.find("</", end + 2);
-                    next = end == std::string_view::npos ? h.size() : end;
-                }
-            out += ' ';
-            i = next;
-            continue;
-        }
-        if (h[i] == '&')
-        {
-            static constexpr std::pair<std::string_view, char> named[] = {
-                {"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&#39;", '\''}, {"&nbsp;", ' '}};
-            bool hit = false;
-            for (const auto& [n, c] : named)
-                if (h.substr(i, n.size()) == n)
-                {
-                    out += c;
-                    i += n.size();
-                    hit = true;
-                    break;
-                }
-            if (hit)
-                continue;
-        }
-        out += h[i++];
-    }
-    return out;
-}
-
 // The upper tail of chi-square with an even `v` degrees of freedom, at `x2`.
 double chi2q(double x2, size_t v)
 {
@@ -176,7 +128,7 @@ std::vector<uint32_t> spam_tokens(std::string_view message)
     each_text(message, root, [&](const std::string& text, const mime::part& p) {
         if (taken >= max_text)
             return;
-        const std::string body = socketley::ascii::iequals(p.subtype, "html") ? html_text(text) : text;
+        const std::string body = socketley::ascii::iequals(p.subtype, "html") ? html::text(text) : text;
         const std::string_view part = std::string_view(body).substr(0, max_text - taken);
         taken += part.size();
         t.links(socketley::ascii::iequals(p.subtype, "html") ? std::string_view(text).substr(0, max_text) : part);

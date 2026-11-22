@@ -1,4 +1,5 @@
 #include "mail_mime.h"
+#include "mail_html.h"
 
 #include <algorithm>
 #include <cstring>
@@ -1214,6 +1215,8 @@ std::string preview(std::string_view message, const part& text, size_t bytes)
     const auto flatten = [&](bool cut)
     {
         std::string flat;
+        std::string ref;
+        size_t ref_len = 0;
         bool tag = false;
         // The next '>' is found once and kept until passed, so a run of '<' with none after it is read once.
         size_t gt = 0;
@@ -1240,6 +1243,12 @@ std::string preview(std::string_view message, const part& text, size_t bytes)
                 tag = c == '<';
             else if (tag)
                 continue;
+            else if (tags && c == '&' && html::reference(sv, i, ref, ref_len))
+            {
+                // A character reference shown as the character it names (mail_html, H4).
+                flat += ref == " " && !flat.empty() && flat.back() == ' ' ? std::string() : ref;
+                i += ref_len - 1;
+            }
             else if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
             {
                 if (!flat.empty() && flat.back() != ' ')
