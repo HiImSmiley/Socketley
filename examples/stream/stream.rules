@@ -1,0 +1,17 @@
+# Alert rules for a metrics runtime that scrapes the daemon (socketley create metrics m --rules /abs/stream.rules -s):
+# the stream's own figures, as /metrics names them. One rule a line; continuation lines begin with a space.
+alert StreamConsumerLagging warning for=5m summary="{{ $labels.group }} is {{ $value | humanizeDuration }} behind {{ $labels.topic }}"
+    : socketley_stream_group_lag_seconds > 300
+alert StreamConsumerStuck critical for=15m summary="{{ $labels.group }} has not moved on {{ $labels.topic }} for 15 minutes"
+    : socketley_stream_group_lag > 0 and delta(socketley_stream_group_lag[15m]) >= 0 and socketley_stream_group_lag_seconds > 900
+alert StreamPartitionOffline critical for=0s summary="{{ $labels.name }}: {{ $value }} partitions offline (a write or sync failed)"
+    : socketley_stream_partitions_offline > 0
+alert StreamDiskLow warning for=5m summary="{{ $labels.name }}: {{ $value | humanize1024 }}B free under --dir"
+    : socketley_stream_disk_free_bytes < 2 * 1024 * 1024 * 1024
+alert StreamStorageErrors critical for=0s summary="{{ $labels.name }}: writes or syncs failed"
+    : increase(socketley_stream_storage_errors_total[5m]) > 0
+alert StreamAuthFailures warning for=10m summary="{{ $labels.name }}: {{ $value }} failed sign-ins by {{ $labels.mechanism }} a minute"
+    : rate(socketley_stream_auth_failed_total[5m]) * 60 > 10
+alert StreamRequestErrors warning for=10m summary="{{ $labels.name }}: {{ $labels.api }} answers error {{ $labels.code }}"
+    : rate(socketley_stream_request_errors_total[5m]) > 1
+record stream:bytes_in:rate5m : sum by (name, topic) (rate(socketley_stream_topic_bytes_in_total[5m]))

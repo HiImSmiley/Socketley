@@ -23403,6 +23403,26 @@ are the CLI's, the lag's ends asked of the shards that lead them. A
 subscription ends when the runtime stops or its script is reloaded, when the
 topic does not exist, and after ten failed reads in a row, each said in the
 log.
+.PP
+A metrics runtime that scrapes the daemon alerts on a stream with rules over its
+figures;
+.B examples/stream/stream.rules
+holds a set: a group behind by more than five minutes of record time
+.RB ( socketley_stream_group_lag_seconds ),
+one that has not moved for fifteen, a partition taken offline, free disk under
+two GiB, failed writes or syncs, failed sign\-ins, and errors by API and code.
+A topic's
+.B lag.alert.ms
+says it from the stream itself: a group that falls further behind than that on
+the topic, in record time, calls the stream's
+.BI on_lag( group ", " topic ", " partition ", " lag ", " lag_ms )
+and tells
+.B \-\-notify\-targets
+.BR stream.lag ,
+once until it is back under; a partition a write or sync took offline calls
+.BI on_partition( """offline""" ", " topic ", " partition )
+and tells
+.BR stream.partition .
 .SH SEARCH FLAGS
 A
 .B search
