@@ -225,6 +225,8 @@ private:
     struct list_state
     {
         uint64_t rules{0}, unsupported{0}, invalid{0};
+        // Of its rules, those with modifiers, a pattern or an expression; its $dnsrewrite addresses dropped untrusted.
+        uint64_t extended{0}, untrusted_rewrites{0};
         std::string why;
         int64_t compiled_ms{0};
     };

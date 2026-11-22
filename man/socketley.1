@@ -16323,7 +16323,10 @@ for all but),
 (names, and those below them, the rule does not touch) and
 .B dnsrewrite=
 (an address, NXDOMAIN, REFUSED, NOERROR, or NOERROR;A;\fIaddress\fR and
-NOERROR;AAAA;\fIaddress\fR: the answer instead of the block answer). Element
+NOERROR;AAAA;\fIaddress\fR: the answer instead of the block answer; an address only
+from a list the policy trusts, see
+.BR trust ).
+Element
 hiding, paths and a browser's modifiers are skipped and counted. The lists are
 read and compiled away from the queries when the runtime starts, and again
 once a second finds a file edited, replaced or removed; until the first are in
@@ -16864,6 +16867,20 @@ Nothing blocked for the group, or for every client, until then or until the
 line goes; neither the lists nor a
 .B deny
 line.
+.TP
+.BI "trust " list
+The list, written as
+.B \-\-blocklist
+or
+.B \-\-allowlist
+names it, may redirect: its
+.B $dnsrewrite
+addresses are answered. Every other list only blocks and allows, its
+.B $dnsrewrite
+to an address dropped and the name given the block answer, so a list taken
+over on its server cannot send a bank's name to an address of its own. Counted
+per list as untrusted rewrites by
+.BR lists .
 .TP
 .BI "device " "name id" " \fR[\fPgroup=" g \fR]
 A client that names

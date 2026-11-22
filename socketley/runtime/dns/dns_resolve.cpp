@@ -716,7 +716,11 @@ void resolve_role::stop()
 
 std::string resolve_role::lists_flags() const
 {
-    return std::string(m_owner.get_blocklist()) + '\n' + std::string(m_owner.get_allowlist());
+    // The policy's trust lines are part of what the image was made from: a list trusted or no longer is compiled again.
+    std::string f = std::string(m_owner.get_blocklist()) + '\n' + std::string(m_owner.get_allowlist());
+    for (const auto& t : m_policy.trusted())
+        f += '\n' + t;
+    return f;
 }
 
 resolve_role::list_stamp resolve_role::stamp_of(const std::string& path)
@@ -899,9 +903,14 @@ void resolve_role::load_lists()
     if (std::max<uint32_t>(m_owner.get_shards(), 1) > 1)
         b->file = m_lists_image;
     // Read and compiled off the loop: a million rules take a second, which no query should wait for.
+    // Which lists may redirect, as the policy says (trust lines), by the name the flags give them.
+    std::vector<char> trusted(sources.size(), 0);
     for (size_t i = 0; i < sources.size(); ++i)
+    {
+        trusted[i] = m_policy.trusts(names[i]) ? 1 : 0;
         sources[i].first = m_list_sources[i];
-    b->th = std::thread([b, sources] {
+    }
+    b->th = std::thread([b, sources, trusted] {
         filter_builder fb;
         b->states.resize(sources.size());
         for (size_t i = 0; i < sources.size(); ++i)
@@ -923,13 +932,15 @@ void resolve_role::load_lists()
                 continue;
             }
             filter_builder::counts c;
-            if (!fb.add_list(static_cast<uint16_t>(i), text, sources[i].second, c))
+            if (!fb.add_list(static_cast<uint16_t>(i), text, sources[i].second, c, trusted[i] != 0))
             {
                 st.why = "more rules than a resolver takes";
                 b->why += b->names[i] + " holds more rules than a resolver takes; ";
             }
             st.rules = c.rules;
             st.unsupported = c.unsupported;
+            st.extended = c.extended;
+            st.untrusted_rewrites = c.untrusted_rewrites;
             st.invalid = c.invalid;
         }
         b->image = fb.build();

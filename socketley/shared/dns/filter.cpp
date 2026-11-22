@@ -420,7 +420,7 @@ struct filter_view::ext_rule
     filter_parsed p;
 };
 
-bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowing, counts& out)
+bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowing, counts& out, bool trusted)
 {
     const size_t before = m_rules.size();
     uint32_t line_no = 0;
@@ -466,6 +466,7 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
         if (adblock)
         {
             filter_parsed p;
+            std::string rule_text;
             const verdict_of_text v = parse_rule(r, p);
             if (v != verdict_of_text::ok)
             {
@@ -473,6 +474,28 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
                 continue;
             }
             const bool allow = exception || allowing;
+            // An address is a redirect; an rcode only blocks.
+            if (!trusted && !p.rewrite.empty() && p.rewrite != "nxdomain" && p.rewrite != "refused" &&
+                p.rewrite != "nodata")
+            {
+                const size_t mod = r.rfind("dnsrewrite=");
+                ++out.untrusted_rewrites;
+                // The rule as written without its $dnsrewrite, so the extension reads back the same.
+                std::string kept(r.substr(0, mod));
+                const size_t end = r.find(',', mod);
+                if (end != std::string_view::npos)
+                    kept += r.substr(end + 1);
+                while (!kept.empty() && (kept.back() == ',' || kept.back() == '$'))
+                    kept.pop_back();
+                filter_parsed again;
+                if (parse_rule(kept, again) != verdict_of_text::ok)
+                {
+                    ++out.unsupported;
+                    continue;
+                }
+                p = std::move(again);
+                rule_text = std::move(kept);
+            }
             if (p.badfilter)
             {
                 m_badfilters.insert(badfilter_key(allow, p.pattern, p.mods));
@@ -489,7 +512,7 @@ bool filter_builder::add_list(uint16_t list, std::string_view text, bool allowin
             rule nr{p.name, list, kind, p.scope, line_no, {}};
             if (!plain)
             {
-                nr.ext = std::string(r);
+                nr.ext = rule_text.empty() ? std::string(r) : std::move(rule_text);
                 ++out.extended;
             }
             m_rules.push_back(std::move(nr));

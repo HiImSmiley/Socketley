@@ -230,9 +230,17 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
             if (pass == 0)
             {
                 if (kw != "client" && kw != "record" && kw != "hosts" && kw != "allow" && kw != "deny" &&
-                    kw != "rewrite" && kw != "pause" && kw != "device")
-                    return fail("'" + std::string(kw) +
-                                "' is not one of group, client, record, hosts, allow, deny, rewrite, pause, device");
+                    kw != "rewrite" && kw != "pause" && kw != "device" && kw != "trust")
+                    return fail("'" + std::string(kw) + "' is not one of group, client, record, hosts, allow, deny, "
+                                                        "rewrite, pause, device, trust");
+                continue;
+            }
+            if (kw == "trust")
+            {
+                const std::string_view source = next_word(words);
+                if (source.empty() || !next_word(words).empty())
+                    return fail("trust needs one list, as --blocklist or --allowlist names it");
+                next.m_trusted.emplace_back(source);
                 continue;
             }
             const auto group_index = [&](std::string_view n) -> long {

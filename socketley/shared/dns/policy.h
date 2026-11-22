@@ -11,6 +11,9 @@
 //   rewrite <name> <address or name> [group=<g>] answered with the address, or as an alias of the name
 //   pause [group=<g>] [until=<unix s>]         nothing blocked for the group, or for everyone
 //   device <name> <id> [group=<g>]             a client that names the id (DoT's SNI, DoH's path) is this device
+//   trust <list>                               a list (as --blocklist names it) whose answers may redirect: its
+//                                              $dnsrewrite addresses and RPZ local data are taken; any other list
+//                                              only blocks and allows
 //
 // Of allow and deny the longest name that holds the question decides, allow when both name it; a line past its
 // until= is no longer in force. A device's id is the first label of the name a DoT client asks for and the path's
@@ -114,6 +117,15 @@ public:
     size_t devices() const { return m_devices.size(); }
     const std::vector<policy_device>& device_list() const { return m_devices; }
     size_t rules() const { return m_rules.size() + m_rewrites.size() + m_pauses.size(); }
+    // Whether the list `source` (a file or URL as --blocklist names it) is trusted to redirect.
+    bool trusts(std::string_view source) const
+    {
+        for (const auto& t : m_trusted)
+            if (t == source)
+                return true;
+        return false;
+    }
+    const std::vector<std::string>& trusted() const { return m_trusted; }
 
     // The records for `qname` (lower case wire form) of `qtype` a client of `group` is given, a CNAME for any type;
     // `held` says whether the policy answers the name at all for that client, so a type it lacks is NODATA.
@@ -132,6 +144,7 @@ private:
     std::vector<policy_rewrite> m_rewrites;
     std::vector<std::pair<long, int64_t>> m_pauses;   // group (-1 every one), until
     std::vector<policy_device> m_devices;
+    std::vector<std::string> m_trusted;
 };
 
 }   // namespace socketley::dns

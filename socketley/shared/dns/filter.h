@@ -48,12 +48,15 @@ public:
         uint64_t unsupported{0}; // a browser's modifiers, element hiding, a $dnsrewrite of another form
         uint64_t extended{0};    // of the rules, those with modifiers, a pattern or an expression
         uint64_t badfiltered{0}; // rules a $badfilter took away
+        uint64_t untrusted_rewrites{0}; // $dnsrewrite addresses of a list the policy does not trust, dropped
         uint64_t invalid{0};     // not a host name
     };
 
     // The rules of list `list` (its index in the order given), read from `text`; `allowing` makes every rule of a
-    // plain or hosts line an allowing one, as an allowlist's are. False when the image would pass its limits.
-    bool add_list(uint16_t list, std::string_view text, bool allowing, counts& out);
+    // plain or hosts line an allowing one, as an allowlist's are. A list not `trusted` only blocks and allows: its
+    // $dnsrewrite to an address is dropped (the rule blocks with the block answer), so a list taken over cannot send
+    // a name elsewhere. False when the image would pass its limits.
+    bool add_list(uint16_t list, std::string_view text, bool allowing, counts& out, bool trusted = false);
 
     // The image of every rule added, with a key drawn for it; empty when the generator failed.
     std::string build() const;

@@ -1149,6 +1149,10 @@ std::string resolve_role::lists_text() const
             out += "\t" + std::to_string(s.rules) + " rules";
             if (s.unsupported)
                 out += ", " + std::to_string(s.unsupported) + " not supported";
+            if (s.extended)
+                out += ", " + std::to_string(s.extended) + " with modifiers or patterns";
+            if (s.untrusted_rewrites)
+                out += ", " + std::to_string(s.untrusted_rewrites) + " $dnsrewrite addresses dropped (not trusted)";
             if (s.invalid)
                 out += ", " + std::to_string(s.invalid) + " not names";
             if (s.compiled_ms)
