@@ -1,6 +1,9 @@
 // A stream's --routes: each rule reads the partitions this shard leads, one record a partition at a time, and hands it
 // to its target, keeping where it stands over a restart and writing a record it cannot deliver to <topic>.dlq.
 #include "stream_run.h"
+#ifndef SOCKETLEY_NO_LUA
+#include "../../shared/lua/lua_context.h"
+#endif
 
 #include <charconv>
 #include <sys/stat.h>
@@ -368,6 +371,263 @@ void stream_run::route_dead(size_t i, const std::string& topic, int32_t part, ro
         topics_changed();
         ask(m_shard, std::move(record), written);
     });
+}
+
+void stream_run::pump_transforms(int64_t now_ms)
+{
+#ifndef SOCKETLEY_NO_LUA
+    lua_context* lua = m_owner.lua();
+    if (!lua || m_stopped)
+        return;
+    lua_State* L = lua->state().lua_state();
+    const int top = lua_gettop(L);
+    lua_getfield(L, LUA_REGISTRYINDEX, "socketley_stream_transforms");
+    if (lua_type(L, -1) != LUA_TTABLE)
+    {
+        lua_settop(L, top);
+        return;
+    }
+    if (!m_tx_loaded)
+    {
+        // Where each transform stood at the last stop, by its group.
+        m_tx_loaded = true;
+        std::string saved;
+        if (socketley::read_file(m_state_dir + "/meta/transforms-" + std::to_string(m_shard), saved))
+            for (std::string_view rest = saved; !rest.empty();)
+            {
+                const size_t nl = rest.find('\n');
+                const std::string_view line = rest.substr(0, nl);
+                rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+                const size_t a = line.find('\t'), b = a == std::string_view::npos ? a : line.find('\t', a + 1),
+                             c = b == std::string_view::npos ? b : line.find('\t', b + 1);
+                if (c == std::string_view::npos)
+                    continue;
+                int32_t part = 0;
+                int64_t next = -1;
+                std::from_chars(line.data() + b + 1, line.data() + c, part);
+                std::from_chars(line.data() + c + 1, line.data() + line.size(), next);
+                m_tx_cursors[{std::string(line.substr(0, a)), std::string(line.substr(a + 1, b - a - 1)), part}].next =
+                    next;
+            }
+    }
+    const int list = lua_gettop(L);
+    const auto n = static_cast<int>(lua_objlen(L, list));
+    for (int i = 1; i <= n; ++i)
+    {
+        lua_rawgeti(L, list, i);
+        const int entry = lua_gettop(L);
+        const auto str = [&](const char* k) {
+            lua_getfield(L, entry, k);
+            size_t len = 0;
+            const char* p = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &len) : nullptr;
+            std::string out = p ? std::string(p, len) : std::string();
+            lua_pop(L, 1);
+            return out;
+        };
+        const std::string from = str("from"), to = str("to"), group = str("group");
+        auto it = m_parts.find(from);
+        if (it == m_parts.end())
+        {
+            lua_settop(L, entry - 1);
+            continue;
+        }
+        for (auto& pp : it->second)
+        {
+            if (!pp || !pp->log)
+                continue;
+            partition& p = *pp;
+            transform_cursor& cur = m_tx_cursors[{group, from, p.index}];
+            if (cur.next < 0)
+            {
+                cur.next = p.log->high_watermark();
+                m_tx_dirty = true;
+            }
+            if (cur.busy || cur.next >= p.log->high_watermark())
+                continue;
+            cur.next = std::max(cur.next, p.log->start());
+            route_record rec;
+            if (!route_read(p, cur.next, rec))
+                continue;
+            // The record as a table, the function called on it, what it returned made records.
+            lua_getfield(L, entry, "fn");
+            lua_createtable(L, 0, 7);
+            lua_pushlstring(L, rec.topic.data(), rec.topic.size());
+            lua_setfield(L, -2, "topic");
+            lua_pushinteger(L, p.index);
+            lua_setfield(L, -2, "partition");
+            lua_pushnumber(L, static_cast<lua_Number>(rec.offset));
+            lua_setfield(L, -2, "offset");
+            lua_pushnumber(L, static_cast<lua_Number>(rec.timestamp));
+            lua_setfield(L, -2, "timestamp");
+            if (!rec.key_null)
+            {
+                lua_pushlstring(L, rec.key.data(), rec.key.size());
+                lua_setfield(L, -2, "key");
+            }
+            lua_pushlstring(L, rec.value.data(), rec.value.size());
+            lua_setfield(L, -2, "value");
+            lua_createtable(L, 0, static_cast<int>(rec.headers.size()));
+            for (const auto& [hk, hv] : rec.headers)
+            {
+                lua_pushlstring(L, hv.data(), hv.size());
+                lua_setfield(L, -2, hk.c_str());
+            }
+            lua_setfield(L, -2, "headers");
+            std::vector<std::string> outputs;
+            bool failed = false;
+            std::string why;
+            if (lua_pcall(L, 1, 1, 0) != 0)
+            {
+                failed = true;
+                why = lua_tostring(L, -1) ? lua_tostring(L, -1) : "the function failed";
+            }
+            else
+            {
+                const auto one = [&](int idx) {
+                    if (lua_type(L, idx) != LUA_TTABLE)
+                        return;
+                    std::string topic = to, key, value, headers;
+                    bool key_null = true, value_null = false;
+                    lua_getfield(L, idx, "topic");
+                    if (lua_type(L, -1) == LUA_TSTRING)
+                        topic = lua_tostring(L, -1);
+                    lua_pop(L, 1);
+                    lua_getfield(L, idx, "key");
+                    if (lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER)
+                    {
+                        size_t len = 0;
+                        const char* kp = lua_tolstring(L, -1, &len);
+                        key.assign(kp, len);
+                        key_null = false;
+                    }
+                    lua_pop(L, 1);
+                    lua_getfield(L, idx, "value");
+                    if (lua_type(L, -1) == LUA_TNIL)
+                        value_null = true;
+                    else
+                    {
+                        size_t len = 0;
+                        const char* vp = lua_tolstring(L, -1, &len);
+                        if (vp)
+                            value.assign(vp, len);
+                    }
+                    lua_pop(L, 1);
+                    lua_getfield(L, idx, "headers");
+                    if (lua_type(L, -1) == LUA_TTABLE)
+                    {
+                        lua_pushnil(L);
+                        while (lua_next(L, -2) != 0)
+                        {
+                            if (lua_type(L, -2) == LUA_TSTRING && lua_type(L, -1) == LUA_TSTRING)
+                            {
+                                const std::string hk = lua_tostring(L, -2), hv = lua_tostring(L, -1);
+                                if (hk.find_first_of("=\n") == std::string::npos && hv.find('\n') == std::string::npos)
+                                    headers += hk + "=" + hv + "\n";
+                            }
+                            lua_pop(L, 1);
+                        }
+                    }
+                    lua_pop(L, 1);
+                    if (!topic.empty())
+                        outputs.push_back(publish_request(topic, key, key_null, value, headers, value_null));
+                };
+                const int res = lua_gettop(L);
+                if (lua_type(L, res) == LUA_TTABLE)
+                {
+                    lua_getfield(L, res, "value");
+                    const bool single = lua_type(L, -1) != LUA_TNIL;
+                    lua_pop(L, 1);
+                    lua_getfield(L, res, "key");
+                    const bool keyed = lua_type(L, -1) != LUA_TNIL;
+                    lua_pop(L, 1);
+                    if (single || keyed)
+                        one(res);
+                    else
+                        for (int k = 1, m = static_cast<int>(lua_objlen(L, res)); k <= m; ++k)
+                        {
+                            lua_rawgeti(L, res, k);
+                            one(lua_gettop(L));
+                            lua_pop(L, 1);
+                        }
+                }
+            }
+            lua_settop(L, entry);
+            const int64_t offset = rec.offset;
+            const auto key = std::make_tuple(group, from, p.index);
+            if (failed)
+            {
+                // A record the function cannot take goes to the dead letters of its topic, and the transform goes on.
+                ++m_tx_failed;
+                std::string lines = "socketley-dlq-reason=" + escape_tab(why) + "\nsocketley-origin=" + from + "/" +
+                                    std::to_string(p.index) + "/" + std::to_string(offset) + "\nsocketley-transform=" +
+                                    escape_tab(group) + "\n";
+                outputs.clear();
+                outputs.push_back(publish_request(from + ".dlq", rec.key, rec.key_null, rec.value, lines));
+            }
+            if (outputs.empty())
+            {
+                ++m_tx_dropped;
+                cur.next = offset + 1;
+                m_tx_dirty = true;
+                continue;
+            }
+            cur.busy = true;
+            auto left = std::make_shared<size_t>(outputs.size());
+            auto ok_all = std::make_shared<bool>(true);
+            for (auto& o : outputs)
+                ask(m_shard, std::move(o), [this, key, offset, left, ok_all, failed](bool ok, std::string_view reply) {
+                    if (!ok || reply.starts_with("error: "))
+                        *ok_all = false;
+                    if (--*left > 0)
+                        return;
+                    auto c = m_tx_cursors.find(key);
+                    if (c == m_tx_cursors.end())
+                        return;
+                    c->second.busy = false;
+                    if (*ok_all)
+                    {
+                        c->second.next = offset + 1;
+                        m_tx_dirty = true;
+                        if (!failed)
+                            ++m_tx_done;
+                    }
+                });
+        }
+        lua_settop(L, entry - 1);
+    }
+    lua_settop(L, top);
+    if (m_tx_dirty && now_ms - m_tx_saved_ms >= 1000)
+        save_transform_cursors();
+#else
+    (void)now_ms;
+#endif
+}
+
+void stream_run::save_transform_cursors()
+{
+    std::string out;
+    for (const auto& [k, c] : m_tx_cursors)
+        if (c.next >= 0)
+            out += escape_tab(std::get<0>(k)) + "\t" + std::get<1>(k) + "\t" + std::to_string(std::get<2>(k)) + "\t" +
+                   std::to_string(c.next) + "\n";
+    std::string why;
+    if (!socketley::replace_file(m_state_dir + "/meta/transforms-" + std::to_string(m_shard), out,
+                                 socketley::durability::data, &why))
+        return;
+    m_tx_dirty = false;
+    m_tx_saved_ms = wall::now_ms_coarse();
+    for (const auto& [k, c] : m_tx_cursors)
+        if (c.next >= 0)
+        {
+            socketley::bytes::writer w(command_prefix);
+            w.u8(static_cast<uint8_t>(verb::commit));
+            w.bytes("__transform." + std::get<0>(k));
+            w.bytes(std::get<1>(k));
+            w.u32(static_cast<uint32_t>(std::get<2>(k)));
+            w.u64(static_cast<uint64_t>(c.next));
+            w.bytes(std::string());
+            ask(m_shard, w.take(), [](bool, std::string_view) {});
+        }
 }
 
 void stream_run::save_route_cursors()

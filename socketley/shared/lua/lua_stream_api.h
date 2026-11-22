@@ -14,6 +14,7 @@
 //   topic(runtime, topic [, fn])                                    -> {id=, partitions=, config={k=v}} | nil, why
 //   create_topic(runtime, topic [, {partitions=, config={k=v}}] [, fn]) -> true | nil, why
 //   delete_topic(runtime, topic [, fn])                             -> true | nil, why
+//   transform{from=, to=, group=, fn=function(rec) return rec | nil | {rec, ...} end} -> id   (the stream's own script)
 // A call is made as `Runtime:<this runtime's name>`, which the channel stamps and an --acl of the stream judges.
 #ifndef SOCKETLEY_NO_LUA
 
@@ -40,6 +41,7 @@ public:
 private:
     static int subscribe_thunk(lua_State* L);
     static int unsubscribe_thunk(lua_State* L);
+    static int transform_thunk(lua_State* L);
 
     std::unique_ptr<feed> m_feed;
 

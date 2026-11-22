@@ -497,6 +497,9 @@ void lua_stream_client::install(sol::state& lua, sol::table& sk)
     lua_pushlightuserdata(L, this);
     lua_pushcclosure(L, &unsubscribe_thunk, 1);
     lua_setfield(L, -2, "unsubscribe");
+    lua_pushlightuserdata(L, this);
+    lua_pushcclosure(L, &transform_thunk, 1);
+    lua_setfield(L, -2, "transform");
     lua_pop(L, 1);
 }
 
@@ -552,6 +555,63 @@ int lua_stream_client::subscribe_thunk(lua_State* L)
     if (id == 0)
         return refuse_with(why);
     lua_pushinteger(L, id);
+    return 1;
+}
+
+// A transform the stream's own script declares: kept in the registry under socketley_stream_transforms, a table of
+// {from=, to=, group=, fn=}, which the stream's shards read each turn of their pump (stream_run::pump_transforms).
+int lua_stream_client::transform_thunk(lua_State* L)
+{
+    auto* self = static_cast<lua_stream_client*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const auto refuse_with = [L](const char* why) {
+        lua_pushnil(L);
+        lua_pushstring(L, why);
+        return 2;
+    };
+    if (!self || self->m_owner.get_type() != runtime_stream)
+        return refuse_with("socketley.stream.transform runs in a stream's own script");
+    if (lua_gettop(L) != 1 || lua_type(L, 1) != LUA_TTABLE)
+        return refuse_with("usage: socketley.stream.transform{from=, to=, group=, fn=function(rec) ... end}");
+    std::string from, to, group;
+    lua_getfield(L, 1, "from");
+    const bool has_from = bytes_at(L, -1, from) && !from.empty();
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "to");
+    if (lua_type(L, -1) != LUA_TNIL && !bytes_at(L, -1, to))
+        to.clear();
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "group");
+    if (lua_type(L, -1) != LUA_TNIL)
+        bytes_at(L, -1, group);
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "fn");
+    const bool has_fn = lua_type(L, -1) == LUA_TFUNCTION;
+    lua_pop(L, 1);
+    if (!has_from || !has_fn)
+        return refuse_with("socketley.stream.transform: from= names the topic read and fn= the function");
+    if (group.empty())
+        group = from + "->" + (to.empty() ? std::string("*") : to);
+    lua_getfield(L, LUA_REGISTRYINDEX, "socketley_stream_transforms");
+    if (lua_type(L, -1) != LUA_TTABLE)
+    {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, "socketley_stream_transforms");
+    }
+    const auto n = static_cast<int>(lua_objlen(L, -1)) + 1;
+    lua_createtable(L, 0, 4);
+    lua_pushlstring(L, from.data(), from.size());
+    lua_setfield(L, -2, "from");
+    lua_pushlstring(L, to.data(), to.size());
+    lua_setfield(L, -2, "to");
+    lua_pushlstring(L, group.data(), group.size());
+    lua_setfield(L, -2, "group");
+    lua_getfield(L, 1, "fn");
+    lua_setfield(L, -2, "fn");
+    lua_rawseti(L, -2, n);
+    lua_pop(L, 1);
+    lua_pushinteger(L, n);
     return 1;
 }
 

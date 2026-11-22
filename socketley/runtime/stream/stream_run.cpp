@@ -455,6 +455,7 @@ void stream_run::tick()
     if (m_web)
         m_web->tick(now);
     pump_routes(now);
+    pump_transforms(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -3466,6 +3467,9 @@ std::string stream_run::stats() const
     st::put(out, "route_delivered", delivered);
     st::put(out, "route_retried", retried);
     st::put(out, "route_dead_letters", dead);
+    st::put(out, "transform_records", m_tx_done);
+    st::put(out, "transform_dropped", m_tx_dropped);
+    st::put(out, "transform_failed", m_tx_failed);
     for (size_t i = 0; i < m_route_counts.size(); ++i)
     {
         const std::string n = std::to_string(i + 1);

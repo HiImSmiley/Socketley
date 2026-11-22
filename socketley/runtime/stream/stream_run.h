@@ -698,6 +698,21 @@ private:
     mutable std::vector<std::string> m_audit_pending;
     // Who the request being served is: a client's principal, or Runtime:<name> for another runtime's.
     std::string m_actor;
+    // socketley.stream.transform: each transform the stream's script declared reads the partitions this shard leads
+    // of its `from`, calls its function on each record and publishes what it returns; its place, by group, topic and
+    // partition, moves once every output is taken (at least once), kept in meta/transforms-<shard> and committed as
+    // group __transform.<group>.
+    struct transform_cursor
+    {
+        int64_t next{-1};
+        bool busy{false};
+    };
+    std::map<std::tuple<std::string, std::string, int32_t>, transform_cursor> m_tx_cursors;
+    uint64_t m_tx_done{0}, m_tx_dropped{0}, m_tx_failed{0};
+    bool m_tx_dirty{false}, m_tx_loaded{false};
+    int64_t m_tx_saved_ms{0};
+    void pump_transforms(int64_t now_ms);
+    void save_transform_cursors();
     // The stream's own script told: on_topic(event, topic), on_group(event, group).
     void tell_script(bool topic, std::string_view event, std::string_view name);
     // A fingerprint of what `user`'s line in its table holds now, 0 when it has none.
