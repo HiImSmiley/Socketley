@@ -42,6 +42,10 @@ struct share_rule
 
 inline constexpr uint8_t share_smb = 1, share_webdav = 2;
 
+// Whether `sa` is this machine's or a private network's (loopback, RFC 1918, CGNAT, link-local, ULA): where a guest
+// share without `from` is offered.
+bool address_is_private(const sockaddr* sa);
+
 // What a share grants `user` (an id; empty for a guest), a member of `groups`, as fs::grant_* bits.
 uint8_t grants_of(const share_rule& r, std::string_view user, const std::vector<std::string>& groups = {});
 

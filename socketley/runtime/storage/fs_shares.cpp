@@ -241,6 +241,20 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
     return ended();
 }
 
+bool address_is_private(const sockaddr* sa)
+{
+    static const std::vector<ip_block> ranges = []
+    {
+        std::vector<ip_block> v;
+        for (const char* text : {"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+                                 "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"})
+            if (ip_block b; ip_block::parse(text, b))
+                v.push_back(b);
+        return v;
+    }();
+    return sa && ip_block::any_contains(ranges, sa);
+}
+
 uint8_t grants_of(const share_rule& r, std::string_view user, const std::vector<std::string>& groups)
 {
     if (user.empty())

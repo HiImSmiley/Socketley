@@ -1578,7 +1578,7 @@ void connection::do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, s
             return;
         }
     }
-    const bool ro = t.ipc || t.share.read_only || s->guest;
+    const bool ro = t.ipc || t.share.read_only || (s->guest && !t.share.guest_writes);
     const uint32_t id = t.id;
     const bool ipc = t.ipc;
     s->trees.emplace(id, std::move(t));
@@ -1732,7 +1732,7 @@ void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uin
 {
     session& s = m_sessions.at(sid);
     tree& t = s.trees.at(tid);
-    const bool ro = t.share.read_only || s.guest;
+    const bool ro = t.share.read_only || (s.guest && !t.share.guest_writes);
     const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
     if ((ro && writes) || (q.options & opt_directory))
     {
@@ -1990,7 +1990,7 @@ void connection::create_recycled(const std::shared_ptr<work>& w, uint64_t sid, u
     }
     session& s = m_sessions.at(sid);
     const fs::share share = s.trees.at(tid).share;
-    if ((share.read_only || s.guest) && (q.desired_access & (access_delete | access_maximum | access_generic_all)))
+    if ((share.read_only || (s.guest && !share.guest_writes)) && (q.desired_access & (access_delete | access_maximum | access_generic_all)))
     {
         r(status::access_denied, {});
         return;
@@ -2252,7 +2252,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
         create_stream(w, sid, tid, std::move(q), std::move(key), std::move(stream), std::move(r));
         return;
     }
-    const bool ro = t.share.read_only || s.guest;
+    const bool ro = t.share.read_only || (s.guest && !t.share.guest_writes);
     const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
     if (ro && writes)
     {

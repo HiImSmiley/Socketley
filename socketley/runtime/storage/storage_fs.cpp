@@ -2697,7 +2697,10 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
 std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& s)
 {
     auto c = judge(w);
-    c->share_grants = c->anonymous ? 0 : s.grants;
+    // A guest is what its guest share lets it be: a reader, a writer with `write = *`.
+    c->share_grants = !c->anonymous ? s.grants
+                      : s.guest_ok  ? static_cast<uint8_t>(fs::grant_read | (s.guest_writes ? fs::grant_write : 0))
+                                    : 0;
     c->share_bucket = s.bucket;
     c->share_prefix = s.prefix;
     return c;
@@ -2726,7 +2729,14 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     const share_set* file = m_run.current_shares();
     if (!file)
     {
-        // Without --shares every bucket the user may list is a share of its name.
+        // Without --shares every bucket the user may list is a share of its name; a guest's only on this machine and
+        // private networks.
+        if (w.guest)
+        {
+            sockaddr_storage peer{};
+            if (!sockaddr_of(w.address, peer) || !address_is_private(reinterpret_cast<const sockaddr*>(&peer)))
+                return out;
+        }
         for (const bucket_info& b : m_run.m_store.buckets())
             if (m_run.lists_bucket(c, b))
             {
@@ -2755,14 +2765,21 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
             continue;
         const auto b = std::find_if(all.begin(), all.end(), [&r](const bucket_info& i) { return i.name == r.bucket; });
         const uint8_t grants = grants_of(r, user, groups);
-        if (b == all.end() || (!grants && !m_run.lists_bucket(c, *b)))
+        // A guest is offered only a guest share (with --anonymous), and one without `from` only on this machine and
+        // private networks, never from the Internet (share_P76 6.3.4).
+        const bool guest_share = anonymous && r.guest;
+        if (w.guest && (!guest_share || (r.from.empty() && (!addressed ||
+                                                            !address_is_private(reinterpret_cast<const sockaddr*>(&peer))))))
+            continue;
+        if (b == all.end() || (!w.guest && !grants && !m_run.lists_bucket(c, *b)))
             continue;
         fs::share s;
         s.name       = r.name;
         s.bucket     = r.bucket;
         s.prefix     = r.prefix;
         s.read_only  = r.read_only;
-        s.guest_ok   = anonymous && r.guest;
+        s.guest_ok   = guest_share;
+        s.guest_writes = guest_share && std::find(r.write.begin(), r.write.end(), "*") != r.write.end();
         s.comment    = r.comment;
         s.browseable = r.browseable;
         s.grants     = grants;

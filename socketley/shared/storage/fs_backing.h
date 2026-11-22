@@ -53,6 +53,8 @@ struct share
     // The recycle view's name at the share's root (`recycle_name`, "#recycle" by default): the files whose latest
     // version is a delete marker, where they were; empty in a bucket that keeps no versions or with `off`.
     std::string recycle{};
+    // A guest may write too (`guest = on` with `write = *`); a guest only reads otherwise.
+    bool        guest_writes{false};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.

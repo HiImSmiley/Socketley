@@ -15627,7 +15627,16 @@ nothing is written through the share.
 .BR on :
 a guest
 .RB ( \-\-anonymous )
-reaches it, reading what an anonymous S3 request may.
+reaches it and reads its files, and writes them only when
+.B write
+names
+.BR * .
+Without
+.BR from ,
+a guest reaches it only from this machine and private networks (127/8, 10/8,
+172.16/12, 192.168/16, 100.64/10, link-local, fc00::/7), never from the Internet.
+A guest session cannot sign, which Windows 11 24H2 refuses; macOS, Linux and
+media players take it.
 .TP
 .B browseable
 .BR off :
@@ -15726,8 +15735,12 @@ a fifth, each finished within 10 seconds, and an NTLM NEGOTIATE or SPNEGO
 mechanism list of more than 1 KiB is refused, so a client that has not signed
 in holds next to nothing. With
 .BR \-\-anonymous ,
-a client that signs in with no name is a guest, which reads what an anonymous S3
-request may read and writes nothing.
+a client that signs in with no name is a guest: it reaches only the shares with
+.B guest = on
+(without a share file, every bucket, and then only from this machine and private
+networks), reads them, and writes only where
+.B write = *
+lets it.
 Every request of a session must be signed (HMAC-SHA256 for 2.x, AES-CMAC for 3.0,
 AES-GMAC or AES-CMAC for 3.1.1), so nothing it says is changed on the wire, a
 CANCEL included, and each is taken once: a message id outside the credits granted,
