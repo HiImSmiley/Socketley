@@ -4856,6 +4856,15 @@ std::string storage_run::drive_verb_join(const std::vector<std::string>& words, 
             n += static_cast<size_t>(std::strtoull(p.c_str(), nullptr, 10));
         return "disconnected " + std::to_string(n) + (n == 1 ? " connection\n" : " connections\n");
     }
+    // `--tsv`: the rows as they are, tab-separated and without a head, for the dashboard.
+    if (std::find(words.begin(), words.end(), "--tsv") != words.end())
+    {
+        std::string out;
+        for (const std::string& p : parts)
+            for (const char ch : p)
+                out += ch == '\x1f' ? '\t' : ch;
+        return out;
+    }
     std::vector<std::vector<std::string>> rows;
     if (v == "shares")
         rows.push_back({"NAME", "BUCKET", "FOLDER", "SETTINGS"});

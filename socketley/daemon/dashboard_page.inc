@@ -539,6 +539,7 @@ function actions(r) {
     r.type === 'stream' && on ? { icon: 'stream', label: 'Mirrors', full: true, fn: () => streamText(r, ['mirror', 'list'], 'Mirrors of ' + r.name, 'No mirror: --replicate names the sources, mirror add makes one.') } : null,
     r.type === 'stream' && on ? { icon: 'users', label: 'Share groups', full: true, fn: () => streamText(r, ['share-groups'], 'Share groups of ' + r.name, 'No share group.') } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'Nodes', full: true, fn: () => streamText(r, ['nodes'], 'Nodes of ' + r.name, 'One node: --nodes makes a cluster.') } : null,
+    r.type === 'storage' && on ? { icon: 'users', label: 'Drives', full: true, fn: () => drivesDlg(r) } : null,
     r.type === 'dns' && on && shown && shown.name === n && shown.conf && (shown.conf.recursion || shown.conf.forward)
       ? { icon: 'dns', label: 'Resolver', full: true, fn: () => resolverDlg(r) } : null,
     { icon: 'edit', label: 'Edit', full: true, fn: () => editDlg(r) },
@@ -1140,6 +1141,47 @@ async function streamText(r, verb, title, empty) {
   const x = await run('stream', r.name, ...verb);
   const pre = el('pre', { style: 'font-family:var(--mono);font-size:12px;white-space:pre-wrap;margin:0', text: (x.out || '').trim() || empty });
   const D = modal(title, [pre], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => D.close())], true);
+}
+
+// ─── a storage runtime's network drives ─────────────────────────────────────
+// What socketley <storage> sessions, opens and shares say, a tab each; a session ended from its row.
+async function drivesDlg(r) {
+  const n = r.name, V = (...w) => run('verb', n, ...w, '--tsv');
+  const body = el('div'), tabs = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px' });
+  const L = modal('Network drives of ' + n, [tabs, body], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => L.close())], true);
+  const rows = t => (t || '').split('\n').filter(Boolean).map(l => l.split('\t'));
+  const table = (head, list, empty) => {
+    const T = el('table', { class: 'mtbl' });
+    T.append(el('tr', {}, ...head.map(h => el('th', { text: h }))));
+    for (const cells of list) T.append(el('tr', {}, ...cells.map(c => c instanceof Node ? el('td', {}, c) : el('td', { text: c }))));
+    if (!list.length) T.append(el('tr', {}, el('td', { class: 'mut', colspan: String(head.length), text: empty })));
+    return T;
+  };
+  const views = {
+    async Sessions() {
+      const x = await V('sessions');
+      body.replaceChildren(table(['Shard', 'Session', 'User', 'Address', 'Dialect', 'Security', 'Open', 'Since (UTC)', 'Device', ''],
+        rows(x.out).map(c => [...c, btn('stop', 'Disconnect', async () => {
+          if (!await ask({ title: 'Disconnect ' + c[2] + '?', text: 'The connection ends at once; a client that still has the password signs in again.', ok: 'Disconnect', danger: true })) return;
+          const d = await run('verb', n, 'disconnect', c[1]); toast((d.out || 'Disconnected').trim()); views.Sessions();
+        }, 'sm bad')]), x.code ? (x.out || 'The sessions could not be read').trim() : 'No one is signed in.'));
+    },
+    async Opens() {
+      const x = await V('opens');
+      body.replaceChildren(table(['Shard', 'Session', 'User', 'Share', 'Path', 'Mode', 'Lease'], rows(x.out), x.code ? (x.out || 'The open files could not be read').trim() : 'No file is open.'));
+    },
+    async Shares() {
+      const x = await V('shares');
+      body.replaceChildren(table(['Name', 'Bucket', 'Folder', 'Settings'], rows(x.out), x.code ? (x.out || 'The shares could not be read').trim() : 'No share.'));
+    },
+  };
+  const show = async k => {
+    for (const b of tabs.children) b.classList.toggle('pri', b.dataset.k === k);
+    body.replaceChildren();
+    try { await views[k](); } catch (e) { fail(e); }
+  };
+  for (const k of Object.keys(views)) { const b = btn(null, k, () => show(k), 'sm'); b.dataset.k = k; tabs.append(b); }
+  show('Sessions');
 }
 
 // ─── a resolver ─────────────────────────────────────────────────────────────
