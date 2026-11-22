@@ -530,7 +530,12 @@ void stream_run::tick()
     for (const auto& [name, parts] : m_parts)
         for (const auto& p : parts)
             if (p && p->log)
+            {
                 total += p->log->bytes();
+                // A log a write or sync error took offline said once, to the script and the targets.
+                if (p->log->offline() && m_offline_said.insert({name, p->index}).second)
+                    tell_partition("offline", name, p->index);
+            }
     m_total_bytes = total;
     if (now - m_last_lag_ms >= 5000)
     {
@@ -2304,6 +2309,90 @@ void stream_run::gather_from(const std::shared_ptr<lag_gather>& g, uint32_t s, s
     }
 }
 
+void stream_run::lag_times(std::vector<std::tuple<std::string, std::string, int32_t, int64_t, int64_t>> behind)
+{
+    // The time of the record each group stands at, from the shard that leads it; its lag in time is now less that.
+    for (auto& [g, t, p, committed, lag] : behind)
+    {
+        socketley::bytes::writer w(command_prefix);
+        w.u8(static_cast<uint8_t>(verb::lag_time));
+        w.bytes(t);
+        w.u32(static_cast<uint32_t>(p));
+        w.u64(static_cast<uint64_t>(committed));
+        ask(owner_shard(t, p), w.take(), [this, g, t, p, lag](bool ok, std::string_view reply) {
+            int64_t ts = -1;
+            if (ok)
+                std::from_chars(reply.data(), reply.data() + reply.size(), ts);
+            lag_checked(g, t, p, lag, ts >= 0 ? std::max<int64_t>(0, wall::now_ms() - ts) : -1);
+        });
+    }
+}
+
+void stream_run::lag_checked(const std::string& group, const std::string& topic, int32_t part, int64_t lag,
+                             int64_t lag_ms)
+{
+    const auto key = std::make_tuple(group, topic, part);
+    if (lag_ms >= 0)
+        m_lag_ms[key] = lag_ms;
+    const topic_meta* tm = m_topics.find(topic);
+    int64_t alert = 0;
+    if (tm)
+        if (auto it = tm->configs.find("lag.alert.ms"); it != tm->configs.end())
+            std::from_chars(it->second.data(), it->second.data() + it->second.size(), alert);
+    const bool over = alert > 0 && lag_ms > alert;
+    if (over && m_lag_alerted.insert(key).second)
+    {
+        std::string f = "\"group\":";
+        socketley::json::quote_into(f, group);
+        f += ",\"topic\":";
+        socketley::json::quote_into(f, topic);
+        f += ",\"partition\":" + std::to_string(part) + ",\"lag\":" + std::to_string(lag) +
+             ",\"lag_ms\":" + std::to_string(lag_ms);
+        notify("stream.lag", f);
+        tell_lag(group, topic, part, lag, lag_ms);
+    }
+    else if (!over)
+        m_lag_alerted.erase(key);
+}
+
+void stream_run::tell_lag(const std::string& group, const std::string& topic, int32_t part, int64_t lag, int64_t lag_ms)
+{
+#ifndef SOCKETLEY_NO_LUA
+    lua_context* lua = m_owner.lua();
+    if (!lua || !lua->has_on_lag())
+        return;
+    auto r = lua->raw_on_lag()(group, topic, part, lag, lag_ms);
+    if (!r.valid())
+    {
+        sol::error e = r;
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": on_lag failed: " + e.what()).c_str());
+    }
+#else
+    (void)group; (void)topic; (void)part; (void)lag; (void)lag_ms;
+#endif
+}
+
+void stream_run::tell_partition(std::string_view event, const std::string& topic, int32_t part)
+{
+    std::string f = "\"event\":";
+    socketley::json::quote_into(f, event);
+    f += ",\"topic\":";
+    socketley::json::quote_into(f, topic);
+    f += ",\"partition\":" + std::to_string(part);
+    notify("stream.partition", f);
+#ifndef SOCKETLEY_NO_LUA
+    lua_context* lua = m_owner.lua();
+    if (!lua || !lua->has_on_partition())
+        return;
+    auto r = lua->raw_on_partition()(std::string(event), topic, part);
+    if (!r.valid())
+    {
+        sol::error e = r;
+        LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": on_partition failed: " + e.what()).c_str());
+    }
+#endif
+}
+
 void stream_run::gather_lag_stats()
 {
     if (m_groups.all().empty())
@@ -2319,6 +2408,7 @@ void stream_run::gather_lag_stats()
             return;
         uint64_t sum = 0, max = 0, n = 0;
         std::map<std::pair<std::string, std::string>, uint64_t> by;
+        std::vector<std::tuple<std::string, std::string, int32_t, int64_t, int64_t>> behind;
         // group, topic, partition, committed, end a line; an end of -1 is a partition no shard answered for.
         for (size_t at = 0; at < lines.size();)
         {
@@ -2339,7 +2429,16 @@ void stream_run::gather_lag_stats()
             const uint64_t lag = end > committed ? static_cast<uint64_t>(end - committed) : 0;
             const size_t t1 = line.find('\t'), t2 = t1 == std::string_view::npos ? t1 : line.find('\t', t1 + 1);
             if (t2 != std::string_view::npos)
-                by[{std::string(line.substr(0, t1)), std::string(line.substr(t1 + 1, t2 - t1 - 1))}] += lag;
+            {
+                const std::string g(line.substr(0, t1)), t(line.substr(t1 + 1, t2 - t1 - 1));
+                by[{g, t}] += lag;
+                int32_t part = 0;
+                std::from_chars(line.data() + t2 + 1, line.data() + c, part);
+                if (lag > 0)
+                    behind.emplace_back(g, t, part, committed, static_cast<int64_t>(lag));
+                else
+                    lag_checked(g, t, part, 0, 0);
+            }
             sum += lag;
             max = std::max(max, lag);
             ++n;
@@ -2348,6 +2447,7 @@ void stream_run::gather_lag_stats()
         m_lag_max = max;
         m_lag_partitions = n;
         m_lag_by = std::move(by);
+        lag_times(std::move(behind));
     };
     socketley::bytes::writer lw(command_prefix);
     lw.u8(static_cast<uint8_t>(verb::lag));
@@ -2844,6 +2944,25 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                     complete(ticket, out);
                 });
             return;
+        }
+        case verb::lag_time:
+        {
+            std::string topic;
+            uint32_t part = 0;
+            uint64_t offset = 0;
+            if (!r.bytes(topic, 255) || !r.u32(part) || !r.u64(offset))
+                return answer("-1");
+            partition* p = local(topic, static_cast<int32_t>(part));
+            seglog::span s;
+            if (!p || p->log->read(static_cast<int64_t>(offset), seglog::batch_header, s) != seglog::read_status::ok ||
+                s.len < seglog::batch_header)
+                return answer("-1");
+            char head[seglog::batch_header];
+            seglog::batch_view b;
+            if (::pread(s.fd, head, sizeof head, static_cast<off_t>(s.pos)) != static_cast<ssize_t>(sizeof head) ||
+                !seglog::batch_view::parse_header(head, b))
+                return answer("-1");
+            return answer(std::to_string(b.base_ts));
         }
         case verb::acl_list:
             return answer(m_acl_all.text());

@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <set>
 #include <functional>
 #include <map>
 #include <memory>
@@ -609,6 +610,16 @@ private:
     uint64_t m_lag_sum{0}, m_lag_max{0}, m_lag_partitions{0};
     // The lag of each (group, topic) this shard coordinates, as of the last gather, for the labelled family.
     std::map<std::pair<std::string, std::string>, uint64_t> m_lag_by;
+    // Lag in record time, by group, topic and partition, as of the last gather, and those over their topic's
+    // lag.alert.ms already said; a partition's offline state as last seen, for on_partition.
+    std::map<std::tuple<std::string, std::string, int32_t>, int64_t> m_lag_ms;
+    std::set<std::tuple<std::string, std::string, int32_t>> m_lag_alerted;
+    std::set<std::pair<std::string, int32_t>> m_offline_said;
+    void lag_times(std::vector<std::tuple<std::string, std::string, int32_t, int64_t, int64_t>> behind);
+    void lag_checked(const std::string& group, const std::string& topic, int32_t part, int64_t lag, int64_t lag_ms);
+    // The script's on_lag(group, topic, partition, lag, lag_ms) and on_partition(event, topic, partition).
+    void tell_lag(const std::string& group, const std::string& topic, int32_t part, int64_t lag, int64_t lag_ms);
+    void tell_partition(std::string_view event, const std::string& topic, int32_t part);
     // Requests by API key, errors answered by API and code, and bytes in and out by topic: the labelled families of
     // the metrics catalog (S11), each written as a prefixed key of the stats text.
     std::array<uint64_t, 128> m_api_requests{};
