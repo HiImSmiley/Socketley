@@ -256,6 +256,10 @@ struct fetch_gather
 // The file bytes of one answer past which a TLS client's send key goes to the kernel: a start, to be measured as
 // 17e4948e5 measured each runtime's (loopback, one core, SOCKETLEY_KERNEL_TLS=0/1 interleaved).
 inline constexpr uint64_t kernel_tls_min = 64u << 10;
+// Kafka's producer.id.expiration.ms: a producer silent this long is forgotten.
+inline constexpr int64_t producer_id_expiration_ms = 86400000;
+// Kafka's offsets.retention.minutes (7 days): the committed offsets of a group without members kept this long.
+inline constexpr int64_t offsets_retention_ms = 7ll * 86400000;
 
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
@@ -516,6 +520,8 @@ private:
     // Every few seconds: the lag of the groups this shard coordinates, each partition's end from its leader, for stats.
     void gather_lag_stats();
     int64_t m_last_lag_ms{0};
+    int64_t m_last_producer_expiry_ms{0};
+    int64_t m_last_offset_expiry_ms{0};
     uint64_t m_lag_sum{0}, m_lag_max{0}, m_lag_partitions{0};
     uint32_t coordinator_shard(std::string_view group) const;
     std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next);

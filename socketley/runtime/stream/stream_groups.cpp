@@ -508,6 +508,33 @@ std::vector<int16_t> group_coordinator::leave(int64_t now_ms, std::string_view g
     return out;
 }
 
+std::vector<std::tuple<std::string, std::string, int32_t>> group_coordinator::expired_offsets(int64_t now_ms,
+                                                                                               int64_t retention_ms)
+{
+    std::vector<std::tuple<std::string, std::string, int32_t>> out;
+    for (auto it = m_groups.begin(); it != m_groups.end();)
+    {
+        group& g = *it->second;
+        if (!memberless(g) || !g.waiting_join.empty() || !g.waiting_sync.empty())
+        {
+            g.empty_since_ms = 0;
+            ++it;
+            continue;
+        }
+        if (g.empty_since_ms == 0)
+            g.empty_since_ms = now_ms;
+        for (const auto& [topic, parts] : g.offsets)
+            for (const auto& [p, c] : parts)
+                if (now_ms - std::max(g.empty_since_ms, c.commit_ms) > retention_ms)
+                    out.emplace_back(g.id, topic, p);
+        if (g.offsets.empty() && g.pending_ids.empty() && now_ms - g.empty_since_ms > retention_ms)
+            it = m_groups.erase(it);
+        else
+            ++it;
+    }
+    return out;
+}
+
 void group_coordinator::tick(int64_t now_ms)
 {
     for (auto& [gid, gp] : m_groups)

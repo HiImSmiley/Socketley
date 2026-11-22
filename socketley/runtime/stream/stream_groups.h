@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -190,6 +191,8 @@ struct group
     int64_t initial_delay_until_ms{0};
     // topic -> partition -> committed offset
     std::map<std::string, std::map<int32_t, committed>> offsets;
+    // When it was last seen without a member, 0 while it has one: offsets.retention.minutes counts from it.
+    int64_t empty_since_ms{0};
 };
 
 class group_coordinator
@@ -237,6 +240,10 @@ public:
     const group* find(std::string_view id) const;
     group* find(std::string_view id);
     const std::map<std::string, std::unique_ptr<group>>& all() const { return m_groups; }
+    // Kafka's offsets.retention.minutes: the offsets of a group without members that were committed, and the group
+    // emptied, longer than `retention_ms` ago; the caller tombstones them and then apply_delete()s each. A group left
+    // with neither members nor offsets is let go.
+    std::vector<std::tuple<std::string, std::string, int32_t>> expired_offsets(int64_t now_ms, int64_t retention_ms);
     // NONE, NON_EMPTY_GROUP or GROUP_ID_NOT_FOUND; the offsets it had, for the caller to tombstone.
     int16_t remove(std::string_view id, std::vector<std::pair<std::string, int32_t>>& offsets_out);
 

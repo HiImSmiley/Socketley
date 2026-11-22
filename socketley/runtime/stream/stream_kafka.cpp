@@ -655,8 +655,9 @@ bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_
     for (const auto& s : served)
         resp.api_keys.push_back({s.key, s.min, s.max});
     // KIP-584's features, as a KRaft broker reports them (`kafka-features.sh describe` prints these): the metadata
-    // version of the newest 3.x this broker answers as, and every other feature finalized at 0 -- classic groups, no
-    // transactions of version 2, no share groups -- so a client keeps to the protocols the broker speaks.
+    // version of the newest 3.x this broker answers as, and every other feature finalized at 0 -- no
+    // transactions of version 2, no share groups; group.version 1, as KIP-848's groups are served -- so a client keeps
+    // to the protocols the broker speaks.
     static constexpr int16_t metadata_version = 21;   // 3.9-IV0
     static constexpr struct
     {
@@ -665,7 +666,7 @@ bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_
     } features[] = {
         {"metadata.version", 7, metadata_version, metadata_version},
         {"kraft.version", 0, 0, 0},
-        {"group.version", 0, 0, 0},
+        {"group.version", 0, 1, 1},   // KIP-848's ConsumerGroupHeartbeat is served
         {"transaction.version", 0, 0, 0},
         {"eligible.leader.replicas.version", 0, 0, 0},
         {"share.version", 0, 0, 0},

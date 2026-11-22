@@ -494,6 +494,37 @@ void stream_run::tick()
                 if (p && p->log)
                     p->log->retain(now);
         compact_next(now);
+        // The offsets of groups empty for offsets.retention.minutes tombstoned, checked each minute.
+        if (now - m_last_offset_expiry_ms >= 60000)
+        {
+            m_last_offset_expiry_ms = now;
+            auto gone = m_groups.expired_offsets(wall::now_ms(), offsets_retention_ms);
+            if (!gone.empty())
+            {
+                std::vector<std::pair<std::string, std::string>> tombstones;
+                for (const auto& [g, t, p] : gone)
+                    tombstones.emplace_back(offset_key(g, t, p), std::string());
+                persist_offsets(std::move(tombstones), [this, alive = m_alive, gone](bool ok) {
+                    if (!*alive || !ok)
+                        return;
+                    for (const auto& [g, t, p] : gone)
+                        m_groups.apply_delete(g, t, p);
+                });
+            }
+        }
+        // Kafka's producer.id.expiration.ms (a day): a producer that wrote nothing newer is forgotten, its next batch
+        // then refused with UNKNOWN_PRODUCER_ID unless it starts over; checked every ten minutes as Kafka checks.
+        if (now - m_last_producer_expiry_ms >= 600000)
+        {
+            m_last_producer_expiry_ms = now;
+            const int64_t wall_now = wall::now_ms();
+            for (auto& [name, parts] : m_parts)
+                for (auto& p : parts)
+                    if (p)
+                        std::erase_if(p->producers, [&](const auto& kv) {
+                            return kv.second.last_ts >= 0 && wall_now - kv.second.last_ts > producer_id_expiration_ms;
+                        });
+        }
         const int64_t idle = m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : 600;
         m_boot.sweep(wall::now_sec_coarse(), idle);
         if (m_own)
