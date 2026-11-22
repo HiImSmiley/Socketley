@@ -267,6 +267,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   A document's `_acl` tokens (`anyone`, `signed-in`, `u:<id>`, `k:<key>`) limit who finds it, its count and its
   facets with it; `searchCutoffMs` (1500 ms unset) and `--query-timeout` end the ranking early, marked by
   `X-Socketley-Cutoff`.
+  `x-socketley-stemming` stems an index's words (Snowball's stemmers with `build-thirdparty.sh stemmer`, light ones
+  otherwise): `runs` finds `running`, the written form first.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search-repartition <search> <index> <n>`** (or `<search> repartition`): an index made again in n

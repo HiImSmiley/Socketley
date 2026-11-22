@@ -22926,6 +22926,30 @@ searches and reads every index. Semantic and hybrid search, embedders and the
 Elasticsearch and Typesense APIs come later; an embedder is refused with a
 message.
 .PP
+The index setting
+.B x\-socketley\-stemming
+(a language such as
+.BR en ,
+.B de
+or
+.BR fra ,
+or null) stems its words: each word is also kept by its stem, so a search
+for
+.B runs
+finds
+.BR running ,
+the form as written ranked first, as one typo after it. Snowball's stemmers
+do it where the build has them
+.RB ( "scripts/build\-thirdparty.sh stemmer" ),
+light ones of socketley's own for German, Spanish, Italian, Swedish and
+English otherwise. A
+.B \-\-schema
+line asks for it with
+.B stemming=on
+and
+.BR lang= .
+Changing it cuts every document again.
+.PP
 Two search parameters of socketley's own:
 .B x\-socketley\-disjunctiveFacets
 (a list of facets each counted as if its own filter were not there, as a
@@ -23021,9 +23045,12 @@ and
 and
 .B max_bytes=
 (writes fail past them); lists are comma\-separated.
-.BR stemming=off ,
-.B partitions=1
-are taken;
+.B stemming=on
+(in
+.BR lang= 's
+first language) and
+.BR partitions= ,
+1 to 64, are taken;
 .BR source= ,
 .B embedder=
 and other partitions are refused for now. Read again when it changes: an
