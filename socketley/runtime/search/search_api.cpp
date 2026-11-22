@@ -1789,15 +1789,13 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
     return out;
 }
 
-bool search_run::one_search(const jvalue& q, const who& w, const std::string& uid, bool federated, std::string& out,
-                            search_result& res, api_error& err, double weight, size_t query_at)
+bool search_run::prepare_search(const jvalue& q, const who& w, const std::string& uid, bool federated, search_job& job,
+                                api_error& err)
 {
-    (void)weight;
-    (void)query_at;
-    search_request req;
+    search_request& req = job.req;
     // on_search may change the query before it is read; the copy is made only for a script that has one.
-    jvalue changed;
-    const bool scripted = m_script.wants_search();
+    jvalue& changed = job.changed;
+    const bool scripted = job.scripted = m_script.wants_search();
     if (scripted)
     {
         changed = q;
@@ -1820,7 +1818,7 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
     const index_settings& s = *v->settings;
     // Rights: a document with `_acl` is found only by an asker holding one of its tokens (8.4.1); the master key sees
     // every one, and one without `_acl` is found as before.
-    std::vector<std::string> tokens;
+    std::vector<std::string>& tokens = job.tokens;
     if (!w.master)
     {
         tokens.push_back("anyone");
@@ -1949,7 +1947,7 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         req.show_score = true;
         req.show_details = req.show_details;
     }
-    const int64_t t0 = now_ns();
+    job.t0 = now_ns();
     // searchCutoffMs (Meilisearch's 1500 ms where unset), never past --query-timeout.
     {
         const uint64_t ms = std::min<uint64_t>(s.search_cutoff_ms.value_or(1500), m_owner.get_query_timeout_ms());
@@ -1958,10 +1956,29 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
                               .count() +
                           static_cast<int64_t>(ms) * 1000000;
     }
-    search_error se;
-    if (!run_search(ix->views(), req, res, se, uid))
+    job.q = q;
+    job.uid = uid;
+    job.federated = federated;
+    job.v = v;
+    job.views = ix->views();
+    return true;
+}
+
+bool search_run::finish_search(search_job& job, std::string& out, api_error& err)
+{
+    const jvalue& q = job.q;
+    const jvalue& changed = job.changed;
+    const bool scripted = job.scripted;
+    const std::string& uid = job.uid;
+    const bool federated = job.federated;
+    search_request& req = job.req;
+    search_result& res = job.res;
+    const auto v = job.v;
+    const int64_t t0 = job.t0;
+    api_index* ix = find_index(uid);
+    if (!ix)
     {
-        err = api_fail(se.code, se.message);
+        err = api_fail("index_not_found", "Index `" + uid + "` not found.");
         return false;
     }
     // Disjunctive facets: a facet's counts as if its own filter were not there, so the values beside the chosen one
@@ -2089,6 +2106,24 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         }
     }
     return true;
+}
+
+bool search_run::one_search(const jvalue& q, const who& w, const std::string& uid, bool federated, std::string& out,
+                            search_result& res, api_error& err, double weight, size_t query_at)
+{
+    (void)weight;
+    (void)query_at;
+    search_job job;
+    if (!prepare_search(q, w, uid, federated, job, err))
+        return false;
+    if (!run_search(job.views, job.req, job.res, job.se, uid))
+    {
+        err = api_fail(job.se.code, job.se.message);
+        return false;
+    }
+    const bool ok = finish_search(job, out, err);
+    res = std::move(job.res);
+    return ok;
 }
 
 search_run::response search_run::r_search(request& r, who& w, const std::string& uid)

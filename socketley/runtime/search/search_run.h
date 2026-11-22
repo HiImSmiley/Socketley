@@ -203,6 +203,25 @@ private:
     std::string summary_json(const task& t) const;
     std::string key_json(const api_key& k) const;
     std::string stats_json(const api_index& ix, bool internal = false, bool human = false) const;
+    // A search's parts: prepared on the loop (the query read, on_search, rights, filters), run (on the loop, or on the
+    // query pool for a large index), and its answer made on the loop again (facets, on_results, the JSON).
+    struct search_job
+    {
+        jvalue q, changed;
+        bool scripted{false}, federated{false};
+        std::string uid;
+        search_request req;
+        std::vector<std::string> tokens;   // req.acl_tokens points here, so a job does not move once prepared
+        std::shared_ptr<const view> v;
+        std::vector<std::shared_ptr<const view>> views;
+        search_result res;
+        search_error se;
+        int64_t t0{0};
+        bool ran{false};
+    };
+    bool prepare_search(const jvalue& q, const who& w, const std::string& uid, bool federated, search_job& job,
+                        api_error& err);
+    bool finish_search(search_job& job, std::string& out, api_error& err);
     // A search of one index; false with `err`, the result JSON in `out` otherwise.
     bool one_search(const json::jvalue& q, const who& w, const std::string& uid, bool federated, std::string& out,
                     search_result& res, api_error& err, double weight = 1.0, size_t query_at = 0);
