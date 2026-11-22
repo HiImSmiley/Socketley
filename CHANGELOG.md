@@ -271,6 +271,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   otherwise): `runs` finds `running`, the written form first.
   `x-socketley-decompound` keeps compounds by their parts too (`Hausboot` found by `Boot`), split by the
   index's own words.
+  Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
+  `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search-repartition <search> <index> <n>`** (or `<search> repartition`): an index made again in n

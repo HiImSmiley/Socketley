@@ -22922,9 +22922,36 @@ are the master key: an admin key may do everything,
 included, and the keys made there are derived from the first admin key as
 Meilisearch derives them from its master key, so the SDKs' default search and
 admin keys and their tenant tokens work. A key of the file that is not admin
-searches and reads every index. Semantic and hybrid search, embedders and the
-Elasticsearch and Typesense APIs come later; an embedder is refused with a
-message.
+searches and reads every index. The Elasticsearch and Typesense APIs come
+later.
+.PP
+Semantic and hybrid search take the vectors documents bring: an embedder of
+source
+.B userProvided
+with its
+.B dimensions
+in the
+.B embedders
+setting, each document's vectors in
+.BI _vectors. name
+(an array, or
+.B {"embeddings": ...}
+holding one or several). They are kept per segment in a graph (HNSW) beside it
+and searched with
+.B vector
+and
+.B hybrid
+.RB ( embedder ,
+.BR semanticRatio ),
+among the documents the filters and the asker's rights leave; the words' hits
+and the vectors' are mixed by the ratio, and
+.B semanticHitCount
+says how many the vectors gave.
+.B _vectors
+is shown only with
+.BR retrieveVectors .
+Embedders that compute vectors (openAi, ollama, rest, huggingFace) come later
+and are refused with a message.
 .PP
 The index setting
 .B x\-socketley\-stemming
