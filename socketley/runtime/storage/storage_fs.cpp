@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <ctime>
 #include <cstring>
 #include <map>
 #include <utility>
@@ -166,6 +167,7 @@ public:
           m_base(std::move(base)), m_lane(run.m_hash.next_lane()), m_md5_lane(run.m_hash.next_lane())
     {
         m_versioned = versioned;
+        m_started_ms = static_cast<int64_t>(run.m_store.now_ms());
         if (m_hdr && ::ftruncate(m_fd, static_cast<off_t>(m_hdr)) < 0)
             m_stream_ok = false;
     }
@@ -187,6 +189,7 @@ public:
     }
 
     uint64_t size() const override { return m_size; }
+    void set_writer(std::string user) { m_writer = std::move(user); }
     // The key's object as it was committed, which a reader of the key reads from the object itself.
     bool settled() const override { return m_consumed && !m_landing; }
 
@@ -1404,9 +1407,71 @@ private:
                 end_in_place(cb, me);
                 return;
             }
+            // The key as it is now: another client's version since this staging began from it (an S3 PUT over an open
+            // file) is kept, and this one goes beside it as a conflict copy (share_P76 6.4): nothing is lost.
+            m_run.m_store.stat_object(m_bucket, m_key, [this, self, meta, parts, part, cb](st sr,
+                                                                                         const object_meta& now) mutable
+            {
+                if (!*m_alive)
+                    return;
+                const std::string target = conflicted(sr, now) ? conflict_key() : m_key;
+                if (target != m_key)
+                    LOG_WARN(("storage: \"" + m_key + "\" in bucket " + m_bucket + " changed while " +
+                              (m_writer.empty() ? std::string("a drive client") : m_writer) +
+                              " had it open; their version is kept as \"" + target + "\"").c_str());
+                commit_as(target, std::move(meta), parts, part, std::move(cb));
+            });
+        });
+    }
+
+    // Whether the key, as `sr`/`now` say it is, is no longer what this staging began from: another version than its
+    // base, or for a file begun without one (new, or opened to be overwritten), one made after it began.
+    bool conflicted(st sr, const object_meta& now) const
+    {
+        if (sr != st::ok || is_delete_marker(now))
+            return false;
+        if (m_under >= 0 || m_decoded || m_committed_meta.size || !m_under_meta.etag().empty())
+            return !m_under_meta.etag().empty() && !same_version(now, m_under_meta) &&
+                   !(m_committed_meta.mtime_ms && same_version(now, m_committed_meta));
+        return now.mtime_ms > m_started_ms;
+    }
+
+    // "name (conflict <who> <YYYY-MM-DD HH-MM>).ext" beside the key, in UTC.
+    std::string conflict_key() const
+    {
+        const size_t slash = m_key.rfind('/');
+        const size_t dot = m_key.rfind('.');
+        const size_t cut = dot != std::string::npos && (slash == std::string::npos || dot > slash + 1) ? dot : m_key.size();
+        const std::time_t t = static_cast<std::time_t>(m_run.m_store.now_ms() / 1000);
+        std::tm tm{};
+        ::gmtime_r(&t, &tm);
+        char when[32];
+        std::strftime(when, sizeof when, "%Y-%m-%d %H-%M", &tm);
+        return m_key.substr(0, cut) + " (conflict " + (m_writer.empty() ? std::string("drive") : m_writer) + " " +
+               when + ")" + m_key.substr(cut);
+    }
+
+    // The commit of this file as the object `target` (its key, or a conflict copy beside it): its header into the room
+    // before the bytes, for another key with the name in its slot, the file synced, and the store's commit.
+    void commit_as(const std::string& target, object_meta meta, std::shared_ptr<std::vector<part_digest>> parts,
+                   uint64_t part, std::function<void(fs::fs_err)> cb)
+    {
+        auto self = shared_from_this();
+        {
             bool carried = true;
             auto header = std::make_shared<std::string>(
                 encode_object_header_carrying(m_key, meta, m_under_fs, carried, m_hdr));
+            if (target != m_key && header->size() == m_hdr)
+            {
+                uint64_t at = 0;
+                const std::string slot = encode_rename_slot(decode_object_header(*header), target, {}, at);
+                if (slot.empty() || at + slot.size() > header->size())
+                {
+                    end_in_place(cb, fs::fs_err::conflict);
+                    return;
+                }
+                header->replace(static_cast<size_t>(at), slot.size(), slot);
+            }
             // A header that outgrew its room is the copying commit's to make.
             if (header->size() != m_hdr)
             {
@@ -1416,12 +1481,12 @@ private:
             }
             const auto give = [this, self, cb](fs::fs_err e) { end_in_place(cb, e); };
             if (!m_run.m_io.pwrite(m_fd, header->data(), static_cast<uint32_t>(header->size()), 0,
-                [this, self, header, meta, parts, part, give](int64_t w)
+                [this, self, header, meta, parts, part, give, target](int64_t w)
                 {
                     if (!*m_alive)
                         return;
                     if (w != static_cast<int64_t>(header->size()) ||
-                        !m_run.m_io.sync(m_fd, true, [this, self, meta, parts, part, give](int64_t r)
+                        !m_run.m_io.sync(m_fd, true, [this, self, meta, parts, part, give, target](int64_t r)
                         {
                             if (!*m_alive)
                                 return;
@@ -1432,7 +1497,7 @@ private:
                             }
                             commit_request req;
                             req.bucket   = m_bucket;
-                            req.key      = m_key;
+                            req.key      = target;
                             req.tmp_name = m_tmp;
                             req.meta     = meta;
                             req.who      = drive_origin();
@@ -1445,18 +1510,20 @@ private:
                             // Until the owner has the object indexed, its bytes are read from here: a stat would
                             // still name the version before.
                             m_landing = true;
-                            m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, give](put_result pr)
+                            m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, give, target](
+                                put_result pr)
                             {
                                 if (!*m_alive)
                                     return;
                                 m_landing = false;
                                 if (pr.status == st::ok)
                                 {
-                                    m_run.notify_put(m_bucket, m_key, pr.meta);
+                                    m_run.notify_put(m_bucket, target, pr.meta);
                                     m_committed_meta = meta;
                                     m_committed_parts = parts;
                                     m_committed_part = part;
-                                    write_part_digests(meta, part, parts);
+                                    if (target == m_key)
+                                        write_part_digests(meta, part, parts);
                                 }
                                 give(err_of(pr.status));
                             });
@@ -1464,7 +1531,7 @@ private:
                         give(fs::fs_err::io);
                 }))
                 give(fs::fs_err::io);
-        });
+        }
     }
 
     // The commit in place: the ranges written since the base, and the header, into an apply journal in tmp/, synced
@@ -2014,6 +2081,9 @@ private:
     object_meta  m_under_meta;
     // The object's plaintext was copied into this file (load_decoded): nothing to commit until a client writes.
     bool         m_decoded{false};
+    // Who wrote through it, for a conflict copy's name and its log line, and when it began.
+    std::string  m_writer;
+    int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
     std::string  m_under_fs;
     std::map<uint64_t, uint64_t> m_written;
@@ -3202,7 +3272,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         return;
     }
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.m_store.open_tmp(s.bucket, [this, alive, c, s, key, keep, cb, shared](int fd, std::string name)
+    m_run.m_store.open_tmp(s.bucket, [this, alive, c, s, key, keep, cb, shared, writer = w.user](int fd, std::string name)
     {
         if (fd < 0)
         {
@@ -3228,6 +3298,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         const uint64_t hdr = in_place ? object_header_len(key, sized) : 0;
         auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name), hdr, std::move(base),
                                                      versioned);
+        stg->set_writer(writer);
         // One made meanwhile by another open is the one, and this one goes unused.
         const auto made = [this, s, key, stg, cb, shared]()
         {
