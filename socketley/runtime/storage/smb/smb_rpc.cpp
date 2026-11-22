@@ -21,6 +21,13 @@ constexpr uint32_t nerr_net_name_not_found = 0x00000906, werr_unknown_level = 0x
 // srvsvc 4b324fc8-1670-01d3-1278-5a47bf6ee188 v3.0 and NDR20 8a885d04-1ceb-11c9-9fe8-08002b104860 v2, as laid out.
 constexpr std::string_view srvsvc_uuid = std::string_view("\xc8\x4f\x32\x4b\x70\x16\xd3\x01\x12\x78\x5a\x47\xbf\x6e\xe1\x88", 16);
 constexpr std::string_view ndr20_uuid  = std::string_view("\x04\x5d\x88\x8a\xeb\x1c\xc9\x11\x9f\xe8\x08\x00\x2b\x10\x48\x60", 16);
+// lsarpc 12345778-1234-abcd-ef00-0123456789ab v0.0, wkssvc 6bffd098-a112-3610-9833-46c3f87e345a v1.0.
+constexpr std::string_view lsarpc_uuid = std::string_view("\x78\x57\x34\x12\x34\x12\xcd\xab\xef\x00\x01\x23\x45\x67\x89\xab", 16);
+constexpr std::string_view wkssvc_uuid = std::string_view("\x98\xd0\xff\x6b\x12\xa1\x10\x36\x98\x33\x46\xc3\xf8\x7e\x34\x5a", 16);
+constexpr uint16_t op_lsa_close = 0, op_lsa_lookup_sids = 15, op_lsa_open_policy2 = 44, op_lsa_lookup_sids2 = 57;
+constexpr uint16_t op_wksta_get_info = 0;
+constexpr uint32_t status_ok = 0, status_some_not_mapped = 0x00000107, status_none_mapped = 0xC0000073,
+                   status_invalid_parameter = 0xC000000D;
 
 uint16_t le16(std::string_view s, size_t at)
 {
@@ -67,6 +74,60 @@ struct ndr
         u32(r);
         return r;
     }
+    void u16(uint16_t v)
+    {
+        align(2);
+        put16(out, v);
+    }
+    void raw(std::string_view b) { out += b; }
+    // An RPC_UNICODE_STRING's head (Length, MaximumLength, Buffer); its characters go deferred, by ustr_body.
+    void ustr_head(std::string_view utf16)
+    {
+        u16(static_cast<uint16_t>(utf16.size()));
+        u16(static_cast<uint16_t>(utf16.size()));
+        if (utf16.empty())
+            u32(0);
+        else
+            ref();
+    }
+    void ustr_body(std::string_view utf16)
+    {
+        if (utf16.empty())
+            return;
+        const uint32_t n = static_cast<uint32_t>(utf16.size() / 2);
+        u32(n);
+        u32(0);
+        u32(n);
+        out += utf16;
+        align(4);
+    }
+    // An RPC_SID: its conformance (the sub-authority count), then the SID's bytes.
+    void sid(std::string_view text)
+    {
+        std::vector<uint32_t> subs;
+        uint64_t authority = 0;
+        // "S-1-<authority>-<sub>..."
+        size_t at = 4, part = 0;
+        while (at <= text.size())
+        {
+            const size_t dash = std::min(text.find('-', at), text.size());
+            uint64_t v = 0;
+            for (size_t i = at; i < dash; ++i)
+                v = v * 10 + static_cast<uint64_t>(text[i] - '0');
+            if (part++ == 0)
+                authority = v;
+            else
+                subs.push_back(static_cast<uint32_t>(v));
+            at = dash + 1;
+        }
+        u32(static_cast<uint32_t>(subs.size()));
+        out += '\x01';
+        out += static_cast<char>(subs.size());
+        for (int i = 5; i >= 0; --i)
+            out += static_cast<char>((authority >> (8 * i)) & 0xff);
+        for (const uint32_t v : subs)
+            put32(out, v);
+    }
     // A conformant varying string of UTF-16 with its NUL, as a [string] wchar_t* is.
     void str(std::string_view utf8)
     {
@@ -98,6 +159,41 @@ bool read_str(std::string_view s, size_t& at, std::string& out)
     while (w.size() >= 2 && w[w.size() - 1] == '\0' && w[w.size() - 2] == '\0')
         w.resize(w.size() - 2);
     return unicode::from_utf16le(w, out);
+}
+
+// An RPC_SID at `at` (its conformance first), read past as its text; false when it is not one.
+bool read_sid(std::string_view s, size_t& at, std::string& text)
+{
+    at = (at + 3) & ~size_t{3};
+    if (s.size() < at + 12)
+        return false;
+    const uint32_t n = le32(s, at);
+    if (n > 15 || static_cast<uint8_t>(s[at + 4]) != 1 || static_cast<uint8_t>(s[at + 5]) != n ||
+        s.size() < at + 12 + 4ull * n)
+        return false;
+    uint64_t authority = 0;
+    for (size_t i = 0; i < 6; ++i)
+        authority = authority << 8 | static_cast<uint8_t>(s[at + 6 + i]);
+    text = "S-1-" + std::to_string(authority);
+    for (uint32_t i = 0; i < n; ++i)
+        text += "-" + std::to_string(le32(s, at + 12 + 4 * i));
+    at += 12 + 4ull * n;
+    return true;
+}
+
+std::string utf16_of(std::string_view utf8)
+{
+    std::string w;
+    if (!unicode::to_utf16le(utf8, w))
+        w.clear();
+    return w;
+}
+
+// The domain part of a SID's text: everything but its last sub-authority.
+std::string domain_sid_of(std::string_view sid)
+{
+    const size_t dash = sid.rfind('-');
+    return dash == std::string_view::npos ? std::string(sid) : std::string(sid.substr(0, dash));
 }
 
 std::string pdu(uint8_t type, uint32_t call_id, std::string_view body, uint8_t flags = pfc_first | pfc_last)
@@ -151,6 +247,23 @@ std::string fault(uint32_t call_id, uint16_t context, uint32_t status)
 
 }   // namespace
 
+bool iface_of(std::string_view name, iface& out)
+{
+    std::string n(name);
+    for (char& c : n)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + 32);
+    if (n == "srvsvc")
+        out = iface::srvsvc;
+    else if (n == "lsarpc")
+        out = iface::lsarpc;
+    else if (n == "wkssvc")
+        out = iface::wkssvc;
+    else
+        return false;
+    return true;
+}
+
 std::string pipe::answer(std::string_view f)
 {
     if (f.size() < 16 || f[0] != 5 || f[1] != 0 || !(static_cast<uint8_t>(f[4]) & 0x10) || le16(f, 8) != f.size() ||
@@ -185,7 +298,10 @@ std::string pipe::answer(std::string_view f)
                 ndr = ndr || (f.substr(at, 16) == ndr20_uuid && le32(f, at + 16) == 2);
                 at += 20;
             }
-            const bool ok = !accepted && ndr && abstract == srvsvc_uuid && major == 3;
+            const bool ours = which == iface::srvsvc   ? abstract == srvsvc_uuid && major == 3
+                              : which == iface::lsarpc ? abstract == lsarpc_uuid && major == 0
+                                                       : abstract == wkssvc_uuid && major == 1;
+            const bool ok = !accepted && ndr && ours;
             if (ok)
             {
                 accepted = true;
@@ -210,7 +326,10 @@ std::string pipe::answer(std::string_view f)
         put16(b, 4280);
         put16(b, 4280);
         put32(b, 0x00012345);
-        const std::string addr = alter ? std::string() : std::string("\\PIPE\\srvsvc");
+        const std::string addr = alter ? std::string()
+                                 : which == iface::srvsvc ? std::string("\\PIPE\\srvsvc")
+                                 : which == iface::lsarpc ? std::string("\\PIPE\\lsass")
+                                                          : std::string("\\PIPE\\wkssvc");
         put16(b, static_cast<uint16_t>(alter ? 0 : addr.size() + 1));
         b += addr;
         if (!alter)
@@ -230,6 +349,10 @@ std::string pipe::answer(std::string_view f)
     if (ctx != context || (flags & (pfc_first | pfc_last)) != (pfc_first | pfc_last))
         return fault(call_id, ctx, ctx != context ? nca_unk_if : nca_proto_error);
     std::string_view stub = f.substr((flags & pfc_object) ? 40 : 24);
+    if (which == iface::lsarpc)
+        return lsa(call_id, ctx, opnum, stub);
+    if (which == iface::wkssvc)
+        return wkssvc(call_id, ctx, opnum, stub);
     ndr o;
     const auto share_1 = [&o](const share_info& s, bool deferred)
     {
@@ -328,6 +451,182 @@ std::string pipe::answer(std::string_view f)
         default:
             return fault(call_id, ctx, nca_op_rng_error);
     }
+}
+
+std::string pipe::lsa(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::string_view stub)
+{
+    ndr o;
+    switch (opnum)
+    {
+        // A policy handle that names nothing more than the association: every lookup is answered alike.
+        case op_lsa_open_policy2:
+        {
+            o.u32(0);
+            o.raw(std::string("\x5c\x6b\x1e\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c", 16));
+            o.u32(status_ok);
+            return response(call_id, ctx, o.out, max_frag);
+        }
+        case op_lsa_close:
+        {
+            o.raw(std::string(20, '\0'));
+            o.u32(status_ok);
+            return response(call_id, ctx, o.out, max_frag);
+        }
+        case op_lsa_lookup_sids:
+        case op_lsa_lookup_sids2:
+        {
+            // PolicyHandle (20), SidEnumBuffer { Entries, SidInfo* -> [ Sid* ... ] then each SID }.
+            if (stub.size() < 28)
+                return fault(call_id, ctx, nca_op_rng_error);
+            size_t at = 20;
+            const uint32_t entries = le32(stub, at);
+            at += 8;
+            if (entries > 1000)
+                return fault(call_id, ctx, nca_op_rng_error);
+            std::vector<std::string> sids;
+            if (entries)
+            {
+                if (stub.size() < at + 4 + 4ull * entries)
+                    return fault(call_id, ctx, nca_op_rng_error);
+                const uint32_t max = le32(stub, at);
+                at += 4;
+                if (max != entries)
+                    return fault(call_id, ctx, nca_op_rng_error);
+                std::vector<bool> present;
+                for (uint32_t i = 0; i < entries; ++i, at += 4)
+                    present.push_back(le32(stub, at) != 0);
+                for (uint32_t i = 0; i < entries; ++i)
+                {
+                    std::string t;
+                    if (present[i] && !read_sid(stub, at, t))
+                        return fault(call_id, ctx, nca_op_rng_error);
+                    sids.push_back(std::move(t));
+                }
+            }
+            // Each SID named where it is known: the domain of the descriptor's SIDs, BUILTIN, NT AUTHORITY.
+            struct dom
+            {
+                std::string name, sid;
+            };
+            std::vector<dom> domains;
+            struct one
+            {
+                uint16_t use{8};
+                std::string name;
+                uint32_t domain{0xFFFFFFFF};
+            };
+            std::vector<one> out_names;
+            uint32_t mapped = 0;
+            for (const std::string& sid : sids)
+            {
+                one n;
+                const sid_name* found = nullptr;
+                if (names_ok())
+                    if (const auto it = names->find(sid); it != names->end())
+                        found = &it->second;
+                sid_name fixed;
+                if (!found && sid == "S-1-5-32-544")
+                    found = &(fixed = {"BUILTIN", "Administrators", 4});
+                else if (!found && sid == "S-1-5-11")
+                    found = &(fixed = {"NT AUTHORITY", "Authenticated Users", 5});
+                else if (!found && sid == "S-1-1-0")
+                    found = &(fixed = {"", "Everyone", 5});
+                if (found)
+                {
+                    const std::string dsid = sid == "S-1-1-0" ? std::string("S-1-1") : domain_sid_of(sid);
+                    uint32_t di = 0;
+                    while (di < domains.size() && domains[di].sid != dsid)
+                        ++di;
+                    if (di == domains.size())
+                        domains.push_back({found->domain, dsid});
+                    n.use = found->use;
+                    n.name = found->name;
+                    n.domain = di;
+                    ++mapped;
+                }
+                out_names.push_back(std::move(n));
+            }
+            // ReferencedDomains: a pointer to its list, the list, the trust entries and what they point to.
+            o.ref();
+            o.u32(static_cast<uint32_t>(domains.size()));
+            if (domains.empty())
+                o.u32(0);
+            else
+                o.ref();
+            o.u32(32);
+            if (!domains.empty())
+            {
+                o.u32(static_cast<uint32_t>(domains.size()));
+                for (const dom& d : domains)
+                {
+                    o.ustr_head(utf16_of(d.name));
+                    o.ref();
+                }
+                for (const dom& d : domains)
+                {
+                    o.ustr_body(utf16_of(d.name));
+                    o.sid(d.sid);
+                }
+            }
+            // TranslatedNames { Entries, Names* } and each name, with Flags in the _EX form of LookupSids2.
+            const bool ex = opnum == op_lsa_lookup_sids2;
+            o.u32(static_cast<uint32_t>(out_names.size()));
+            if (out_names.empty())
+                o.u32(0);
+            else
+            {
+                o.ref();
+                o.u32(static_cast<uint32_t>(out_names.size()));
+                for (const one& n : out_names)
+                {
+                    o.u16(n.use);
+                    o.ustr_head(utf16_of(n.name));
+                    o.u32(n.domain);
+                    if (ex)
+                        o.u32(0);
+                }
+                for (const one& n : out_names)
+                    o.ustr_body(utf16_of(n.name));
+            }
+            o.u32(mapped);
+            o.u32(mapped == out_names.size() ? status_ok : mapped ? status_some_not_mapped : status_none_mapped);
+            return response(call_id, ctx, o.out, max_frag);
+        }
+        default:
+            return fault(call_id, ctx, nca_op_rng_error);
+    }
+}
+
+std::string pipe::wkssvc(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::string_view stub)
+{
+    if (opnum != op_wksta_get_info)
+        return fault(call_id, ctx, nca_op_rng_error);
+    // ServerName (a unique string), then the Level, of which 100 is answered.
+    size_t at = 4;
+    std::string server;
+    if (stub.size() < 4 || (le32(stub, 0) && !read_str(stub, at, server)))
+        return fault(call_id, ctx, nca_op_rng_error);
+    at = (at + 3) & ~size_t{3};
+    const uint32_t level = stub.size() >= at + 4 ? le32(stub, at) : 0;
+    ndr o;
+    if (level != 100)
+    {
+        o.u32(level);
+        o.u32(0);
+        o.u32(werr_unknown_level);
+        return response(call_id, ctx, o.out, max_frag);
+    }
+    o.u32(100);
+    o.ref();
+    o.u32(500);
+    o.ref();
+    o.ref();
+    o.u32(10);
+    o.u32(0);
+    o.str(server_name);
+    o.str(domain.empty() ? std::string("WORKGROUP") : domain);
+    o.u32(0);
+    return response(call_id, ctx, o.out, max_frag);
 }
 
 }   // namespace socketley::storage::smb::rpc

@@ -3091,8 +3091,9 @@ void connection::open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_
         name.remove_prefix(1);
     if (name.size() > 5 && same_name(name.substr(0, 5), "PIPE\\"))
         name.remove_prefix(5);
-    // \srvsvc is the one pipe there is, through which the shares are listed.
-    if (!same_name(name, "srvsvc"))
+    // \srvsvc lists the shares, \lsarpc names the SIDs of a descriptor, \wkssvc says what the server is.
+    rpc::iface which{};
+    if (!rpc::iface_of(name, which))
     {
         r(status::object_name_not_found, {});
         return;
@@ -3103,12 +3104,15 @@ void connection::open_pipe(const std::shared_ptr<work>& w, uint64_t sid, uint32_
     ++m_next_open;
     o.session = sid;
     o.tree = tid;
-    o.key = "srvsvc";
+    o.key = std::string(name);
     o.writable = true;
     o.n.err = fs::fs_err::ok;
     o.n.mtime_ms = static_cast<int64_t>(fs::ms_of_filetime(m_now()));
     o.pipe = std::make_shared<rpc::pipe>();
+    o.pipe->which = which;
     o.pipe->server_name = m_cfg.netbios_name;
+    o.pipe->domain = m_cfg.netbios_domain;
+    o.pipe->names = m_sid_names;
     for (const fs::share& sh : m_store.shares(s.who))
         if ((!s.guest || sh.guest_ok) && sh.browseable)
             o.pipe->shares.push_back({sh.name, rpc::stype_disk, sh.comment});
@@ -4589,6 +4593,27 @@ security_desc connection::computed_security(const fs::rights_view& v, bool direc
         add(user_sid(v.caller), mask_of(v.caller_grants));
     for (const auto& [name, g] : v.named)
         add(user_sid(name), mask_of(g));
+    // What \lsarpc calls them: the users and groups by their names, in the server's own domain.
+    auto& names = *m_sid_names;
+    if (names.size() < 4096)
+    {
+        const auto note = [&](std::string_view who)
+        {
+            if (who == "*")
+                return;
+            const bool group = who.starts_with("group:");
+            names[sid_text(user_sid(who))] = {m_cfg.netbios_name,
+                                              who.empty() ? std::string("Administrator")
+                                                          : std::string(group ? who.substr(6) : who),
+                                              static_cast<uint16_t>(group ? 2 : 1)};
+        };
+        note(v.owner);
+        if (!v.caller.empty())
+            note(v.caller);
+        for (const auto& nm : v.named)
+            note(nm.first);
+        names[sid_text(d.group)] = {m_cfg.netbios_name, "Domain Users", 2};
+    }
     return d;
 }
 

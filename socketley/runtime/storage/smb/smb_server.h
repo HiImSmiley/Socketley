@@ -599,6 +599,8 @@ private:
     uint64_t             m_next_session{1};
     uint32_t             m_next_tree{1};
     uint64_t             m_next_open{1};
+    // The names of the SIDs this connection's descriptors gave, which \lsarpc tells a Security tab.
+    std::shared_ptr<rpc::sid_names> m_sid_names{std::make_shared<rpc::sid_names>()};
     // Each oplock is a lease of its own in the table, named by this connection and a count.
     uint64_t             m_next_oplock{1};
     std::string          m_oplock_prefix;
