@@ -22950,6 +22950,20 @@ and
 .BR lang= .
 Changing it cuts every document again.
 .PP
+With
+.B x\-socketley\-decompound
+true (or
+.B decompound=on
+in a
+.B \-\-schema
+line) a compound is also kept by its parts, split by the words the index
+already holds, with German's linking elements between them:
+.B Hausboot
+is found by
+.B Haus
+and
+.BR Boot .
+.PP
 Two search parameters of socketley's own:
 .B x\-socketley\-disjunctiveFacets
 (a list of facets each counted as if its own filter were not there, as a
