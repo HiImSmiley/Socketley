@@ -654,7 +654,30 @@ bool stream_run::api_versions(const std::shared_ptr<kconn>& c, int16_t v, int32_
         resp.error_code = err::invalid_request;
     for (const auto& s : served)
         resp.api_keys.push_back({s.key, s.min, s.max});
-    resp.finalized_features_epoch = -1;
+    // KIP-584's features, as a KRaft broker reports them (`kafka-features.sh describe` prints these): the metadata
+    // version of the newest 3.x this broker answers as, and every other feature finalized at 0 -- classic groups, no
+    // transactions of version 2, no share groups -- so a client keeps to the protocols the broker speaks.
+    static constexpr int16_t metadata_version = 21;   // 3.9-IV0
+    static constexpr struct
+    {
+        std::string_view name;
+        int16_t min, max, finalized;
+    } features[] = {
+        {"metadata.version", 7, metadata_version, metadata_version},
+        {"kraft.version", 0, 0, 0},
+        {"group.version", 0, 0, 0},
+        {"transaction.version", 0, 0, 0},
+        {"eligible.leader.replicas.version", 0, 0, 0},
+        {"share.version", 0, 0, 0},
+    };
+    for (const auto& f : features)
+    {
+        resp.supported_features.push_back({f.name, f.min, f.max});
+        // A feature finalized at 0 is left out, as Kafka leaves it out.
+        if (f.finalized > 0)
+            resp.finalized_features.push_back({f.name, f.finalized, f.finalized});
+    }
+    resp.finalized_features_epoch = 0;
     respond(c, k::ApiVersionsRequest::api_key, v, corr, resp);
     return true;
 }
@@ -895,6 +918,13 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 pr.error_code = e;
                 continue;
             }
+            int64_t ts_before = INT64_MAX, ts_after = 3600000;
+            if (auto it = tm->configs.find("message.timestamp.before.max.ms"); it != tm->configs.end())
+                std::from_chars(it->second.data(), it->second.data() + it->second.size(), ts_before);
+            if (auto it = tm->configs.find("message.timestamp.after.max.ms"); it != tm->configs.end())
+                std::from_chars(it->second.data(), it->second.data() + it->second.size(), ts_after);
+            ts_before = std::max<int64_t>(0, ts_before);
+            ts_after = std::max<int64_t>(0, ts_after);
             // Every batch checked before any is appended, so a partition takes all of a request's or none.
             const char* data = pq.records.mem.data();
             const size_t n = pq.records.mem.size();
@@ -950,8 +980,17 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     open_budget -= std::min(open_budget, records.size());
                 bool keyless = false, in_order = true;
                 int32_t delta = 0;
+                // KIP-937: under CreateTime a record stamped further in the past than message.timestamp.before.max.ms
+                // or further ahead than message.timestamp.after.max.ms (an hour) refuses its batch.
+                const bool create_time = !log_append_time(*tm);
+                int64_t bad_ts_index = -1;
+                const int64_t now_wall = create_time ? wall::now_ms() : 0;
+                const int64_t ts_low = create_time ? now_wall - std::min(now_wall, ts_before) : 0;
+                const int64_t ts_high = create_time && ts_after < INT64_MAX - now_wall ? now_wall + ts_after : INT64_MAX;
                 const bool whole = seglog::for_each_record(data + at, b, [&](const seglog::record_view& rec) {
                     keyless |= rec.key_null;
+                    if (create_time && bad_ts_index < 0 && rec.timestamp >= 0 && (rec.timestamp < ts_low || rec.timestamp > ts_high))
+                        bad_ts_index = delta;
                     in_order &= rec.offset - b.base_offset == delta++;
                 }, records);
                 if (!whole || records.empty())
@@ -970,6 +1009,14 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 {
                     e = err::invalid_record;
                     pr.error_message = "a compacted topic takes only records with a key";
+                    break;
+                }
+                if (bad_ts_index >= 0)
+                {
+                    e = err::invalid_timestamp;
+                    pr.error_message = "a record's timestamp is outside message.timestamp.before.max.ms and "
+                                       "message.timestamp.after.max.ms of now";
+                    pr.record_errors.push_back({static_cast<int32_t>(bad_ts_index), {}, true});
                     break;
                 }
                 batches.emplace_back(at, b.size());
