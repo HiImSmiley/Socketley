@@ -560,20 +560,10 @@ void stream_run::accepted(const std::shared_ptr<socketley::http::server_conn>& s
     auto c = std::static_pointer_cast<kconn>(sc);
     c->opened_ms = wall::now_ms_coarse();
     // KIP-612's connection rate as a default: an address opening more than 50 a second has the rest closed.
-    if (c->peer.ss_family == AF_INET || c->peer.ss_family == AF_INET6)
+    if (!connection_allowed(*c))
     {
-        auto& [second, n] = m_conn_rate[socketley::address_key(peer_text(c->peer).substr(1))];
-        const int64_t now_s = c->opened_ms / 1000;
-        if (second != now_s)
-        {
-            second = now_s;
-            n = 0;
-        }
-        if (++n > max_connections_per_second)
-        {
-            server_of(c)->close_conn(sc);
-            return;
-        }
+        server_of(c)->close_conn(sc);
+        return;
     }
     c->authed = m_owner.get_anonymous();
     if (c->authed)

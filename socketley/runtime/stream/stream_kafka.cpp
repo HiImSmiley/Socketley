@@ -2622,6 +2622,20 @@ bool stream_run::delete_groups(const std::shared_ptr<kconn>& c, int16_t v, int32
     return false;
 }
 
+bool stream_run::connection_allowed(const kconn& c)
+{
+    if (c.peer.ss_family != AF_INET && c.peer.ss_family != AF_INET6)
+        return true;
+    auto& [second, n] = m_conn_rate[socketley::address_key(peer_text(c.peer).substr(1))];
+    const int64_t now_s = c.opened_ms / 1000;
+    if (second != now_s)
+    {
+        second = now_s;
+        n = 0;
+    }
+    return ++n <= max_connections_per_second;
+}
+
 bool stream_run::producer_id_allowed(const std::string& principal, int32_t& throttle_ms)
 {
     // Each id is state in every partition it writes until it expires: a principal is given 100 a minute.

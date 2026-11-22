@@ -490,6 +490,8 @@ private:
     bool partitions_fit(size_t more, std::string& why) const;
     // A new producer id for `principal` within its 100 a minute; false with how long it is to wait.
     bool producer_id_allowed(const std::string& principal, int32_t& throttle_ms);
+    // Within the new connections its address may open this second.
+    bool connection_allowed(const kconn& c);
     // --topics read again when it changed and the topics made, grown, set or deleted to match; false with `why` when
     // the file is refused, what it declared before then standing.
     bool apply_declared(std::string& why);
