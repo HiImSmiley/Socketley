@@ -1,5 +1,7 @@
 #include "stream_topics.h"
 
+#include "../../shared/util/uuid.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -282,13 +284,8 @@ std::string topic_store::name_refusal(std::string_view name)
 
 socketley::kafka::uuid topic_store::new_id()
 {
-    socketley::kafka::uuid u{};
-    do
-    {
-        if (!socketley::random_bytes(u.data(), u.size()))
-            u[15] = 2;
-    } while (u == socketley::kafka::uuid{});
-    return u;
+    // Kafka's rules for a new id (shared/util/uuid.h): version 4, never a reserved one, never a leading '-'.
+    return socketley::uuid::kafka_random();
 }
 
 std::string topic_store::id_text(const socketley::kafka::uuid& id)
@@ -298,10 +295,7 @@ std::string topic_store::id_text(const socketley::kafka::uuid& id)
 
 std::string topic_store::id_base64(const socketley::kafka::uuid& id)
 {
-    std::string s = socketley::base64url::encode(std::string_view(reinterpret_cast<const char*>(id.data()), id.size()));
-    while (!s.empty() && s.back() == '=')
-        s.pop_back();
-    return s;
+    return socketley::uuid::base64url(id);
 }
 
 bool topic_store::load(const std::string& path, std::string& why)
