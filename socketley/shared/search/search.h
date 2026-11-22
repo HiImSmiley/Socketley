@@ -41,6 +41,9 @@ struct search_request
     const bitmap* allowed{nullptr};
     // Every candidate's hit is wanted (a merge across indexes and partitions computes its own page).
     bool exhaustive_totals{false};
+    // When ranking stops (steady clock, ns; 0 for never): what is not ranked by then follows in the order it has, as
+    // Meilisearch does past searchCutoffMs.
+    int64_t deadline_ns{0};
 };
 
 struct hit
@@ -70,6 +73,8 @@ struct search_result
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, uint64_t>>>> distribution;
     std::vector<std::pair<std::string, std::pair<double, double>>> stats;
     bool has_facets{false};
+    // The deadline came before the ranking was done.
+    bool cut{false};
     bitmap candidates;
 };
 

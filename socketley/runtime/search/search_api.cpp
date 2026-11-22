@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -1932,6 +1933,14 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         req.show_details = req.show_details;
     }
     const int64_t t0 = now_ns();
+    // searchCutoffMs (Meilisearch's 1500 ms where unset), never past --query-timeout.
+    {
+        const uint64_t ms = std::min<uint64_t>(s.search_cutoff_ms.value_or(1500), m_owner.get_query_timeout_ms());
+        req.deadline_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count() +
+                          static_cast<int64_t>(ms) * 1000000;
+    }
     search_error se;
     if (!run_search(ix->views(), req, res, se, uid))
     {
@@ -2064,6 +2073,9 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
         out.body = err.json();
         return out;
     }
+    // A search the cutoff ended early says so beside its answer, which keeps Meilisearch's shape.
+    if (res.cut)
+        out.extra += "X-Socketley-Cutoff: true\r\n";
     if (r.include_metadata)
     {
         api_index* ix = find_index(uid);

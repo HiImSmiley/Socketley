@@ -4,6 +4,7 @@
 #include <array>
 #include <numeric>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -989,6 +990,7 @@ private:
     size_t m_need{0};
     size_t m_seen{0};
     bool m_stop{false};
+    bool m_cut{false};
     bitmap m_universe;
     // Distinct: the values kept so far.
     std::set<std::string> m_distinct_seen;
@@ -1956,6 +1958,16 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
 {
     if (m_stop || m_out.size() >= m_need || docs.empty())
         return;
+    // Past the deadline: the rest as it stands, unranked.
+    if (m_r.deadline_ns &&
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() >
+            m_r.deadline_ns)
+    {
+        m_cut = true;
+        m_seen += docs.size();
+        emit(docs, stack);
+        return;
+    }
     if (m_r.score_threshold && !stack.empty() && global_score(stack) < *m_r.score_threshold)
     {
         m_stop = true;
@@ -3029,6 +3041,7 @@ bool searcher::run(search_result& out, search_error& err)
     std::vector<score_part> stack;
     bucket_sort(m_universe.to_vector(), 0, stack);
     out.total = m_universe.size() >= m_distinct_dropped ? m_universe.size() - m_distinct_dropped : 0;
+    out.cut = m_cut;
     if (m_stop && m_r.score_threshold)
         out.total = m_out.size();
     facets(out);
@@ -3170,6 +3183,7 @@ bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const sea
         if (!run_search(*parts[k], each, results[k], err, index_uid))
             return false;
         out.total += results[k].total;
+        out.cut = out.cut || results[k].cut;
         for (size_t i = 0; i < results[k].hits.size(); ++i)
         {
             hit& h = results[k].hits[i];

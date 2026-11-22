@@ -23084,7 +23084,13 @@ The largest request body, 100M unless given, Meilisearch's limit; a larger one i
 .BR payload_too_large .
 .TP
 .BI "\-\-query\-timeout " duration
-The longest one search may take, 1s to 2m, 5s unless given.
+The longest one search may take, 1s to 2m, 5s unless given. Ranking stops at
+an index's
+.B searchCutoffMs
+(1500 ms where it is not set, as in Meilisearch) or at this, whichever comes
+first: the hits ranked by then come first and the rest follow unranked, and
+the answer carries the header
+.BR "X\-Socketley\-Cutoff: true" .
 .PP
 With
 .BI "\-\-shards " n
