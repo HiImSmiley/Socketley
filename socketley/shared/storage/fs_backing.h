@@ -72,6 +72,8 @@ struct node
     int64_t     created_ms{0};
     int64_t     accessed_ms{0};
     int64_t     changed_ms{0};
+    // The Finder's 32 bytes of FinderInfo, from its AFP_AfpInfo stream; empty for a file with none.
+    std::string finder;
 };
 
 // The largest named stream a file keeps (the store's stream area holds it whole).

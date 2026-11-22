@@ -1646,7 +1646,85 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         });
         return;
     }
+    // AAPL kAAPL_RESOLVE_ID: the path of a file ID (an alias a Mac follows), found in fs_index before the CREATE.
+    for (const create_context& c : q.contexts)
+        if (c.name == "AAPL" && c.data.size() >= 16 && le32(c.data, 0) == 2 && !q.aapl_resolved)
+        {
+            auto alive = m_alive;
+            const fs::share share = t.share;
+            m_store.key_of_id(s.who, share, le64(c.data, 8), [this, alive, w, h, sid, tid, q, share, r](
+                                                                  fs::fs_err e, std::string key) mutable
+            {
+                if (!*alive)
+                    return;
+                q.aapl_resolved = true;
+                q.aapl_status = e == fs::fs_err::ok ? status::success : status::object_name_not_found;
+                if (e == fs::fs_err::ok)
+                {
+                    std::string path = key.substr(std::min(share.prefix.size(), key.size()));
+                    if (!path.empty() && path.back() == '/')
+                        path.pop_back();
+                    std::replace(path.begin(), path.end(), '/', '\\');
+                    q.aapl_path = std::move(path);
+                }
+                if (!m_sessions.contains(sid) || !m_sessions.at(sid).trees.contains(tid))
+                {
+                    r(status::network_name_deleted, {});
+                    return;
+                }
+                do_create_named(w, h, sid, tid, std::move(q), std::move(r));
+            });
+            return;
+        }
     do_create_named(w, h, sid, tid, std::move(q), std::move(r));
+}
+
+// Apple's AAPL create context (Apple's "SMB 2 and 3" extensions): the server query's answer -- its capabilities, the
+// volume's, the model a Finder draws -- or a resolved file ID's path; empty for a command it does not know.
+std::string connection::aapl_reply(std::string_view req, const fs::share& share, const create_req& q)
+{
+    if (req.size() < 8)
+        return {};
+    const uint32_t cmd = le32(req, 0);
+    std::string out;
+    put32(out, cmd);
+    put32(out, 0);
+    if (cmd == 1 && req.size() >= 24)
+    {
+        const uint64_t asked = le64(req, 8) & 7;
+        put64(out, asked);
+        // READ_DIR_ATTR only (no UNIX modes: a mode a Mac reads as its own permissions would say less than the
+        // rights do); a resolvable file ID, a FLUSH that syncs (every commit does), case by the share.
+        if (asked & 1)
+            put64(out, 1);
+        if (asked & 2)
+            put64(out, 1 | 4 | (share.case_sensitive ? 2 : 0));
+        if (asked & 4)
+        {
+            std::string model;
+            unicode::to_utf16le("Xserve", model);
+            put32(out, 0);
+            put32(out, static_cast<uint32_t>(model.size()));
+            out += model;
+            while (out.size() % 8)
+                out += '\0';
+        }
+        m_aapl = true;
+        return out;
+    }
+    if (cmd == 2 && q.aapl_resolved)
+    {
+        std::string path;
+        if (q.aapl_status == status::success)
+            unicode::to_utf16le(q.aapl_path, path);
+        put32(out, q.aapl_status);
+        put32(out, static_cast<uint32_t>(path.size()));
+        out += path;
+        while (out.size() % 8)
+            out += '\0';
+        return out;
+    }
+    return {};
 }
 
 void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
@@ -2438,6 +2516,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     put64(d, o.n.file_id);
                     d.append(24, '\0');
                     a.contexts.emplace_back("QFid", d);
+                }
+                else if (c.name == "AAPL")
+                {
+                    if (std::string d = aapl_reply(c.data, share, q); !d.empty())
+                        a.contexts.emplace_back("AAPL", std::move(d));
                 }
             }
             // The related requests of its compound name it, the ones that waited for it as well.
@@ -3687,6 +3770,21 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         ie.name = e.name;
         ie.basics = basics_of(e.n);
         ie.directory = e.n.directory;
+        if (m_aapl)
+        {
+            const fs::share* sh = share_of(*o);
+            ie.aapl = true;
+            ie.max_access = sh && !sh->read_only && !o->at_ms && !o->recycled ? 0x001F01FF : 0x001200A9;
+            // The 32 bytes of FinderInfo as READ_DIR_ATTR packs them: a file's type, creator and flags, a folder's
+            // flags; then the extended flags and the date added from the extended half.
+            if (e.n.finder.size() == 32)
+            {
+                const std::string& f = e.n.finder;
+                ie.finder16 = e.n.directory ? std::string(8, '\0') + f.substr(8, 2) : f.substr(0, 10);
+                ie.finder16 += f.substr(24, 2);
+                ie.finder16 += f.substr(20, 4);
+            }
+        }
         ie.file_id = e.n.file_id ? e.n.file_id : std::hash<std::string>{}(o->key + e.name);
         if (!append_entry(out, last, q.info_class, ie, max))
         {

@@ -251,6 +251,10 @@ struct create_req
     // With opt_open_by_file_id: the id the name field carries instead, which is never 0.
     uint64_t file_id{0};
     std::vector<create_context> contexts;
+    // An AAPL kAAPL_RESOLVE_ID context resolved before the CREATE goes on: the status and the path it gives.
+    bool        aapl_resolved{false};
+    uint32_t    aapl_status{0};
+    std::string aapl_path;
 };
 bool parse_create(std::string_view msg, create_req& out);
 

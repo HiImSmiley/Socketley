@@ -127,6 +127,9 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
         n.created_ms  = fs.created_ns / 1000000;
         n.accessed_ms = fs.accessed_ns / 1000000;
         n.changed_ms  = fs.changed_ns / 1000000;
+        for (const auto& [name, data] : fs.streams)
+            if (name == header_stream_afp && data.size() >= 48)
+                n.finder = data.substr(16, 32);
     }
     return n;
 }
@@ -3485,6 +3488,18 @@ void storage_backing::read_stream(const fs::who& w, const fs::share& s, std::str
             cb(fs::fs_err::access, {});
             return;
         }
+        // AFP_AfpInfo is kept in the header (its fs part), where a listing sees it too.
+        if (name == header_stream_afp)
+        {
+            decoded_header::fs_fields fs;
+            if (fs_fields_of(m, fs))
+                for (const auto& [n, data] : fs.streams)
+                    if (n == name)
+                    {
+                        cb(fs::fs_err::ok, data);
+                        return;
+                    }
+        }
         m_run.m_store.stream_read(s.bucket, file_id_of(m, s.bucket, key), name, [cb](st r2, std::string data)
         {
             cb(err_of(r2), std::move(data));
@@ -3499,6 +3514,39 @@ void storage_backing::write_stream(const fs::who& w, const fs::share& s, std::st
     if (!m_run.app_allowed(c, "PUT", s.bucket, key))
     {
         cb(fs::fs_err::access);
+        return;
+    }
+    if (name == header_stream_afp && data.size() <= 64)
+    {
+        // Into the header's fs part, as set_basics writes it; the stream area's copy, from before, goes.
+        m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, name, data = std::move(data), remove, cb](
+                                                        open_result o) mutable
+        {
+            if (o.fd >= 0)
+                m_run.m_loop.close_fd(o.fd);
+            if (o.status != st::ok)
+            {
+                cb(err_of(o.status));
+                return;
+            }
+            decoded_header::fs_fields fs = o.fs;
+            erase_if(fs.streams, [&name](const auto& x) { return x.first == name; });
+            if (!remove)
+                fs.streams.emplace_back(name, std::move(data));
+            header_change ch;
+            ch.what  = header_change::kind::fs;
+            ch.value = encode_fs_part(fs);
+            ch.who   = m_run.origin_of(*c);
+            if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+                live->take_fs(fs);
+            const uint64_t fid = file_id_of(o.meta, s.bucket, key);
+            m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, s, fid, name, cb](st r, std::string)
+            {
+                if (r == st::ok)
+                    m_run.m_store.stream_remove(s.bucket, fid, name, [](st) {});
+                cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+            });
+        });
         return;
     }
     m_run.m_store.stat_object(s.bucket, key, [this, s, key, name, data = std::move(data), remove, cb](
@@ -3536,8 +3584,18 @@ void storage_backing::stream_names(const fs::who& w, const fs::share& s, std::st
             cb(fs::fs_err::access, {});
             return;
         }
+        std::vector<std::string> held;
+        if (decoded_header::fs_fields fs; fs_fields_of(m, fs))
+            for (const auto& x : fs.streams)
+                held.push_back(x.first);
         m_run.m_store.stream_names(s.bucket, file_id_of(m, s.bucket, key),
-                                   [cb](st r2, std::vector<std::string> names) { cb(err_of(r2), std::move(names)); });
+                                   [cb, held](st r2, std::vector<std::string> names) mutable
+        {
+            for (std::string& n : names)
+                if (std::find(held.begin(), held.end(), n) == held.end())
+                    held.push_back(std::move(n));
+            cb(r2 == st::ok || !held.empty() ? fs::fs_err::ok : err_of(r2), std::move(held));
+        });
     });
 }
 

@@ -669,6 +669,8 @@ std::string slot_fields_to_carry(const decoded_header& d);
 std::string encode_object_header_carrying(std::string_view key, const object_meta& m, std::string_view fields,
                                           bool& carried, size_t min_len = 0);
 // `m`'s fs fields as fs_extra holds them (no streams), false for none.
+// The named stream kept in the header's fs part rather than the stream area, and in the fs meta extra too.
+inline constexpr std::string_view header_stream_afp = "AFP_AfpInfo";
 bool fs_fields_of(const object_meta& m, decoded_header::fs_fields& fs);
 // fs_extra set to `fs` without its streams (removed when nothing is left).
 void set_fs_extra(object_meta& m, const decoded_header::fs_fields& fs);

@@ -29,6 +29,12 @@ struct info_entry
 {
     std::string name;
     file_basics basics;
+    // Apple's READ_DIR_ATTR (AAPL): EaSize carries the maximal access, the 8.3 name's room the resource fork's length
+    // and the compressed FinderInfo (16 bytes), in a FileIdBothDirectoryInformation listing.
+    bool        aapl{false};
+    uint32_t    max_access{0};
+    uint64_t    rsrc_len{0};
+    std::string finder16;
     uint64_t    file_id{0};
     bool        directory{false};
     bool        delete_pending{false};

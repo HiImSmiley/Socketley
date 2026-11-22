@@ -85,9 +85,19 @@ bool append_entry(std::string& out, size_t& last, uint8_t c, const info_entry& e
         put64(one, e.directory ? 0 : e.basics.allocation);
         put32(one, attributes_of(e));
         put32(one, static_cast<uint32_t>(name.size()));
+        const bool apple = e.aapl && c == fi_id_both_directory;
         if (c != fi_directory)
-            put32(one, 0);
-        if (c == fi_both_directory || c == fi_id_both_directory)
+            put32(one, apple ? e.max_access : 0);
+        if (apple)
+        {
+            one += '\0';
+            one += '\0';
+            put64(one, e.rsrc_len);
+            std::string f = e.finder16;
+            f.resize(16, '\0');
+            one += f;
+        }
+        else if (c == fi_both_directory || c == fi_id_both_directory)
         {
             // No 8.3 name, as a server with them off answers.
             one += '\0';

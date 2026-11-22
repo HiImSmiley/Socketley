@@ -433,6 +433,10 @@ private:
     work_gate m_gate;
     std::deque<std::shared_ptr<work>> m_gated;
     bool m_gate_asked{false};
+    // Apple's AAPL extension, once a Mac asked the server about it on this connection: listings then carry
+    // READ_DIR_ATTR's fields.
+    bool m_aapl{false};
+    std::string aapl_reply(std::string_view req, const fs::share& share, const create_req& q);
     void resume_gated();
     static bool starts_work(uint16_t command);
     // An open made and one let go, counted against its session's max_opens.
