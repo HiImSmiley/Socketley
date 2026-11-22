@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "idp_accounts.h"
+#include "../../shared/net/dns_feed.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/runtime/runtime_instance.h"
@@ -298,6 +299,19 @@ bool kdc_service::start(std::string_view runtime_name, std::string_view domains,
     for (auto& ep : m_udp)
         arm_udp(*ep);
     LOG_INFO(("idp: Kerberos KDC of the realm " + m_realm + " on port " + std::to_string(port)).c_str());
+    // Where clients find it (RFC 4120 7.2.3.2 SRV, MIT's _kerberos TXT naming the realm), for a dns runtime whose
+    // zones hold the domain; no kpasswd is run, so none is named.
+    const std::vector<std::string> ds = domains_of(domains);
+    if (!ds.empty())
+    {
+        const std::string& d = ds.front();
+        const std::string p = std::to_string(port);
+        std::string rec = "_kerberos._udp." + d + ". 3600 IN SRV 0 0 " + p + " " + d + ".\n" +
+                          "_kerberos._tcp." + d + ". 3600 IN SRV 0 0 " + p + " " + d + ".\n" +
+                          "_kerberos." + d + ". 3600 IN TXT \"" + m_realm + "\"\n";
+        if (!dns_feed::write_records(runtime_name, rec))
+            LOG_WARN(("idp: the KDC's DNS records could not be written for " + d).c_str());
+    }
     return true;
 }
 

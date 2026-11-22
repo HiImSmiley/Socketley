@@ -19057,7 +19057,13 @@ of every domain, are made at the first start and kept in
 which
 .B klist \-k
 reads. Tickets last ten hours. A disabled account gets no ticket, and a ticket
-it already has gets no more service tickets.
+it already has gets no more service tickets. A dns runtime whose zones hold the first domain
+serves
+.BR _kerberos._udp ,
+.B _kerberos._tcp
+(SRV) and
+.B _kerberos
+(TXT, the realm) for it, so clients that look the KDC up find it.
 .TP
 .BI "\-\-issuer " url
 The https address the provider is reached at, which every token names. Default:

@@ -23,6 +23,7 @@
 #include "../runtime/storage/storage_instance.h"
 #include "../runtime/dns/dns_instance.h"
 #include "../runtime/sync/sync_instance.h"
+#include "../runtime/idp/idp_kerberos.h"
 #include "../runtime/idp/idp_instance.h"
 #include "../runtime/idp/idp_ssh_certs.h"
 #include "../runtime/tunnel/tunnel_instance.h"
@@ -7851,7 +7852,8 @@ std::vector<std::string> named_state(runtime_type type, std::string_view name)
         case runtime_sync:    return {sync_index_path(name)};
         case runtime_idp:
             return {idp_key_path(name), idp_jwks_path(name), idp_standing_path(name), idp_accounts_dir(name),
-                    idp_ssh_ca_path(name), socketley::idp::ssh_certs_path(name), socketley::idp::ssh_krl_path(name)};
+                    idp_ssh_ca_path(name), socketley::idp::ssh_certs_path(name), socketley::idp::ssh_krl_path(name),
+                    socketley::idp::idp_krb5_keys_path(name), socketley::idp::idp_keytab_path(name)};
         default:              return {};
     }
 }
