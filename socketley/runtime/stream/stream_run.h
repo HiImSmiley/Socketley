@@ -670,7 +670,6 @@ private:
     // The thread that writes the logs' rooms of zeros, one shard's logs one after another.
     socketley::hash_pool m_rooms{1};
     bool m_compacting{false};
-    size_t m_compact_cursor{0};
     uint64_t m_compactions{0}, m_compacted_bytes{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     socketley::failure_bar m_misses{10, std::chrono::minutes(5)};

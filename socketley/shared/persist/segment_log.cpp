@@ -2,6 +2,7 @@
 
 #include "segment_log_codec.h"
 #include "segment_log_files.h"
+#include "segment_log_recover.h"
 #include "../util/logging.h"
 #include "../util/nh_hash.h"
 
@@ -353,6 +354,16 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
     std::string cleaned_text;
     if (read_file(m_dir + "/cleaned-to", cleaned_text))
         m_cleaned_to = std::strtoll(cleaned_text.c_str(), nullptr, 10);
+    std::string epochs_text, point_text;
+    if (read_file(m_dir + "/leader-epoch-checkpoint", epochs_text) && !m_epochs.load(epochs_text))
+        m_epochs = {};
+    std::vector<std::vector<int64_t>> point;
+    if (read_file(m_dir + "/recovery-point-offset-checkpoint", point_text) && parse_checkpoint(point_text, 1, point) &&
+        !point.empty())
+        m_recovery_point = point[0][0];
+    // A clean stop's mark, taken away now: a crash from here on finds none.
+    const bool was_clean = ::unlink((m_dir + "/.clean").c_str()) == 0;
+    m_skip_crc = was_clean;
 
     for (size_t i = 0; i < bases.size(); ++i)
     {
@@ -380,6 +391,34 @@ bool log::load(recovered& out, std::string& why, const header_fn& headers)
         else
         {
             s.sealed = true;
+            // After an unclean stop, a segment reaching past the recovery point may hold what never reached the disk:
+            // read batch by batch with its CRC as the last one is, and if it tears, it is the last from here on.
+            if (!was_clean && bases[i + 1] > m_recovery_point)
+            {
+                const uint64_t had = s.size;
+                if (!scan_active(s, out, headers, why))
+                {
+                    ::close(s.fd);
+                    return false;
+                }
+                if (s.size == had)
+                {
+                    s.sealed = true;
+                    if (write_index_files(s))
+                        s.ix.to_file();
+                    m_segs.push_back(std::move(s));
+                    continue;
+                }
+                s.sealed = false;
+                for (size_t j = i + 1; j < bases.size(); ++j)
+                {
+                    ::unlink(path_of(bases[j], ".log").c_str());
+                    ::unlink(path_of(bases[j], ".index").c_str());
+                    ::unlink(path_of(bases[j], ".timeindex").c_str());
+                }
+                m_segs.push_back(std::move(s));
+                break;
+            }
             if (!walk_sealed(s, {}))
             {
                 // A crash before the segment after it was answered for: read as the last, cut where it tears, and
@@ -513,7 +552,8 @@ bool log::scan_active(segment& s, recovered& out, const header_fn& headers, std:
             reason = "a batch whose offsets do not follow on";
             break;
         }
-        if (!b.crc_ok(p))
+        // A clean stop's active segment was whole when it was closed: its batches are taken as they are.
+        if (!m_skip_crc && !b.crc_ok(p))
         {
             reason = "a batch whose CRC does not match";
             break;
@@ -693,8 +733,37 @@ void log::sealed_now(segment& s)
 {
     if (seal(s))
         s.ix.to_file();
+    // Synced off the loop and then the recovery point moved to its end, as Kafka flushes a segment it rolls: a start
+    // after a crash then reads in full only what came after it.
+    if (m_opt.sync != sync_policy::always && m_ring.room_runner)
+    {
+        const int fd = ::dup(s.fd);
+        const int64_t end = m_end;
+        auto ok = std::make_shared<bool>(false);
+        std::weak_ptr<bool> alive = m_alive;
+        m_ring.room_runner(
+            [fd, ok] {
+                *ok = fd >= 0 && ::fdatasync(fd) == 0;
+                if (fd >= 0)
+                    ::close(fd);
+            },
+            [this, alive, ok, end] {
+                if (const auto a = alive.lock(); a && *a && *ok)
+                    set_recovery_point(end);
+            });
+    }
+    else if (m_opt.sync == sync_policy::always)
+        set_recovery_point(m_durable);
     if (m_on_sealed)
-        m_on_sealed(s.base, path_of(s.base, ".log"));
+        m_on_sealed(s.base, m_end, path_of(s.base, ".log"));
+}
+
+void log::set_recovery_point(int64_t offset)
+{
+    if (offset <= m_recovery_point)
+        return;
+    m_recovery_point = offset;
+    write_file_atomic(m_dir + "/recovery-point-offset-checkpoint", checkpoint_text({{offset}}), false);
 }
 
 bool log::roll(std::string& why)
@@ -803,8 +872,16 @@ bool log::truncate_to(int64_t offset, int64_t& new_end)
         w.second(false);
         return true;
     });
+    m_epochs.truncate_from_end(m_end);
+    write_file_atomic(m_dir + "/leader-epoch-checkpoint", m_epochs.text(), true);
+    prune_snapshots(m_dir, m_end, 2);
     new_end = m_end;
     return true;
+}
+
+std::pair<int32_t, int64_t> log::end_offset_for_epoch(int32_t epoch) const
+{
+    return m_epochs.end_offset_for(epoch, m_end);
 }
 
 bool log::replace(int64_t base, const std::string& file, int64_t now_ms, std::string& why)
@@ -971,6 +1048,9 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
         b.base_offset = m_end;
         b.leader_epoch = epoch;
     }
+    // A batch of a newer epoch starts it here: kept for OffsetForLeaderEpoch and a follower's truncation.
+    if (m_epochs.assign(b.leader_epoch, base))
+        write_file_atomic(m_dir + "/leader-epoch-checkpoint", m_epochs.text(), true);
 
     p.fd = active->fd;
     p.pos = active->size;
@@ -1936,6 +2016,13 @@ void log::retain(int64_t now_ms)
         if (m_start < next_base)
             m_start = next_base;
     }
+    if (n)
+    {
+        const auto before = m_epochs.entries().size();
+        m_epochs.truncate_from_start(m_start);
+        if (m_epochs.entries().size() != before)
+            write_file_atomic(m_dir + "/leader-epoch-checkpoint", m_epochs.text(), true);
+    }
 }
 
 void log::set_cleaned_to(int64_t offset)
@@ -2026,7 +2113,16 @@ void log::destroy()
 void log::close_clean()
 {
     if (!m_segs.empty() && !m_destroyed)
+    {
         seal(m_segs.back());
+        // Everything on the disk, then said so: the next start trusts the active segment and reads nothing again.
+        if (m_segs.back().fd >= 0 && ::fdatasync(m_segs.back().fd) == 0)
+        {
+            m_recovery_point = -1;
+            set_recovery_point(m_end);
+            write_file_atomic(m_dir + "/.clean", "", true);
+        }
+    }
     if (!m_segs.empty())
         m_segs.back().sealed = false;
 }

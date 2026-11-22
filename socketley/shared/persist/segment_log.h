@@ -27,6 +27,7 @@
 #include "segment_log_batch.h"
 #include "segment_log_index.h"
 #include "segment_log_retention.h"
+#include "segment_log_recover.h"
 
 namespace socketley::seglog
 {
@@ -237,8 +238,14 @@ public:
         std::string path;
     };
     std::vector<segment_info> segments() const;
-    // Told each segment sealed, its base and file, after its index went to its files (tiered storage uploads it).
-    void on_sealed(std::function<void(int64_t base, const std::string& path)> fn) { m_on_sealed = std::move(fn); }
+    // Told each segment sealed, its base, the log's end then (what it holds is below) and its file, after its index
+    // went to its files: tiered storage uploads it, an owner snapshots its producers at the end.
+    void on_sealed(std::function<void(int64_t base, int64_t end, const std::string& path)> fn) { m_on_sealed = std::move(fn); }
+    // OffsetForLeaderEpoch: the largest epoch at most `epoch` this log has and the offset after its last batch (the
+    // next epoch's start, or the end), {-1, -1} for an epoch below every one kept.
+    std::pair<int32_t, int64_t> end_offset_for_epoch(int32_t epoch) const;
+    int32_t latest_epoch() const { return m_epochs.latest(); }
+    int64_t recovery_point() const { return m_recovery_point; }
     // A sealed segment's file replaced by `file` (moved into place): its index rebuilt and written, the old
     // descriptor closed after delete_delay_ms. False with `why` when there is no such segment or the file will not do.
     bool replace(int64_t base, const std::string& file, int64_t now_ms, std::string& why);
@@ -340,7 +347,14 @@ private:
                int32_t epoch, bool append_time, appended& out, bool as_is = false);
     // Sealed with its index sent to file, and on_sealed told.
     void sealed_now(segment& s);
-    std::function<void(int64_t base, const std::string& path)> m_on_sealed;
+    std::function<void(int64_t base, int64_t end, const std::string& path)> m_on_sealed;
+    leader_epoch_cache m_epochs;
+    // Below it every byte was synced (the file recovery-point-offset-checkpoint); a start after a crash reads in
+    // full the segments from it on.
+    int64_t m_recovery_point{0};
+    // A clean stop left the active segment whole: its batches are not checked again at start.
+    bool m_skip_crc{false};
+    void set_recovery_point(int64_t offset);
     // The segment holding `offset`, by its base.
     size_t segment_of(int64_t offset) const;
     // How far the segment at `i` may be read: its size, or the durable end's position in it.
