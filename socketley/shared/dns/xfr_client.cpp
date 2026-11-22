@@ -166,10 +166,7 @@ bool axfr(const sockaddr_storage& server, std::string_view zone, const tsig::key
     if (!send_all(s.fd, framed, deadline))
         return why = "the question could not be sent", false;
 
-    static const tsig::key no_key;
-    tsig::verifier check(key ? *key : no_key, request_mac);
-    size_t bytes = 0;
-    size_t soas = 0;
+    taker t(zone, id, key, request_mac, lim, out);
     std::vector<uint8_t> msg;
     for (;;)
     {
@@ -179,56 +176,82 @@ bool axfr(const sockaddr_storage& server, std::string_view zone, const tsig::key
                                               : std::string("the primary closed the transfer before its end"),
                    false;
         const uint16_t n = rd16(lenb);
-        if (n < header_len)
-            return why = "a message shorter than its header", false;
         msg.resize(n);
-        if (!recv_exact(s.fd, msg.data(), n, deadline))
+        if (n && !recv_exact(s.fd, msg.data(), n, deadline))
             return why = "a message cut short", false;
-        if ((bytes += n) > lim.max_bytes)
-            return why = "the zone is larger than " + std::to_string(lim.max_bytes >> 20) + " MiB", false;
-        if (rd16(msg.data()) != id || !(msg[2] & 0x80))
-            return why = "an answer to another question", false;
-        if (const uint8_t rc = msg[3] & 0x0F; rc != rcode::NOERROR)
-            return why = rc == rcode::REFUSED  ? "the primary refused the transfer"
-                         : rc == rcode::NOTIMP ? "the primary does not transfer zones"
-                                               : "the primary answered rcode " + std::to_string(rc),
-                   false;
-        if (key && !check.take(msg.data(), n, wall_s(), why))
-            return why = "TSIG: " + why, false;
-        record_reader rr(msg.data(), n);
-        if (!rr.ok())
-            return why = "a message that does not read", false;
-        record_view r;
-        while (rr.next(r))
+        switch (t.take(msg.data(), n, wall_s(), why))
         {
-            if (r.section != 0)
-                break;
-            record x;
-            x.owner.assign(r.owner_name());
-            x.type = r.type;
-            x.rclass = r.rclass;
-            x.ttl = r.ttl;
-            if (!expand_rdata(msg.data(), n, r.type, r.rdata_at, r.rdlen, x.rdata))
-                x.rdata.assign(reinterpret_cast<const char*>(rr.rdata(r)), r.rdlen);
-            if (r.type == type::SOA && x.owner == zone)
-            {
-                // The SOA opens the transfer and its second appearance closes it.
-                if (++soas == 2)
-                {
-                    if (key && !check.last_signed())
-                        return why = "TSIG: the transfer's last message is not signed", false;
-                    return true;
-                }
-            }
-            else if (soas == 0)
-                return why = "the transfer does not begin with the zone's SOA", false;
-            if (out.size() >= lim.max_records)
-                return why = "the zone holds more than " + std::to_string(lim.max_records) + " records", false;
-            out.push_back(std::move(x));
+            case taker::state::more: continue;
+            case taker::state::done: return true;
+            case taker::state::failed: return false;
         }
-        if (rr.cut())
-            return why = "a record cut short", false;
     }
+}
+
+taker::taker(std::string_view zone, uint16_t id, const tsig::key* key, std::string request_mac, const limits& lim,
+             std::vector<record>& out)
+    : m_zone(zone), m_id(id), m_key(key), m_check(key ? *key : no_key(), std::move(request_mac)), m_lim(lim), m_out(out)
+{
+}
+
+const tsig::key& taker::no_key()
+{
+    static const tsig::key k;
+    return k;
+}
+
+taker::state taker::take(const uint8_t* msg, size_t n, int64_t now_s, std::string& why)
+{
+    const auto fail = [&](std::string w) {
+        why = std::move(w);
+        return state::failed;
+    };
+    if (n < header_len)
+        return fail("a message shorter than its header");
+    if ((m_bytes += n) > m_lim.max_bytes)
+        return fail("the zone is larger than " + std::to_string(m_lim.max_bytes >> 20) + " MiB");
+    if (rd16(msg) != m_id || !(msg[2] & 0x80))
+        return fail("an answer to another question");
+    if (const uint8_t rc = msg[3] & 0x0F; rc != rcode::NOERROR)
+        return fail(rc == rcode::REFUSED  ? "the primary refused the transfer"
+                    : rc == rcode::NOTIMP ? "the primary does not transfer zones"
+                                          : "the primary answered rcode " + std::to_string(rc));
+    if (m_key && !m_check.take(msg, n, now_s, why))
+        return fail("TSIG: " + why);
+    record_reader rr(msg, n);
+    if (!rr.ok())
+        return fail("a message that does not read");
+    record_view r;
+    while (rr.next(r))
+    {
+        if (r.section != 0)
+            break;
+        record x;
+        x.owner.assign(r.owner_name());
+        x.type = r.type;
+        x.rclass = r.rclass;
+        x.ttl = r.ttl;
+        if (!expand_rdata(msg, n, r.type, r.rdata_at, r.rdlen, x.rdata))
+            x.rdata.assign(reinterpret_cast<const char*>(rr.rdata(r)), r.rdlen);
+        if (r.type == type::SOA && x.owner == m_zone)
+        {
+            // The SOA opens the transfer and its second appearance closes it.
+            if (++m_soas == 2)
+            {
+                if (m_key && !m_check.last_signed())
+                    return fail("TSIG: the transfer's last message is not signed");
+                return state::done;
+            }
+        }
+        else if (m_soas == 0)
+            return fail("the transfer does not begin with the zone's SOA");
+        if (m_out.size() >= m_lim.max_records)
+            return fail("the zone holds more than " + std::to_string(m_lim.max_records) + " records");
+        m_out.push_back(std::move(x));
+    }
+    if (rr.cut())
+        return fail("a record cut short");
+    return state::more;
 }
 
 }   // namespace socketley::dns::xfr

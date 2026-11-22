@@ -2677,6 +2677,27 @@ project "fuzz_dns_filter"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: a zone transfer's answer, TSIG-verified message by message ───
+
+project "fuzz_dns_xfr"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_dns_xfr.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/dns/xfr_client.cpp",
+        "socketley/shared/dns/tsig.cpp",
+        "socketley/shared/dns/wire.cpp"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: multicast DNS, the responder's replies and a one-shot querier's answers ───
 
 project "fuzz_mdns"
