@@ -117,7 +117,7 @@ send_to u@u.other.lab >/dev/null
 if at_sink "for u@u.other.lab" >/dev/null; then ok "a TLSA record of an unsigned zone is not believed: no AD, no DANE"; else
     bad "a TLSA record of an unsigned zone is not believed: no AD, no DANE" "$(tail -3 "$SOCKETLEY_DLOG")"; fi
 sleep 1.5
-logf=$(find "$HOME" -path '*rs.resolver/querylog-0/*' -name '*.log' | head -1)
+logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' | head -1)
 expect "rs's log has the TLSA question, asked through the mailbox" \
     "$(grep -a -c "client=unix proto=unix q=_$SINK._tcp.mx.dane.example.lab. t=52" "$logf" 2>/dev/null)" 1
 

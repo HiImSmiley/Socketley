@@ -77,7 +77,7 @@ for _ in $(seq 1 20); do
 done
 if [ "${st:-0}" -ge 2 ]; then ok "the stale answers counted ($st)"; else bad "the stale answers counted" "cache_stale ${st:-none}"; fi
 sleep 1.5
-logf=$(find "$HOME" -path '*rs.resolver/querylog-0/*' -name '*.log' | head -1)
+logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' | head -1)
 if [ -n "$logf" ] && grep -aq 'q=short.example.lab. t=1 rc=NOERROR st=stale' "$logf"; then ok "and logged as st=stale"; else
     bad "and logged as st=stale" "$(grep -ao 'q=short[^ ]* t=1 rc=[A-Z]* st=[a-z]*' "$logf" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"; fi
 

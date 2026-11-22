@@ -332,7 +332,7 @@ curl -s --max-time 10 -o "$T/a.bin" -H 'Content-Type: application/dns-message' -
 read -r rc addr len <<<"$(answer "$T/a.bin")"
 expect "a padded query over DoH is answered padded to 468 bytes" "$rc $((len % 468))" "0 0"
 sleep 1.5
-logf=$(find "$HOME" -path '*home.resolver/querylog-0/*' -name '*.log' | head -1)
+logf=$(find "$HOME" -path '*home.resolver/queries-0/*' -name '*.log' | head -1)
 if [ -n "$logf" ] && grep -aq 'proto=doh q=www.example.lab.' "$logf"; then ok "DoH questions are logged as proto=doh"; else
     bad "DoH questions are logged as proto=doh" "$(grep -ao 'proto=[a-z]*' "$logf" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"; fi
 st=""

@@ -206,7 +206,7 @@ expect "a client naming a device's id in SNI: admitted" \
     "$(raw one 127.0.0.4 853 k7m2q9x4w8r3t6y5u1i0o2p4a6.resolver.lab www.example.lab)" "198.18.0.1"
 
 sleep 1.5
-logf=$(find "$HOME" -path '*rs.resolver/querylog-0/*' -name '*.log' | head -1)
+logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' | head -1)
 if [ -n "$logf" ] && grep -aq 'proto=doq q=www.example.lab.' "$logf"; then ok "DoQ questions logged as proto=doq"; else
     bad "DoQ questions logged as proto=doq" "$(grep -ao 'proto=[a-z]*' "$logf" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"; fi
 

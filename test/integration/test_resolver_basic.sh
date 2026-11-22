@@ -149,7 +149,8 @@ if [ -n "$ttl" ] && [ "$ttl" -lt 600 ] && [ "$ttl" -gt 500 ]; then ok "its TTL i
 
 # ── the query log ───────────────────────────────────────────────────────────
 sleep 1.5
-logf=$(find "$HOME" -path '*rs.resolver/querylog-0/*' -name '*.log' 2>/dev/null | head -1)
+# The query log is a segment log (queries-<shard>), its records' text uncompressed in the batches.
+logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' 2>/dev/null | head -1)
 if [ -n "$logf" ] && grep -aq 'q=www.example.lab. t=1 rc=NOERROR st=hit' "$logf"; then ok "a cache hit is in the query log"
 else bad "a cache hit is in the query log" "file '$logf'"; fi
 if [ -n "$logf" ] && grep -aq 'q=missing.example.lab. t=1 rc=NXDOMAIN st=miss' "$logf"; then ok "a resolved NXDOMAIN is in it"

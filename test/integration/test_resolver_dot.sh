@@ -235,7 +235,7 @@ if [ "$closed" = 1 ] && awk -v t="$took" 'BEGIN{exit !(t >= 1.5 && t <= 4.5)}'; 
 
 # ── log and counts ──────────────────────────────────────────────────────────
 sleep 1.5
-logf=$(find "$HOME" -path '*rs.resolver/querylog-0/*' -name '*.log' | head -1)
+logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' | head -1)
 if [ -n "$logf" ] && grep -aq 'proto=dot q=www.example.lab.' "$logf"; then ok "DoT questions are logged as proto=dot"; else
     bad "DoT questions are logged as proto=dot" "$(grep -ao 'proto=[a-z]*' "$logf" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"; fi
 dq=0
