@@ -77,6 +77,8 @@ struct field_roles
 {
     std::optional<std::vector<std::string>> words, facets;
     std::vector<std::string> grams, runs;
+    // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
+    bool positions{true};
 };
 
 struct segment

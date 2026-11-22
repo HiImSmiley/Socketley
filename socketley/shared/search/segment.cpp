@@ -1,6 +1,7 @@
 #include "segment.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -613,6 +614,8 @@ private:
             auto [it, made] = m_b.word_ids.try_emplace(p.lemma, static_cast<uint32_t>(m_b.word_names.size()));
             if (made)
                 m_b.word_names.push_back(p.lemma);
+            if (m_roles && !m_roles->positions && !m_once.insert(uint64_t{it->second} << 16 | id).second)
+                continue;
             m_b.occ.push_back({it->second, m_o, make_pos(id, pos)});
         }
     }
@@ -629,6 +632,8 @@ private:
     std::vector<uint32_t> m_grams;
     std::vector<uint32_t> m_runs;
     bool m_cut{false};
+    // Each word and field this document has a position of, where positions are off.
+    std::unordered_set<uint64_t> m_once;
 
     // Each run of `s`, ASCII letters folded, numbered in the batch after field `id`.
     void runs_of(uint16_t id, std::string_view s)
