@@ -1197,6 +1197,8 @@ void stream_run::load_meta()
         std::vector<acl_rule> all = m_acl.rules();
         all.insert(all.end(), m_acl_api.rules().begin(), m_acl_api.rules().end());
         m_acl_all.assign(std::move(all));
+    m_acl_decisions.clear();
+        m_acl_decisions.clear();
         return true;
     });
     reread(m_state_dir + "/meta/scram", m_scram_stamp, [&](const std::string& text, std::string& why) {
@@ -1876,7 +1878,41 @@ bool stream_run::may_as(std::string_view principal, const sockaddr_storage& peer
 {
     if (m_owner.get_acl().empty())
         return true;
-    return m_acl_all.allows(principal, op, kind, name, reinterpret_cast<const sockaddr*>(&peer));
+    // Cached by what decides it: the principal, the operation, the resource and the address a host rule matches.
+    std::string key;
+    key.reserve(principal.size() + name.size() + 24);
+    key.append(principal).push_back('\0');
+    key.push_back(static_cast<char>(op));
+    key.push_back(static_cast<char>(kind));
+    key.append(name).push_back('\0');
+    if (peer.ss_family == AF_INET)
+        key.append(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr), 4);
+    else if (peer.ss_family == AF_INET6)
+        key.append(reinterpret_cast<const char*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr), 16);
+    if (auto it = m_acl_decisions.find(key); it != m_acl_decisions.end())
+        return it->second;
+    const bool ok = m_acl_all.allows(principal, op, kind, name, reinterpret_cast<const sockaddr*>(&peer));
+    // Bounded: a client naming endless topics fills it, and it starts over.
+    if (m_acl_decisions.size() >= 65536)
+        m_acl_decisions.clear();
+    m_acl_decisions.emplace(std::move(key), ok);
+    return ok;
+}
+
+bool stream_run::runtime_may(acl_op op, acl_resource kind, std::string_view name, std::string& why) const
+{
+    const std::string& from = request_channel::serving().from;
+    if (from.empty() || from == m_owner.get_name())
+        return true;
+    static const sockaddr_storage none{};
+    if (may_as("Runtime:" + from, none, op, kind, name))
+        return true;
+    static constexpr const char* ops[] = {"read",  "write",           "create",        "delete",
+                                          "alter", "describe",        "cluster-action", "describe-configs",
+                                          "alter-configs", "idempotent-write", "all"};
+    why = "error: Runtime:" + from + " may not " + ops[static_cast<size_t>(op)] + " " +
+          (kind == acl_resource::group ? "group " : "topic ") + std::string(name) + " under --acl";
+    return false;
 }
 
 void stream_run::complete(uint64_t ticket, std::string_view reply)
@@ -2298,6 +2334,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             std::string conf;
             if (!r.bytes(name, 255) || !r.u32(parts) || !r.bytes(conf, 1u << 16))
                 return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::create, acl_resource::topic, name, why))
+                return answer(why);
             if (m_shard != 0)
                 return answer("error: topics are made on shard 0");
             std::map<std::string, std::string> configs;
@@ -2320,6 +2358,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         {
             if (!r.bytes(name, 255))
                 return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::del, acl_resource::topic, name, why))
+                return answer(why);
             if (m_shard != 0)
                 return answer("error: topics are deleted on shard 0");
             std::string why;
@@ -2369,6 +2409,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(key, 1u << 20) || !r.flag(key_null) ||
                 !r.bytes(value, m_owner.get_max_packet()) || !r.bytes(headers, 1u << 20))
                 return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::write, acl_resource::topic, name, why))
+                return answer(why);
             bool value_null = false;
             if (r.left() > 0)
                 r.flag(value_null);
@@ -2435,6 +2477,10 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (!r.bytes(group, 255) || !r.bytes(topic, 255) || !r.u32(part) || !r.u64(offset) ||
                 !r.bytes(metadata, 4096))
                 return answer("error: the command is cut off");
+            // As Kafka's OffsetCommit: READ on the group and on the topic.
+            if (std::string why; !runtime_may(acl_op::read, acl_resource::group, group, why) ||
+                                 !runtime_may(acl_op::read, acl_resource::topic, topic, why))
+                return answer(why);
             // Committed at the shard that coordinates the group, as a Kafka client's OffsetCommit is.
             if (const uint32_t at = coordinator_shard(group); at != m_shard)
             {
@@ -2489,6 +2535,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             std::string from;
             if (!r.bytes(name, 255) || !r.u32(part) || !r.bytes(from, 64) || !r.u32(count))
                 return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::read, acl_resource::topic, name, why))
+                return answer(why);
             partition* p = local(name, static_cast<int32_t>(part));
             const topic_meta* tm = m_topics.find(name);
             // A script asks whichever shard the channel gives it; the shard that leads the partition answers.
@@ -2670,6 +2718,8 @@ void stream_run::publish(uint64_t ticket, std::string_view payload)
     bool value_null = false;
     if (r.left() > 0)
         r.flag(value_null);
+    if (std::string why; !runtime_may(acl_op::write, acl_resource::topic, topic, why))
+        return answer(why);
     const auto relay = [&](uint32_t shard, std::string body) {
         const uint64_t cookie = m_next_cookie++;
         m_relays[cookie] = ticket;

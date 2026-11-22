@@ -531,6 +531,9 @@ private:
     bool producer_id_allowed(const std::string& principal, int32_t& throttle_ms);
     // Within the new connections its address may open this second.
     bool connection_allowed(const kconn& c);
+    // Whether the runtime the channel stamped on the request being served may do `op` (S10): the daemon and this
+    // stream's own shards always, any other as `Runtime:<name>` under --acl; `why` when it may not.
+    bool runtime_may(acl_op op, acl_resource kind, std::string_view name, std::string& why) const;
     // --topics read again when it changed and the topics made, grown, set or deleted to match; false with `why` when
     // the file is refused, what it declared before then standing.
     bool apply_declared(std::string& why);
@@ -753,6 +756,8 @@ private:
     std::string m_acl_stamp;
     // The rules CreateAcls gave, and those with the file's, which a request is checked against.
     acl_table m_acl_api, m_acl_all;
+    // Decisions of m_acl_all by principal, operation, resource and address, let go whenever the rules change.
+    mutable std::unordered_map<std::string, bool> m_acl_decisions;
     std::string m_acl_api_stamp;
     scram_store m_scram;
     std::string m_scram_stamp;
