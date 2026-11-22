@@ -23692,6 +23692,58 @@ A file whose first line is an admin key of the runtime
 .B \-\-replicate
 names.
 .TP
+.BI "\-\-archive " url
+An S3 bucket, with an optional key prefix, that each index's files are copied
+to, as a metrics runtime's
+.BR \-\-archive :
+.BI http[s]:// host / bucket\fR[/\fIprefix\fR],
+a storage runtime of this daemon or any S3. Once an index has had no write for
+ten minutes, its segment files and its
+.B MANIFEST
+are put under
+.IR prefix / index / partition / ,
+each segment file once (they never change) and the
+.B MANIFEST
+last; what was copied is kept in
+.IB dir /archived\fR.
+With
+.BR \-\-keep ,
+a day index past its time is dropped here only once its copy is whole, and is
+kept in the bucket alone: it leaves the index list, and a request that names it
+reads it back and opens it, answered 503 with
+.B "Retry-After: 5"
+until then. One read back stays a day before
+.B \-\-keep
+drops it again. A refused copy is tried again each tick and logged once.
+.TP
+.BI "\-\-archive\-credentials " file
+A file with the bucket's
+.B access_key
+and
+.BR secret_key ,
+and
+.B region
+and
+.B session_token
+where it takes them, one
+.IB key " = " value
+a line, as a sync runtime's
+.B \-\-credentials
+holds them; mode 0600.
+.TP
+.BI "\-\-scrub " duration
+Reads every segment file back once in this period
+.RB ( 30d ,
+.BR 7d ),
+one file a tick, off the event loop, and checks its CRC32C. A damaged file is
+logged once and counted in
+.BR scrub_errors ;
+where
+.B \-\-archive
+holds it, it is put back from there
+.RB ( scrub_repaired ).
+Without this flag, nothing is read in the background.
+.TP
 .BI "\-\-cache " size
 The documents read from the indexes' files kept in memory, the most recently
 used first; 64M unless given, 1M to 1T. Applied when an edit changes it.

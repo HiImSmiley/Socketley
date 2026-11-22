@@ -278,6 +278,10 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `--replicate url` with `--replicate-key file` makes a search runtime a copy of another, as a db's: it follows
   the source's `/~replicate` stream of the writes that succeeded, in task order, takes every index whole first where
   it must, answers searches, and refuses writes with 403 and the source's `Location`.
+  `--archive url` with `--archive-credentials file` copies each quiet index's segment files to an S3 bucket; with
+  `--keep`, an old day index is kept there alone and read back when a request names it (503 until it is open).
+  `--scrub duration` reads every segment file back once a period and checks its CRC32C, putting a damaged one back
+  from the archive.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
   `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with

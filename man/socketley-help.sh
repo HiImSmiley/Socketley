@@ -1136,6 +1136,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        pk= search= filter= facets= sort= max_docs= max_bytes=) ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Copy: --replicate https://src --replicate-key file follows a   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   source's writes, answers searches, refuses writes (403)      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Archive: --archive https://s3/bucket --archive-credentials f;  ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   with --keep old day indexes live there; --scrub 30d checks   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} CJK, Thai: x-socketley-segmentation names a jieba, MeCab or    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   word-list file in <dir>/dictionaries; Han in pairs without   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Vectors: embedders userProvided, openAi, ollama, rest (TEI);  ${CYAN}│${NC}"
