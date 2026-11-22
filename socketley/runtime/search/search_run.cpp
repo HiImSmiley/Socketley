@@ -20,6 +20,7 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/util/wall_clock.h"
 
 namespace socketley::search
@@ -480,6 +481,13 @@ bool search_run::start(std::string& why)
     if (m_nshards > 1)
         if (auto* mgr = m_owner.get_runtime_manager())
             m_peers = std::make_unique<socketley::ipc::channel_transport>(&mgr->requests(), std::string(m_owner.get_name()));
+    if (const auto n = socketley::settings::number<int64_t>("SOCKETLEY_SEARCH_THREADS").value_or(2); n > 0)
+    {
+        m_query_pool = std::make_unique<socketley::hash_pool>(static_cast<unsigned>(n));
+        m_query_pool->name("search-query");
+        if (!m_query_pool->attach(m_io))
+            m_query_pool.reset();
+    }
     m_lane.name("search-write");
     if (!m_lane.attach(m_io))
         m_lane.stop();
@@ -506,6 +514,8 @@ void search_run::stop()
     if (m_notify)
         m_notify->stop();
     m_lane.retire(m_loop);
+    if (m_query_pool)
+        m_query_pool->retire(m_loop);
     if (m_tick_armed)
         m_loop.submit_timeout_remove(&m_tick_req);
 }
@@ -1302,7 +1312,15 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             continue;
         }
         const int64_t started = now_ns();
+        m_serving = c;
         const response out = route(r);
+        m_serving.reset();
+        // A search on the query pool answers when it is done; nothing more is read off the connection meanwhile.
+        if (out.deferred)
+        {
+            c->waiting = true;
+            continue;
+        }
         count_request(r, "meilisearch", out.status, started);
         if (out.status == 403 && out.body.find("\"invalid_api_key\"") != std::string::npos)
         {

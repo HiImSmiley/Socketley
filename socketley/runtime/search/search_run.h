@@ -145,6 +145,8 @@ private:
         int status{200};
         std::string body;
         std::string extra;
+        // Answered later, on the connection being served (a search run on the query pool).
+        bool deferred{false};
     };
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
@@ -312,6 +314,14 @@ private:
     socketley::http::conn_server m_http;
     // The lane that writes: segments, manifests, the task log; one thread, so writes stay in order.
     socketley::hash_pool m_lane{1};
+    // The searches of large indexes, run off the loop (SOCKETLEY_SEARCH_THREADS); null where there are none.
+    std::unique_ptr<socketley::hash_pool> m_query_pool;
+    uint32_t m_query_next{0};
+    // The connection serve() is answering now, which a deferred answer goes back to; null for a script's call.
+    std::shared_ptr<socketley::http::server_conn> m_serving;
+    // A search's answer from its result: the cutoff header, metadata, performance details, the closing brace.
+    response search_answer(const jvalue& q, const std::string& uid, bool include_metadata, const search_result& res,
+                           std::string body, int64_t t0);
     std::string m_dir;
 
     std::map<std::string, std::unique_ptr<api_index>> m_indexes;

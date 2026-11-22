@@ -29972,6 +29972,12 @@ A search index on disk keeps its documents in a file beside each segment, in
 compressed blocks, and reads a block when a search or a hit needs it; the blocks
 read most recently are kept, every index of the process sharing this bound.
 .TP
+.B SOCKETLEY_SEARCH_THREADS
+Threads each shard of a search runtime runs a search on when its index holds
+100,000 documents or more, 2 by default; the loop meanwhile goes on with other
+requests, and the answer is made on the loop again. 0 runs every search on the
+loop.
+.TP
 .B SOCKETLEY_NAPI_BUSY_POLL_US
 Enables io_uring NAPI busy polling with this timeout in microseconds.
 Unset by default. It trades CPU for lower receive latency on busy links.

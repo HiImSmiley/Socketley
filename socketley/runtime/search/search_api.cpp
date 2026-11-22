@@ -2163,19 +2163,65 @@ search_run::response search_run::r_search(request& r, who& w, const std::string&
     search_result res;
     std::string body;
     const int64_t t0 = now_ns();
+    // A large index's search runs on the query pool, so the loop goes on with other clients meanwhile.
+    if (const api_index* big = find_index(uid); m_query_pool && m_serving && big && big->documents() >= 100000)
+    {
+        auto job = std::make_shared<search_job>();
+        if (!prepare_search(q, w, uid, false, *job, err))
+        {
+            out.status = err.status;
+            out.body = err.json();
+            return out;
+        }
+        auto c = m_serving;
+        request counted;
+        counted.method = r.method;
+        counted.parts = r.parts;
+        m_query_pool->submit(m_query_next++, [job] {
+            job->ran = run_search(job->views, job->req, job->res, job->se, job->uid);
+        }, [this, job, c, counted, origin = r.origin, meta = r.include_metadata, qc = q, uid, t0]() mutable {
+            response answer_out;
+            api_error e;
+            std::string text;
+            if (!job->ran)
+                e = api_fail(job->se.code, job->se.message);
+            if (job->ran && finish_search(*job, text, e))
+                answer_out = search_answer(qc, uid, meta, job->res, std::move(text), t0);
+            else
+            {
+                answer_out.status = e.status;
+                answer_out.body = e.json();
+            }
+            count_request(counted, "meilisearch", answer_out.status, t0);
+            c->waiting = false;
+            if (c->dead)
+                return;
+            answer(c, answer_out, origin);
+            m_http.resume(c);
+        });
+        out.deferred = true;
+        return out;
+    }
     if (!one_search(q, w, uid, false, body, res, err))
     {
         out.status = err.status;
         out.body = err.json();
         return out;
     }
+    return search_answer(q, uid, r.include_metadata, res, std::move(body), t0);
+}
+
+search_run::response search_run::search_answer(const jvalue& q, const std::string& uid, bool include_metadata,
+                                               const search_result& res, std::string body, int64_t t0)
+{
+    response out;
     // A search the cutoff ended early says so beside its answer, which keeps Meilisearch's shape.
     if (res.cut)
         out.extra += "X-Socketley-Cutoff: true\r\n";
-    if (r.include_metadata)
+    if (include_metadata)
     {
         api_index* ix = find_index(uid);
-        const auto pk = ix->current()->primary_key;
+        const auto pk = ix ? ix->current()->primary_key : std::nullopt;
         body += ",\"metadata\":{\"query\":" + jstr([&] {
             const jvalue* qq = value_at(q, "q");
             return qq && qq->k == jvalue::kind::string ? qq->s : std::string();
