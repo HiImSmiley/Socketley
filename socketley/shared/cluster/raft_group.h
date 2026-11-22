@@ -1,0 +1,69 @@
+#pragma once
+// A Raft group hosted on a loop: the pure core (raft.h), its WAL (raft_storage.h), and the one order of work a ready
+// asks — written and synced, then its messages sent, then its committed entries applied — that the daemon's Raft host
+// follows (raft_host.cpp pump/after_persist), lifted (L18 with peer_link.h) so the stream's controller hosts a group
+// of its own the same way. Who the messages go to and what an entry means are the owner's.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "raft.h"
+#include "raft_storage.h"
+
+class event_loop;
+
+namespace socketley::raft
+{
+
+class raft_group
+{
+public:
+    struct hooks
+    {
+        // A message for another member, sent once what came before it is durable.
+        std::function<void(const message&)> send;
+        // A snapshot to load (restore) and committed entries, in order.
+        std::function<void(const std::shared_ptr<const snapshot>& restore, const std::vector<entry>& committed)> apply;
+        // The state machine as of the last applied index, for compaction; empty skips it.
+        std::function<std::string()> snapshot_of;
+        // The role or leader changed.
+        std::function<void(const soft_state&)> on_soft;
+        // The disk refused: the group stops, and nothing more is sent.
+        std::function<void(const std::string& why)> on_fatal;
+    };
+
+    raft_group() = default;
+    raft_group(const raft_group&) = delete;
+    raft_group& operator=(const raft_group&) = delete;
+
+    // `dir`'s state recovered, or, when it holds none, made from `fresh` (the founding members and the state machine's
+    // first snapshot); false with `why`. `data` is the recovered snapshot's, which the owner loads before anything.
+    bool open(event_loop& loop, const std::string& dir, const options& o, const persisted* fresh, hooks h,
+              std::string& data, std::string& why);
+
+    void tick();
+    void step(const message& m);
+    proposal propose(std::string data);
+    node& core() { return *m_node; }
+    const node& core() const { return *m_node; }
+    bool is_open() const { return static_cast<bool>(m_node); }
+    index_t applied() const { return m_applied; }
+    // Applied entries between snapshots.
+    uint64_t compact_every{1000};
+    void stop() { m_stopped = true; }
+
+private:
+    void pump();
+    void after_persist(bool ok);
+
+    std::unique_ptr<node> m_node;
+    storage::wal m_wal;
+    ready m_pending;
+    hooks m_hooks;
+    soft_state m_soft;
+    index_t m_applied{0}, m_snap_index{0};
+    bool m_pumping{false}, m_again{false}, m_stopped{false};
+};
+
+}   // namespace socketley::raft
