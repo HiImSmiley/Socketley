@@ -504,6 +504,9 @@ bool search_run::start(std::string& why)
         return false;
     m_loop.register_owner(this);
     m_http.start_accepting();
+    // The tick waits for a first connection, unless there is work of its own to do without one.
+    if (m_owner.get_keep_s() || !m_owner.get_archive().empty() || m_owner.get_scrub_s() || replica())
+        arm_tick();
     // Once the log is open and the lane runs, so the tasks --schema adds are kept and done.
     if (m_schema.configured())
         reconcile_schema();
