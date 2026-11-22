@@ -17079,7 +17079,11 @@ local recs, rcode = socketley.dns.resolve("example.com", "MX")
 .IR state\-dir /dns/ name .resolver/policy)
 says who the resolver's clients are and which names it answers itself. It is
 read again within a second of being edited; a file that does not read is said
-in the log with its line, and the policy before it stays. A line is one of:
+in the log with its line, and the policy before it stays. A comment begins
+with # at the start of a line or after a blank, outside quotes, so a
+forwarder's
+.B tls://addr#name
+is none. A line is one of:
 .TP
 .BI "group " name " \fR[\fPlog=full|hash|none\fR] [\fPblock\-answer=" answer "\fR] [\fPforward=" target "\fR] [\fPrebinding=block|allow\fR] [\fPaaaa=off\fR]"
 A group of clients:

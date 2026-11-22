@@ -615,9 +615,10 @@ TEST_CASE("filter: each list syntax, and which names a rule reaches")
         "\n"
         "@@||except.adblock.example^\n";
     REQUIRE(b.add_list(0, blocklist, false, c));
-    // $important and the expression are rules (with modifiers, extended); element hiding is not a DNS rule.
+    // $important and the expression are rules; the expression is carried as text (extended), a name with $important
+    // alone is the table's; element hiding is not a DNS rule.
     CHECK(c.rules == 10);
-    CHECK(c.extended == 2);
+    CHECK(c.extended == 1);
     CHECK(c.unsupported == 1);
     CHECK(c.invalid == 1);
     filter_builder::counts c2;
@@ -942,7 +943,8 @@ TEST_CASE("policy: a group's forwarder, rebinding and aaaa, MAC clients, private
                             "private nas.example\n"
                             "dns64-exclude v6only.example\n"
                             "ecs cdn.example\n"
-                            "trust https://lists.example/rewrites.txt\n",
+                            "trust https://lists.example/rewrites.txt  # a comment after a blank\n"
+                            "record note.home.arpa TXT \"#1 in the house\" # and one after a quote\n",
                             "/", why),
                     why);
     const policy_group& kids = p.group(1);
@@ -973,6 +975,14 @@ TEST_CASE("policy: a group's forwarder, rebinding and aaaa, MAC clients, private
     CHECK(p.ecs_zone(wire_of("img.cdn.example.")));
     CHECK(p.trusts("https://lists.example/rewrites.txt"));
     CHECK_FALSE(p.trusts("https://lists.example/other.txt"));
+    // '#' in a forwarder's name and in quotes is no comment; after a blank it is.
+    std::vector<const policy_record*> recs;
+    bool held = false;
+    sockaddr_storage any{};
+    any.ss_family = AF_INET;
+    p.find(wire_of("note.home.arpa."), type::TXT, 0, any, recs, held);
+    REQUIRE(recs.size() == 1);
+    CHECK(recs[0]->rdata == std::string("\x0e#1 in the house", 15));
 
     // What it refuses.
     policy q;

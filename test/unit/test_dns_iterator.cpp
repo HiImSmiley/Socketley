@@ -406,44 +406,65 @@ TEST_CASE("resolver: a server's records outside its bailiwick are not believed")
 
 TEST_CASE("resolver: an answer with the question's case lost, a refusal and silence each move to the next server")
 {
-    lab l;
-    l.o.root = {at("10.0.0.9"), at("10.0.0.8"), at("10.0.0.7"), at("10.0.0.1")};
-    // .9 gives the question back with every letter's case turned, as a forger who guessed the ID and not the
-    // letters would.
-    l.n.servers["10.0.0.9"] = [&](const std::string& q, bool tcp) {
-        std::string a = l.n.servers["10.0.0.1"](q, tcp);
-        for (size_t i = header_len; i < a.size() && a[i]; ++i)
-            if ((a[i] >= 'a' && a[i] <= 'z') || (a[i] >= 'A' && a[i] <= 'Z'))
-                a[i] = static_cast<char>(a[i] ^ 0x20);
-        return a;
-    };
-    // .8 refuses.
-    l.n.servers["10.0.0.8"] = [](const std::string& q, bool) {
-        std::string a = q;
-        a[2] = static_cast<char>(0x80);
-        a[3] = rcode::REFUSED;
-        return a;
-    };
-    // .7 says nothing.
-    l.n.servers["10.0.0.7"] = [](const std::string&, bool) { return std::string(); };
-    resolver r(l.n, &l.c, l.o);
-    std::string w;
-    REQUIRE(name_from_text("www.example.lab.", {}, w));
-    bool done = false;
-    resolution got;
-    r.resolve(w, type::A, [&](const resolution& x) { got = x; done = true; }, 1000);
-    int64_t now = 1000;
-    for (int i = 0; i < 40 && !done; ++i)
+    // Servers never heard from are chosen among at random (infra.h), so each kind of failure is tried until a run
+    // asks the failing server first; 2^-40 is the chance one never does.
+    enum class kind { mismatched, refused, silent };
+    for (const kind k : {kind::mismatched, kind::refused, kind::silent})
     {
-        l.n.run(r, now);
-        now += 100;
-        r.tick(now);
+        bool seen = false;
+        for (int attempt = 0; attempt < 40 && !seen; ++attempt)
+        {
+            lab l;
+            l.o.root = {at("10.0.0.9"), at("10.0.0.1")};
+            if (k == kind::mismatched)
+                // The question back with every letter's case turned, as a forger who guessed the ID and not the
+                // letters would.
+                l.n.servers["10.0.0.9"] = [&](const std::string& q, bool tcp) {
+                    std::string a = l.n.servers["10.0.0.1"](q, tcp);
+                    for (size_t i = header_len; i < a.size() && a[i]; ++i)
+                        if ((a[i] >= 'a' && a[i] <= 'z') || (a[i] >= 'A' && a[i] <= 'Z'))
+                            a[i] = static_cast<char>(a[i] ^ 0x20);
+                    return a;
+                };
+            else if (k == kind::refused)
+                l.n.servers["10.0.0.9"] = [](const std::string& q, bool) {
+                    std::string a = q;
+                    a[2] = static_cast<char>(0x80);
+                    a[3] = rcode::REFUSED;
+                    return a;
+                };
+            else
+                l.n.servers["10.0.0.9"] = [](const std::string&, bool) { return std::string(); };
+            resolver r(l.n, &l.c, l.o);
+            std::string w;
+            REQUIRE(name_from_text("www.example.lab.", {}, w));
+            bool done = false;
+            resolution got;
+            r.resolve(w, type::A, [&](const resolution& x) { got = x; done = true; }, 1000);
+            const bool bad_first = !l.n.asked.empty() && l.n.asked.front().first == "10.0.0.9";
+            int64_t now = 1000;
+            for (int i = 0; i < 40 && !done; ++i)
+            {
+                l.n.run(r, now);
+                now += 100;
+                r.tick(now);
+            }
+            REQUIRE(done);
+            CHECK(addresses(got, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
+            if (!bad_first)
+                continue;
+            seen = true;
+            // The good server was asked after the bad one, for that same question.
+            CHECK(l.n.asked_of("10.0.0.1") >= 1);
+            if (k == kind::mismatched)
+                CHECK(r.counted().mismatched >= 1);
+            else if (k == kind::refused)
+                CHECK(r.counted().lame >= 1);
+            else
+                CHECK(r.counted().timeouts >= 1);
+        }
+        CHECK(seen);
     }
-    REQUIRE(done);
-    CHECK(addresses(got, "www.example.lab.") == std::vector<std::string>{"192.0.2.1", "192.0.2.2"});
-    CHECK(r.counted().timeouts >= 1);
-    CHECK(r.counted().lame >= 1);
-    CHECK(r.counted().mismatched >= 1);
 }
 
 TEST_CASE("resolver: a truncated answer is asked again over TCP")

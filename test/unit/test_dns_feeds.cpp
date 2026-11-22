@@ -189,7 +189,7 @@ TEST_CASE("rpz: QNAME triggers and their actions as list rules")
                   "|local.example^$dnstype=AAAA,dnsrewrite=NOERROR;AAAA;2001:db8::7\n"
                   "|local.example^$dnstype=~A|~AAAA,dnsrewrite=NOERROR\n"
                   "@ip 192.0.2.7/32$dnsrewrite=NXDOMAIN\n"
-                  "@client 198.2.0.0/24$dnsrewrite=DROP\n"
+                  "@client 198.0.2.0/24$dnsrewrite=DROP\n"
                   "@nsdname |ns.bad.example^$dnsrewrite=NXDOMAIN\n"
                   "@nsip 10.0.0.1/32$dnsrewrite=NXDOMAIN\n");
     // A CNAME to another name, and an address trigger that does not read.

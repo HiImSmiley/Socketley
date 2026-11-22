@@ -177,8 +177,21 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
             std::string_view line = rest.substr(0, nl);
             rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
             ++line_no;
-            if (const size_t hash = line.find('#'); hash != std::string_view::npos)
-                line = line.substr(0, hash);
+            // A comment: '#' at the line's start or after a blank, outside quotes -- a forwarder's tls://addr#name and
+            // a TXT record's "#1" are no comments.
+            {
+                bool quoted = false;
+                for (size_t i = 0; i < line.size(); ++i)
+                {
+                    if (line[i] == '"')
+                        quoted = !quoted;
+                    else if (line[i] == '#' && !quoted && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t'))
+                    {
+                        line = line.substr(0, i);
+                        break;
+                    }
+                }
+            }
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
                 line.remove_suffix(1);
             std::string_view words = line;
