@@ -1,6 +1,8 @@
 #include "dns_resolve.h"
 #include "dns_instance.h"
 
+#include "../mesh/mesh_registry.h"
+#include "../mesh/mesh_wire.h"
 #include "../../shared/dns/rpz.h"
 #include "../../shared/dns/special_use.h"
 #include "../../shared/dns/svcb.h"
@@ -165,7 +167,8 @@ bool recursion_access::admits(const sockaddr_storage& peer) const
         if (s == address_scope::host || s == address_scope::local || s == address_scope::shared)
             return true;
     }
-    return ip_block::any_contains(blocks, reinterpret_cast<const sockaddr*>(&peer));
+    return ip_block::any_contains(blocks, reinterpret_cast<const sockaddr*>(&peer)) ||
+           (mesh && ip_block::any_contains(mesh_blocks, reinterpret_cast<const sockaddr*>(&peer)));
 }
 
 bool parse_recursion(std::string_view text, recursion_access& out, std::string& why)
@@ -188,8 +191,8 @@ bool parse_recursion(std::string_view text, recursion_access& out, std::string& 
         }
         if (item == "mesh")
         {
-            why = "--recursion mesh needs a mesh runtime, which this machine does not have yet";
-            return false;
+            out.mesh = true;
+            continue;
         }
         ip_block b;
         if (item == "all" || item == "any" || item == "*" || !ip_block::parse(item, b))
@@ -554,6 +557,7 @@ bool resolve_role::start(std::string& why)
     if (m_policy_path.empty())
         m_policy_path = (std::filesystem::path(m_lists_image).parent_path() / "policy").string();
     load_policy();
+    follow_mesh();
     if (m_lists_leader)
         load_lists();
     else
@@ -1299,6 +1303,7 @@ void resolve_role::tick()
             ++m_c.machine_zones_read;
         }
     follow_edit();
+    follow_mesh();
     if (m_lists_leader)
         fetch_lists(false);
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
@@ -2006,6 +2011,13 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
 
     // Names answered here and never asked about.
     m_how = "local";
+    // The members of this machine's mesh networks, under their network's domain (an .internal one most often, which
+    // the special names below would answer as none).
+    if (!m_mesh_domains.empty() && mesh_answer(q, query, out, cap, tcp, n))
+    {
+        ++m_c.local;
+        return outcome::answered;
+    }
     // _dns.<domain> is asked by a client verifying what _dns.resolver.arpa said (RFC 9462 4.2): the same records.
     if (q.qtype == type::SVCB && !m_ddr_name.empty() && q.name() == m_ddr_name)
     {
@@ -2251,6 +2263,132 @@ void resolve_role::arm_timer()
     m_timer_armed = m_loop.submit_timeout(&m_timer_ts, &m_timer);
     if (m_timer_armed)
         m_requests[&m_timer] = 0;
+}
+
+void resolve_role::follow_mesh()
+{
+    namespace mesh = socketley::mesh;
+    const std::filesystem::path root = socketley_paths::resolve().state_dir / "mesh";
+    std::error_code ec;
+    std::map<std::string, list_stamp> stamps;
+    for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+        for (const char* f : {"welcome", "netmap", "registry"})
+            if (const std::string p = (it->path() / f).string(); std::filesystem::exists(p, ec))
+                stamps[p] = stamp_of(p);
+    if (stamps == m_mesh_stamps)
+        return;
+    m_mesh_stamps = std::move(stamps);
+    std::vector<ip_block> blocks;
+    std::unordered_map<std::string, mesh_name> names;
+    std::vector<std::string> domains;
+    const auto add = [&](std::string_view label, std::string_view domain_wire, const ip_block& v4, const ip_block& v6) {
+        std::string w;
+        if (label.empty() || !host_to_wire(label, w))
+            return;
+        // A label alone is under the network's domain; a name with dots is taken as it is written.
+        if (label.find('.') == std::string_view::npos && !domain_wire.empty())
+            w = w.substr(0, w.size() - 1) + std::string(domain_wire);
+        mesh_name& m = names[w];
+        if (v4.family == AF_INET)
+            m.v4.push_back({v4.addr[0], v4.addr[1], v4.addr[2], v4.addr[3]});
+        if (v6.family == AF_INET6)
+        {
+            std::array<uint8_t, 16> a{};
+            std::memcpy(a.data(), v6.addr, 16);
+            m.v6.push_back(a);
+        }
+    };
+    for (const auto& [path, st] : m_mesh_stamps)
+    {
+        std::string text;
+        if (!socketley::read_file(path, text, socketley::read_options{true, size_t(16) << 20, false}))
+            continue;
+        const std::string dir = std::filesystem::path(path).parent_path().string();
+        if (path.ends_with("/welcome"))
+        {
+            mesh::welcome w;
+            if (!mesh::decode(text, w) || w.st != mesh::status::registered)
+                continue;
+            blocks.push_back(w.prefix4);
+            blocks.push_back(w.prefix6);
+            // Its own name, under the domain its netmap says.
+            std::string nm;
+            mesh::netmap m;
+            std::string domain;
+            if (socketley::read_file(dir + "/netmap", nm, socketley::read_options{true, size_t(16) << 20, false}) &&
+                mesh::decode(nm, m) && !m.domain.empty() && host_to_wire(m.domain, domain))
+                add(w.name, domain, w.v4, w.v6);
+        }
+        else if (path.ends_with("/netmap"))
+        {
+            mesh::netmap m;
+            std::string domain;
+            if (!mesh::decode(text, m) || m.domain.empty() || !host_to_wire(m.domain, domain))
+                continue;
+            domains.push_back(domain);
+            for (const auto& p : m.peers)
+                add(p.name, domain, p.v4, p.v6);
+        }
+        else
+        {
+            mesh::registry r;
+            std::string why;
+            if (!r.parse(text, why))
+                continue;
+            blocks.push_back(r.prefix4);
+            blocks.push_back(r.prefix6);
+        }
+    }
+    std::erase_if(blocks, [](const ip_block& b) { return b.family != AF_INET && b.family != AF_INET6; });
+    m_access.mesh_blocks = std::move(blocks);
+    m_mesh_names = std::move(names);
+    std::sort(domains.begin(), domains.end());
+    domains.erase(std::unique(domains.begin(), domains.end()), domains.end());
+    m_mesh_domains = std::move(domains);
+}
+
+bool resolve_role::mesh_answer(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp, size_t& n)
+{
+    const auto it = m_mesh_names.find(std::string(q.name()));
+    if (it == m_mesh_names.end())
+    {
+        // Under a mesh's domain and no member's: no such name; elsewhere not the mesh's to say.
+        for (const auto& d : m_mesh_domains)
+            if (is_subdomain(q.name(), d))
+            {
+                n = local_answer(q, query, q.name() == d ? rcode::NOERROR : rcode::NXDOMAIN, 0, nullptr, 0, 0,
+                                 ede::none, {}, out, cap, tcp);
+                return true;
+            }
+        return false;
+    }
+    // Every address of the type asked, after the question, as a member's TTL of 600 s says (mesh_P85).
+    std::memcpy(out, query, q.question_end);
+    finish_header(q, out, rcode::NOERROR, false);
+    size_t at = q.question_end;
+    uint16_t count = 0;
+    const auto put = [&](uint16_t t, const uint8_t* rd, uint16_t len) {
+        if (at + 12 + len > cap)
+            return;
+        wr16(out + at, 0xC00C);
+        wr16(out + at + 2, t);
+        wr16(out + at + 4, rclass::IN);
+        wr32(out + at + 6, 600);
+        wr16(out + at + 10, len);
+        std::memcpy(out + at + 12, rd, len);
+        at += 12 + len;
+        ++count;
+    };
+    if (q.qtype == type::A)
+        for (const auto& a : it->second.v4)
+            put(type::A, a.data(), 4);
+    if (q.qtype == type::AAAA)
+        for (const auto& a : it->second.v6)
+            put(type::AAAA, a.data(), 16);
+    wr16(out + 6, count);
+    wr16(out + 8, 0);
+    n = finish_answer(q, out, at, cap, tcp, ede::none, {});
+    return true;
 }
 
 const server* resolve_role::group_forward() const

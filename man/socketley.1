@@ -16232,8 +16232,16 @@ Makes the runtime a resolver for these clients, comma\-separated:
 from which a tunnel hands on its visitors; name such an address to answer it),
 .B lan
 (this machine and its private networks: 10/8, 172.16/12, 192.168/16,
-100.64/10, fc00::/7 and the link\-local blocks), and addresses or blocks such
-as 192.168.1.0/24. A policy view's
+100.64/10, fc00::/7 and the link\-local blocks),
+.B mesh
+(the ranges of this machine's mesh networks, a node's and a coordination's,
+which follow them when they change), and addresses or blocks such
+as 192.168.1.0/24. Whatever it says, the members of a mesh network on this
+machine are answered by name under the network's domain
+.RB ( node.home.internal ,
+TTL 600) from the mesh runtime's files, a name under the domain no member has
+NXDOMAIN, so a device in the house finds a member through this resolver. A
+policy view's
 .B local
 and
 .B lan

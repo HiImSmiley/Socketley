@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -61,9 +62,12 @@ struct recursion_access
     bool local{false};
     bool lan{false};
     std::vector<ip_block> blocks;
+    // `mesh`: the ranges of this machine's mesh networks, which follow the mesh runtimes as they change.
+    bool mesh{false};
+    std::vector<ip_block> mesh_blocks;
 
     bool admits(const sockaddr_storage& peer) const;
-    bool any() const { return local || lan || !blocks.empty(); }
+    bool any() const { return local || lan || mesh || !blocks.empty(); }
 };
 
 // --recursion's value read: `local`, `lan` and addresses or blocks, comma-separated; false with what is wrong,
@@ -222,6 +226,20 @@ private:
     void quic_answer(uint64_t ticket, std::string_view msg);
     // Whether a --forward rule other than the root's holds `name`, which is then asked rather than answered here.
     bool forwarded(std::string_view name) const;
+    // The machine's mesh networks (<state>/mesh/<name>/: a node's welcome and netmap, a coordination's registry): their
+    // ranges, for --recursion mesh, and their members' names, answered here (records-<mesh>). Read again when a file
+    // changes, from tick().
+    struct mesh_name
+    {
+        std::vector<std::array<uint8_t, 4>> v4;
+        std::vector<std::array<uint8_t, 16>> v6;
+    };
+    std::unordered_map<std::string, mesh_name> m_mesh_names;   // lower case wire
+    std::vector<std::string> m_mesh_domains;                    // lower case wire
+    std::map<std::string, list_stamp> m_mesh_stamps;
+    void follow_mesh();
+    // A member's name answered: true with the answer in `n`.
+    bool mesh_answer(const query_view& q, const uint8_t* query, uint8_t* out, size_t cap, bool tcp, size_t& n);
     // The client's group's own forwarder (group forward=), null for none.
     const server* group_forward() const;
     std::vector<std::optional<server>> m_group_forward;
