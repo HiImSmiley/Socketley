@@ -6,6 +6,7 @@
 // Mailbox ids are MAILBOXIDs and Email ids EMAILIDs (RFC 8474), each Email its own Thread, and a state is a digest of
 // the index, the same on every shard, so */changes says cannotCalculateChanges whenever it is not the client's.
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <memory>
@@ -195,6 +196,8 @@ private:
     // SearchSnippet/get: each Email's subject and a preview of its text with what the filter looks for marked.
     void snippet_get(const json::jvalue& args, std::function<void(answer)> done);
     void email_query(const json::jvalue& args, std::function<void(answer)> done);
+    // Email/queryChanges: the query run again and told against its list at sinceQueryState, as removed and added.
+    void email_query_changes(const json::jvalue& args, std::function<void(answer)> done);
     void email_set(const json::jvalue& args, const std::shared_ptr<call_state>& cs, std::function<void(answer)> done);
     void email_import(const json::jvalue& args, const std::shared_ptr<call_state>& cs, std::function<void(answer)> done);
     void email_parse(const json::jvalue& args, std::function<void(answer)> done);
@@ -242,6 +245,14 @@ private:
     std::string m_login;
     // Every message of the user has its conversation known for this request, read once where one was not.
     bool m_threads_ready{false};
+    // The last queries' whole lists, by filter, sort and collapsing with the state they were made at, for
+    // Email/queryChanges; a few kept, the oldest going first.
+    struct query_memo
+    {
+        std::string key, state;
+        std::vector<std::string> ids;
+    };
+    std::deque<query_memo> m_query_memo;
     // `then` once every message of the user has its conversation.
     void with_threads(std::function<void()> then);
     // The EventSource this connection is: what it was last told, how often to ping, and whether to stop after a state.

@@ -1692,6 +1692,21 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
             hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const cand* c) { return !seen.insert(thread_id(c->m)).second; }),
                        hits.end());
         }
+        // The whole list kept with the state it was made at, so a later queryChanges can say what moved.
+        {
+            query_memo memo;
+            memo.key = json::written(filter ? *filter : jvalue{}) + "\n" +
+                       json::written(json::member(j->args, "sort") ? *json::member(j->args, "sort") : jvalue{}) +
+                       (collapsing ? "\n1" : "\n0");
+            memo.state = email_state(m_store, m_user);
+            memo.ids.reserve(hits.size());
+            for (const cand* c : hits)
+                memo.ids.push_back(c->id);
+            std::erase_if(m_query_memo, [&](const query_memo& m) { return m.key == memo.key && m.state == memo.state; });
+            m_query_memo.push_back(std::move(memo));
+            if (m_query_memo.size() > 16)
+                m_query_memo.pop_front();
+        }
         int64_t position = json::int_of(j->args, "position", 0);
         if (const std::string_view anchor = json::string_of(j->args, "anchor"); !anchor.empty())
         {
@@ -1707,12 +1722,84 @@ void jmap_session::email_query(const jvalue& args, std::function<void(answer)> d
         for (int64_t i = position; i < static_cast<int64_t>(hits.size()) && i < position + limit; ++i)
             ids += (ids.size() > 1 ? "," : "") + q(hits[static_cast<size_t>(i)]->id);
         done({{"Email/query", "{\"accountId\":" + q(account_of(m_user)) + ",\"queryState\":" +
-                                  q(email_state(m_store, m_user)) + ",\"canCalculateChanges\":false,\"position\":" +
+                                  q(email_state(m_store, m_user)) + ",\"canCalculateChanges\":true,\"position\":" +
                                   std::to_string(position) + ",\"collapseThreads\":" + (collapsing ? "true" : "false") +
                                   ",\"ids\":" + ids + "],\"total\":" +
                                   std::to_string(hits.size()) + "}"}});
     };
     (*step)();
+}
+
+void jmap_session::email_query_changes(const jvalue& args, std::function<void(answer)> done)
+{
+    const std::string since(json::string_of(args, "sinceQueryState"));
+    if (since.empty())
+        return done({{"error", set_error("invalidArguments")}});
+    const jvalue* filter = json::member(args, "filter");
+    const jvalue* collapse = json::member(args, "collapseThreads");
+    const bool collapsing = collapse && collapse->k == jvalue::kind::boolean && collapse->b;
+    const std::string key = json::written(filter ? *filter : jvalue{}) + "\n" +
+                            json::written(json::member(args, "sort") ? *json::member(args, "sort") : jvalue{}) +
+                            (collapsing ? "\n1" : "\n0");
+    const auto old = std::find_if(m_query_memo.begin(), m_query_memo.end(),
+                                  [&](const query_memo& m) { return m.key == key && m.state == since; });
+    if (old == m_query_memo.end())
+        return done({{"error", "{\"type\":\"cannotCalculateChanges\"}"}});
+    std::vector<std::string> before = old->ids;
+    // The query as it stands now, whose whole list the run keeps; its answer itself is not wanted.
+    jvalue now_args = args;
+    std::erase_if(now_args.members, [](const auto& m) {
+        return m.first == "sinceQueryState" || m.first == "maxChanges" || m.first == "upToId" || m.first == "calculateTotal";
+    });
+    email_query(now_args, [this, key, since, before = std::move(before), args, done](answer a) {
+        if (!a.empty() && a.front().first == "error")
+            return done(std::move(a));
+        const std::string state = email_state(m_store, m_user);
+        const auto cur = std::find_if(m_query_memo.begin(), m_query_memo.end(),
+                                      [&](const query_memo& m) { return m.key == key && m.state == state; });
+        if (cur == m_query_memo.end())
+            return done({{"error", "{\"type\":\"cannotCalculateChanges\"}"}});
+        const std::vector<std::string>& after = cur->ids;
+        // removed: what left and what moved; added: what came and what moved, each at its place in the new list.
+        std::unordered_set<std::string> in_new(after.begin(), after.end()), in_old(before.begin(), before.end());
+        std::vector<std::string> removed, kept;
+        for (const std::string& id : before)
+            (in_new.count(id) ? kept : removed).push_back(id);
+        std::unordered_set<std::string> moved;
+        std::vector<std::pair<std::string, size_t>> added;
+        size_t k = 0;
+        for (size_t i = 0; i < after.size(); ++i)
+        {
+            while (k < kept.size() && moved.count(kept[k]))
+                ++k;
+            if (k < kept.size() && kept[k] == after[i])
+            {
+                ++k;
+                continue;
+            }
+            if (in_old.count(after[i]))
+            {
+                removed.push_back(after[i]);
+                moved.insert(after[i]);
+            }
+            added.push_back({after[i], i});
+        }
+        const int64_t most = json::int_of(args, "maxChanges", 0);
+        if (most > 0 && static_cast<int64_t>(removed.size() + added.size()) > most)
+            return done({{"error", "{\"type\":\"tooManyChanges\"}"}});
+        std::string out = "{\"accountId\":" + q(account_of(m_user)) + ",\"oldQueryState\":" + q(since) +
+                          ",\"newQueryState\":" + q(state) + ",\"removed\":[";
+        for (size_t i = 0; i < removed.size(); ++i)
+            out += (i ? "," : "") + q(removed[i]);
+        out += "],\"added\":[";
+        for (size_t i = 0; i < added.size(); ++i)
+            out += std::string(i ? "," : "") + "{\"id\":" + q(added[i].first) + ",\"index\":" +
+                   std::to_string(added[i].second) + "}";
+        out += "]";
+        if (const jvalue* total = json::member(args, "calculateTotal"); total && total->k == jvalue::kind::boolean && total->b)
+            out += ",\"total\":" + std::to_string(after.size());
+        done({{"Email/queryChanges", out + "}"}});
+    });
 }
 
 void jmap_session::with_threads(std::function<void()> then)

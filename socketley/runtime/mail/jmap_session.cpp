@@ -886,7 +886,9 @@ void jmap_session::method(const std::string& name, const json::jvalue& args, con
         return changes(name.substr(0, name.find('/')), args, std::move(done));
     if (name == "SearchSnippet/get")
         return snippet_get(args, std::move(done));
-    if (name == "Mailbox/queryChanges" || name == "Email/queryChanges" || name == "EmailSubmission/queryChanges")
+    if (name == "Email/queryChanges")
+        return email_query_changes(args, std::move(done));
+    if (name == "Mailbox/queryChanges" || name == "EmailSubmission/queryChanges")
         return done({{"error", "{\"type\":\"cannotCalculateChanges\"}"}});
     if (name == "EmailSubmission/get" || name == "EmailSubmission/query")
     {
