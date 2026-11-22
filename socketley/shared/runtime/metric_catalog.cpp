@@ -365,6 +365,22 @@ constexpr family dns_blocked_by_group{"socketley_dns_blocked_by_group_total", ki
 constexpr family dns_trust_anchors{"socketley_dns_trust_anchors", kind::gauge,
                                    "The root's keys a resolver follows (RFC 5011), by their state."};
 
+// The zones' self-check, a family a check (zone_probe.h), labelled by the zone: 1 good, 0 failing.
+constexpr family dns_zone_check_delegation{"socketley_dns_zone_check_delegation", kind::gauge,
+                                    "A dns runtime's zones checked from outside: delegation, 1 good and 0 failing."};
+constexpr family dns_zone_check_ns{"socketley_dns_zone_check_ns", kind::gauge,
+                                    "A dns runtime's zones checked from outside: ns, 1 good and 0 failing."};
+constexpr family dns_zone_check_glue{"socketley_dns_zone_check_glue", kind::gauge,
+                                    "A dns runtime's zones checked from outside: glue, 1 good and 0 failing."};
+constexpr family dns_zone_check_ds{"socketley_dns_zone_check_ds", kind::gauge,
+                                    "A dns runtime's zones checked from outside: ds, 1 good and 0 failing."};
+constexpr family dns_zone_check_chain{"socketley_dns_zone_check_chain", kind::gauge,
+                                    "A dns runtime's zones checked from outside: chain, 1 good and 0 failing."};
+constexpr family dns_zone_check_serial{"socketley_dns_zone_check_serial", kind::gauge,
+                                    "A dns runtime's zones checked from outside: serial, 1 good and 0 failing."};
+constexpr family dns_zone_check_signatures{"socketley_dns_zone_check_signatures", kind::gauge,
+                                    "A dns runtime's zones checked from outside: signatures, 1 good and 0 failing."};
+
 constexpr field dns_fields[] = {
     SOCKETLEY_QUIC_FIELDS,
     gauge("zones", "socketley_dns_zones", "Zones a dns runtime serves.", merge::first),
@@ -408,6 +424,13 @@ constexpr field dns_fields[] = {
     field{"blocked_list_", dns_blocked_by_list, "list", {}, merge::sum, true},
     field{"blocked_group_", dns_blocked_by_group, "group", {}, merge::sum, true},
     field{"trust_anchors_", dns_trust_anchors, "state", {}, merge::max, true},
+    field{"zone_check_delegation_", dns_zone_check_delegation, "zone", {}, merge::max, true},
+    field{"zone_check_ns_", dns_zone_check_ns, "zone", {}, merge::max, true},
+    field{"zone_check_glue_", dns_zone_check_glue, "zone", {}, merge::max, true},
+    field{"zone_check_ds_", dns_zone_check_ds, "zone", {}, merge::max, true},
+    field{"zone_check_chain_", dns_zone_check_chain, "zone", {}, merge::max, true},
+    field{"zone_check_serial_", dns_zone_check_serial, "zone", {}, merge::max, true},
+    field{"zone_check_signatures_", dns_zone_check_signatures, "zone", {}, merge::max, true},
     gauge("nta", "socketley_dns_negative_trust_anchors", "Zones a resolver gives unvalidated (RFC 7646).", merge::max),
     counter("rate_limited", "socketley_dns_rate_limited_total", "Questions past a client's --rate-limit."),
     counter("resolver_servfail", "socketley_dns_resolver_servfail_total", "Questions a resolver answered SERVFAIL."),

@@ -36,6 +36,7 @@
 #include "../shared/crypto/cert_keeper.h"
 #include "../shared/http/https_client.h"
 #include "../shared/crypto/jws.h"
+#include "../shared/dns/zone_probe.h"
 #include "../shared/net/dns_feed.h"
 #include "../shared/crypto/tls_context.h"
 #include "../shared/json/json_doc.h"
@@ -186,95 +187,9 @@ int dns_wait_seconds()
     return wait;
 }
 
-// Whether a question given back is the one asked, the name's letters in either case (RFC 4343).
-bool same_question(std::string_view got, std::string_view asked)
-{
-    if (got.size() != asked.size() || got.size() < 4 || got.substr(got.size() - 4) != asked.substr(asked.size() - 4))
-        return false;
-    for (size_t i = 0; i + 4 < got.size(); ++i)
-        if (socketley::dns::lower(static_cast<uint8_t>(got[i])) != socketley::dns::lower(static_cast<uint8_t>(asked[i])))
-            return false;
-    return true;
-}
-
-// One question to `host`:`port` over UDP, its answer raw; empty when none came. `recurse` sets RD.
-std::string dns_ask(const std::string& host, const std::string& port, const std::string& qname, uint16_t qtype,
-                    bool recurse)
-{
-    unsigned char id[2];
-    if (!socketley::random_bytes(id, sizeof id))
-        return {};
-    std::string q = {static_cast<char>(id[0]), static_cast<char>(id[1]), static_cast<char>(recurse ? 1 : 0), 0,
-                     0, 1, 0, 0, 0, 0, 0, 0};
-    for (size_t p = 0; p <= qname.size();)
-    {
-        const size_t dot = std::min(qname.find('.', p), qname.size());
-        if (dot - p > socketley::dns::max_label)
-            return {};
-        if (dot > p)
-        {
-            q += static_cast<char>(dot - p);
-            q.append(qname, p, dot - p);
-        }
-        p = dot + 1;
-    }
-    q += {'\0', static_cast<char>(qtype >> 8), static_cast<char>(qtype & 0xff), '\0', '\1'};
-
-    std::string answer;
-    addrinfo hints{}, *ai = nullptr;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &ai) != 0 || !ai)
-        return {};
-    // Connected, so the kernel lets in datagrams from that server's address and port alone, to a port it drew; an
-    // answer is then taken by its ID, QR and the question given back (RFC 5452 9.1).
-    int fd = ::socket(ai->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd >= 0 && ::connect(fd, ai->ai_addr, ai->ai_addrlen) != 0)
-    {
-        ::close(fd);
-        fd = -1;
-    }
-    const std::string_view question = std::string_view(q).substr(12);
-    for (int attempt = 0; fd >= 0 && attempt < 3 && answer.empty(); ++attempt)
-    {
-        if (::send(fd, q.data(), q.size(), 0) < 0)
-            break;
-        pollfd pfd{fd, POLLIN, 0};
-        while (::poll(&pfd, 1, 3000) > 0)
-        {
-            char buf[1500];
-            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-            if (n < 0)
-                break;
-            const std::string_view got(buf, static_cast<size_t>(n));
-            if (got.size() < 12 + question.size() || got[0] != q[0] || got[1] != q[1] || !(got[2] & 0x80) ||
-                got[4] != 0 || got[5] != 1 || !same_question(got.substr(12, question.size()), question))
-                continue;
-            answer.assign(got);
-            break;
-        }
-    }
-    if (fd >= 0)
-        ::close(fd);
-    ::freeaddrinfo(ai);
-    return answer;
-}
-
-// The NS names an answer holds.
-std::vector<std::string> dns_ns_names(const std::string& m)
-{
-    std::vector<std::string> out;
-    socketley::dns::record_reader rr(reinterpret_cast<const uint8_t*>(m.data()), m.size());
-    socketley::dns::record_view r;
-    while (rr.next(r) && r.section == 0)
-        if (r.type == socketley::dns::type::NS)
-            if (std::string name = rr.name_text(r.rdata_at); !name.empty())
-            {
-                name.pop_back();
-                out.push_back(std::move(name));
-            }
-    return out;
-}
+// One question over UDP (TCP when truncated), and the NS names of an answer: the zone self-check's (zone_probe.h).
+using socketley::dns::zone_probe::ask;
+using socketley::dns::zone_probe::ns_names;
 
 // Whether the world's DNS asks this daemon's dns runtimes about `zone`, and every server of the zone answers what
 // they serve: a TXT record that exists nowhere else is put in the feed, SOCKETLEY_ACME_DNS_WAIT seconds are given to
@@ -284,38 +199,10 @@ std::vector<std::string> dns_ns_names(const std::string& m)
 // every failed validation counts against the CA's limits; `why` says which it was.
 bool zone_delegated(const std::string& zone, std::string& why)
 {
-    const char* env = socketley::settings::text("SOCKETLEY_ACME_DNS_PROBE");
-    if (env && std::string_view(env) == "off")
+    std::string host, port;
+    bool off = false;
+    if (!socketley::dns::zone_probe::resolver_of(host, port, off) && off)
         return true;
-    std::string host, port = "53";
-    if (env && *env)
-    {
-        host = env;
-        // "127.0.0.1:5353" and "[::1]:5353"; a bare IPv6 address has more than one colon.
-        if (host.front() == '[' && host.back() == ']')
-            host = host.substr(1, host.size() - 2);
-        else if (host.front() == '[' && host.find("]:") != std::string::npos)
-        {
-            port = host.substr(host.find("]:") + 2);
-            host = host.substr(1, host.find(']') - 1);
-        }
-        else if (host.find(':') == host.rfind(':') && host.find(':') != std::string::npos)
-        {
-            port = host.substr(host.find(':') + 1);
-            host.resize(host.find(':'));
-        }
-    }
-    else
-    {
-        std::ifstream rc("/etc/resolv.conf");
-        for (std::string line; host.empty() && std::getline(rc, line);)
-            if (line.starts_with("nameserver"))
-            {
-                const size_t a = line.find_first_not_of(" \t", 10);
-                if (a != std::string::npos)
-                    host = line.substr(a, line.find_first_of(" \t%", a) - a);
-            }
-    }
     if (host.empty())
     {
         why = "there is no resolver to ask";
@@ -339,10 +226,10 @@ bool zone_delegated(const std::string& zone, std::string& why)
     std::this_thread::sleep_for(std::chrono::milliseconds(std::max(1500, dns_wait_seconds() * 1000)));
 
     const std::string qname = "_acme-challenge." + label + "." + zone;
-    bool ok = dns_ask(host, port, qname, 16, true).find(value) != std::string::npos;
+    bool ok = ask(host, port, qname, 16, true).find(value) != std::string::npos;
     if (!ok)
         why = "the world's DNS does not ask this daemon about it yet";
-    for (const std::string& ns : ok ? dns_ns_names(dns_ask(host, port, zone, 2, true)) : std::vector<std::string>{})
+    for (const std::string& ns : ok ? ns_names(ask(host, port, zone, 2, true)) : std::vector<std::string>{})
     {
         // A server whose address cannot be found here is one the CA could not find either.
         const std::vector<socketley::endpoint> ai = socketley::resolve_now(ns, "53", AF_INET, std::chrono::seconds(5));
@@ -351,7 +238,7 @@ bool zone_delegated(const std::string& zone, std::string& why)
             char ip[INET_ADDRSTRLEN];
             if (!::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(&a->addr)->sin_addr, ip, sizeof ip))
                 continue;
-            if (dns_ask(ip, "53", qname, 16, false).find(value) == std::string::npos)
+            if (ask(ip, "53", qname, 16, false).find(value) == std::string::npos)
             {
                 ok = false;
                 why = ns + " (" + ip + ") had not taken the change up after " + std::to_string(dns_wait_seconds()) +

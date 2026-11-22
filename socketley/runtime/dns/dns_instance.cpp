@@ -10,6 +10,9 @@
 #include "../../shared/dns/cache.h"
 #include "../../shared/dns/wire.h"
 #include "dns_zone.h"
+#include "../../shared/crypto/jws.h"
+#include "../../shared/dns/canonical.h"
+#include "../../shared/dns/zone_probe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -297,6 +300,8 @@ public:
     }
     ~dns_run() override
     {
+        if (m_probe && m_probe->th.joinable())
+            m_probe->th.detach();
         m_loop.deregister_owner(this);
     }
 
@@ -311,6 +316,10 @@ public:
     uint64_t signatures_kept() const { return m_sigs_kept.load(std::memory_order_relaxed); }
     size_t tcp_count() const { return m_conns.size(); }
     std::shared_ptr<const zone_set> zones() const { return m_zones; }
+    // The zones' self-check (zone_probe.h), every 15 minutes on shard 0, and now for `check`: its last results.
+    using zone_checks = std::vector<std::pair<std::string, std::vector<socketley::dns::zone_probe::check>>>;
+    const zone_checks& checks() const { return m_checks; }
+    void check_now(std::function<void(std::string)> done);
     const resolve_role* role() const { return m_role.get(); }
     const doh_server* doh() const { return m_doh.get(); }
     const doq_server* doq() const { return m_doq.get(); }
@@ -468,6 +477,21 @@ private:
 
     std::shared_ptr<const zone_set> m_zones;
     std::vector<std::string> m_paths;
+    struct probe_job
+    {
+        std::thread th;
+        std::atomic<bool> done{false};
+        std::vector<socketley::dns::zone_probe::zone_facts> facts;
+        zone_checks results;
+    };
+    // Shared with its thread, which a stop leaves to finish on its own: a probe waits on the network for minutes.
+    std::shared_ptr<probe_job> m_probe;
+    zone_checks m_checks;
+    int64_t m_probe_next{0};
+    std::vector<std::function<void(std::string)>> m_check_waiters;
+    void start_probe();
+    void probe_done();
+    static std::string checks_text(const zone_checks& c);
     // The resolver role, with --recursion or --forward.
     std::unique_ptr<resolve_role> m_role;
     // The addresses runtimes' names are given (--publish), and when the feed was last read.
@@ -886,6 +910,10 @@ bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4, bool tls)
 
 void dns_run::stop()
 {
+    // A probe still out finishes on its own thread, which holds what it uses.
+    if (m_probe && m_probe->th.joinable())
+        m_probe->th.detach();
+    m_probe.reset();
     if (m_stopped)
         return;
     m_stopped = true;
@@ -1728,6 +1756,16 @@ void dns_run::arm_tick()
 void dns_run::tick()
 {
     const int64_t now = steady_sec();
+    // The zones checked from outside, by shard 0, a minute after start and every 15 minutes after.
+    if (m_probe && m_probe->done.load(std::memory_order_acquire))
+        probe_done();
+    if (!m_probe && m_owner.get_shard_index() == 0 && m_zones && !m_zones->zones.empty())
+    {
+        if (m_probe_next == 0)
+            m_probe_next = now + 60;
+        else if (now >= m_probe_next)
+            start_probe();
+    }
     // A read or accept the ring had no room for when it was last asked is asked again here, or the socket would be
     // deaf for good.
     for (auto& ep : m_udp)
@@ -2487,8 +2525,106 @@ void dns_instance::on_loop_turn()
         m_run->on_loop_turn();
 }
 
+void dns_run::start_probe()
+{
+    auto job = std::make_shared<probe_job>();
+    for (const auto& z : m_zones->zones)
+    {
+        socketley::dns::zone_probe::zone_facts f;
+        f.origin = to_text(z->origin);
+        if (!f.origin.empty() && f.origin.back() == '.')
+            f.origin.pop_back();
+        f.serial = z->serial;
+        if (const node* apex = z->find(z->origin))
+        {
+            if (const rrset* ns = apex->find(type::NS))
+                for (const auto& rd : ns->rdata)
+                {
+                    std::string n = to_text(rd);
+                    if (!n.empty() && n.back() == '.')
+                        n.pop_back();
+                    f.ns.push_back(std::move(n));
+                }
+            // The DS of each SEP key, digest SHA-256, as the parent should hold it.
+            if (const rrset* keys = z->dnssec ? apex->find(type::DNSKEY) : nullptr)
+                for (const auto& k : keys->rdata)
+                    if (k.size() >= 4 && (static_cast<uint8_t>(k[1]) & 0x01))
+                    {
+                        std::string ds;
+                        bytes::append_be16(ds, socketley::dns::key_tag(k));
+                        ds += k[3];
+                        ds += static_cast<char>(2);
+                        ds += socketley::jws::sha256(z->origin + k);
+                        f.ds.push_back(std::move(ds));
+                    }
+        }
+        for (const auto& a : m_v4)
+            if (char buf[INET_ADDRSTRLEN]; a.size() == 4 && ::inet_ntop(AF_INET, a.data(), buf, sizeof buf))
+                f.publish.emplace_back(buf);
+        for (const auto& a : m_v6)
+            if (char buf[INET6_ADDRSTRLEN]; a.size() == 16 && ::inet_ntop(AF_INET6, a.data(), buf, sizeof buf))
+                f.publish.emplace_back(buf);
+        f.sig_expires_s = z->dnssec ? z->sig_expires_s : 0;
+        job->facts.push_back(std::move(f));
+    }
+    probe_job* j = job.get();
+    j->th = std::thread([j, keep = job] {
+        const int64_t now = wall::now_sec();
+        for (const auto& f : j->facts)
+            j->results.emplace_back(f.origin, socketley::dns::zone_probe::probe(f, now));
+        j->done.store(true, std::memory_order_release);
+    });
+    m_probe = std::move(job);
+}
+
+void dns_run::probe_done()
+{
+    m_probe->th.join();
+    m_checks = std::move(m_probe->results);
+    m_probe.reset();
+    m_probe_next = steady_sec() + 900;
+    for (const auto& [zone, cs] : m_checks)
+        for (const auto& c : cs)
+            if (!c.ok)
+                LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + zone + " " + c.name + ": " + c.detail).c_str());
+    const std::string text = checks_text(m_checks);
+    for (auto& w : std::exchange(m_check_waiters, {}))
+        w(text);
+}
+
+std::string dns_run::checks_text(const zone_checks& c)
+{
+    std::string out;
+    for (const auto& [zone, cs] : c)
+        for (const auto& x : cs)
+            out += zone + "\t" + x.name + "\t" + (x.ok ? "ok" : "FAIL") + "\t" + x.detail + "\n";
+    return out.empty() ? std::string("no zone to check\n") : out;
+}
+
+void dns_run::check_now(std::function<void(std::string)> done)
+{
+    if (!m_zones || m_zones->zones.empty())
+        return done("no zone to check\n");
+    m_check_waiters.push_back(std::move(done));
+    if (!m_probe)
+        start_probe();
+}
+
 bool dns_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call)
 {
+    // The zones checked from outside, now: shard 0's to do, the other shards' share empty.
+    if (call.words[0] == "check")
+    {
+        if (call.pass == worker_proto::verb_pass::join)
+            answer_verb(ticket, worker_proto::join_parts(call));
+        else if (call.pass == worker_proto::verb_pass::part && get_shard_index() != 0)
+            answer_verb(ticket, {});
+        else if (!m_run)
+            answer_verb(ticket, "error: " + std::string(get_name()) + " is not running\n");
+        else
+            m_run->check_now([this, ticket](std::string text) { answer_verb(ticket, text); });
+        return true;
+    }
     auto* role = m_run ? m_run->role_mut() : nullptr;
     if (role)
         return role->run_verb(call, [this, ticket](std::string text) { answer_verb(ticket, text); });
@@ -2508,6 +2644,10 @@ std::string dns_instance::stats_lines() const
         return {};
     const auto& c = m_run->stats();
     std::ostringstream out;
+    // Each zone's self-check, 1 good and 0 failing, for socketley_dns_zone_check_<check>{zone}.
+    for (const auto& [zone, cs] : m_run->checks())
+        for (const auto& x : cs)
+            out << "zone_check_" << x.name << "_" << zone << ":" << (x.ok ? 1 : 0) << "\n";
     size_t records = 0, zones = 0;
     if (const auto zs = m_run->zones())
         for (const auto& z : zs->zones)

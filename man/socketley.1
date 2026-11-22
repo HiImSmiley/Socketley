@@ -1918,6 +1918,29 @@ For that reason, a key is never removed while a DS names it.
 socketley ns dnssec
 .fi
 .RE
+.IP
+.B socketley
+.I dns
+.B check
+checks each zone from outside, now, as shard 0 also does a minute after the
+start and every 15 minutes after: the delegation at the parent's own servers,
+the NS set the parent holds against the zone's, the glue against
+.BR \-\-publish ,
+the DS against the zone's keys, the chain of trust (the AD bit of the resolver
+.B SOCKETLEY_ACME_DNS_PROBE
+names, or /etc/resolv.conf's first), every name server on the zone's serial, and
+more than 7 days left on the signatures; a line a check, ok or FAIL and why, a
+failure in the runtime's log too. Each is the series
+.BI socketley_dns_zone_check_ check {zone},
+1 good and 0 failing, so a metrics runtime's rule alerts on it:
+.RS
+.PP
+.nf
+\- alert: zone_check
+  expr: min by (zone) ({__name__=~"socketley_dns_zone_check_.*"}) == 0
+  for: 30m
+.fi
+.RE
 .TP
 .IB mail " \fR[\fBqueue \fR[\fIfilter\fR] | \fBshow \fIid\fR | \fBflush \fR[\fIid\fR] | \fBdrop \fIid\fR | \fBdns \fR[\fB\-\-check\fR] | \fBtrace \fIaddress\fR | \fBusage \fR[\fIuser\fR] | \fBsuppressed\fR | \fBforgive \fIaddress\fR | \fBunsubscribed\fR | \fBresubscribe \fIaddress\fR | \fBlearn \fIuser\fB/\fIfolder \fB\-\-as spam\fR|\fBham\fR | \fBexport \fIuser \fR[\fIdir\fR] | \fBimport \fIuser file\fR|\fIdir\fR | \fBsieve \fIuser \fBlist\fR|\fBget \fIname\fR|\fBput \fIname file\fR|\fBcheck \fIfile\fR|\fBactivate \fIname\fR|\fBdeactivate\fR|\fBdelete \fIname\fR]"
 Shows the state of a mail runtime and manages its spool, its users' mailboxes

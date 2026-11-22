@@ -69,6 +69,7 @@ constexpr verb verbs[] = {
     {"dns", "profile", "verb", shape::name_verb_rest, {}, "profile <device> [--dot]"},
     {"dns", "anchors", "verb", shape::name_verb_rest, {}, "anchors"},
     {"dns", "cache", "verb", shape::name_verb_rest, {}, "cache <name>"},
+    {"dns", "check", "verb", shape::name_verb_rest, {}, "check"},
     {"dns", "nta", "verb", shape::name_verb_rest, {}, "nta add <zone> [--for <duration>] | nta del <zone> | nta list"},
     {"tunnel", "invite", "tunnel", shape::name_verb_rest, {}, "invite <agent> [--http ..] [--tcp ..] [--udp ..]"},
     {"tunnel", "set", "tunnel", shape::name_verb_rest, {}, "set <agent> [--http ..] [--tcp ..] [--udp ..]"},
