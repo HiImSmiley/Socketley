@@ -15985,7 +15985,13 @@ one port, and only for the zones in the files it is given. With
 .B \-\-recursion
 or
 .B \-\-forward
-it is also a resolver for the clients those flags name (see Resolving).
+it is also a resolver for the clients those flags name (see Resolving). A
+client cookie (RFC 7873) is answered with a server cookie of RFC 9018's form
+over UDP and TCP, and a refusal says why as an Extended DNS Error (RFC 8914):
+20 for a name of no zone of its, 21 for a class other than IN, 18 for a
+transfer to an address
+.B \-\-transfer
+does not name.
 .PP
 .nf
 socketley create dns ns \-\-zone example.com \-\-publish 203.0.113.7 \-s

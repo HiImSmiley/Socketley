@@ -28,6 +28,11 @@ struct answer_meta
     const zone* xfr{nullptr};
     // A response to a NOTIFY this server sent, by its ID, so the caller stops sending it again.
     bool     notify_ack{false};
+    // The query's client cookie (RFC 7873), for the caller to answer with a server cookie; and where the reply's OPT
+    // record begins (0 for none), which add_option() appends to.
+    bool     cookie{false};
+    uint8_t  client_cookie[8]{};
+    size_t   opt_at{0};
     uint16_t id{0};
     // The query's name in wire form, lower case, for the logs and the rate limit's key.
     // Where the question ends in the query and in the reply, which copies it.
@@ -41,7 +46,8 @@ struct answer_meta
     {
         rcode = 0;
         qtype = 0;
-        dropped = truncated = referral = edns = dnssec = notify_ack = false;
+        dropped = truncated = referral = edns = dnssec = notify_ack = cookie = false;
+        opt_at = 0;
         xfr = nullptr;
         id = 0;
         question_end = 0;
@@ -54,6 +60,11 @@ struct answer_meta
 // whether the peer may have a whole zone.
 size_t answer(const zone_set& zones, const uint8_t* q, size_t qlen, uint8_t* out, size_t cap, bool tcp,
               bool xfr_allowed, answer_meta& meta);
+
+// An option appended to the reply's OPT record, the last record (meta.opt_at), its length raised; the reply's new
+// length, or `n` unchanged when there is no OPT or no room.
+size_t add_option(uint8_t* out, size_t n, size_t cap, const answer_meta& meta, uint16_t code, const uint8_t* data,
+                  uint16_t len);
 
 // A whole zone as AXFR sends it (RFC 5936): the SOA, every other record, the SOA again, across as many messages of at
 // most 64 KiB as it takes, each handed to `emit` in turn. The first message carries the question of the query `q`.

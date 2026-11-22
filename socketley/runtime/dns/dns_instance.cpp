@@ -14,6 +14,8 @@
 #include "../../shared/dns/canonical.h"
 #include "../../shared/dns/zone_probe.h"
 #include "dns_update.h"
+#include "../../shared/util/keyed_hash.h"
+#include "../../shared/util/random_id.h"
 
 #include <algorithm>
 #include <atomic>
@@ -493,6 +495,43 @@ private:
     std::vector<std::function<void(std::string)>> m_check_waiters;
     void start_probe();
     void probe_done();
+    // A client cookie answered with a server cookie (RFC 7873, RFC 9018's form: version 1, the time, SipHash-2-4 of the
+    // client cookie, those and the client's address, under this process's key), so a client tells this server from a
+    // forger, as the resolver's do.
+    uint64_t m_cookie_k0{0}, m_cookie_k1{0};
+    size_t with_cookie(uint8_t* out, size_t n, size_t cap, const answer_meta& meta, const sockaddr_storage& peer)
+    {
+        if (!meta.cookie || n == 0 || (m_cookie_k0 == 0 && m_cookie_k1 == 0))
+            return n;
+        const uint8_t* ip = nullptr;
+        size_t ip_len = 0;
+        if (peer.ss_family == AF_INET)
+        {
+            ip = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr);
+            ip_len = 4;
+        }
+        else if (peer.ss_family == AF_INET6)
+        {
+            ip = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr);
+            ip_len = 16;
+        }
+        else
+            return n;
+        uint8_t data[24];
+        std::memcpy(data, meta.client_cookie, 8);
+        data[8] = 1;
+        data[9] = data[10] = data[11] = 0;
+        wr32(data + 12, static_cast<uint32_t>(wall::now_sec()));
+        uint8_t in[8 + 8 + 16];
+        std::memcpy(in, meta.client_cookie, 8);
+        std::memcpy(in + 8, data + 8, 8);
+        std::memcpy(in + 16, ip, ip_len);
+        const uint64_t h = siphash24(sip_key{m_cookie_k0, m_cookie_k1},
+                                     std::string_view(reinterpret_cast<const char*>(in), 16 + ip_len));
+        for (int i = 0; i < 8; ++i)
+            data[16 + i] = static_cast<uint8_t>(h >> (8 * i));
+        return add_option(out, n, cap, meta, 10, data, sizeof data);
+    }
     // An RFC 2136 UPDATE answered (dns_update.h), what it did said in the log.
     size_t take_update(const uint8_t* q, size_t len, uint8_t* out, size_t cap)
     {
@@ -592,6 +631,12 @@ private:
 
 bool dns_run::start(std::string& why)
 {
+    // The key of this process's server cookies; without randomness, none at all rather than guessable ones.
+    if (uint64_t k[2]; socketley::random_bytes(k, sizeof k))
+    {
+        m_cookie_k0 = k[0];
+        m_cookie_k1 = k[1] | 1;
+    }
     m_paths = m_owner.zone_paths();
     if (m_owner.get_dnssec())
         m_signer = [this](zone& z, std::string& err) {
@@ -1164,6 +1209,7 @@ void dns_run::udp_query(udp_ep& ep, const uint8_t* q, size_t len, const sockaddr
     const bool xfr = !m_transfer.empty() && ip_block::any_contains(m_transfer, reinterpret_cast<const sockaddr*>(&src));
     size_t n = is_update(q, len) ? take_update(q, len, out, reply_buf)
                                  : answer(*m_zones, q, len, out, reply_buf, /*tcp=*/false, xfr, meta);
+    n = with_cookie(out, n, reply_buf, meta, src);
     if (meta.notify_ack)
         return;   // answers to our NOTIFYs come to their own sockets; one here is stray
     if (n == 0)
@@ -1560,8 +1606,9 @@ size_t dns_run::tcp_answer(const std::shared_ptr<tcp_conn>& c, std::string_view 
             continue;
         }
         answer_meta meta;
-        const size_t n = is_update(q, len) ? take_update(q, len, out + 2, max_message)
-                                           : answer(*m_zones, q, len, out + 2, max_message, /*tcp=*/true, xfr_ok, meta);
+        size_t n = is_update(q, len) ? take_update(q, len, out + 2, max_message)
+                                     : answer(*m_zones, q, len, out + 2, max_message, /*tcp=*/true, xfr_ok, meta);
+        n = with_cookie(out + 2, n, max_message, meta, c->peer);
         if (meta.xfr)
         {
             // The zone as it stands now, whole; a reload meanwhile does not change what is already queued.

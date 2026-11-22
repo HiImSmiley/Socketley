@@ -12,7 +12,7 @@ namespace
 {
 
 // The OPT record of a reply (RFC 6891): the size this server takes over UDP, and the upper bits of an extended rcode.
-void write_opt(writer& w, uint8_t ext_rcode, bool dnssec_ok)
+void write_opt(writer& w, uint8_t ext_rcode, bool dnssec_ok, uint16_t ede_code = 0xFFFF, std::string_view ede_text = {})
 {
     w.put8(0);
     w.put16(type::OPT);
@@ -21,7 +21,17 @@ void write_opt(writer& w, uint8_t ext_rcode, bool dnssec_ok)
     w.put8(0);   // version 0
     // The DO bit goes back as it came (RFC 3225 3).
     w.put16(dnssec_ok ? 0x8000 : 0);
-    w.put16(0);
+    if (ede_code == 0xFFFF)
+    {
+        w.put16(0);
+        return;
+    }
+    // An Extended DNS Error (RFC 8914): why a refusal is one.
+    w.put16(static_cast<uint16_t>(4 + 2 + ede_text.size()));
+    w.put16(15);
+    w.put16(static_cast<uint16_t>(2 + ede_text.size()));
+    w.put16(ede_code);
+    w.put(ede_text.data(), ede_text.size());
 }
 
 struct lookup
@@ -302,6 +312,19 @@ size_t answer(const zone_set& zones, const uint8_t* q, size_t qlen, uint8_t* out
             client_udp = std::max<uint16_t>(512, rd16(q + next + 2));
             version = q[next + 5];
             meta.dnssec = (rd16(q + next + 6) & 0x8000) != 0;
+            // Its options: a client cookie (RFC 7873), which the caller answers with a server cookie of its own.
+            for (size_t o = next + 10, end = next + 10 + rdlen; o + 4 <= end;)
+            {
+                const uint16_t code = rd16(q + o), olen = rd16(q + o + 2);
+                if (o + 4 + olen > end)
+                    break;
+                if (code == 10 && olen >= 8 && olen <= 40 && !meta.cookie)
+                {
+                    meta.cookie = true;
+                    std::memcpy(meta.client_cookie, q + o + 4, 8);
+                }
+                o += 4 + olen;
+            }
         }
         pos = next + 10 + rdlen;
     }
@@ -315,14 +338,18 @@ size_t answer(const zone_set& zones, const uint8_t* q, size_t qlen, uint8_t* out
         return finish(rcode::FORMERR, false, 1, {});
 
     counts c;
-    const auto close = [&](uint8_t rc, bool aa) -> size_t
+    const auto close = [&](uint8_t rc, bool aa, uint16_t ede_code = 0xFFFF, std::string_view ede_text = {}) -> size_t
     {
         if (meta.edns)
         {
             const auto m = w.save();
-            write_opt(w, static_cast<uint8_t>(rc >> 4), meta.dnssec);
+            meta.opt_at = w.size();
+            write_opt(w, static_cast<uint8_t>(rc >> 4), meta.dnssec, ede_code, ede_text);
             if (w.overflowed())
+            {
                 w.restore(m);
+                meta.opt_at = 0;
+            }
             else
                 ++c.ar;
         }
@@ -342,16 +369,16 @@ size_t answer(const zone_set& zones, const uint8_t* q, size_t qlen, uint8_t* out
         return close(rcode::NOTIMP, false);
     // CHAOS and the rest carry the "version.bind" kind of question, whose answer helps nobody but an attacker.
     if (qclass != rclass::IN && qclass != rclass::ANY)
-        return close(rcode::REFUSED, false);
+        return close(rcode::REFUSED, false, 21, "only class IN is answered");
 
     const zone* z = zones.find(qname);
     if (!z)
-        return close(rcode::REFUSED, false);
+        return close(rcode::REFUSED, false, 20, "this server is not an authority for the name");
 
     if (qtype == type::AXFR || qtype == type::IXFR)
     {
         if (!xfr_allowed || qname != z->origin)
-            return close(rcode::REFUSED, false);
+            return close(rcode::REFUSED, false, 18, "transfers are for the addresses --transfer names");
         if (tcp)
         {
             meta.xfr = z;
@@ -361,7 +388,7 @@ size_t answer(const zone_set& zones, const uint8_t* q, size_t qlen, uint8_t* out
         // IXFR over UDP is answered with the SOA alone, which tells a secondary its serial and to come over TCP
         // (RFC 1995 section 2); AXFR has no UDP form.
         if (qtype == type::AXFR)
-            return close(rcode::REFUSED, false);
+            return close(rcode::REFUSED, false, 18, "a zone is transferred over TCP");
         add_set(w, z->origin, *z->soa(), c.an);
         return close(rcode::NOERROR, true);
     }
@@ -509,6 +536,22 @@ bool is_notify_answer(const uint8_t* msg, size_t len, uint16_t id, std::string_v
     const size_t n = read_name(msg, len, header_len, name, next);
     return n != 0 && next + 4 <= len && std::string_view(reinterpret_cast<const char*>(name), n) == origin &&
            rd16(msg + next) == type::SOA && rd16(msg + next + 2) == rclass::IN;
+}
+
+size_t add_option(uint8_t* out, size_t n, size_t cap, const answer_meta& meta, uint16_t code, const uint8_t* data,
+                  uint16_t len)
+{
+    // The OPT: root name, type, class, TTL, rdlen; nothing after it.
+    if (meta.opt_at == 0 || meta.opt_at + 11 > n || n + 4 + len > cap)
+        return n;
+    uint8_t* rdlen = out + meta.opt_at + 9;
+    if (meta.opt_at + 11 + rd16(rdlen) != n)
+        return n;
+    wr16(rdlen, static_cast<uint16_t>(rd16(rdlen) + 4 + len));
+    wr16(out + n, code);
+    wr16(out + n + 2, len);
+    std::memcpy(out + n + 4, data, len);
+    return n + 4 + len;
 }
 
 }   // namespace socketley::dns
