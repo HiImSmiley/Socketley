@@ -10,6 +10,7 @@
 #include "../../shared/dns/validator.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/dns/xfr_client.h"
+#include "../../shared/dns/zonemd.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/logging.h"
@@ -63,60 +64,6 @@ uint32_t soa_field(const xfr::record& soa, int which)
     return rd32(reinterpret_cast<const uint8_t*>(soa.rdata.data()) + at + 4 * which);
 }
 
-// RFC 8976 3.3: the digest of every record but the apex ZONEMD and its signature, in canonical order, each in its
-// canonical form, duplicates once.
-std::string zone_digest(const std::vector<xfr::record>& recs, uint8_t alg)
-{
-    std::vector<const xfr::record*> order;
-    order.reserve(recs.size());
-    for (const auto& r : recs)
-    {
-        const bool apex = r.owner.size() == 1;
-        if (apex && r.type == type_zonemd)
-            continue;
-        if (apex && r.type == type::RRSIG && r.rdata.size() >= 2 &&
-            rd16(reinterpret_cast<const uint8_t*>(r.rdata.data())) == type_zonemd)
-            continue;
-        order.push_back(&r);
-    }
-    std::sort(order.begin(), order.end(), [](const xfr::record* a, const xfr::record* b) {
-        if (a->owner != b->owner)
-            return canonical_less(a->owner, b->owner);
-        if (a->type != b->type)
-            return a->type < b->type;
-        return a->rdata < b->rdata;
-    });
-    order.erase(std::unique(order.begin(), order.end(),
-                            [](const xfr::record* a, const xfr::record* b) {
-                                return a->owner == b->owner && a->type == b->type && a->rdata == b->rdata;
-                            }),
-                order.end());
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    if (!ctx || EVP_DigestInit_ex(ctx, alg == 2 ? EVP_sha512() : EVP_sha384(), nullptr) != 1)
-    {
-        EVP_MD_CTX_free(ctx);
-        return {};
-    }
-    std::string rr;
-    for (const xfr::record* r : order)
-    {
-        rr.assign(r->owner);
-        uint8_t f[10];
-        wr16(f, r->type);
-        wr16(f + 2, r->rclass);
-        wr32(f + 4, r->ttl);
-        wr16(f + 8, static_cast<uint16_t>(r->rdata.size()));
-        rr.append(reinterpret_cast<const char*>(f), sizeof f);
-        rr += r->rdata;
-        EVP_DigestUpdate(ctx, rr.data(), rr.size());
-    }
-    unsigned char out[EVP_MAX_MD_SIZE];
-    unsigned int n = 0;
-    const bool ok = EVP_DigestFinal_ex(ctx, out, &n) == 1;
-    EVP_MD_CTX_free(ctx);
-    return ok ? std::string(reinterpret_cast<const char*>(out), n) : std::string();
-}
-
 // The transferred zone believed or not: its ZONEMD over its records, and the ZONEMD and the root's keys under the
 // anchors; false with why.
 bool verify_root(const std::vector<xfr::record>& recs, const std::vector<std::string>& anchors, std::string& why)
@@ -154,7 +101,7 @@ bool verify_root(const std::vector<xfr::record>& recs, const std::vector<std::st
         const auto* p = reinterpret_cast<const uint8_t*>(z.data());
         if (rd32(p) != serial || p[4] != 1 || (p[5] != 1 && p[5] != 2))
             continue;
-        const std::string want = zone_digest(recs, p[5]);
+        const std::string want = zonemd::digest(std::string_view("\0", 1), recs, p[5]);
         if (!want.empty() && want == z.substr(6))
         {
             digested = true;

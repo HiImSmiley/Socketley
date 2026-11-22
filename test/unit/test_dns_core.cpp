@@ -931,6 +931,57 @@ TEST_CASE("cache: a snapshot read back counts the time it lay, and leaves out wh
     CHECK(c3.restore(snap, 7, 4000) == 2);
 }
 
+TEST_CASE("policy: a group's forwarder, rebinding and aaaa, MAC clients, private names, dns64-exclude, ecs, trust")
+{
+    policy p;
+    std::string why;
+    REQUIRE_MESSAGE(p.parse("group kids forward=tls://9.9.9.9#dns.quad9.net rebinding=block aaaa=off\n"
+                            "group iot rebinding=allow\n"
+                            "client AA:bb:CC:00:11:22 kids\n"
+                            "client 10.0.0.0/8 iot\n"
+                            "private nas.example\n"
+                            "dns64-exclude v6only.example\n"
+                            "ecs cdn.example\n"
+                            "trust https://lists.example/rewrites.txt\n",
+                            "/", why),
+                    why);
+    const policy_group& kids = p.group(1);
+    CHECK(kids.name == "kids");
+    CHECK(kids.forward == "tls://9.9.9.9#dns.quad9.net");
+    CHECK(kids.rebinding_block);
+    CHECK(kids.aaaa_off);
+    CHECK_FALSE(p.group(2).rebinding_block);
+    CHECK_FALSE(p.group(2).aaaa_off);
+
+    // A MAC in any case and separator form, as six bytes; the group it names.
+    std::string mac;
+    REQUIRE(policy::mac_of("aa:bb:cc:00:11:22", mac));
+    CHECK(mac == std::string("\xaa\xbb\xcc\x00\x11\x22", 6));
+    REQUIRE(policy::mac_of("AA-BB-CC-00-11-22", mac));
+    CHECK_FALSE(policy::mac_of("aa:bb:cc:00:11", mac));
+    CHECK_FALSE(policy::mac_of("aa:bb:cc:00:11:zz", mac));
+    CHECK(p.has_macs());
+    CHECK(p.group_of_mac(std::string("\xaa\xbb\xcc\x00\x11\x22", 6), 0) == 1);
+    CHECK(p.group_of_mac(std::string("\xaa\xbb\xcc\x00\x11\x23", 6), 7) == 7);
+
+    // Names and those below them.
+    CHECK(p.private_ok(wire_of("nas.example.")));
+    CHECK(p.private_ok(wire_of("a.nas.example.")));
+    CHECK_FALSE(p.private_ok(wire_of("xnas.example.")));
+    CHECK(p.dns64_excluded(wire_of("www.v6only.example.")));
+    CHECK_FALSE(p.dns64_excluded(wire_of("example.")));
+    CHECK(p.ecs_zone(wire_of("img.cdn.example.")));
+    CHECK(p.trusts("https://lists.example/rewrites.txt"));
+    CHECK_FALSE(p.trusts("https://lists.example/other.txt"));
+
+    // What it refuses.
+    policy q;
+    CHECK_FALSE(q.parse("group g rebinding=maybe\n", "/", why));
+    CHECK_FALSE(q.parse("group g aaaa=sometimes\n", "/", why));
+    CHECK_FALSE(q.parse("private\n", "/", why));
+    CHECK_FALSE(q.parse("trust\n", "/", why));
+}
+
 TEST_CASE("policy: groups, clients, records, views and the lines it refuses")
 {
     const auto addr = [](const char* ip) {

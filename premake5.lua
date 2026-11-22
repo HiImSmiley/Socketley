@@ -4606,6 +4606,8 @@ project "test_dns_core"
         "socketley/shared/dns/rpz.cpp",
         "socketley/shared/dns/dnstap.cpp",
         "socketley/shared/dns/apple_profile.cpp",
+        "socketley/shared/dns/zonemd.cpp",
+        "socketley/shared/dns/canonical.cpp",
         "socketley/shared/dns/wire.cpp",
         "socketley/shared/dns/message.cpp",
         "socketley/shared/dns/special_use.cpp",

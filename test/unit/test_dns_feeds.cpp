@@ -14,6 +14,7 @@
 #include "shared/dns/rpz.h"
 #include "shared/dns/tsig.h"
 #include "shared/dns/wire.h"
+#include "shared/dns/zonemd.h"
 #include "shared/http/doh_json.h"
 #include "shared/util/protobuf_wire.h"
 
@@ -333,4 +334,57 @@ TEST_CASE("apple_profile: a DoH and a DoT profile, their payload and their ident
     const std::string esc = apple_profile::make(s);
     CHECK(esc.find("a<b&c") == std::string::npos);
     CHECK(esc.find("a&lt;b&amp;c") != std::string::npos);
+}
+
+TEST_CASE("zonemd: a zone's SIMPLE digest as dnspython computes it, the apex ZONEMD left out, a duplicate once")
+{
+    const std::string origin = wire_of("example.");
+    const auto rec = [&](const char* owner, uint16_t t, uint32_t ttl, std::string rdata) {
+        xfr::record r;
+        r.owner = wire_of(owner);
+        r.type = t;
+        r.rclass = 1;
+        r.ttl = ttl;
+        r.rdata = std::move(rdata);
+        return r;
+    };
+    const auto u32 = [](uint32_t v) {
+        std::string s(4, '\0');
+        s[0] = static_cast<char>(v >> 24);
+        s[1] = static_cast<char>(v >> 16);
+        s[2] = static_cast<char>(v >> 8);
+        s[3] = static_cast<char>(v);
+        return s;
+    };
+    const std::string soa = wire_of("ns1.example.") + wire_of("admin.example.") + u32(2018031900) + u32(1800) +
+                            u32(900) + u32(604800) + u32(86400);
+    std::string v6(16, '\0');
+    v6[0] = 0x20;
+    v6[1] = 0x01;
+    v6[2] = 0x0d;
+    v6[3] = static_cast<char>(0xb8);
+    v6[15] = 0x63;
+    std::vector<xfr::record> zone = {
+        rec("example.", type::SOA, 86400, soa),
+        rec("example.", type::NS, 86400, wire_of("ns2.example.")),
+        rec("example.", type::NS, 86400, wire_of("ns1.example.")),
+        rec("example.", zonemd::type, 86400, u32(2018031900) + std::string("\x01\x01", 2) + std::string(48, '\0')),
+        rec("ns1.example.", type::A, 3600, std::string("\xcb\x00\x71\x3f", 4)),
+        rec("ns2.example.", type::AAAA, 3600, v6),
+        rec("www.example.", type::CNAME, 300, wire_of("ns1.example.")),
+        rec("mx.example.", type::MX, 86400, std::string("\x00\x0a", 2) + wire_of("ns1.example.")),
+        // The same record twice, as a transfer may give it: counted once.
+        rec("ns1.example.", type::A, 3600, std::string("\xcb\x00\x71\x3f", 4)),
+    };
+    // dnspython 2.9, dns.zone.Zone.compute_digest() over the same zone.
+    CHECK(zonemd::digest(origin, zone, zonemd::sha384) ==
+          unhex("afbcb84683fd521c0f585207fcd0f746ea1b1bb50a4b38e53e3ff3832dda4b7b44efe038851d60690b668bf67bccc837"));
+    CHECK(zonemd::digest(origin, zone, zonemd::sha512) ==
+          unhex("0a147fe22cf7eb4d5642526e5f05b3164befb81dc19ef1a6b8b943b15649320a30ea92b36680871de7034db125fb6ec6"
+                "863e8842399a27fc3650224f167811f1"));
+    // One record changed changes it; an algorithm it does not know gives none.
+    zone[4].ttl = 3601;
+    CHECK(zonemd::digest(origin, zone, zonemd::sha384) !=
+          unhex("afbcb84683fd521c0f585207fcd0f746ea1b1bb50a4b38e53e3ff3832dda4b7b44efe038851d60690b668bf67bccc837"));
+    CHECK(zonemd::digest(origin, zone, 3).empty());
 }
