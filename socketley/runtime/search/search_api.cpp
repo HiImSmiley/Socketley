@@ -259,7 +259,6 @@ std::string size_text(uint64_t n, bool human)
 
 std::string search_run::stats_json(const api_index& ix, bool internal, bool human) const
 {
-    const auto v = ix.current();
     const uint64_t docs = ix.documents();
     const uint64_t bytes = docs ? ix.memory() : 0;
     std::string out = "{\"numberOfDocuments\":" + std::to_string(docs) + ",\"indexSize\":" + size_text(bytes, human) +
@@ -270,7 +269,12 @@ std::string search_run::stats_json(const api_index& ix, bool internal, bool huma
         out += ",\"internalDatabaseSizes\":{\"documents\":" + size_text(bytes, human) + "}";
     out += ",\"numberOfEmbeddings\":0,\"numberOfEmbeddedDocuments\":0,\"fieldDistribution\":{";
     bool first = true;
-    for (const auto& [name, n] : v->field_distribution())
+    // Each field's documents summed over the partitions, in name order as one view gives them.
+    std::map<std::string, uint64_t> fields;
+    for (const auto& pv : ix.views())
+        for (const auto& [name, n] : pv->field_distribution())
+            fields[name] += n;
+    for (const auto& [name, n] : fields)
     {
         if (!first)
             out += ',';
