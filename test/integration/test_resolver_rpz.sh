@@ -76,6 +76,8 @@ for _ in $(seq 1 50); do [ -e "$T/rpz.zone.ready" ] && break; sleep 0.1; done
 
 q() { local p=$1; shift; dig +tries=1 +time=3 @127.0.0.1 -p "$p" "$@" +short 2>/dev/null | tail -1; }
 rc() { local p=$1; shift; dig +tries=1 +time=3 @127.0.0.1 -p "$p" "$@" 2>/dev/null | awk '/status:/{gsub(",","",$6); print $6}'; }
+# Until the feed's rules are compiled in (a second or two after its transfer): `lists` names the count.
+until_rules() { local r=$1 n=$2 i; for i in $(seq 1 ${3:-60}); do "$BIN" "$r" lists 2>/dev/null | grep -q "^rpz://[^	]*	block	$n rules" && return 0; sleep 1; done; return 1; }
 
 lab_env
 export SOCKETLEY_DNS_LIST_REFRESH=60
@@ -86,7 +88,7 @@ printf '||tracker.example.lab^\n' > "$T/other.txt"
 "$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --keys "$T/keys" --blocklist "$SRC,$T/other.txt" \
     --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
-for _ in $(seq 1 60); do "$BIN" rs lists 2>/dev/null | grep -q "transferred" && break; sleep 0.5; done
+until_rules rs 10
 l=$("$BIN" rs lists 2>/dev/null)
 has "the zone transferred" "$l" "transferred, serial 1"
 has "the primary saw a signed request" "$(cat "$T/rpz.zone.log" 2>/dev/null)" "ok 1"
@@ -108,7 +110,7 @@ printf 'trust %s\n' "$SRC" > "$T/trust.policy"
 "$BIN" create dns trusting -p 5330 --bind 127.0.0.1 --recursion local --keys "$T/keys" --blocklist "$SRC" \
     --policy "$T/trust.policy" --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 5330
-for _ in $(seq 1 60); do "$BIN" trusting lists 2>/dev/null | grep -q "transferred" && break; sleep 0.5; done
+until_rules trusting 10
 expect "from a trusted one, its address" "$(q 5330 plain.example.lab A)" "192.0.2.80"
 
 # ── a wrong key ─────────────────────────────────────────────────────────────
@@ -123,7 +125,7 @@ expect "nothing blocked by it" "$(q 5331 ads.example.lab A)" "198.18.0.66"
 
 # ── refresh ─────────────────────────────────────────────────────────────────
 zone 2 "mail.example.lab IN CNAME ."
-for _ in $(seq 1 100); do "$BIN" rs lists 2>/dev/null | grep -q "serial 2" && break; sleep 1; done
+until_rules rs 11 120
 has "a new serial transferred after the refresh" "$("$BIN" rs lists 2>/dev/null)" "transferred, serial 2"
 expect "its new rule in force" "$(rc 53 mail.example.lab A)" "NXDOMAIN"
 
