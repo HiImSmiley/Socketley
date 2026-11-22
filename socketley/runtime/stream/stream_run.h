@@ -510,7 +510,13 @@ private:
         uint64_t ticket;
         size_t pending;
         std::string committed, ends;
+        // Set for the stats' own gather: the lines handed here, no request answered.
+        std::function<void(const std::string&)> done;
     };
+    // Every few seconds: the lag of the groups this shard coordinates, each partition's end from its leader, for stats.
+    void gather_lag_stats();
+    int64_t m_last_lag_ms{0};
+    uint64_t m_lag_sum{0}, m_lag_max{0}, m_lag_partitions{0};
     uint32_t coordinator_shard(std::string_view group) const;
     std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next);
     void wake_consumes(partition& p);

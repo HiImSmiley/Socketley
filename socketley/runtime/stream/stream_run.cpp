@@ -473,6 +473,11 @@ void stream_run::tick()
             if (p && p->log)
                 total += p->log->bytes();
     m_total_bytes = total;
+    if (now - m_last_lag_ms >= 5000)
+    {
+        m_last_lag_ms = now;
+        gather_lag_stats();
+    }
     if (m_hold_until_ms && now >= m_hold_until_ms)
     {
         m_hold_until_ms = 0;
@@ -1913,6 +1918,54 @@ void stream_run::gather_from(const std::shared_ptr<lag_gather>& g, uint32_t s, s
     }
 }
 
+void stream_run::gather_lag_stats()
+{
+    if (m_groups.all().empty())
+    {
+        m_lag_sum = m_lag_max = m_lag_partitions = 0;
+        return;
+    }
+    auto g = std::make_shared<lag_gather>();
+    g->ticket = 0;
+    g->pending = 1 + m_shards;
+    g->done = [this, alive = m_alive](const std::string& lines) {
+        if (!*alive)
+            return;
+        uint64_t sum = 0, max = 0, n = 0;
+        // group, topic, partition, committed, end a line; an end of -1 is a partition no shard answered for.
+        for (size_t at = 0; at < lines.size();)
+        {
+            const size_t nl = std::min(lines.find('\n', at), lines.size());
+            const std::string_view line(lines.data() + at, nl - at);
+            at = nl + 1;
+            const size_t e = line.rfind('\t');
+            if (e == std::string_view::npos)
+                continue;
+            const size_t c = line.rfind('\t', e - 1);
+            if (c == std::string_view::npos)
+                continue;
+            int64_t committed = -1, end = -1;
+            std::from_chars(line.data() + c + 1, line.data() + e, committed);
+            std::from_chars(line.data() + e + 1, line.data() + line.size(), end);
+            if (committed < 0 || end < 0)
+                continue;
+            const uint64_t lag = end > committed ? static_cast<uint64_t>(end - committed) : 0;
+            sum += lag;
+            max = std::max(max, lag);
+            ++n;
+        }
+        m_lag_sum = sum;
+        m_lag_max = max;
+        m_lag_partitions = n;
+    };
+    socketley::bytes::writer lw(command_prefix);
+    lw.u8(static_cast<uint8_t>(verb::lag));
+    lw.bytes(std::string_view());
+    gather_from(g, m_shard, lw.take(), false);
+    for (uint32_t sh = 0; sh < m_shards; ++sh)
+        gather_from(g, sh, socketley::stream::command(verb::ends), true);
+}
+
 void stream_run::gather_done(const std::shared_ptr<lag_gather>& g)
 {
     // Each partition's end from the shard that leads it, in place of the -1 a coordinator without it wrote.
@@ -1941,6 +1994,8 @@ void stream_run::gather_done(const std::shared_ptr<lag_gather>& g)
         out += std::string(line.substr(0, last + 1)) + (it == end_of.end() ? std::string(line.substr(last + 1)) : it->second) +
                "\n";
     }
+    if (g->done)
+        return g->done(out);
     complete(g->ticket, out);
 }
 
@@ -2578,6 +2633,10 @@ std::string stream_run::stats() const
     st::put(out, "log_ring_writes", m_ring.ring_writes);
     st::put(out, "log_slow_inline", m_ring.slow_inline);
     st::put(out, "groups", m_groups.all().size());
+    // The groups this shard coordinates, every partition they committed for, as of the last few seconds.
+    st::put(out, "consumer_lag_sum", m_lag_sum);
+    st::put(out, "consumer_lag_max", m_lag_max);
+    st::put(out, "consumer_lag_partitions", m_lag_partitions);
     st::put(out, "requests", m_c.requests);
     st::put(out, "records_in", m_c.records_in);
     st::put(out, "batches_in", m_c.batches_in);

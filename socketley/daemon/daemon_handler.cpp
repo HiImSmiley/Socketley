@@ -2726,8 +2726,29 @@ int daemon_handler::cmd_ls(ipc_connection* conn, const parsed_args& pa)
                 << ",\"connections\":" << instance->reported_connection_count()
                 << ",\"owner\":\"" << socketley::json::escape(owner)
                 << "\",\"group\":\"" << socketley::json::escape(group)
-                << "\",\"cluster\":" << (instance->is_cluster_owned() ? "true" : "false")
-                << "}";
+                << "\",\"cluster\":" << (instance->is_cluster_owned() ? "true" : "false");
+            // A stream's logs and groups as its shards last reported them: topics as any shard has them, the rest
+            // summed over the shards.
+            if (instance->get_type() == runtime_stream)
+            {
+                uint64_t topics = 0, parts = 0, bytes = 0, groups = 0, lag = 0, lag_max = 0, relayed = 0;
+                socketley::stats_text::for_each_field(instance->stat_detail_snapshot(),
+                                                      [&](std::string_view k, std::string_view v) {
+                    uint64_t n = 0;
+                    std::from_chars(v.data(), v.data() + v.size(), n);
+                    if (k == "topics") topics = std::max(topics, n);
+                    else if (k == "partitions_leader") parts += n;
+                    else if (k == "log_bytes") bytes += n;
+                    else if (k == "groups") groups += n;
+                    else if (k == "consumer_lag_sum") lag += n;
+                    else if (k == "consumer_lag_max") lag_max = std::max(lag_max, n);
+                    else if (k == "relayed_bytes") relayed += n;
+                });
+                out << ",\"stream\":{\"topics\":" << topics << ",\"partitions\":" << parts << ",\"log_bytes\":" << bytes
+                    << ",\"groups\":" << groups << ",\"consumer_lag\":" << lag << ",\"consumer_lag_max\":" << lag_max
+                    << ",\"relayed_bytes\":" << relayed << "}";
+            }
+            out << "}";
         }
         out << "]\n";
         conn->write_buf = out.str();
