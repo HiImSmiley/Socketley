@@ -126,8 +126,6 @@ inline bool parse_iso8601(std::string_view s, int64_t& ms, bool& midnight)
     return true;
 }
 
-using socketley::http::parse_http_date;
-
 // A time as a person types it on a command line, in UTC ms: an ISO date or date and time (2026-11-01,
 // 2026-11-01T03:00:00Z, with an offset), a time of today (03:00 or 03:00:15; yesterday's when that is still ahead),
 // a span back from now (-1h, 1h ago, 30m) or milliseconds since the epoch. False for anything else.

@@ -73,6 +73,7 @@ using socketley::civil::utc_fields;
 using socketley::civil::utc_of;
 using socketley::civil::days_from_civil;
 using socketley::civil::parse_iso8601;
+using socketley::http::parse_http_date;
 
 inline void append_digits(std::string& out, uint64_t v, int width)
 {
