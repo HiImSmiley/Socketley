@@ -33,6 +33,7 @@
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
 #include "search_embed.h"
+#include "search_es.h"
 #include "search_lua.h"
 #include "search_schema.h"
 #include "search_shards.h"
@@ -143,6 +144,8 @@ private:
         std::string acrh;                 // Access-Control-Request-Headers
         bool preflight{false};
         bool trusted{false};              // socketley.search's, which no key is asked of
+        std::string accept;               // an ES client's media type, answered in kind
+        bool local{false};                // from this machine or the entrance, where Basic may go in the clear
     };
     struct response
     {
@@ -234,6 +237,90 @@ private:
     bool one_search(const json::jvalue& q, const who& w, const std::string& uid, bool federated, std::string& out,
                     search_result& res, api_error& err, double weight = 1.0, size_t query_at = 0);
 
+    // ---- Elasticsearch (search_es.cpp) ----
+    struct es_sort_value
+    {
+        bool has{false}, is_number{false};
+        double number{0};
+        std::string text;
+    };
+    struct es_hit
+    {
+        api_index* ix{nullptr};
+        std::shared_ptr<const view> v;
+        ordinal o{0};
+        double score{0};
+        std::vector<es_sort_value> keys;
+    };
+    struct es_result
+    {
+        std::vector<es_hit> hits;
+        uint64_t total{0};
+        size_t from{0}, size{10};
+        double max_score{0};
+        bool sorted_by_score{true};
+        std::vector<es_sort> sorts;
+        std::string aggregations;
+        bool has_aggs{false};
+        bool keep_all{false};   // every hit kept in order, for a scroll
+    };
+    struct es_scroll_state
+    {
+        std::vector<es_hit> hits;
+        size_t at{0}, size{10};
+        json::jvalue body;
+        std::map<std::string, std::string> params;
+        uint64_t total{0};
+        bool sorted_by_score{true};
+        std::vector<es_sort> sorts;
+        int64_t until_ms{0};
+    };
+    struct es_pit
+    {
+        std::vector<std::pair<std::string, std::vector<std::shared_ptr<const view>>>> views;
+        int64_t until_ms{0};
+    };
+    struct source_filter_spec
+    {
+        bool none{false};
+        std::vector<std::string> includes, excludes;
+    };
+    response route_es(request& r);
+    response es_out(const request& r, int status, std::string body) const;
+    response es_fail(const request& r, const es_error& e) const;
+    // Answered once the tasks are done (a write with refresh, an index made), at once where they are.
+    response es_wait(const request& r, std::vector<uint64_t> tasks, std::function<response()> make);
+    std::vector<uint64_t> es_pending(const std::string& uid) const;
+    uint64_t es_write(const std::string& uid, std::string docs_json, size_t count, bool update, const who& w);
+    uint64_t es_delete(const std::string& uid, const std::vector<std::string>& keys);
+    bool es_exists(const std::string& uid, const std::string& key) const;
+    std::vector<uint64_t> es_create_index(const std::string& uid, const json::jvalue* mappings);
+    void es_auto_create(const std::string& uid, std::vector<uint64_t>& tasks);
+    uint64_t es_delete_index(const std::string& uid);
+    std::map<std::string, std::string> es_types(const api_index& ix) const;
+    std::string es_mapping(const api_index& ix) const;
+    std::string es_settings(const api_index& ix) const;
+    std::string es_check_analysis(const json::jvalue& settings) const;
+    std::vector<api_index*> es_targets(std::string_view names, es_error& err, bool must_exist);
+    bool es_search(const std::vector<api_index*>& targets, const json::jvalue& body,
+                   const std::map<std::string, std::string>& params, es_result& out, es_error& err,
+                   const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit);
+    std::string es_hit_json(const es_hit& h, const source_filter_spec& sf, const es_result& res,
+                            const json::jvalue* highlight, const std::vector<std::string>& words) const;
+    std::string es_result_json(const es_result& res, const json::jvalue& body,
+                               const std::map<std::string, std::string>& params, int64_t took_ms,
+                               const std::string& extra_head);
+    response es_document(request& r, who& w, const request& authed, const std::string& uid,
+                         const std::map<std::string, std::string>& params);
+    response es_bulk(request& r, who& w, const request& authed, const std::string& default_index,
+                     const std::map<std::string, std::string>& params);
+    response es_msearch(request& r, who& w, const request& authed, const std::string& names,
+                        const std::map<std::string, std::string>& params);
+    response es_scroll(request& r, const std::map<std::string, std::string>& params);
+    void es_expire();
+    void load_es_meta();
+    void save_es_meta();
+
     // ---- embedders that compute vectors (search_vectors.cpp) ----
     // One embedder of an index: what its setting says, the documents asked for and those given up on.
     struct embed_state
@@ -284,6 +371,11 @@ private:
     bool load_api_keys();
     int64_t m_keys_json_mtime{-1};
     api_index* find_index(const std::string& uid);
+    const api_index* find_index(const std::string& uid) const
+    {
+        const auto it = m_indexes.find(uid);
+        return it == m_indexes.end() ? nullptr : it->second.get();
+    }
     api_index* make_index(const std::string& uid, std::optional<std::string> pk, std::string& why);
     // The partitions of `a` opened where they are on disk: written where this shard writes them (made there with
     // `pk` where `create`), read where another does; false with `why` where one could not be read.
@@ -429,6 +521,15 @@ private:
     // Tasks done and the bound reached, told to the targets of --notify-targets.
     std::unique_ptr<socketley::notifier> m_notify;
     std::unique_ptr<embed_service> m_embed;
+    // Done-hooks of tasks a client waits on (an ES write with refresh, an index made).
+    std::map<uint64_t, std::vector<std::function<void(const task&)>>> m_task_hooks;
+    std::map<std::string, std::set<std::string>> m_es_aliases;
+    std::map<std::string, json::jvalue> m_es_templates;
+    std::map<std::string, es_scroll_state> m_es_scrolls;
+    std::map<std::string, es_pit> m_es_pits;
+    std::set<std::string> m_es_creating;
+    uint64_t m_es_seq{0};
+    std::string m_es_cluster_uuid;
     std::map<std::string, std::map<std::string, embed_state>> m_embedding;   // index -> embedder -> state
     std::map<std::string, std::vector<vector_write>> m_vector_writes;
     std::unique_ptr<task> m_vector_task;

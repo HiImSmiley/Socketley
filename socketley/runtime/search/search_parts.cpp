@@ -653,8 +653,9 @@ void search_run::on_shard(uint64_t ticket, std::string_view payload)
             r.include_metadata = f.include_metadata;
             r.parts = path_parts(r.path);
             const int64_t started = now_ns();
-            const response out = route(r);
-            count_request(r, "meilisearch", out.status, started);
+            const bool es = api_of(r, false) == "elasticsearch";
+            const response out = es ? route_es(r) : route(r);
+            count_request(r, es ? "elasticsearch" : "meilisearch", out.status, started);
             mgr->requests().complete_deferred(ticket, request_status::ok, encode_answer(out.status, out.extra, out.body));
             return;
         }

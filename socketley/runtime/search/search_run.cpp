@@ -1,5 +1,7 @@
 #include "search_run.h"
 
+#include "../../shared/net/peer_address.h"
+
 #include <algorithm>
 #include <charconv>
 #include <dirent.h>
@@ -491,6 +493,7 @@ bool search_run::start(std::string& why)
     m_lane.name("search-write");
     if (!m_lane.attach(m_io))
         m_lane.stop();
+    load_es_meta();
     m_embed = std::make_unique<embed_service>(m_loop, m_io, this, "search " + std::string(m_owner.get_name()));
     m_embed_due = true;
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
@@ -586,6 +589,7 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
                 }
         // An embedder left alone after a failure is tried again once its pause is over.
         m_embed_due = true;
+        es_expire();
         // Each index's bytes on disk, walked here once a tick rather than at each look at the stats.
         m_fig.disk.clear();
         for (const auto& [uid, ix] : m_indexes)
@@ -1272,6 +1276,8 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 r.forwarded_for.assign(value);
             else if (header_name_equals(f, "x-typesense-api-key", 19))
                 typesense_key = true;
+            else if (header_name_equals(f, "accept", 6))
+                r.accept.assign(value);
         });
         if (got == 0)
             break;
@@ -1333,6 +1339,33 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         if (const std::string_view api = api_of(r, typesense_key); api != "meilisearch")
         {
             const std::string list = "," + std::string(m_owner.get_apis()) + ",";
+            // Elasticsearch's clients on the same port (plan 7.5); with shards, shard 0 answers them.
+            if (api == "elasticsearch" && list.find(",elasticsearch,") != std::string::npos)
+            {
+                if (m_nshards > 1 && m_shard != 0)
+                {
+                    forward_to_leader(c, r, from);
+                    continue;
+                }
+                r.local = socketley::is_entrance_hop(c->peer) && r.forwarded_for.empty();
+                const int64_t started = now_ns();
+                m_serving = c;
+                const response out = route_es(r);
+                m_serving.reset();
+                if (out.deferred)
+                {
+                    c->waiting = true;
+                    continue;
+                }
+                count_request(r, "elasticsearch", out.status, started);
+                if (out.status == 401)
+                {
+                    m_wrong_keys.missed(from);
+                    ++m_fig.keys_refused;
+                }
+                answer(c, out, r.origin);
+                continue;
+            }
             response other;
             other.status = list.find("," + std::string(api) + ",") == std::string::npos ? 404 : 501;
             if (other.status == 501)
@@ -1461,6 +1494,13 @@ void search_run::call(uint64_t ticket, std::string_view json)
 
 void search_run::task_done(const task& t)
 {
+    if (const auto hooks = m_task_hooks.find(t.uid); hooks != m_task_hooks.end())
+    {
+        auto list = std::move(hooks->second);
+        m_task_hooks.erase(hooks);
+        for (auto& fn : list)
+            fn(t);
+    }
     const auto it = m_task_waiters.find(t.uid);
     if (it == m_task_waiters.end())
         return;

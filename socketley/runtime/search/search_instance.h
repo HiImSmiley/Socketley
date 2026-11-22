@@ -101,7 +101,7 @@ private:
     std::string m_fsync{"always"};
     uint64_t m_max_packet{100ull * 1024 * 1024};
     uint32_t m_query_timeout_ms{5000};
-    std::string m_apis{"meilisearch"};
+    std::string m_apis{"meilisearch,elasticsearch"};
     uint64_t m_cache_bytes{256ull << 20}, m_cache_applied{0};
     uint64_t m_max_bytes{0};
     std::string m_notify_targets;

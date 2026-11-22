@@ -1,0 +1,64 @@
+#pragma once
+// The Elasticsearch subset (plan 7.2): its Query DSL, aggregations and sort read into the library's forms against
+// one view, and the names and ids an ES client uses mapped onto the runtime's indexes.
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/json/json_doc.h"
+#include "../../shared/search/aggs.h"
+#include "../../shared/search/index.h"
+#include "../../shared/search/query.h"
+
+namespace socketley::search
+{
+
+// ES's error: its type and reason, and the status it answers with.
+struct es_error
+{
+    int status{400};
+    std::string type{"parsing_exception"};
+    std::string reason;
+    std::string json() const;
+};
+
+// What a query is read against: the partition's view, the index's mapping (field -> ES type), the time `now` means.
+struct es_context
+{
+    const view* v{nullptr};
+    std::map<std::string, std::string> types;
+    int64_t now_ms{0};
+};
+
+// A document's `_id` as the index keeps it: as given where it is a key Meilisearch takes and does not begin with
+// `__`, else `__` and its bytes in hex, so every ES id has one key and back.
+std::string es_key(std::string_view id);
+std::string es_id(std::string_view key);
+// Whether `name` is an index name ES takes that is none of Meilisearch's paths (plan 7.5); `why` says what is wrong.
+bool es_index_name(std::string_view name, std::string& why);
+
+// The field a query names as the index holds it: `x.keyword` is `x` where no `x.keyword` was written.
+std::string es_field(const es_context& c, std::string_view name);
+
+bool es_query(const json::jvalue& q, const es_context& c, query_node& out, es_error& err);
+bool es_aggs(const json::jvalue& aggs, const es_context& c, std::vector<agg_request>& out, es_error& err, int depth = 0);
+
+// A sort key: a field (or `_score`, `_doc`), its order, where documents without it go, and how a multi-valued
+// field is read.
+struct es_sort
+{
+    std::string field;
+    bool desc{false};
+    bool missing_first{false};
+    std::string mode;
+};
+bool es_sorts(const json::jvalue& s, std::vector<es_sort>& out, es_error& err);
+
+// Lucene's query syntax (query_string; `simple` for simple_query_string) read into a query.
+bool es_query_string(std::string_view text, const std::vector<std::pair<std::string, double>>& fields,
+                     bool default_and, bool simple, const es_context& c, query_node& out, es_error& err);
+
+}   // namespace socketley::search
