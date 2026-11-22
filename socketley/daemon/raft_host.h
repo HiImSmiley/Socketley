@@ -14,6 +14,7 @@
 #include "../shared/cluster/raft.h"
 #include "../shared/cluster/raft_storage.h"
 #include "../shared/crypto/tls_context.h"
+#include "../shared/cluster/peer_link.h"
 
 #include <linux/time_types.h>
 #include <netinet/in.h>
@@ -51,7 +52,7 @@ std::string raft_timing_refusal(const raft_host_config& c);
 // "4", "4s" or "3500ms" as milliseconds, false on anything else or on zero or more than a day.
 bool parse_raft_down_after(std::string_view text, uint64_t& ms);
 
-class raft_host : public io_handler
+class raft_host : public io_handler, public socketley::cluster::link_owner
 {
 public:
     explicit raft_host(raft_host_config cfg);
@@ -94,10 +95,17 @@ public:
 
     void on_cqe(struct io_uring_cqe* cqe) override;
 
-    struct link;
+    using link = socketley::cluster::peer_link;
+
+    // The links' owner (shared/cluster/peer_link.h).
+    event_loop& link_loop() override;
+    bool link_tls() const override { return m_tls; }
+    tls_context* link_server_tls() override { return &m_server_tls; }
+    tls_context* link_client_tls() override { return &m_client_tls; }
+    bool on_link_frame(link& l, std::string_view payload) override;
+    void on_link_dead(link* l) override;
 
 private:
-    friend struct link;
 
     struct member
     {

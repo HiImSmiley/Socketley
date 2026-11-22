@@ -193,213 +193,17 @@ std::string raft_config_refusal(const raft_host_config& c)
     return {};
 }
 
-// ─── one TCP stream to or from a peer ───
+// ─── one TCP stream to or from a peer: shared/cluster/peer_link.h ───
 
-struct raft_host::link : io_handler
+event_loop& raft_host::link_loop() { return *m_loop; }
+
+bool raft_host::on_link_frame(link& l, std::string_view payload) { return on_frame(l, payload); }
+
+void raft_host::on_link_dead(link* l)
 {
-    enum class phase : uint8_t { connecting, handshake, ready, dead };
-
-    raft_host*     host = nullptr;
-    bool           outbound = false;
-    int            fd = -1;
-    SSL*           ssl = nullptr;
-    phase          state = phase::connecting;
-    raft::node_id  peer = raft::no_node;
-    bool           hello_seen = false;
-    // The joiner's connection to the node it dialled, the one outbound link whose peer writes back (kind::leader).
-    bool           answered = false;
-    std::string    addr, name;
-    sockaddr_storage sa{};
-    socklen_t      salen = 0;
-    uint32_t       token = 0;
-    clock::time_point born = clock::now();
-
-    io_request conn_req{}, read_req{}, write_req{};
-    bool       read_pending = false, write_pending = false;
-    char       rbuf[16384];
-    std::string in;
-    std::string queue;
-    std::string wire_out;
-    size_t      wire_off = 0;
-
-    ~link() override { tls_context::free_ssl(ssl); }
-
-    void begin()
-    {
-        if (host->m_tls)
-        {
-            ssl = outbound ? host->m_client_tls.create_ssl_client(name) : host->m_server_tls.create_ssl_server();
-            if (!ssl)
-                return fail("could not set up TLS");
-            state = phase::handshake;
-            if (tls_context::do_handshake(ssl) < 0)
-                return fail("TLS handshake failed");
-        }
-        else
-        {
-            state = phase::ready;
-        }
-        start_read();
-        flush();
-    }
-
-    void start_read()
-    {
-        if (read_pending || state == phase::dead)
-            return;
-        read_req = io_request{this, rbuf, fd, sizeof rbuf, op_read};
-        if (!host->m_loop->submit_read(fd, rbuf, sizeof rbuf, &read_req))
-            return fail("could not queue a read");
-        read_pending = true;
-    }
-
-    void flush()
-    {
-        if (write_pending || state == phase::dead || state == phase::connecting)
-            return;
-        if (wire_off == wire_out.size())
-        {
-            wire_out.clear();
-            wire_off = 0;
-        }
-        if (ssl)
-        {
-            // Consumed by offset and erased once, where an erase per 64 KiB moved the rest of an 8 MiB frame each time.
-            size_t taken = 0;
-            while (state == phase::ready && taken < queue.size())
-            {
-                const int n = tls_context::ssl_write(ssl, queue.data() + taken,
-                                                     static_cast<int>(std::min<size_t>(queue.size() - taken, 65536)));
-                if (n < 0)
-                    return fail("TLS write failed");
-                if (n == 0)
-                    break;
-                taken += static_cast<size_t>(n);
-            }
-            queue.erase(0, taken);
-            tls_context::take_out(ssl, wire_out);
-        }
-        else if (state == phase::ready)
-        {
-            wire_out += queue;
-            queue.clear();
-        }
-        if (wire_off == wire_out.size())
-            return;
-        const uint32_t len = static_cast<uint32_t>(std::min<size_t>(wire_out.size() - wire_off, 1u << 20));
-        write_req = io_request{this, wire_out.data() + wire_off, fd, len, op_write};
-        if (!host->m_loop->submit_write(fd, wire_out.data() + wire_off, len, &write_req))
-            return fail("could not queue a write");
-        write_pending = true;
-    }
-
-    void on_bytes(const char* data, size_t n)
-    {
-        if (ssl)
-        {
-            if (tls_context::bio_write_in(ssl, data, static_cast<int>(n)) < 0)
-                return fail("TLS input overflow");
-            if (state == phase::handshake)
-            {
-                const int r = tls_context::do_handshake(ssl);
-                if (r < 0)
-                    return fail("TLS handshake failed");
-                if (r == 1)
-                    state = phase::ready;
-            }
-            if (state == phase::ready)
-            {
-                char buf[16384];
-                for (;;)
-                {
-                    const int k = tls_context::ssl_read(ssl, buf, sizeof buf);
-                    if (k < 0)
-                        return fail("TLS stream closed");
-                    if (k == 0)
-                        break;
-                    if (!outbound || answered)
-                        in.append(buf, static_cast<size_t>(k));
-                }
-            }
-            flush();
-        }
-        else if (!outbound || answered)
-        {
-            in.append(data, n);
-        }
-
-        if ((outbound && !answered) || state != phase::ready)
-            return;
-        size_t off = 0;
-        while (state != phase::dead)
-        {
-            std::string_view payload;
-            size_t next = 0;
-            if (off < in.size() && in[off] != ipc_frame::marker)
-                return fail("not a frame");
-            // A peer that has not said who it is is nobody, so its first frame is held to a hello's length, not 16 MiB.
-            if (!hello_seen && in.size() - off >= ipc_frame::header_size)
-            {
-                uint32_t len = 0;
-                for (size_t b = 0; b < 4; ++b)
-                    len |= static_cast<uint32_t>(static_cast<unsigned char>(in[off + 1 + b])) << (8 * b);
-                if (len > max_hello_frame)
-                    return fail("a first frame longer than a hello");
-            }
-            const ipc_frame::take t = ipc_frame::peek_frame(in, off, payload, next);
-            if (t == ipc_frame::take::need_more)
-                break;
-            if (t == ipc_frame::take::fatal)
-                return fail("a frame past the 16 MiB cap");
-            if (!host->on_frame(*this, payload))
-                return fail("refused a frame");
-            off = next;
-        }
-        if (state != phase::dead)
-            in.erase(0, off);
-    }
-
-    void on_cqe(struct io_uring_cqe* cqe) override
-    {
-        auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
-        if (req == &read_req)
-            read_pending = false;
-        else if (req == &write_req)
-            write_pending = false;
-        if (state == phase::dead)
-            return;
-
-        if (req == &conn_req)
-        {
-            if (cqe->res < 0)
-                return fail(std::string("connect: ") + std::strerror(-cqe->res));
-            begin();
-        }
-        else if (req == &read_req)
-        {
-            if (cqe->res <= 0)
-                return fail(cqe->res == 0 ? "closed by the peer" : std::string("read: ") + std::strerror(-cqe->res));
-            on_bytes(rbuf, static_cast<size_t>(cqe->res));
-            start_read();
-        }
-        else if (req == &write_req)
-        {
-            if (cqe->res <= 0)
-                return fail(std::string("write: ") + std::strerror(-cqe->res));
-            wire_off += static_cast<size_t>(cqe->res);
-            flush();
-        }
-    }
-
-    void fail(const std::string& why)
-    {
-        if (state == phase::dead)
-            return;
-        state = phase::dead;
-        debug((outbound ? "link to " : "link from ") + (peer ? hex_id(peer) : addr) + " closed: " + why);
-        host->retire(this);
-    }
-};
+    debug((l->outbound ? "link to " : "link from ") + (l->peer ? hex_id(l->peer) : l->addr) + " closed: " + l->last_error);
+    retire(l);
+}
 
 // ─── lifecycle ───
 
@@ -629,7 +433,7 @@ void raft_host::on_accept(int res)
         if (::setsockopt(res, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
         socket_tuning::keepalive_dead_peer(res);
         auto l = std::make_unique<link>();
-        l->host  = this;
+        l->owner = this;
         l->fd    = res;
         l->token = m_loop->register_owner(l.get());
         l->addr  = "inbound";
@@ -952,7 +756,7 @@ raft_host::link* raft_host::outbound(raft::node_id id)
         return nullptr;
 
     auto l = std::make_unique<link>();
-    l->host     = this;
+    l->owner    = this;
     l->outbound = true;
     l->peer     = id;
     l->addr     = mb->addr;
@@ -1267,7 +1071,7 @@ void raft_host::try_join()
         if (m_join_link)
             return;
         auto l = std::make_unique<link>();
-        l->host     = this;
+        l->owner    = this;
         l->outbound = true;
         l->addr     = m_cfg.join;
         std::string host;
