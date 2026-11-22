@@ -619,10 +619,33 @@ bool setting_value(const std::string& key, const jvalue& v, std::string_view at,
             err = api_fail(code, type_error(at, "an object", v));
             return false;
         }
-        if (!v.members.empty())
+        // Each embedder: the vectors documents carry (`userProvided`) with their dimensions; the sources that compute
+        // vectors (openAi, ollama, rest, huggingFace) come with the embedders that call them.
+        for (const auto& [name, e] : v.members)
         {
-            err = api_fail(code, "Embedders are not served yet: semantic and hybrid search come later.");
-            return false;
+            if (e.k == jvalue::kind::null)
+                continue;
+            const jvalue* source = e.k == jvalue::kind::object ? value_at(e, "source") : nullptr;
+            const jvalue* dims = e.k == jvalue::kind::object ? value_at(e, "dimensions") : nullptr;
+            uint64_t d = 0;
+            if (!source || source->k != jvalue::kind::string)
+            {
+                err = api_fail("invalid_settings_embedders", "Missing field `source` inside `." + name + "`");
+                return false;
+            }
+            if (source->s != "userProvided")
+            {
+                err = api_fail("invalid_settings_embedders",
+                               "The embedder `" + name + "`'s source `" + source->s +
+                                   "` is not served yet: only `userProvided`, whose documents carry their vectors.");
+                return false;
+            }
+            if (!dims || !is_uint(*dims, d) || d == 0 || d > 65536)
+            {
+                err = api_fail("invalid_settings_embedders",
+                               "Missing field `dimensions` inside `." + name + "`: a userProvided embedder states them.");
+                return false;
+            }
         }
         out = v;
         return true;
@@ -927,6 +950,14 @@ index_settings typed_settings(const jvalue& s)
         t.roles.stem = st->s;
     if (const jvalue* dc = value_at(s, "x-socketley-decompound"); dc && dc->k == jvalue::kind::boolean)
         t.roles.decompound = dc->b;
+    if (const jvalue* em = value_at(s, "embedders"); em && em->k == jvalue::kind::object)
+        for (const auto& [name, e] : em->members)
+            if (const jvalue* d = e.k == jvalue::kind::object ? value_at(e, "dimensions") : nullptr)
+            {
+                uint64_t n = 0;
+                if (is_uint(*d, n) && n > 0)
+                    t.roles.embedders.push_back({name, static_cast<uint32_t>(n)});
+            }
     if (const jvalue* la = value_at(s, "localizedAttributes"); la && la->k == jvalue::kind::array)
         for (const auto& rule : la->items)
         {
@@ -1286,6 +1317,40 @@ bool read_search(const jvalue& body, search_request& out, api_error& err, std::s
             err = api_fail("missing_search_hybrid",
                            prefix + "Invalid request: missing `hybrid` parameter when `vector` or `media` are present.");
             return false;
+        }
+        else if (name == "vector" && v.k == jvalue::kind::array)
+        {
+            for (const jvalue& x : v.items)
+            {
+                if (x.k != jvalue::kind::number)
+                {
+                    err = api_fail("invalid_search_vector", prefix + "Invalid value type at `.vector`: expected a number.");
+                    return false;
+                }
+                out.vector.push_back(std::strtof(x.s.c_str(), nullptr));
+            }
+        }
+        else if (name == "hybrid" && v.k == jvalue::kind::object)
+        {
+            const jvalue* e = value_at(v, "embedder");
+            if (!e || e->k != jvalue::kind::string)
+            {
+                err = api_fail("invalid_search_hybrid_query", prefix + "Missing field `embedder` inside `.hybrid`");
+                return false;
+            }
+            out.embedder = e->s;
+            if (const jvalue* r = value_at(v, "semanticRatio"))
+            {
+                const double ratio = std::strtod(r->s.c_str(), nullptr);
+                if (r->k != jvalue::kind::number || ratio < 0 || ratio > 1)
+                {
+                    err = api_fail("invalid_search_semantic_ratio",
+                                   prefix + "Invalid value at `.hybrid.semanticRatio`: the value of `semanticRatio` is "
+                                            "invalid, expected a float between `0.0` and `1.0`.");
+                    return false;
+                }
+                out.semantic_ratio = ratio;
+            }
         }
     }
     return true;

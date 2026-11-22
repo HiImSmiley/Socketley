@@ -147,6 +147,29 @@ struct across
     }
 };
 
+
+// A document or hit as shown: its `_vectors` only where retrieveVectors asks (Meilisearch hides them), and then as
+// an object even where it carries none.
+std::string with_vectors(std::string json, bool retrieve)
+{
+    const bool has = json.find("\"_vectors\"") != std::string::npos;
+    if (!has)
+    {
+        if (retrieve)
+            json.insert(json.size() - 1, std::string(json.size() > 2 ? "," : "") + "\"_vectors\":{}");
+        return json;
+    }
+    if (retrieve)
+        return json;
+    jvalue d;
+    if (!json::json_reader(json, json::json_policy{128, true, false, false}).document(d))
+        return json;
+    std::erase_if(d.members, [](const auto& m) { return m.first == "_vectors"; });
+    std::string out;
+    write_json(out, d);
+    return out;
+}
+
 }   // namespace
 
 std::string search_run::index_json(const api_index& ix) const
@@ -1480,7 +1503,9 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
             std::vector<std::string> fields{"*"};
             if (const jvalue* f = value_at(q, "fields"))
                 fields = split_list(f->s);
-            out.body = retrieved(*v, v->doc(*o), fields);
+            const jvalue* rv = value_at(q, "retrieveVectors");
+            out.body = with_vectors(retrieved(*v, v->doc(*o), fields),
+                                    rv && ((rv->k == jvalue::kind::boolean && rv->b) || rv->s == "true"));
             return out;
         }
         jvalue params;
@@ -1667,9 +1692,7 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
         bool first = true;
         for (size_t i = offset; i < order.size() && i < offset + limit; ++i)
         {
-            std::string d = retrieved(*v, all.doc(order[i]), fields);
-            if (retrieve_vectors)
-                d.insert(d.size() - 1, std::string(d.size() > 2 ? "," : "") + "\"_vectors\":{}");
+            std::string d = with_vectors(retrieved(*v, all.doc(order[i]), fields), retrieve_vectors);
             body += (first ? "" : ",") + d;
             first = false;
         }
@@ -1816,6 +1839,35 @@ bool search_run::prepare_search(const jvalue& q, const who& w, const std::string
     }
     const auto v = ix->current();
     const index_settings& s = *v->settings;
+    // A semantic or hybrid search names an embedder of the index; a userProvided one cannot turn the words into a
+    // vector, so the query brings its own of the embedder's dimensions.
+    if (!req.embedder.empty())
+    {
+        uint32_t dims = 0;
+        for (const auto& [name, d] : s.roles.embedders)
+            if (name == req.embedder)
+                dims = d;
+        if (!dims)
+        {
+            err = api_fail("invalid_search_embedder", "Cannot find embedder with name `" + req.embedder + "`.");
+            return false;
+        }
+        if (req.vector.empty() && req.semantic_ratio > 0)
+        {
+            err = api_fail("vector_embedding_error",
+                           "Error while generating embeddings: user error: attempt to embed the following text in a "
+                           "configuration with user-provided embeddings: `" + req.q.value_or(std::string()) +
+                               "`.\n  - Hint: Use `vector` to pass your own vector.");
+            return false;
+        }
+        if (!req.vector.empty() && req.vector.size() != dims)
+        {
+            err = api_fail("invalid_vector_dimensions",
+                           "Invalid vector dimensions: expected: `" + std::to_string(dims) + "`, found: `" +
+                               std::to_string(req.vector.size()) + "`.");
+            return false;
+        }
+    }
     // Rights: a document with `_acl` is found only by an asker holding one of its tokens (8.4.1); the master key sees
     // every one, and one without `_acl` is found as before.
     std::vector<std::string>& tokens = job.tokens;
@@ -2028,9 +2080,7 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
     out = "{\"hits\":[";
     for (size_t i = 0; i < res.hits.size(); ++i)
     {
-        std::string h = res.hits[i].json;
-        if (retrieve_vectors)
-            h.insert(h.size() - 1, std::string(h.size() > 2 ? "," : "") + "\"_vectors\":{}");
+        std::string h = with_vectors(res.hits[i].json, retrieve_vectors);
         out += (i ? "," : "") + h;
     }
     out += "],\"query\":" + jstr(req.q.value_or("")) + ",\"processingTimeMs\":" +
@@ -2076,6 +2126,8 @@ bool search_run::finish_search(search_job& job, std::string& out, api_error& err
         }
         out += "}";
     }
+    if (res.semantic_hits)
+        out += ",\"semanticHitCount\":" + std::to_string(*res.semantic_hits);
     out += ",\"requestUid\":" + jstr(uuid_v7());
     // on_results is handed the answer whole and may give back another; it is kept open at its end, as callers add to it.
     if (m_script.wants_results())

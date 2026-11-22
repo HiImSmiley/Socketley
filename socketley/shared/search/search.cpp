@@ -3314,6 +3314,8 @@ bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const sea
         out.total += results[k].total;
         out.cut = out.cut || results[k].cut;
         out.lower_bound = out.lower_bound || results[k].lower_bound;
+        if (results[k].semantic_hits)
+            out.semantic_hits = out.semantic_hits.value_or(0) + *results[k].semantic_hits;
         for (size_t i = 0; i < results[k].hits.size(); ++i)
         {
             hit& h = results[k].hits[i];
@@ -3325,7 +3327,11 @@ bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const sea
             return true;
         });
     }
-    std::stable_sort(all.begin(), all.end(), [](const merged& a, const merged& b) {
+    const bool by_score = !r.vector.empty();
+    std::stable_sort(all.begin(), all.end(), [by_score](const merged& a, const merged& b) {
+        // A semantic or hybrid search's hits are ordered by their mixed score, which every partition counts alike.
+        if (by_score && a.h.score != b.h.score)
+            return a.h.score > b.h.score;
         const int c = compare_merge_values(a.values, a.h.score, b.values, b.h.score);
         if (c != 0)
             return c > 0;
