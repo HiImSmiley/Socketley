@@ -735,6 +735,12 @@ std::string search_run::stats() const
         }
         line("embed_pending", "", pending);
     }
+    for (const auto& [uid, src] : m_sources)
+    {
+        line("source_changes_", uid, src.changes);
+        line("source_applied_", uid, src.applied);
+        out += "source_state_" + uid + ":" + src.state + (src.asking ? " (asking)" : "") + "\n";
+    }
     line("merges", "", m_fig.merges);
     line("merge_bytes", "", m_fig.merge_bytes);
     line("keys_refused", "", m_fig.keys_refused);
