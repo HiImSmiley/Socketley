@@ -201,6 +201,38 @@ public:
 
     uint64_t size() const override { return m_size; }
     void set_writer(std::string user) { m_writer = std::move(user); }
+    void set_versions(int64_t ms) { m_versions_ms = ms; }
+
+    // `versions`: the version this commit made replaces the one before it when the same writer made that one, through
+    // the file layer on this shard, within the window -- a file saved every minute keeps one version per stretch.
+    void summarize()
+    {
+        version_query q;
+        q.prefix = m_key;
+        q.max_keys = 2;
+        const std::string id = m_bucket + '\0' + m_key;
+        storage_run* run = &m_run;
+        const std::string bucket = m_bucket, key = m_key, writer = m_writer;
+        const int64_t window = m_versions_ms;
+        m_run.node().list_versions(m_bucket, q, [run, id, bucket, key, writer, window](st s, version_page p)
+        {
+            if (s != st::ok || p.items.empty() || p.items[0].key != key || is_delete_marker(p.items[0].meta))
+                return;
+            const int64_t now = static_cast<int64_t>(run->m_store.now_ms());
+            auto& known = run->m_drive_versions;
+            const auto it = known.find(id);
+            if (it != known.end() && p.items.size() > 1 && p.items[1].key == key && it->second.writer == writer &&
+                it->second.version == version_id_of(p.items[1].meta) && now - it->second.at_ms < window)
+                run->m_store.remove_version(bucket, key, it->second.version, [](remove_result) {});
+            // The window runs from the first commit of the stretch, so a file saved forever still gets a version per
+            // window.
+            const int64_t since = it != known.end() && it->second.writer == writer && now - it->second.at_ms < window
+                                      ? it->second.at_ms : now;
+            if (known.size() > 100000)
+                known.clear();
+            known[id] = {writer, std::string(version_id_of(p.items[0].meta)), since};
+        });
+    }
     // The fs part (times, attributes) set on the key while this staging is open: its commit writes these, not the ones
     // it began with.
     void take_fs(const decoded_header::fs_fields& fs)
@@ -780,7 +812,11 @@ public:
         cb = [alive = m_alive, this, cb = std::move(cb)](fs::fs_err e)
         {
             if (e == fs::fs_err::ok && *alive)
+            {
                 charge(0);
+                if (m_versioned && m_versions_ms > 0 && !m_writer.empty())
+                    summarize();
+            }
             cb(e);
         };
         // A commit asked for while one runs goes when it is over, with the bytes as they are then; one of a staging
@@ -2103,6 +2139,7 @@ private:
     bool         m_decoded{false};
     // Who wrote through it, for a conflict copy's name and its log line, and when it began.
     std::string  m_writer;
+    int64_t      m_versions_ms{0};
     int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
     std::string  m_under_fs;
@@ -2744,6 +2781,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
                 s.name     = b.name;
                 s.bucket   = b.name;
                 s.guest_ok = anonymous;
+                s.versions_ms = share_rule{}.versions_ms;
                 if (m_run.m_store.bucket_versioning(b.name) != versioning::off)
                     s.recycle = "#recycle";
                 out.push_back(std::move(s));
@@ -2780,6 +2818,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.read_only  = r.read_only;
         s.guest_ok   = guest_share;
         s.guest_writes = guest_share && std::find(r.write.begin(), r.write.end(), "*") != r.write.end();
+        s.versions_ms = r.versions_ms;
         s.comment    = r.comment;
         s.browseable = r.browseable;
         s.grants     = grants;
@@ -4070,6 +4109,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name), hdr, std::move(base),
                                                      versioned);
         stg->set_writer(writer);
+        stg->set_versions(s.versions_ms);
         // One made meanwhile by another open is the one, and this one goes unused.
         const auto made = [this, s, key, stg, cb, shared]()
         {

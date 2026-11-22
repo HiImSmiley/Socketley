@@ -55,6 +55,8 @@ struct share
     std::string recycle{};
     // A guest may write too (`guest = on` with `write = *`); a guest only reads otherwise.
     bool        guest_writes{false};
+    // `versions`: a user's commits of a file within this long make one version (0 every commit its own).
+    int64_t     versions_ms{0};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.

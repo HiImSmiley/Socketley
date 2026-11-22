@@ -15696,6 +15696,23 @@ as it was, renamed out of the view to restore it (where it was, then where it wa
 dropped), and deleted there for good, every version of it, which takes
 .BR s3:DeleteObjectVersion .
 Nothing is written into the view. In a bucket without versions there is none.
+.TP
+.B versions
+A duration
+.RB ( 10m
+without it;
+.BR 30s ,
+.BR 1h ,
+.BR 1d ,
+or
+.B 0
+for none): in a bucket that keeps versions, a file the same user saves again
+through the drives within it keeps one version for the stretch, the newest,
+rather than one per save; the stretch is counted from its first save, so a file
+saved all day still gets a version per window. Kept per shard and in memory: a
+restart, or saves landing on two shards, make a version each.
+.B off
+(the null version) is refused, as this release does not take it.
 .PP
 Previous Versions: a folder's handle lists the times the share changed at (up to
 128, spread over the span) and a file's the times of its own versions, each an
@@ -15706,7 +15723,7 @@ versions has none.
 .PP
 A share name is up to 80 characters, none of
 .BR "\e / : * ? \(dq < > | [ ]" ,
-and the same in any case. Settings the drives do not act on yet (recycle bins, versions, Time Machine and others) are refused by name, so a
+and the same in any case. Settings the drives do not act on yet (recycle bins' expiry, Time Machine and others) are refused by name, so a
 file never seems to do what it does not.
 .PP
 Over WebDAV, a path under

@@ -1854,6 +1854,15 @@ private:
     void flush_delivered(uint64_t open, std::function<void()> done);
     // The staging the opens of each key on this shard write, while any open has it.
     std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
+    // `versions`: per bucket and key, who made its latest version through the file layer on this shard, which one,
+    // and when the stretch of that writer's commits began.
+    struct drive_version
+    {
+        std::string writer;
+        std::string version;
+        int64_t     at_ms{0};
+    };
+    std::unordered_map<std::string, drive_version> m_drive_versions;
     std::shared_ptr<fs::staging> live_staging(const std::string& bucket, const std::string& key) const;
     std::vector<std::weak_ptr<std::function<void()>>> m_state_watchers;
     bool        m_state_wake_due{false};

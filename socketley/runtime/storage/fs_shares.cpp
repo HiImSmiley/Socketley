@@ -81,7 +81,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "versions", "recycle", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
+    "bind_user", "mesh_login", "encrypt", "recycle", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
     "audit", "av", "squash", "tls_user", "commit_after", "lock_home", "ftp_ports", "keytab"};
 
 }   // namespace
@@ -162,6 +162,23 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "comment")
             cur->comment = std::string(value);
+        else if (key == "versions")
+        {
+            // A duration: a number and s, m, h or d; 0 for every commit its own version. `off` (the null version, for
+            // Time Machine) is not taken yet.
+            if (value == "off")
+                return fail("versions = off is not taken yet by this socketley's network drives; give a duration such as 10m, or 0");
+            int64_t n = 0;
+            size_t i = 0;
+            while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 1000000)
+                n = n * 10 + (value[i++] - '0');
+            const std::string_view unit = value.substr(i);
+            const int64_t mult = unit == "s" ? 1000 : unit == "m" ? 60000 : unit == "h" ? 3600000 : unit == "d" ? 86400000
+                               : unit.empty() && n == 0 ? 1 : 0;
+            if (i == 0 || !mult || n >= 1000000)
+                return fail("versions is a duration such as 10m, 1h or 0, not " + std::string(value));
+            cur->versions_ms = n * mult;
+        }
         else if (key == "recycle_name")
         {
             if (value == "off")
