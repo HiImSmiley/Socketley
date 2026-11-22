@@ -92,7 +92,7 @@ has "with EDE 17" "$r" "EDE: 17"
 expect "and no address" "$(q 10.250.0.41 router.example.lab A)" ""
 expect "a private name is answered" "$(q 10.250.0.41 www.example.lab A)" "198.18.0.1"
 expect "a client of no such group is answered" "$(q 127.0.0.1 router.example.lab A)" "192.168.1.1"
-n=$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="rebinding_withheld"{print $2}')
+n=$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="rebinding_withheld"{s+=$2} END{print s+0}')
 if [ "${n:-0}" -ge 1 ]; then ok "counted as rebinding_withheld"; else bad "counted as rebinding_withheld" "${n:-}"; fi
 
 # ── MAC ─────────────────────────────────────────────────────────────────────

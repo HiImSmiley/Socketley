@@ -45,7 +45,8 @@ trap cleanup EXIT
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=whatever.invalid" \
     -keyout "$T/auth.key" -out "$T/auth.pem" >/dev/null 2>&1
 
-st() { "$BIN" stats "$1" 2>/dev/null | awk -F: -v k="$2" '$1==k{print $2}'; }
+# A figure summed over the shards' sections of `stats`; empty when no shard has it.
+st() { "$BIN" stats "$1" 2>/dev/null | awk -F: -v k="$2" '$1==k{s+=$2; n++} END{if (n) print s}'; }
 q() { dig +tries=1 +time=5 @127.0.0.1 -p "$1" "$2" A +short 2>/dev/null | tail -1; }
 
 lab_env
@@ -65,7 +66,7 @@ labex --dot 853 --tls --cert "$T/auth.pem" --key "$T/auth.key"
 lab_wait 127.0.0.42 853 tcp || { echo "  FATAL: labex's DoT never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
 
 # ── probe, then DoT ─────────────────────────────────────────────────────────
-"$BIN" create dns home -p 53 --bind 127.0.0.1 --recursion local --dot-probe -s >/dev/null 2>&1
+"$BIN" create dns home -p 53 --bind 127.0.0.1 --recursion local --dot-probe --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound"; exit 2; }
 expect "the first answer, over 53 while 853 is probed" "$(q 53 www.example.lab)" "198.18.0.1"
 sleep 2
@@ -92,7 +93,7 @@ expect "nothing more asked over DoT" "$(st home authority_dot_queries)" "$before
 # ── DoQ first where it answers ──────────────────────────────────────────────
 labex --dot 853 --doq 853 --tls --cert "$T/auth.pem" --key "$T/auth.key"
 lab_wait 127.0.0.42 853 udp || { echo "  FATAL: labex's DoQ never bound"; exit 2; }
-"$BIN" create dns home2 -p 5302 --bind 127.0.0.1 --recursion local --dot-probe -s >/dev/null 2>&1
+"$BIN" create dns home2 -p 5302 --bind 127.0.0.1 --recursion local --dot-probe --shards 1 -s >/dev/null 2>&1
 lab_wait 127.0.0.1 5302 || { echo "  FATAL: home2 never bound"; exit 2; }
 expect "home2's first answer" "$(q 5302 www.example.lab)" "198.18.0.1"
 sleep 2

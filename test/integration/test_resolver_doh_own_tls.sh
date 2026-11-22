@@ -84,7 +84,7 @@ lab_env
 daemon_start "$BIN"
 lab_up "$T" || { echo "  FATAL: the lab did not come up"; exit 2; }
 printf 'device iphone k7m2q9x4w8r3t6y5u1i0o2p4a6\n' > "$T/p.policy"
-"$BIN" create dns home -p 53 --bind 10.250.0.53 --recursion local --doh 8443 --dot 853 --doq 8853 --tls \
+"$BIN" create dns home -p 53 --bind 10.250.0.53 --recursion 127.0.0.0/8,10.250.0.0/24 --doh 8443 --dot 853 --doq 8853 --tls \
     --cert "$T/rs.pem" --key "$T/rs.key" --domain dns.home.lab --policy "$T/p.policy" --proxy none -s >/dev/null 2>&1
 lab_wait 10.250.0.53 8443 tcp || { echo "  FATAL: DoH never bound: $(tail -3 "$SOCKETLEY_DLOG")"; exit 2; }
 sleep 1

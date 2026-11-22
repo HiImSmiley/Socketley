@@ -65,8 +65,14 @@ wait_for up 15
 expect "the file says up" "$(first)" "up"
 has "with the reason" "$(cat "$health")" "reason the root's SOA answered in"
 has "and when it was checked" "$(cat "$health")" "checked "
+# Shard 0 alone says it.
+for _ in $(seq 1 20); do [ "$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="healthy"{print $2}')" = 1 ] && break; sleep 0.25; done
 expect "healthy:1 in stats" "$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="healthy"{print $2}')" "1"
-m=$(curl -s -m 8 "http://127.0.0.1:$PM/metrics")
+for _ in $(seq 1 20); do
+    m=$(curl -s -m 8 "http://127.0.0.1:$PM/metrics")
+    grep -q 'socketley_dns_healthy{name="rs"} 1' <<<"$m" && break
+    sleep 0.5
+done
 has "socketley_dns_healthy 1 on /metrics" "$m" 'socketley_dns_healthy{name="rs"} 1'
 expect "readable by a BGP daemon's script" "$(stat -c %a "$health")" "644"
 
@@ -86,6 +92,7 @@ expect "the script enabled the anycast protocol" "$(tail -1 "$T/birdc.log" 2>/de
 if wait_for down 90; then ok "the file says down once the root stopped answering"; else
     bad "the file says down once the root stopped answering" "$(cat "$health")"; fi
 has "with why" "$(cat "$health")" "reason the root's SOA:"
+for _ in $(seq 1 20); do [ "$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="healthy"{print $2}')" = 0 ] && break; sleep 0.25; done
 expect "healthy:0 in stats" "$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="healthy"{print $2}')" "0"
 for _ in $(seq 1 40); do [ "$(tail -1 "$T/birdc.log" 2>/dev/null)" = "disable anycast" ] && break; sleep 0.25; done
 expect "the script disabled it" "$(tail -1 "$T/birdc.log" 2>/dev/null)" "disable anycast"
@@ -97,6 +104,7 @@ if wait_for up 60; then ok "up again once the root answers"; else bad "up again 
 
 # ── stop ────────────────────────────────────────────────────────────────────
 "$BIN" stop rs >/dev/null 2>&1
+wait_for down 5
 expect "a stopped resolver says down" "$(first)" "down"
 has "because it stopped" "$(cat "$health")" "reason stopping"
 

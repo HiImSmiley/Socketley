@@ -104,11 +104,27 @@ expect "--logs-keep taken while running" "$("$BIN" edit rs --logs-keep 2d >/dev/
 # ── rate limit ──────────────────────────────────────────────────────────────
 "$BIN" edit rs --rate-limit 5 >/dev/null 2>&1
 sleep 1.5
-answered=0
-for i in $(seq 1 20); do [ -n "$(dig +tries=1 +time=1 @127.0.0.1 www.example.lab A +short 2>/dev/null)" ] && answered=$((answered+1)); done
-if [ "$answered" -lt 20 ]; then ok "--rate-limit 5 drops what is past it ($answered of 20)"; else
-    bad "--rate-limit 5 drops what is past it" "all 20 answered"; fi
-lim=$(st rate_limited)
+# Sixty questions within a second from one socket, which one shard takes: past five of them, nothing comes back.
+answered=$(python3 - <<'PY'
+import socket, struct, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("127.0.0.1", 53))
+q = lambda i: struct.pack(">HHHHHH", i, 0x0100, 1, 0, 0, 0) + b"\x03www\x07example\x03lab\x00\x00\x01\x00\x01"
+for i in range(60):
+    s.send(q(i))
+s.settimeout(1.5)
+got = 0
+try:
+    while True:
+        s.recv(4096); got += 1
+except Exception:
+    pass
+print(got)
+PY
+)
+if [ "${answered:-60}" -lt 60 ] && [ "${answered:-0}" -ge 1 ]; then ok "--rate-limit 5 drops what is past it ($answered of 60)"; else
+    bad "--rate-limit 5 drops what is past it" "$answered of 60 answered"; fi
+lim=$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="rate_limited"{s+=$2} END{print s+0}')
 if [ "${lim:-0}" -ge 1 ]; then ok "counted as rate_limited"; else bad "counted as rate_limited" "${lim:-}"; fi
 "$BIN" edit rs --rate-limit 0 >/dev/null 2>&1
 sleep 1.5
