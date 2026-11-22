@@ -74,16 +74,6 @@ const config_key* find_config_key(std::string_view name)
     return nullptr;
 }
 
-namespace
-{
-bool to_i64(std::string_view s, int64_t& v)
-{
-    if (s.empty())
-        return false;
-    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    return ec == std::errc() && p == s.data() + s.size();
-}
-
 socketley::seglog::codec built_codec(const topic_meta& t)
 {
     using socketley::seglog::codec;
@@ -93,6 +83,16 @@ socketley::seglog::codec built_codec(const topic_meta& t)
     const std::string& v = it->second;
     return v == "gzip" ? codec::gzip : v == "snappy" ? codec::snappy : v == "lz4" ? codec::lz4 : v == "zstd" ? codec::zstd
                                                                                                     : codec::none;
+}
+
+namespace
+{
+bool to_i64(std::string_view s, int64_t& v)
+{
+    if (s.empty())
+        return false;
+    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    return ec == std::errc() && p == s.data() + s.size();
 }
 
 int64_t number_of(const topic_meta& t, const char* key, int64_t fallback)
