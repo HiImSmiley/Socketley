@@ -40,7 +40,19 @@ struct analyzer_options
     std::string language;
     // Diacritics kept: NFKC_Casefold alone (standard reading only).
     bool keep_marks{false};
+    // Filters of the standard reading, as an Elasticsearch analysis names them: German's umlauts and sharp s (and
+    // ae, oe, ue) folded; each word's leading grams (edge_ngram) or all its grams (ngram) of these lengths beside it.
+    bool german_normalization{false};
+    uint32_t edge_min{0}, edge_max{0};
+    uint32_t gram_min{0}, gram_max{0};
 };
+
+// Lucene's GermanNormalizationFilter on a folded word: ä ö ü to a o u, ß to ss, and ae, oe, ue to a, o, u (the ue of
+// "que" kept).
+std::string german_normalize(std::string_view word);
+// A word's grams of `min` to `max` code points: from its start alone (edge), or from every place.
+std::vector<std::string> edge_ngrams(std::string_view word, uint32_t min, uint32_t max);
+std::vector<std::string> ngrams(std::string_view word, uint32_t min, uint32_t max);
 
 class analyzer
 {
