@@ -4686,6 +4686,15 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 }
                 headers += v + "\n";
             }
+            // The value as given; a JSON line's fields are the CLI's to read off stdin.
+            else if (f == "--format")
+            {
+                if (const std::string v = value_of(i); v != "raw")
+                {
+                    conn->write_buf = "--format json reads records from stdin; a value given here is raw\n";
+                    return 1;
+                }
+            }
             else if (!have_value)
             {
                 value = std::string(f);
