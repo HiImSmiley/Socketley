@@ -257,6 +257,8 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   their settings applied when the file changes; `public` and `catalog` indexes answer searches with no key.
   `--lua` runs `on_index`, `on_search`, `on_results` and `on_task`: a document changed or dropped before it is
   analysed, a query changed before it runs, an answer changed, each task's end.
+  Metrics: each index's documents, segments, bytes on disk and in memory and searches that found nothing;
+  requests by operation, API and status; merges, the block cache, search and task times.
   `--origins` now refuses a request from an origin it does not name, and ten wrong keys from one address in
   15 minutes bar it for 15.
 - **`socketley search-reindex <mail|storage> [user]`** (or `<runtime> reindex`): a mail runtime's search indexes

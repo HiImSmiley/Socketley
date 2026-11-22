@@ -46,6 +46,7 @@ void search_run::finish(task& t, std::string details, std::string error)
     t.finished_ns = now_ns();
     if (!t.started_ns)
         t.started_ns = t.finished_ns;
+    m_fig.task_time.observe(static_cast<uint64_t>(t.started_ns), static_cast<uint64_t>(t.finished_ns));
     t.status = error.empty() ? "succeeded" : "failed";
     if (!details.empty())
         t.details = std::move(details);
@@ -79,9 +80,6 @@ void search_run::finish(task& t, std::string details, std::string error)
     }
 }
 
-namespace
-{
-
 // The bytes of every file under `dir`, its directories walked too.
 uint64_t file_bytes_under(const std::string& dir)
 {
@@ -106,7 +104,6 @@ uint64_t file_bytes_under(const std::string& dir)
     return sum;
 }
 
-}   // namespace
 
 uint64_t search_run::disk_bytes() const
 {
@@ -815,7 +812,15 @@ void search_run::run_batch(std::vector<task*> batch)
         m_lane.submit(0, [lib, merge] { *merge = lib->plan_merge(); }, [this, b, merge, lib, uid, done_all]() mutable {
             api_index* still = find_index(uid);
             if (still && still->ix.get() == lib && *merge && (*merge)->ok)
+            {
                 lib->publish_merge(**merge);
+                // What the merge wrote: the new segment and its documents' file.
+                ++m_fig.merges;
+                const std::string seg = index_dir(uid) + "/seg-" + std::to_string((*merge)->seg_id);
+                for (const std::string& f : {seg, seg + ".d"})
+                    if (struct stat st{}; ::stat(f.c_str(), &st) == 0)
+                        m_fig.merge_bytes += static_cast<uint64_t>(st.st_size);
+            }
             if (still && still->ix.get() == lib)
                 lib->collect();
             done_all(*b);

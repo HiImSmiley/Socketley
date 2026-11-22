@@ -81,5 +81,11 @@ private:
 // The bound of the cache of opened blocks every document file reads through, in bytes, and what it holds now.
 void set_doc_cache_bytes(size_t bytes);
 size_t doc_cache_held();
+// Since the process started: blocks found in the cache and read from their file, and the bytes those reads took.
+struct doc_cache_figures
+{
+    uint64_t hits{0}, misses{0}, read_bytes{0};
+};
+doc_cache_figures doc_cache_counts();
 
 }   // namespace socketley::search

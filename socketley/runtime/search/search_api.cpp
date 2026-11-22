@@ -1814,6 +1814,13 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
         return false;
     }
     ++m_owner.m_stat_searches;
+    if (res.hits.empty() && res.total == 0)
+    {
+        if (auto it = m_fig.no_hits.find(uid); it != m_fig.no_hits.end())
+            ++it->second;
+        else
+            m_fig.no_hits.emplace(uid, 1);
+    }
     if (federated)
         return true;
     const bool retrieve_vectors = [&] {

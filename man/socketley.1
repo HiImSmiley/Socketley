@@ -23102,6 +23102,51 @@ null comes back from a callback absent.
 .B on_task
 runs on a coroutine and may wait.
 .PP
+With the metrics endpoint on, a search runtime adds, labelled
+.BR name :
+.BR socketley_search_indexes ,
+.BR socketley_search_searches_total ,
+.BR socketley_search_writes_total ,
+.BR socketley_search_tasks_pending ,
+.BR socketley_search_tasks_failed_total ,
+.BR socketley_search_refused_total ,
+.BR socketley_search_merges_total ,
+.BR socketley_search_merge_bytes_total ,
+.BR socketley_search_keys_refused_total ,
+the block cache's
+.BR socketley_search_cache_hits_total ,
+.BR _misses_total ,
+.B _bytes
+and
+.BR socketley_search_fetch_bytes_total ,
+and the histograms
+.B socketley_search_request_seconds
+(searches) and
+.BR socketley_search_task_seconds .
+Each index has
+.BR socketley_search_documents ,
+.BR socketley_search_segments ,
+.BR socketley_search_index_disk_bytes ,
+.B socketley_search_index_memory_bytes
+and
+.B socketley_search_queries_no_hits_total
+(label
+.BR index );
+.B socketley_search_requests_total
+is labelled
+.B op
+(search, multi, facet, settings, get, write),
+.B socketley_search_api_requests_total
+.B api
+(meilisearch, elasticsearch, typesense, lua),
+.B socketley_search_responses_total
+.B code
+(the HTTP status) and
+.B socketley_search_tasks
+.BR status .
+.B stats
+shows the same figures.
+.PP
 A script of any runtime reaches a search runtime's indexes:
 .nf
 local r, code, why = socketley.search.search("find", "movies", { q = "wonder", filter = "genre = Drama" })

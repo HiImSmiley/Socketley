@@ -265,6 +265,10 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         m_http.sweep(wall::now_sec_coarse(), idle_secs);
         for (auto& [uid, ix] : m_indexes)
             ix->ix->collect();
+        // Each index's bytes on disk, walked here once a tick rather than at each look at the stats.
+        m_fig.disk.clear();
+        for (const auto& [uid, ix] : m_indexes)
+            m_fig.disk[uid] = file_bytes_under(index_dir(uid));
         if (m_schema.configured())
         {
             if (std::string why; !m_schema.refresh(read_schema, why))
@@ -311,12 +315,49 @@ std::string search_run::stats() const
     size_t pending = 0;
     for (const auto& t : m_tasks)
         pending += t->status == "enqueued" || t->status == "processing";
-    return "indexes:" + std::to_string(m_indexes.size()) + "\ndocuments:" + std::to_string(docs) +
-           "\ntasks_pending:" + std::to_string(pending) +
-           "\nsearches:" + std::to_string(m_owner.m_stat_searches) +
-           "\nwrites:" + std::to_string(m_owner.m_stat_writes) +
-           "\ntasks_failed:" + std::to_string(m_owner.m_stat_tasks_failed) +
-           "\nrefused:" + std::to_string(m_owner.m_stat_refused) + "\n";
+    std::string out = "indexes:" + std::to_string(m_indexes.size()) + "\ndocuments:" + std::to_string(docs) +
+                      "\ntasks_pending:" + std::to_string(pending) +
+                      "\nsearches:" + std::to_string(m_owner.m_stat_searches) +
+                      "\nwrites:" + std::to_string(m_owner.m_stat_writes) +
+                      "\ntasks_failed:" + std::to_string(m_owner.m_stat_tasks_failed) +
+                      "\nrefused:" + std::to_string(m_owner.m_stat_refused) + "\n";
+    const auto line = [&](std::string_view key, std::string_view tail, uint64_t v) {
+        out.append(key).append(tail).append(":").append(std::to_string(v)).append("\n");
+    };
+    // Each index: its documents, segments, bytes on disk as the last tick walked them and in memory.
+    for (const auto& [uid, ix] : m_indexes)
+    {
+        const auto v = ix->ix->current();
+        line("documents_", uid, v->size());
+        line("segments_", uid, v->segs.size());
+        const auto d = m_fig.disk.find(uid);
+        line("disk_bytes_", uid, d == m_fig.disk.end() ? 0 : d->second);
+        line("memory_bytes_", uid, v->memory());
+    }
+    std::map<std::string, uint64_t> by_status;
+    for (const auto& t : m_tasks)
+        ++by_status[t->status];
+    for (const char* s : {"enqueued", "processing", "succeeded", "failed", "canceled"})
+        line("task_status_", s, by_status[s]);
+    for (const auto& [k, v] : m_fig.ops)
+        line("op_", k, v);
+    for (const auto& [k, v] : m_fig.apis)
+        line("api_", k, v);
+    for (const auto& [k, v] : m_fig.codes)
+        line("code_", k, v);
+    for (const auto& [k, v] : m_fig.no_hits)
+        line("no_hits_", k, v);
+    line("merges", "", m_fig.merges);
+    line("merge_bytes", "", m_fig.merge_bytes);
+    line("keys_refused", "", m_fig.keys_refused);
+    const auto cache = doc_cache_counts();
+    line("cache_hits", "", cache.hits);
+    line("cache_misses", "", cache.misses);
+    line("cache_bytes", "", doc_cache_held());
+    line("fetch_bytes", "", cache.read_bytes);
+    m_fig.search_time.put(out, "search_latency");
+    m_fig.task_time.put(out, "task_latency");
+    return out;
 }
 
 // ---- keys ----
@@ -803,6 +844,29 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
     o += r.body;
 }
 
+void search_run::count_request(const request& r, std::string_view api, int status, int64_t started_ns)
+{
+    const auto& p = r.parts;
+    const char* op = p.empty()                                   ? "other"
+                     : p[0] == "multi-search"                    ? "multi"
+                     : p.size() == 3 && p[2] == "search"         ? "search"
+                     : p.size() == 3 && p[2] == "facet-search"   ? "facet"
+                     : p.size() >= 3 && p[2] == "settings"       ? "settings"
+                     : r.method == "GET" || r.method == "HEAD"   ? "get"
+                                                                 : "write";
+    const auto bump = [](auto& m, std::string_view k) {
+        if (auto it = m.find(k); it != m.end())
+            ++it->second;
+        else
+            m.emplace(std::string(k), 1);
+    };
+    bump(m_fig.ops, op);
+    bump(m_fig.apis, r.trusted ? std::string_view("lua") : api);
+    bump(m_fig.codes, std::to_string(status));
+    if (const std::string_view o = op; started_ns && (o == "search" || o == "multi" || o == "facet"))
+        m_fig.search_time.observe(static_cast<uint64_t>(started_ns), static_cast<uint64_t>(now_ns()));
+}
+
 std::string_view search_run::api_of(const request& r, bool typesense_key)
 {
     // As plan 7.5 orders it: Typesense by its header or its paths, Meilisearch by its paths, then Elasticsearch, whose
@@ -929,12 +993,18 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 other.body = api_fail("not_implemented", "The " + std::string(api) +
                                                              " API is not answered by this version of socketley.")
                                  .json();
+            count_request(r, api, other.status, 0);
             answer(c, other, r.origin);
             continue;
         }
+        const int64_t started = now_ns();
         const response out = route(r);
+        count_request(r, "meilisearch", out.status, started);
         if (out.status == 403 && out.body.find("\"invalid_api_key\"") != std::string::npos)
+        {
             m_wrong_keys.missed(from);
+            ++m_fig.keys_refused;
+        }
         answer(c, out, r.origin);
     }
 }
@@ -993,7 +1063,9 @@ void search_run::call(uint64_t ticket, std::string_view json)
             r.parts.push_back(url_decode(r.path.substr(at, end == std::string::npos ? std::string::npos : end - at)));
         at = end == std::string::npos ? r.path.size() : end;
     }
+    const int64_t started = now_ns();
     const response out = route(r);
+    count_request(r, "lua", out.status, started);
     const json::jvalue* wait = field(req, "wait");
     if (out.status == 202 && wait && wait->k == json::jvalue::kind::boolean && wait->b)
     {

@@ -680,14 +680,48 @@ constexpr field web_fields[] = {
           merge::first),
 };
 
+constexpr family search_documents{"socketley_search_documents", kind::gauge, "Documents in an index of a search runtime."};
+constexpr family search_segments{"socketley_search_segments", kind::gauge, "Segment files an index of a search runtime has."};
+constexpr family search_disk{"socketley_search_index_disk_bytes", kind::gauge,
+                             "Bytes an index of a search runtime takes on disk, as its last tick walked them."};
+constexpr family search_memory{"socketley_search_index_memory_bytes", kind::gauge,
+                               "Bytes an index of a search runtime holds in memory."};
+constexpr family search_tasks{"socketley_search_tasks", kind::gauge, "A search runtime's kept tasks, by status."};
+constexpr family search_requests{"socketley_search_requests_total", kind::counter,
+                                 "Requests a search runtime answered, by operation."};
+constexpr family search_apis{"socketley_search_api_requests_total", kind::counter,
+                             "Requests a search runtime answered, by the API they spoke."};
+constexpr family search_codes{"socketley_search_responses_total", kind::counter,
+                              "Requests a search runtime answered, by HTTP status."};
+constexpr family search_no_hits{"socketley_search_queries_no_hits_total", kind::counter,
+                                "Searches of an index that found nothing."};
+
 constexpr field search_fields[] = {
     gauge("indexes", "socketley_search_indexes", "Indexes a search runtime holds.", merge::first),
-    gauge("documents", "socketley_search_documents", "Documents in a search runtime's indexes.", merge::first),
+    unnamed("documents", merge::first),
+    field{"documents_", search_documents, "index", {}, merge::first, true},
+    field{"segments_", search_segments, "index", {}, merge::first, true},
+    field{"disk_bytes_", search_disk, "index", {}, merge::first, true},
+    field{"memory_bytes_", search_memory, "index", {}, merge::first, true},
     gauge("tasks_pending", "socketley_search_tasks_pending", "Tasks enqueued or being processed.", merge::first),
+    field{"task_status_", search_tasks, "status", {}, merge::first, true},
     counter("searches", "socketley_search_searches_total", "Searches a search runtime answered."),
     counter("writes", "socketley_search_writes_total", "Document writes a search runtime took."),
     counter("tasks_failed", "socketley_search_tasks_failed_total", "Tasks that failed."),
     counter("refused", "socketley_search_refused_total", "Requests answered with an error."),
+    field{"op_", search_requests, "op", {}, merge::sum, true},
+    field{"api_", search_apis, "api", {}, merge::sum, true},
+    field{"code_", search_codes, "code", {}, merge::sum, true},
+    field{"no_hits_", search_no_hits, "index", {}, merge::sum, true},
+    counter("merges", "socketley_search_merges_total", "Merges of an index's segments a search runtime made."),
+    counter("merge_bytes", "socketley_search_merge_bytes_total", "Bytes the merges of a search runtime wrote."),
+    counter("keys_refused", "socketley_search_keys_refused_total", "Requests that showed a key that is none."),
+    counter("cache_hits", "socketley_search_cache_hits_total", "Document blocks found in the block cache."),
+    counter("cache_misses", "socketley_search_cache_misses_total", "Document blocks read from their file."),
+    gauge("cache_bytes", "socketley_search_cache_bytes", "Bytes of document blocks the block cache holds.", merge::max),
+    counter("fetch_bytes", "socketley_search_fetch_bytes_total", "Bytes of document blocks read from disk."),
+    histogram("search_latency", "socketley_search_request_seconds", "The time each search, multi-search or facet search took."),
+    histogram("task_latency", "socketley_search_task_seconds", "The time each task took, from its start to its end."),
 };
 
 constexpr field stream_fields[] = {

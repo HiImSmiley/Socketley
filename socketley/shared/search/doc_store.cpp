@@ -26,6 +26,7 @@ struct block_cache
     std::mutex mu;
     util::lru_index<std::shared_ptr<const std::string>> blocks;
     size_t held{0};
+    uint64_t hits{0}, misses{0}, read_bytes{0};
     size_t bound{static_cast<size_t>(settings::number<int64_t>("SOCKETLEY_SEARCH_DOC_CACHE").value_or(64) << 20)};
 };
 
@@ -133,7 +134,11 @@ std::shared_ptr<const std::string> doc_file::block(uint32_t b) const
     {
         std::lock_guard lock(c.mu);
         if (auto* v = c.blocks.touch(key))
+        {
+            ++c.hits;
             return *v;
+        }
+        ++c.misses;
     }
     const uint64_t at = m_table.block_at[b], len = m_table.block_at[b + 1] - at;
     std::string packed(len, '\0');
@@ -155,6 +160,7 @@ std::shared_ptr<const std::string> doc_file::block(uint32_t b) const
         return nullptr;
     std::shared_ptr<const std::string> out = std::move(raw);
     std::lock_guard lock(c.mu);
+    c.read_bytes += len;
     auto [v, made] = c.blocks.use(key);
     if (!made)
         return *v;
@@ -193,6 +199,12 @@ size_t doc_cache_held()
 {
     std::lock_guard lock(cache().mu);
     return cache().held;
+}
+
+doc_cache_figures doc_cache_counts()
+{
+    std::lock_guard lock(cache().mu);
+    return {cache().hits, cache().misses, cache().read_bytes};
 }
 
 }   // namespace socketley::search

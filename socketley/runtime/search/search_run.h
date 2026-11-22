@@ -23,6 +23,7 @@
 #include "../../shared/loop/file_io.h"
 #include "../../shared/loop/hash_pool.h"
 #include "../../shared/persist/watched_file.h"
+#include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/search/index.h"
 #include "../../shared/search/search.h"
 #include "../../shared/util/transparent_string.h"
@@ -42,6 +43,8 @@ struct api_error
     std::string json() const;
 };
 api_error api_fail(std::string code, std::string message);
+// The bytes of every file under `dir`, its directories walked too.
+uint64_t file_bytes_under(const std::string& dir);
 
 // What an index of the API holds beside the library's index.
 struct api_index
@@ -243,6 +246,18 @@ private:
     // Webhooks made through the API: uuid -> (url, headers JSON); kept in memory, as no task uses them yet.
     std::map<std::string, std::pair<std::string, std::string>> m_webhooks;
 
+    // The figures of stats beside the instance's: requests by operation, by API and by status, searches that found
+    // nothing by index, merges, the time of searches and of tasks, and each index's bytes on disk as last walked.
+    struct figures
+    {
+        std::map<std::string, uint64_t, std::less<>> ops, apis, codes, no_hits;
+        uint64_t merges{0}, merge_bytes{0}, keys_refused{0};
+        latency_histogram search_time, task_time;
+        std::map<std::string, uint64_t, std::less<>> disk;
+    };
+    figures m_fig;
+    // A request answered: its operation, API and status counted, a search's time observed.
+    void count_request(const request& r, std::string_view api, int status, int64_t started_ns);
     // The callbacks of --lua.
     search_lua m_script{m_owner};
     // The asker as on_search is told of it.
