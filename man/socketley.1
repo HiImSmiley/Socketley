@@ -28511,6 +28511,22 @@ before it asks for it again. Default: 86400 (see
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_DNS_HOLDDOWN_S
+A test aid: RFC 5011's hold\-down in seconds, how long a new root key is seen
+before a resolver trusts it. Default: 2592000, 30 days (see
+.BR anchors ).
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_DNS_ROOT_XFR
+A test aid: where a resolver with
+.B \-\-local\-root
+transfers the root zone from, addresses with
+.BI : port
+where it is not 53, comma\-separated. Default: the root's transfer servers.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_DNS_UPSTREAM_PORT
 A test aid that sets the port on which a dns runtime's resolver asks the
 servers a referral names, which a referral gives no port for.
