@@ -15616,6 +15616,17 @@ reaches it, reading what an anonymous S3 request may.
 .BR off :
 left out of the list a client asks for (NetShareEnum), and still reached by its name.
 .TP
+.B case
+.B insensitive
+(the default): an SMB client's name that is not there as written opens the key
+it differs from only in case, after NFC and Unicode's simple case folding, as
+Windows and macOS expect. A key written in that case is taken first, and
+creating a name whose folding a key already has is a collision. Two keys that
+differ only in case, made over S3, are both listed, and each opens by its own
+name.
+.BR sensitive :
+names are taken only as written, for a share Linux clients use.
+.TP
 .B comment
 The text the list shows beside it.
 .TP

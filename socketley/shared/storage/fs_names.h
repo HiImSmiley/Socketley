@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+#include <openssl/sha.h>
+
 #include "fs_types.h"
 
 namespace socketley::fs
@@ -32,6 +34,23 @@ fs_err windows_path(std::string_view path, std::string& out);
 // when the name cannot be given at all: one check_name refuses, or one holding U+F001..U+F029 itself, which would
 // open another key.
 std::string windows_name(std::string_view name);
+
+// The id of a file the file layer has not recorded one for (share_P76 8.2.1): the first 64 bits of
+// SHA-256(bucket, 0, key), never 0. A file keeps the id it had when it is first changed or renamed.
+inline uint64_t default_file_id(std::string_view bucket, std::string_view key)
+{
+    std::string in;
+    in.reserve(bucket.size() + 1 + key.size());
+    in.append(bucket);
+    in.push_back('\0');
+    in.append(key);
+    unsigned char md[SHA256_DIGEST_LENGTH];
+    ::SHA256(reinterpret_cast<const unsigned char*>(in.data()), in.size(), md);
+    uint64_t id = 0;
+    for (int i = 0; i < 8; ++i)
+        id = id << 8 | md[i];
+    return id ? id : 1;
+}
 
 // The last name of a key, a folder's without its slash.
 std::string_view leaf(std::string_view key);

@@ -163,6 +163,12 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "comment")
             cur->comment = std::string(value);
+        else if (key == "case")
+        {
+            if (value != "sensitive" && value != "insensitive")
+                return fail("case is sensitive or insensitive, not " + std::string(value));
+            cur->case_sensitive = value == "sensitive";
+        }
         else if (key == "read_only" || key == "guest" || key == "browseable")
         {
             bool v = false;

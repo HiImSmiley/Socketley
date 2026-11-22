@@ -24,6 +24,9 @@ struct share_rule
     bool guest{false};
     // Shown when a client lists the shares; a hidden one is still reached by its name.
     bool browseable{true};
+    // `case = sensitive`: names are looked up only as written (a share for Linux clients); `insensitive` (the default)
+    // looks a missing name up again ignoring case.
+    bool case_sensitive{false};
     // The addresses it is offered to; empty for any the listener admits.
     std::vector<ip_block> from;
     // Users the share lets read, write (and remove), or do anything to its files, beside what IAM and the bucket's

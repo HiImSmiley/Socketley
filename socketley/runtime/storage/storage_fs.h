@@ -29,6 +29,7 @@ public:
     size_t request_budget() const override;
     void when_uncongested(std::function<void()> fn) override;
     void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
+    void resolve(const fs::who& w, const fs::share& s, std::string key, std::function<void(std::string)> cb) override;
     void list(const fs::who& w, const fs::share& s, std::string folder, std::string cursor, size_t max,
               std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb) override;
     void read(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,

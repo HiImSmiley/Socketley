@@ -12,25 +12,12 @@
 #include <vector>
 
 #include "fs_handles.h"
+#include "fs_session.h"
 #include "fs_types.h"
 #include "../crypto/ntlm.h"
 
 namespace socketley::fs
 {
-
-// Who asks: the user a sign-in names (empty for a guest) and where from.
-struct who
-{
-    std::string user;
-    bool        guest{false};
-    std::string address;
-    // "smb", "webdav", "nfs", "sftp", "ftp".
-    std::string protocol;
-    // Signed in by an idp's drive password: the account's id, the device's sid a revocation names and when.
-    std::string account;
-    std::string sid;
-    int64_t     issued_ms{0};
-};
 
 // What an NTLMv2 sign-in's check found: the session key both ends share, and for one an idp's drive password held,
 // the account, the device's sid and when it was given.
@@ -59,6 +46,9 @@ struct share
     bool        browseable{true};
     // What it grants the user it was listed for (grant_*).
     uint8_t     grants{0};
+    // Names are looked up as they are written: a share for Linux clients (`case = sensitive`); otherwise a name
+    // that is not there is looked up again ignoring case, as Windows and macOS clients expect.
+    bool        case_sensitive{false};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.
@@ -203,6 +193,14 @@ public:
     virtual void when_uncongested(std::function<void()> fn) { fn(); }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
+    // The key a name that is not there under `key` stands for when case is ignored (share::case_sensitive off): the
+    // key whose NFC simple-case-folded form is `key`'s, an exact one first and then the first in order of those that
+    // differ only in case; `key` itself when there is none. Called after a stat of `key` found nothing.
+    virtual void resolve(const who& w, const share& s, std::string key, std::function<void(std::string key)> cb)
+    {
+        (void)w, (void)s;
+        cb(std::move(key));
+    }
     // A folder's names from `cursor` on (empty for the first page), at most `max`, in the store's order; `next` the
     // cursor of the page after, empty when there is none.
     virtual void list(const who& w, const share& s, std::string folder, std::string cursor, size_t max,

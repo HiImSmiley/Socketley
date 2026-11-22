@@ -84,7 +84,7 @@ std::string share_name(std::string_view path)
 // The id a key has at every open, the same as storage_fs gives a listing's entries.
 uint64_t stable_id(std::string_view bucket, std::string_view key)
 {
-    return std::hash<std::string>{}(std::string(bucket) + '\n' + std::string(key)) | 1;
+    return fs::default_file_id(bucket, key);
 }
 
 bool same_name(std::string_view a, std::string_view b)
@@ -1513,7 +1513,9 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
     const fs::share share = t.share;
     const fs::who who = s.who;
     auto alive = m_alive;
-    m_store.stat(who, share, key, [this, alive, w, h, q, key, sid, tid, share, who, want_dir, writes, ro, r](fs::node n) mutable
+    // What the CREATE does once it knows the key and what is there; the key may be another spelling of the one asked
+    // for, when the name was not there as written and the share ignores case.
+    auto decide = [this, alive, w, h, q, sid, tid, share, who, want_dir, writes, ro, r](std::string key, fs::node n) mutable
     {
         if (!*alive)
             return;
@@ -1827,6 +1829,32 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
             made.directory = true;
             made.mtime_ms = static_cast<int64_t>(fs::ms_of_filetime(m_now()));
             opened(made, true, true);
+        });
+    };
+    m_store.stat(who, share, key, [this, alive, share, who, key, decide](fs::node n) mutable
+    {
+        if (!*alive)
+            return;
+        if (n.err != fs::fs_err::not_found || share.case_sensitive || key == share.prefix)
+        {
+            decide(key, std::move(n));
+            return;
+        }
+        // Not there as written: Windows and macOS clients take a name in any case (share_P76 6, "Groß/Klein").
+        m_store.resolve(who, share, key, [this, alive, share, who, key, decide, n](std::string found) mutable
+        {
+            if (!*alive)
+                return;
+            if (found == key)
+            {
+                decide(key, std::move(n));
+                return;
+            }
+            m_store.stat(who, share, found, [alive, found, decide](fs::node n2) mutable
+            {
+                if (*alive)
+                    decide(found, std::move(n2));
+            });
         });
     });
 }

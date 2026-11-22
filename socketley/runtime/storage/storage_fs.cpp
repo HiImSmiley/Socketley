@@ -7,6 +7,7 @@
 // WebDAV drive signs in.
 #include "storage_fs.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <map>
@@ -2426,6 +2427,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.comment    = r.comment;
         s.browseable = r.browseable;
         s.grants     = grants;
+        s.case_sensitive = r.case_sensitive;
         out.push_back(std::move(s));
     }
     return out;
@@ -2561,6 +2563,69 @@ void storage_backing::when_uncongested(std::function<void()> fn)
         return;
     }
     m_run.m_uncongested.push_back(std::move(fn));
+}
+
+void storage_backing::resolve(const fs::who& w, const fs::share& s, std::string key,
+                              std::function<void(std::string)> cb)
+{
+    if (s.case_sensitive)
+    {
+        cb(std::move(key));
+        return;
+    }
+    const std::string folded = object_store::fold_key(key);
+    // Of the keys that differ from `key` only in case, the first in order, inside the share: a share whose prefix is
+    // another spelling of a folder does not reach past it.
+    auto pick = [s, key, cb](std::vector<std::string> found)
+    {
+        std::sort(found.begin(), found.end());
+        for (std::string& k : found)
+            if (k != key && k.starts_with(s.prefix))
+            {
+                cb(std::move(k));
+                return;
+            }
+        cb(key);
+    };
+    auto ask_shards = [this, s, folded, pick]()
+    {
+        auto all = std::make_shared<std::vector<std::string>>(m_run.m_store.folded_keys(s.bucket, folded));
+        if (m_run.m_store.shards() <= 1)
+        {
+            pick(std::move(*all));
+            return;
+        }
+        bytes::writer q;
+        q.bytes(s.bucket);
+        q.bytes(folded);
+        m_run.node().fs_each("f" + q.take(), [all](uint32_t, bool ok, std::string_view reply)
+        {
+            bytes::reader r(reply);
+            uint32_t n = 0;
+            if (!ok || !r.u32(n))
+                return;
+            for (uint32_t i = 0; i < n && i < 64; ++i)
+            {
+                std::string k;
+                if (!r.bytes(k, 4096))
+                    return;
+                all->push_back(std::move(k));
+            }
+        }, [all, pick]() { pick(std::move(*all)); });
+    };
+    // The folding itself first: a key written in lower case is no entry of any shard's map, being its own folding.
+    if (folded == key)
+    {
+        ask_shards();
+        return;
+    }
+    stat(w, s, folded, [folded, cb, ask_shards](fs::node n)
+    {
+        if (n.err == fs::fs_err::ok)
+            cb(folded);
+        else
+            ask_shards();
+    });
 }
 
 void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb)

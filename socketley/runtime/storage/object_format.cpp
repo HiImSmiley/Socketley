@@ -7,9 +7,8 @@
 #include <mutex>
 #include <unordered_map>
 
-#include <openssl/sha.h>
-
 #include "compression.h"
+#include "../../shared/storage/fs_names.h"
 #include "../../shared/util/crc.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/number_parse.h"
@@ -666,17 +665,7 @@ const std::string* extra_of(const object_meta& m, std::string_view name)
 
 uint64_t default_file_id(std::string_view bucket, std::string_view key)
 {
-    std::string in;
-    in.reserve(bucket.size() + 1 + key.size());
-    in.append(bucket);
-    in.push_back('\0');
-    in.append(key);
-    unsigned char md[SHA256_DIGEST_LENGTH];
-    ::SHA256(reinterpret_cast<const unsigned char*>(in.data()), in.size(), md);
-    uint64_t id = 0;
-    for (int i = 0; i < 8; ++i)
-        id = id << 8 | md[i];
-    return id ? id : 1;
+    return fs::default_file_id(bucket, key);
 }
 
 bool recorded_file_id(const object_meta& m, uint64_t& id)

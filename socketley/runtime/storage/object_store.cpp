@@ -35,6 +35,7 @@
 #include "../../shared/util/number_parse.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/util/utf8.h"
+#include "../../shared/util/unicode.h"
 
 namespace socketley::storage
 {
@@ -1247,6 +1248,9 @@ void object_store::apply_put(bucket& b, const std::string& key, const object_met
     {
         b.objects.emplace(key, meta);
         ++m_totals.objects;
+        if (b.folded_built)
+            if (std::string f = fold_key(key); f != key)
+                b.folded[f].push_back(key);
     }
     b.bytes += meta.size;
     m_totals.bytes += meta.size;
@@ -1280,6 +1284,38 @@ void object_store::apply_delete(bucket& b, const std::string& key)
         m_key_listener(b.name, key);
     b.objects.erase(it);
     ++m_totals.deletes;
+    if (b.folded_built)
+        if (std::string f = fold_key(key); f != key)
+            if (auto fit = b.folded.find(f); fit != b.folded.end())
+            {
+                std::erase(fit->second, key);
+                if (fit->second.empty())
+                    b.folded.erase(fit);
+            }
+}
+
+std::string object_store::fold_key(std::string_view key)
+{
+    std::string n, f;
+    if (!unicode::nfc(key, n) || !unicode::fold(n, f))
+        return std::string(key);
+    return f;
+}
+
+std::vector<std::string> object_store::folded_keys(std::string_view bucket_name, std::string_view folded)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b)
+        return {};
+    if (!b->folded_built)
+    {
+        for (const auto& [k, m] : b->objects)
+            if (std::string f = fold_key(k); f != k)
+                b->folded[std::move(f)].push_back(k);
+        b->folded_built = true;
+    }
+    const auto it = b->folded.find(std::string(folded));
+    return it == b->folded.end() ? std::vector<std::string>{} : it->second;
 }
 
 const object_meta* object_store::latest_here(std::string_view name, std::string_view key) const

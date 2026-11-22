@@ -1106,6 +1106,12 @@ public:
     // Where a body's digests are taken when it is big; null takes them in line.
     void set_hash_pool(hash_pool* pool) { m_hash = pool; }
 
+    // This shard's keys of `bucket` whose folding is `folded` (fold_key's), other than `folded` itself, for a file
+    // protocol that ignores case (share_P76 6, "Groß/Klein"); every shard asked holds its own.
+    std::vector<std::string> folded_keys(std::string_view bucket, std::string_view folded);
+    // A key's folding: NFC and Unicode's simple case folding, the key itself when it is no UTF-8.
+    static std::string fold_key(std::string_view key);
+
     // ─── The stream area (object_store_streams.cpp) ─────────────────────────
     // A file's named streams, by its id (file_id_of) and the stream's name: written whole (no_such_key, too_large past
     // stream_max_bytes, storage_full), read whole, removed, listed; on the thread for blocking calls.
@@ -1185,6 +1191,10 @@ private:
     struct bucket
     {
         std::string name;
+        // This shard's keys a lookup that ignores case finds by their folding (NFC, simple case folding), for every
+        // key whose folding is not itself; made at the first such lookup, kept with the index after it.
+        std::unordered_map<std::string, std::vector<std::string>> folded;
+        bool        folded_built{false};
         // Tells this bucket from one made again under its name.
         uint64_t    gen{++s_bucket_gen};
         int64_t     created_ms{0};

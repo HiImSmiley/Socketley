@@ -313,6 +313,24 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             reply(true, {});
             return;
         }
+        // A name looked up ignoring case: this shard's keys of the bucket with that folding.
+        case 'f':
+        {
+            bytes::reader r(body.substr(1));
+            std::string bucket, folded;
+            if (!r.bytes(bucket, 255) || !r.bytes(folded, 4096))
+            {
+                reply(false, {});
+                return;
+            }
+            const std::vector<std::string> keys = m_store.folded_keys(bucket, folded);
+            bytes::writer w;
+            w.u32(static_cast<uint32_t>(std::min<size_t>(keys.size(), 64)));
+            for (size_t i = 0; i < keys.size() && i < 64; ++i)
+                w.bytes(keys[i]);
+            reply(true, w.take());
+            return;
+        }
         case 'D':
         {
             bytes::writer w;
