@@ -10,6 +10,26 @@ namespace socketley::bytes
 {
 
 // Spelled out by shift, so the host's own order never decides a file's bytes.
+inline void store16(void* at, uint16_t v)
+{
+    auto* p = static_cast<unsigned char*>(at);
+    p[0] = static_cast<unsigned char>(v);
+    p[1] = static_cast<unsigned char>(v >> 8);
+}
+
+inline uint16_t load16(const void* at)
+{
+    const auto* p = static_cast<const unsigned char*>(at);
+    return static_cast<uint16_t>(p[0] | p[1] << 8);
+}
+
+inline void append16(std::string& out, uint16_t v)
+{
+    char b[2];
+    store16(b, v);
+    out.append(b, 2);
+}
+
 inline void store32(void* at, uint32_t v)
 {
     auto* p = static_cast<unsigned char*>(at);
