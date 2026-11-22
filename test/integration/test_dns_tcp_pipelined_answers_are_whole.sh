@@ -57,14 +57,16 @@ def query(i):
         q += bytes([len(label)]) + label
     q += b"\x00" + struct.pack(">HH", 16, 1)
     return struct.pack(">H", len(q)) + q
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 10)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+# The receive buffer set before the connection, so the window scale agreed fits it: shrinking it after the handshake
+# and widening it again left a window that reopened a few bytes at a time, ten megabytes taking many minutes (on dev too).
+# 64 KiB is far below the ten megabytes of answers, so they still pile up behind a full socket while the client sleeps.
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 << 10)
+s.settimeout(10)
+s.connect(("127.0.0.1", int(sys.argv[1])))
 # Sent beside the reads, as the runtime stops reading a peer whose answers are not read.
 threading.Thread(target=s.sendall, args=(b"".join(query(i) for i in range(1, N + 1)),), daemon=True).start()
 time.sleep(1.5)
-# Read with a window wide enough to take ten megabytes in seconds rather than minutes.
-s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-s.settimeout(10)
 buf = b""
 good = bad = 0
 expect = 1
