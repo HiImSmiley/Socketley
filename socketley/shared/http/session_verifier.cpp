@@ -249,7 +249,7 @@ bool session_verifier::verified(std::string_view token, bool bearer, int64_t now
             int64_t exp = 0;
             const std::string e = c["exp"];
             std::from_chars(e.data(), e.data() + e.size(), exp);
-            out = who{c["sub"], {}, {}, false, issued_ms(c), {}, true, exp};
+            out = who{c["sub"], {}, {}, false, issued_ms(c), {}, true, exp, {}};
             return true;
         }
         // The token's signature says who; whether that sign-in still holds, and the admin bit, the account says now.
@@ -262,8 +262,7 @@ bool session_verifier::verified(std::string_view token, bool bearer, int64_t now
         const std::string e = c["exp"];
         std::from_chars(e.data(), e.data() + e.size(), exp);
         out = who{c["sub"], c["preferred_username"], c["email_verified"] == "true" ? c["email"] : std::string(), s->admin,
-                  issued_ms(c), c["sid"], false, exp};
-        out.groups = s->groups;
+                  issued_ms(c), c["sid"], false, exp, s->groups};
         return true;
     }
     return false;
