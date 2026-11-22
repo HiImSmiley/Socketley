@@ -23172,6 +23172,29 @@ and
 .B showRankingScore
 work as in a search; the document itself is left out.
 .PP
+Moving an application from Elasticsearch: point its URL at the runtime's port
+(Basic auth over the entrance, or an
+.B ApiKey
+or
+.B Bearer
+key of
+.BR \-\-keys ),
+and its index templates and mappings are taken as they come. What differs:
+.B keyword
+compares regardless of case; time zones are offsets; analyzers beyond what the
+index's own cutting does are refused by name rather than replaced; scores are
+BM25 as Lucene's but idf is a partition's own; there are no scripts, ingest
+pipelines, snapshots, ILM (use
+.BR \-\-keep ),
+SQL,
+.BR collapse ,
+.B suggest
+or
+.B _geo_distance
+sorting; a write is visible once its task is done
+.RB ( refresh=wait_for
+waits for it).
+.PP
 .B GET /tasks/events
 (a key that may read tasks) is a stream of Server\-Sent Events: each task as
 it ends, an event named by its status
