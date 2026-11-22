@@ -1,6 +1,7 @@
 #include "search_run.h"
 
 #include "../../shared/net/peer_address.h"
+#include "../../shared/search/dates.h"
 
 #include <algorithm>
 #include <charconv>
@@ -590,6 +591,7 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         // An embedder left alone after a failure is tried again once its pause is over.
         m_embed_due = true;
         es_expire();
+        retire_day_indexes();
         // Each index's bytes on disk, walked here once a tick rather than at each look at the stats.
         m_fig.disk.clear();
         for (const auto& [uid, ix] : m_indexes)
@@ -609,6 +611,39 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         return;
     }
     m_http.on_cqe(req, cqe);
+}
+
+void search_run::retire_day_indexes()
+{
+    // --keep: an index whose name ends in its day (logs-2026.11.22, events_2026-11-22) goes whole once that day is
+    // older than the bound, as a time series rolls over without ILM (plan 6.2).
+    const int64_t keep = m_owner.get_keep_s();
+    if (!keep || m_shard != 0 || m_stopped)
+        return;
+    const int64_t now_ms = now_ns() / 1'000'000;
+    for (const auto& [uid, ix] : m_indexes)
+    {
+        if (uid.size() < 11)
+            continue;
+        const char sep = uid[uid.size() - 11];
+        if (sep != '-' && sep != '.' && sep != '_')
+            continue;
+        std::string day = uid.substr(uid.size() - 10);
+        if ((day[4] != '.' && day[4] != '-') || day[7] != day[4])
+            continue;
+        day[4] = day[7] = '-';
+        int64_t start = 0;
+        if (!parse_iso_date(day, start) || start + 86'400'000 + keep * 1000 > now_ms)
+            continue;
+        bool going = false;
+        for (const auto& t : m_tasks)
+            going = going || (t->index_uid == uid && t->type == "indexDeletion" &&
+                              (t->status == "enqueued" || t->status == "processing"));
+        if (going)
+            continue;
+        LOG_INFO(("search " + std::string(m_owner.get_name()) + ": index " + uid + " is past --keep and goes").c_str());
+        es_delete_index(uid);
+    }
 }
 
 void search_run::arm_tick()

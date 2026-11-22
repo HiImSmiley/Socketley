@@ -445,6 +445,10 @@ private:
         // A document's vectors are no words nor facets: they go into the embedders' graphs.
         if (!nested && path == "_vectors")
             return;
+        if (m_roles)
+            for (const embedder_role& e : m_roles->embedders)
+                if (!e.field.empty() && e.field == path)
+                    return;
         const uint16_t id = fid(path);
         switch (v.k)
         {
@@ -709,6 +713,53 @@ bitmap sorted_bitmap(std::vector<ordinal>& v)
     return bitmap::from_sorted(v);
 }
 
+// A point as Elasticsearch takes a geo_point: {lat, lon}, [lon, lat], "lat,lon" or "POINT (lon lat)".
+bool es_point(const jvalue& g, double& lat, double& lng)
+{
+    const auto num = [](const jvalue* x, double& out) {
+        if (!x || (x->k != jvalue::kind::number && x->k != jvalue::kind::string))
+            return false;
+        const auto r = std::from_chars(x->s.data(), x->s.data() + x->s.size(), out);
+        return r.ec == std::errc{} && std::isfinite(out);
+    };
+    bool ok = false;
+    if (g.k == jvalue::kind::object)
+        ok = num(value_at(g, "lat"), lat) && (num(value_at(g, "lon"), lng) || num(value_at(g, "lng"), lng));
+    else if (g.k == jvalue::kind::array && g.items.size() >= 2)
+        ok = num(&g.items[1], lat) && num(&g.items[0], lng);
+    else if (g.k == jvalue::kind::string)
+    {
+        std::string_view s = g.s;
+        if (s.starts_with("POINT") || s.starts_with("point"))
+        {
+            const size_t open = s.find('('), close = s.find(')');
+            if (open == std::string_view::npos || close == std::string_view::npos)
+                return false;
+            s = s.substr(open + 1, close - open - 1);
+            while (!s.empty() && s.front() == ' ')
+                s.remove_prefix(1);
+            const size_t sp = s.find(' ');
+            jvalue a, b;
+            a.k = b.k = jvalue::kind::number;
+            a.s = std::string(s.substr(0, sp));
+            b.s = sp == std::string_view::npos ? std::string() : std::string(s.substr(sp + 1));
+            ok = num(&a, lng) && num(&b, lat);
+        }
+        else
+        {
+            const size_t comma = s.find(',');
+            jvalue a, b;
+            a.k = b.k = jvalue::kind::number;
+            a.s = std::string(s.substr(0, comma));
+            b.s = comma == std::string_view::npos ? std::string() : std::string(s.substr(comma + 1));
+            while (!b.s.empty() && b.s.front() == ' ')
+                b.s.erase(0, 1);
+            ok = num(&a, lat) && num(&b, lng);
+        }
+    }
+    return ok && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+}
+
 bool coordinate(const jvalue* v, double& out)
 {
     if (!v)
@@ -786,7 +837,17 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         f.document(d.doc);
         seg->doc_fields.push_back(static_cast<uint32_t>(seg->field_words.size()));
         seg->field_words.insert(seg->field_words.end(), f.m_field_words.begin(), f.m_field_words.end());
-        if (const jvalue* g = value_at(d.doc, "_geo"); g && g->k == jvalue::kind::object)
+        if (roles && !roles->geo_field.empty())
+        {
+            double lat = 0, lng = 0;
+            if (const jvalue* g = value_at(d.doc, roles->geo_field); g && es_point(*g, lat, lng))
+            {
+                seg->geo_doc.push_back(d.o);
+                seg->geo_lat.push_back(lat);
+                seg->geo_lng.push_back(lng);
+            }
+        }
+        else if (const jvalue* g = value_at(d.doc, "_geo"); g && g->k == jvalue::kind::object)
         {
             double lat = 0, lng = 0;
             if (coordinate(value_at(*g, "lat"), lat) && coordinate(value_at(*g, "lng"), lng))
@@ -913,7 +974,9 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
             {
                 const jvalue* all = value_at(d.doc, "_vectors");
                 const jvalue* mine = nullptr;
-                if (all && all->k == jvalue::kind::object)
+                if (!e.field.empty())
+                    mine = value_at(d.doc, e.field);
+                else if (all && all->k == jvalue::kind::object)
                     for (const auto& [k, x] : all->members)
                         if (k == e.name)
                             mine = &x;

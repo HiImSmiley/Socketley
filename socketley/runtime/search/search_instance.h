@@ -51,6 +51,9 @@ public:
     uint64_t get_max_packet() const { return m_max_packet; }
     // The longest a search may take (--query-timeout), in milliseconds; searchCutoffMs stays below it.
     void set_query_timeout_ms(uint32_t ms) { m_query_timeout_ms = ms; }
+    // How long an index named by a day (logs-2026.11.22) is kept after that day (--keep), in seconds; 0 forever.
+    void set_keep_s(int64_t s) { m_keep_s = s; }
+    int64_t get_keep_s() const { return m_keep_s; }
     uint32_t get_query_timeout_ms() const { return m_query_timeout_ms; }
     // The search APIs the port speaks (--apis), comma-separated: meilisearch, elasticsearch, typesense.
     void set_apis(std::string_view list) { m_apis = std::string(list); }
@@ -101,6 +104,7 @@ private:
     std::string m_fsync{"always"};
     uint64_t m_max_packet{100ull * 1024 * 1024};
     uint32_t m_query_timeout_ms{5000};
+    int64_t m_keep_s{0};
     std::string m_apis{"meilisearch,elasticsearch"};
     uint64_t m_cache_bytes{256ull << 20}, m_cache_applied{0};
     uint64_t m_max_bytes{0};

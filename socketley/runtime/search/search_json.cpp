@@ -997,6 +997,37 @@ index_settings typed_settings(const jvalue& s)
         t.prefix_search = ps->s != "disabled";
     if (const jvalue* st = value_at(s, "x-socketley-stemming"); st && st->k == jvalue::kind::string)
         t.roles.stem = st->s;
+    // An Elasticsearch mapping's dense_vector fields are embedders whose vectors stand in the field, and its first
+    // geo_point is the documents' point.
+    if (const jvalue* m = value_at(s, "x-socketley-mapping"); m && m->k == jvalue::kind::object)
+    {
+        std::vector<std::pair<std::string, const jvalue*>> stack;
+        if (const jvalue* props = value_at(*m, "properties"); props && props->k == jvalue::kind::object)
+            for (const auto& [name, spec] : props->members)
+                stack.push_back({name, &spec});
+        while (!stack.empty())
+        {
+            auto [path, spec] = stack.back();
+            stack.pop_back();
+            const jvalue* type = spec->k == jvalue::kind::object ? value_at(*spec, "type") : nullptr;
+            const std::string kind = type && type->k == jvalue::kind::string ? type->s : std::string();
+            if (kind == "dense_vector")
+            {
+                embedder_role r;
+                r.name = r.field = path;
+                uint64_t n = 0;
+                if (const jvalue* d = value_at(*spec, "dims"); d && is_uint(*d, n))
+                    r.dims = static_cast<uint32_t>(n);
+                t.roles.embedders.push_back(std::move(r));
+            }
+            else if (kind == "geo_point" && t.roles.geo_field.empty())
+                t.roles.geo_field = path;
+            if (const jvalue* sub = spec->k == jvalue::kind::object ? value_at(*spec, "properties") : nullptr;
+                sub && sub->k == jvalue::kind::object)
+                for (const auto& [name, x] : sub->members)
+                    stack.push_back({path + "." + name, &x});
+        }
+    }
     if (const jvalue* ds = value_at(s, "x-socketley-dates"); ds && ds->k == jvalue::kind::array)
         for (const jvalue& x : ds->items)
             t.roles.dates.push_back(x.s);

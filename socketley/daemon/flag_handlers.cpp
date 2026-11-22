@@ -2657,6 +2657,23 @@ int parse_search_flags(search_instance* se, const parsed_args& pa, size_t& i, st
             se->set_query_timeout_ms(static_cast<uint32_t>(secs * 1000));
             return 0;
         }
+        // Indexes named by a day go whole once that day is older than this (plan 6.2, instead of ILM).
+        case fnv1a("--keep"):
+        {
+            if (next == "forever")
+            {
+                ++i;
+                se->set_keep_s(0);
+                return 0;
+            }
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 3600, 100ull * 365 * 86400,
+                               "--keep requires how long an index named by a day is kept, at least 1h, as 14d, or forever\n",
+                               secs))
+                return 1;
+            se->set_keep_s(static_cast<int64_t>(secs));
+            return 0;
+        }
         default:
             return -1;
     }

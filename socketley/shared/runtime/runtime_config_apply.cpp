@@ -347,8 +347,10 @@ void apply_search_config(search_instance& se, const runtime_config& cfg, bool by
         se.set_max_packet(cfg.search_max_packet);
     if (asked("query_timeout", cfg.search_query_timeout_ms != 5000))
         se.set_query_timeout_ms(cfg.search_query_timeout_ms);
-    if (asked("apis", cfg.search_apis != "meilisearch"))
-        se.set_apis(cfg.search_apis.empty() ? std::string("meilisearch") : cfg.search_apis);
+    if (asked("apis", cfg.search_apis != "meilisearch,elasticsearch"))
+        se.set_apis(cfg.search_apis.empty() ? std::string("meilisearch,elasticsearch") : cfg.search_apis);
+    if (asked("keep", cfg.search_keep_s != 0))
+        se.set_keep_s(cfg.search_keep_s);
     if (asked("cache", cfg.search_cache != (256ull << 20)))
         se.set_cache_bytes(cfg.search_cache);
     if (asked("max_bytes", cfg.search_max_bytes > 0))

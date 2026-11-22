@@ -294,6 +294,21 @@ private:
     uint64_t es_write(const std::string& uid, std::string docs_json, size_t count, bool update, const who& w);
     uint64_t es_delete(const std::string& uid, const std::vector<std::string>& keys);
     bool es_exists(const std::string& uid, const std::string& key) const;
+    // A document's version and sequence number as kept in it (`_es_v`, `_es_s`, hidden from its source).
+    struct es_doc_state
+    {
+        bool exists{false};
+        int64_t version{1};
+        int64_t seq{0};
+    };
+    es_doc_state es_state(const std::string& uid, const std::string& key) const;
+    int64_t es_next_seq();
+    void es_stamp(json::jvalue& doc, const std::string& key, int64_t version, int64_t seq);
+    // A write's if_seq_no or external version that does not hold, as ES words the conflict; `version` the one the
+    // write gives the document.
+    std::optional<std::string> es_conflict(const es_doc_state& st, const std::string& id,
+                                           const std::map<std::string, std::string>& params, const json::jvalue* meta,
+                                           int64_t& version) const;
     std::vector<uint64_t> es_create_index(const std::string& uid, const json::jvalue* mappings);
     void es_auto_create(const std::string& uid, std::vector<uint64_t>& tasks);
     uint64_t es_delete_index(const std::string& uid);
@@ -318,6 +333,8 @@ private:
                         const std::map<std::string, std::string>& params);
     response es_scroll(request& r, const std::map<std::string, std::string>& params);
     void es_expire();
+    // --keep: indexes named by a day past it are deleted.
+    void retire_day_indexes();
     void load_es_meta();
     void save_es_meta();
 
@@ -528,7 +545,7 @@ private:
     std::map<std::string, es_scroll_state> m_es_scrolls;
     std::map<std::string, es_pit> m_es_pits;
     std::set<std::string> m_es_creating;
-    uint64_t m_es_seq{0};
+    int64_t m_es_seq{0};
     std::string m_es_cluster_uuid;
     std::map<std::string, std::map<std::string, embed_state>> m_embedding;   // index -> embedder -> state
     std::map<std::string, std::vector<vector_write>> m_vector_writes;

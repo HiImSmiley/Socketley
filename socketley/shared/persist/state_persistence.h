@@ -321,7 +321,8 @@ struct runtime_config
     std::string search_fsync = "always";
     uint64_t search_max_packet = 100ull * 1024 * 1024;
     uint32_t search_query_timeout_ms = 5000;
-    std::string search_apis = "meilisearch";
+    std::string search_apis = "meilisearch,elasticsearch";
+    int64_t search_keep_s = 0;
     uint64_t search_cache = 256ull << 20;
     uint64_t search_max_bytes = 0;
     std::string search_notify_targets;

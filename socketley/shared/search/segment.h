@@ -85,9 +85,13 @@ struct embedder_role
     std::shared_ptr<const doc_template> tmpl;
     size_t max_bytes{0};
     std::vector<std::string> searchable;
+    // A document field the vectors stand in (an Elasticsearch dense_vector), `_vectors.<name>` where empty; such a
+    // field is no words nor facets.
+    std::string field;
     bool operator==(const embedder_role& o) const
     {
-        return name == o.name && dims == o.dims && fingerprint == o.fingerprint && searchable == o.searchable;
+        return name == o.name && dims == o.dims && fingerprint == o.fingerprint && searchable == o.searchable &&
+               field == o.field;
     }
 };
 
@@ -109,6 +113,9 @@ struct field_roles
     // Fields (attribute patterns, `*` for all) whose ISO 8601 strings are also numbers, their milliseconds since
     // 1970: an Elasticsearch index's date fields, for ranges, sorting and histograms.
     std::vector<std::string> dates;
+    // The field a document's point is in (an Elasticsearch geo_point: {lat, lon}, [lon, lat], "lat,lon" or
+    // "POINT (lon lat)"); `_geo` with lat and lng where empty.
+    std::string geo_field;
     // Off: a word keeps one position per document and field, the first, which says where it is and not how often.
     bool positions{true};
     // A document whose stored form would pass this many bytes is indexed whole but stored as {"_cut":true}; 0 for no

@@ -979,12 +979,110 @@ bool es_query(const jvalue& q, const es_context& c, query_node& out, es_error& e
         err = fail("[" + type + "] is not supported by socketley", "illegal_argument_exception");
         return false;
     }
-    if (type.starts_with("geo_"))
+    if (type == "geo_distance" || type == "geo_bounding_box" || type == "geo_polygon")
     {
-        err = fail("[" + type + "] is not served yet: socketley keeps geo points in `_geo`; filter on them through the "
-                   "Meilisearch API's _geoRadius",
-                   "illegal_argument_exception");
-        return false;
+        // The mapping's geo_point is the one field a document's point is kept in.
+        std::string field;
+        const jvalue* spec = nullptr;
+        for (const auto& [n, x] : b.members)
+            if (n != "distance" && n != "boost" && n != "_name" && n != "validation_method" && n != "distance_type" &&
+                n != "ignore_unmapped")
+            {
+                field = n;
+                spec = &x;
+            }
+        const auto it = c.types.find(field);
+        if (!spec || it == c.types.end() || it->second != "geo_point")
+        {
+            err = fail("failed to find geo_point field [" + field + "]", "query_shard_exception");
+            return false;
+        }
+        double lat = 0, lng = 0;
+        const auto point = [&](const jvalue& x, double& la, double& lo) {
+            if (x.k == jvalue::kind::object)
+            {
+                la = number_of(key_of(x, "lat"), 1e9);
+                lo = number_of(key_of(x, "lon") ? key_of(x, "lon") : key_of(x, "lng"), 1e9);
+            }
+            else if (x.k == jvalue::kind::array && x.items.size() >= 2)
+            {
+                lo = number_of(&x.items[0], 1e9);
+                la = number_of(&x.items[1], 1e9);
+            }
+            else if (x.k == jvalue::kind::string)
+            {
+                const size_t comma = x.s.find(',');
+                la = std::strtod(x.s.substr(0, comma).c_str(), nullptr);
+                lo = comma == std::string::npos ? 1e9 : std::strtod(x.s.substr(comma + 1).c_str(), nullptr);
+            }
+            return la >= -90 && la <= 90 && lo >= -180 && lo <= 180;
+        };
+        filter_node f;
+        f.field = "_geo";
+        if (type == "geo_distance")
+        {
+            const jvalue* d = key_of(b, "distance");
+            std::string text = d ? text_of(*d) : std::string();
+            double metres = 0;
+            const auto r = std::from_chars(text.data(), text.data() + text.size(), metres);
+            std::string unit(r.ptr, static_cast<size_t>(text.data() + text.size() - r.ptr));
+            while (!unit.empty() && unit.front() == ' ')
+                unit.erase(0, 1);
+            static const std::pair<std::string_view, double> units[] = {
+                {"km", 1000}, {"kilometers", 1000}, {"m", 1}, {"meters", 1}, {"", 1}, {"cm", 0.01}, {"mm", 0.001},
+                {"mi", 1609.344}, {"miles", 1609.344}, {"yd", 0.9144}, {"ft", 0.3048}, {"in", 0.0254},
+                {"nmi", 1852}, {"NM", 1852}};
+            bool known = false;
+            for (const auto& [u, f2] : units)
+                if (unit == u)
+                {
+                    metres *= f2;
+                    known = true;
+                }
+            if (!d || r.ec != std::errc{} || !known || !point(*spec, lat, lng))
+            {
+                err = fail("[geo_distance] requires a point and a distance such as 12km");
+                return false;
+            }
+            f.k = filter_node::kind::geo_radius;
+            f.geo = {lat, lng, metres};
+        }
+        else if (type == "geo_bounding_box")
+        {
+            double tl_lat = 0, tl_lng = 0, br_lat = 0, br_lng = 0;
+            const jvalue* tl = key_of(*spec, "top_left");
+            const jvalue* br = key_of(*spec, "bottom_right");
+            if (!tl || !br || !point(*tl, tl_lat, tl_lng) || !point(*br, br_lat, br_lng))
+            {
+                err = fail("[geo_bounding_box] requires top_left and bottom_right");
+                return false;
+            }
+            // Meilisearch's order: the top right corner, then the bottom left.
+            f.k = filter_node::kind::geo_box;
+            f.geo = {tl_lat, br_lng, br_lat, tl_lng};
+        }
+        else
+        {
+            const jvalue* pts = key_of(*spec, "points");
+            if (!pts || pts->k != jvalue::kind::array || pts->items.size() < 3)
+            {
+                err = fail("[geo_polygon] requires at least three points");
+                return false;
+            }
+            f.k = filter_node::kind::geo_polygon;
+            for (const jvalue& x : pts->items)
+            {
+                if (!point(x, lat, lng))
+                {
+                    err = fail("[geo_polygon] has a point that is not one");
+                    return false;
+                }
+                f.geo.push_back(lat);
+                f.geo.push_back(lng);
+            }
+        }
+        out = filter_query(std::move(f), boost);
+        return true;
     }
     err = fail("unknown query [" + type + "]", "parsing_exception");
     return false;

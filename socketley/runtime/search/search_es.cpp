@@ -207,6 +207,8 @@ std::string source_of(std::string_view stored, const source_filter& f, std::stri
     if (!json::json_reader(stored, json::json_policy{128, true, false, false}).document(d))
         return std::string(stored);
     std::erase_if(d.members, [&](const auto& m) {
+        if (m.first == "_es_v" || m.first == "_es_s")
+            return true;
         if (m.first != "_id")
             return false;
         if (id)
@@ -248,7 +250,7 @@ void dynamic_mapping(const jvalue& doc, jvalue& props)
     props.k = jvalue::kind::object;
     for (const auto& [name, v] : doc.members)
     {
-        if (name == "_id" || name == "_vectors")
+        if (name == "_id" || name == "_vectors" || name == "_es_v" || name == "_es_s")
             continue;
         bool known = false;
         for (const auto& m : props.members)
@@ -515,6 +517,86 @@ uint64_t search_run::es_delete(const std::string& uid, const std::vector<std::st
     return m_next_task - 1;
 }
 
+search_run::es_doc_state search_run::es_state(const std::string& uid, const std::string& key) const
+{
+    es_doc_state st;
+    const api_index* ix = find_index(uid);
+    if (!ix)
+        return st;
+    const auto v = ix->view_of_key(key);
+    const auto o = v ? v->find_key(key) : std::nullopt;
+    if (!o)
+        return st;
+    st.exists = true;
+    jvalue d;
+    if (json::json_reader(v->doc(*o).text, json::json_policy{128, true, false, false}).document(d))
+    {
+        if (const jvalue* x = es_at(d, "_es_v"))
+            st.version = std::atoll(text_of(*x).c_str());
+        if (const jvalue* x = es_at(d, "_es_s"))
+            st.seq = std::atoll(text_of(*x).c_str());
+    }
+    return st;
+}
+
+void search_run::es_stamp(json::jvalue& doc, const std::string& key, int64_t version, int64_t seq)
+{
+    std::erase_if(doc.members, [](const auto& kv) { return kv.first == "_id" || kv.first == "_es_v" || kv.first == "_es_s"; });
+    jvalue idv;
+    idv.k = jvalue::kind::string;
+    idv.s = key;
+    doc.members.emplace_back("_id", idv);
+    jvalue v;
+    v.k = jvalue::kind::number;
+    v.s = std::to_string(version);
+    doc.members.emplace_back("_es_v", v);
+    jvalue sq;
+    sq.k = jvalue::kind::number;
+    sq.s = std::to_string(seq);
+    doc.members.emplace_back("_es_s", sq);
+}
+
+int64_t search_run::es_next_seq()
+{
+    // Rising across restarts too: a sequence number is never below the clock's microseconds.
+    m_es_seq = std::max<int64_t>(m_es_seq + 1, wall_ms() * 1000);
+    return m_es_seq;
+}
+
+std::optional<std::string> search_run::es_conflict(const es_doc_state& st, const std::string& id,
+                                                   const std::map<std::string, std::string>& params,
+                                                   const json::jvalue* meta, int64_t& version) const
+{
+    // if_seq_no and if_primary_term name the write the client read; version and version_type=external one it keeps.
+    const auto param = [&](const char* k) -> std::optional<std::string> {
+        if (meta)
+            if (const jvalue* x = es_at(*meta, k))
+                return text_of(*x);
+        if (const auto it = params.find(k); it != params.end())
+            return it->second;
+        return std::nullopt;
+    };
+    if (const auto s = param("if_seq_no"))
+    {
+        const int64_t want = std::atoll(s->c_str());
+        if (!st.exists || st.seq != want)
+            return "[" + id + "]: version conflict, required seqNo [" + *s + "], primary term [1]. " +
+                   (st.exists ? "current document has seqNo [" + std::to_string(st.seq) + "] and primary term [1]"
+                              : std::string("but no document was found"));
+    }
+    version = st.exists ? st.version + 1 : 1;
+    const auto type = param("version_type");
+    if (const auto v = param("version"); v && type && (*type == "external" || *type == "external_gte"))
+    {
+        const int64_t given = std::atoll(v->c_str());
+        if (st.exists && (*type == "external" ? given <= st.version : given < st.version))
+            return "[" + id + "]: version conflict, current version [" + std::to_string(st.version) +
+                   "] is higher or equal to the one provided [" + *v + "]";
+        version = given;
+    }
+    return std::nullopt;
+}
+
 bool search_run::es_exists(const std::string& uid, const std::string& key) const
 {
     const api_index* ix = find_index(uid);
@@ -684,6 +766,32 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
             from_url.members.emplace_back("query_string", qs);
             query = &from_url;
         }
+    // A knn search option beside the query: the two found as one, their scores summed, as ES 8 does.
+    jvalue with_knn;
+    if (const jvalue* knn = es_at(body, "knn"))
+    {
+        jvalue should;
+        should.k = jvalue::kind::array;
+        if (query)
+            should.items.push_back(*query);
+        const auto add = [&](const jvalue& spec) {
+            jvalue one;
+            one.k = jvalue::kind::object;
+            one.members.emplace_back("knn", spec);
+            should.items.push_back(std::move(one));
+        };
+        if (knn->k == jvalue::kind::array)
+            for (const jvalue& x : knn->items)
+                add(x);
+        else
+            add(*knn);
+        jvalue b;
+        b.k = jvalue::kind::object;
+        b.members.emplace_back("should", should);
+        with_knn.k = jvalue::kind::object;
+        with_knn.members.emplace_back("bool", b);
+        query = &with_knn;
+    }
     std::vector<agg_part> agg_parts, agg_all;
     std::vector<agg_request> agg_reqs;
     for (api_index* ix : targets)
@@ -1438,8 +1546,9 @@ search_run::response search_run::route_es(request& r)
             else if (!o)
                 docs += "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"found\":false}";
             else
-                docs += "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) +
-                        ",\"_version\":1,\"_seq_no\":0,\"_primary_term\":1,\"found\":true" +
+                docs += "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" +
+                        std::to_string(es_state(uid, key).version) + ",\"_seq_no\":" +
+                        std::to_string(es_state(uid, key).seq) + ",\"_primary_term\":1,\"found\":true" +
                         (f.none ? std::string() : ",\"_source\":" + source_of(v->doc(*o).text, f, nullptr)) + "}";
             return true;
         };
@@ -1591,6 +1700,123 @@ search_run::response search_run::route_es(request& r)
         return ok(es_result_json(res, body, params, (now_ns() - t0) / 1'000'000, head));
     }
 
+    if (first == "_reindex" && m == "POST")
+    {
+        jvalue body;
+        if (!read_body(body))
+            return fail(400, "parse_exception", "request body is required");
+        const jvalue* src = es_at(body, "source");
+        const jvalue* dst = es_at(body, "dest");
+        if (!src || !dst || !es_at(*src, "index") || !es_at(*dst, "index"))
+            return fail(400, "action_request_validation_exception", "Validation Failed: 1: source and dest indexes are required;");
+        if (es_at(body, "script"))
+            return fail(400, "illegal_argument_exception", "[script] is not supported: socketley runs no scripts");
+        const jvalue* si = es_at(*src, "index");
+        std::string names;
+        if (si->k == jvalue::kind::array)
+            for (const jvalue& x : si->items)
+                names += (names.empty() ? "" : ",") + text_of(x);
+        else
+            names = text_of(*si);
+        const std::string dest = text_of(*es_at(*dst, "index"));
+        std::string why;
+        if (!es_index_name(dest, why))
+            return fail(400, "invalid_index_name_exception", "Invalid index name [" + dest + "], " + why);
+        es_error err;
+        const auto targets = es_targets(names, err, true);
+        if (targets.empty())
+            return es_fail(r, err.status == 404 ? err : es_error{404, "index_not_found_exception", "no such index [" + names + "]"});
+        for (api_index* ix : targets)
+            if (auto e = auth("search", ix->uid))
+                return *e;
+        if (auto e = auth("documents.add", dest))
+            return *e;
+        const int64_t t0 = now_ns();
+        es_result res;
+        res.keep_all = true;
+        jvalue only;
+        only.k = jvalue::kind::object;
+        if (const jvalue* qq = es_at(*src, "query"))
+            only.members.emplace_back("query", *qq);
+        if (!es_search(targets, only, params, res, err, nullptr))
+            return es_fail(r, err);
+        std::vector<uint64_t> waits;
+        es_auto_create(dest, waits);
+        // The documents as they are, `_id` kept, written to the destination in batches of 10,000.
+        std::string batch;
+        size_t n = 0, total = 0;
+        for (const es_hit& h : res.hits)
+        {
+            batch += (batch.empty() ? "" : ",") + std::string(h.v->doc(h.o).text);
+            ++n;
+            ++total;
+            if (n == 10000)
+            {
+                waits.push_back(es_write(dest, "[" + batch + "]", n, false, w));
+                batch.clear();
+                n = 0;
+            }
+        }
+        if (n)
+            waits.push_back(es_write(dest, "[" + batch + "]", n, false, w));
+        const std::string done = "{\"took\":" + std::to_string((now_ns() - t0) / 1'000'000) +
+                                 ",\"timed_out\":false,\"total\":" + std::to_string(total) + ",\"updated\":0,\"created\":" +
+                                 std::to_string(total) +
+                                 ",\"deleted\":0,\"batches\":1,\"version_conflicts\":0,\"noops\":0,\"retries\":"
+                                 "{\"bulk\":0,\"search\":0},\"throttled_millis\":0,\"requests_per_second\":-1.0,"
+                                 "\"throttled_until_millis\":0,\"failures\":[]}";
+        return es_wait(r, waits, [this, r, done] { return es_out(r, 200, done); });
+    }
+    if (first == "_analyze" || (p.size() == 2 && p[1] == "_analyze"))
+    {
+        jvalue body;
+        if (!read_body(body))
+            return fail(400, "parse_exception", "request body is not JSON");
+        const jvalue* text = es_at(body, "text");
+        if (!text)
+            return fail(400, "action_request_validation_exception", "Validation Failed: 1: text is missing;");
+        // The index's own cutting where one is named, the default rules otherwise.
+        std::shared_ptr<const text_cutter> cutter;
+        if (p.size() == 2)
+        {
+            const api_index* ix = find_index(p[0]);
+            if (!ix)
+                return fail(404, "index_not_found_exception", "no such index [" + p[0] + "]");
+            if (auto e = auth("indexes.get", p[0]))
+                return *e;
+            cutter = ix->current()->cutter;
+        }
+        else if (auto e = auth("version"))
+            return *e;
+        if (!cutter)
+            cutter = std::make_shared<text_cutter>();
+        std::vector<std::string> texts;
+        if (text->k == jvalue::kind::array)
+            for (const jvalue& x : text->items)
+                texts.push_back(text_of(x));
+        else
+            texts.push_back(text_of(*text));
+        std::string tokens;
+        uint32_t position = 0;
+        size_t base = 0;
+        for (const std::string& t : texts)
+        {
+            std::vector<piece> ps;
+            cutter->cut_into(t, ps);
+            for (const piece& pc : ps)
+            {
+                if (pc.kind != piece_kind::word)
+                    continue;
+                tokens += (tokens.empty() ? "{" : ",{") + std::string("\"token\":") + q(pc.lemma) +
+                          ",\"start_offset\":" + std::to_string(base + pc.start) + ",\"end_offset\":" +
+                          std::to_string(base + pc.start + pc.len) + ",\"type\":\"<ALPHANUM>\",\"position\":" +
+                          std::to_string(position++) + "}";
+            }
+            base += t.size() + 1;
+            position += 100;
+        }
+        return ok("{\"tokens\":[" + tokens + "]}");
+    }
     if (first == "_refresh" || first == "_flush" || first == "_forcemerge")
     {
         std::vector<uint64_t> waits;
@@ -1948,8 +2174,9 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         const std::string src = source_of(v->doc(*o).text, f, nullptr);
         if (action == "_source")
             return ok(src);
-        return ok("{\"_index\":" + q(uid) + ",\"_id\":" + q(id) +
-                  ",\"_version\":1,\"_seq_no\":0,\"_primary_term\":1,\"found\":true" +
+        const es_doc_state st = es_state(uid, key);
+        return ok("{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + std::to_string(st.version) +
+                  ",\"_seq_no\":" + std::to_string(st.seq) + ",\"_primary_term\":1,\"found\":true" +
                   (f.none ? std::string() : ",\"_source\":" + src) + "}");
     }
     std::vector<uint64_t> waits;
@@ -1957,11 +2184,16 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
     if (m == "DELETE")
     {
         const std::string key = es_key(id);
-        const bool had = es_exists(uid, key);
+        const es_doc_state st = es_state(uid, key);
+        const bool had = st.exists;
+        int64_t version = 1;
+        if (const auto c = es_conflict(st, id, params, nullptr, version))
+            return fail(409, "version_conflict_engine_exception", *c);
         waits.push_back(es_delete(uid, {key}));
-        const std::string body = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":2,\"result\":\"" +
-                                 (had ? "deleted" : "not_found") + "\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},"
-                                 "\"_seq_no\":" + std::to_string(++m_es_seq) + ",\"_primary_term\":1}";
+        const std::string body = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + std::to_string(version) +
+                                 ",\"result\":\"" + (had ? "deleted" : "not_found") +
+                                 "\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},"
+                                 "\"_seq_no\":" + std::to_string(es_next_seq()) + ",\"_primary_term\":1}";
         const int status = had ? 200 : 404;
         return wait ? es_wait(r, waits, [this, r, body, status] { return es_out(r, status, body); }) : ok(body, status);
     }
@@ -1973,7 +2205,11 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         if (es_at(body, "script"))
             return fail(400, "illegal_argument_exception", "[script] is not supported: socketley runs no scripts");
         const std::string key = es_key(id);
-        const bool had = es_exists(uid, key);
+        const es_doc_state st = es_state(uid, key);
+        const bool had = st.exists;
+        int64_t version = 1;
+        if (const auto c = es_conflict(st, id, params, nullptr, version))
+            return fail(409, "version_conflict_engine_exception", *c);
         const jvalue* doc = es_at(body, "doc");
         const jvalue* upsert = es_at(body, "upsert");
         const jvalue* as_upsert = es_at(body, "doc_as_upsert");
@@ -1994,18 +2230,15 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
             return fail(400, "action_request_validation_exception", "Validation Failed: 1: script or doc is missing;");
         if (next.k != jvalue::kind::object)
             return fail(400, "mapper_parsing_exception", "failed to parse: [doc] is not an object");
-        std::erase_if(next.members, [](const auto& kv) { return kv.first == "_id"; });
-        jvalue idv;
-        idv.k = jvalue::kind::string;
-        idv.s = key;
-        next.members.emplace_back("_id", idv);
+        const int64_t seq = es_next_seq();
+        es_stamp(next, key, version, seq);
         std::string text = "[";
         write_json(text, next);
         waits.push_back(es_write(uid, text + "]", 1, update, w));
-        const std::string out = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + (had ? "2" : "1") +
+        const std::string out = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + std::to_string(version) +
                                 ",\"result\":\"" + (had ? "updated" : "created") +
                                 "\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},\"_seq_no\":" +
-                                std::to_string(++m_es_seq) + ",\"_primary_term\":1}";
+                                std::to_string(seq) + ",\"_primary_term\":1}";
         const int status = had ? 200 : 201;
         return wait ? es_wait(r, waits, [this, r, out, status] { return es_out(r, status, out); }) : ok(out, status);
     }
@@ -2024,22 +2257,25 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         std::erase(id, '-');
     }
     const std::string key = es_key(id);
-    const bool had = es_exists(uid, key);
+    const es_doc_state st = es_state(uid, key);
+    const bool had = st.exists;
     const bool create = action == "_create" || (params.count("op_type") && params.at("op_type") == "create");
     if (create && had)
         return fail(409, "version_conflict_engine_exception",
-                    "[" + id + "]: version conflict, document already exists (current version [1])");
-    jvalue idv;
-    idv.k = jvalue::kind::string;
-    idv.s = key;
-    body.members.emplace_back("_id", idv);
+                    "[" + id + "]: version conflict, document already exists (current version [" +
+                        std::to_string(st.version) + "])");
+    int64_t version = 1;
+    if (const auto c = es_conflict(st, id, params, nullptr, version))
+        return fail(409, "version_conflict_engine_exception", *c);
+    const int64_t seq = es_next_seq();
+    es_stamp(body, key, version, seq);
     std::string text = "[";
     write_json(text, body);
     waits.push_back(es_write(uid, text + "]", 1, false, w));
-    const std::string out = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + (had ? "2" : "1") +
+    const std::string out = "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" + std::to_string(version) +
                             ",\"result\":\"" + (had ? "updated" : "created") +
                             "\",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},\"_seq_no\":" +
-                            std::to_string(++m_es_seq) + ",\"_primary_term\":1}";
+                            std::to_string(seq) + ",\"_primary_term\":1}";
     const int status = had ? 200 : 201;
     return wait ? es_wait(r, waits, [this, r, out, status] { return es_out(r, status, out); }) : ok(out, status);
 }
@@ -2063,6 +2299,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         int status{0};
         std::string error_type, error_reason;
         std::string result;
+        int64_t version{1}, seq{0};
     };
     std::vector<item> items;
     std::vector<uint64_t> waits;
@@ -2086,10 +2323,10 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
     };
     std::set<std::string> created_here;
     // What earlier lines of this bulk wrote or deleted, which later lines see as ES's would.
-    std::map<std::pair<std::string, std::string>, bool> written;
-    const auto exists = [&](const std::string& index, const std::string& key) {
+    std::map<std::pair<std::string, std::string>, es_doc_state> written;
+    const auto state = [&](const std::string& index, const std::string& key) {
         const auto it = written.find({index, key});
-        return it != written.end() ? it->second : es_exists(index, key);
+        return it != written.end() ? it->second : es_state(index, key);
     };
     std::string_view rest = r.body;
     while (!rest.empty())
@@ -2154,8 +2391,18 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         if (it.op == "delete")
         {
             const std::string key = es_key(it.id);
-            const bool had = exists(it.index, key);
-            written[{it.index, key}] = false;
+            const es_doc_state st = state(it.index, key);
+            const bool had = st.exists;
+            if (const auto c = es_conflict(st, it.id, params, &meta, it.version))
+            {
+                it.status = 409;
+                it.error_type = "version_conflict_engine_exception";
+                it.error_reason = *c;
+                items.push_back(std::move(it));
+                continue;
+            }
+            it.seq = es_next_seq();
+            written[{it.index, key}] = es_doc_state{};
             it.status = had ? 200 : 404;
             it.result = had ? "deleted" : "not_found";
             if (cur.index != it.index || cur.kind != 2)
@@ -2182,7 +2429,8 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             std::erase(it.id, '-');
         }
         const std::string key = es_key(it.id);
-        const bool had = exists(it.index, key);
+        const es_doc_state st = state(it.index, key);
+        const bool had = st.exists;
         int kind = 0;
         if (it.op == "update")
         {
@@ -2222,7 +2470,16 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
         {
             it.status = 409;
             it.error_type = "version_conflict_engine_exception";
-            it.error_reason = "[" + it.id + "]: version conflict, document already exists (current version [1])";
+            it.error_reason = "[" + it.id + "]: version conflict, document already exists (current version [" +
+                              std::to_string(st.version) + "])";
+            items.push_back(std::move(it));
+            continue;
+        }
+        if (const auto c = es_conflict(st, it.id, params, &meta, it.version))
+        {
+            it.status = 409;
+            it.error_type = "version_conflict_engine_exception";
+            it.error_reason = *c;
             items.push_back(std::move(it));
             continue;
         }
@@ -2234,11 +2491,8 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             items.push_back(std::move(it));
             continue;
         }
-        std::erase_if(doc.members, [](const auto& kv) { return kv.first == "_id"; });
-        jvalue idv;
-        idv.k = jvalue::kind::string;
-        idv.s = key;
-        doc.members.emplace_back("_id", idv);
+        it.seq = es_next_seq();
+        es_stamp(doc, key, it.version, it.seq);
         if (cur.index != it.index || cur.kind != kind)
             flush();
         cur.index = it.index;
@@ -2247,7 +2501,7 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
             cur.docs += ',';
         write_json(cur.docs, doc);
         ++cur.n;
-        written[{it.index, key}] = true;
+        written[{it.index, key}] = es_doc_state{true, it.version, it.seq};
         it.status = had ? 200 : 201;
         it.result = had ? "updated" : "created";
         items.push_back(std::move(it));
@@ -2266,9 +2520,9 @@ search_run::response search_run::es_bulk(request& r, who& w, const request& auth
                     ",\"reason\":" + q(it.error_reason) + ",\"index\":" + q(it.index) + "}}}";
             continue;
         }
-        list += ",\"_version\":" + std::string(it.result == "updated" || it.result == "deleted" ? "2" : "1") +
-                ",\"result\":" + q(it.result) + ",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},\"_seq_no\":" +
-                std::to_string(++m_es_seq) + ",\"_primary_term\":1,\"status\":" + std::to_string(it.status) + "}}";
+        list += ",\"_version\":" + std::to_string(it.version) + ",\"result\":" + q(it.result) +
+                ",\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0},\"_seq_no\":" + std::to_string(it.seq) +
+                ",\"_primary_term\":1,\"status\":" + std::to_string(it.status) + "}}";
     }
     const std::string out = "{\"errors\":" + std::string(errors ? "true" : "false") + ",\"took\":" +
                             std::to_string((now_ns() - t0) / 1'000'000) + ",\"items\":[" + list + "]}";
