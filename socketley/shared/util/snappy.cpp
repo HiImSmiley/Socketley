@@ -284,4 +284,24 @@ bool decompress_java(std::string_view in, std::string& out, size_t limit)
     return true;
 }
 
+void compress_java(std::string_view in, std::string& out)
+{
+    auto be32 = [&](uint32_t v) {
+        for (int k = 3; k >= 0; --k)
+            out.push_back(static_cast<char>(v >> (8 * k)));
+    };
+    out.append(java_magic);
+    be32(1);   // version
+    be32(1);   // the oldest version that reads it
+    constexpr size_t block_max = 32u << 10;
+    std::string block(bound(block_max), '\0');
+    for (size_t at = 0; at < in.size(); at += block_max)
+    {
+        const size_t n = std::min(block_max, in.size() - at);
+        const size_t c = compress(reinterpret_cast<const uint8_t*>(in.data() + at), n, reinterpret_cast<uint8_t*>(block.data()));
+        be32(static_cast<uint32_t>(c));
+        out.append(block.data(), c);
+    }
+}
+
 }   // namespace socketley::snappy

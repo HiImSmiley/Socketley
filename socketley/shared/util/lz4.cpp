@@ -276,4 +276,38 @@ bool decompress_frames(std::string_view in, std::string& out, size_t limit)
     return true;
 }
 
+void compress_frame(std::string_view in, std::string& out)
+{
+    auto le32 = [&](uint32_t v) {
+        for (int k = 0; k < 4; ++k)
+            out.push_back(static_cast<char>(v >> (8 * k)));
+    };
+    constexpr size_t block_max = 64u << 10;
+    le32(frame_magic);
+    // FLG: version 01, independent blocks; BD: 64 KiB blocks. The header's checksum is XXH32's second byte over them.
+    const size_t head = out.size();
+    out.push_back(static_cast<char>(0x60));
+    out.push_back(static_cast<char>(0x40));
+    out.push_back(static_cast<char>((xxhash::xxh32(out.data() + head, 2) >> 8) & 0xff));
+    std::string block(bound(block_max), '\0');
+    for (size_t at = 0; at < in.size(); at += block_max)
+    {
+        const size_t n = std::min(block_max, in.size() - at);
+        const auto* src = reinterpret_cast<const uint8_t*>(in.data() + at);
+        const size_t c = compress(src, n, reinterpret_cast<uint8_t*>(block.data()));
+        if (c > 0 && c < n)
+        {
+            le32(static_cast<uint32_t>(c));
+            out.append(block.data(), c);
+        }
+        else
+        {
+            // Stored: the size with its high bit set, then the bytes as they are.
+            le32(static_cast<uint32_t>(n) | 0x80000000u);
+            out.append(in.data() + at, n);
+        }
+    }
+    le32(0);
+}
+
 }   // namespace socketley::lz4

@@ -36,5 +36,8 @@ inline constexpr std::string_view java_magic{"\x82SNAPPY\0", 8};
 // What a Kafka client sent as snappy: snappy-java's framing when it begins with its magic, else one block (librdkafka
 // writes either). Appends to `out`; false for either form malformed, or opening to more than `limit` bytes in all.
 bool decompress_java(std::string_view in, std::string& out, size_t limit);
+// `in` in snappy-java's framing appended to `out`, as Kafka's Java producer writes it: its 16-byte header, then
+// blocks of at most 32 KiB, each compressed and behind its big-endian length.
+void compress_java(std::string_view in, std::string& out);
 
 }   // namespace socketley::snappy

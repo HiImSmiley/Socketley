@@ -18,6 +18,11 @@ inline constexpr size_t open_limit = 64u << 20;
 bool open_records(const char* batch, const batch_view& b, std::string& buf, std::string_view& records, const char*& why,
                   size_t limit = open_limit);
 
+// `in`, a batch's records, compressed with `c` into `out`: gzip, snappy-java's framing (what the Java client reads),
+// lz4's frame (KIP-57). zstd has no writer here and is written as lz4, which `c` then says. False only for a codec
+// Kafka does not have.
+bool compress_records(codec& c, std::string_view in, std::string& out);
+
 // Every record of `b`, opened first when compressed: false as for_each_record and open_records are.
 template <class F>
 bool for_each_record_opened(const char* batch, const batch_view& b, std::string& buf, F&& fn, const char*& why)
