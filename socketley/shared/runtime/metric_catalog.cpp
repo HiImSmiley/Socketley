@@ -54,6 +54,31 @@ constexpr field member(std::string_view key, const family& f, std::string_view l
     return field{key, f, label, value};
 }
 
+// A family of figures named by the rest of their keys, after `key`: one label, or two (`a/b`).
+constexpr field labeled(std::string_view key, const family& f, std::string_view label, std::string_view label2 = {})
+{
+    return field{key, f, label, {}, merge::sum, true, false, label2};
+}
+
+std::string decode_label_value(std::string_view v)
+{
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+    {
+        unsigned x = 0;
+        if (v[i] == '%' && i + 2 < v.size() &&
+            std::from_chars(v.data() + i + 1, v.data() + i + 3, x, 16).ec == std::errc{})
+        {
+            out += static_cast<char>(x);
+            i += 2;
+        }
+        else
+            out += v[i];
+    }
+    return out;
+}
+
 // A figure left to the catch-all family, named for how its shards merge.
 constexpr field unnamed(std::string_view key, merge how)
 {
@@ -745,14 +770,37 @@ constexpr field search_fields[] = {
     histogram("task_latency", "socketley_search_task_seconds", "The time each task took, from its start to its end."),
 };
 
+constexpr family stream_requests{"socketley_stream_requests_total", kind::counter, "Kafka requests a stream answered, by API."};
+constexpr family stream_errors{"socketley_stream_request_errors_total", kind::counter,
+                               "Errors a stream answered, by API and Kafka error code."};
+constexpr family stream_topic_in{"socketley_stream_topic_bytes_in_total", kind::counter, "Bytes produced to a topic."};
+constexpr family stream_topic_out{"socketley_stream_topic_bytes_out_total", kind::counter,
+                                  "Bytes of a topic's records sent to consumers."};
+constexpr family stream_topic_size{"socketley_stream_topic_size_bytes", kind::gauge, "Bytes a topic's logs hold."};
+constexpr family stream_group_members{"socketley_stream_group_members", kind::gauge, "Members of a consumer group."};
+constexpr family stream_group_lag{"socketley_stream_group_lag", kind::gauge,
+                                  "Records a group's committed offsets are behind each topic's end, summed over its "
+                                  "partitions."};
+
 constexpr field stream_fields[] = {
+    labeled("api_requests.", stream_requests, "api"),
+    labeled("api_errors.", stream_errors, "api", "code"),
+    labeled("topic_bytes_in.", stream_topic_in, "topic"),
+    labeled("topic_bytes_out.", stream_topic_out, "topic"),
+    labeled("topic_size.", stream_topic_size, "topic"),
+    labeled("group_members.", stream_group_members, "group"),
+    labeled("group_lag.", stream_group_lag, "group", "topic"),
+    gauge("consumer_lag_sum", "socketley_stream_consumer_lag", "Records the groups a stream's shards coordinate are behind, summed."),
+    gauge("consumer_lag_max", "socketley_stream_consumer_lag_max", "The most records one partition of a group is behind.",
+          merge::max),
     gauge("topics", "socketley_stream_topics", "Topics a stream holds.", merge::first),
     gauge("partitions_leader", "socketley_stream_partitions_leader", "Partitions a stream's shards lead."),
     gauge("partitions_offline", "socketley_stream_partitions_offline", "Partitions whose log a write or sync error took offline."),
     gauge("log_segments", "socketley_stream_log_segments", "Segment files the partitions' logs are kept in."),
     gauge("log_bytes", "socketley_stream_log_bytes", "Bytes the partitions' logs hold on disk."),
     gauge("groups", "socketley_stream_groups", "Consumer groups a stream's shards coordinate."),
-    counter("requests", "socketley_stream_requests_total", "Kafka requests a stream answered."),
+    // The total, also by API in socketley_stream_requests_total{api}.
+    unnamed("requests", merge::sum),
     counter("records_in", "socketley_stream_records_in_total", "Records produced to a stream."),
     counter("batches_in", "socketley_stream_batches_in_total", "Record batches produced to a stream."),
     counter("zero_copy_bytes", "socketley_stream_zero_copy_bytes_total", "Bytes of records sent to consumers by sendfile."),
@@ -1041,7 +1089,7 @@ void emit_histogram(const field& f, uint16_t index, const source& r, sink_ref ou
 
 void emit(const type_entry& e, std::span<const source> runtimes, sink_ref out)
 {
-    label ls[2];
+    label ls[3];
     const auto fields = e.fields;
     for (size_t i = 0; i < fields.size();)
     {
@@ -1063,12 +1111,42 @@ void emit(const type_entry& e, std::span<const source> runtimes, sink_ref out)
                 const field& f = fields[k];
                 if (f.prefix)
                 {
+                    // At most max_series_per_prefix series of this runtime's, the rest one `_other`.
+                    size_t written = 0;
+                    uint64_t rest = 0;
+                    bool any_rest = false;
+                    std::string a, b;
                     for (const figures::other& o : r.fig->m_other)
                         if (o.prefix_field == static_cast<int16_t>(k))
                         {
-                            ls[1] = {f.label_name, r.fig->key_of(o).substr(f.key.size())};
-                            out(series::of(f.fam, std::span<const label>(ls, 2), o.value));
+                            if (written >= max_series_per_prefix)
+                            {
+                                rest += o.value;
+                                any_rest = true;
+                                continue;
+                            }
+                            ++written;
+                            const std::string_view v = r.fig->key_of(o).substr(f.key.size());
+                            if (f.label2_name.empty())
+                            {
+                                a = decode_label_value(v);
+                                ls[1] = {f.label_name, a};
+                                out(series::of(f.fam, std::span<const label>(ls, 2), o.value));
+                                continue;
+                            }
+                            const size_t slash = v.find('/');
+                            a = decode_label_value(v.substr(0, slash));
+                            b = slash == std::string_view::npos ? std::string() : decode_label_value(v.substr(slash + 1));
+                            ls[1] = {f.label_name, a};
+                            ls[2] = {f.label2_name, b};
+                            out(series::of(f.fam, std::span<const label>(ls, 3), o.value));
                         }
+                    if (any_rest)
+                    {
+                        ls[1] = {f.label_name, "_other"};
+                        ls[2] = {f.label2_name, "_other"};
+                        out(series::of(f.fam, std::span<const label>(ls, f.label2_name.empty() ? 2 : 3), rest));
+                    }
                     continue;
                 }
                 if (f.fam.type == kind::histogram)

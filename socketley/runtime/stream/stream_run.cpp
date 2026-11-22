@@ -27,6 +27,7 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/runtime/stats_text.h"
+#include "../../shared/runtime/metric_catalog.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/json/json_escape.h"
@@ -708,6 +709,8 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
             c->answers_in_order.push_back({seglog::load_be32(frame.data() + 4), false, {}});
         c->held_frame = static_cast<uint32_t>(pos + 4 + static_cast<size_t>(n));
         ++m_c.requests;
+        if (const int16_t api = static_cast<int16_t>(seglog::load_be16(frame.data())); api >= 0 && api < 128)
+            ++m_api_requests[static_cast<size_t>(api)];
         const auto began = std::chrono::steady_clock::now();
         const bool now = handle(c, frame);
         // request_percentage: the milliseconds of the loop's time a request took, against a percentage of each second.
@@ -2268,6 +2271,7 @@ void stream_run::gather_lag_stats()
         if (!*alive)
             return;
         uint64_t sum = 0, max = 0, n = 0;
+        std::map<std::pair<std::string, std::string>, uint64_t> by;
         // group, topic, partition, committed, end a line; an end of -1 is a partition no shard answered for.
         for (size_t at = 0; at < lines.size();)
         {
@@ -2286,6 +2290,9 @@ void stream_run::gather_lag_stats()
             if (committed < 0 || end < 0)
                 continue;
             const uint64_t lag = end > committed ? static_cast<uint64_t>(end - committed) : 0;
+            const size_t t1 = line.find('\t'), t2 = t1 == std::string_view::npos ? t1 : line.find('\t', t1 + 1);
+            if (t2 != std::string_view::npos)
+                by[{std::string(line.substr(0, t1)), std::string(line.substr(t1 + 1, t2 - t1 - 1))}] += lag;
             sum += lag;
             max = std::max(max, lag);
             ++n;
@@ -2293,6 +2300,7 @@ void stream_run::gather_lag_stats()
         m_lag_sum = sum;
         m_lag_max = max;
         m_lag_partitions = n;
+        m_lag_by = std::move(by);
     };
     socketley::bytes::writer lw(command_prefix);
     lw.u8(static_cast<uint8_t>(verb::lag));
@@ -3266,6 +3274,39 @@ std::string stream_run::stats() const
     st::put(out, "compaction_runs", m_compactions);
     st::put(out, "compaction_bytes", m_compacted_bytes);
     st::put(out, "recovered_torn_bytes", m_c.torn_bytes);
+    // The labelled families (metric_catalog's prefixed fields): by API, by API and code, by topic, by group.
+    namespace mc = socketley::metric_catalog;
+    for (const auto& s : k::api_specs)
+        if (s.key >= 0 && s.key < 128 && m_api_requests[static_cast<size_t>(s.key)])
+            st::put(out, std::string("api_requests.") + s.name, m_api_requests[static_cast<size_t>(s.key)]);
+    for (const auto& [kc, n] : m_api_errors)
+    {
+        const auto api = static_cast<int16_t>(kc >> 16);
+        const char* name = "Unknown";
+        for (const auto& s : k::api_specs)
+            if (s.key == api)
+                name = s.name;
+        st::put(out, std::string("api_errors.") + name + "/" + std::to_string(static_cast<int16_t>(kc & 0xffff)), n);
+    }
+    std::map<std::string, uint64_t> sizes;
+    for (const auto& [tname, ps] : m_parts)
+        for (const auto& p : ps)
+            if (p && p->log)
+                sizes[tname] += p->log->bytes();
+    for (const auto& [tname, bytes] : sizes)
+        st::put(out, "topic_size." + mc::encode_label_value(tname), bytes);
+    for (const auto& [tname, io] : m_topic_bytes)
+    {
+        if (io.first)
+            st::put(out, "topic_bytes_in." + mc::encode_label_value(tname), io.first);
+        if (io.second)
+            st::put(out, "topic_bytes_out." + mc::encode_label_value(tname), io.second);
+    }
+    for (const auto& [gid, g] : m_groups.all())
+        st::put(out, "group_members." + mc::encode_label_value(gid),
+                g->kind == group_kind::consumer && g->cg ? g->cg->members.size() : g->members.size());
+    for (const auto& [gt, lag] : m_lag_by)
+        st::put(out, "group_lag." + mc::encode_label_value(gt.first) + "/" + mc::encode_label_value(gt.second), lag);
     return out;
 }
 

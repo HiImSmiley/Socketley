@@ -8,6 +8,7 @@
 //
 // Under --no-cluster every shard answers as broker 0 on -p: what another shard leads is asked of it as a Kafka request
 // of its own, and a fetch has the leading shard name the span of its file, which this shard then sends by sendfile.
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -602,6 +603,18 @@ private:
     // The disk under --dir has less than min_free_disk_bytes free, as last looked at.
     bool m_disk_low{false};
     uint64_t m_lag_sum{0}, m_lag_max{0}, m_lag_partitions{0};
+    // The lag of each (group, topic) this shard coordinates, as of the last gather, for the labelled family.
+    std::map<std::pair<std::string, std::string>, uint64_t> m_lag_by;
+    // Requests by API key, errors answered by API and code, and bytes in and out by topic: the labelled families of
+    // the metrics catalog (S11), each written as a prefixed key of the stats text.
+    std::array<uint64_t, 128> m_api_requests{};
+    std::map<uint32_t, uint64_t> m_api_errors;
+    std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> m_topic_bytes;
+    void count_error(int16_t api, int16_t code)
+    {
+        if (code != 0)
+            ++m_api_errors[(static_cast<uint32_t>(static_cast<uint16_t>(api)) << 16) | static_cast<uint16_t>(code)];
+    }
     uint32_t coordinator_shard(std::string_view group) const;
     // Up to `count` records from `from`: u32 n, u64 next, then each u64 offset, u64 timestamp, bytes key, bytes value,
     // and with `headers` a u32 count and each header's key and value after it.

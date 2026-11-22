@@ -925,6 +925,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             if (e)
             {
                 pr.error_code = e;
+                count_error(0, e);
                 continue;
             }
             int64_t ts_before = INT64_MAX, ts_after = 3600000;
@@ -1031,6 +1032,10 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 batches.emplace_back(at, b.size());
                 at += b.size();
             }
+            if (!e)
+                m_topic_bytes[tm->name].first += n;
+            else
+                count_error(0, e);
             int64_t wait_end = -1;
             bool first = true;
             for (const auto& [at, len] : batches)
@@ -1422,6 +1427,22 @@ int16_t stream_run::open_fetch_session(fetch_wait& w)
 
 void stream_run::close_fetch_answer(fetch_wait& w, k::FetchResponse& resp)
 {
+    // Every answer to a fetch passes here: its errors and bytes counted by topic before a session trims it.
+    for (const auto& tr : resp.responses)
+    {
+        std::string name(tr.topic);
+        if (name.empty())
+            if (const topic_meta* tm = m_topics.find(tr.topic_id))
+                name = tm->name;
+        uint64_t bytes = 0;
+        for (const auto& pd : tr.partitions)
+        {
+            count_error(1, pd.error_code);
+            bytes += pd.records.size();
+        }
+        if (bytes)
+            m_topic_bytes[name].second += bytes;
+    }
     if (!w.session)
         return;
     fetch_session& s = *w.session;

@@ -86,9 +86,36 @@ struct field
     bool             prefix{false};
     // Named and still in the catch-all as well, because a series the catch-all carried before stays.
     bool             also_stat{false};
+    // A prefixed key whose rest is two values, `a/b`, each percent-encoded where it holds '/', ':' or '%': this the
+    // second's label ({api,code}, {group,topic}).
+    std::string_view label2_name{};
     // A histogram of fine_latency_histogram's buckets (a microsecond first) rather than latency_histogram's.
     bool             fine{false};
 };
+
+// How many series one prefixed field of one runtime writes; the rest are summed into one labelled `_other`, so a
+// client naming endless topics or groups cannot grow the scrape without bound.
+inline constexpr size_t max_series_per_prefix = 256;
+
+// A label value as a prefixed key carries it: '%', '/', ':', and line breaks written %XX.
+inline std::string encode_label_value(std::string_view v)
+{
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(v.size());
+    for (const char ch : v)
+    {
+        if (ch == '%' || ch == '/' || ch == ':' || ch == '\n' || ch == '\r')
+        {
+            out += '%';
+            out += hex[static_cast<unsigned char>(ch) >> 4];
+            out += hex[static_cast<unsigned char>(ch) & 15];
+        }
+        else
+            out += ch;
+    }
+    return out;
+}
 
 struct type_entry
 {
