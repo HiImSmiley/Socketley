@@ -2269,6 +2269,40 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
         r(status::access_denied, {});
         return;
     }
+    // A Security Descriptor given with the CREATE (SecD) is taken as SET_INFO takes one: only when it says what the
+    // rights already do. It is checked first, then the CREATE goes on without it.
+    for (auto it = q.contexts.begin(); it != q.contexts.end(); ++it)
+        if (it->name == "SecD")
+        {
+            security_desc asked;
+            if (!parse_security(it->data, asked))
+            {
+                r(status::invalid_security_descr, {});
+                return;
+            }
+            const uint32_t parts = (asked.has_owner ? sec_owner : 0) | (asked.has_group ? sec_group : 0) |
+                                   (asked.has_dacl ? sec_dacl : 0);
+            q.contexts.erase(it);
+            auto alive = m_alive;
+            m_store.rights(s.who, t.share, key, [this, alive, w, h, sid, tid, q, asked, parts, dir = want_dir, r](
+                                                    fs::fs_err e, fs::rights_view v) mutable
+            {
+                if (!*alive)
+                    return;
+                if (!m_sessions.contains(sid) || !m_sessions.at(sid).trees.contains(tid))
+                {
+                    r(status::network_name_deleted, {});
+                    return;
+                }
+                if (e != fs::fs_err::ok || !same_security(asked, computed_security(v, dir), parts))
+                {
+                    r(e != fs::fs_err::ok ? status_of(e) : status::access_denied, {});
+                    return;
+                }
+                do_create_named(w, h, sid, tid, std::move(q), std::move(r));
+            });
+            return;
+        }
     if (at_gmt)
     {
         create_at_time(w, sid, tid, std::move(q), std::move(key), gmt_ms, std::move(r));
@@ -2500,6 +2534,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             a.action = action;
             a.basics = basics_of(now);
             a.id = o.id;
+            // AlSi: the room a new file asked for is what it is said to take until it is written (no space is held:
+            // a file's bytes go to a staging file that grows as they come).
+            for (const create_context& c : q.contexts)
+                if (c.name == "AlSi" && c.data.size() >= 8 && o.fresh && !o.directory)
+                    a.basics.allocation = std::max(a.basics.allocation, (le64(c.data, 0) + 4095) & ~uint64_t{4095});
             if (leased)
             {
                 a.oplock = oplock_lease;
