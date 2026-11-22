@@ -1141,6 +1141,10 @@ void proxy_instance::on_loop_turn()
     // Counted before anything returns, because take_parked_backend() reads it.
     ++m_turn;
 
+    // The DoH questions this turn handed over, sent to their mailboxes together.
+    if (SOCKETLEY_UNLIKELY(!m_doh_dirty.empty()))
+        doh_flush_turn();
+
     // Every HTTP/3 connection whose state moved this turn writes its packets now, in one write each rather than
     // one per thing that moved it.
     h3_flush();

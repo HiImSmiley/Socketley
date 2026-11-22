@@ -91,6 +91,7 @@ void proxy_instance::doh_close()
         if (l.fd >= 0)
             ::close(l.fd);
     m_doh_links.clear();
+    m_doh_dirty.clear();
     m_doh_waiting.clear();
     m_doh_sweep_armed = false;
     // A wait still owed names the pump, so a pump with one is kept for the process's life, where it stays reachable:
@@ -195,16 +196,33 @@ void proxy_instance::doh_link_flush(uint32_t index)
     if (index >= m_doh_links.size())
         return;
     doh_link& l = m_doh_links[index];
+    l.dirty = false;
+    // What waits goes out a batch at a time, one sendmmsg for as many questions as a turn made (each its own message
+    // on the SOCK_SEQPACKET connection): the resolver then wakes once for them, not once for each.
     while (l.fd >= 0 && !l.owed.empty())
     {
-        if (::send(l.fd, l.owed.front().data(), l.owed.front().size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+        constexpr size_t batch = 64;
+        mmsghdr mm[batch];
+        iovec iov[batch];
+        size_t n = 0;
+        for (auto it = l.owed.begin(); it != l.owed.end() && n < batch; ++it, ++n)
+        {
+            iov[n] = {it->data(), it->size()};
+            mm[n] = {};
+            mm[n].msg_hdr.msg_iov = &iov[n];
+            mm[n].msg_hdr.msg_iovlen = 1;
+        }
+        const int sent = ::sendmmsg(l.fd, mm, static_cast<unsigned>(n), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent < 0)
         {
             if (errno == EAGAIN || errno == ENOBUFS)
                 break;
             doh_link_lost(index);
             return;
         }
-        l.owed.pop_front();
+        l.owed.erase(l.owed.begin(), l.owed.begin() + sent);
+        if (static_cast<size_t>(sent) < n)
+            break;
     }
     if (l.fd >= 0 && !l.owed.empty() && !l.out_armed && m_doh_pump)
     {
@@ -218,6 +236,15 @@ void proxy_instance::doh_link_flush(uint32_t index)
     }
 }
 
+void proxy_instance::doh_flush_turn()
+{
+    std::vector<uint32_t> due;
+    due.swap(m_doh_dirty);
+    for (const uint32_t i : due)
+        if (i < m_doh_links.size() && m_doh_links[i].dirty)
+            doh_link_flush(i);
+}
+
 // The resolver went away (a restart, a stop): what waited on this connection is answered 502 now rather than at the
 // bound, and the next question connects afresh.
 void proxy_instance::doh_link_lost(uint32_t index)
@@ -226,7 +253,7 @@ void proxy_instance::doh_link_lost(uint32_t index)
     if (l.fd >= 0)
         ::close(l.fd);
     l.fd = -1;
-    l.armed = l.out_armed = false;
+    l.armed = l.out_armed = l.dirty = false;
     l.owed.clear();
     std::vector<std::pair<uint32_t, doh_waiting>> lost;
     for (auto it = m_doh_waiting.begin(); it != m_doh_waiting.end();)
@@ -375,14 +402,15 @@ bool proxy_instance::doh_send(proxy_client_connection* conn, entrance_doh& d, co
         doh_link* l = doh_link_for(d.boxes[(d.next + k) % d.boxes.size()], idx);
         if (!l)
             continue;
-        if (l->owed.empty() && ::send(l->fd, m_doh_frame.data(), m_doh_frame.size(), MSG_DONTWAIT | MSG_NOSIGNAL) >= 0)
-            sent = true;
-        else if (l->owed.empty() && errno != EAGAIN && errno != ENOBUFS)
-            doh_link_lost(idx);
-        else if (l->owed.size() < 4096)
+        // Kept for the end of the turn (doh_flush_turn), which sends what the turn made together.
+        if (l->owed.size() < 4096)
         {
             l->owed.push_back(m_doh_frame);
-            doh_link_flush(idx);
+            if (!l->dirty)
+            {
+                l->dirty = true;
+                m_doh_dirty.push_back(idx);
+            }
             sent = true;
         }
         if (sent)

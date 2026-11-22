@@ -31,7 +31,7 @@ public:
     bool start(uint16_t port, uint32_t shards, std::string& why);
     void stop();
     bool on_cqe(io_request* req, struct io_uring_cqe* cqe);
-    void on_loop_turn() { m_http.on_loop_turn(); }
+    void on_loop_turn();
     void tick(int64_t now_sec);
 
     struct counters
@@ -60,6 +60,8 @@ private:
         int fd{-1};
         bool armed{false};
         bool out_armed{false};
+        // Answers this turn made, sent at its end (on_loop_turn).
+        bool dirty{false};
         std::deque<std::string> owed;
     };
     bool open_box(std::string& why);
@@ -84,6 +86,7 @@ private:
     std::vector<uint8_t> m_box_in;
     std::vector<uint8_t> m_box_out;
     std::unordered_map<uint64_t, box_conn> m_box_conns;
+    std::vector<uint64_t> m_box_dirty;
     uint64_t m_box_next{0};
 };
 

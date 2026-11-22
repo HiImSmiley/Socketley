@@ -341,31 +341,28 @@ void doh_server::box_send(uint64_t id, const uint8_t* head, const uint8_t* msg, 
     if (it == m_box_conns.end())
         return;   // an entrance gone: nobody to answer
     box_conn& c = it->second;
-    if (c.owed.empty())
-    {
-        iovec iov[2] = {{const_cast<uint8_t*>(head), box::answer_head}, {const_cast<uint8_t*>(msg), len}};
-        msghdr m{};
-        m.msg_iov = iov;
-        m.msg_iovlen = len > 0 ? 2 : 1;
-        if (::sendmsg(c.fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0)
-            return;
-        if (errno != EAGAIN && errno != ENOBUFS)
-        {
-            conn_close(id);
-            return;
-        }
-    }
-    // The entrance has not read what it was sent yet: kept in order, and sent once the connection has room again.
+    // Kept for the end of the turn (on_loop_turn), which sends what the turn answered on this connection together:
+    // the entrance then wakes once for them, not once for each.
     std::string w(reinterpret_cast<const char*>(head), box::answer_head);
     if (len > 0)
         w.append(reinterpret_cast<const char*>(msg), len);
     c.owed.push_back(std::move(w));
-    if (!c.out_armed && m_box)
-        c.out_armed = m_box->io.poll(c.fd, POLLOUT, [this, id](int64_t) {
-            if (const auto f = m_box_conns.find(id); f != m_box_conns.end())
-                f->second.out_armed = false;
-            box_flush(id);
-        });
+    if (!c.dirty)
+    {
+        c.dirty = true;
+        m_box_dirty.push_back(id);
+    }
+}
+
+void doh_server::on_loop_turn()
+{
+    m_http.on_loop_turn();
+    if (m_box_dirty.empty())
+        return;
+    std::vector<uint64_t> due;
+    due.swap(m_box_dirty);
+    for (const uint64_t id : due)
+        box_flush(id);
 }
 
 void doh_server::box_flush(uint64_t id)
@@ -374,17 +371,33 @@ void doh_server::box_flush(uint64_t id)
     if (it == m_box_conns.end())
         return;
     box_conn& c = it->second;
+    c.dirty = false;
     while (!c.owed.empty())
     {
-        if (::send(c.fd, c.owed.front().data(), c.owed.front().size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+        constexpr size_t batch = 64;
+        mmsghdr mm[batch];
+        iovec iov[batch];
+        size_t n = 0;
+        for (auto o = c.owed.begin(); o != c.owed.end() && n < batch; ++o, ++n)
+        {
+            iov[n] = {o->data(), o->size()};
+            mm[n] = {};
+            mm[n].msg_hdr.msg_iov = &iov[n];
+            mm[n].msg_hdr.msg_iovlen = 1;
+        }
+        const int sent = ::sendmmsg(c.fd, mm, static_cast<unsigned>(n), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent < 0)
         {
             if (errno == EAGAIN || errno == ENOBUFS)
                 break;
             conn_close(id);
             return;
         }
-        c.owed.pop_front();
+        c.owed.erase(c.owed.begin(), c.owed.begin() + sent);
+        if (static_cast<size_t>(sent) < n)
+            break;
     }
+    // The entrance has not read what it was sent yet: the rest goes once the connection has room again.
     if (!c.owed.empty() && !c.out_armed && m_box)
         c.out_armed = m_box->io.poll(c.fd, POLLOUT, [this, id](int64_t) {
             if (const auto f = m_box_conns.find(id); f != m_box_conns.end())

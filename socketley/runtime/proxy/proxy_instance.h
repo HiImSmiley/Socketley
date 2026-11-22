@@ -977,6 +977,8 @@ private:
         int fd{-1};
         bool armed{false};
         bool out_armed{false};
+        // Questions this turn made, sent at its end (doh_flush_turn).
+        bool dirty{false};
         std::deque<std::string> owed;
         // Not tried again before this, after a connect that failed: the mailbox is not there.
         std::chrono::steady_clock::time_point retry_at{};
@@ -997,6 +999,7 @@ private:
     void doh_link_arm(uint32_t index);
     void doh_link_ready(uint32_t index);
     void doh_link_flush(uint32_t index);
+    void doh_flush_turn();
     void doh_link_lost(uint32_t index);
     void doh_answer(const uint8_t* d, size_t n);
     void doh_respond(proxy_client_connection* conn, std::string_view status, std::string_view type,
@@ -1497,6 +1500,7 @@ private:
     int take_stream_fd();
     void give_stream_fd(int fd);
     std::vector<doh_link> m_doh_links;
+    std::vector<uint32_t> m_doh_dirty;
     bool m_doh_sweep_armed{false};
     uint32_t m_doh_next_ticket{0};
     std::unordered_map<uint32_t, doh_waiting> m_doh_waiting;
