@@ -29,6 +29,9 @@ fs_err path_to_key(std::string_view path, char sep, std::string_view prefix, boo
 // stream (a ':' in a name) or a '/' is name_invalid, since streams are no keys (share_P76 9.4), and each character
 // Services for Macintosh writes in U+F001..U+F029 is the one it stands for (" * : < > ? \ | and a last space or period).
 fs_err windows_path(std::string_view path, std::string& out);
+// As windows_path, a last name of `name:stream[:$DATA]` naming a stream of the file (an alternate data stream), its
+// name in `stream`; empty for the file's own bytes.
+fs_err windows_path(std::string_view path, std::string& out, std::string& stream);
 
 // A key's name as a Windows client is given it, each character no Windows name holds written as SFM writes it; empty
 // when the name cannot be given at all: one check_name refuses, or one holding U+F001..U+F029 itself, which would

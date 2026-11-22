@@ -167,6 +167,10 @@ private:
         // Opened in the recycle view: a file behind its delete marker (version_id), which a rename restores and a
         // delete purges, or a folder of the view.
         bool       recycled{false};
+        // A named stream of the file (`name:stream`, share_P76 8.2.5): its bytes held here whole, written to the
+        // stream area at a FLUSH or the CLOSE when changed.
+        std::string stream;
+        std::string stream_bytes;
         bool       committing{false};
         std::vector<std::function<void(uint32_t)>> after_commit;
         std::shared_ptr<fs::staging> staging;
@@ -337,6 +341,10 @@ private:
     security_desc computed_security(const fs::rights_view& v, bool directory) const;
     sid user_sid(std::string_view name) const;
     void security_of(open& o, uint32_t additional, std::function<void(uint32_t, security_desc)> cb);
+    void create_stream(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,
+                       std::string stream, reply r);
+    // FileStreamInformation of a file: its own bytes and each named stream with its size.
+    void stream_list(open& o, std::function<void(uint32_t, std::string)> cb);
     void create_recycled(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,
                          bool view_root, reply r);
     void create_at_time(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,

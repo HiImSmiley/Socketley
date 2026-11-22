@@ -1061,9 +1061,18 @@ void connection::let_go(open& o)
         if (doc)
             return;
     }
+    else if (!o.stream.empty() && !o.delete_on_close)
+    {
+        // A stream changed and not flushed is written as the CLOSE would.
+        if (o.dirty)
+            m_store.write_stream(who_of(o), *sh, o.key, o.stream, o.stream_bytes, false, [](fs::fs_err) {});
+        return;
+    }
     else if (o.delete_on_close)
     {
-        if (o.recycled)
+        if (!o.stream.empty())
+            m_store.write_stream(who_of(o), *sh, o.key, o.stream, {}, true, [](fs::fs_err) {});
+        else if (o.recycled)
             m_store.purge(who_of(o), *sh, o.key, [](fs::fs_err) {});
         else
             m_store.remove(who_of(o), *sh, o.key, false, [](fs::fs_err) {});
@@ -1640,6 +1649,256 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
     do_create_named(w, h, sid, tid, std::move(q), std::move(r));
 }
 
+void connection::create_stream(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
+                               std::string key, std::string stream, reply r)
+{
+    session& s = m_sessions.at(sid);
+    tree& t = s.trees.at(tid);
+    const bool ro = t.share.read_only || s.guest;
+    const bool writes = (q.desired_access & access_writes) || (!ro && (q.desired_access & access_maximum));
+    if ((ro && writes) || (q.options & opt_directory))
+    {
+        r(ro && writes ? status::access_denied : status::invalid_parameter, {});
+        return;
+    }
+    const fs::share share = t.share;
+    const fs::who who = s.who;
+    auto alive = m_alive;
+    // The stream once its file is there: what it holds, by the disposition, and the open.
+    const auto with_file = [this, alive, w, sid, tid, q, key, stream, share, who, writes, r](fs::node n, bool made)
+    {
+        m_store.read_stream(who, share, key, stream, [this, alive, w, sid, tid, q, key, stream, n, writes, made, r](
+                                                         fs::fs_err e, std::string bytes)
+        {
+            if (!*alive)
+                return;
+            const auto si = m_sessions.find(sid);
+            if (si == m_sessions.end() || !si->second.trees.contains(tid))
+            {
+                r(status::network_name_deleted, {});
+                return;
+            }
+            if (e != fs::fs_err::ok && e != fs::fs_err::not_found)
+            {
+                r(status_of(e), {});
+                return;
+            }
+            const bool exists = e == fs::fs_err::ok;
+            uint32_t action = action_opened;
+            bool fresh = false;
+            switch (q.disposition)
+            {
+                case disp_open:
+                    if (!exists)
+                    {
+                        r(status::object_name_not_found, {});
+                        return;
+                    }
+                    break;
+                case disp_create:
+                    if (exists)
+                    {
+                        r(status::object_name_collision, {});
+                        return;
+                    }
+                    action = action_created;
+                    fresh = true;
+                    break;
+                case disp_open_if:
+                    if (!exists)
+                    {
+                        action = action_created;
+                        fresh = true;
+                    }
+                    break;
+                case disp_overwrite:
+                    if (!exists)
+                    {
+                        r(status::object_name_not_found, {});
+                        return;
+                    }
+                    action = action_overwritten;
+                    fresh = true;
+                    break;
+                case disp_overwrite_if:
+                case disp_supersede:
+                    action = exists ? (q.disposition == disp_supersede ? action_superseded : action_overwritten)
+                                    : action_created;
+                    fresh = true;
+                    break;
+                default:
+                    r(status::invalid_parameter, {});
+                    return;
+            }
+            if (fresh && !writes)
+            {
+                r(status::access_denied, {});
+                return;
+            }
+            (void)made;
+            open o;
+            o.id = {m_next_open, m_next_open};
+            ++m_next_open;
+            o.session = sid;
+            o.tree = tid;
+            o.key = key;
+            o.stream = stream;
+            o.writable = writes;
+            o.access = q.desired_access;
+            o.delete_on_close = q.options & opt_delete_on_close;
+            o.n = n;
+            if (fresh)
+                bytes.clear();
+            o.stream_bytes = std::move(bytes);
+            o.n.size = o.stream_bytes.size();
+            // A stream made, or made empty, is one at its close even when nothing is written to it.
+            o.dirty = fresh;
+            create_resp a;
+            a.action = action;
+            a.basics = basics_of(o.n);
+            a.id = o.id;
+            for (const create_context& c : q.contexts)
+                if (c.name == "MxAc")
+                {
+                    std::string d;
+                    put32(d, 0);
+                    put32(d, writes ? access_read | access_writes : access_read);
+                    a.contexts.emplace_back("MxAc", d);
+                }
+            w->last_id = o.id;
+            keep_open(std::move(o));
+            r(status::success, build_create(a));
+        });
+    };
+    m_store.stat(who, share, key, [this, alive, q, key, share, who, writes, with_file, r](fs::node n)
+    {
+        if (!*alive)
+            return;
+        if (n.err == fs::fs_err::ok && n.directory)
+        {
+            // A folder's streams are not kept.
+            r(q.disposition == disp_open ? status::object_name_not_found : status::access_denied, {});
+            return;
+        }
+        if (n.err == fs::fs_err::ok)
+        {
+            with_file(n, false);
+            return;
+        }
+        if (n.err != fs::fs_err::not_found)
+        {
+            r(status_of(n.err), {});
+            return;
+        }
+        // A stream made on no file makes the file, empty, as NTFS does.
+        if (q.disposition == disp_open || q.disposition == disp_overwrite || !writes)
+        {
+            r(status::object_name_not_found, {});
+            return;
+        }
+        m_store.stage(who, share, key, false, [this, alive, who, share, key, with_file, r](fs::fs_err e,
+                                                                                         std::shared_ptr<fs::staging> st)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok || !st)
+            {
+                r(status_of(e != fs::fs_err::ok ? e : fs::fs_err::io), {});
+                return;
+            }
+            st->commit([this, alive, who, share, key, with_file, r, st](fs::fs_err ce)
+            {
+                if (!*alive)
+                    return;
+                if (ce != fs::fs_err::ok)
+                {
+                    r(status_of(ce), {});
+                    return;
+                }
+                m_store.stat(who, share, key, [alive, with_file](fs::node n2)
+                {
+                    if (*alive)
+                        with_file(n2, true);
+                });
+            });
+        });
+    });
+}
+
+void connection::stream_list(open& o, std::function<void(uint32_t, std::string)> cb)
+{
+    const fs::share* sh = share_of(o);
+    if (!sh)
+    {
+        cb(status::file_closed, {});
+        return;
+    }
+    const fs::who who = who_of(o);
+    const fs::share share = *sh;
+    const std::string key = o.key;
+    const uint64_t own = o.staging ? o.staging->size() : o.n.size;
+    auto alive = m_alive;
+    m_store.stream_names(who, share, key, [this, alive, who, share, key, own, cb](fs::fs_err e,
+                                                                                 std::vector<std::string> names)
+    {
+        if (!*alive)
+            return;
+        // FILE_STREAM_INFORMATION entries, 8-byte aligned, each NextEntryOffset set once the next is there.
+        struct state
+        {
+            std::vector<std::pair<std::string, uint64_t>> got;
+            std::vector<std::string> left;
+        };
+        auto stt = std::make_shared<state>();
+        stt->got.emplace_back("::$DATA", own);
+        if (e == fs::fs_err::ok)
+            stt->left = std::move(names);
+        auto next = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> wnext = next;
+        *next = [this, alive, who, share, key, stt, cb, wnext]()
+        {
+            auto self = wnext.lock();
+            if (stt->left.empty())
+            {
+                std::string out;
+                size_t last = std::string::npos;
+                for (const auto& [name, size] : stt->got)
+                {
+                    std::string wname;
+                    if (!unicode::to_utf16le(name, wname))
+                        continue;
+                    while (out.size() % 8)
+                        out += '\0';
+                    if (last != std::string::npos)
+                        for (int i = 0; i < 4; ++i)
+                            out[last + static_cast<size_t>(i)] =
+                                static_cast<char>(((out.size() - last) >> (8 * i)) & 0xff);
+                    last = out.size();
+                    put32(out, 0);
+                    put32(out, static_cast<uint32_t>(wname.size()));
+                    put64(out, size);
+                    put64(out, (size + 4095) & ~uint64_t{4095});
+                    out += wname;
+                }
+                cb(status::success, std::move(out));
+                return;
+            }
+            const std::string name = stt->left.back();
+            stt->left.pop_back();
+            m_store.read_stream(who, share, key, name, [alive, stt, name, self](fs::fs_err re, std::string bytes)
+            {
+                if (!*alive)
+                    return;
+                if (re == fs::fs_err::ok)
+                    stt->got.emplace_back(":" + name + ":$DATA", bytes.size());
+                if (self)
+                    (*self)();
+            });
+        };
+        (*next)();
+    });
+}
+
 void connection::create_recycled(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
                                  std::string key, bool view_root, reply r)
 {
@@ -1867,7 +2126,8 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     // A "@GMT-..." component anywhere in the path names the time the rest is opened at, as a TWrp context does.
     int64_t gmt_ms = 0;
     bool at_gmt = false;
-    fs::fs_err pe = fs::windows_path(q.name, path);
+    std::string stream;
+    fs::fs_err pe = fs::windows_path(q.name, path, stream);
     // The recycle view: its first name, in any case, and what lies under it as the keys it shows.
     bool recycled = false;
     if (pe == fs::fs_err::ok && !t.share.recycle.empty())
@@ -1891,9 +2151,27 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
         r(status_of(pe), {});
         return;
     }
+    // A stream of a file in the past or in the recycle view is not kept.
+    if (!stream.empty() && (recycled || at_gmt ||
+                            std::any_of(q.contexts.begin(), q.contexts.end(),
+                                        [](const create_context& c) { return c.name == "TWrp"; })))
+    {
+        r(status::object_name_not_found, {});
+        return;
+    }
     if (recycled)
     {
         create_recycled(w, sid, tid, std::move(q), std::move(key), path.empty(), std::move(r));
+        return;
+    }
+    if (!stream.empty())
+    {
+        if (key == t.share.prefix)
+        {
+            r(status::object_name_invalid, {});
+            return;
+        }
+        create_stream(w, sid, tid, std::move(q), std::move(key), std::move(stream), std::move(r));
         return;
     }
     const bool ro = t.share.read_only || s.guest;
@@ -2361,6 +2639,29 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then)
     if (!o || o->directory || !o->dirty)
     {
         then(status::success);
+        return;
+    }
+    // A named stream is written whole, to the stream area of its file.
+    if (!o->stream.empty())
+    {
+        const fs::share* sh = share_of(*o);
+        if (!sh)
+        {
+            then(status::file_closed);
+            return;
+        }
+        o->dirty = false;
+        auto alive = m_alive;
+        m_store.write_stream(who_of(*o), *sh, o->key, o->stream, o->stream_bytes, false,
+                             [this, alive, vid, then](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok)
+                if (open* p = open_of(vid))
+                    p->dirty = true;
+            then(e == fs::fs_err::ok ? status::success : e == fs::fs_err::too_large ? status::disk_full : status_of(e));
+        });
         return;
     }
     // One commit of a file at a time; what asks meanwhile is answered by the next, which finds what it must.
@@ -2979,6 +3280,16 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
                 done(status::file_closed);
                 return;
             }
+            // A stream's delete takes the stream, never its file.
+            if (!p->stream.empty())
+            {
+                m_store.write_stream(who_of(*p), *sh, p->key, p->stream, {}, true, [this, alive, done](fs::fs_err e)
+                {
+                    if (*alive)
+                        done(e == fs::fs_err::ok || e == fs::fs_err::not_found ? status::success : status_of(e));
+                });
+                return;
+            }
             // A delete in the recycle view takes every version: the file is gone for good.
             if (p->recycled)
             {
@@ -3060,6 +3371,26 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
     if (q.length > max_io)
     {
         r(status::invalid_parameter, {});
+        return;
+    }
+    // A named stream's bytes are held by the open.
+    if (!o->stream.empty())
+    {
+        const uint64_t size = o->stream_bytes.size();
+        if (q.offset >= size && (q.length > 0 || q.offset > size))
+        {
+            r(status::end_of_file, {});
+            return;
+        }
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(q.length, size - q.offset));
+        if (n < q.minimum)
+        {
+            r(status::end_of_file, {});
+            return;
+        }
+        std::string body = build_read_head(static_cast<uint32_t>(n));
+        body.append(o->stream_bytes, static_cast<size_t>(q.offset), n);
+        r(status::success, std::move(body));
         return;
     }
     if (o->handle && o->handle->blocked(q.offset, q.length, false))
@@ -3170,6 +3501,22 @@ void connection::do_write(const std::shared_ptr<work>& w, uint64_t vid, std::str
         q.offset != ~uint64_t{0} && (q.offset > max || q.data.size() > max - q.offset))
     {
         r(status::file_too_large, {});
+        return;
+    }
+    if (!o->stream.empty())
+    {
+        const uint64_t at = q.offset == ~uint64_t{0} ? o->stream_bytes.size() : q.offset;
+        if (at > fs::stream_max || q.data.size() > fs::stream_max - at)
+        {
+            r(status::disk_full, {});
+            return;
+        }
+        if (o->stream_bytes.size() < at + q.data.size())
+            o->stream_bytes.resize(static_cast<size_t>(at + q.data.size()));
+        std::memcpy(o->stream_bytes.data() + at, q.data.data(), q.data.size());
+        o->n.size = o->stream_bytes.size();
+        o->dirty = true;
+        r(status::success, build_write(static_cast<uint32_t>(q.data.size())));
         return;
     }
     // The data is passed on in the bytes the frame came in, which the write holds until it is done.
@@ -3491,6 +3838,18 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
             });
             return;
         }
+        // A file's own bytes and its named streams.
+        if (q.info_class == fi_stream && !o->directory && !o->pipe && !o->recycled && !o->at_ms)
+        {
+            stream_list(*o, [r, give](uint32_t st, std::string data)
+            {
+                if (st != status::success)
+                    r(st, {});
+                else
+                    give(std::move(data));
+            });
+            return;
+        }
         // A folder's streams are none, which is an answer and not an unknown class.
         if (q.info_class == fi_stream && o->directory)
         {
@@ -3749,6 +4108,53 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
         set_info_recycled(*o, q, std::move(r));
         return;
     }
+    // A named stream: its own size, its delete; a rename of it is not had; the rest is its file's.
+    if (!o->stream.empty() && q.type == info_file)
+        switch (q.info_class)
+        {
+            case fi_disposition:
+            case fi_disposition_ex:
+                if (q.buffer.empty())
+                {
+                    r(status::info_length_mismatch, {});
+                    return;
+                }
+                if (!o->writable)
+                {
+                    r(status::access_denied, {});
+                    return;
+                }
+                o->delete_on_close = (q.buffer[0] & 1) != 0;
+                r(status::success, build_set_info());
+                return;
+            case fi_end_of_file:
+            {
+                if (q.buffer.size() < 8)
+                {
+                    r(status::info_length_mismatch, {});
+                    return;
+                }
+                const uint64_t size = le64(q.buffer, 0);
+                if (!o->writable || size > fs::stream_max)
+                {
+                    r(o->writable ? status::disk_full : status::access_denied, {});
+                    return;
+                }
+                o->stream_bytes.resize(static_cast<size_t>(size));
+                o->n.size = size;
+                o->dirty = true;
+                r(status::success, build_set_info());
+                return;
+            }
+            case fi_allocation:
+                r(status::success, build_set_info());
+                return;
+            case fi_rename:
+                r(status::not_supported, {});
+                return;
+            default:
+                break;
+        }
     // A Security Descriptor is taken only when it says what the rights already do: they are changed in IAM, the
     // share file or the dashboard, not by a client (share_P76 6.2, reason 10); `robocopy /COPYALL` fails honestly here.
     if (q.type == info_security)

@@ -74,6 +74,9 @@ struct node
     int64_t     changed_ms{0};
 };
 
+// The largest named stream a file keeps (the store's stream area holds it whole).
+inline constexpr uint64_t stream_max = 64ull << 20;
+
 // Who a file is shown to belong to and who may do what with it, which SMB's Security Descriptor is computed from
 // (grant_* bits): the bucket's owner (empty for the default owner), the caller's id and what it may do with the key
 // (IAM, the bucket's policy and the share together), and the users and `group:<name>`s the share file names, "*" for
