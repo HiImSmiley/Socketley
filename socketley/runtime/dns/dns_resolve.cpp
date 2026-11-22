@@ -387,19 +387,11 @@ bool resolve_role::start(std::string& why)
     if (!m_owner.get_forward().empty() && !parse_forward(m_owner.get_forward(), 53, o.forwards, why))
         return false;
     // The zones the machine's other dns runtimes serve are asked of them directly, as their authority, never
-    // through the root; this runtime's own are answered before the resolver is asked at all.
-    for (const auto& z : dns_feed::read_zones())
-    {
-        std::string w;
-        server s;
-        if (z.runtime == m_owner.get_name() || z.address.empty() || !name_from_text(z.origin, {}, w) ||
-            !parse_address(z.address, 53, s))
-            continue;
-        const bool given = std::any_of(o.forwards.begin(), o.forwards.end(),
-                                       [&](const forward_rule& f) { return f.zone == w; });
-        if (!given)
-            o.forwards.push_back(forward_rule{w, {s}, false});
-    }
+    // through the root; this runtime's own are answered before the resolver is asked at all. Read again whenever the
+    // daemon rewrites the file (tick), so a zone published after this runtime started is asked of its runtime too.
+    m_forwards_given = o.forwards;
+    m_zones_stamp = stamp_of(dns_feed::zones_path());
+    o.forwards = with_machine_zones(m_forwards_given);
     if (const char* hints = settings::text("SOCKETLEY_DNS_ROOT_HINTS"))
     {
         for (std::string_view rest = hints; !rest.empty();)
@@ -1097,9 +1089,36 @@ void resolve_role::fetch_lists(bool now)
         });
 }
 
+std::vector<forward_rule> resolve_role::with_machine_zones(std::vector<forward_rule> rules) const
+{
+    for (const auto& z : dns_feed::read_zones())
+    {
+        std::string w;
+        server sv;
+        if (z.runtime == m_owner.get_name() || z.address.empty() || !name_from_text(z.origin, {}, w) ||
+            !parse_address(z.address, 53, sv))
+            continue;
+        // A rule --forward gave for the zone stands.
+        const bool given = std::any_of(rules.begin(), rules.end(), [&](const forward_rule& f) { return f.zone == w; });
+        if (!given)
+            rules.push_back(forward_rule{w, {sv}, false});
+    }
+    return rules;
+}
+
 void resolve_role::tick()
 {
     finish_jobs();
+    if (m_resolver)
+        if (const list_stamp st = stamp_of(dns_feed::zones_path()); !(st == m_zones_stamp))
+        {
+            // The machine's zones changed: a runtime added, removed, or moved to another port.
+            m_zones_stamp = st;
+            resolver_options o = m_resolver->options();
+            o.forwards = with_machine_zones(m_forwards_given);
+            m_resolver->set_options(std::move(o));
+            ++m_c.machine_zones_read;
+        }
     if (m_lists_leader)
         fetch_lists(false);
     if (!m_policy_path.empty() && !(stamp_of(m_policy_path) == m_policy_stamp))
@@ -2182,6 +2201,7 @@ std::string resolve_role::stats_lines() const
         << "list_rules:" << m_filter.rules() << "\n"
         << "snapshot_loaded:" << m_c.snapshot_loaded << "\n"
         << "list_compiles:" << m_c.list_compiles << "\n"
+        << "machine_zones_read:" << m_c.machine_zones_read << "\n"
         << "lua_calls:" << m_c.lua_calls << "\n";
     for (size_t c = 0; c < m_ede.size(); ++c)
         if (m_ede[c])

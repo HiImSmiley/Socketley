@@ -144,7 +144,7 @@ public:
     struct counters
     {
         uint64_t queries{0}, hits{0}, misses{0}, stale{0}, local{0}, blocked{0}, refused{0}, rate_limited{0},
-            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0},
+            servfail{0}, upstream_sent{0}, upstream_failed{0}, prefetch{0}, snapshot_loaded{0}, list_compiles{0}, machine_zones_read{0},
             lua_calls{0};
     };
     const counters& counted() const { return m_c; }
@@ -257,6 +257,9 @@ private:
     policy m_policy;
     std::string m_policy_path;
     list_stamp m_policy_stamp;
+    // --forward's rules, and the .dns-zones file they were joined with the machine's zones from (with_machine_zones).
+    std::vector<forward_rule> m_forwards_given;
+    list_stamp m_zones_stamp;
     void load_policy();
     // Where on_query sent the question serve() just called a miss, for the resolve() that follows it: an alias to
     // answer it as, or a forwarder to ask; matched by the question's ID and name, so it holds for that one alone.
@@ -290,6 +293,8 @@ private:
     std::vector<std::string> m_list_sources;
     std::vector<list_stamp> m_list_stamps;
     static list_stamp stamp_of(const std::string& path);
+    // `rules` and a rule for each zone another dns runtime of this daemon serves, asked of it at its address.
+    std::vector<forward_rule> with_machine_zones(std::vector<forward_rule> rules) const;
     bool lists_changed() const;
 
     rate_table m_rates{1u << 16};
