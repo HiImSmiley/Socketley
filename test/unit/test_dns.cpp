@@ -693,9 +693,20 @@ TEST_CASE("svcb: a record written and read back, and the data it refuses")
     CHECK(back.port == 853);
     CHECK(back.dohpath == r.dohpath);
     CHECK(svcb::to_text(back) == "1 dns.example. alpn=dot,h2 port=853 ipv4hint=192.0.2.1 dohpath=/dns-query{?dns}");
-    // Cut short anywhere, it does not read.
+    // Cut short: it does not read, unless the cut falls between two parameters, which is a record of fewer of them
+    // and reads back as exactly those bytes; inside a parameter or the target, never.
+    int whole_cuts = 0;
     for (size_t n = 0; n < d.size(); ++n)
-        CHECK_FALSE(svcb::decode(reinterpret_cast<const uint8_t*>(d.data()), n, back));
+    {
+        svcb::record cut;
+        if (svcb::decode(reinterpret_cast<const uint8_t*>(d.data()), n, cut))
+        {
+            ++whole_cuts;
+            CHECK(svcb::encode(cut) == d.substr(0, n));
+        }
+    }
+    // After the target, and after alpn, port and ipv4hint: four places.
+    CHECK(whole_cuts == 4);
     // Keys out of order: port (3) written before alpn (1).
     std::string bad = d.substr(0, 2 + r.target.size());
     bad += std::string("\x00\x03\x00\x02\x03\x55", 6);
