@@ -2425,7 +2425,13 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             }
             std::string why;
             const int16_t e = create_topic(name, parts ? static_cast<int32_t>(parts) : -1, configs, false, why);
-            return answer(e == err::none ? std::string("ok") : "error: " + why);
+            if (e != err::none)
+                return answer("error: " + why);
+            // Answered once the metadata journal has it on the disk.
+            return m_meta.when_durable([this, alive = m_alive, ticket](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? "ok" : "error: the topic was made, and the disk refused to keep it");
+            });
         }
         case verb::topic_delete:
         {
@@ -2436,7 +2442,12 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (m_shard != 0)
                 return answer("error: topics are deleted on shard 0");
             std::string why;
-            return answer(delete_topic(name, why) == err::none ? std::string("ok") : "error: " + why);
+            if (delete_topic(name, why) != err::none)
+                return answer("error: " + why);
+            return m_meta.when_durable([this, alive = m_alive, ticket](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? "ok" : "error: the topic was deleted, and the disk refused to keep that");
+            });
         }
         case verb::topic_show:
         {
