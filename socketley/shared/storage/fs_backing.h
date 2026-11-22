@@ -203,6 +203,14 @@ public:
     virtual void when_uncongested(std::function<void()> fn) { fn(); }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
+    // A folder's change value (fs_notify): larger after every change of anything below it, whichever protocol or shard
+    // made it, and never smaller after a restart; what NFS's change attribute and a WebDAV folder's ETag are made of.
+    // `folder` "" for the share's root (its prefix), else a key ending in '/'. 0 where the backing keeps none.
+    virtual void folder_change(const who& w, const share& s, std::string folder, std::function<void(uint64_t)> cb)
+    {
+        (void)w, (void)s, (void)folder;
+        cb(0);
+    }
     // The key of the file with the id `fid` in the share (node::file_id), not_found when none is there or it lies
     // outside the share: what a protocol that names files by id (SMB FILE_OPEN_BY_FILE_ID, NFS handles) opens.
     virtual void key_of_id(const who& w, const share& s, uint64_t fid, std::function<void(fs_err, std::string key)> cb)

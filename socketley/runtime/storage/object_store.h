@@ -1113,6 +1113,10 @@ public:
     static std::string fold_key(std::string_view key);
     // This shard's key of `bucket` whose file has the id `fid`, empty for none.
     std::string key_of_id(std::string_view bucket, uint64_t fid);
+    // The changes this shard made under `folder` of `bucket` since it started ("" the root, else ending in '/').
+    uint64_t folder_change_count(std::string_view bucket, std::string_view folder);
+    // When this shard started, in ms: a folder's change value counts on from it, so a restart never goes back.
+    uint64_t started_ms() const { return m_started_ms; }
 
     // ─── The stream area (object_store_streams.cpp) ─────────────────────────
     // A file's named streams, by its id (file_id_of) and the stream's name: written whole (no_such_key, too_large past
@@ -1201,6 +1205,9 @@ private:
         // an id to a name (SMB FILE_OPEN_BY_FILE_ID, NFS handles, AAPL resolve-id); made at the first such lookup.
         std::unordered_map<uint64_t, std::string> by_id;
         bool        by_id_built{false};
+        // Changes this shard made under each folder ("" the bucket's root, else ending in '/'), counted at every
+        // folder above a changed key: what the file layer's change attribute of a folder is made from (fs_notify).
+        std::unordered_map<std::string, uint64_t> folder_changes;
         // Tells this bucket from one made again under its name.
         uint64_t    gen{++s_bucket_gen};
         int64_t     created_ms{0};
@@ -1440,6 +1447,9 @@ private:
     shard_peers* m_peers{nullptr};
     hash_pool*   m_hash{nullptr};
     std::function<hash_pool*()> m_blocking;
+    uint64_t     m_started_ms{0};
+    // Every folder above `key` counts one change more.
+    void count_change(bucket& b, std::string_view key);
     // One step of the stream area on the blocking thread (or in line without one), answered on the loop.
     void stream_job(std::string_view bucket, std::function<st(int bucket_dir)> work, std::function<void(st)> cb);
     std::function<bool(std::string_view)> m_drop_guard;

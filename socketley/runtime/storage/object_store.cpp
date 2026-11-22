@@ -107,6 +107,8 @@ st key_name_status(std::string_view key)
 object_store::object_store(event_loop& loop, file_io& io, store_options opts)
     : m_loop(&loop), m_io(&io), m_opts(std::move(opts)), m_alive(std::make_shared<bool>(true))
 {
+    m_started_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::system_clock::now().time_since_epoch()).count());
     if (m_opts.nshards == 0)
         m_opts.nshards = 1;
     if (const char* e = settings::text("SOCKETLEY_STORAGE_KILL_AFTER_RENAME"))
@@ -1234,9 +1236,27 @@ void object_store::lane_leave(const std::string& bucket_name, const std::string&
     next();
 }
 
+void object_store::count_change(bucket& b, std::string_view key)
+{
+    ++b.folder_changes[std::string()];
+    for (size_t at = key.find('/'); at != std::string_view::npos; at = key.find('/', at + 1))
+        if (at + 1 < key.size())
+            ++b.folder_changes[std::string(key.substr(0, at + 1))];
+}
+
+uint64_t object_store::folder_change_count(std::string_view bucket_name, std::string_view folder)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b)
+        return 0;
+    const auto it = b->folder_changes.find(std::string(folder));
+    return it == b->folder_changes.end() ? 0 : it->second;
+}
+
 void object_store::apply_put(bucket& b, const std::string& key, const object_meta& meta)
 {
     hot_drop(b.name, key);
+    count_change(b, key);
     auto it = b.objects.find(key);
     if (it != b.objects.end())
     {
@@ -1280,6 +1300,7 @@ void object_store::invalidate_siblings(const std::string& bucket_name, const std
 void object_store::apply_delete(bucket& b, const std::string& key)
 {
     hot_drop(b.name, key);
+    count_change(b, key);
     auto it = b.objects.find(key);
     if (it == b.objects.end())
         return;

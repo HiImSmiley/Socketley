@@ -313,6 +313,22 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             reply(true, {});
             return;
         }
+        // A folder's change value: this shard's count of changes under it, and when this shard started.
+        case 'g':
+        {
+            bytes::reader r(body.substr(1));
+            std::string bucket, folder;
+            if (!r.bytes(bucket, 255) || !r.bytes(folder, 4096))
+            {
+                reply(false, {});
+                return;
+            }
+            bytes::writer w;
+            w.u64(m_store.folder_change_count(bucket, folder));
+            w.u64(m_store.started_ms());
+            reply(true, w.take());
+            return;
+        }
         // A file looked up by its id: this shard's key with it, empty for none.
         case 'i':
         {

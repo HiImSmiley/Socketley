@@ -2882,6 +2882,43 @@ void storage_backing::when_uncongested(std::function<void()> fn)
     m_run.m_uncongested.push_back(std::move(fn));
 }
 
+void storage_backing::folder_change(const fs::who& w, const fs::share& s, std::string folder,
+                                    std::function<void(uint64_t)> cb)
+{
+    (void)w;
+    if (folder.empty())
+        folder = s.prefix;
+    // Each shard's count of changes under the folder, summed, on top of the latest start among them: a change on
+    // any shard adds one, a restart jumps past everything counted before it.
+    struct sum_t
+    {
+        uint64_t count{0};
+        uint64_t started{0};
+    };
+    auto sum = std::make_shared<sum_t>();
+    sum->count = m_run.m_store.folder_change_count(s.bucket, folder);
+    sum->started = m_run.m_store.started_ms();
+    const auto give = [sum, cb]() { cb((sum->started << 20) + sum->count); };
+    if (m_run.m_store.shards() <= 1)
+    {
+        give();
+        return;
+    }
+    bytes::writer q;
+    q.bytes(s.bucket);
+    q.bytes(folder);
+    m_run.node().fs_each("g" + q.take(), [sum](uint32_t, bool ok, std::string_view reply)
+    {
+        bytes::reader r(reply);
+        uint64_t n = 0, started = 0;
+        if (ok && r.u64(n) && r.u64(started))
+        {
+            sum->count += n;
+            sum->started = std::max(sum->started, started);
+        }
+    }, give);
+}
+
 void storage_backing::key_of_id(const fs::who& w, const fs::share& s, uint64_t fid,
                                 std::function<void(fs::fs_err, std::string)> cb)
 {

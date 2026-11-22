@@ -30,6 +30,8 @@ public:
     void when_uncongested(std::function<void()> fn) override;
     void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
     void resolve(const fs::who& w, const fs::share& s, std::string key, std::function<void(std::string)> cb) override;
+    void folder_change(const fs::who& w, const fs::share& s, std::string folder,
+                       std::function<void(uint64_t)> cb) override;
     void key_of_id(const fs::who& w, const fs::share& s, uint64_t fid,
                    std::function<void(fs::fs_err, std::string)> cb) override;
     void list(const fs::who& w, const fs::share& s, std::string folder, std::string cursor, size_t max,
