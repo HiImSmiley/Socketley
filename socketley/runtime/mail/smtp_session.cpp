@@ -1,4 +1,5 @@
 #include "smtp_session.h"
+#include "../../shared/crypto/sasl.h"
 #include "../../shared/crypto/sasl_bearer.h"
 
 #include <charconv>
@@ -809,16 +810,13 @@ void smtp_session::auth_plain(std::string_view b64)
     else if (!socketley::base64::decode(b64, raw))
         return error(501, "5.5.2", "Cannot decode the response");
     // authzid NUL authcid NUL password, the identity asked for being the one signed in as or none (RFC 4616).
-    const size_t a = raw.find('\0');
-    const size_t b = a == std::string::npos ? std::string::npos : raw.find('\0', a + 1);
-    if (b == std::string::npos)
+    socketley::sasl::plain_message pm;
+    const auto pr = socketley::sasl::read_plain(raw, pm);
+    if (pr == socketley::sasl::plain_result::malformed)
         return error(501, "5.5.2", "Malformed PLAIN response");
-    std::string authz = raw.substr(0, a);
-    std::string user = raw.substr(a + 1, b - a - 1);
-    std::string pass = raw.substr(b + 1);
-    if (user.empty() || (!authz.empty() && authz != user))
+    if (pr != socketley::sasl::plain_result::ok)
         return error(535, "5.7.8", "Authentication credentials invalid");
-    sign_in("PLAIN", std::move(user), std::move(pass));
+    sign_in("PLAIN", std::move(pm.user), std::move(pm.secret));
 }
 
 void smtp_session::sign_in(std::string_view mech, std::string user, std::string secret)

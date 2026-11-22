@@ -1,4 +1,5 @@
 #include "managesieve_session.h"
+#include "../../shared/crypto/sasl.h"
 
 #include <algorithm>
 #include <charconv>
@@ -249,19 +250,19 @@ void managesieve_session::sign_in(std::string_view b64)
         no({}, "The response could not be decoded");
         return;
     }
-    const size_t a = raw.find('\0');
-    const size_t b = a == std::string::npos ? std::string::npos : raw.find('\0', a + 1);
-    if (b == std::string::npos || raw.substr(a + 1, b - a - 1).empty())
+    socketley::sasl::plain_message pm;
+    const auto pr = socketley::sasl::read_plain(raw, pm);
+    if (pr == socketley::sasl::plain_result::malformed || pr == socketley::sasl::plain_result::empty_user)
     {
         no({}, "Malformed PLAIN response");
         return;
     }
-    std::string authz = raw.substr(0, a), user = raw.substr(a + 1, b - a - 1), pass = raw.substr(b + 1);
-    if (!authz.empty() && authz != user)
+    if (pr == socketley::sasl::plain_result::other_user)
     {
         no({}, "Authentication failed");
         return;
     }
+    std::string user = std::move(pm.user), pass = std::move(pm.secret);
     m_waiting = true;
     m_hooks.login(std::move(user), std::move(pass), [this, alive = m_alive](account a, std::string name) {
         if (!*alive)

@@ -1,4 +1,5 @@
 #include "imap_session.h"
+#include "../../shared/crypto/sasl.h"
 #include "../../shared/crypto/sasl_bearer.h"
 
 #include <algorithm>
@@ -720,20 +721,20 @@ void imap_session::run()
                     sign_in(m_auth_tag, user, token);
                 continue;
             }
-            const size_t a = raw.find('\0');
-            const size_t b = a == std::string::npos ? std::string::npos : raw.find('\0', a + 1);
-            if (b == std::string::npos)
+            socketley::sasl::plain_message pm;
+            const auto pr = socketley::sasl::read_plain(raw, pm);
+            if (pr == socketley::sasl::plain_result::malformed)
             {
                 finish(m_auth_tag, "NO", "[AUTHENTICATIONFAILED] Malformed response");
                 continue;
             }
             // To act as another user is not offered: an authorization identity is the user's own or none (RFC 4616).
-            if (a > 0 && raw.compare(0, a, raw, a + 1, b - a - 1) != 0)
+            if (pr == socketley::sasl::plain_result::other_user)
             {
                 finish(m_auth_tag, "NO", "[AUTHORIZATIONFAILED] Acting as another user is not offered");
                 continue;
             }
-            sign_in(m_auth_tag, raw.substr(a + 1, b - a - 1), raw.substr(b + 1));
+            sign_in(m_auth_tag, pm.user, pm.secret);
             continue;
         }
         // A literal at the end of the line: its bytes are what comes next, asked for unless LITERAL+ said they come.

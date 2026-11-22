@@ -14,8 +14,13 @@ struct plain_message
     std::string authz, user, secret;
 };
 
-// "authzid NUL authcid NUL passwd": false when it is not that, a field is empty that may not be, or the authorization
-// identity is another user's than the one signing in, which no server here grants.
+// What a PLAIN message is, for a protocol that answers each case its own way (IMAP's AUTHORIZATIONFAILED, SMTP's 501
+// against 535): malformed when it is not "authzid NUL authcid NUL passwd" (two NULs, no third), empty_user when the
+// authentication identity is empty, other_user when the authorization identity names another user than the one
+// signing in, which no server here grants (RFC 4616 lets a client ask). An empty secret is the caller's to refuse.
+enum class plain_result : uint8_t { ok, malformed, empty_user, other_user };
+plain_result read_plain(std::string_view msg, plain_message& out);
+// read_plain's ok with a secret: false for anything else.
 bool parse_plain(std::string_view msg, plain_message& out);
 
 enum class scram_hash : uint8_t { sha256, sha512 };

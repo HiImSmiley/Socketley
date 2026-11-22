@@ -1,4 +1,5 @@
 #include "pop3_session.h"
+#include "../../shared/crypto/sasl.h"
 #include "../../shared/crypto/sasl_bearer.h"
 
 #include <algorithm>
@@ -219,15 +220,13 @@ void pop3_session::command(std::string_view line)
                 sign_in(std::move(user), std::move(token));
             return;
         }
-        const size_t a = socketley::base64::decode(line, raw) ? raw.find('\0') : std::string::npos;
-        const size_t b = a == std::string::npos ? a : raw.find('\0', a + 1);
-        if (b == std::string::npos || raw.substr(a + 1, b - a - 1).empty() ||
-            (a > 0 && raw.substr(0, a) != raw.substr(a + 1, b - a - 1)))
+        socketley::sasl::plain_message pm;
+        if (!socketley::base64::decode(line, raw) || socketley::sasl::read_plain(raw, pm) != socketley::sasl::plain_result::ok)
         {
             err("[AUTH] authentication failed");
             return;
         }
-        sign_in(raw.substr(a + 1, b - a - 1), raw.substr(b + 1));
+        sign_in(std::move(pm.user), std::move(pm.secret));
         return;
     }
     const size_t sp = line.find(' ');

@@ -9,19 +9,28 @@
 namespace socketley::sasl
 {
 
-bool parse_plain(std::string_view msg, plain_message& out)
+plain_result read_plain(std::string_view msg, plain_message& out)
 {
     const size_t a = msg.find('\0');
     if (a == std::string_view::npos)
-        return false;
+        return plain_result::malformed;
     const size_t b = msg.find('\0', a + 1);
     if (b == std::string_view::npos || msg.find('\0', b + 1) != std::string_view::npos)
-        return false;
+        return plain_result::malformed;
     out.authz = std::string(msg.substr(0, a));
     out.user = std::string(msg.substr(a + 1, b - a - 1));
     out.secret = std::string(msg.substr(b + 1));
+    if (out.user.empty())
+        return plain_result::empty_user;
     // RFC 4616 lets a client ask to act as another; nothing here grants that, so it must be empty or itself.
-    return !out.user.empty() && !out.secret.empty() && (out.authz.empty() || out.authz == out.user);
+    if (!out.authz.empty() && out.authz != out.user)
+        return plain_result::other_user;
+    return plain_result::ok;
+}
+
+bool parse_plain(std::string_view msg, plain_message& out)
+{
+    return read_plain(msg, out) == plain_result::ok && !out.secret.empty();
 }
 
 bool scram_hash_of(std::string_view mechanism, scram_hash& out)
