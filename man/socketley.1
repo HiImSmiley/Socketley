@@ -17324,7 +17324,10 @@ A
 runtime checks that directory once a second, as it checks its zone files. It
 adds to each zone the names that fall within it, with the addresses of
 .B \-\-publish
-and TTL 300. It adds the DNS\-01 answers as TXT records of
+and TTL 300, and an HTTPS record (RFC 9460:
+.BR "1 . alpn=h3,h2" ,
+the same addresses as hints), so a browser opens HTTP/3 at once rather than
+after a first answer's Alt\-Svc. It adds the DNS\-01 answers as TXT records of
 .BI _acme\-challenge. name ,
 with TTL 10. What the zone file says about a name wins: a name with addresses of
 its own, or an alias, keeps them, and nothing is added below a delegation.

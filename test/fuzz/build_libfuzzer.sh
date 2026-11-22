@@ -145,6 +145,7 @@ want fuzz_bucket_policy && build fuzz_bucket_policy "$ROOT/test/fuzz/fuzz_bucket
     "$ROOT/socketley/runtime/storage/bucket_policy.cpp"
 want fuzz_dns && build fuzz_dns "$ROOT/test/fuzz/fuzz_dns.cpp" "$ROOT/socketley/shared/dns/wire.cpp" \
     "$ROOT/socketley/runtime/dns/dns_zone.cpp" "$ROOT/socketley/runtime/dns/dns_answer.cpp" \
+    "$ROOT/socketley/shared/dns/svcb.cpp" \
     "$ROOT/socketley/runtime/dns/dns_sign.cpp" "$ROOT/socketley/shared/dns/canonical.cpp" "$ROOT/socketley/shared/crypto/jws.cpp" \
     "$ROOT/socketley/shared/crypto/key_file.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
     "$ROOT/socketley/shared/net/dns_feed.cpp" "$ROOT/socketley/shared/persist/paths.cpp" -lcrypto

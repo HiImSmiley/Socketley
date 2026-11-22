@@ -1,9 +1,11 @@
 #include "dns_zone.h"
+#include "../../shared/dns/svcb.h"
 #include "../../shared/dns/wire.h"
 #include "../../shared/util/ascii.h"
 #include "../../shared/util/duration_parse.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -981,6 +983,26 @@ size_t add_extra(zone& z, const extra_records& x)
             continue;
         put(w, type::A, published_ttl, x.v4);
         put(w, type::AAAA, published_ttl, x.v6);
+        // An HTTPS record (RFC 9460): the name is served over HTTP/3 and HTTP/2 at these addresses, so a browser opens
+        // QUIC at once rather than learning of it from a first answer's Alt-Svc.
+        if (!x.v4.empty() || !x.v6.empty())
+        {
+            svcb::record r;
+            r.priority = 1;
+            r.alpn = {"h3", "h2"};
+            for (const auto& a : x.v4)
+                if (a.size() == 4)
+                    r.ipv4hint.push_back({static_cast<uint8_t>(a[0]), static_cast<uint8_t>(a[1]),
+                                          static_cast<uint8_t>(a[2]), static_cast<uint8_t>(a[3])});
+            for (const auto& a : x.v6)
+                if (a.size() == 16)
+                {
+                    std::array<uint8_t, 16> h{};
+                    std::memcpy(h.data(), a.data(), 16);
+                    r.ipv6hint.push_back(h);
+                }
+            put(w, type::HTTPS, published_ttl, {svcb::encode(r)});
+        }
     }
     std::vector<std::pair<std::string, std::vector<std::string>>> txt;
     for (const auto& [name, value] : x.challenges)
