@@ -9142,6 +9142,7 @@ void daemon_handler::reconcile_proxy_workers()
         // Which of N this child is, where the position in this vector is the
         // index, so no counter has to be kept beside it.
         sup->set_shard(static_cast<uint32_t>(shards.size()), shard_fd, clients_fd, shared_fd);
+        sup->set_resolver_cache(resolver_cache_fd(name));
 
         // Its row of the mesh, which spawn() places and then forgets.
         if (!mesh.empty())
@@ -10714,6 +10715,26 @@ bool daemon_handler::open_notifications(const std::string& webhook, const std::s
     }
     // An alert is never staged with a change, so a start has nothing to look for.
     return m_alert_out.open(state_dir, ".notify", 0, [](std::string_view) { return true; }, why);
+}
+
+int daemon_handler::resolver_cache_fd(std::string_view for_runtime)
+{
+    // The resolver's own shards share the region writable; everyone else reads it.
+    if (m_resolver_name.empty() || for_runtime == m_resolver_name)
+        return -1;
+    const auto it = m_shared_regions.find(m_resolver_name);
+    if (it == m_shared_regions.end() || it->second.fd() < 0)
+        return -1;
+    if (m_resolver_ro_of != it->second.fd() || m_resolver_ro_fd < 0)
+    {
+        if (m_resolver_ro_fd >= 0)
+            ::close(m_resolver_ro_fd);
+        // The same memfd opened again for reading alone, so a worker's map of it cannot be written.
+        const std::string self = "/proc/self/fd/" + std::to_string(it->second.fd());
+        m_resolver_ro_fd = ::open(self.c_str(), O_RDONLY | O_CLOEXEC);
+        m_resolver_ro_of = it->second.fd();
+    }
+    return m_resolver_ro_fd;
 }
 
 void daemon_handler::send_alert(std::string body)

@@ -307,6 +307,16 @@ dns_client::state dns_client::ask(const std::string& host, int family, std::vect
     return st;
 }
 
+namespace
+{
+dns_client::cache_reader g_cache_reader = nullptr;
+}
+
+void dns_client::use_cache_reader(cache_reader r)
+{
+    g_cache_reader = r;
+}
+
 bool dns_client::send(job& j)
 {
     std::string wire;
@@ -321,6 +331,37 @@ bool dns_client::send(job& j)
     {
         if (q.done)
             continue;
+        // daemon.resolver's own cache, read in place: an answer there is the one its mailbox would give, without the
+        // datagram there and back.
+        if (m_mailbox.len && g_cache_reader && random_bytes(&q.id, sizeof q.id))
+        {
+            uint8_t msg[dns::max_message];
+            dns::wr16(msg, q.id);
+            msg[2] = 0;
+            msg[3] = 0;
+            dns::wr16(msg + 4, 1);
+            dns::wr16(msg + 6, 0);
+            dns::wr16(msg + 8, 0);
+            dns::wr16(msg + 10, 0);
+            std::memcpy(msg + dns::header_len, wire.data(), wire.size());
+            size_t qend = dns::header_len + wire.size();
+            dns::wr16(msg + qend, q.type);
+            dns::wr16(msg + qend + 2, dns::rclass::IN);
+            qend += 4;
+            uint8_t rc = 0;
+            bool ad = false;
+            if (const size_t n = g_cache_reader(wire, q.type, msg, qend, sizeof msg, rc, ad); n > qend)
+            {
+                msg[2] = 0x81;
+                msg[3] = static_cast<uint8_t>(0x80 | (ad ? 0x20 : 0) | (rc & 0x0F));
+                take(j, q, msg, n);
+                if (q.done)
+                {
+                    ++m_c.from_cache;
+                    continue;
+                }
+            }
+        }
         if (q.fd >= 0)
             ::close(q.fd);
         q.fd = ::socket(server.addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);

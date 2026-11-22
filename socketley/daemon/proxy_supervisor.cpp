@@ -71,6 +71,9 @@ constexpr int child_deadline_fd = child_mesh_base + static_cast<int>(max_shards)
 // The region every shard of a runtime maps (runtime_instance::shared_region_size()), one past the deadline line.
 constexpr int child_shared_fd = child_deadline_fd + 1;
 
+// daemon.resolver's cache region, read-only, one past it (worker_main's worker_resolver_cache_fd).
+constexpr int child_resolver_cache_fd = child_shared_fd + 1;
+
 // Every supervisor alive, for the sweep that reads all their lines at once,
 // because the waits that block the daemon's loop sit inside one of them.
 std::vector<proxy_supervisor*>& supervisors()
@@ -716,10 +719,11 @@ bool proxy_supervisor::spawn(const runtime_config& cfg)
             ::close(lv[0]);
 
         // Every descriptor on its fixed number at once, so none is placed over another's source.
-        socketley::fd_move moves[7 + max_shards];
+        socketley::fd_move moves[8 + max_shards];
         size_t n_moves = 0;
         moves[n_moves++] = {m_deadline.fd(), child_deadline_fd};
         moves[n_moves++] = {m_shared_fd, child_shared_fd};
+        moves[n_moves++] = {m_resolver_cache_fd, child_resolver_cache_fd};
         moves[n_moves++] = {m_shard_region_fd, child_shard_fd};
         moves[n_moves++] = {m_shard_clients_fd, child_clients_fd};
         moves[n_moves++] = {lv[1], child_link_fd};

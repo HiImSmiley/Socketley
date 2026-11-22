@@ -28730,6 +28730,11 @@ The directory of the mailbox of the dns runtime that
 .B daemon.resolver
 names, which the daemon sets for itself and its workers; set by hand, it points
 one process at a resolver's mailbox the same way.
+Every other runtime's worker started after the resolver also inherits its
+cache read\-only, and reads an answer there in place before it asks the
+mailbox: a name any runtime asked a moment ago costs a lookup in memory and no
+datagram. The mapping cannot be written, so a runtime can read the resolver's
+answers and change none of them.
 Default: none, and names are asked of /etc/resolv.conf (see Daemon
 Configuration).
 .IP

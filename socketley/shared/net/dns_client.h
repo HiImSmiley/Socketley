@@ -69,7 +69,16 @@ public:
     struct counters
     {
         uint64_t from_hosts{0}, answered{0}, unsure{0}, sent{0}, timeouts{0};
+        // Questions answered from daemon.resolver's cache, read in place, before its mailbox would have been asked.
+        uint64_t from_cache{0};
     };
+
+    // What reads daemon.resolver's cache in place (the worker installs one when it was handed the region read-only):
+    // the answer's sections for `wire` of `qtype` after `question_end` bytes of `out`, its length (0 for none), its
+    // rcode and AD. Set once, for every dns_client of the process.
+    using cache_reader = size_t (*)(std::string_view wire, uint16_t qtype, uint8_t* out, size_t question_end,
+                                    size_t cap, uint8_t& rcode, bool& ad);
+    static void use_cache_reader(cache_reader r);
     const counters& counted() const { return m_c; }
 
     dns_client() = default;

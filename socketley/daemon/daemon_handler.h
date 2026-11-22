@@ -411,6 +411,16 @@ private:
     // crashed and restarted maps what the others still have, and dropped when it stops.
     std::unordered_map<std::string, memfd_region::held, string_hash, string_equal> m_shared_regions;
 
+    // daemon.resolver's name, and a read-only descriptor of its cache region every other runtime's worker inherits, so
+    // its lookups read the resolver's answers in place before they ask its mailbox (reopened when the region is new).
+    std::string m_resolver_name;
+    int m_resolver_ro_fd{-1};
+    int m_resolver_ro_of{-1};
+    int resolver_cache_fd(std::string_view for_runtime);
+public:
+    void set_resolver_name(std::string name) { m_resolver_name = std::move(name); }
+private:
+
     // What every shard of one runtime last reported, added up and written into
     // its placeholder, because a shard is not a runtime and the last frame to
     // arrive used to win.

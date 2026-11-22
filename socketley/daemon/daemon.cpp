@@ -995,6 +995,7 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
     // runtime publishes into the cluster this names -- and reported rather
     // than fatal, since a daemon that cannot join is still a daemon that
     // serves its own socket.
+    handler.set_resolver_name(config.resolver);
     if (!config.name.empty() || !config.cluster.empty())
     {
         if (const std::string why =

@@ -150,6 +150,28 @@ bool cache::format(void* base, size_t len)
     return true;
 }
 
+bool cache::attach_readonly(const void* base, size_t len)
+{
+    m_h = nullptr;
+    if (!base || reinterpret_cast<uintptr_t>(base) % alignof(header))
+        return false;
+    auto* h = static_cast<header*>(const_cast<void*>(base));
+    if (len < sizeof(header) || h->magic.load(std::memory_order_acquire) != magic_value ||
+        h->version != format_version || h->total_len != len || h->bucket_bits > 40)
+        return false;
+    const size_t buckets = size_t(1) << h->bucket_bits;
+    if (sizeof(header) + buckets * sizeof(bucket) + h->arena_len > len || h->arena_len % align)
+        return false;
+    m_h = h;
+    m_buckets = reinterpret_cast<bucket*>(static_cast<uint8_t*>(const_cast<void*>(base)) + sizeof(header));
+    m_arena = static_cast<uint8_t*>(const_cast<void*>(base)) + sizeof(header) + buckets * sizeof(bucket);
+    m_arena_len = h->arena_len;
+    m_mask = buckets - 1;
+    m_shard = 0;
+    m_readonly = true;
+    return true;
+}
+
 bool cache::attach(void* base, size_t len, uint32_t shard)
 {
     m_h = nullptr;
@@ -311,7 +333,8 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
         const size_t len = read_entry(pos, scratch, sizeof scratch);
         if (len == 0)
         {
-            m_h->c.torn.fetch_add(1, std::memory_order_relaxed);
+            if (!m_readonly)
+                m_h->c.torn.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         const auto* e = reinterpret_cast<const entry_head*>(scratch);
@@ -361,6 +384,9 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
         info.ns = e->ns;
         info.ar = e->ar;
 
+        // A reader of the region alone writes nothing into it.
+        if (m_readonly)
+            return question_end + e->data_len;
         // A hit counted and, in the last tenth of an entry worth refreshing, the refresh claimed for one shard alone;
         // a slot rewritten meanwhile fails the swap and is left as it is.
         uint64_t w = candidates[c].word;
@@ -375,7 +401,8 @@ size_t cache::lookup(const key& k, uint8_t* out, size_t question_end, size_t cap
         (fresh ? m_h->c.hits : m_h->c.stale_hits).fetch_add(1, std::memory_order_relaxed);
         return question_end + e->data_len;
     }
-    m_h->c.misses.fetch_add(1, std::memory_order_relaxed);
+    if (!m_readonly)
+        m_h->c.misses.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 

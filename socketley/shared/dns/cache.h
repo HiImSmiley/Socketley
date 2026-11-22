@@ -103,6 +103,9 @@ public:
     // released); false when the region is not one, or of another version or size.
     bool attach(void* base, size_t len, uint32_t shard);
     bool attached() const { return m_h != nullptr; }
+    // Attached to read alone, a region mapped without write (another runtime's view of daemon.resolver's cache):
+    // lookups count nothing, claim no refresh and move nothing.
+    bool attach_readonly(const void* base, size_t len);
 
     // The answer to `k` written to `out` (`cap` bytes) after the client's header and question, which the caller has
     // already put at out[0..question_end): counts set, each TTL the time left (30 s for a stale answer), the header's
@@ -155,6 +158,7 @@ private:
     uint8_t* m_arena{nullptr};
     uint64_t m_arena_len{0};
     uint64_t m_mask{0};
+    bool m_readonly{false};
     uint32_t m_shard{0};
 };
 

@@ -35,6 +35,9 @@
 #include "../../shared/util/image_trim.h"
 #include "../../shared/ipc/exit_bound.h"
 #include "../../shared/ipc/memfd_region.h"
+#include <sys/mman.h>
+#include "../../shared/dns/cache.h"
+#include "../../shared/net/dns_client.h"
 #include "../../shared/lua/lua_context.h"
 #include "../../shared/runtime/runtime_config_apply.h"
 #include "../../shared/ipc/route_relay.h"
@@ -109,6 +112,9 @@ constexpr int worker_deadline_fd = worker_mesh_base + static_cast<int>(max_shard
 
 // The region every shard of this runtime maps, agreeing with proxy_supervisor's child_shared_fd.
 constexpr int worker_shared_fd = worker_deadline_fd + 1;
+
+// daemon.resolver's cache region, read-only, agreeing with proxy_supervisor's child_resolver_cache_fd.
+constexpr int worker_resolver_cache_fd = worker_shared_fd + 1;
 
 constexpr auto stats_interval =
     std::chrono::milliseconds(worker_proto::stats_interval_ms);
@@ -1043,6 +1049,34 @@ private:
                 }
                 ::close(worker_shared_fd);
             }
+        }
+
+        // daemon.resolver's cache, mapped for reading alone, which this process's own lookups (dns_client) read in
+        // place before they ask the resolver's mailbox; the descriptor is the memfd of that name or nothing is taken.
+        if (const size_t len = ::fcntl(worker_resolver_cache_fd, F_GETFD, 0) >= 0
+                                   ? memfd_region::size_of(worker_resolver_cache_fd)
+                                   : 0;
+            len > 0)
+        {
+            if (memfd_region::is_named(worker_resolver_cache_fd, "socketley-dns-cache", len))
+                if (void* base = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, worker_resolver_cache_fd, 0);
+                    base != MAP_FAILED)
+                {
+                    static socketley::dns::cache view;
+                    if (view.attach_readonly(base, len))
+                        socketley::dns_client::use_cache_reader([](std::string_view wire, uint16_t qtype, uint8_t* out,
+                                                        size_t question_end, size_t cap, uint8_t& rcode, bool& ad) {
+                            socketley::dns::cache::hit_info info;
+                            const size_t n = view.lookup(socketley::dns::cache::key{wire, qtype}, out, question_end,
+                                                         cap, socketley::dns::cache::now(), info, false);
+                            rcode = info.rcode;
+                            ad = info.ad;
+                            return n;
+                        });
+                    else
+                        ::munmap(base, len);
+                }
+            ::close(worker_resolver_cache_fd);
         }
 
         // And the client list, adopted here with the same guard, because a top

@@ -217,6 +217,10 @@ public:
 
     // The shard mesh ends this child inherits, placed by the fork and closed by whoever made them: the daemon once
     // the whole set is forked, or check_liveness() once a restart has forked.
+    // A read-only descriptor of daemon.resolver's cache region, for the worker's own lookups to read (dns_client), -1
+    // for none; borrowed as the others are.
+    void set_resolver_cache(int fd) { m_resolver_cache_fd = fd; }
+
     void set_mesh_fds(std::vector<int> fds)
     {
         m_meshed = m_meshed || std::any_of(fds.begin(), fds.end(), [](int fd) { return fd >= 0; });
@@ -555,6 +559,7 @@ private:
     int          m_shard_region_fd{-1};
     int          m_shard_clients_fd{-1};
     int          m_shared_fd{-1};
+    int          m_resolver_cache_fd{-1};
 
     // This child's callback as the daemon sees it, judged on every sweep: told
     // to stop past its limit, and killed for the death policy to replace once
