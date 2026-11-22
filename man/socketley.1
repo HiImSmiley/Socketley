@@ -16640,13 +16640,13 @@ sent, as the address asked carries no name to check it
 against: this keeps the questions from a passive observer and no more, and
 DNSSEC is what proves the answers. At most 64 probes are out at once. Counted
 as
-.BR dot_probes ,
-.BR dot_probe_ok ,
-.B dot_queries
+.BR authority_dot_probes ,
+.BR authority_dot_probe_ok ,
+.B authority_dot_queries
 (of them
-.B doq_queries
+.B authority_doq_queries
 over QUIC) and
-.BR dot_failed .
+.BR authority_dot_failed .
 .TP
 .BI \-\-trust\-anchor " file"
 Trust anchors of its own, a DS or a DNSKEY record a line in zone file form
