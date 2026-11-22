@@ -87,6 +87,70 @@ uint64_t stable_id(std::string_view bucket, std::string_view key)
     return fs::default_file_id(bucket, key);
 }
 
+// FILE_FULL_EA_INFORMATION entries (MS-FSCC 2.4.15) of `eas`, each aligned to 4 bytes; names as Windows writes them,
+// in upper case.
+std::string full_ea_list(const std::vector<std::pair<std::string, std::string>>& eas)
+{
+    std::string out;
+    for (size_t i = 0; i < eas.size(); ++i)
+    {
+        std::string name = eas[i].first;
+        for (char& ch : name)
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        const size_t start = out.size();
+        const std::string& value = eas[i].second;
+        if (name.size() > 255 || value.size() > 0xFFFF)
+            continue;
+        out.append(4, '\0');
+        out += '\0';
+        out += static_cast<char>(name.size());
+        out += static_cast<char>(value.size() & 0xFF);
+        out += static_cast<char>(value.size() >> 8);
+        out += name;
+        out += '\0';
+        out += value;
+        if (i + 1 < eas.size())
+        {
+            while ((out.size() - start) % 4)
+                out += '\0';
+            const uint32_t next = static_cast<uint32_t>(out.size() - start);
+            for (int b = 0; b < 4; ++b)
+                out[start + static_cast<size_t>(b)] = static_cast<char>(next >> (8 * b));
+        }
+    }
+    return out;
+}
+
+// The entries of a FILE_FULL_EA_INFORMATION list, names in lower case as the store keeps them; false for one that
+// does not hold together.
+bool parse_full_ea_list(std::string_view in, std::vector<std::pair<std::string, std::string>>& out)
+{
+    size_t at = 0;
+    for (;;)
+    {
+        if (in.size() - at < 8)
+            return false;
+        const uint32_t next = static_cast<uint32_t>(static_cast<unsigned char>(in[at])) |
+                              static_cast<uint32_t>(static_cast<unsigned char>(in[at + 1])) << 8 |
+                              static_cast<uint32_t>(static_cast<unsigned char>(in[at + 2])) << 16 |
+                              static_cast<uint32_t>(static_cast<unsigned char>(in[at + 3])) << 24;
+        const size_t nlen = static_cast<unsigned char>(in[at + 5]);
+        const size_t vlen = static_cast<size_t>(static_cast<unsigned char>(in[at + 6])) |
+                            static_cast<size_t>(static_cast<unsigned char>(in[at + 7])) << 8;
+        if (nlen == 0 || in.size() - at - 8 < nlen + 1 + vlen)
+            return false;
+        std::string name(in.substr(at + 8, nlen));
+        for (char& ch : name)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        out.emplace_back(std::move(name), std::string(in.substr(at + 8 + nlen + 1, vlen)));
+        if (next == 0)
+            return true;
+        if (next % 4 || next < 8 + nlen + 1 + vlen || in.size() - at <= next)
+            return false;
+        at += next;
+    }
+}
+
 bool same_name(std::string_view a, std::string_view b)
 {
     std::string fa, fb;
@@ -1796,8 +1860,8 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     r(st, std::move(body));
             };
             m_store.open(who, share, held, ask,
-                         [this, alive, w, h, q, key, sid, tid, share, action, writes, ro, answer, r, n2, fresh2, dir,
-                          asked, leased, oplock, aid, keep = again.lock()](fs::fs_err e, std::shared_ptr<fs::handle> hd,
+                         [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, answer, r, n2, fresh2,
+                          dir, asked, leased, oplock, aid, keep = again.lock()](fs::fs_err e, std::shared_ptr<fs::handle> hd,
                                                                          fs::open_got got)
             {
             if (!*alive)
@@ -1926,14 +1990,25 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     commit(vid, [done](uint32_t) { done(); });
                 });
             }
+            // Extended attributes the CREATE gave (an ExtA context), set once the file is there.
+            auto eas = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
+            for (const create_context& c : q.contexts)
+                if (c.name == "ExtA" && !dir && !parse_full_ea_list(c.data, *eas))
+                    eas->clear();
+            const auto set_eas = [this, eas, share, who, key]()
+            {
+                for (auto& [name, value] : *eas)
+                    m_store.set_xattr(who, share, key, name, value, [](fs::fs_err) {});
+            };
             keep_open(std::move(o));
             if (!made_now)
             {
                 answer(status::success, build_create(a));
+                set_eas();
                 return;
             }
             // A file made or emptied is so at once, as on Windows: a stat by its name before the close finds it.
-            commit(vid, [this, alive, vid, a, answer](uint32_t st)
+            commit(vid, [this, alive, vid, a, answer, set_eas](uint32_t st)
             {
                 if (!*alive)
                     return;
@@ -1944,6 +2019,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     return;
                 }
                 answer(status::success, build_create(a));
+                set_eas();
             });
             });
             };
@@ -3143,6 +3219,30 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         if (!rel.empty() && rel.back() == '/')
             rel.pop_back();
         std::replace(rel.begin(), rel.end(), '/', '\\');
+        // A file's extended attributes, its user metadata (fs_xattr).
+        if (q.info_class == fi_full_ea)
+        {
+            if (!sh || o->directory)
+            {
+                r(status::no_eas_on_file, {});
+                return;
+            }
+            auto alive = m_alive;
+            m_store.xattrs(who_of(*o), *sh, o->key, [this, alive, r, give](fs::fs_err e,
+                                                                         std::vector<std::pair<std::string, std::string>> eas)
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok || eas.empty())
+                {
+                    r(e == fs::fs_err::ok || e == fs::fs_err::not_found || e == fs::fs_err::not_supported
+                          ? status::no_eas_on_file : status_of(e), {});
+                    return;
+                }
+                give(full_ea_list(eas));
+            });
+            return;
+        }
         // A folder's streams are none, which is an answer and not an unknown class.
         if (q.info_class == fi_stream && o->directory)
         {
@@ -3253,6 +3353,52 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 }
                 r(status::success, build_set_info());
             });
+            return;
+        }
+        // Extended attributes set (an empty value removes one), one after another.
+        case fi_full_ea:
+        {
+            auto eas = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
+            const fs::share* sh = share_of(*o);
+            if (!parse_full_ea_list(q.buffer, *eas))
+            {
+                r(status::invalid_parameter, {});
+                return;
+            }
+            if (!sh || o->directory || !o->writable)
+            {
+                r(sh ? status::access_denied : status::file_closed, {});
+                return;
+            }
+            const fs::who who = who_of(*o);
+            const fs::share share = *sh;
+            const std::string key = o->key;
+            auto next = std::make_shared<std::function<void()>>();
+            std::weak_ptr<std::function<void()>> wnext = next;
+            *next = [this, alive, eas, who, share, key, r, wnext]()
+            {
+                auto self = wnext.lock();
+                if (eas->empty())
+                {
+                    r(status::success, build_set_info());
+                    return;
+                }
+                auto [name, value] = std::move(eas->back());
+                eas->pop_back();
+                m_store.set_xattr(who, share, key, std::move(name), std::move(value), [alive, r, self, this](fs::fs_err e)
+                {
+                    if (!*alive)
+                        return;
+                    if (e != fs::fs_err::ok)
+                    {
+                        r(e == fs::fs_err::too_large ? status::ea_too_large : status_of(e), {});
+                        return;
+                    }
+                    if (self)
+                        (*self)();
+                });
+            };
+            (*next)();
             return;
         }
         case fi_allocation:
