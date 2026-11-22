@@ -1,0 +1,70 @@
+#pragma once
+// An index's batches before the segment that holds them is on the disk: a journal file a generation
+// (`journal.<gen>`), each record one batch's changes, made durable by a group sync through the ring (durable_journal,
+// mesh L2), so a batch is answered once its record is synced and its segment kept in memory.  A flush begins the next
+// generation, which batches go to while the segment is written; once the manifest names it, the older files go.  A
+// start replays every generation from the one the manifest names, in order.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "index.h"
+
+class event_loop;
+
+namespace socketley
+{
+class durable_journal;
+class file_io;
+}
+
+namespace socketley::search
+{
+
+struct journal_batch
+{
+    std::optional<std::string> pk;
+    bool force_pk{false};
+    // A deletion by filter keeps its filter's text (write_op::filter_text), which the replay reads again.
+    std::vector<write_op> ops;
+};
+
+std::string encode_journal_batch(const journal_batch& b);
+bool decode_journal_batch(std::string_view in, journal_batch& out);
+
+class index_journal
+{
+public:
+    index_journal();
+    ~index_journal();
+    index_journal(const index_journal&) = delete;
+    index_journal& operator=(const index_journal&) = delete;
+
+    // The batches of every generation from `from` on handed to `replay` in order, then a generation begun for what
+    // comes next; false with `why` where a file is not this journal's.
+    bool open(const std::string& dir, uint64_t from, file_io* io, event_loop* loop,
+              const std::function<void(journal_batch&)>& replay, std::string& why);
+    bool append(const journal_batch& b, std::string& why);
+    // `then` once every batch appended so far is durable; false where the disk refused one.
+    void when_durable(std::function<void(bool)> then);
+    uint64_t generation() const { return m_gen; }
+    // The next generation begun, which appends go to from now on; the one before stays until its syncs are done.
+    bool rotate(std::string& why);
+    // The files of the generations before `gen`, which a manifest now replays from, taken away.
+    void drop_before(uint64_t gen);
+    void close();
+
+private:
+    bool begin(uint64_t gen, std::string& why);
+    std::string m_dir;
+    file_io* m_io{nullptr};
+    event_loop* m_loop{nullptr};
+    uint64_t m_gen{0};
+    std::shared_ptr<durable_journal> m_cur;
+};
+
+}   // namespace socketley::search

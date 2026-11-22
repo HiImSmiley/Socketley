@@ -128,6 +128,7 @@ struct write_op
     bool only_existing{false};  // replace, update: a document not already there is passed over
     std::string key;          // remove
     filter_node filter;       // remove_filter
+    std::string filter_text;  // remove_filter: the filter as it came, for a journal record
 };
 
 struct staged_batch
@@ -150,6 +151,8 @@ struct built_batch
     std::vector<size_t> merged;        // the segments of the view the new one replaces, when it is a merge
     uint64_t seg_id{0};
     std::string manifest;
+    // Built in memory alone, its documents inline: no file until a flush writes it with the others.
+    bool ram{false};
     bool ok{true};
     std::string error;
 };
@@ -190,8 +193,18 @@ public:
                        std::optional<std::string> settings_text = std::nullopt) const;
     // Settings and the text they are kept as, made current without writing (at open, before the first search).
     void adopt_settings(std::shared_ptr<const index_settings> settings);
-    // The segment, its file and the manifest after it; blocking where the index is on disk.
-    built_batch build(staged_batch& staged) const;
+    // The segment, its file and the manifest after it; blocking where the index is on disk.  With `ram` nothing is
+    // written: the segment lives in memory until flush(), its batch durable in the owner's journal meanwhile.
+    built_batch build(staged_batch& staged, bool ram = false) const;
+    // Every RAM segment written as one segment file and the manifest after it, which names `journal_from`, the first
+    // journal generation a start must replay; nothing where there is no RAM segment.  Blocking, as build() is.
+    std::optional<built_batch> flush(uint64_t journal_from) const;
+    void publish_flush(built_batch& built);
+    // The RAM segments' documents and bytes, which the owner flushes past its bounds.
+    size_t ram_docs() const;
+    size_t ram_bytes() const;
+    // The first journal generation the manifest says a start replays.
+    uint64_t journal_from() const { return m_journal_from; }
     // Makes a built batch what new views see.
     void publish(staged_batch& staged, built_batch& built);
     // A merge of the smallest neighbouring segments when there are too many, or nothing; blocking like build().
@@ -202,7 +215,8 @@ public:
 
     // What the next manifest would hold, as JSON.
     std::string manifest_text(const std::vector<uint64_t>& seg_ids, const field_map& fields,
-                              std::string_view settings_text, const std::optional<std::string>& pk) const;
+                              std::string_view settings_text, const std::optional<std::string>& pk,
+                              uint64_t journal_from = UINT64_MAX) const;
 
 private:
     index(options o) : m_opts(std::move(o)) {}
@@ -225,6 +239,12 @@ private:
     std::vector<uint64_t> m_retired;                    // segment files to delete once unused
     std::vector<std::weak_ptr<const segment>> m_retired_segs;
     std::array<uint64_t, 4> m_manifest_stamp{};
+    // Which of m_seg_ids are RAM segments, by id, and the journal generation the manifest names.
+    std::vector<uint64_t> m_ram_ids;
+    uint64_t m_journal_from{0};
+    mutable uint64_t m_pending_journal{0};
+    // The manifest's ids: m_seg_ids without the RAM ones.
+    std::vector<uint64_t> disk_ids(const std::vector<uint64_t>& ids) const;
 };
 
 }   // namespace socketley::search

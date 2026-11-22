@@ -604,10 +604,23 @@ bool index::write_file(const std::string& name, std::string_view data, std::stri
                         &why);
 }
 
-std::string index::manifest_text(const std::vector<uint64_t>& seg_ids, const field_map& fields,
-                                 std::string_view settings_text, const std::optional<std::string>& pk) const
+std::vector<uint64_t> index::disk_ids(const std::vector<uint64_t>& ids) const
 {
-    std::string m = "{\"version\":1,\"segments\":[";
+    std::vector<uint64_t> out;
+    for (const uint64_t id : ids)
+        if (std::find(m_ram_ids.begin(), m_ram_ids.end(), id) == m_ram_ids.end())
+            out.push_back(id);
+    return out;
+}
+
+std::string index::manifest_text(const std::vector<uint64_t>& all_ids, const field_map& fields,
+                                 std::string_view settings_text, const std::optional<std::string>& pk,
+                                 uint64_t journal_from) const
+{
+    // RAM segments are no file: the journal holds their batches until a flush writes them.
+    const std::vector<uint64_t> seg_ids = disk_ids(all_ids);
+    std::string m = "{\"version\":1,\"journal\":" +
+                    std::to_string(journal_from == UINT64_MAX ? m_journal_from : journal_from) + ",\"segments\":[";
     for (size_t i = 0; i < seg_ids.size(); ++i)
         m += (i ? "," : "") + std::to_string(seg_ids[i]);
     m += "],\"fields\":[";
@@ -701,6 +714,8 @@ bool index::load(std::string& why)
     const jvalue* names = value_at(m, "fields");
     const jvalue* pk = value_at(m, "primaryKey");
     const jvalue* settings = value_at(m, "settings");
+    if (const jvalue* j = value_at(m, "journal"))
+        std::from_chars(j->s.data(), j->s.data() + j->s.size(), m_journal_from);
     if (!segs || segs->k != jvalue::kind::array || !names || names->k != jvalue::kind::array)
     {
         why = "the manifest of " + m_opts.dir + " lacks its segments";
@@ -1068,9 +1083,10 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
     return out;
 }
 
-built_batch index::build(staged_batch& staged) const
+built_batch index::build(staged_batch& staged, bool ram) const
 {
     built_batch b;
+    b.ram = ram && !m_opts.dir.empty() && !staged.rebuild;
     const auto cutter = !staged.rebuild && staged.settings == m_view->settings
                             ? m_view->cutter
                             : std::make_shared<text_cutter>(staged.settings->text());
@@ -1082,7 +1098,7 @@ built_batch index::build(staged_batch& staged) const
     if (!seg->ordinals.empty() || !seg->tombstones.empty())
         ids.push_back(b.seg_id);
     b.manifest = manifest_text(ids, staged.fields, staged.settings_text, staged.primary_key);
-    if (!m_opts.dir.empty())
+    if (!m_opts.dir.empty() && !b.ram)
     {
         // The documents first, in a file of their own the segment then reads them from.
         if (!seg->ordinals.empty())
@@ -1119,11 +1135,15 @@ void index::publish(staged_batch& staged, built_batch& built)
     std::vector<std::shared_ptr<const segment>> segs = staged.rebuild ? std::vector<std::shared_ptr<const segment>>{}
                                                                        : v.segs;
     std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;
+    if (staged.rebuild)
+        m_ram_ids.clear();
     if (!built.seg->ordinals.empty() || !built.seg->tombstones.empty())
     {
         segs.push_back(built.seg);
         ids.push_back(built.seg_id);
         m_next_seg = built.seg_id + 1;
+        if (built.ram)
+            m_ram_ids.push_back(built.seg_id);
     }
     for (const std::string& k : staged.deleted_keys)
         m_keys.erase(k);
@@ -1146,6 +1166,12 @@ std::optional<built_batch> index::plan_merge() const
     for (size_t i = 0; i + width <= v.segs.size(); ++i)
     {
         size_t n = 0;
+        // A RAM segment is the flush's to write, not a merge's.
+        bool ram = false;
+        for (size_t k = i; k < i + width; ++k)
+            ram = ram || std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end();
+        if (ram)
+            continue;
         for (size_t k = i; k < i + width; ++k)
             n += v.segs[k]->size();
         if (n < best_docs)
@@ -1154,6 +1180,8 @@ std::optional<built_batch> index::plan_merge() const
             best = i;
         }
     }
+    if (best_docs == SIZE_MAX)
+        return std::nullopt;
     std::vector<std::shared_ptr<const segment>> parts(v.segs.begin() + static_cast<ptrdiff_t>(best),
                                                       v.segs.begin() + static_cast<ptrdiff_t>(best + width));
     std::vector<bitmap> gone;
@@ -1209,6 +1237,95 @@ std::optional<built_batch> index::plan_merge() const
     }
     b.seg = std::move(merged);
     return b;
+}
+
+size_t index::ram_docs() const
+{
+    size_t n = 0;
+    for (size_t k = 0; k < m_seg_ids.size(); ++k)
+        if (std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end())
+            n += m_view->segs[k]->size();
+    return n;
+}
+
+size_t index::ram_bytes() const
+{
+    size_t n = 0;
+    for (size_t k = 0; k < m_seg_ids.size(); ++k)
+        if (std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end())
+            n += m_view->segs[k]->memory();
+    return n;
+}
+
+std::optional<built_batch> index::flush(uint64_t journal_from) const
+{
+    const view& v = *m_view;
+    if (m_ram_ids.empty() || m_opts.dir.empty())
+        return std::nullopt;
+    // From the first RAM segment to the last segment, so nothing written after a RAM one comes before it.
+    size_t first = v.segs.size();
+    for (size_t k = 0; k < m_seg_ids.size(); ++k)
+        if (std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end())
+        {
+            first = k;
+            break;
+        }
+    std::vector<std::shared_ptr<const segment>> parts(v.segs.begin() + static_cast<ptrdiff_t>(first), v.segs.end());
+    std::vector<bitmap> gone;
+    for (size_t k = first; k < v.segs.size(); ++k)
+        gone.push_back(*v.deleted[k]);
+    built_batch b;
+    b.seg_id = m_next_seg;
+    replaced_writer docs_file;
+    if (!docs_file.open(m_opts.dir + "/" + seg_name(b.seg_id) + ".d"))
+    {
+        b.ok = false;
+        b.error = "the documents of a flushed segment cannot be written in " + m_opts.dir;
+        return b;
+    }
+    doc_writer sink([&docs_file](std::string_view block) { return docs_file.write(block); });
+    auto merged = merge_segments(parts, gone, first > 0, &sink);
+    const bool written = sink.finish();
+    merged->doc_index = sink.take();
+    if (!written || !docs_file.commit(m_opts.sync ? durability::data_and_dir : durability::none))
+    {
+        b.ok = false;
+        b.error = "the documents of a flushed segment could not be written in " + m_opts.dir;
+        return b;
+    }
+    merged->index_keys();
+    for (size_t k = first; k < v.segs.size(); ++k)
+        b.merged.push_back(k);
+    std::vector<uint64_t> ids(m_seg_ids.begin(), m_seg_ids.begin() + static_cast<ptrdiff_t>(first));
+    ids.push_back(b.seg_id);
+    // Every RAM segment is in the file now: the manifest names none of them and the journal to replay from.
+    std::vector<uint64_t> disk;
+    for (const uint64_t id : ids)
+        if (std::find(m_ram_ids.begin(), m_ram_ids.end(), id) == m_ram_ids.end())
+            disk.push_back(id);
+    b.manifest = manifest_text(disk, *v.fields, v.settings_text, v.primary_key, journal_from);
+    std::string bytes;
+    merged->write(bytes);
+    if (!write_file(seg_name(b.seg_id), bytes, b.error) || !write_file("MANIFEST", b.manifest, b.error) ||
+        (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error)))
+        b.ok = false;
+    b.seg = std::move(merged);
+    m_pending_journal = journal_from;
+    return b;
+}
+
+void index::publish_flush(built_batch& built)
+{
+    const view& v = *m_view;
+    const size_t first = built.merged.front();
+    std::vector<std::shared_ptr<const segment>> segs(v.segs.begin(), v.segs.begin() + static_cast<ptrdiff_t>(first));
+    std::vector<uint64_t> ids(m_seg_ids.begin(), m_seg_ids.begin() + static_cast<ptrdiff_t>(first));
+    segs.push_back(built.seg);
+    ids.push_back(built.seg_id);
+    m_next_seg = built.seg_id + 1;
+    m_ram_ids.clear();
+    m_journal_from = m_pending_journal;
+    republish(std::move(segs), std::move(ids), v.fields, v.settings, v.settings_text, v.primary_key);
 }
 
 void index::publish_merge(built_batch& built)
