@@ -924,8 +924,15 @@ void web_front::v2_records(const std::shared_ptr<wconn>& c, rest_consumer& rc, s
             g->first = false;
             last = static_cast<int64_t>(off);
         }
-        if (it != m_consumers.end() && last >= 0)
-            it->second.pos[{topic, p}] = last + 1;
+        // Where the read stopped is where the next goes on, a read that found nothing included, so a "latest" the
+        // first read resolved is not resolved again past what came meanwhile.
+        if (it != m_consumers.end())
+        {
+            if (last >= 0)
+                it->second.pos[{topic, p}] = last + 1;
+            else if (auto pit = it->second.pos.find({topic, p}); pit == it->second.pos.end() || pit->second < 0)
+                it->second.pos[{topic, p}] = static_cast<int64_t>(next);
+        }
     };
     const auto done = [this, g] {
         if (--g->pending > 0)
