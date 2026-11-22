@@ -32,6 +32,10 @@ enum class verb : uint8_t
     ends = 17,           // -> "topic\tpartition\tend" a line, for the partitions this shard leads
     spans = 18,          // wait ms, then topic, partition, offset, max bytes each -> where each one's records lie
     checkpoint = 19,     // hold seconds -> "ok": checkpoints written, retention and compaction swaps held that long
+    topic_alter = 20,    // name, partitions (0: as they are), "k=v" lines, "k=" to take one away -> "ok" or "error: ..."
+    group_delete = 21,   // group -> "ok" or "error: ...", at the group's shard
+    acl_list = 22,       // -> the --acl file's rules and the API's, a line each as the file has them
+    verify = 23,         // topic or "" -> a line per segment whose CRC fails, then "checked <segments> <batches>"
 };
 
 inline std::string command(verb v)

@@ -6,6 +6,7 @@
 
 #include <cctype>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -203,6 +204,92 @@ int follow_log(const std::string& name, int argc, char** argv)
     }
 }
 
+// `socketley <stream> consume <topic> --follow` and `tail <topic>`: the daemon asked again every 100 ms from where
+// the last answer left off, as mqtt-sub polls, because a worker holding the daemon's loop for a wait would hold every
+// other command too. Records on stdout, errors on stderr; ends on --count, at --to, or on ^C.
+volatile std::sig_atomic_t g_follow_stop = 0;
+
+int follow_stream(const std::string& name, int argc, char** argv, bool tail)
+{
+    if (argc < 4)
+    {
+        std::cerr << "usage: socketley " << name << " " << (tail ? "tail" : "consume") << " <topic> ...\n";
+        return 1;
+    }
+    const std::string topic = argv[3];
+    std::vector<std::string> flags;
+    std::string from = tail ? "latest" : "earliest";
+    long long want = 0, seen = 0;
+    for (int i = 4; i < argc; ++i)
+    {
+        const std::string_view f = argv[i];
+        if (f == "--follow")
+            continue;
+        if (f == "--from" && i + 1 < argc)
+        {
+            from = argv[++i];
+            continue;
+        }
+        if (f == "--count" && i + 1 < argc)
+        {
+            want = std::strtoll(argv[++i], nullptr, 10);
+            continue;
+        }
+        flags.emplace_back(f);
+    }
+    struct sigaction sa{};
+    sa.sa_handler = [](int) { g_follow_stop = 1; };
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    std::string offsets;
+    while (!g_follow_stop)
+    {
+        std::string command = "stream";
+        ipc_frame::append_arg(command += ' ', name);
+        command += " consume";
+        ipc_frame::append_arg(command += ' ', topic);
+        for (const auto& f : flags)
+            ipc_frame::append_arg(command += ' ', f);
+        if (offsets.empty())
+            ipc_frame::append_arg(command += " --from ", from);
+        else
+            ipc_frame::append_arg(command += " --from-offsets ", offsets);
+        if (want > 0)
+            command += " --count " + std::to_string(want - seen);
+        command += " --cursor";
+        std::string reply;
+        if (const int rc = ipc_send(command, reply); rc != 0)
+        {
+            std::cerr << reply;
+            return rc < 0 ? ipc_report_failure(rc) : rc;
+        }
+        bool any = false, done = false;
+        for (std::string_view rest = reply; !rest.empty();)
+        {
+            const size_t nl = rest.find('\n');
+            const std::string_view line = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+            if (line.starts_with('\x1e'))
+            {
+                if (line.substr(1) == "done")
+                    done = true;
+                else if (line.size() > 1)
+                    offsets = std::string(line.substr(1));
+                continue;
+            }
+            std::cout << line << "\n";
+            any = true;
+            ++seen;
+        }
+        std::cout.flush();
+        if (done || (want > 0 && seen >= want))
+            break;
+        if (!any)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return 0;
+}
+
 int run(std::vector<std::string> words)
 {
     std::vector<char*> av;
@@ -260,6 +347,14 @@ int cli_runtime_verb(int argc, char** argv)
         return argc >= 3 ? cli_runtime_action(argc, argv) : (std::cout << "unknown command or runtime: " << name << "\n", 1);
     if (word == "help" || word == "--help" || word == "-h")
         return help(name, type), 0;
+    if (type == "stream" && (word == "tail" || word == "consume"))
+    {
+        bool follow = word == "tail";
+        for (int i = 3; i < argc; ++i)
+            follow |= std::string_view(argv[i]) == "--follow";
+        if (follow)
+            return follow_stream(name, argc, argv, word == "tail");
+    }
     if (type == "dns" && word == "log")
         for (int i = 3; i < argc; ++i)
             if (std::string_view(argv[i]) == "--follow")

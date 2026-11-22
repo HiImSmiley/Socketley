@@ -2550,6 +2550,157 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         }
         case verb::ends:
             return answer(end_lines());
+        case verb::topic_alter:
+        {
+            uint32_t parts = 0;
+            std::string conf;
+            if (!r.bytes(name, 255) || !r.u32(parts) || !r.bytes(conf, 1u << 16))
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::alter, acl_resource::topic, name, why))
+                return answer(why);
+            if (m_shard != 0)
+                return answer("error: topics are changed on shard 0");
+            topic_meta* tm = m_topics.find_mut(name);
+            if (!tm)
+                return answer("error: no topic named " + name);
+            std::map<std::string, std::string> next = tm->configs;
+            for (size_t at = 0; at < conf.size();)
+            {
+                const size_t nl = std::min(conf.find('\n', at), conf.size());
+                const std::string line = conf.substr(at, nl - at);
+                at = nl + 1;
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos)
+                    continue;
+                const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+                const config_key* ck = find_config_key(k);
+                if (!ck)
+                    return answer("error: no topic setting named " + k);
+                if (v.empty())
+                {
+                    next.erase(k);
+                    continue;
+                }
+                if (const std::string why = config_value_refusal(*ck, v); !why.empty())
+                    return answer("error: " + why);
+                next[k] = v;
+            }
+            if (parts && parts < tm->owners.size())
+                return answer("error: " + name + " has " + std::to_string(tm->owners.size()) +
+                              " partitions; the count can only grow");
+            if (parts > 10000)
+                return answer("error: a topic has at most 10000 partitions");
+            if (std::string why; parts > tm->owners.size() && !partitions_fit(parts - tm->owners.size(), why))
+                return answer("error: " + why);
+            tm->configs = std::move(next);
+            if (parts > tm->owners.size())
+                grow_topic(*tm, static_cast<int32_t>(parts));
+            topics_saved();
+            if (std::string why; !open_partitions(why))
+                LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
+            return m_meta.when_durable([this, alive = m_alive, ticket](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? "ok" : "error: the change was made, and the disk refused to keep it");
+            });
+        }
+        case verb::group_delete:
+        {
+            std::string group;
+            if (!r.bytes(group, 255))
+                return answer("error: the command is cut off");
+            if (std::string why; !runtime_may(acl_op::del, acl_resource::group, group, why))
+                return answer(why);
+            if (const uint32_t at = coordinator_shard(group); at != m_shard)
+            {
+                const uint64_t cookie = m_next_cookie++;
+                m_relays[cookie] = ticket;
+                if (!mgr->requests().post(this, cookie, shard_target(m_owner.get_name(), at), std::string(payload)))
+                {
+                    m_relays.erase(cookie);
+                    return answer("error: the shard coordinating the group could not be reached");
+                }
+                return;
+            }
+            std::vector<std::pair<std::string, int32_t>> had;
+            const int16_t e = m_groups.remove(group, had);
+            if (e == err::group_id_not_found)
+                return answer("error: no group named " + group);
+            if (e == err::non_empty_group)
+                return answer("error: group " + group + " has members; it can be deleted once they have left");
+            std::vector<std::pair<std::string, std::string>> tombstones;
+            for (const auto& [t, p] : had)
+                tombstones.emplace_back(offset_key(group, t, p), std::string());
+            if (tombstones.empty())
+                return answer("ok");
+            persist_offsets(std::move(tombstones), [this, alive = m_alive, ticket](bool ok) {
+                if (*alive)
+                    later([this, ticket, ok] { complete(ticket, ok ? "ok" : "error: the deletion could not be written"); });
+            });
+            return;
+        }
+        case verb::acl_list:
+            return answer(m_acl_all.text());
+        case verb::verify:
+        {
+            std::string only;
+            if (!r.bytes(only, 255))
+                return answer("error: the command is cut off");
+            // Every sealed segment of the partitions this shard leads read whole and each batch's CRC checked, on
+            // the cleaner's thread: the files never change once sealed.
+            std::vector<std::pair<std::string, std::string>> files;
+            for (const auto& [tname, parts] : m_parts)
+                if (only.empty() || tname == only)
+                    for (const auto& p : parts)
+                        if (p && p->log)
+                            for (const auto& sg : p->log->segments())
+                                if (sg.sealed)
+                                    files.emplace_back(tname + "/" + std::to_string(p->index), sg.path);
+            auto result = std::make_shared<std::string>();
+            const auto work = [files, result] {
+                uint64_t batches = 0;
+                for (const auto& [which, path] : files)
+                {
+                    std::string data;
+                    if (!socketley::read_file(path, data))
+                    {
+                        *result += which + " " + path + ": unreadable\n";
+                        continue;
+                    }
+                    size_t at = 0, bad = 0, n = 0;
+                    while (at < data.size() && data.find_first_not_of('\0', at) != std::string::npos)
+                    {
+                        seglog::batch_view b;
+                        const char* why = nullptr;
+                        if (!seglog::batch_view::parse(data.data() + at, data.size() - at, b, why))
+                        {
+                            *result += which + " " + path + ": at position " + std::to_string(at) + ", " + why + "\n";
+                            break;
+                        }
+                        ++n;
+                        if (!b.crc_ok(data.data() + at))
+                        {
+                            ++bad;
+                            *result += which + " " + path + ": the batch at offset " + std::to_string(b.base_offset) +
+                                       " fails its CRC\n";
+                        }
+                        at += b.size();
+                    }
+                    batches += n;
+                }
+                *result += "checked " + std::to_string(files.size()) + " segments, " + std::to_string(batches) +
+                           " batches\n";
+            };
+            if (!m_cleaner.enabled())
+            {
+                work();
+                return answer(*result);
+            }
+            m_cleaner.submit(0, work, [this, alive = m_alive, ticket, result] {
+                if (*alive)
+                    complete(ticket, *result);
+            });
+            return;
+        }
         case verb::checkpoint:
         {
             uint32_t hold = 0;
