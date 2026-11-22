@@ -360,9 +360,15 @@ void stream_run::run_verb_local(std::string payload, std::function<void(bool, st
 
 bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
 {
-    (void)from;
-    (void)tag;
-    (void)body;
+    // A node saying it lives, counted by the controller's leader (watch_nodes).
+    if (tag == 'B')
+    {
+        uint32_t n = 0;
+        std::from_chars(body.data(), body.data() + body.size(), n);
+        if (n == from)
+            m_node_seen[from] = wall::now_ms_coarse();
+        return true;
+    }
     return false;
 }
 
@@ -415,6 +421,8 @@ void stream_run::stop()
     m_meta.close();
     if (m_cluster)
         m_cluster->stop();
+    for (auto& [b, f] : m_fetchers)
+        f->stop();
     for (auto& [name, parts] : m_parts)
         for (auto& p : parts)
             if (p && p->log)
@@ -529,6 +537,9 @@ void stream_run::tick()
     pump_transforms(now);
     if (m_cluster)
         m_cluster->tick(now);
+    pump_fetchers(now);
+    check_isr(now);
+    watch_nodes(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -1265,7 +1276,12 @@ bool stream_run::open_partitions(std::string& why)
         parts.resize(t.owners.size());
         for (size_t i = 0; i < t.owners.size(); ++i)
         {
-            if (!led_on_this_node(t.owners[i]) || shard_of_owner(t.owners[i]) != m_shard || parts[i])
+            // Led here, or (in a cluster) followed here as one of its replicas.
+            bool here = led_on_this_node(t.owners[i]) && shard_of_owner(t.owners[i]) == m_shard;
+            if (!here && m_clustered)
+                for (const int32_t rb : replicas_of(t, i))
+                    here = here || (led_on_this_node(rb) && shard_of_owner(rb) == m_shard);
+            if (!here || parts[i])
                 continue;
             auto p = std::make_unique<partition>();
             p->topic = name;
@@ -1298,6 +1314,7 @@ bool stream_run::open_partitions(std::string& why)
             parts[i] = std::move(p);
         }
     }
+    refresh_roles();
     return true;
 }
 
@@ -3601,6 +3618,41 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             if (std::string why; !runtime_may(acl_op::read, acl_resource::topic, topic, why))
                 return answer(why);
             export_records(topic, storage, bucket, prefix, from, static_cast<int64_t>(to), ticket);
+            return;
+        }
+        case verb::cluster_isr:
+        {
+            std::string topic;
+            uint32_t part = 0, n = 0, leader_u = 0;
+            if (!r.bytes(topic, 255) || !r.u32(part) || !r.u32(leader_u) || !r.u32(n) || n > 64)
+                return answer("error: the command is cut off");
+            const auto from_leader = static_cast<int32_t>(leader_u);
+            std::vector<int32_t> isr(n);
+            for (auto& b : isr)
+            {
+                uint32_t u = 0;
+                if (!r.u32(u))
+                    return answer("error: the command is cut off");
+                b = static_cast<int32_t>(u);
+            }
+            if (!m_cluster)
+                return answer("error: no cluster");
+            const topic_meta* t = m_topics.find(topic);
+            // Taken only from the partition's leader as the metadata has it now.
+            if (!t || part >= t->owners.size() || leader_broker(t->owners[part]) != from_leader || isr.empty())
+                return answer("error: not the leader of " + topic + "/" + std::to_string(part));
+            topic_meta next = *t;
+            next.replicas.resize(next.owners.size());
+            next.isr.resize(next.owners.size());
+            next.epochs.resize(next.owners.size());
+            for (size_t i = 0; i < next.owners.size(); ++i)
+                if (next.replicas[i].empty())
+                    next.replicas[i] = replicas_of(*t, i);
+            next.isr[part] = isr;
+            m_cluster->propose("T " + topic_store::line_of(next), [this, alive = m_alive, ticket](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? "ok" : "error: the controller did not take it");
+            });
             return;
         }
         case verb::lag_time:

@@ -17,6 +17,7 @@
 #include "../../shared/ipc/stream_command.h"
 #include "stream_instance.h"
 #include "stream_cluster.h"
+#include "stream_replica.h"
 #include "kafka/kafka_errors.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
@@ -943,8 +944,12 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 relay[owner_shard(tm->name, pq.index)].emplace_back(ti, pi);
                 continue;
             }
-            else if (!part)
+            else if (!part || !part->leader)
                 e = err::not_leader_or_follower;
+            // acks=all with fewer in-sync replicas than min.insync.replicas is refused before it is written.
+            else if (q.acks == -1 && replicas_of(*tm, static_cast<size_t>(pq.index)).size() > 1 &&
+                     static_cast<int64_t>(isr_of(*tm, static_cast<size_t>(pq.index)).size()) < min_insync(*tm))
+                e = err::not_enough_replicas;
             else if (part->log->offline())
                 e = err::kafka_storage_error;
             else if (pq.records_null || pq.records.mem.size() < seglog::batch_header)
@@ -1133,7 +1138,8 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     const bool ok = repacked ? part->log->append(repacked->data(), static_cast<uint32_t>(repacked->size()),
                                                                  0, now, log_append_time(*tm), repacked, ap)
                                   : acks0 ? part->log->append_copy(std::string(bp, len), now, ap)
-                                          : part->log->append(bp, len, 0, now, log_append_time(*tm), c, ap);
+                                          : part->log->append(bp, len, epoch_of(*tm, static_cast<size_t>(pq.index)), now,
+                                                              log_append_time(*tm), c, ap);
                     if (!ok)
                     {
                         e = err::kafka_storage_error;
@@ -1164,17 +1170,41 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             ++op->pending;
             const std::string topic = tm->name;
             const int32_t index = pq.index;
-            part->log->when_durable(wait_end, [this, op, topic, index, ti, pi](bool ok) {
-                later([this, op, topic, index, ti, pi, ok] {
+            const bool acks_all = q.acks == -1;
+            part->log->when_durable(wait_end, [this, op, topic, index, ti, pi, acks_all, wait_end](bool ok) {
+                later([this, op, topic, index, ti, pi, ok, acks_all, wait_end] {
+                    // The rest of the answer once this partition's part is settled: here, or when the in-sync
+                    // replicas have the records (acks=all in a cluster).
+                    const auto settle = [this, op](bool) {
+                        if (--op->pending > 0)
+                            return;
+                        auto cc = op->conn.lock();
+                        if (!cc || cc->dead || op->version < 0)
+                            return;
+                        respond(cc, 0, op->version, op->correlation, op->resp);
+                        finish(cc);
+                    };
                     if (!ok)
                     {
                         ++m_c.storage_errors;
                         op->resp.responses[ti].partition_responses[pi].error_code = err::kafka_storage_error;
                     }
                     else if (partition* p = local(topic, index))
+                    {
                         wake_fetches(*p);
-                    if (--op->pending > 0)
+                        advance_hw(*p);
+                        if (acks_all && p->hw >= 0 && p->hw < wait_end)
+                        {
+                            p->hw_waiters.emplace_back(wait_end, settle);
+                            return;
+                        }
+                    }
+                    if (op->pending > 1)
+                    {
+                        --op->pending;
                         return;
+                    }
+                    --op->pending;
                     auto cc = op->conn.lock();
                     if (!cc || cc->dead || op->version < 0)
                         return;
@@ -1281,6 +1311,11 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
     size_t total = 0;
     w.has_error = false;
     out.responses.clear();
+    // A follower of another node fetching as a replica: only a node signed in with the cluster's key is one.
+    const int32_t replica = v >= 15 ? (q.replica_state_set ? q.replica_state.replica_id : -1) : q.replica_id;
+    const auto asker = w.conn.lock();
+    const bool from_replica = replica >= 0 && asker && asker->node_peer;
+    const int64_t now_ms_ = wall::now_ms_coarse();
     for (uint32_t ti = 0; ti < q.topics.size(); ++ti)
     {
         const auto& t = q.topics[ti];
@@ -1326,17 +1361,43 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
                 remaining -= g.len;
                 continue;
             }
-            else if (!p)
+            else if (!p || !p->leader)
                 pd.error_code = err::not_leader_or_follower;
-            else if (v >= 9 && fp.current_leader_epoch > 0)
-                pd.error_code = err::unknown_leader_epoch;
+            else if (v >= 9 && fp.current_leader_epoch >= 0 && fp.current_leader_epoch != epoch_of(*tm, static_cast<size_t>(fp.partition)))
+                pd.error_code = fp.current_leader_epoch > epoch_of(*tm, static_cast<size_t>(fp.partition))
+                                    ? err::unknown_leader_epoch
+                                    : err::fenced_leader_epoch;
+            else if (replica >= 0 && !from_replica)
+                pd.error_code = err::cluster_authorization_failed;
             if (pd.error_code)
             {
                 w.has_error = true;
                 continue;
             }
             seglog::log& log = *p->log;
-            pd.high_watermark = log.high_watermark();
+            if (from_replica)
+            {
+                // Where the follower's log and this one agree, when its last epoch says they went apart.
+                if (v >= 12 && fp.last_fetched_epoch >= 0)
+                {
+                    const auto [ep, end] = log.end_offset_for_epoch(fp.last_fetched_epoch);
+                    if (ep != fp.last_fetched_epoch || end < fp.fetch_offset)
+                    {
+                        pd.diverging_epoch.epoch = ep;
+                        pd.diverging_epoch.end_offset = end;
+                        pd.diverging_epoch_set = true;
+                        pd.high_watermark = p->hw >= 0 ? p->hw : log.high_watermark();
+                        pd.log_start_offset = log.start();
+                        continue;
+                    }
+                }
+                // Its end is where it asks from; caught up when that reaches this log's.
+                p->follower_leo[replica] = fp.fetch_offset;
+                if (fp.fetch_offset >= log.high_watermark())
+                    p->follower_caught_ms[replica] = now_ms_;
+                advance_hw(*p);
+            }
+            pd.high_watermark = p->hw >= 0 ? p->hw : log.high_watermark();
             pd.last_stable_offset = pd.high_watermark;
             pd.log_start_offset = log.start();
             if (remaining <= 0 && total > 0)
@@ -1355,6 +1416,15 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
                     continue;
                 case seglog::read_status::ok:
                     break;
+            }
+            // A consumer reads up to the replicated high watermark, never what only the leader has.
+            if (!from_replica && p->hw >= 0 && s.len)
+            {
+                if (fp.fetch_offset >= p->hw)
+                    s.len = 0;
+                else if (seglog::span lim; log.read(p->hw, 1, lim) == seglog::read_status::ok && lim.fd == s.fd &&
+                                           lim.len && lim.pos >= s.pos && lim.pos < s.pos + s.len)
+                    s.len = static_cast<uint32_t>(lim.pos - s.pos);
             }
             if (s.len)
             {
@@ -4085,7 +4155,9 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         resp.mechanisms.push_back("SCRAM-SHA-256");
         resp.mechanisms.push_back("SCRAM-SHA-512");
     }
-    if ((accounts || keys) && (c->loopback || c->ssl))
+    // In a cluster PLAIN is offered on any port, for the other nodes' fetchers, whose password is an HMAC; any other
+    // account's PLAIN on a cleartext port is still refused when it comes (sasl_step).
+    if (((accounts || keys) && (c->loopback || c->ssl)) || m_clustered)
         resp.mechanisms.push_back("PLAIN");
     if (tokens)
         resp.mechanisms.push_back("OAUTHBEARER");
@@ -4095,7 +4167,7 @@ bool stream_run::sasl_handshake(const std::shared_ptr<kconn>& c, int16_t v, int3
         c->sasl = 2;
     else if (accounts && q.mechanism == "SCRAM-SHA-512")
         c->sasl = 3;
-    else if ((accounts || keys) && q.mechanism == "PLAIN" && (c->loopback || c->ssl))
+    else if (q.mechanism == "PLAIN" && (((accounts || keys) && (c->loopback || c->ssl)) || m_clustered))
         c->sasl = 1;
     else if (tokens && q.mechanism == "OAUTHBEARER")
         c->sasl = 4;
@@ -4209,6 +4281,28 @@ bool stream_run::sasl_step(const std::shared_ptr<kconn>& c, std::string_view tok
         {
             missed();
             return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
+        }
+        // Another node of the cluster, fetching as a replica: its password is the cluster key's HMAC of its name.
+        if (m_clustered && std::string_view(m.user).starts_with("__node."))
+        {
+            const std::string node(std::string_view(m.user).substr(7));
+            if (!m_nodes.find(node) || !socketley::crypto::secure_equal(replica_password(m_nodes.secret, node), m.secret))
+            {
+                missed();
+                return refuse(err::sasl_authentication_failed, "Authentication failed: Invalid username or password");
+            }
+            c->authed = true;
+            c->node_peer = true;
+            c->principal = "Node:" + node;
+            c->sasl = 0;
+            answer(c, err::none, std::string(), std::string());
+            return true;
+        }
+        // PLAIN gives the password away, so a cleartext port takes it only from this machine (a node's is an HMAC).
+        if (!c->loopback && !c->ssl)
+        {
+            missed();
+            return refuse(err::sasl_authentication_failed, "PLAIN is taken over TLS or from this machine only");
         }
         // A --keys key is its secret, compared in constant time, before the --users file's scrypt.
         if (const auto key = m_keys.find(std::string(m.user)); key != m_keys.end())

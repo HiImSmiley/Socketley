@@ -37,6 +37,7 @@
 #include "stream_topics.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
+#include "stream_replica.h"
 #include "stream_web.h"
 #include "kafka/kafka_messages.h"
 #include "../../shared/crypto/password_file.h"
@@ -60,6 +61,7 @@ namespace socketley::stream
 {
 
 class stream_cluster;
+class replica_fetcher;
 
 // What a producer last wrote to a partition: its epoch and its last five batches, so a retry is answered with the
 // offsets the first try took and a gap is refused.
@@ -83,6 +85,17 @@ struct partition
     int32_t index{0};
     std::unique_ptr<seglog::log> log;
     std::unordered_map<int64_t, producer_entry> producers;
+    // In a cluster (P2): whether this shard leads it or follows it as a replica, and the broker that leads it.
+    bool leader{true};
+    int32_t leader_broker{-1};
+    // The replicated high watermark, the least end of the in-sync replicas, which consumers read up to; -1 for a
+    // partition of one replica, which reads to its log's.
+    int64_t hw{-1};
+    // On its leader: each follower's end as its last fetch said, when it last reached the leader's end, and the
+    // acks=all answers waiting for the watermark to pass their records.
+    std::map<int32_t, int64_t> follower_leo;
+    std::map<int32_t, int64_t> follower_caught_ms;
+    std::vector<std::pair<int64_t, std::function<void(bool)>>> hw_waiters;
     std::vector<std::weak_ptr<fetch_wait>> waiting;
 };
 
@@ -183,6 +196,8 @@ struct kconn : socketley::http::server_conn
     bool idp_admin{false};
     // Handed over by another node's shard 0 (the controller's node answers it).
     bool from_node{false};
+    // Signed in as another node of the cluster (its fetchers' `__node.<name>`), which alone fetches as a replica.
+    bool node_peer{false};
     // The idp account's groups at its sign-in, each a principal Group:<name> an --acl may name.
     std::vector<std::string> groups;
     // Signed in by an account whose --users or --keys line says admin, which without --acl administers the stream.
@@ -613,6 +628,29 @@ private:
     nodes_config m_nodes;
     bool m_clustered{false};
     uint32_t m_node_number{0};
+    // A follower's fetchers, one a leading broker it follows partitions of, and the client addresses of the nodes.
+    std::map<int32_t, std::unique_ptr<replica_fetcher>> m_fetchers;
+    std::vector<std::unique_ptr<replica_fetcher>> m_dead_fetchers;
+    std::map<uint32_t, std::pair<sockaddr_storage, socklen_t>> m_node_client_addr;
+    tls_context m_node_client_tls;
+    bool m_node_client_tls_on{false};
+    int64_t m_last_isr_check_ms{0}, m_last_heartbeat_ms{0};
+    // The controller's leader: when each node was last heard from, and the nodes it fenced.
+    std::map<uint32_t, int64_t> m_node_seen;
+    std::set<uint32_t> m_fenced;
+    // The fetch a follower sends a leader, and what its answer brings applied to the local replicas.
+    std::string build_replica_fetch(int32_t leader, int32_t self_broker, int16_t v);
+    void apply_replica_fetch(int32_t leader, std::string_view body, int16_t v);
+    // Each partition's role on this shard set again from the topics (after any change of them).
+    void refresh_roles();
+    // The fetchers this shard needs started, the ones it no longer needs stopped.
+    void pump_fetchers(int64_t now_ms);
+    // The leader's high watermark moved on as its in-sync replicas' ends allow; acks=all answers released.
+    void advance_hw(partition& p);
+    // A leader's in-sync replicas shrunk or grown, proposed through shard 0 to the controller.
+    void check_isr(int64_t now_ms);
+    // The controller's leader: nodes silent past the session fenced, their partitions given new leaders.
+    void watch_nodes(int64_t now_ms);
     // Shard 0's node link and controller, in a cluster.
     std::unique_ptr<stream_cluster> m_cluster;
     // A client's request another node's shard 0 handed this one (the controller's node), its answer to `done`.

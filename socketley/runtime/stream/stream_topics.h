@@ -4,6 +4,7 @@
 // each, and the settings given it, kept in <state>/stream/<name>/meta/topics, which shard 0 writes and the others
 // read again when it tells them it changed.
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -71,6 +72,15 @@ inline std::vector<int32_t> isr_of(const topic_meta& t, size_t p)
     return p < t.isr.size() && !t.isr[p].empty() ? t.isr[p] : std::vector<int32_t>{t.owners[p]};
 }
 inline int32_t epoch_of(const topic_meta& t, size_t p) { return p < t.epochs.size() ? t.epochs[p] : 0; }
+// min.insync.replicas: the in-sync replicas acks=all needs, 1 unless the topic says more.
+inline int64_t min_insync(const topic_meta& t)
+{
+    const auto it = t.configs.find("min.insync.replicas");
+    int64_t v = 1;
+    if (it != t.configs.end())
+        std::from_chars(it->second.data(), it->second.data() + it->second.size(), v);
+    return v < 1 ? 1 : v;
+}
 
 struct broker_defaults
 {

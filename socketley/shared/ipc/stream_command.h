@@ -47,6 +47,7 @@ enum class verb : uint8_t
     user_list = 33,      // -> a name a line, with the mechanisms it has
     partitions = 34,     // -> a line per partition this shard leads: topic, partition, start, end, bytes, offline
     export_records = 35, // topic, storage runtime, bucket, prefix, from (as consume), to offset (-1 none) -> "<objects> <records>"
+    cluster_isr = 36,    // topic, partition, leader broker, n, n brokers -> "ok": a leader's in-sync replicas changed, at shard 0
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

@@ -248,8 +248,8 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
                 return "segment.bytes is at least 14";
             if (std::string_view(k.name) == "inbox.tolerance" && (v < 1 || v > 86400))
                 return "inbox.tolerance is between 1 and 86400 seconds";
-            if (std::string_view(k.name) == "min.insync.replicas" && v != 1)
-                return "min.insync.replicas is 1 on a stream of one node";
+            if (std::string_view(k.name) == "min.insync.replicas" && v < 1)
+                return "min.insync.replicas is at least 1";
             return {};
         case config_key::boolean:
             return value == "true" || value == "false" ? std::string() : std::string(k.name) + " is true or false";
