@@ -28,7 +28,7 @@ std::string search_instance::config_refusal() const
     if (m_anonymous && !m_idp.empty())
         return "search: --anonymous lets anyone ask, so it does not go with --idp\n";
     if (m_apis.find("meilisearch") == std::string::npos)
-        return "search: --apis must name meilisearch, with elasticsearch beside it or not; typesense is not answered yet\n";
+        return "search: --apis must name meilisearch, with elasticsearch and typesense beside it or not\n";
     if (!m_notify_targets.empty() && m_notify_targets.front() != '/')
         return "search: --notify-targets requires the absolute path of a file with one target a line: name url\n";
     if (!m_schema.empty() && m_schema.front() != '/')

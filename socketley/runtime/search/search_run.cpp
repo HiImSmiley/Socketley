@@ -496,6 +496,7 @@ bool search_run::start(std::string& why)
     if (!m_lane.attach(m_io))
         m_lane.stop();
     load_es_meta();
+    load_ts_meta();
     m_embed = std::make_unique<embed_service>(m_loop, m_io, this, "search " + std::string(m_owner.get_name()));
     m_embed_due = true;
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), m_owner.get_shards() > 1, false, why))
@@ -1382,6 +1383,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         bool meta = false;
         bool acrm = false;
         bool typesense_key = false;
+        std::string ts_key;
         const int got = socketley::http::take_request(c->in, max_head, m_owner.get_max_packet(), v, refusal,
                                                       [&](std::string_view f, std::string_view value) {
             if (header_name_equals(f, "authorization", 13))
@@ -1399,7 +1401,10 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             else if (header_name_equals(f, "x-forwarded-for", 15))
                 r.forwarded_for.assign(value);
             else if (header_name_equals(f, "x-typesense-api-key", 19))
+            {
                 typesense_key = true;
+                ts_key.assign(value);
+            }
             else if (header_name_equals(f, "accept", 6))
                 r.accept.assign(value);
             else if (header_name_equals(f, "last-event-id", 13))
@@ -1465,6 +1470,27 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         if (const std::string_view api = api_of(r, typesense_key); api != "meilisearch")
         {
             const std::string list = "," + std::string(m_owner.get_apis()) + ",";
+            // Typesense's clients (plan 7.3), shard 0 answering them as it answers every write.
+            if (api == "typesense" && list.find(",typesense,") != std::string::npos)
+            {
+                if (m_nshards > 1 && m_shard != 0)
+                {
+                    forward_to_leader(c, r, from);
+                    continue;
+                }
+                const int64_t started = now_ns();
+                m_serving = c;
+                const response out = route_typesense(r, ts_key);
+                m_serving.reset();
+                if (out.deferred)
+                {
+                    c->waiting = true;
+                    continue;
+                }
+                count_request(r, "typesense", out.status, started);
+                answer(c, out, r.origin);
+                continue;
+            }
             // Elasticsearch's clients on the same port (plan 7.5); with shards, shard 0 answers them.
             if (api == "elasticsearch" && list.find(",elasticsearch,") != std::string::npos)
             {

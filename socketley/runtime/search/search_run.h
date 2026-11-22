@@ -344,6 +344,24 @@ private:
     void load_es_meta();
     void save_es_meta();
 
+    // ---- Typesense (search_typesense.cpp) ----
+    response route_typesense(request& r, std::string_view header_key);
+    std::string ts_search(const std::string& uid, std::map<std::string, std::string> sp, const who& w,
+                          const json::jvalue& embedded, int& status,
+                          std::vector<std::pair<double, std::string>>* union_hits, uint64_t* union_found);
+    std::string ts_schema(const api_index& ix) const;
+    json::jvalue ts_meta(const api_index& ix) const;
+    // The collection's settings made from its schema (searched fields, separators, synonyms), as a task.
+    uint64_t ts_settings(const std::string& uid, const json::jvalue& meta);
+    std::string ts_collection(std::string_view name) const;
+    bool ts_document(const json::jvalue& meta, json::jvalue& doc, bool whole, std::string& why) const;
+    void load_ts_meta();
+    void save_ts_meta();
+    std::map<std::string, std::string> m_ts_aliases;
+    std::map<std::string, uint64_t> m_ts_key_ids;   // a key's uid -> the number Typesense calls it by
+    uint64_t m_ts_next_key{1};
+    uint64_t m_ts_next_doc{1};
+
     // ---- task events as Server-Sent Events (GET /tasks/events) ----
     // Each task that ends, numbered in the order they end; the last ones kept so a stream that broke resumes.
     struct task_event
