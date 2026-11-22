@@ -11,8 +11,8 @@
 #              a name outside the zone: NOTZONE; a prerequisite: REFUSED
 #   cookies    a client cookie answered with a 16-byte server cookie, the same for the same client within a second;
 #              no OPT asked, none answered
-#   ede        a name of no zone here REFUSED with EDE 20; AXFR over UDP / from a stranger REFUSED with EDE 18;
-#              CHAOS class REFUSED with EDE 21
+#   ede        a name of no zone here REFUSED with EDE 20; AXFR over UDP REFUSED with EDE 18; CHAOS class REFUSED
+#              with EDE 21; over UDP a refusal no larger than its question, the EDE left out where it would be
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -106,15 +106,19 @@ expect "the same within a second for the same client" "${c2:0:24}" "${c1:0:24}"
 lacks "no OPT asked, none answered" "$(dig +tries=1 +time=3 +noedns @127.0.0.1 -p "$P" example.test SOA 2>/dev/null)" "OPT PSEUDOSECTION"
 
 # ── EDE ─────────────────────────────────────────────────────────────────────
-r=$(dig +tries=1 +time=3 @127.0.0.1 -p "$P" other.org A 2>/dev/null)
+# Over TCP, where an answer may be larger than its question; over UDP a refusal never is (below).
+r=$(dig +tries=1 +time=3 +tcp @127.0.0.1 -p "$P" other.org A 2>/dev/null)
 has "a name of no zone here: REFUSED" "$r" "status: REFUSED"
 has "with EDE 20" "$r" "EDE: 20"
 # dig takes AXFR over TCP whatever it is told: the question over UDP by hand, with an OPT for the EDE to ride in.
-r=$(python3 - "$P" <<'PY'
+# A question padded (RFC 7830) so a refusal with its EDE is still no larger than it; then one not padded.
+udp_axfr() { python3 - "$P" "$1" <<'PY'
 import socket, struct, sys
+pad = int(sys.argv[2])
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
 q = struct.pack(">HHHHHH", 7, 0, 1, 0, 0, 1) + b"\x07example\x04test\x00" + struct.pack(">HH", 252, 1)
-q += b"\x00" + struct.pack(">HHIH", 41, 1232, 0, 0)
+opt = struct.pack(">HH", 12, pad) + bytes(pad) if pad else b""
+q += b"\x00" + struct.pack(">HHIH", 41, 1232, 0, len(opt)) + opt
 s.sendto(q, ("127.0.0.1", int(sys.argv[1])))
 m = s.recv(4096)
 rc = m[3] & 0xF
@@ -124,11 +128,12 @@ while i != -1:
     if i + 6 <= len(m) and struct.unpack(">H", m[i + 2:i + 4])[0] >= 2:
         ede = struct.unpack(">H", m[i + 4:i + 6])[0]; break
     i = m.find(struct.pack(">H", 15), i + 1)
-print(rc, ede)
+print(rc, ede, len(m) <= len(q))
 PY
-)
-expect "AXFR over UDP: REFUSED with EDE 18" "$r" "5 18"
-r=$(dig +tries=1 +time=3 @127.0.0.1 -p "$P" -c CH version.bind TXT 2>/dev/null)
+}
+expect "AXFR over UDP, padded: REFUSED with EDE 18, no larger than the question" "$(udp_axfr 64)" "5 18 True"
+expect "not padded: REFUSED without the EDE, still no larger" "$(udp_axfr 0)" "5 None True"
+r=$(dig +tries=1 +time=3 +tcp @127.0.0.1 -p "$P" -c CH version.bind TXT 2>/dev/null)
 has "CHAOS: REFUSED" "$r" "status: REFUSED"
 has "with EDE 21" "$r" "EDE: 21"
 

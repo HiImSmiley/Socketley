@@ -340,6 +340,16 @@ size_t answer(const zone_set& zones, const uint8_t* q, size_t qlen, uint8_t* out
     counts c;
     const auto close = [&](uint8_t rc, bool aa, uint16_t ede_code = 0xFFFF, std::string_view ede_text = {}) -> size_t
     {
+        // A refusal over UDP is never larger than the question it refuses, so a forged source gains nothing by it: its
+        // EDE's text goes first, then the EDE, when the OPT would carry the answer past the question's length.
+        if (!tcp && rc == rcode::REFUSED && ede_code != 0xFFFF && meta.edns)
+        {
+            constexpr size_t opt_len = 11, ede_head = 6;
+            if (w.size() + opt_len + ede_head + ede_text.size() > qlen)
+                ede_text = {};
+            if (w.size() + opt_len + ede_head > qlen)
+                ede_code = 0xFFFF;
+        }
         if (meta.edns)
         {
             const auto m = w.save();
