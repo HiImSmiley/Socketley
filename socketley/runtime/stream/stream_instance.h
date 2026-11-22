@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "../../shared/ipc/request_channel.h"
-#include "../../shared/runtime/retired_runs.h"
+#include "../../shared/runtime/run_holder.h"
 #include "../../shared/runtime/runtime_instance.h"
 
 namespace socketley::stream
@@ -121,6 +121,6 @@ private:
     uint64_t m_max_bytes{0};
     bool m_no_cluster{false};
 
-    std::unique_ptr<socketley::stream::stream_run> m_run;
-    socketley::retired_runs<socketley::stream::stream_run> m_graveyard;
+    // The run, and those torn down that the ring still owes completions.
+    socketley::run_holder<socketley::stream::stream_run> m_run;
 };

@@ -71,33 +71,22 @@ void stream_instance::on_cqe(struct io_uring_cqe*)
 
 bool stream_instance::setup(event_loop& loop)
 {
-    auto run = std::make_unique<socketley::stream::stream_run>(*this, loop);
-    std::string why;
-    if (!run->start(why))
-    {
-        LOG_ERROR(("stream " + std::string(get_name()) + ": " + why).c_str());
-        m_graveyard.retire(std::move(run));
-        return false;
-    }
-    m_run = std::move(run);
-    return true;
+    return m_run.setup("stream", *this, loop);
 }
 
 void stream_instance::teardown(event_loop&)
 {
-    m_graveyard.retire(std::move(m_run));
+    m_run.teardown();
 }
 
 bool stream_instance::runs_drained()
 {
-    return m_graveyard.drain();
+    return m_run.drained();
 }
 
 void stream_instance::on_loop_turn()
 {
-    m_graveyard.reap();
-    if (m_run)
-        m_run->on_loop_turn();
+    m_run.on_loop_turn();
 }
 
 size_t stream_instance::get_connection_count() const
