@@ -146,6 +146,14 @@ public:
     // A folder `prefix` (its key with the slash) is to be renamed: fs_err::access while any file under it is open,
     // breaking none of their leases (MS-FSA 2.1.5.15.12); a client closes what it keeps open and asks again.
     fs_err rename_under(std::string_view prefix) const;
+    // A folder's rename of every key under `from` (a key with the slash) to under `to`, begun once nothing under `from`
+    // is open (rename_under) and no rename in flight touches either: until end_tree_move, an open of a key under
+    // either is a sharing violation, so no client sees the folder half moved (share_P76 13, fs_move). busy while
+    // another rename holds one of them.
+    fs_err begin_tree_move(std::string_view from, std::string_view to);
+    void   end_tree_move(std::string_view from, std::string_view to);
+    // Whether `key` lies under a folder being renamed.
+    bool   moving(std::string_view key) const;
     // The file `key` is to be renamed through an open of lease `mine`: every other lease of it caching handles gives
     // them up first (MS-FSA 2.1.5.15.12, 2.1.4.12's SET_INFORMATION; a batch oplock to none), never the renamer's
     // own (MS-FSA 2.1.4.12.2), fs_err::breaking while that is acknowledged.
@@ -204,6 +212,8 @@ private:
     bool let_go_lease(const std::string& key, std::string_view lease, uint64_t id);
     std::unordered_map<std::string, std::vector<lease>> m_leases;
     bool m_grant_handles{true};
+    // The folders being renamed, each its old and its new prefix.
+    std::vector<std::pair<std::string, std::string>> m_tree_moves;
     // The file each lease key is held on, which no other file may be leased under (MS-SMB2 3.3.5.9.8).
     std::unordered_map<std::string, std::string> m_lease_files;
 };

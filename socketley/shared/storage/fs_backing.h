@@ -193,6 +193,13 @@ public:
     virtual void when_uncongested(std::function<void()> fn) { fn(); }
 
     virtual void stat(const who& w, const share& s, std::string key, std::function<void(node)> cb) = 0;
+    // The key of the file with the id `fid` in the share (node::file_id), not_found when none is there or it lies
+    // outside the share: what a protocol that names files by id (SMB FILE_OPEN_BY_FILE_ID, NFS handles) opens.
+    virtual void key_of_id(const who& w, const share& s, uint64_t fid, std::function<void(fs_err, std::string key)> cb)
+    {
+        (void)w, (void)s, (void)fid;
+        cb(fs_err::not_supported, {});
+    }
     // The key a name that is not there under `key` stands for when case is ignored (share::case_sensitive off): the
     // key whose NFC simple-case-folded form is `key`'s, an exact one first and then the first in order of those that
     // differ only in case; `key` itself when there is none. Called after a stat of `key` found nothing.

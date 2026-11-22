@@ -146,6 +146,8 @@ uint32_t uses_of_access(uint32_t a, bool writable)
 
 fs_err handle_table::admit(std::string_view key, uint64_t id, uint32_t uses, uint32_t shares)
 {
+    if (moving(key))
+        return fs_err::sharing;
     uses &= use_all;
     shares &= use_all;
     auto& list = m_opens[std::string(key)];
@@ -236,7 +238,10 @@ std::vector<std::string> handle_table::rename(uint64_t id, std::string_view key)
                         m_lease_files[copy.key] = std::string(key);
                         m_leases[std::string(key)].push_back(std::move(copy));
                         if (changed.empty())
-                            changed = {k->second, std::string(key)};
+                        {
+                            changed.push_back(k->second);
+                            changed.emplace_back(key);
+                        }
                         break;
                     }
         std::erase_if(it->second, [id](const open_entry& e) { return e.id == id; });
@@ -393,6 +398,8 @@ void handle_table::break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<l
 fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& ask, int64_t now_ms, open_got& got,
                            std::vector<lease_break>& breaks)
 {
+    if (moving(key))
+        return fs_err::sharing;
     const uint32_t uses = ask.uses & use_all, shares = ask.shares & use_all;
     const std::string k(key);
     if (!ask.lease.key.empty())
@@ -561,6 +568,32 @@ fs_err handle_table::rename_under(std::string_view prefix) const
         if (k.size() > prefix.size() && k.starts_with(prefix) && !list.empty())
             return fs_err::access;
     return fs_err::ok;
+}
+
+fs_err handle_table::begin_tree_move(std::string_view from, std::string_view to)
+{
+    if (const fs_err e = rename_under(from); e != fs_err::ok)
+        return e;
+    const auto overlaps = [](std::string_view a, std::string_view b) { return a.starts_with(b) || b.starts_with(a); };
+    for (const auto& [f, t] : m_tree_moves)
+        if (overlaps(f, from) || overlaps(f, to) || overlaps(t, from) || overlaps(t, to))
+            return fs_err::busy;
+    m_tree_moves.emplace_back(std::string(from), std::string(to));
+    return fs_err::ok;
+}
+
+void handle_table::end_tree_move(std::string_view from, std::string_view to)
+{
+    std::erase_if(m_tree_moves, [&](const auto& m) { return m.first == from && m.second == to; });
+}
+
+bool handle_table::moving(std::string_view key) const
+{
+    for (const auto& [f, t] : m_tree_moves)
+        if (key.starts_with(f) || key.starts_with(t) || (key.size() + 1 == f.size() && f.starts_with(key)) ||
+            (key.size() + 1 == t.size() && t.starts_with(key)))
+            return true;
+    return false;
 }
 
 fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64_t now_ms,

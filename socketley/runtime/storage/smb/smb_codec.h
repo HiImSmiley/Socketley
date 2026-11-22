@@ -221,7 +221,9 @@ bool parse_empty(std::string_view msg);
 inline constexpr uint32_t disp_supersede = 0, disp_open = 1, disp_create = 2, disp_open_if = 3, disp_overwrite = 4,
                           disp_overwrite_if = 5;
 inline constexpr uint32_t opt_directory = 0x1, opt_write_through = 0x2, opt_non_directory = 0x40,
-                          opt_delete_on_close = 0x1000, opt_open_reparse_point = 0x200000;
+                          opt_delete_on_close = 0x1000, opt_open_reparse_point = 0x200000,
+                          // The name is no path but the 8-byte file id of the file to open (MS-SMB2 2.2.13).
+                          opt_open_by_file_id = 0x2000;
 inline constexpr uint32_t action_superseded = 0, action_opened = 1, action_created = 2, action_overwritten = 3;
 inline constexpr uint32_t attr_readonly = 0x1, attr_hidden = 0x2, attr_directory = 0x10, attr_archive = 0x20,
                           attr_normal = 0x80, attr_sparse = 0x200;
@@ -241,6 +243,8 @@ struct create_req
     uint32_t options{0};
     // The path relative to the share, in UTF-8, as the client wrote it ('\' between names).
     std::string name;
+    // With opt_open_by_file_id: the id the name field carries instead, which is never 0.
+    uint64_t file_id{0};
     std::vector<create_context> contexts;
 };
 bool parse_create(std::string_view msg, create_req& out);

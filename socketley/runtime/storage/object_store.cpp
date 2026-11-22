@@ -1242,6 +1242,11 @@ void object_store::apply_put(bucket& b, const std::string& key, const object_met
     {
         b.bytes -= it->second.size;
         m_totals.bytes -= it->second.size;
+        // An object put over another may carry another id (an S3 PUT over a renamed file's): the old one goes.
+        if (b.by_id_built)
+            if (const auto bit = b.by_id.find(file_id_of(it->second, b.name, key));
+                bit != b.by_id.end() && bit->second == key)
+                b.by_id.erase(bit);
         it->second = meta;
     }
     else
@@ -1252,6 +1257,8 @@ void object_store::apply_put(bucket& b, const std::string& key, const object_met
             if (std::string f = fold_key(key); f != key)
                 b.folded[f].push_back(key);
     }
+    if (b.by_id_built)
+        b.by_id[file_id_of(meta, b.name, key)] = key;
     b.bytes += meta.size;
     m_totals.bytes += meta.size;
     ++m_totals.puts;
@@ -1282,6 +1289,9 @@ void object_store::apply_delete(bucket& b, const std::string& key)
     // Told before the erase, since `key` may be the map's own.
     if (m_key_listener)
         m_key_listener(b.name, key);
+    if (b.by_id_built)
+        if (const auto bit = b.by_id.find(file_id_of(it->second, b.name, key)); bit != b.by_id.end() && bit->second == key)
+            b.by_id.erase(bit);
     b.objects.erase(it);
     ++m_totals.deletes;
     if (b.folded_built)
@@ -1300,6 +1310,22 @@ std::string object_store::fold_key(std::string_view key)
     if (!unicode::nfc(key, n) || !unicode::fold(n, f))
         return std::string(key);
     return f;
+}
+
+std::string object_store::key_of_id(std::string_view bucket_name, uint64_t fid)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b || !fid)
+        return {};
+    if (!b->by_id_built)
+    {
+        b->by_id.reserve(b->objects.size());
+        for (const auto& [k, m] : b->objects)
+            b->by_id[file_id_of(m, b->name, k)] = k;
+        b->by_id_built = true;
+    }
+    const auto it = b->by_id.find(fid);
+    return it == b->by_id.end() ? std::string() : it->second;
 }
 
 std::vector<std::string> object_store::folded_keys(std::string_view bucket_name, std::string_view folded)

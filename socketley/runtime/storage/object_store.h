@@ -1111,6 +1111,8 @@ public:
     std::vector<std::string> folded_keys(std::string_view bucket, std::string_view folded);
     // A key's folding: NFC and Unicode's simple case folding, the key itself when it is no UTF-8.
     static std::string fold_key(std::string_view key);
+    // This shard's key of `bucket` whose file has the id `fid`, empty for none.
+    std::string key_of_id(std::string_view bucket, uint64_t fid);
 
     // ─── The stream area (object_store_streams.cpp) ─────────────────────────
     // A file's named streams, by its id (file_id_of) and the stream's name: written whole (no_such_key, too_large past
@@ -1195,6 +1197,10 @@ private:
         // key whose folding is not itself; made at the first such lookup, kept with the index after it.
         std::unordered_map<std::string, std::vector<std::string>> folded;
         bool        folded_built{false};
+        // This shard's keys by their file id (file_id_of), the latest object of each: the file layer's way back from
+        // an id to a name (SMB FILE_OPEN_BY_FILE_ID, NFS handles, AAPL resolve-id); made at the first such lookup.
+        std::unordered_map<uint64_t, std::string> by_id;
+        bool        by_id_built{false};
         // Tells this bucket from one made again under its name.
         uint64_t    gen{++s_bucket_gen};
         int64_t     created_ms{0};

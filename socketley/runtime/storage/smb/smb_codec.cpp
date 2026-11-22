@@ -472,7 +472,17 @@ bool parse_create(std::string_view msg, create_req& out)
     out.options        = le32(b, 40);
     // A name of odd length is no UTF-16, and one of none is the share's root.
     const uint16_t name_len = le16(b, 46);
-    if (name_len % 2 || !name_at(msg, le16(b, 44), name_len, out.name))
+    if (out.options & opt_open_by_file_id)
+    {
+        // Eight bytes of file id where the name would be, and nothing else.
+        std::string_view id;
+        if (name_len != 8 || !span(msg, le16(b, 44), 8, id))
+            return false;
+        out.file_id = le64(id, 0);
+        if (!out.file_id)
+            return false;
+    }
+    else if (name_len % 2 || !name_at(msg, le16(b, 44), name_len, out.name))
         return false;
     std::string_view ctx;
     if (!span(msg, le32(b, 48), le32(b, 52), ctx))

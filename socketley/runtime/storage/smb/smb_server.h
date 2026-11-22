@@ -321,6 +321,9 @@ private:
     void do_tree_connect(const std::shared_ptr<work>& w, uint64_t sid, std::string_view msg, reply r);
     void do_create(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, std::string_view msg,
                    reply r);
+    // The CREATE once its name is a path (a file opened by id has had its key looked up and written as one).
+    void do_create_named(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, create_req q,
+                         reply r);
     void do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, std::string_view msg, reply r);
     // A break of the lease or oplock `vid` holds, told to the client in a frame of its own.
     void send_break(uint64_t vid, const fs::lease_break& b);

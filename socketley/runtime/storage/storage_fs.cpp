@@ -2565,6 +2565,33 @@ void storage_backing::when_uncongested(std::function<void()> fn)
     m_run.m_uncongested.push_back(std::move(fn));
 }
 
+void storage_backing::key_of_id(const fs::who& w, const fs::share& s, uint64_t fid,
+                                std::function<void(fs::fs_err, std::string)> cb)
+{
+    (void)w;
+    auto found = std::make_shared<std::string>(m_run.m_store.key_of_id(s.bucket, fid));
+    const auto give = [s, cb, found]()
+    {
+        if (found->empty() || !found->starts_with(s.prefix))
+            cb(fs::fs_err::not_found, {});
+        else
+            cb(fs::fs_err::ok, *found);
+    };
+    if (!found->empty() || m_run.m_store.shards() <= 1)
+    {
+        give();
+        return;
+    }
+    bytes::writer q;
+    q.bytes(s.bucket);
+    q.u64(fid);
+    m_run.node().fs_each("i" + q.take(), [found](uint32_t, bool ok, std::string_view reply)
+    {
+        if (ok && found->empty() && !reply.empty())
+            *found = std::string(reply);
+    }, give);
+}
+
 void storage_backing::resolve(const fs::who& w, const fs::share& s, std::string key,
                               std::function<void(std::string)> cb)
 {
@@ -3066,6 +3093,8 @@ struct tree_move
     fs::fs_err              err{fs::fs_err::ok};
     bool                    done{false};
     std::function<void(fs::fs_err)> cb;
+    // The client's answer itself, which cb gives once the table has let go of the folders.
+    std::function<void(fs::fs_err)> client;
 };
 
 void storage_backing::list_tree(std::shared_ptr<tree_move> t, std::string resume)
@@ -3153,21 +3182,31 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         t->s = s;
         t->from = from;
         t->to = to;
-        t->cb = std::move(cb);
+        t->client = std::move(cb);
+        // However it ends once begun, the table lets go of the two folders before the client hears.
+        t->cb = [this, s, from, to, client = t->client](fs::fs_err e)
+        {
+            bytes::writer m;
+            m.bytes(s.bucket + '\0' + from);
+            m.bytes(s.bucket + '\0' + to);
+            m_run.handle_op("E" + m.take(), [e, client](fs::fs_err) { client(e); });
+        };
         // No folder is renamed while a file under it is open (shard 0's 'T', MS-FSA 2.1.5.15.12), and none onto a
         // folder that is there already, empty or not: Windows refuses both.
         bytes::writer w;
         w.bytes(s.bucket + '\0' + from);
         w.flag(true);
-        w.bytes({});
+        w.bytes(s.bucket + '\0' + to);
         std::weak_ptr<bool> alive = m_run.m_store.alive_token();
         m_run.handle_op("T" + w.take(), [this, alive, t](fs::fs_err e)
         {
             if (alive.expired() || !*alive.lock())
                 return;
+            // Refused before it began (a file under it open, a rename of either folder in flight): the table holds
+            // nothing of it.
             if (e != fs::fs_err::ok)
             {
-                t->cb(e);
+                t->client(e);
                 return;
             }
             list_query probe;

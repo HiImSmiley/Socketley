@@ -1495,6 +1495,52 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         open_pipe(w, sid, tid, q, std::move(r));
         return;
     }
+    // A file opened by its id: its key looked up first, then the CREATE as if the client had named it, opening only
+    // what is there (MS-SMB2 3.3.5.9: no file is made by id).
+    if (q.file_id)
+    {
+        if (q.disposition != disp_open)
+        {
+            r(status::invalid_parameter, {});
+            return;
+        }
+        auto alive = m_alive;
+        const uint64_t fid = q.file_id;
+        m_store.key_of_id(s.who, t.share, fid, [this, alive, w, h, sid, tid, q, r](fs::fs_err e, std::string key) mutable
+        {
+            if (!*alive)
+                return;
+            const auto si = m_sessions.find(sid);
+            if (e != fs::fs_err::ok || si == m_sessions.end() || !si->second.trees.contains(tid))
+            {
+                r(e == fs::fs_err::not_supported ? status::not_supported
+                  : e == fs::fs_err::not_found   ? status::object_name_not_found
+                                                 : status_of(e), {});
+                return;
+            }
+            // The key as a path under the share, which the rest of the CREATE takes it from.
+            const std::string& prefix = si->second.trees.at(tid).share.prefix;
+            std::string path = key.substr(prefix.size());
+            for (char& c : path)
+                if (c == '/')
+                    c = '\\';
+            if (!path.empty() && path.back() == '\\')
+                path.pop_back();
+            q.name = std::move(path);
+            q.file_id = 0;
+            q.options &= ~opt_open_by_file_id;
+            do_create_named(w, h, sid, tid, std::move(q), std::move(r));
+        });
+        return;
+    }
+    do_create_named(w, h, sid, tid, std::move(q), std::move(r));
+}
+
+void connection::do_create_named(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid,
+                                 create_req q, reply r)
+{
+    session& s = m_sessions.at(sid);
+    tree& t = s.trees.at(tid);
     const bool want_dir = q.options & opt_directory;
     std::string key, path;
     if (fs::fs_err e = fs::windows_path(q.name, path);

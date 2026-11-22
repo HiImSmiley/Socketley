@@ -313,6 +313,20 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             reply(true, {});
             return;
         }
+        // A file looked up by its id: this shard's key with it, empty for none.
+        case 'i':
+        {
+            bytes::reader r(body.substr(1));
+            std::string bucket;
+            uint64_t fid = 0;
+            if (!r.bytes(bucket, 255) || !r.u64(fid))
+            {
+                reply(false, {});
+                return;
+            }
+            reply(true, m_store.key_of_id(bucket, fid));
+            return;
+        }
         // A name looked up ignoring case: this shard's keys of the bucket with that folding.
         case 'f':
         {
@@ -518,9 +532,10 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             std::string lease;
             if (!r.bytes(bucket, 2048) || !r.flag(tree) || !r.bytes(lease, 64))
                 break;
+            // A folder: its rename begins in the table (the lease field names where it goes, bucket\0to).
             if (tree)
             {
-                answer(err_reply(m_handles.rename_under(bucket)));
+                answer(err_reply(lease.empty() ? m_handles.rename_under(bucket) : m_handles.begin_tree_move(bucket, lease)));
                 return;
             }
             std::vector<fs::lease_break> breaks;
@@ -533,6 +548,16 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 return;
             }
             state_told({bucket}, [answer, s]() { answer(err_reply(s)); });
+            return;
+        }
+        // A folder's rename over: its keys are open to every client again.
+        case 'E':
+        {
+            std::string to;
+            if (!r.bytes(bucket, 2048) || !r.bytes(to, 2048))
+                break;
+            m_handles.end_tree_move(bucket, to);
+            answer(err_reply(fs::fs_err::ok));
             return;
         }
         case 'Y':
