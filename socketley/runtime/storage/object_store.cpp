@@ -2444,10 +2444,11 @@ st apply_header_change(object_meta& m, const header_change& c, int64_t now_ms)
         }
         case header_change::kind::fs:
         {
-            // Not in the index's meta: the header's slot alone holds it, which a reader of the file decodes.
-            decoded_header::fs_fields check;
-            if (!decode_fs_part(c.value, check))
+            // The header's slot holds it all; the meta (the index, the journal, a listing) all but its streams.
+            decoded_header::fs_fields fs;
+            if (!decode_fs_part(c.value, fs))
                 return st::io_error;
+            set_fs_extra(m, fs);
             break;
         }
     }

@@ -324,6 +324,10 @@ inline constexpr std::string_view part_sizes_extra = "x-socketley-part-sizes";
 // or renames it, so it stays the same through renames; never shown as a header.
 inline constexpr std::string_view file_id_extra = "x-socketley-fid";
 
+// The file layer's fields without its streams (encode_fs_part), in the meta so the index and a listing have them; the
+// header's slot is where they are kept, and a header read gives them back here.
+inline constexpr std::string_view fs_extra = "x-socketley-fs";
+
 // The first 64 bits of SHA-256(bucket, key), never 0: the id of a file the file layer has not changed or renamed yet.
 uint64_t default_file_id(std::string_view bucket, std::string_view key);
 // The id `m` records, false for one with none.
@@ -664,6 +668,10 @@ std::string slot_fields_to_carry(const decoded_header& d);
 // slot's room) keeps them; `carried` false when there was no room, and the header is then without them.
 std::string encode_object_header_carrying(std::string_view key, const object_meta& m, std::string_view fields,
                                           bool& carried, size_t min_len = 0);
+// `m`'s fs fields as fs_extra holds them (no streams), false for none.
+bool fs_fields_of(const object_meta& m, decoded_header::fs_fields& fs);
+// fs_extra set to `fs` without its streams (removed when nothing is left).
+void set_fs_extra(object_meta& m, const decoded_header::fs_fields& fs);
 // The fs part alone, in the fields' own encoding, for a header change that carries it to the key's owner.
 std::string encode_fs_part(const decoded_header::fs_fields& fs);
 // False for bytes that are no field list.

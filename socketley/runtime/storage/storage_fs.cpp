@@ -120,6 +120,14 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
     n.mtime_ms = m.mtime_ms;
     n.etag     = m.etag();
     n.file_id  = file_id_of(m, bucket, key);
+    if (decoded_header::fs_fields fs; fs_fields_of(m, fs))
+    {
+        n.has_attrs   = fs.has_attrs;
+        n.attrs       = fs.attrs;
+        n.created_ms  = fs.created_ns / 1000000;
+        n.accessed_ms = fs.accessed_ns / 1000000;
+        n.changed_ms  = fs.changed_ns / 1000000;
+    }
     return n;
 }
 
@@ -190,6 +198,13 @@ public:
 
     uint64_t size() const override { return m_size; }
     void set_writer(std::string user) { m_writer = std::move(user); }
+    // The fs part (times, attributes) set on the key while this staging is open: its commit writes these, not the ones
+    // it began with.
+    void take_fs(const decoded_header::fs_fields& fs)
+    {
+        m_under_fs = encode_fs_part(fs);
+        set_fs_extra(m_base, fs);
+    }
     // The key's object as it was committed, which a reader of the key reads from the object itself.
     bool settled() const override { return m_consumed && !m_landing; }
 
@@ -880,6 +895,7 @@ public:
                 m_under_fs = encode_fs_part(o.fs);
                 if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                     set_file_id(m_base, fid);
+                set_fs_extra(m_base, o.fs);
                 load_decoded(is_tiered(o.meta) ? -1 : o.fd, o.data_off, o.meta, cb);
                 if (is_tiered(o.meta) && o.fd >= 0)
                     m_run.m_loop.close_fd(o.fd);
@@ -893,6 +909,7 @@ public:
             m_under_fs = encode_fs_part(o.fs);
             if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                 set_file_id(m_base, fid);
+            set_fs_extra(m_base, o.fs);
             m_prior_known = false;
             m_size = o.meta.size;
             if (::ftruncate(m_fd, static_cast<off_t>(m_hdr + m_size)) < 0)
@@ -3203,6 +3220,60 @@ void storage_backing::restore(const fs::who& w, const fs::share& s, std::string 
                 m_run.notify_put(s.bucket, key, pr.meta);
             cb(err_of(pr.status));
         }, m_run.origin_of(*c));
+    });
+}
+
+void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns,
+                                 int64_t accessed_ns, int64_t changed_ns, bool set_attrs, uint32_t attrs,
+                                 std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    // The fs part as the header has it, its streams too, which the change writes back whole.
+    m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, created_ns, accessed_ns, changed_ns, set_attrs, attrs,
+                                                 cb](open_result o)
+    {
+        if (o.fd >= 0)
+            m_run.m_loop.close_fd(o.fd);
+        if (o.status != st::ok)
+        {
+            cb(err_of(o.status));
+            return;
+        }
+        decoded_header::fs_fields fs = o.fs;
+        const decoded_header::fs_fields before = fs;
+        if (created_ns)
+            fs.created_ns = created_ns;
+        if (accessed_ns)
+            fs.accessed_ns = accessed_ns;
+        if (changed_ns)
+            fs.changed_ns = changed_ns;
+        if (set_attrs)
+        {
+            fs.attrs = attrs;
+            fs.has_attrs = true;
+        }
+        if (fs.created_ns == before.created_ns && fs.accessed_ns == before.accessed_ns &&
+            fs.changed_ns == before.changed_ns && fs.attrs == before.attrs && fs.has_attrs == before.has_attrs)
+        {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        header_change ch;
+        ch.what  = header_change::kind::fs;
+        ch.value = encode_fs_part(fs);
+        ch.who   = m_run.origin_of(*c);
+        // A staging of the key on this shard (the file is being written) commits these too.
+        if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+            live->take_fs(fs);
+        m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [cb](st r, std::string)
+        {
+            cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+        });
     });
 }
 

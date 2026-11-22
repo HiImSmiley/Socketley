@@ -62,6 +62,13 @@ struct node
     std::string etag;
     // Stable while the object is the same one, which a protocol's file id is made from.
     uint64_t    file_id{0};
+    // What the file layer keeps beside the bytes (the header's fs part): Windows attributes, when any were set, and
+    // the creation, last access and change times in ms, 0 where none was set (the last write is mtime_ms).
+    bool        has_attrs{false};
+    uint32_t    attrs{0};
+    int64_t     created_ms{0};
+    int64_t     accessed_ms{0};
+    int64_t     changed_ms{0};
 };
 
 // One version of a file (fs_versions): what Previous Versions, `@GMT` and the recycle view are made of.
@@ -263,6 +270,15 @@ public:
         cb(fs_err::not_supported);
     }
 
+    // A file's times and Windows attributes as SMB's FileBasicInformation sets them: each time in ns since 1970, 0 to
+    // leave it; `attrs` with `set_attrs` (FILE_ATTRIBUTE_*); kept in the header's fs part.
+    virtual void set_basics(const who& w, const share& s, std::string key, int64_t created_ns, int64_t accessed_ns,
+                            int64_t changed_ns, bool set_attrs, uint32_t attrs, std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)created_ns, (void)accessed_ns, (void)changed_ns, (void)set_attrs,
+            (void)attrs;
+        cb(fs_err::not_supported);
+    }
     // A file's extended attributes (fs_xattr): its user metadata, user.<name> = x-amz-meta-<name>, within the store's
     // 8 KiB for all of them (fs_err::too_large past it). `value` empty in set_xattr removes the attribute.
     virtual void xattrs(const who& w, const share& s, std::string key,

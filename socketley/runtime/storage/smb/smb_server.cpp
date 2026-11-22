@@ -145,10 +145,22 @@ file_basics connection::basics_of(const fs::node& n) const
 {
     file_basics b;
     const uint64_t t = fs::filetime_of_ms(n.mtime_ms);
-    b.creation = b.last_access = b.last_write = b.change = t;
+    // The times and attributes a client set (FileBasicInformation, WebDAV's Win32 properties), else the object's time.
+    b.last_write  = t;
+    b.creation    = n.created_ms ? fs::filetime_of_ms(n.created_ms) : t;
+    b.last_access = n.accessed_ms ? fs::filetime_of_ms(n.accessed_ms) : t;
+    b.change      = n.changed_ms ? fs::filetime_of_ms(n.changed_ms) : t;
     b.end_of_file = n.directory ? 0 : n.size;
     b.allocation  = n.directory ? 0 : (n.size + 4095) & ~uint64_t{4095};
-    b.attributes  = n.directory ? attr_directory : attr_archive;
+    if (n.has_attrs)
+    {
+        // A folder is one whatever was set; a file with no attribute is NORMAL (0x80), which Windows writes as such.
+        b.attributes = (n.attrs & ~uint32_t{attr_directory}) | (n.directory ? attr_directory : 0);
+        if (!b.attributes)
+            b.attributes = n.directory ? attr_directory : 0x80;
+    }
+    else
+        b.attributes = n.directory ? attr_directory : attr_archive;
     return b;
 }
 
@@ -1560,6 +1572,64 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
     do_create_named(w, h, sid, tid, std::move(q), std::move(r));
 }
 
+void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
+                                std::string key, int64_t at_ms, reply r)
+{
+    // Read only, and only what was there: nothing is made or changed in the past.
+    if (q.disposition != disp_open || (q.desired_access & access_writes) || (q.options & opt_delete_on_close))
+    {
+        r(status::media_write_protected, {});
+        return;
+    }
+    session& s = m_sessions.at(sid);
+    const fs::share share = s.trees.at(tid).share;
+    auto alive = m_alive;
+    m_store.version_at(s.who, share, key, at_ms, [this, alive, w, sid, tid, q, key, r](fs::fs_err e,
+                                                                                          fs::version_entry v,
+                                                                                          fs::node n)
+    {
+        if (!*alive)
+            return;
+        const auto si = m_sessions.find(sid);
+        if (si == m_sessions.end() || !si->second.trees.contains(tid))
+        {
+            r(status::network_name_deleted, {});
+            return;
+        }
+        if (e != fs::fs_err::ok)
+        {
+            r(e == fs::fs_err::not_found ? status::object_name_not_found : status_of(e), {});
+            return;
+        }
+        open o;
+        o.id = {m_next_open, m_next_open};
+        ++m_next_open;
+        o.session = sid;
+        o.tree = tid;
+        o.key = key;
+        o.access = q.desired_access;
+        o.n = n;
+        o.version_id = v.id;
+        create_resp a;
+        a.action = action_opened;
+        a.basics = basics_of(n);
+        a.id = o.id;
+        // Answered as a file of a read-only past: its attributes say so.
+        a.basics.attributes |= attr_readonly;
+        for (const create_context& c : q.contexts)
+            if (c.name == "MxAc")
+            {
+                std::string d;
+                put32(d, 0);
+                put32(d, access_read);
+                a.contexts.emplace_back("MxAc", d);
+            }
+        w->last_id = o.id;
+        keep_open(std::move(o));
+        r(status::success, build_create(a));
+    });
+}
+
 void connection::do_create_named(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid,
                                  create_req q, reply r)
 {
@@ -1580,6 +1650,14 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
         r(status::access_denied, {});
         return;
     }
+    // A file as it was at a time (Previous Versions, MS-SMB2 2.2.13.2.7): the TWrp context's FILETIME.
+    for (const create_context& c : q.contexts)
+        if (c.name == "TWrp" && c.data.size() >= 8)
+        {
+            const int64_t at_ms = fs::ms_of_filetime(le64(c.data, 0));
+            create_at_time(w, sid, tid, std::move(q), std::move(key), at_ms, std::move(r));
+            return;
+        }
     const fs::share share = t.share;
     const fs::who who = s.who;
     auto alive = m_alive;
@@ -2751,6 +2829,14 @@ void connection::do_read(const std::shared_ptr<work>& w, uint64_t vid, std::stri
 
 bool connection::read_open(open& o, uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> give)
 {
+    if (!o.version_id.empty())
+    {
+        const fs::share* sh = share_of(o);
+        if (!sh)
+            return false;
+        m_store.read_version(who_of(o), *sh, o.key, o.version_id, off, len, dst, std::move(give));
+        return true;
+    }
     if (o.staging)
     {
         o.staging->read_into(off, len, dst, std::move(give));
@@ -3112,8 +3198,63 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
     auto alive = m_alive;
     switch (q.info_class)
     {
-        // Times and attributes the store does not keep yet are taken as set, as clients that stamp them expect.
+        // The creation, access and change times and the attributes, kept in the header's fs part; the last write time
+        // is the object's own and is not set this way. 0 leaves a field, -1 (stop updating it) does too.
         case fi_basic:
+        {
+            if (q.buffer.size() < 36)
+            {
+                r(status::info_length_mismatch, {});
+                return;
+            }
+            const auto ns_of = [](uint64_t ft) -> int64_t
+            {
+                return ft == 0 || ft == ~uint64_t{0} ? 0 : fs::ms_of_filetime(ft) * 1000000;
+            };
+            const int64_t created = ns_of(le64(q.buffer, 0)), accessed = ns_of(le64(q.buffer, 8)),
+                          changed = ns_of(le64(q.buffer, 24));
+            const uint32_t attrs = le32(q.buffer, 32);
+            const fs::share* sh = share_of(*o);
+            if (!sh || (!created && !accessed && !changed && !attrs) || o->directory)
+            {
+                r(sh ? status::success : status::file_closed, sh ? build_set_info() : std::string{});
+                return;
+            }
+            if (!o->writable && !(o->access & 0x100))
+            {
+                r(status::access_denied, {});
+                return;
+            }
+            m_store.set_basics(who_of(*o), *sh, o->key, created, accessed, changed, attrs != 0, attrs,
+                               [this, alive, vid, created, accessed, changed, attrs, r](fs::fs_err e)
+            {
+                if (!*alive)
+                    return;
+                // A file not committed yet (made by this open) takes them at its commit's next change; the client
+                // hears success, as for the times the object keeps itself.
+                if (e != fs::fs_err::ok && e != fs::fs_err::not_found)
+                {
+                    r(status_of(e), {});
+                    return;
+                }
+                if (open* p = open_of(vid))
+                {
+                    if (created)
+                        p->n.created_ms = created / 1000000;
+                    if (accessed)
+                        p->n.accessed_ms = accessed / 1000000;
+                    if (changed)
+                        p->n.changed_ms = changed / 1000000;
+                    if (attrs)
+                    {
+                        p->n.has_attrs = true;
+                        p->n.attrs = attrs;
+                    }
+                }
+                r(status::success, build_set_info());
+            });
+            return;
+        }
         case fi_allocation:
             r(status::success, build_set_info());
             return;

@@ -1245,6 +1245,9 @@ decoded_header decode_object_header(std::string_view bytes)
     // from there, so a start that reads the headers keeps it.
     if (uint64_t recorded = 0; d.fs.file_id && !recorded_file_id(d.meta, recorded))
         set_file_id(d.meta, d.fs.file_id);
+    // So are the fs fields, which the index lists a folder with.
+    if (!d.fs.empty())
+        set_fs_extra(d.meta, d.fs);
     if (!d.lock_slot)
     {
         set_tags_extra(d.meta, tags);
@@ -1423,6 +1426,45 @@ std::string encode_fs_part(const decoded_header::fs_fields& fs)
         put_field(fields, static_cast<uint8_t>(slot_field::stream), v);
     }
     return fields;
+}
+
+// In hex, as every other meta value is text: the journal, replication and a cluster's records carry it as they are.
+bool fs_fields_of(const object_meta& m, decoded_header::fs_fields& fs)
+{
+    const std::string* v = extra_of(m, fs_extra);
+    if (!v || v->size() % 2)
+        return false;
+    std::string raw;
+    raw.reserve(v->size() / 2);
+    for (size_t i = 0; i < v->size(); i += 2)
+    {
+        unsigned x = 0;
+        const auto [end, ec] = std::from_chars(v->data() + i, v->data() + i + 2, x, 16);
+        if (ec != std::errc{} || end != v->data() + i + 2)
+            return false;
+        raw.push_back(static_cast<char>(x));
+    }
+    return decode_fs_part(raw, fs);
+}
+
+void set_fs_extra(object_meta& m, const decoded_header::fs_fields& fs)
+{
+    decoded_header::fs_fields bare = fs;
+    bare.streams.clear();
+    bare.file_id = 0;
+    erase_if(m.extra, [](const auto& e) { return e.first == fs_extra; });
+    if (bare.empty())
+        return;
+    static constexpr char digits[] = "0123456789abcdef";
+    const std::string raw = encode_fs_part(bare);
+    std::string hex;
+    hex.reserve(raw.size() * 2);
+    for (const char ch : raw)
+    {
+        hex += digits[static_cast<unsigned char>(ch) >> 4];
+        hex += digits[static_cast<unsigned char>(ch) & 15];
+    }
+    m.extra.emplace_back(std::string(fs_extra), std::move(hex));
 }
 
 bool decode_fs_part(std::string_view bytes, decoded_header::fs_fields& fs)

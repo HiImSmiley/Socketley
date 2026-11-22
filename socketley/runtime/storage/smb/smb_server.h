@@ -161,6 +161,8 @@ private:
         uint32_t   writes_out{0};
         // The key FSCTL_SRV_REQUEST_RESUME_KEY gave for it, which names it as a COPYCHUNK's source.
         std::string resume_key;
+        // Opened as it was at a time (a TWrp context, a @GMT path): the version read, never written.
+        std::string version_id;
         bool       committing{false};
         std::vector<std::function<void(uint32_t)>> after_commit;
         std::shared_ptr<fs::staging> staging;
@@ -322,6 +324,9 @@ private:
     void do_create(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, std::string_view msg,
                    reply r);
     // The CREATE once its name is a path (a file opened by id has had its key looked up and written as one).
+    // A CREATE of a file as it was at `at_ms` (a TWrp context): read only, the version then, no share modes.
+    void create_at_time(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q, std::string key,
+                        int64_t at_ms, reply r);
     void do_create_named(const std::shared_ptr<work>& w, const header& h, uint64_t sid, uint32_t tid, create_req q,
                          reply r);
     void do_break_ack(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, std::string_view msg, reply r);
