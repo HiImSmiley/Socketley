@@ -975,6 +975,22 @@ void resolve_role::load_policy()
                   "; the policy before it stays").c_str());
         return;
     }
+    // A group's own forwarder, its first target; one that does not read refuses the policy as any other line would.
+    std::vector<std::optional<server>> forwards(next.groups());
+    for (size_t g = 0; g < next.groups(); ++g)
+        if (const std::string& f = next.group(g).forward; !f.empty())
+        {
+            std::vector<forward_rule> rules;
+            if (!parse_forward(f, 53, rules, why) || rules.empty() || rules[0].to.empty() || rules[0].zone.size() > 1)
+            {
+                LOG_WARN(("dns " + std::string(m_owner.get_name()) + ": " + m_policy_path + ", group " +
+                          next.group(g).name + ": forward=" + f + " is no target" + (why.empty() ? "" : " (" + why + ")") +
+                          "; the policy before it stays").c_str());
+                return;
+            }
+            forwards[g] = rules[0].to[0];
+        }
+    m_group_forward = std::move(forwards);
     fold_blocked_groups(m_blocked_by_group);
     m_blocked_group_n.clear();
     m_policy = std::move(next);
@@ -2073,7 +2089,8 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
         ++m_c.misses;
         return outcome::miss;
     }
-    if (const size_t got = from_cache(q, query, out, cap, tcp, false); got)
+    // A group with a forwarder of its own is answered by it alone, never from what others were answered.
+    if (const size_t got = group_forward() ? 0 : from_cache(q, query, out, cap, tcp, false); got)
     {
         ++m_c.hits;
         m_how = "hit";
@@ -2094,6 +2111,12 @@ resolve_role::outcome resolve_role::serve_now(const uint8_t* query, size_t len, 
                     n = block_with(q, query, why, out, cap, tcp);
                     break;
                 }
+        }
+        if (m_how != std::string_view("blocked") && rebinds(q, out, n))
+        {
+            m_how = "rebinding";
+            n = local_answer(q, query, rcode::NOERROR, 0, nullptr, 0, 0, ede::filtered,
+                             "a public name answered with a private address", out, cap, tcp);
         }
         return outcome::answered;
     }
@@ -2117,7 +2140,8 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
     m_route.reset();
     const policy_rewrite* rw = m_policy.rules() ? m_policy.rewrite_for(q.name(), m_group) : nullptr;
     std::string target = route && !route->rewrite.empty() ? route->rewrite : rw ? rw->target : std::string();
-    const server* to = route && route->forward ? &*route->forward : nullptr;
+    // The script's forwarder, else the client's group's: asked alone, its answer kept by nobody (resolver::finish).
+    const server* to = route && route->forward ? &*route->forward : group_forward();
     m_resolver->resolve(
         target.empty() ? q.name() : std::string_view(target), q.qtype,
         [this, q, kept = std::move(kept), peer, via, later = std::move(later), asked = now_ms(),
@@ -2203,6 +2227,12 @@ void resolve_role::resolve(const uint8_t* query, size_t len, const sockaddr_stor
                 }
             }
             out_len = compose(q, qb, r, buf.data(), buf.size(), tcp);
+            if (rebinds(q, buf.data(), out_len))
+            {
+                how = "rebinding";
+                out_len = local_answer(q, qb, rcode::NOERROR, 0, nullptr, 0, 0, ede::filtered,
+                                       "a public name answered with a private address", buf.data(), buf.size(), tcp);
+            }
             hand_on();
         },
         now_ms(), to);
@@ -2221,6 +2251,46 @@ void resolve_role::arm_timer()
     m_timer_armed = m_loop.submit_timeout(&m_timer_ts, &m_timer);
     if (m_timer_armed)
         m_requests[&m_timer] = 0;
+}
+
+const server* resolve_role::group_forward() const
+{
+    return m_group < m_group_forward.size() && m_group_forward[m_group] ? &*m_group_forward[m_group] : nullptr;
+}
+
+bool resolve_role::rebinds(const query_view& q, const uint8_t* ans, size_t n)
+{
+    if (n == 0 || m_group >= m_policy.groups() || !m_policy.group(m_group).rebinding_block)
+        return false;
+    // The machine's zones, a zone --forward sends elsewhere, and the policy's private names may answer privately.
+    if (forwarded(q.name()) || m_policy.private_ok(q.name()))
+        return false;
+    record_reader rr(ans, n);
+    record_view r;
+    while (rr.next(r) && r.section == 0)
+    {
+        sockaddr_storage a{};
+        if (r.type == type::A && r.rdlen == 4)
+        {
+            auto& v4 = reinterpret_cast<sockaddr_in&>(a);
+            v4.sin_family = AF_INET;
+            std::memcpy(&v4.sin_addr, rr.rdata(r), 4);
+        }
+        else if (r.type == type::AAAA && r.rdlen == 16)
+        {
+            auto& v6 = reinterpret_cast<sockaddr_in6&>(a);
+            v6.sin6_family = AF_INET6;
+            std::memcpy(&v6.sin6_addr, rr.rdata(r), 16);
+        }
+        else
+            continue;
+        if (!socketley::is_public_address(reinterpret_cast<const sockaddr*>(&a)))
+        {
+            ++m_c.rebinding;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool resolve_role::forwarded(std::string_view name) const
@@ -2546,6 +2616,7 @@ std::string resolve_role::stats_lines() const
         << "cache_bytes:" << m_cache.entries_bytes() << "\n"
         << "local_answers:" << m_c.local << "\n"
         << "ddr_answers:" << m_c.ddr << "\n"
+        << "rebinding_withheld:" << m_c.rebinding << "\n"
         << "blocked:" << m_c.blocked << "\n"
         << "rate_limited:" << m_c.rate_limited << "\n"
         << "resolver_servfail:" << m_c.servfail << "\n"

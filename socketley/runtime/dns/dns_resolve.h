@@ -151,6 +151,8 @@ public:
             lua_calls{0};
         // SVCB answers of Discovery of Designated Resolvers (_dns.resolver.arpa, _dns.<domain>).
         uint64_t ddr{0};
+        // Answers withheld because they would rebind a public name to a private address.
+        uint64_t rebinding{0};
     };
     const counters& counted() const { return m_c; }
     std::string resolver_dir() const;
@@ -220,6 +222,11 @@ private:
     void quic_answer(uint64_t ticket, std::string_view msg);
     // Whether a --forward rule other than the root's holds `name`, which is then asked rather than answered here.
     bool forwarded(std::string_view name) const;
+    // The client's group's own forwarder (group forward=), null for none.
+    const server* group_forward() const;
+    std::vector<std::optional<server>> m_group_forward;
+    // Whether an answer gives a public name a private or loopback address for a group with rebinding=block.
+    bool rebinds(const query_view& q, const uint8_t* ans, size_t n);
 
     // What each list held when last compiled, by the source's index.
     struct list_state

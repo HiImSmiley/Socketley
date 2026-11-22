@@ -213,8 +213,13 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
                     }
                     else if (w.starts_with("block-answer="))
                         g.block_answer = std::string(w.substr(13));
+                    else if (w.starts_with("forward=") && w.size() > 8)
+                        g.forward = std::string(w.substr(8));
+                    else if (w == "rebinding=block" || w == "rebinding=allow")
+                        g.rebinding_block = w == "rebinding=block";
                     else
-                        return fail("a group takes log= and block-answer=, not '" + std::string(w) + "'");
+                        return fail("a group takes log=, block-answer=, forward= and rebinding=block|allow, not '" +
+                                    std::string(w) + "'");
                 }
                 if (g.name == "default")
                     next.m_groups[0] = std::move(g);
@@ -230,9 +235,18 @@ bool policy::parse(std::string_view text, const std::string& dir, std::string& w
             if (pass == 0)
             {
                 if (kw != "client" && kw != "record" && kw != "hosts" && kw != "allow" && kw != "deny" &&
-                    kw != "rewrite" && kw != "pause" && kw != "device" && kw != "trust")
+                    kw != "rewrite" && kw != "pause" && kw != "device" && kw != "trust" && kw != "private")
                     return fail("'" + std::string(kw) + "' is not one of group, client, record, hosts, allow, deny, "
-                                                        "rewrite, pause, device, trust");
+                                                        "rewrite, pause, device, trust, private");
+                continue;
+            }
+            if (kw == "private")
+            {
+                const std::string_view name = next_word(words);
+                std::string w;
+                if (name.empty() || !next_word(words).empty() || !to_wire(name, w))
+                    return fail("private needs one name, not '" + std::string(name) + "'");
+                next.m_private.push_back(std::move(w));
                 continue;
             }
             if (kw == "trust")
@@ -532,6 +546,24 @@ void policy::find(std::string_view qname, uint16_t qtype, size_t group, const so
             if (r.type == qtype || r.type == type::CNAME)
                 out.push_back(&r);
         }
+}
+
+bool policy::private_ok(std::string_view qname) const
+{
+    for (const auto& p : m_private)
+    {
+        if (qname.size() < p.size() || qname.substr(qname.size() - p.size()) != p)
+            continue;
+        if (qname.size() == p.size())
+            return true;
+        for (size_t at = 0; at < qname.size() && qname[at];)
+        {
+            at += 1 + static_cast<uint8_t>(qname[at]);
+            if (qname.size() - at == p.size())
+                return true;
+        }
+    }
+    return false;
 }
 
 }   // namespace socketley::dns

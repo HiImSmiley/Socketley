@@ -1028,7 +1028,7 @@ async function resolverDlg(r) {
           const qn = field(l, 'q').replace(/\.$/, '');
           T.insertBefore(el('tr', {}, el('td', { text: l.slice(11, 19) }), el('td', { text: field(l, 'client') }), el('td', { class: 'w', text: qn }),
             el('td', { text: field(l, 't') }), el('td', { text: field(l, 'rc') }), el('td', { text: field(l, 'st') }),
-            el('td', {}, btn(null, 'Allow', () => said(['allow', qn], qn + ' allowed'), 'sm'), btn(null, 'Block', () => said(['block', qn], qn + ' blocked'), 'sm bad'))),
+            el('td', {}, btn(null, 'Allow', () => said(['allow', qn], qn + ' allowed'), 'sm'), btn(null, 'Allow 1h', () => said(['allow', qn, '--for', '1h'], qn + ' allowed for an hour'), 'sm'), btn(null, 'Block', () => said(['block', qn], qn + ' blocked'), 'sm bad'))),
             T.children[1] || null);
           while (T.children.length > 301) T.lastChild.remove();
         }

@@ -3,6 +3,10 @@
 // answers itself. A line a statement, # to the end of a line a comment:
 //
 //   group <name> [log=full|hash|none] [block-answer=<null|nxdomain|nodata|refused|address>]
+//         [forward=<target>] [rebinding=block|allow]
+//                                              forward=: the group's questions asked of that server alone, never
+//                                              answered from or kept in the cache; rebinding=block: a public name
+//                                              answered with a private or loopback address is not given on
 //   client <address or block> <group>          the longest block that holds a client names its group
 //   record <name> <type> <value> [ttl=<seconds>] [clients=<group|local|lan|block>,...]
 //   hosts <file>                               every line of a hosts file, a record for each name
@@ -11,6 +15,7 @@
 //   rewrite <name> <address or name> [group=<g>] answered with the address, or as an alias of the name
 //   pause [group=<g>] [until=<unix s>]         nothing blocked for the group, or for everyone
 //   device <name> <id> [group=<g>]             a client that names the id (DoT's SNI, DoH's path) is this device
+//   private <name>                             the name and those below it may answer with private addresses
 //   trust <list>                               a list (as --blocklist names it) whose answers may redirect: its
 //                                              $dnsrewrite addresses and RPZ local data are taken; any other list
 //                                              only blocks and allows
@@ -46,6 +51,8 @@ struct policy_group
     std::string name;
     log_level log{log_level::full};
     std::string block_answer;   // empty for the runtime's --block-answer
+    std::string forward;        // a target as --forward writes one; empty for the resolver's own way
+    bool rebinding_block{false};
 };
 
 struct policy_view
@@ -126,6 +133,8 @@ public:
         return false;
     }
     const std::vector<std::string>& trusted() const { return m_trusted; }
+    // Whether `qname` (lower case wire) is, or is below, a name of a `private` line.
+    bool private_ok(std::string_view qname) const;
 
     // The records for `qname` (lower case wire form) of `qtype` a client of `group` is given, a CNAME for any type;
     // `held` says whether the policy answers the name at all for that client, so a type it lacks is NODATA.
@@ -145,6 +154,7 @@ private:
     std::vector<std::pair<long, int64_t>> m_pauses;   // group (-1 every one), until
     std::vector<policy_device> m_devices;
     std::vector<std::string> m_trusted;
+    std::vector<std::string> m_private;   // lower case wire forms
 };
 
 }   // namespace socketley::dns
