@@ -25,6 +25,8 @@ ok()  { TOTAL=$((TOTAL+1)); PASS=$((PASS+1)); echo "  PASS: $1"; }
 bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', want '$3'"; fi; }
 atleast() { if [ "${2:-0}" -ge "$3" ] 2>/dev/null; then ok "$1"; else bad "$1" "got '${2:-}', want >= $3"; fi; }
+# A worker publishes its figures every quarter second: a figure is waited for, two seconds at most.
+soon() { local r=$1 k=$2 min=$3 i v; for i in $(seq 1 20); do v=$(st "$r" "$k"); [ "${v:-0}" -ge "$min" ] 2>/dev/null && break; sleep 0.1; done; echo "${v:-}"; }
 
 echo "=== Integration: --dot-probe (RFC 9539) ==="
 for c in dig openssl; do
@@ -70,14 +72,14 @@ lab_wait 127.0.0.42 853 tcp || { echo "  FATAL: labex's DoT never bound: $(tail 
 lab_wait 127.0.0.1 53 || { echo "  FATAL: the resolver never bound"; exit 2; }
 expect "the first answer, over 53 while 853 is probed" "$(q 53 www.example.lab)" "198.18.0.1"
 sleep 2
-atleast "each authority asked was probed" "$(st home authority_dot_probes)" 2
-atleast "example.lab's DoT probe answered" "$(st home authority_dot_probe_ok)" 1
+atleast "each authority asked was probed" "$(soon home authority_dot_probes 2)" 2
+atleast "example.lab's DoT probe answered" "$(soon home authority_dot_probe_ok 1)" 1
 conns_before=$(st labex dot_conns)
 expect "the next name, asked over DoT" "$(q 53 mail.example.lab)" "198.18.0.25"
 expect "and another" "$(q 53 sip.example.lab)" "198.18.0.60"
-atleast "questions went to the authority over DoT" "$(st home authority_dot_queries)" 2
-atleast "labex took them over TLS" "$(st labex dot_queries)" 2
-expect "one session kept for them" "$(( $(st labex dot_conns) - ${conns_before:-0} ))" "0"
+atleast "questions went to the authority over DoT" "$(soon home authority_dot_queries 2)" 2
+# An authoritative runtime counts its DoT connections (dot_queries counts a resolver's own clients' questions).
+expect "one session kept for them: the probe's" "$(( $(soon labex dot_conns 1) - ${conns_before:-0} ))" "0"
 expect "no DoQ: labex has none" "$(st home authority_doq_queries)" "0"
 # other.lab's server has no 853: its names are answered over 53 and never asked encrypted.
 expect "an authority without 853 answered over 53" "$(q 53 www.other.lab)" "198.18.1.7"
@@ -85,9 +87,11 @@ expect "an authority without 853 answered over 53" "$(q 53 www.other.lab)" "198.
 # ── fallback: 853 goes away ─────────────────────────────────────────────────
 labex || { echo "  FATAL: labex did not come back"; exit 2; }
 expect "a name asked after 853 went away is still answered" "$(q 53 host1.example.lab)" "198.18.0.77"
-atleast "the failure counted" "$(st home authority_dot_failed)" 1
+atleast "the failure counted" "$(soon home authority_dot_failed 1)" 1
+sleep 0.5
 before=$(st home authority_dot_queries)
 expect "and the next goes over 53 at once" "$(q 53 host2.example.lab)" "198.18.0.78"
+sleep 0.5
 expect "nothing more asked over DoT" "$(st home authority_dot_queries)" "$before"
 
 # ── DoQ first where it answers ──────────────────────────────────────────────
@@ -98,13 +102,14 @@ lab_wait 127.0.0.1 5302 || { echo "  FATAL: home2 never bound"; exit 2; }
 expect "home2's first answer" "$(q 5302 www.example.lab)" "198.18.0.1"
 sleep 2
 expect "the next over DoQ" "$(q 5302 mail.example.lab)" "198.18.0.25"
-atleast "asked over QUIC" "$(st home2 authority_doq_queries)" 1
-atleast "labex took it over DoQ" "$(st labex doq_queries)" 1
+atleast "asked over QUIC" "$(soon home2 authority_doq_queries 1)" 1
+atleast "labex took a DoQ connection" "$(soon labex doq_conns 1)" 1
 
 # ── without --dot-probe ─────────────────────────────────────────────────────
 "$BIN" create dns home3 -p 5303 --bind 127.0.0.1 --recursion local -s >/dev/null 2>&1
 lab_wait 127.0.0.1 5303 || { echo "  FATAL: home3 never bound"; exit 2; }
 expect "home3 answers" "$(q 5303 www.example.lab)" "198.18.0.1"
+sleep 0.5
 expect "and probes nothing" "$(st home3 authority_dot_probes)" "0"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

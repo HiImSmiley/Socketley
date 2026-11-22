@@ -122,7 +122,11 @@ expect "JSON: a name that is none is 400" \
 
 # ── DDR ─────────────────────────────────────────────────────────────────────
 ddr=$(dig +tries=1 +time=5 @10.250.0.53 _dns.resolver.arpa SVCB +short 2>/dev/null)
-has "DDR names its DoH" "$ddr" 'dns.home.lab. alpn="h2" port=8443 ipv4hint=10.250.0.53 dohpath="/dns-query{?dns}"'
+case "$ddr" in
+    *'dns.home.lab. alpn="h2" port=8443 ipv4hint=10.250.0.53 dohpath="/dns-query{?dns}"'*|*'dns.home.lab. alpn="h2" port=8443 ipv4hint=10.250.0.53 key7="/dns-query{?dns}"'*)
+        ok "DDR names its DoH" ;;
+    *) bad "DDR names its DoH" "$ddr" ;;
+esac
 has "its DoT on 853, no port" "$ddr" 'dns.home.lab. alpn="dot" ipv4hint=10.250.0.53'
 has "its DoQ on 8853" "$ddr" 'alpn="doq" port=8853'
 expect "_dns.<domain> the same" "$(dig +tries=1 +time=5 @10.250.0.53 _dns.dns.home.lab SVCB +short 2>/dev/null | sort)" \

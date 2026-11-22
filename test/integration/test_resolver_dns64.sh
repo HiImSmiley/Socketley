@@ -137,7 +137,9 @@ expect "a CNAME to an A-only name keeps the CNAME" "$(q 5350 cn.example.lab AAAA
 expect "and gets the AAAA" "$(q 5350 cn.example.lab AAAA | tail -1)" "64:ff9b::c000:221"
 expect "CD asks for the real answer: none" "$(q 5350 v4only.example.lab AAAA +cd)" ""
 expect "dns64-exclude: none" "$(q 5350 skip.example.lab AAAA)" ""
-atleast=$("$BIN" stats dwk 2>/dev/null | awk -F: '$1=="dns64_synthesized"{s+=$2} END{print s+0}')
+# A worker publishes its figures every quarter second.
+sleep 1
+atleast=$("$BIN" stats dwk 2>/dev/null | awk -F: '$1=="dns64_synthesized"{s+=$2} END{print s+0}'; )
 if [ "${atleast:-0}" -ge 3 ]; then ok "counted as dns64_synthesized"; else bad "counted as dns64_synthesized" "${atleast:-}"; fi
 
 # ── ipv4only.arpa ───────────────────────────────────────────────────────────
