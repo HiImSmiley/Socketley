@@ -777,6 +777,17 @@ public:
     void set_drop_guard(std::function<bool(std::string_view bucket)> guard) { m_drop_guard = std::move(guard); }
     // Told the name of each bucket this shard lets go of, so what else it kept of the bucket goes too.
     void set_forget_listener(std::function<void(const std::string& bucket)> fn) { m_forget_listener = std::move(fn); }
+    // Told each key whose latest version this shard put in place or took away, once its bucket's map says so.
+    void set_key_listener(std::function<void(const std::string& bucket, const std::string& key)> fn)
+    {
+        m_key_listener = std::move(fn);
+    }
+    // The latest version of a key this shard owns, null where there is none; valid until the bucket next changes.
+    const object_meta* latest_here(std::string_view bucket, std::string_view key) const;
+    // Up to `n` of the keys this shard owns past `after` (from the first where `from_start`), in order, as fn(key,
+    // latest); false once the bucket has none past the last.
+    bool walk_here(std::string_view bucket, const std::string& after, bool from_start, size_t n,
+                   const std::function<void(const std::string& key, const object_meta& m)>& fn) const;
     // Removes a body that will not become anything from the bucket's tmp directory.
     void remove_tmp(std::string_view bucket, std::string tmp_name);
 
@@ -1382,6 +1393,7 @@ private:
     hash_pool*   m_hash{nullptr};
     std::function<bool(std::string_view)> m_drop_guard;
     std::function<void(const std::string&)> m_forget_listener;
+    std::function<void(const std::string&, const std::string&)> m_key_listener;
     std::function<void()> m_lifecycle_listener;
     std::function<uint64_t(std::string_view owner)> m_owner_quota;
     // Whether `add` more bytes, `held` of them taking the place of bytes that go, and one more object or version when

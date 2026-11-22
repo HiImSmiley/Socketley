@@ -41,6 +41,7 @@
 #include "git_mirrors.h"
 #include "scrubber.h"
 #include "tierer.h"
+#include "name_index.h"
 #include "s3_federation.h"
 #include "s3_auth.h"
 #include "s3_users.h"
@@ -733,6 +734,7 @@ public:
             arm_sweep();
     }
     const compactor& compaction() const { return m_compact; }
+    const name_index& names() const { return m_names; }
     // The tiers a bucket's lifecycle may move versions to, each named as the storage class its rules give.
     void set_tiers(std::vector<replication_target> tiers)
     {
@@ -1575,6 +1577,8 @@ private:
     git_mirrors       m_git;
     compactor         m_compact;
     tierer            m_tier;
+    // The names of this shard's keys, for the web interface's search.
+    name_index        m_names;
     std::vector<bucket_policy::cidr> m_tls_offloaded;
     bool              m_acls_default{false};
     std::unique_ptr<federation_config> m_fed;

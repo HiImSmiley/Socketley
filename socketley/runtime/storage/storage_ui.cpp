@@ -1271,7 +1271,8 @@ void storage_run::ui_access_body(const std::shared_ptr<conn>& c)
 
 // GET ?q=<text>[&bucket=<name>] lists the files and folders whose own name holds the text, ignoring the case of ASCII
 // letters, in every library the user lists or the one named: folders first, at most 200, each file only where the user
-// may read it. Each library is listed whole, up to the bound an application lists to, one after the other.
+// may read it. A library every shard's name index answers for is searched there, each shard its own keys, and merged
+// in key order; any other is listed whole, up to the bound an application lists to, one after the other.
 void storage_run::ui_search(const std::shared_ptr<conn>& c)
 {
     s3_request& r = c->req;
@@ -1306,6 +1307,10 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
         bool        more{false};
         std::set<std::string> seen;
         std::function<void()> step;
+        // Each shard's hits per bucket, from the name indexes; a shard that did not answer leaves every bucket listed.
+        std::vector<std::vector<name_hits>> answers;
+        bool        unanswered{false};
+        size_t      waiting{0};
     };
     auto h = std::make_shared<hunt>();
     h->q = q;
@@ -1314,15 +1319,88 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
         if ((only.empty() || b.name == only) && lists_bucket(c, b))
             h->buckets.push_back(b.name);
     constexpr size_t limit = 200;
+    const auto add_folder = [](hunt& h, const std::string& bucket, std::string_view path)
+    {
+        if (!h.seen.insert(bucket + "/" + std::string(path)).second)
+            return;
+        h.folders += h.folders.empty() ? "{\"bucket\":" : ",{\"bucket\":";
+        socketley::json::quote_into(h.folders, bucket);
+        h.folders += ",\"key\":";
+        socketley::json::quote_into(h.folders, path);
+        h.folders += ",\"dir\":true}";
+        ++h.found;
+    };
+    const auto add_file = [](hunt& h, const std::string& bucket, const std::string& key, const object_meta& m)
+    {
+        h.files += h.files.empty() ? "{\"bucket\":" : ",{\"bucket\":";
+        socketley::json::quote_into(h.files, bucket);
+        h.files += ",\"key\":";
+        socketley::json::quote_into(h.files, key);
+        h.files += ",\"size\":" + std::to_string(m.size) + ",\"modified\":" + std::to_string(m.mtime_ms) + ",\"type\":";
+        socketley::json::quote_into(h.files, m.content_type.str());
+        h.files += "}";
+        ++h.found;
+    };
+    // Bucket `i`'s hits from every shard's index, merged in key order as one listing gives them, or false where a
+    // shard's index does not answer for it.
+    const auto from_index = [this, limit, add_folder, add_file](hunt& h, const std::shared_ptr<conn>& cc, size_t i)
+    {
+        if (h.unanswered || h.answers.size() != std::max<uint32_t>(m_store.shards(), 1))
+            return false;
+        for (const auto& a : h.answers)
+            if (!a[i].ready)
+                return false;
+        const std::string& bucket = h.buckets[i];
+        struct cursor
+        {
+            const list_page* p;
+            size_t o{0}, f{0};
+            bool done() const { return o == p->objects.size() && f == p->prefixes.size(); }
+            // A folder before a file of the same name cannot be, since a file's name never ends in '/'.
+            bool folder() const { return o == p->objects.size() || (f < p->prefixes.size() && p->prefixes[f] < p->objects[o].key); }
+            const std::string& name() const { return folder() ? p->prefixes[f] : p->objects[o].key; }
+        };
+        std::vector<cursor> cs;
+        for (const auto& a : h.answers)
+            cs.push_back({&a[i].page});
+        m_names.note_answered();
+        while (h.found < limit)
+        {
+            cursor* next = nullptr;
+            bool cut = false;
+            for (cursor& k : cs)
+                if (k.done())
+                    cut = cut || k.p->truncated;
+                else if (!next || k.name() < next->name())
+                    next = &k;
+            // A shard that had more than it said may hold the next name, so the bucket ends here.
+            if (cut || !next)
+            {
+                h.more = h.more || cut;
+                break;
+            }
+            if (next->folder())
+                add_folder(h, bucket, next->p->prefixes[next->f++]);
+            else
+            {
+                const list_entry& e = next->p->objects[next->o++];
+                if (app_allowed(cc, "GET", bucket, e.key, {}, &e.meta))
+                    add_file(h, bucket, e.key, e.meta);
+            }
+        }
+        return true;
+    };
     std::weak_ptr<conn> weak = c;
     // The step holds the hunt weakly, and each listing's answer strongly, so the hunt lives exactly as long as a listing
     // is out for it.
-    h->step = [this, weak, wh = std::weak_ptr<hunt>(h), fold, limit]()
+    h->step = [this, weak, wh = std::weak_ptr<hunt>(h), fold, limit, add_folder, add_file, from_index]()
     {
         auto h = wh.lock();
         auto cc = weak.lock();
         if (!h || !cc || cc->dead)
             return;
+        while (h->at < h->buckets.size() && h->found < limit && from_index(*h, cc, h->at))
+            ++h->at;
         if (h->at == h->buckets.size() || h->found >= limit)
         {
             std::string o = "{\"results\":[" + h->folders;
@@ -1334,7 +1412,7 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
             return;
         }
         const std::string bucket = h->buckets[h->at++];
-        app_list(bucket, list_query{}, [this, weak, h, fold, limit, bucket](st s, list_page p)
+        app_list(bucket, list_query{}, [this, weak, h, fold, limit, bucket, add_folder, add_file](st s, list_page p)
         {
             auto cc = weak.lock();
             if (!cc || cc->dead)
@@ -1361,37 +1439,47 @@ void storage_run::ui_search(const std::shared_ptr<conn>& c)
                     for (size_t slash = e.key.find('/', from); slash != std::string::npos; slash = e.key.find('/', from))
                     {
                         const std::string_view name = std::string_view(e.key).substr(from, slash - from);
-                        if (h->found < limit && fold(name).find(h->q) != std::string::npos &&
-                            h->seen.insert(bucket + "/" + e.key.substr(0, slash + 1)).second)
-                        {
-                            h->folders += h->folders.empty() ? "{\"bucket\":" : ",{\"bucket\":";
-                            socketley::json::quote_into(h->folders, bucket);
-                            h->folders += ",\"key\":";
-                            socketley::json::quote_into(h->folders, e.key.substr(0, slash + 1));
-                            h->folders += ",\"dir\":true}";
-                            ++h->found;
-                        }
+                        if (h->found < limit && fold(name).find(h->q) != std::string::npos)
+                            add_folder(*h, bucket, std::string_view(e.key).substr(0, slash + 1));
                         from = slash + 1;
                     }
                     const std::string_view name = std::string_view(e.key).substr(from);
                     if (name.empty() || fold(name).find(h->q) == std::string::npos ||
                         !app_allowed(cc, "GET", bucket, e.key, {}, &e.meta))
                         continue;
-                    h->files += h->files.empty() ? "{\"bucket\":" : ",{\"bucket\":";
-                    socketley::json::quote_into(h->files, bucket);
-                    h->files += ",\"key\":";
-                    socketley::json::quote_into(h->files, e.key);
-                    h->files += ",\"size\":" + std::to_string(e.meta.size) + ",\"modified\":" + std::to_string(e.meta.mtime_ms) +
-                                ",\"type\":";
-                    socketley::json::quote_into(h->files, e.meta.content_type.str());
-                    h->files += "}";
-                    ++h->found;
+                    add_file(*h, bucket, e.key, e.meta);
                 }
             }
             h->step();
         });
     };
-    h->step();
+    if (!m_names.enabled() || h->buckets.empty())
+    {
+        h->step();
+        return;
+    }
+    // Every shard's hits first, this one's among them; the step then takes each bucket from them or lists it.
+    const std::string ask = name_index::encode_query(q, limit, h->buckets);
+    h->waiting = 2;
+    const auto one = [h](bool ok, std::string_view reply)
+    {
+        std::vector<name_hits> got;
+        if (ok && name_index::decode_answer(reply, h->buckets.size(), got))
+            h->answers.push_back(std::move(got));
+        else
+            h->unanswered = true;
+    };
+    const auto all_in = [h]()
+    {
+        if (--h->waiting == 0)
+            h->step();
+    };
+    m_names.answer(ask, [one, all_in](std::string a)
+    {
+        one(!a.empty(), a);
+        all_in();
+    });
+    m_node.search_each(ask, [one](uint32_t, bool ok, std::string_view reply) { one(ok, reply); }, all_in);
 }
 
 // GET lists every library the user lists with its owner, its bytes and objects (summed from its listing, which

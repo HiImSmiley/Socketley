@@ -14881,7 +14881,18 @@ It returns folders first, at most 200 results, with
 .B "more"
 set to true when there were more or a library was too large to list whole.
 A file is listed only where the user may read it.
-Each library is listed whole for the search.
+Each library's names are kept in a search index per shard, in
+.IR dir /.search/ bucket / shard /,
+written only by the shard that owns the keys: each key put, replaced, renamed or
+removed, a delete marker among them, is written with the next batch, built on a
+thread of the shard's own.
+A start brings every library's index up to the keys the shard holds, a page of
+keys at a time, which fills in a store made before the indexes.
+A search asks every shard at once; each answers the folder and file names of its
+own keys that hold the text, found by the text's trigrams in the keys, a text of
+two bytes by a look at every name, and the answers are merged in key order.
+A library whose index a shard has not brought up to its keys yet is listed whole
+for the search instead, as before the indexes; the answer is the same either way.
 .IP
 .B GET /~ui/taken?bucket=\fIname\fB&prefix=\fIfolder/\fR
 says when and where the photos directly in a folder were taken, from their EXIF data.
@@ -15748,6 +15759,13 @@ from them),
 (ffmpeg jobs that read the object's file rather than through the listener),
 .B media_hw
 (rendition jobs encoded on the GPU).
+For the name indexes:
+.B search_indexed
+(names the shard's indexes hold),
+.B search_unready
+(libraries whose index on the shard does not answer yet) and
+.B search_answered
+(libraries a search the shard took was answered for from the indexes).
 There is also one line
 .BI error_ Code
 for every S3 error code the runtime has answered, such as
@@ -28660,6 +28678,13 @@ Default:
 .BR 4096 ,
 which takes some five hundred parts of unequal sizes to exceed. A small value
 lets a test reach a list stored after the body with only a few parts.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
+.B SOCKETLEY_STORAGE_SEARCH_INDEX
+A test aid: 0 keeps a storage runtime from making and reading its name indexes,
+so the web interface's search lists every library whole, as it did before them.
+Default: 1, the indexes on.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP

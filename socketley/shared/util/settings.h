@@ -192,6 +192,8 @@ inline constexpr setting table[] = {
      "every second answer to a produce to a topic with this prefix is not sent and the connection closed"},
     {"SOCKETLEY_STORAGE_DOC_FAULT", kind::text, audience::test, 0, 0, "none",
      "a directory of files that stop a shard at a phase of a document change"},
+    {"SOCKETLEY_STORAGE_SEARCH_INDEX", kind::number, audience::test, 0, 1, "1",
+     "0 keeps a storage runtime from making and reading its name indexes, so the web interface's search lists buckets"},
     {"SOCKETLEY_STORAGE_PART_LIST_MAX", kind::number, audience::test, 0, no_max, "4096",
      "bytes a multipart object's part list takes in its header"},
     {"SOCKETLEY_STORAGE_COMPACT_FLOOR", kind::number, audience::test, 0, no_max, "4096",

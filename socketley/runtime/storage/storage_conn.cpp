@@ -121,6 +121,7 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
               [this](scrubber::finding f) { scrub_found(std::move(f)); }),
       m_compact(loop, m_io, m_store, m_hash),
       m_tier(loop, m_io, m_store, m_hash),
+      m_names(m_store, m_io),
       m_transport(owner.get_runtime_manager() ? &owner.get_runtime_manager()->requests() : nullptr,
                   std::string(owner.get_name())),
       m_node(m_store, m_transport), m_auth(auth)
@@ -151,7 +152,20 @@ storage_run::storage_run(storage_instance& owner, event_loop& loop, store_option
     // --fsync interval and never answer a write without the syncs only a crash of the machine needs.
     m_io.set_relaxed(m_store.options().sync != sync_mode::always);
     m_store.set_drop_guard([this](std::string_view bucket) { return m_mpu.bucket_uploads_busy(bucket); });
-    m_store.set_forget_listener([this](const std::string& bucket) { m_mpu.drop_bucket(bucket); });
+    m_store.set_forget_listener([this](const std::string& bucket)
+    {
+        m_mpu.drop_bucket(bucket);
+        m_names.forget(bucket);
+    });
+    m_store.set_key_listener([this](const std::string& bucket, const std::string& key) { m_names.changed(bucket, key); });
+    m_node.set_search_handler([this](std::string_view body, shard_node::fs_reply reply)
+    {
+        m_names.answer(body, [reply = std::move(reply)](std::string a)
+        {
+            const bool ok = !a.empty();
+            reply(ok, std::move(a));
+        });
+    });
     m_store.set_lifecycle_listener([this]() { lifecycle_changed(); });
     m_store.set_change_sink(this);
     // Asked fresh, since the write may be this shard's while another took the request and the tag that set the quota.
@@ -261,6 +275,7 @@ bool storage_run::open(std::string& err)
         };
     }
     reap_uploads();
+    m_names.start();
     LOG_INFO(("storage: " + std::to_string(rep.buckets) + " bucket(s), " +
               std::to_string(rep.objects) + " object(s) in " + m_store.options().dir +
               (rep.clean_start ? " (clean stop)" : " (recovered: " +
@@ -772,6 +787,8 @@ void storage_run::stop()
     m_hash.retire(m_loop);
     // A bind in progress is waited out here, which its own deadline bounds.
     m_ldap_pool.retire(m_loop);
+    // A name index's batch being written is waited out; one not begun is written again from the keys at the next start.
+    m_names.stop(m_loop);
 
     // Marked clean only when nothing is half done, which is decided inside.
     m_store.close(true);

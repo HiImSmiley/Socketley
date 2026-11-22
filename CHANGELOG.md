@@ -210,6 +210,13 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   clone that shares the source's blocks, and a part copied whole keeps the source's
   digests, so the copy reads no byte back.
 
+- **A name index per storage library and shard** (`<dir>/.search/<bucket>/<shard>/`): the web
+  interface's search asks every shard at once and each answers from its own keys' names, by
+  trigrams, where it listed every library whole. The shard that owns a key writes it as it
+  changes, on a thread of its own, and a start fills in a store made before the indexes; a
+  library not yet filled in is listed as before. The answers are the same. `stats` gives
+  `search_indexed`, `search_unready` and `search_answered`.
+
 - **SMB over QUIC** (`--smb 445,quic`, or `--smb quic` with no TCP port): the
   network drives on the storage runtime's own QUIC endpoint, its `-p` over UDP with
   the certificate of `--tls`, beside HTTP/3 under the ALPN `smb` (MS-SMB2 2.1).

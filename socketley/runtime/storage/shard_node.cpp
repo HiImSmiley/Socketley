@@ -176,6 +176,18 @@ void shard_node::fs_each(std::string body, std::function<void(uint32_t, bool, st
     each_peer([payload](uint32_t) { return payload; }, std::move(one), std::move(done));
 }
 
+void shard_node::search_each(std::string body, std::function<void(uint32_t, bool, std::string_view)> one,
+                             std::function<void()> done)
+{
+    if (m_store.shards() <= 1)
+    {
+        done();
+        return;
+    }
+    const std::string payload = wire::encode_search(body);
+    each_peer([payload](uint32_t) { return payload; }, std::move(one), std::move(done));
+}
+
 void shard_node::invalidate(std::string bucket, std::string key, std::function<void()> done)
 {
     if (m_store.shards() <= 1)
@@ -1247,6 +1259,17 @@ void shard_node::serve(std::string_view payload, std::function<void(bool, std::s
                 return;
             }
             m_fs_handler(body, std::move(reply));
+            return;
+        }
+        case wire::op::search:
+        {
+            std::string_view body;
+            if (!m_search_handler || !wire::decode_search(payload, body))
+            {
+                reply(false, {});
+                return;
+            }
+            m_search_handler(body, std::move(reply));
             return;
         }
         case wire::op::move:

@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../shared/ipc/call_markers.h"
 #include "../../shared/util/byte_codec.h"
 #include "multipart.h"
 #include "object_store.h"
@@ -20,6 +21,10 @@ namespace socketley::storage::wire
 // Tells a request of this protocol from any other payload a runtime's name is
 // sent, since a request channel carries whatever it is given.
 inline constexpr uint32_t magic = 0x31475453u;   // "STG1"
+static_assert(shard_marker.size() == 4 &&
+                  (uint32_t(uint8_t(shard_marker[0])) | uint32_t(uint8_t(shard_marker[1])) << 8 |
+                   uint32_t(uint8_t(shard_marker[2])) << 16 | uint32_t(uint8_t(shard_marker[3])) << 24) == magic,
+              "the magic is the marker call_markers.h lists, as the writer's little-endian bytes send it");
 
 enum class op : uint8_t
 {
@@ -63,6 +68,8 @@ enum class op : uint8_t
     move          = 27,
     // The file layer's own message, which the store carries and does not read.
     fs            = 28,
+    // A search of the names the shard indexes (name_index.h), its own message carried the same way.
+    search        = 29,
 };
 
 // The op of a request, false when the payload is not one of ours.
@@ -107,6 +114,8 @@ bool        decode_move(std::string_view payload, std::string& bucket, std::stri
 
 std::string encode_fs(std::string_view body);
 bool        decode_fs(std::string_view payload, std::string_view& body);
+std::string encode_search(std::string_view body);
+bool        decode_search(std::string_view payload, std::string_view& body);
 
 std::string encode_hot_drop(std::string_view bucket, std::string_view key);
 bool        decode_hot_drop(std::string_view payload, std::string& bucket, std::string& key);

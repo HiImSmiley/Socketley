@@ -731,7 +731,10 @@ std::string storage_instance::stats_lines() const
         << "tier_read_failures:" << m_run->tiers().counters().read_failures << "\n"
         << "tier_swept:" << m_run->tiers().counters().swept << "\n"
         << "tier_gets:" << c.tier_gets << "\n"
-        << "replication_bytes:" << m_run->replication().counters().bytes << "\n";
+        << "replication_bytes:" << m_run->replication().counters().bytes << "\n"
+        << "search_indexed:" << m_run->names().indexed() << "\n"
+        << "search_unready:" << m_run->names().unready() << "\n"
+        << "search_answered:" << m_run->names().answered() << "\n";
     // One line per code answered, so a client's mistakes and the runtime's own
     // are told apart without reading a log.
     for (const auto& [code, n] : c.errors)

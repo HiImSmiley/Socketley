@@ -94,6 +94,14 @@ inline constexpr std::string_view call_marker = "\x02skl-search\n";
 
 }   // namespace socketley::search
 
+namespace socketley::storage
+{
+
+// What a sibling shard's request opens with: the shard protocol's magic as it is sent (storage/shard_wire.h).
+inline constexpr std::string_view shard_marker = "STG1";
+
+}   // namespace socketley::storage
+
 namespace socketley::call_markers
 {
 
@@ -112,6 +120,7 @@ inline constexpr std::string_view all[] = {
     socketley::mesh::call_marker,
     socketley::metrics::call_marker,
     socketley::search::call_marker,
+    socketley::storage::shard_marker,
 };
 
 constexpr bool apart()

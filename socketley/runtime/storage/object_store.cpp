@@ -1247,6 +1247,8 @@ void object_store::apply_put(bucket& b, const std::string& key, const object_met
     b.bytes += meta.size;
     m_totals.bytes += meta.size;
     ++m_totals.puts;
+    if (m_key_listener)
+        m_key_listener(b.name, key);
 }
 
 void object_store::invalidate_siblings(const std::string& bucket_name, const std::string& key,
@@ -1271,6 +1273,29 @@ void object_store::apply_delete(bucket& b, const std::string& key)
     --m_totals.objects;
     b.objects.erase(it);
     ++m_totals.deletes;
+    if (m_key_listener)
+        m_key_listener(b.name, key);
+}
+
+const object_meta* object_store::latest_here(std::string_view name, std::string_view key) const
+{
+    const bucket* b = find_bucket(name);
+    if (!b || b->closing)
+        return nullptr;
+    const auto it = b->objects.find(key);
+    return it == b->objects.end() ? nullptr : &it->second;
+}
+
+bool object_store::walk_here(std::string_view name, const std::string& after, bool from_start, size_t n,
+                             const std::function<void(const std::string&, const object_meta&)>& fn) const
+{
+    const bucket* b = find_bucket(name);
+    if (!b || b->closing)
+        return false;
+    auto it = from_start ? b->objects.begin() : b->objects.upper_bound(after);
+    for (; it != b->objects.end() && n > 0; ++it, --n)
+        fn(it->first, it->second);
+    return it != b->objects.end();
 }
 
 // ─── The directory an object goes into ──────────────────────────────────────
