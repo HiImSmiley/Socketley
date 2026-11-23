@@ -22,6 +22,11 @@
 
 #include "../../shared/util/path_filter.h"
 
+namespace socketley::s3::delta
+{
+struct signature;
+}
+
 #include "../../shared/storage/s3_client.h"
 #include <sys/stat.h>
 
@@ -279,6 +284,9 @@ private:
     sync_index     m_index;
     std::vector<target> m_targets;
     path_filter::exclude_list m_exclude;
+    // By target and path, the copy's signature a delta's try fetched and its ETag, kept while the file is written to
+    // so the try after does not fetch it again.
+    std::unordered_map<std::string, std::pair<std::string, std::shared_ptr<socketley::s3::delta::signature>>> m_delta_sigs;
 
     // The walk in progress, and what it has seen, so what it has not seen is what is gone.
     bool m_walking{false};
