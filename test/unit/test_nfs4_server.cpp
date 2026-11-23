@@ -419,3 +419,40 @@ TEST_CASE("nothing is written or sized past the largest object the store keeps (
     CHECK(size_to((1u << 20) + 1) == fbig);
     CHECK(size_to(~uint64_t{0}) == fbig);
 }
+
+TEST_CASE("ACCESS: 4.2 gives the xattr bits (RFC 8276), which a Linux client asks before setfattr; 4.1 knows none")
+{
+    client c;
+    c.open_session();
+    const auto access = [&c](uint32_t minor, std::pair<uint32_t, uint32_t>& got)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(c.in_share(n));
+        c.op(w, op_access);
+        w.u32(0x1ff);
+        result r = c.run(w.out(), n + 1, minor);
+        REQUIRE(r.next(op_sequence, ok));
+        r.r->fixed(16);
+        for (int i = 0; i < 5; ++i)
+            r.r->u32();
+        REQUIRE(r.next(op_putrootfh, ok));
+        REQUIRE(r.next(op_lookup, ok));
+        REQUIRE(r.next(op_access, ok));
+        got.first = r.r->u32();
+        got.second = r.r->u32();
+    };
+    std::pair<uint32_t, uint32_t> v42, v41;
+    access(2, v42);
+    CHECK(v42.first == 0x1ff);
+    CHECK(v42.second == 0x1ff);
+    access(1, v41);
+    CHECK(v41.first == 0x3f);
+    CHECK(v41.second == 0x3f);
+    c.store.share_list.front().read_only = true;
+    std::pair<uint32_t, uint32_t> ro;
+    // The share list is asked again at most once a second.
+    c.c = std::make_unique<connection>(c.cfg, c.st, c.store, "127.0.0.1", [&c](std::string r) { c.sent.push_back(std::move(r)); });
+    access(2, ro);
+    CHECK(ro.second == (access_read | access_lookup | access_execute | access_xaread | access_xalist));
+}

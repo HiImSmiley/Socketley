@@ -1156,11 +1156,18 @@ void connection::do_access(const std::shared_ptr<compound>& c)
         return;
     }
     const bool ro = c->cur.pseudo_root || c->cur.share.read_only;
+    uint32_t known = access_read | access_lookup | access_modify | access_extend | access_delete | access_execute;
     uint32_t allowed = access_read | access_lookup | access_execute;
     if (!ro)
         allowed |= access_modify | access_extend | access_delete;
+    // In 4.2 a client asks for the xattr bits before it reads or sets one, and refuses where they are not given.
+    if (c->minor >= 2)
+    {
+        known |= access_xaread | access_xawrite | access_xalist;
+        allowed |= access_xaread | access_xalist | (ro ? 0 : access_xawrite);
+    }
     xdr::writer w;
-    w.u32(asked & (access_read | access_lookup | access_modify | access_extend | access_delete | access_execute));
+    w.u32(asked & known);
     w.u32(asked & allowed);
     done(c, op_access, ok, w.out());
 }

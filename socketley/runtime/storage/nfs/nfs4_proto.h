@@ -74,6 +74,8 @@ enum attr : uint32_t
 // ACCESS bits.
 inline constexpr uint32_t access_read = 1, access_lookup = 2, access_modify = 4, access_extend = 8,
                           access_delete = 0x10, access_execute = 0x20;
+// NFSv4.2's extended attributes (RFC 8276 8.4.3): read, write and list them.
+inline constexpr uint32_t access_xaread = 0x40, access_xawrite = 0x80, access_xalist = 0x100;
 
 // OPEN share access and deny bits, create modes and claims.
 inline constexpr uint32_t share_access_read = 1, share_access_write = 2, share_access_both = 3;
