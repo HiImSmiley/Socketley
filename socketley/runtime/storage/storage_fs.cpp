@@ -1654,18 +1654,18 @@ private:
         });
     }
 
-    // Whether the key, as `sr`/`now` say it is, is no longer what this staging began from: another version than its
+    // Whether the key, as `sr`/`now` say it is, is no longer what this staging left it or began from: another version
+    // than its own last commit (an empty one too: a file emptied at its CREATE is committed so at once), else than its
     // base, or for a file begun without one (new, or opened to be overwritten), one made after it began.
     bool conflicted(st sr, const object_meta& now) const
     {
         if (sr != st::ok || is_delete_marker(now))
             return false;
-        // A base is a version the store had, which has a time: a staging begun empty has none, whose etag() is still
-        // the hex of a zero MD5 and not empty.
-        const bool based = m_under_meta.mtime_ms != 0;
-        if (m_under >= 0 || m_decoded || m_committed_meta.size || based)
-            return based && !same_version(now, m_under_meta) &&
-                   !(m_committed_meta.mtime_ms && same_version(now, m_committed_meta));
+        if (m_committed_meta.mtime_ms)
+            return !same_version(now, m_committed_meta);
+        // A base is a version that was read (its time set): an unset one's ETag is the zero MD5's, not empty.
+        if (m_under_meta.mtime_ms)
+            return !same_version(now, m_under_meta);
         return now.mtime_ms > m_started_ms;
     }
 
@@ -1752,7 +1752,8 @@ private:
                                 if (pr.status == st::ok)
                                 {
                                     committed(target, pr.meta);
-                                    m_committed_meta = meta;
+                                    // As the store keeps it, which a stat of the key gives back to compare.
+                                    m_committed_meta = pr.meta.mtime_ms ? pr.meta : meta;
                                     m_committed_parts = parts;
                                     m_committed_part = part;
                                     if (target == m_key)
