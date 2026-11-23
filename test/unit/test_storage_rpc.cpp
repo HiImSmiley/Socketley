@@ -28,6 +28,10 @@ request full_request(op kind)
     r.length       = 4096;
     r.if_match     = "\"etag\"";
     r.if_none_match = "*";
+    r.principal    = "tok";
+    r.to           = "new";
+    r.version_id   = "v1";
+    r.since        = 7;
     return r;
 }
 
@@ -37,7 +41,8 @@ bool same(const request& a, const request& b)
            a.content_type == b.content_type && a.metadata == b.metadata && a.prefix == b.prefix &&
            a.delimiter == b.delimiter && a.start_after == b.start_after && a.max_keys == b.max_keys &&
            a.size == b.size && a.stream == b.stream && a.last == b.last && a.length == b.length &&
-           a.if_match == b.if_match && a.if_none_match == b.if_none_match;
+           a.if_match == b.if_match && a.if_none_match == b.if_none_match && a.principal == b.principal &&
+           a.to == b.to && a.version_id == b.version_id && a.since == b.since;
 }
 
 object_info info(std::string key)
@@ -62,7 +67,7 @@ bool same(const object_info& a, const object_info& b)
 
 TEST_CASE("every request decodes to what was encoded")
 {
-    for (uint8_t k = 1; k <= 11; ++k)
+    for (uint8_t k = 1; k <= op_last; ++k)
     {
         const request r = full_request(static_cast<op>(k));
         request back;
@@ -85,7 +90,7 @@ TEST_CASE("a request of another version, of no op, cut short or over a bound is 
     std::string bad = good;
     bad[0] = static_cast<char>(version + 1);
     CHECK_FALSE(decode(bad, back));
-    for (const uint8_t k : {uint8_t{0}, uint8_t{12}, uint8_t{255}})
+    for (const uint8_t k : {uint8_t{0}, static_cast<uint8_t>(op_last + 1), uint8_t{255}})
     {
         bad = good;
         bad[1] = static_cast<char>(k);
@@ -109,8 +114,9 @@ TEST_CASE("a request of another version, of no op, cut short or over a bound is 
     CHECK(decode(encode(big), back));
     // A flag that is neither 0 nor 1.
     bad = good;
-    // The flag `last`, behind which come length (4), if_match (4 + 6) and if_none_match (4 + 1).
-    const size_t last_at = good.size() - 5 - 10 - 4 - 1;
+    // The flag `last`, behind which come length (4), if_match (4 + 6), if_none_match (4 + 1), principal (4 + 3),
+    // to (4 + 3), version_id (4 + 2) and since (8).
+    const size_t last_at = good.size() - 8 - 6 - 7 - 7 - 5 - 10 - 4 - 1;
     REQUIRE((bad[last_at] == 0 || bad[last_at] == 1));
     bad[last_at] = 2;
     CHECK_FALSE(decode(bad, back));
@@ -125,7 +131,7 @@ TEST_CASE("every reply decodes to what was encoded for its op, and a refusal to 
     r.prefixes  = {"p/", "q/"};
     r.truncated = true;
     r.next      = "b";
-    for (uint8_t k = 1; k <= 11; ++k)
+    for (uint8_t k = 1; k <= op_last; ++k)
     {
         const op kind = static_cast<op>(k);
         reply back;
@@ -150,7 +156,19 @@ TEST_CASE("every reply decodes to what was encoded for its op, and a refusal to 
                 CHECK(same(back.objects[1], r.objects[1]));
                 CHECK(back.truncated);
                 break;
+            case op::versions:
+            case op::sessions:
+                REQUIRE(back.objects.size() == 2);
+                CHECK(same(back.objects[1], r.objects[1]));
+                CHECK(back.truncated);
+                CHECK(back.next == "b");
+                break;
+            case op::move_prefix:
+            case op::disconnect:
+                CHECK(back.info.size == r.info.size);
+                break;
             case op::list:
+            case op::changes_since:
             {
                 REQUIRE(back.objects.size() == 2);
                 // A listing carries no user metadata.
@@ -183,7 +201,7 @@ TEST_CASE("a reply cut short, of another version or listing past the bound is re
     r.info    = info("k");
     r.data    = "bytes";
     r.objects = {info("a")};
-    for (const op kind : {op::get, op::list, op::users, op::head})
+    for (const op kind : {op::get, op::list, op::users, op::head, op::versions, op::sessions, op::changes_since})
     {
         const std::string good = encode(r, kind);
         reply back;
