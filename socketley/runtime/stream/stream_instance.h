@@ -105,6 +105,11 @@ public:
     void set_tier_credentials(std::string_view s) { m_tier_credentials = std::string(s); }
     std::string_view get_tier_credentials() const { return m_tier_credentials; }
     void set_tier_cache(uint64_t n) { m_tier_cache = n; }
+    // Mirrors (P3): the sources topics configured mirror=<source>:<topic> copy from, and their credentials.
+    void set_replicate(std::string_view s) { m_replicate = std::string(s); }
+    std::string_view get_replicate() const { return m_replicate; }
+    void set_replicate_key(std::string_view s) { m_replicate_key = std::string(s); }
+    std::string_view get_replicate_key() const { return m_replicate_key; }
     uint64_t get_tier_cache() const { return m_tier_cache; }
     // Every shard answers as one broker on -p, passing on what another shard leads, for a network with one port open.
     void set_no_cluster(bool on) { m_no_cluster = on; }
@@ -157,6 +162,7 @@ private:
     uint32_t m_max_packet{100u << 20};
     uint64_t m_max_bytes{0};
     std::string m_tier_storage, m_tier_credentials;
+    std::string m_replicate, m_replicate_key;
     uint64_t m_tier_cache{1ull << 30};
     bool m_no_cluster{false};
     bool m_no_ports{false};

@@ -473,6 +473,10 @@ void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by
         sm.set_tier_credentials(cfg.stream_tier_credentials);
     if (asked("tier_cache", cfg.stream_tier_cache != (1ull << 30)))
         sm.set_tier_cache(cfg.stream_tier_cache);
+    if (asked("replicate", !cfg.stream_replicate.empty()))
+        sm.set_replicate(cfg.stream_replicate);
+    if (asked("replicate_key", !cfg.stream_replicate_key.empty()))
+        sm.set_replicate_key(cfg.stream_replicate_key);
     if (asked("no_cluster", cfg.no_cluster))
         sm.set_no_cluster(cfg.no_cluster);
 }

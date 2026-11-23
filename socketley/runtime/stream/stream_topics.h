@@ -37,7 +37,8 @@ inline bool topic_is_daemons(std::string_view name) { return name.starts_with("_
 // CreateTopics or AlterConfigs.
 inline bool config_is_operators(std::string_view name)
 {
-    return name == "source" || name.starts_with("source.") || name == "inbox" || name.starts_with("inbox.");
+    return name == "source" || name.starts_with("source.") || name == "inbox" || name.starts_with("inbox.") ||
+           name == "mirror";
 }
 // Why `value` is no value for the setting, empty when it is.
 std::string config_value_refusal(const config_key& k, std::string_view value);

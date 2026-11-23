@@ -262,6 +262,8 @@ constexpr row rows[] = {
     {"--max-bytes", "L", "size", "Quota", "The most bytes the logs hold before a produce is refused.", "Stream", {}, "500G"},
     {"--storage", "L", "text", "Tier bucket", "Where sealed segments of topics with remote.storage.enable=true go: a storage runtime and a bucket, or a URL and one.", "Stream", {}, "files/stream"},
     {"--credentials", "L", "path", "Tier credentials", "The file the tier bucket's requests are signed with: access_key and secret_key, or a storage's ACCESS:SECRET line.", "Stream", {}, "/etc/socketley/stream.creds"},
+    {"--replicate", "L", "text", "Mirror sources", "Kafka-compatible clusters topics with mirror=<source>:<topic> copy from, with the same offsets: name=host:port, comma-separated.", "Stream", {}, "branch=branch.example.com:9092"},
+    {"--replicate-key", "L", "path", "Mirror credentials", "A line a source: <name> mechanism=PLAIN|SCRAM-SHA-256|SCRAM-SHA-512 user= password= [tls=true] [ca=].", "Stream", {}, "/etc/socketley/stream.mirrors"},
     {"--cache", "L", "size", "Tier cache", "Disk for pieces read back from the tier bucket; the least recently read go first.", "Stream", {}, "1G"},
     {"--max-packet", "L", "size", "Max request", "The largest request a client may send; 100M unless given.", "Stream", {}, "100M"},
     {"--fsync", "L", "choice", "Sync to disk", "When an answered produce is on the disk: always before the answer, every --fsync-interval, or never.", "Durability", "always,interval,never"},
@@ -613,6 +615,8 @@ std::string_view state_key(const row& r)
         return r.flag.substr(2);
     if (r.types == "L" && r.flag == "--cache")
         return "tier_cache";
+    if (r.types == "L" && (r.flag == "--replicate" || r.flag == "--replicate-key"))
+        return r.flag == "--replicate" ? "replicate" : "replicate_key";
     if (r.flag == "--mode")
         return "mode";
     for (const state_key_row& k : state_keys)

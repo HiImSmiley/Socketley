@@ -44,6 +44,8 @@ const std::vector<config_key>& topic_config_keys()
         {"lag.alert.ms", "0", config_key::number},
         // lua: each produced batch's records are given to the stream script's on_produce(topic, records) first.
         {"validate", "", config_key::text},
+        // A mirror (P3, 6.10): <source>:<topic> of --replicate, copied with its offsets; read-only until promoted.
+        {"mirror", "", config_key::text},
     };
     return keys;
 }
@@ -265,6 +267,12 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
                 return "compression.type is producer, uncompressed, gzip, snappy, lz4 or zstd";
             if (std::string_view(k.name) == "validate" && !value.empty() && value != "lua")
                 return "validate is lua, or empty";
+            if (std::string_view(k.name) == "mirror" && !value.empty())
+            {
+                const size_t colon = value.find(':');
+                if (colon == std::string_view::npos || colon == 0 || colon + 1 == value.size())
+                    return "mirror is <source>:<topic>, a source of --replicate and its topic";
+            }
             if (std::string_view(k.name) == "inbox" && !value.empty() && value != "standard" && value != "hmac")
                 return "inbox is standard (Standard Webhooks) or hmac";
             if (std::string_view(k.name) == "source" && !value.empty() && !value.starts_with("http://") &&

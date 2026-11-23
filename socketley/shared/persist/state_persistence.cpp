@@ -1092,6 +1092,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.stream_tier_storage = std::string(sm->get_tier_storage());
             cfg.stream_tier_credentials = std::string(sm->get_tier_credentials());
             cfg.stream_tier_cache = sm->get_tier_cache();
+            cfg.stream_replicate = std::string(sm->get_replicate());
+            cfg.stream_replicate_key = std::string(sm->get_replicate_key());
             cfg.no_cluster = sm->get_no_cluster();
             break;
         }
@@ -1832,6 +1834,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("credentials", cfg.stream_tier_credentials);
             if (cfg.stream_tier_cache != (1ull << 30))
                 append_int_field("tier_cache", cfg.stream_tier_cache);
+            if (!cfg.stream_replicate.empty())
+                append_str_field("replicate", cfg.stream_replicate);
+            if (!cfg.stream_replicate_key.empty())
+                append_str_field("replicate_key", cfg.stream_replicate_key);
             if (cfg.no_cluster)
                 append_bool_field("no_cluster", true);
             break;
@@ -2378,6 +2384,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.stream_tier_credentials = json_get_string(d, "credentials");
             if (const uint64_t tc = json_get_size(d, "tier_cache"); tc)
                 cfg.stream_tier_cache = tc;
+            cfg.stream_replicate = json_get_string(d, "replicate");
+            cfg.stream_replicate_key = json_get_string(d, "replicate_key");
             cfg.no_cluster = json_get_bool(d, "no_cluster");
             break;
         case runtime_web:

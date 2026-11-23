@@ -984,6 +984,13 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 e = err::unknown_topic_or_partition;
             else if (tm->internal || topic_is_daemons(tm->name) || !may(*c, acl_op::write, acl_resource::topic, tm->name))
                 e = err::topic_authorization_failed;
+            // A mirror takes only its source's records until `mirror promote`.
+            else if (tm->configs.contains("mirror"))
+            {
+                e = err::policy_violation;
+                pr.error_message = "the topic is a mirror, read-only until socketley <stream> mirror promote";
+                pr.error_message_null = false;
+            }
             else if (!(part = local(tm->name, pq.index)) && m_one_broker)
             {
                 relay[owner_shard(tm->name, pq.index)].emplace_back(ti, pi);

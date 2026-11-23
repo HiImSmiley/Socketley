@@ -48,6 +48,7 @@
 #include "../shared/util/number_parse.h"
 #include "../shared/util/text_list.h"
 #include "../shared/storage/storage_target.h"
+#include "../runtime/stream/stream_mirror.h"
 
 // Five flags that describe inbound traffic are refused on a client, which
 // accepts none, because they were stored and reported by `show` while no code
@@ -2928,6 +2929,27 @@ int parse_stream_flags(stream_instance* sm, const parsed_args& pa, size_t& i, st
                 return 1;
             }
             sm->set_nodes(pa.args[++i]);
+            return 0;
+        // Mirrors: the sources (<name>=<host:port>, comma-separated) and the file of their credentials.
+        case fnv1a("--replicate"):
+        {
+            std::vector<socketley::stream::mirror_source> sources;
+            if (std::string why; next.empty() || !socketley::stream::parse_mirror_sources(next, {}, sources, why))
+            {
+                flag_out() << "--replicate requires sources such as branch=branch.example.com:9092[,other=…]\n";
+                return 1;
+            }
+            sm->set_replicate(pa.args[++i]);
+            return 0;
+        }
+        case fnv1a("--replicate-key"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--replicate-key requires the absolute path of a file of `<source> mechanism= user= "
+                             "password= [tls=true] [ca=]` lines\n";
+                return 1;
+            }
+            sm->set_replicate_key(pa.args[++i]);
             return 0;
         // Tiered storage: the bucket (the one --storage grammar), its credentials, the disk for pieces read back.
         case fnv1a("--storage"):

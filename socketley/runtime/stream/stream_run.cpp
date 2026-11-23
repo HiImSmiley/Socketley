@@ -217,6 +217,13 @@ bool stream_run::start(std::string& why)
                                         m_owner.get_tier_cache() / std::max<uint32_t>(1, m_shards), m_cluster_id,
                                         std::string(m_owner.get_name()));
     }
+    if (const std::string_view sources = m_owner.get_replicate(); !sources.empty())
+    {
+        std::vector<mirror_source> list;
+        if (!parse_mirror_sources(sources, m_owner.get_replicate_key(), list, why))
+            return false;
+        m_mirror = std::make_unique<mirror>(*this, m_loop, std::move(list));
+    }
     if (!open_partitions(why) || !open_offsets(why))
         return false;
     if (const std::string path(m_owner.get_notify_targets()); !path.empty())
@@ -503,6 +510,8 @@ void stream_run::stop()
         m_cluster->stop();
     if (m_tier)
         m_tier->stop();
+    if (m_mirror)
+        m_mirror->stop();
     for (auto& [b, f] : m_fetchers)
         f->stop();
     for (auto& [name, parts] : m_parts)
@@ -521,7 +530,8 @@ bool stream_run::drained()
         if (m_cluster)
             m_cluster->stop();
     }
-    return m_loop.owner_drained(this) && m_ring.drained() && (!m_cluster || m_cluster->drained());
+    return m_loop.owner_drained(this) && m_ring.drained() && (!m_cluster || m_cluster->drained()) &&
+           (!m_mirror || m_mirror->drained());
 }
 
 size_t stream_run::conn_count() const
@@ -635,6 +645,8 @@ void stream_run::tick()
     txn_tick(now);
     share_tick(now);
     watch_tier(now);
+    if (m_mirror)
+        m_mirror->tick(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -3559,6 +3571,10 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
         case verb::tier_status:
         case verb::tier_restore:
             return tier_verb(ticket, payload);
+        case verb::mirror_list:
+        case verb::mirror_add:
+        case verb::mirror_promote:
+            return mirror_verb(ticket, payload);
         case verb::internal_topic:
         case verb::share_state_read:
         case verb::share_state_write:
@@ -4778,6 +4794,13 @@ std::string stream_run::stats() const
             static_cast<uint64_t>(std::count_if(m_txns.begin(), m_txns.end(),
                                                 [](const auto& kv) { return kv.second.state == txn::status::ongoing; })));
     st::put(out, "transactions_committed", m_txn_committed);
+    if (m_mirror)
+    {
+        st::put(out, "mirror_lag_records", m_mirror->lag());
+        st::put(out, "mirror_bytes", m_mirror->bytes);
+        st::put(out, "mirror_failures", m_mirror->failures);
+        st::put(out, "mirror_offsets_carried", m_mirror->offsets_carried);
+    }
     if (m_tier)
     {
         st::put(out, "tier_uploaded_bytes", m_tier->uploaded_bytes);

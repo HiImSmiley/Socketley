@@ -23080,6 +23080,58 @@ POLICY_VIOLATION. A produce is refused the same way while the filesystem under
 .B \-\-dir
 has less than 256 MiB free, consumers still served.
 .TP
+.BI "\-\-storage " target
+The bucket sealed segments of topics with
+.B remote.storage.enable=true
+go to (Kafka's KIP-405 tiered storage), in the form of a sync's
+.BR \-\-storage :
+a storage runtime and a bucket
+.RB ( files/stream ,
+reached over loopback), or a host and one
+.RB ( https://s3.example/stream ).
+Each segment goes with its indexes, its producer snapshot, the leader epochs and
+the aborted transactions, as objects under
+.IB cluster-id / topic - id / partition /\fR,
+with a
+.B manifest.json
+a partition naming them; past 64 MiB it goes by multipart upload. The disk keeps
+what
+.B local.retention.ms
+and
+.B local.retention.bytes
+say (\-2, the default: the whole retention) and lets a segment go only once it
+is in the bucket; the topic's
+.B retention.ms
+and
+.B retention.bytes
+apply to the bucket and the disk together. A fetch below the disk's start is
+read back from the bucket in pieces of 4 MiB, kept on the disk under
+.B tier\-cache
+and sent from there; ListOffsets answers earliest from the bucket, and v8's
+earliest-local and v9's latest-tiered. Compacted topics stay on the disk. The
+audit topic goes to the bucket under Object Lock (COMPLIANCE, for its retention).
+.B socketley
+.I name
+.B tier status
+says what each partition has in the bucket and how many segments wait;
+.B tier restore
+.RI [ topic ]
+makes the topics the bucket's manifests name and the stream does not have, their
+partitions beginning where the bucket ends.
+.TP
+.BI "\-\-credentials " file
+What signs the bucket's requests, the file a sync reads: access_key and
+secret_key, or a storage runtime's
+.IB ACCESS_KEY : SECRET
+line. Required with
+.BR \-\-storage .
+.TP
+.BI "\-\-cache " size
+Disk for the pieces read back from the bucket, the least recently read going
+first;
+.B 1G
+unless given, shared out over the shards.
+.TP
 .BI "\-\-replicas " n
 Copies of a topic made without saying how many; 1, and a stream of one node
 refuses more.

@@ -4879,6 +4879,44 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         conn->write_buf = out;
         return 0;
     }
+    // Mirrors: each mirrored partition's place against its source; a mirror made; one made a topic of its own.
+    if (verb == "mirror" && pa.count >= 4)
+    {
+        if (pa.args[3] == "list" && pa.count == 4)
+        {
+            std::string out = "TOPIC\tPARTITION\tSOURCE\tEND\tSOURCE_END\tLAG\tLINK\n";
+            for (size_t s = 0; s < shards; ++s)
+            {
+                if (!ask(s, start(sm::verb::mirror_list).take(), reply))
+                    return 2;
+                out += reply;
+            }
+            conn->write_buf = out;
+            return 0;
+        }
+        if (pa.args[3] == "promote" && pa.count == 5)
+        {
+            auto w = start(sm::verb::mirror_promote);
+            w.bytes(pa.args[4]);
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return told(reply == "ok" ? std::string("the mirror is a topic of its own now\n") : reply);
+        }
+        if (pa.args[3] == "add" && pa.count == 7 && pa.args[5] == "--from")
+        {
+            const std::string from(pa.args[6]);
+            const size_t colon = from.find(':');
+            auto w = start(sm::verb::mirror_add);
+            w.bytes(pa.args[4]);
+            w.bytes(from.substr(0, colon));
+            w.bytes(colon == std::string::npos ? std::string() : from.substr(colon + 1));
+            if (!ask(0, w.take(), reply))
+                return 2;
+            return told(reply == "ok" ? std::string("mirroring\n") : reply);
+        }
+        conn->write_buf = "mirror list | add <topic> --from <source>[:<topic>] | promote <topic>\n";
+        return 1;
+    }
     // Tiered storage: what each partition has in the bucket, and topics made again from the bucket's manifests.
     if (verb == "tier" && (pa.count == 4 || pa.count == 5) && (pa.args[3] == "status" || pa.args[3] == "restore"))
     {

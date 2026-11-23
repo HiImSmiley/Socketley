@@ -68,6 +68,9 @@ enum class verb : uint8_t
     share_reset = 54,         // key -> "ok": a share-partition's leader reads its state again
     tier_status = 55,         // -> a line a tiered partition: topic, partition, role, segments, bytes, range, backlog, state
     tier_restore = 56,        // topic ("" every) -> "<n> topics": topics made from the manifests in the bucket
+    mirror_list = 57,         // -> a line a mirrored partition led here
+    mirror_add = 58,          // topic, source, source topic -> "ok": a mirror made with the source's partitions
+    mirror_promote = 59,      // topic -> "ok": a mirror made a topic of its own, writable
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

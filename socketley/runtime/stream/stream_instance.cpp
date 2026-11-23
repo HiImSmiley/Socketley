@@ -1,6 +1,7 @@
 #include "stream_instance.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
+#include "stream_mirror.h"
 #include "../../shared/storage/storage_target.h"
 #include "../../shared/persist/sync_mode.h"
 
@@ -104,6 +105,14 @@ std::string stream_instance::config_refusal() const
     }
     else if (!m_tier_credentials.empty())
         return "stream: --credentials signs for --storage; give it as well\n";
+    if (!m_replicate.empty())
+    {
+        std::vector<socketley::stream::mirror_source> sources;
+        if (std::string why; !socketley::stream::parse_mirror_sources(m_replicate, m_replicate_key, sources, why))
+            return "stream: " + why + "\n";
+    }
+    else if (!m_replicate_key.empty())
+        return "stream: --replicate-key signs for --replicate; give it as well\n";
     return {};
 }
 

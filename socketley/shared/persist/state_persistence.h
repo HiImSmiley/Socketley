@@ -328,6 +328,8 @@ struct runtime_config
     std::string stream_tier_storage;
     std::string stream_tier_credentials;
     uint64_t stream_tier_cache = 1ull << 30;
+    std::string stream_replicate;
+    std::string stream_replicate_key;
 
     // Search
     std::string search_keys;

@@ -39,6 +39,7 @@
 #include "stream_txn.h"
 #include "stream_share.h"
 #include "stream_tier.h"
+#include "stream_mirror.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
 #include "stream_replica.h"
@@ -371,6 +372,7 @@ class stream_run : public io_handler, public socketley::http::conn_hooks, public
     friend class stream_cluster;
     friend class replica_fetcher;
     friend class tier;
+    friend class mirror;
 
 public:
     stream_run(stream_instance& owner, event_loop& loop);
@@ -918,6 +920,9 @@ private:
                             const socketley::kafka::InitProducerIdRequest& q);
     // relay, txn_allow, txn_marker, txn_group_marker, txn_topic.
     void txn_verb(uint64_t ticket, std::string_view payload);
+    // ─── mirrors (P3) ───
+    std::unique_ptr<mirror> m_mirror;
+    void mirror_verb(uint64_t ticket, std::string_view payload);
     // ─── tiered storage (P3) ───
     std::unique_ptr<tier> m_tier;
     int64_t m_last_tier_watch_ms{0};
