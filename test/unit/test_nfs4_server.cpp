@@ -963,6 +963,37 @@ TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner 
     xdr::writer owner;
     owner.opaque("alice@example.com");
     CHECK(setattr(fa_owner, owner.out()) == badowner);
+
+    // A modify time set (cp -p, rsync -t, touch -d) is shown back to the ns, and one before 1970 as an nfstime4 has it:
+    // the seconds one lower and the nanoseconds counted up from there (-1.5 s is -2 and 500000000).
+    const auto modify_time = [&c]()
+    {
+        uint32_t k = 0;
+        xdr::writer g;
+        g.raw(at_file(c, "m.txt", k));
+        g.u32(op_getattr);
+        g.u32(2);
+        g.u32(0);
+        g.u32(1u << (fa_time_modify - 32));
+        result got = c.run(g.out(), k + 1);
+        skip_to_file(got);
+        REQUIRE(got.next(op_getattr, ok));
+        for (uint32_t m = got.r->u32(); m; --m)
+            got.r->u32();
+        xdr::reader t(got.r->opaque(1024));
+        const auto secs = static_cast<int64_t>(t.u64());
+        const uint32_t ns = t.u32();
+        return std::pair<int64_t, uint32_t>{secs, ns};
+    };
+    for (const auto& [secs, ns] : {std::pair<int64_t, uint32_t>{1614830767, 123456789}, {-2, 500000000}})
+    {
+        xdr::writer when;
+        when.u32(1);   // SET_TO_CLIENT_TIME4
+        when.u64(static_cast<uint64_t>(secs));
+        when.u32(ns);
+        CHECK(setattr(fa_time_modify_set, when.out()) == ok);
+        CHECK(modify_time() == std::pair<int64_t, uint32_t>{secs, ns});
+    }
 }
 
 namespace

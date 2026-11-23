@@ -1,6 +1,8 @@
 #include "scp.h"
 
 #include <charconv>
+#include <cstdio>
+#include <utility>
 
 namespace socketley::storage::sftp
 {
@@ -297,14 +299,29 @@ void scp::sink_run()
         {
             if (!*alive)
                 return;
-            m_busy = false;
-            m_state = sink_state::line;
-            if (e != fs::fs_err::ok)
-                sink_fail("the file could not be written");
-            else
-                ok_byte();
-            sink_run();
-            kick();
+            const auto answered = [this](fs::fs_err e2)
+            {
+                m_busy = false;
+                m_state = sink_state::line;
+                if (e2 != fs::fs_err::ok)
+                    sink_fail("the file could not be written");
+                else
+                    ok_byte();
+                sink_run();
+                kick();
+            };
+            // -p: the file's modify time as the T record before it gave it.
+            if (e == fs::fs_err::ok && m_file_mtime >= 0)
+            {
+                m_store.set_written(m_who, m_file_share, m_file_key, m_file_mtime * 1000000000,
+                                  [this, alive, answered](fs::fs_err e2)
+                {
+                    if (*alive)
+                        answered(e2 == fs::fs_err::not_supported ? fs::fs_err::ok : e2);
+                });
+                return;
+            }
+            answered(e);
         });
         return;
     }
@@ -313,8 +330,11 @@ void scp::sink_run()
 void scp::sink_line(std::string_view line)
 {
     const char kind = line[0];
+    // "T<mtime> 0 <atime> 0" (-p): the times of the C or D record that follows; the modify time is the file's.
     if (kind == 'T')
     {
+        long long mt = -1;
+        m_next_mtime = std::sscanf(std::string(line.substr(1)).c_str(), "%lld", &mt) == 1 && mt >= 0 ? mt : -1;
         ok_byte();
         return;
     }
@@ -354,6 +374,7 @@ void scp::sink_line(std::string_view line)
                              : m_target_is_dir ? m_path + "/" + name
                                                : m_path;
     target t;
+    const int64_t mtime = std::exchange(m_next_mtime, -1);
     if (kind == 'D')
     {
         if (!m_recursive)
@@ -410,6 +431,9 @@ void scp::sink_line(std::string_view line)
     }
     m_busy = true;
     auto alive = m_alive;
+    m_file_mtime = mtime;
+    m_file_share = t.share;
+    m_file_key = t.key;
     m_store.stage(m_who, t.share, t.key, false, [this, alive, size, dest](fs::fs_err e, std::shared_ptr<fs::staging> st)
     {
         if (!*alive)

@@ -117,6 +117,8 @@ private:
         std::string rel, key_rel;
         std::string etag;
         uint64_t size{0}, got{0};
+        // The object's x-amz-meta-mtime, the file's time once in place; -1 none.
+        int64_t mtime_ns{-1};
         std::string temp;
         int fd{-1};
         bool conflict{false};

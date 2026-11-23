@@ -681,6 +681,70 @@ bool recorded_file_id(const object_meta& m, uint64_t& id)
     return true;
 }
 
+std::string mtime_meta_value(int64_t ns)
+{
+    // Before 1970 a minus and the time's distance from it, which rclone reads as the same negative time.
+    const bool before = ns < 0;
+    const uint64_t a = before ? uint64_t{0} - static_cast<uint64_t>(ns) : static_cast<uint64_t>(ns);
+    char out[40];
+    std::snprintf(out, sizeof out, "%s%llu.%09llu", before ? "-" : "", static_cast<unsigned long long>(a / 1000000000),
+                  static_cast<unsigned long long>(a % 1000000000));
+    return out;
+}
+
+bool parse_mtime_meta(std::string_view text, int64_t& ns)
+{
+    if (text.starts_with('-'))
+    {
+        // Only seconds with a fraction or without, never the whole count of ns sync once wrote.
+        int64_t a = 0;
+        if (text.size() < 2 || text[1] == '-' || !parse_mtime_meta(text.substr(1), a) ||
+            (text.find('.') == std::string_view::npos && a > 9223372036ll * 1000000000))
+            return false;
+        ns = -a;
+        return true;
+    }
+    const size_t dot = text.find('.');
+    const std::string_view whole = text.substr(0, dot);
+    uint64_t w = 0;
+    if (whole.empty() || whole.size() > 19)
+        return false;
+    const auto [end, ec] = std::from_chars(whole.data(), whole.data() + whole.size(), w);
+    if (ec != std::errc{} || end != whole.data() + whole.size())
+        return false;
+    constexpr uint64_t max_s = 9223372036ull;
+    if (dot == std::string_view::npos)
+    {
+        // A whole number past any count of seconds this format could hold is ns (sync's form before rclone's).
+        if (w > max_s)
+        {
+            if (w > static_cast<uint64_t>(INT64_MAX))
+                return false;
+            ns = static_cast<int64_t>(w);
+            return true;
+        }
+        ns = static_cast<int64_t>(w) * 1000000000;
+        return true;
+    }
+    std::string_view frac = text.substr(dot + 1);
+    // Past nine digits the fraction is cut to the ns.
+    if (w > max_s || frac.empty() || frac.size() > 30 || frac.find_first_not_of("0123456789") != std::string_view::npos)
+        return false;
+    int64_t f = 0;
+    for (size_t i = 0; i < 9; ++i)
+        f = f * 10 + (i < frac.size() ? frac[i] - '0' : 0);
+    ns = static_cast<int64_t>(w) * 1000000000 + f;
+    return ns >= 0;
+}
+
+int64_t shown_mtime_ns(const object_meta& m)
+{
+    if (const std::string* v = extra_of(m, mtime_extra))
+        if (int64_t ns = 0; parse_mtime_meta(*v, ns))
+            return ns;
+    return m.mtime_ms * 1000000;
+}
+
 uint64_t file_id_of(const object_meta& m, std::string_view bucket, std::string_view key)
 {
     uint64_t id = 0;
@@ -1106,8 +1170,7 @@ void read_fs_field(decoded_header::fs_fields& fs, uint8_t tag, std::string_view 
             }
             break;
         case slot_field::written:
-            if (v.size() == 8)
-                fs.written_ns = static_cast<int64_t>(bytes::load64(v.data()));
+            // A client's write time as it was once kept: it is the object's x-amz-meta-mtime now.
             break;
         case slot_field::posix:
             if (v.size() == 12)
@@ -1408,12 +1471,6 @@ std::string encode_fs_part(const decoded_header::fs_fields& fs)
         bytes::store64(b + 8, static_cast<uint64_t>(fs.accessed_ns));
         bytes::store64(b + 16, static_cast<uint64_t>(fs.changed_ns));
         put_field(fields, static_cast<uint8_t>(slot_field::times), std::string_view(b, 24));
-    }
-    // A field of its own, not a fourth time in `times`: a reader before it keeps it as a field it does not know.
-    if (fs.written_ns)
-    {
-        bytes::store64(b, static_cast<uint64_t>(fs.written_ns));
-        put_field(fields, static_cast<uint8_t>(slot_field::written), std::string_view(b, 8));
     }
     if (fs.has_posix)
     {

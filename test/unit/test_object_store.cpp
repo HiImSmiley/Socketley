@@ -3987,3 +3987,36 @@ TEST_CASE("a pool with no threads runs the work and its completion at submit, an
     none.submit(0, [&] { ran = true; }, [&] { ran = true; });
     CHECK_FALSE(ran);
 }
+
+TEST_CASE("x-amz-meta-mtime: rclone's seconds.nanoseconds both ways, the older forms read")
+{
+    CHECK(mtime_meta_value(1614830767123456700) == "1614830767.123456700");
+    CHECK(mtime_meta_value(5) == "0.000000005");
+    // Before 1970: a minus and the distance, both ways.
+    CHECK(mtime_meta_value(-1) == "-0.000000001");
+    CHECK(mtime_meta_value(-1500000000) == "-1.500000000");
+    int64_t ns = 0;
+    CHECK(parse_mtime_meta("1614830767.123456700", ns));
+    CHECK(ns == 1614830767123456700);
+    // A fraction shorter or longer than nine digits, as rclone and others write it.
+    CHECK(parse_mtime_meta("1614830767.5", ns));
+    CHECK(ns == 1614830767500000000);
+    CHECK(parse_mtime_meta("1614830767.1234567891", ns));
+    CHECK(ns == 1614830767123456789);
+    // Whole seconds (rsync's -t over the drive), and a whole count of ns (sync's form before rclone's).
+    CHECK(parse_mtime_meta("1614830767", ns));
+    CHECK(ns == 1614830767000000000);
+    CHECK(parse_mtime_meta("1614830767123456789", ns));
+    CHECK(ns == 1614830767123456789);
+    CHECK(parse_mtime_meta("-1.500000000", ns));
+    CHECK(ns == -1500000000);
+    CHECK(parse_mtime_meta("-5", ns));
+    CHECK(ns == -5000000000);
+    for (const char* bad : {"", ".5", "x", "12x", "1.x", "-", "--5", "-.5", "99999999999999999999"})
+        CHECK_MESSAGE(!parse_mtime_meta(bad, ns), bad);
+    object_meta m;
+    m.mtime_ms = 1700000000123;
+    CHECK(shown_mtime_ns(m) == 1700000000123000000);
+    m.extra.emplace_back(std::string(mtime_extra), "1600000000.000000100");
+    CHECK(shown_mtime_ns(m) == 1600000000000000100);
+}

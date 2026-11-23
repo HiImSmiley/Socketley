@@ -63,7 +63,11 @@ public:
                 n.attrs = a->second;
             }
             if (const auto wr = written.find(key); wr != written.end())
-                n.written_ms = wr->second / 1000000;
+            {
+                // Floored, as the store gives it: before 1970 as many ms before and the ns past them.
+                n.mtime_ms = wr->second / 1000000 - (wr->second % 1000000 < 0 ? 1 : 0);
+                n.mtime_sub_ns = static_cast<uint32_t>(wr->second - n.mtime_ms * 1000000);
+            }
             if (const auto p = posix.find(key); p != posix.end())
             {
                 n.has_posix = true;

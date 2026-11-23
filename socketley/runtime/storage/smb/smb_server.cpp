@@ -430,10 +430,10 @@ uint32_t connection::status_of(fs::fs_err e) const
 file_basics connection::basics_of(const fs::node& n) const
 {
     file_basics b;
-    const uint64_t t = fs::filetime_of_ms(n.mtime_ms);
-    // The times and attributes a client set (FileBasicInformation, WebDAV's Win32 properties), else the object's time.
-    // The last write a client set since the bytes were last written, else the object's own (share_P76 6.1, Zeiten).
-    b.last_write  = n.written_ms ? fs::filetime_of_ms(n.written_ms) : t;
+    const uint64_t t = fs::filetime_of_ms(n.mtime_ms) + n.mtime_sub_ns / 100;
+    // The times and attributes a client set (FileBasicInformation, WebDAV's Win32 properties), else the object's time;
+    // the last write is the one a client set (x-amz-meta-mtime) or the bytes' own (share_P76 6.1, Zeiten).
+    b.last_write  = t;
     b.creation    = n.created_ms ? fs::filetime_of_ms(n.created_ms) : t;
     b.last_access = n.accessed_ms ? fs::filetime_of_ms(n.accessed_ms) : t;
     b.change      = n.changed_ms ? fs::filetime_of_ms(n.changed_ms) : t;
@@ -6149,12 +6149,14 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             // 0 leaves a time, -1 stops its updates and -2 resumes them (MS-FSCC 2.4.7), both leaving it here; a time
             // past what ns since 1970 hold in 64 bits (year 2262) is left too, as are 1970 itself and 1601 (0 means
             // none here).
+            // To the 100 ns a FILETIME has, which robocopy compares a copy's LastWriteTime to.
             const auto ns_of = [](uint64_t ft) -> int64_t
             {
-                if (ft == 0 || ft == ~uint64_t{0} || ft == ~uint64_t{1})
+                if (ft == 0 || ft > static_cast<uint64_t>(INT64_MAX))
                     return 0;
-                const int64_t ms = fs::ms_of_filetime(ft);
-                return ms > INT64_MAX / 1000000 || ms < INT64_MIN / 1000000 ? 0 : ms * 1000000;
+                constexpr int64_t epoch = 116444736000000000;   // 1970 in 100 ns since 1601
+                const int64_t ticks = static_cast<int64_t>(ft) - epoch;
+                return ticks > INT64_MAX / 100 || ticks < INT64_MIN / 100 ? 0 : ticks * 100;
             };
             const int64_t created = ns_of(le64(q.buffer, 0)), accessed = ns_of(le64(q.buffer, 8)),
                           written = ns_of(le64(q.buffer, 16)), changed = ns_of(le64(q.buffer, 24));
@@ -6195,8 +6197,17 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                         p->n.accessed_ms = accessed / 1000000;
                     if (changed)
                         p->n.changed_ms = changed / 1000000;
+                    // The file's modify time from now on, as every protocol shows it (x-amz-meta-mtime).
                     if (written)
-                        p->n.written_ms = written / 1000000;
+                    {
+                        p->n.mtime_ms = written / 1000000;
+                        p->n.mtime_sub_ns = static_cast<uint32_t>(written % 1000000);
+                        if (written % 1000000 < 0)
+                        {
+                            p->n.mtime_ms -= 1;
+                            p->n.mtime_sub_ns = static_cast<uint32_t>(written % 1000000 + 1000000);
+                        }
+                    }
                     if (attrs)
                     {
                         p->n.has_attrs = true;

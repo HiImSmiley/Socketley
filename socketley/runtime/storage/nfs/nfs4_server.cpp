@@ -25,6 +25,14 @@ namespace socketley::storage::nfs
 namespace
 {
 
+// A file's change attribute (RFC 8881 5.8.1.4): when its bytes were written, its size, and the modify time a client
+// set, so a SETATTR of the time alone, or a file set back to an older time, reads as changed.
+uint64_t change_of(const fs::node& n)
+{
+    const uint64_t written = static_cast<uint64_t>(n.version_ms ? n.version_ms : n.mtime_ms);
+    return (written << 20 ^ n.size) ^ (static_cast<uint64_t>(n.mtime_ms) * 0x9E3779B97F4A7C15ull);
+}
+
 constexpr size_t max_ops = 64;
 // The least a channel's ca_maxrequestsize or ca_maxresponsesize may be: an RPC header and a COMPOUND of SEQUENCE and
 // one small op, in or out.
@@ -52,10 +60,18 @@ std::string random_bytes(size_t n)
     return s;
 }
 
-void put_time(xdr::writer& w, int64_t ms)
+// An nfstime4 (RFC 8881 3.3.1): the seconds, signed, and the nanoseconds past them, 0 to 999999999 -- before 1970 the
+// seconds one lower and the nanoseconds counted up from there; `sub_ns` the ns past `ms` (under a ms).
+void put_time(xdr::writer& w, int64_t ms, uint32_t sub_ns = 0)
 {
-    w.u64(static_cast<uint64_t>(ms / 1000));
-    w.u32(static_cast<uint32_t>((ms % 1000) * 1000000));
+    int64_t secs = ms / 1000, rest_ms = ms % 1000;
+    if (rest_ms < 0)
+    {
+        secs -= 1;
+        rest_ms += 1000;
+    }
+    w.u64(static_cast<uint64_t>(secs));
+    w.u32(static_cast<uint32_t>(rest_ms * 1000000 + sub_ns));
 }
 
 // A bitmap4: its words, each bit an attribute.
@@ -1577,7 +1593,7 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
             case fa_time_access:     put_time(v, n.accessed_ms ? n.accessed_ms : mtime); break;
             case fa_time_delta:      v.u64(0); v.u32(1000000); break;
             case fa_time_metadata:   put_time(v, n.changed_ms ? n.changed_ms : mtime); break;
-            case fa_time_modify:     put_time(v, mtime); break;
+            case fa_time_modify:     put_time(v, mtime, n.mtime_sub_ns); break;
             case fa_mounted_on_fileid: v.u64(fileid); break;
             case fa_clone_blksize:   v.u32(4096); break;
             case fa_xattr_support:   v.boolean(true); break;
@@ -1640,7 +1656,7 @@ void connection::with_attrs(const std::shared_ptr<compound>& c, const fh& f, std
                             give(ch);
                     });
                 else
-                    give(static_cast<uint64_t>(n.mtime_ms) << 20 ^ n.size);
+                    give(change_of(n));
             });
         };
         const auto with_acl = [this, alive, f2, want_acl, x, then]()
@@ -1697,7 +1713,7 @@ void connection::with_attrs(const std::shared_ptr<compound>& c, const fh& f, std
             });
             return;
         }
-        const uint64_t ch = static_cast<uint64_t>(n.mtime_ms) << 20 ^ n.size;
+        const uint64_t ch = change_of(n);
         cb(ok, attrs(f, n, want, c->uid, c->gid, ch));
     });
 }
@@ -1930,7 +1946,7 @@ void connection::readdir_emit(const std::shared_ptr<compound>& c, const dir_list
         e.boolean(true);
         e.u64(at->cookie);
         e.opaque(at->name);
-        e.raw(attrs(at->f, at->n, want, c->uid, c->gid, static_cast<uint64_t>(at->n.mtime_ms) << 20 ^ at->n.size));
+        e.raw(attrs(at->f, at->n, want, c->uid, c->gid, change_of(at->n)));
         if (w.size() + e.size() + 16 > room)
         {
             full = true;
@@ -2932,6 +2948,7 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
     xdr::reader v(vals);
     bool has_size = false;
     uint64_t size = 0;
+    // The access and creation times in ms, the modify time in ns (rsync -t and cp -p compare it to the ns).
     int64_t atime = 0, mtime = 0, ctime_create = 0;
     bool has_mode = false, has_owner = false;
     uint32_t new_mode = 0, new_uid = 0, new_gid = 0;
@@ -2983,14 +3000,18 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
             case fa_time_modify_set:
             {
                 const uint32_t how = v.u32();
-                int64_t ms = socketley::wall::now_ms();
+                int64_t ms = socketley::wall::now_ms(), whole_ns = ms * 1000000;
                 if (how == 1)
                 {
                     const int64_t secs = static_cast<int64_t>(v.u64());
                     const uint32_t ns = v.u32();
                     ms = secs * 1000 + ns / 1000000;
+                    whole_ns = secs * 1000000000 + ns;
                 }
-                (a == fa_time_access_set ? atime : mtime) = ms;
+                if (a == fa_time_access_set)
+                    atime = ms;
+                else
+                    mtime = whole_ns;
                 break;
             }
             default:
@@ -3081,19 +3102,32 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
             answer(fs::fs_err::ok);
             return;
         }
-        // The access time is kept; the modify time is the object's own and moves with its next write (SMB's
-        // LastWriteTime alike).
-        if (!atime)
+        // Both are kept: the modify time as the file's from now on (touch -d, cp -p, rsync -t, tar), shown back as set
+        // (x-amz-meta-mtime); a folder keeps none.
+        const auto access = [this, alive, f, who, atime, answer](fs::fs_err e)
         {
-            answer(fs::fs_err::ok);
-            return;
-        }
-        m_store.set_basics(who, f.share, f.key, 0, atime * 1000000, 0, false, 0,
-                           [alive, answer](fs::fs_err e)
-        {
-            if (*alive)
-                answer(e == fs::fs_err::not_supported ? fs::fs_err::ok : e);
-        });
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok && e != fs::fs_err::not_supported && e != fs::fs_err::not_found)
+            {
+                answer(e);
+                return;
+            }
+            if (!atime)
+            {
+                answer(fs::fs_err::ok);
+                return;
+            }
+            m_store.set_basics(who, f.share, f.key, 0, atime * 1000000, 0, false, 0, [alive, answer](fs::fs_err e2)
+            {
+                if (*alive)
+                    answer(e2 == fs::fs_err::not_supported ? fs::fs_err::ok : e2);
+            });
+        };
+        if (mtime && !f.directory)
+            m_store.set_written(who, f.share, f.key, mtime, access);
+        else
+            access(fs::fs_err::ok);
     };
     if (!has_size || f.directory)
     {

@@ -50,6 +50,7 @@ public:
         uint32_t mode{0};
         uint64_t size{0};
         int64_t mtime{0};     // seconds since 1970
+        int32_t mtime_ns{0};  // and the nanoseconds past them, where the client sent them (protocol 31)
         std::string link;     // a symlink's target
         // The sender's: where it is on the drive.
         target where;

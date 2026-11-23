@@ -47,8 +47,8 @@ const char* text_of(uint32_t code)
     }
 }
 
-// What SETSTAT asks: the size and the access time are kept; permissions and owners are taken and not kept (the
-// share's rights decide), as NFS's SETATTR takes them.
+// What SETSTAT asks: the size and both times are kept (the modify time as the file's, x-amz-meta-mtime); permissions
+// and owners are taken and not kept (the share's rights decide), as NFS's SETATTR takes them.
 struct set_attrs
 {
     bool has_size{false};
@@ -271,8 +271,8 @@ std::string session::attrs_of(const fs::node& n, bool read_only) const
                                                                       : (read_only ? 0444u : 0644u);
     const uint32_t mode = !n.link.empty() ? 0120777 : (n.directory ? 040000u : 0100000u) | perms;
     w.u32(mode);
-    // A modify time set (setstat) until the bytes are written again, else the object's.
-    const int64_t m = (n.written_ms ? n.written_ms : n.mtime_ms) / 1000;
+    // The modify time a client set (x-amz-meta-mtime), else when the bytes were written.
+    const int64_t m = n.mtime_ms / 1000;
     w.u32(static_cast<uint32_t>(n.accessed_ms ? n.accessed_ms / 1000 : m));
     w.u32(static_cast<uint32_t>(m));
     return w.take();
@@ -292,7 +292,7 @@ std::string session::longname(std::string_view name, const fs::node& n, bool rea
     const char* perms = !n.link.empty() ? "lrwxrwxrwx"
                         : n.directory   ? (read_only ? "dr-xr-xr-x" : "drwxr-xr-x")
                                         : (read_only ? "-r--r--r--" : "-rw-r--r--");
-    const time_t t = static_cast<time_t>((n.written_ms ? n.written_ms : n.mtime_ms) / 1000);
+    const time_t t = static_cast<time_t>(n.mtime_ms / 1000);
     tm tmv{};
     gmtime_r(&t, &tmv);
     char when[32];
@@ -1279,8 +1279,8 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
             finish();
             return;
         }
-        // The access time kept, and the modify time as the file's last write until its bytes are written again (scp -p,
-        // rsync -t, sftp's put -p): the object keeps its own for S3.
+        // The access time kept, and the modify time as the file's from now on (scp -p, rsync -t over sshfs, sftp's put
+        // -p, WinSCP): the object's x-amz-meta-mtime, which every protocol and S3 show.
         const auto written = [this, alive, q, t, a, finish]()
         {
             if (!a.mtime)

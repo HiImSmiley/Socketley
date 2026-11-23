@@ -151,16 +151,20 @@ struct node
     fs_err      err{fs_err::not_found};
     bool        directory{false};
     uint64_t    size{0};
+    // The modify time every protocol shows: the one a client set (x-amz-meta-mtime), else when the bytes were written.
     int64_t     mtime_ms{0};
+    // The nanoseconds past mtime_ms a client set (NTFS's 100 ns, Linux's ns), so robocopy and rsync -t find it the same.
+    uint32_t    mtime_sub_ns{0};
+    // When the object itself was last written, whatever time a client set: what a change counter is made of (NFS's
+    // change attribute), so a file set back to an older time still reads as changed. 0 where it is mtime_ms.
+    int64_t     version_ms{0};
     std::string etag;
     // Stable while the object is the same one, which a protocol's file id is made from.
     uint64_t    file_id{0};
     // What the file layer keeps beside the bytes (the header's fs part): Windows attributes, when any were set, and
-    // the creation, last access and change times in ms, 0 where none was set (the last write is mtime_ms, unless a
-    // client set one since: written_ms).
+    // the creation, last access and change times in ms, 0 where none was set (the last write is mtime_ms).
     bool        has_attrs{false};
     uint32_t    attrs{0};
-    int64_t     written_ms{0};
     int64_t     created_ms{0};
     int64_t     accessed_ms{0};
     int64_t     changed_ms{0};
@@ -535,9 +539,11 @@ public:
             (void)attrs;
         cb(fs_err::not_supported);
     }
-    // A file's last write time as a client sets it (SMB FileBasicInformation's LastWriteTime, SFTP's mtime, NFS
-    // time_modify_set), in ns since 1970: shown as the file's write time until its bytes are written again; the object
-    // and S3's Last-Modified keep their own (share_P76 6.1, Zeiten).
+    // A file's last write time as a client sets it (SMB FileBasicInformation's LastWriteTime, SFTP's and NFS's mtime,
+    // scp -p, rsync -t, WebDAV's getlastmodified), in ns since 1970: kept as the object's x-amz-meta-mtime (rclone's
+    // key and form) and shown by every protocol and S3 as the file's modify time; a file open for writing takes it into
+    // the commit it makes, and keeps it past the writes of that open; a later write of the bytes is the time of the
+    // write again (share_P76 6.1, Zeiten).
     virtual void set_written(const who& w, const share& s, std::string key, int64_t written_ns,
                              std::function<void(fs_err)> cb)
     {

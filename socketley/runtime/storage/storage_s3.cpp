@@ -1258,6 +1258,12 @@ bool storage_run::object_meta_from_headers(const std::shared_ptr<conn>& c, objec
         err = make_error("MetadataTooLarge");
         return false;
     }
+    // A Nextcloud/ownCloud client's file time (X-OC-Mtime, seconds) is the file's modify time, kept where rclone keeps
+    // it (x-amz-meta-mtime), unless the request names that itself.
+    const bool named = std::any_of(m.extra.begin(), m.extra.end(), [](const auto& e) { return e.first == mtime_extra; });
+    if (const std::string_view oc = q.header("x-oc-mtime"); !oc.empty() && !named)
+        if (int64_t ns = 0; parse_mtime_meta(oc, ns))
+            m.extra.emplace_back(std::string(mtime_extra), mtime_meta_value(ns));
     set_class_extra(m, kept_class(q.header("x-amz-storage-class")));
     // The owner and grants a bucket that takes ACLs keeps for the object.
     if (!object_acl_stamp(c, m, err))

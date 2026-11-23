@@ -72,6 +72,11 @@ private:
     std::vector<std::string> m_dirs;
     std::shared_ptr<fs::staging> m_file;
     uint64_t m_file_left{0}, m_file_off{0};
+    // The modify time a T record (scp -p) gave the next file, -1 for none, and the file it goes to after its commit.
+    int64_t m_next_mtime{-1};
+    int64_t m_file_mtime{-1};
+    fs::share m_file_share;
+    std::string m_file_key;
 
     // Source: who waits for the client's next answer, and the file being sent.
     std::function<void(bool)> m_ack;

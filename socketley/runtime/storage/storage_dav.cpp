@@ -75,7 +75,7 @@ void dir_response(std::string& x, std::string_view href, std::string_view name, 
 void file_response(std::string& x, std::string_view href, std::string_view name, const object_meta& m,
                    std::string_view locks = {})
 {
-    http::dav::file_response(x, href, name, m.size, m.content_type.str(), m.etag(), m.mtime_ms, locks);
+    http::dav::file_response(x, href, name, m.size, m.content_type.str(), m.etag(), shown_mtime_ns(m) / 1000000, locks);
 }
 
 // A key whose last name is `._` and more: macOS's AppleDouble of the file of the rest of the name.
@@ -977,14 +977,18 @@ void storage_run::dav_put_now(const std::shared_ptr<conn>& c, std::string bucket
         return;
     }
     c->drive_gated.clear();
-    // WebDAV clients count an upload as 201 Created and read an S3 200 as neither that nor 204.
-    c->on_answer = [this](const std::shared_ptr<conn>& cc, response& resp)
+    // WebDAV clients count an upload as 201 Created and read an S3 200 as neither that nor 204. A Nextcloud client
+    // that sent its file's time hears it was taken (else it sets it again with a PROPPATCH).
+    const bool oc_mtime = !c->req.header("x-oc-mtime").empty();
+    c->on_answer = [this, oc_mtime](const std::shared_ptr<conn>& cc, response& resp)
     {
         if (resp.status == 200)
         {
             resp.status = 201;
             resp.body.clear();
             std::erase_if(resp.headers, [](const auto& h) { return h.first == "Content-Type"; });
+            if (oc_mtime)
+                resp.headers.emplace_back("X-OC-MTime", "accepted");
         }
         dav_quota_status(resp);
         send_response(cc, std::move(resp));
@@ -1765,10 +1769,12 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
             answer(o.status == st::no_such_key ? 404 : 500);
             return;
         }
-        // Windows' own: times and attributes the file layer keeps for every protocol; its last-modified time is the
-        // object's and is not set this way.
+        // Windows' own: times and attributes the file layer keeps for every protocol; the last-modified time
+        // (Win32LastModifiedTime, or DAV:getlastmodified as other clients set it) is the file's modify time from then
+        // on, x-amz-meta-mtime.
         decoded_header::fs_fields fs = o.fs;
         bool fs_changed = false;
+        int64_t mtime_ns = -1;
         std::vector<dead_prop> dead_set;
         std::vector<std::pair<std::string, std::string>> dead_removed;
         for (const change& ch : *changes)
@@ -1780,7 +1786,9 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
                     const int64_t s = http::parse_http_date(v);
                     return s > 0 ? s * 1000000000 : 0;
                 };
-                if (ch.p.name == "Win32CreationTime")
+                if (ch.p.name == "Win32LastModifiedTime" && !ch.remove && ns_of(ch.p.value) > 0)
+                    mtime_ns = ns_of(ch.p.value);
+                else if (ch.p.name == "Win32CreationTime")
                     fs.created_ns = ch.remove ? 0 : ns_of(ch.p.value), fs_changed = true;
                 else if (ch.p.name == "Win32LastAccessTime")
                     fs.accessed_ns = ch.remove ? 0 : ns_of(ch.p.value), fs_changed = true;
@@ -1797,6 +1805,12 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
                 }
                 if (ch.p.name.starts_with("Win32"))
                     continue;
+            }
+            if (ch.p.ns == "DAV:" && ch.p.name == "getlastmodified")
+            {
+                if (const int64_t s = http::parse_http_date(ch.p.value); s > 0 && !ch.remove)
+                    mtime_ns = s * 1000000000;
+                continue;
             }
             if (ch.remove)
                 dead_removed.emplace_back(ch.p.ns, ch.p.name);
@@ -1833,22 +1847,42 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
                     stream_put(bucket, fid, std::string(dead_props_stream), encode_dead(props), false, done);
             });
         };
+        const auto mtime_step = [this, bucket, key, mtime_ns, dead_step, answer]()
+        {
+            if (mtime_ns < 0)
+            {
+                dead_step();
+                return;
+            }
+            header_change mc;
+            mc.what  = header_change::kind::meta;
+            mc.value = std::string(mtime_meta_name) + '\0' + mtime_meta_value(mtime_ns);
+            m_store.change_header(bucket, key, {}, std::move(mc), [dead_step, answer](st r, std::string)
+            {
+                if (r != st::ok)
+                {
+                    answer(500);
+                    return;
+                }
+                dead_step();
+            });
+        };
         if (!fs_changed)
         {
-            dead_step();
+            mtime_step();
             return;
         }
         header_change hc;
         hc.what  = header_change::kind::fs;
         hc.value = encode_fs_part(fs);
-        m_store.change_header(bucket, key, {}, std::move(hc), [dead_step, answer](st r, std::string)
+        m_store.change_header(bucket, key, {}, std::move(hc), [mtime_step, answer](st r, std::string)
         {
             if (r != st::ok && r != st::metadata_too_large)
             {
                 answer(500);
                 return;
             }
-            dead_step();
+            mtime_step();
         });
     });
 }

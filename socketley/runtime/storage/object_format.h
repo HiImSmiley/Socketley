@@ -336,6 +336,20 @@ bool recorded_file_id(const object_meta& m, uint64_t& id);
 uint64_t file_id_of(const object_meta& m, std::string_view bucket, std::string_view key);
 // Records `id` in `m` (in place of any other), at a fixed width, so a header's length does not depend on it.
 void set_file_id(object_meta& m, uint64_t id);
+
+// A file's modify time as its client set it (robocopy, rsync -t, cp -p, scp -p, a Nextcloud client), kept as the user
+// metadata entry rclone keeps it in -- x-amz-meta-mtime, seconds and nanoseconds ("1700000000.123456789") -- so rclone
+// and sync read it too. Its name in a header change of user metadata, and the header's key.
+inline constexpr std::string_view mtime_meta_name = "mtime";
+inline constexpr std::string_view mtime_extra = "x-amz-meta-mtime";
+// The entry's value for `ns` since 1970 (rclone's "<s>.<9 digits>", a minus before 1970).
+std::string mtime_meta_value(int64_t ns);
+// `text` as ns since 1970: "<s>[.<fraction>]" (rclone), or a whole count of ns (sync before this took rclone's
+// form, which no seconds count reaches before year 33658), a minus before either for a time before 1970; false for
+// anything else or a time past what 64 bits of ns hold (1677-2262).
+bool parse_mtime_meta(std::string_view text, int64_t& ns);
+// The modify time `m` shows its readers, in ms: the client's where one was set, else the object's own.
+int64_t shown_mtime_ns(const object_meta& m);
 // The longest list kept, so the header stays within its bounds; a longer one is not recorded.
 inline constexpr size_t max_part_sizes_bytes = 4096;
 
@@ -610,11 +624,10 @@ struct decoded_header
         bool     has_attrs{false};
         uint32_t attrs{0};
         // Creation, last access and change times in nanoseconds since 1970, 0 where none was set; the last write is
-        // the object's own mtime unless a client set one since its last write (written_ns, share_P76 6.1 Zeiten).
+        // the object's own mtime, or the one a client set (x-amz-meta-mtime, share_P76 6.1 Zeiten).
         int64_t  created_ns{0};
         int64_t  accessed_ns{0};
         int64_t  changed_ns{0};
-        int64_t  written_ns{0};
         // A POSIX mode, owner and group (NFS, SFTP, SMB3 POSIX), and whether they were set.
         bool     has_posix{false};
         uint32_t mode{0};
@@ -627,7 +640,7 @@ struct decoded_header
 
         bool empty() const
         {
-            return !file_id && !has_attrs && !created_ns && !accessed_ns && !changed_ns && !written_ns && !has_posix &&
+            return !file_id && !has_attrs && !created_ns && !accessed_ns && !changed_ns && !has_posix &&
                    link.empty() &&
                    streams.empty();
         }
@@ -646,7 +659,7 @@ enum class slot_field : uint8_t
     posix      = 6,   // u32 mode, u32 uid, u32 gid
     link       = 7,   // the target
     stream     = 8,   // u16 name length, the name, the bytes
-    written    = 9,   // i64 the last write time a client set (ns since 1970)
+    written    = 9,   // once a client's write time, now x-amz-meta-mtime: read past, dropped when written again
 };
 
 // Tags, a retention, a legal hold and a replication status changed after an object was written go

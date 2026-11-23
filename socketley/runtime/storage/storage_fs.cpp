@@ -156,7 +156,11 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
     fs::node n;
     n.err      = fs::fs_err::ok;
     n.size     = m.size;
-    n.mtime_ms = m.mtime_ms;
+    // The ms and the ns past them, floored: a time before 1970 is as many ms before and a positive part.
+    const int64_t shown = shown_mtime_ns(m);
+    n.mtime_ms = shown / 1000000 - (shown % 1000000 < 0 ? 1 : 0);
+    n.mtime_sub_ns = static_cast<uint32_t>(shown - n.mtime_ms * 1000000);
+    n.version_ms = m.mtime_ms;
     n.etag     = m.etag();
     n.file_id  = file_id_of(m, bucket, key);
     if (decoded_header::fs_fields fs; fs_fields_of(m, fs))
@@ -164,7 +168,6 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
         n.has_attrs   = fs.has_attrs;
         n.attrs       = fs.attrs;
         n.created_ms  = fs.created_ns / 1000000;
-        n.written_ms  = fs.written_ns / 1000000;
         n.accessed_ms = fs.accessed_ns / 1000000;
         n.changed_ms  = fs.changed_ns / 1000000;
         for (const auto& [name, data] : fs.streams)
@@ -320,7 +323,6 @@ public:
         }
         auto self = shared_from_this();
         m_dirty = true;
-        forget_written();
         // The range is this file's now (a hole in it), whatever lay below it in the object.
         written_range(off, end);
         const uint64_t first_part = off / drive_part_bytes, last_part = (end - 1) / drive_part_bytes;
@@ -394,24 +396,12 @@ public:
             known[id] = {writer, std::string(version_id_of(p.items[0].meta)), since};
         });
     }
+    // The modify time a client set on the key while this staging is open: its commits write it, not now.
+    void take_mtime(int64_t ns) { m_client_mtime_ns = ns; }
     // The fs part (times, attributes) set on the key while this staging is open: its commit writes these, not the ones
     // it began with.
     void take_fs(const decoded_header::fs_fields& fs)
     {
-        m_under_fs = encode_fs_part(fs);
-        set_fs_extra(m_base, fs);
-        m_written_set = fs.written_ns != 0;
-    }
-    // Bytes written: a last write time a client set before them is past, and the commit's own time is the file's.
-    void forget_written()
-    {
-        if (!m_written_set)
-            return;
-        m_written_set = false;
-        decoded_header::fs_fields fs;
-        if (!decode_fs_part(m_under_fs, fs))
-            return;
-        fs.written_ns = 0;
         m_under_fs = encode_fs_part(fs);
         set_fs_extra(m_base, fs);
     }
@@ -467,7 +457,6 @@ public:
             return;
         }
         m_dirty = true;
-        forget_written();
         written_range(off, end);
         // Every part the write reaches has one more in flight and a new content: it is hashed from the file once its
         // writes are on it.
@@ -729,7 +718,6 @@ public:
             return;
         }
         m_dirty = true;
-        forget_written();
         written_range(off, end);
         const uint64_t first_part = off / drive_part_bytes, last_part = (end - 1) / drive_part_bytes;
         for (uint64_t p = first_part; p <= last_part; ++p)
@@ -901,7 +889,6 @@ public:
         }
         m_size = n;
         m_dirty = true;
-        forget_written();
         // Bytes of the object cut off are not the file's again: only a whole file it is written into can say so.
         if (m_under >= 0 && n < m_under_size)
             m_shrunk = true;
@@ -1158,7 +1145,6 @@ public:
                 }
                 m_under_meta = o.meta;
                 m_under_fs = encode_fs_part(o.fs);
-                m_written_set = o.fs.written_ns != 0;
                 if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                     set_file_id(m_base, fid);
                 set_fs_extra(m_base, o.fs);
@@ -1173,7 +1159,6 @@ public:
             m_under_size = o.meta.size;
             m_under_meta = o.meta;
             m_under_fs = encode_fs_part(o.fs);
-            m_written_set = o.fs.written_ns != 0;
             if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                 set_file_id(m_base, fid);
             set_fs_extra(m_base, o.fs);
@@ -1642,6 +1627,11 @@ private:
         object_meta meta = m_base;
         set_drive_meta(meta, m_size, part, parts);
         meta.mtime_ms = static_cast<int64_t>(m_run.m_store.now_ms());
+        // A write sets the file's modify time to now (Last-Modified), unless its client set one on this open, which then
+        // stays what it set (as NTFS stops updating a time a handle set): a time of the bytes before is not carried.
+        erase_if(meta.extra, [](const auto& e) { return e.first == mtime_extra; });
+        if (m_client_mtime_ns >= 0)
+            meta.extra.push_back({std::string(mtime_extra), mtime_meta_value(m_client_mtime_ns)});
         return meta;
     }
 
@@ -2409,6 +2399,8 @@ private:
     bool         m_existed{false};
     // The version this staging's first commit made of a file it created, empty: removed by the next commit.
     std::string  m_empty_made;
+    // A modify time its client set while it was open (ns since 1970), -1 for none.
+    int64_t      m_client_mtime_ns{-1};
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
     // commit_visible() asked the next commit to sync nothing; and one did, which a later commit syncs.
@@ -2420,8 +2412,6 @@ private:
     int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
     std::string  m_under_fs;
-    // m_under_fs holds a last write time a client set, which the next write of bytes drops.
-    bool         m_written_set{false};
     std::map<uint64_t, uint64_t> m_written;
     // The parts' digests of that version, once known, and what the last commit made, which a staging made anew is
     // read over.
@@ -4289,8 +4279,24 @@ void storage_backing::set_written(const fs::who& w, const fs::share& s, std::str
         cb(fs::fs_err::access);
         return;
     }
-    edit_fs(w, s, std::move(key), c, [written_ns](decoded_header::fs_fields& fs) { fs.written_ns = written_ns; },
-            std::move(cb));
+    // The object's x-amz-meta-mtime, as rclone writes it, which every protocol shows as the file's modify time. A file
+    // being written takes it into its commit (its bytes are not the object's yet) and keeps it past its writes on this
+    // open, as NTFS keeps a time a handle set; one that is not has it written into its header.
+    const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key));
+    if (live)
+        live->take_mtime(written_ns);
+    header_change ch;
+    ch.what  = header_change::kind::meta;
+    ch.value = std::string(mtime_meta_name) + '\0' + mtime_meta_value(written_ns);
+    ch.who   = m_run.origin_of(*c);
+    m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [live, cb](st r, std::string)
+    {
+        // A file made here and not committed yet has no object for the header: its staging holds the time.
+        if (live && r == st::no_such_key)
+            cb(fs::fs_err::ok);
+        else
+            cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+    });
 }
 
 void storage_backing::set_posix(const fs::who& w, const fs::share& s, std::string key, bool set_mode, uint32_t mode,

@@ -64,8 +64,8 @@ out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
 check "a tree pushed: rsync ends well" "$?" 0
 check "its three files sent" "$(moved "$out")" 3
 check "a file's bytes are the bucket's object" "$(s3 "$ANN" "$U/fotos/dest/sub/b.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/src/sub/b.bin")"
-check "its time is kept as x-amz-meta-mtime" \
-    "$(s3 "$ANN" -I "$U/fotos/dest/a.txt" | tr -d '\r' | sed -n 's/^x-amz-meta-mtime: //Ip')" "$(stat -c %Y "$T/src/a.txt")"
+check "its time is kept as x-amz-meta-mtime, as rclone writes it (seconds.nanoseconds)" \
+    "$(s3 "$ANN" -I "$U/fotos/dest/a.txt" | tr -d '\r' | sed -n 's/^x-amz-meta-mtime: //Ip')" "$(stat -c %Y "$T/src/a.txt").000000000"
 out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
 check "pushed again, nothing is sent" "$(moved "$out")" 0
 echo "changed" >> "$T/src/a.txt"
