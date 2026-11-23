@@ -3940,7 +3940,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 }
                 answer(status::success, build_create(a));
                 set_eas();
-            });
+            }, true);
             });
             };
             (*attempt)(0);
@@ -4093,7 +4093,7 @@ void connection::staged(uint64_t vid, std::function<void(uint32_t)> then)
     });
 }
 
-void connection::commit(uint64_t vid, std::function<void(uint32_t)> then)
+void connection::commit(uint64_t vid, std::function<void(uint32_t)> then, bool visible)
 {
     open* o = open_of(vid);
     if (!o || o->directory || !o->dirty)
@@ -4146,7 +4146,7 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then)
             commit(vid, std::move(w));
     };
     // A file made and never written is committed empty.
-    staged(vid, [this, vid, then, writes, finished](uint32_t st)
+    staged(vid, [this, vid, then, writes, finished, visible](uint32_t st)
     {
         open* p = open_of(vid);
         if (st != status::success || !p)
@@ -4155,20 +4155,25 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then)
             return;
         }
         auto alive = m_alive;
-        p->staging->commit([this, alive, vid, then, writes, finished](fs::fs_err e)
+        const auto committed = [this, alive, vid, then, writes, finished, visible](fs::fs_err e)
         {
             if (!*alive)
                 return;
             if (open* q = open_of(vid); q && e == fs::fs_err::ok)
             {
-                // Writes that came while it was committed are the next commit's.
-                q->dirty = q->writes != writes;
+                // Writes that came while it was committed are the next commit's, and a commit that only made the
+                // file visible leaves its close one that syncs it.
+                q->dirty = q->writes != writes || visible;
                 q->fresh = false;
                 q->n.size = q->staging->size();
                 q->n.err = fs::fs_err::ok;
             }
             finished(status_of(e), then);
-        });
+        };
+        if (visible)
+            p->staging->commit_visible(committed);
+        else
+            p->staging->commit(committed);
     });
 }
 

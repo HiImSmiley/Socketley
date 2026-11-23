@@ -522,6 +522,9 @@ struct commit_request
     uint64_t    base_dev{0};
     // A rename's (`moved`): the key the object had.
     std::string moved_from;
+    // Made visible and not synced (fs::staging::commit_visible): the body and the rename are left to the commit that
+    // follows, which syncs both.
+    bool        relaxed{false};
 };
 
 // A body being written, from the first byte to the commit.
@@ -558,6 +561,8 @@ public:
     }
     // The commit refuses to replace an object that is already there.
     void set_create_only(bool on) { set_condition(on ? put_condition{{}, "*"} : put_condition{}); }
+    // Committed without syncing its body or its rename (commit_request::relaxed).
+    void set_relaxed(bool on) { m_relaxed = on; }
 
     // Called once, with the reason, if the write fails before finish().
     void on_failed(std::function<void(st)> cb) { m_failed_cb = std::move(cb); }
@@ -724,6 +729,7 @@ private:
     bool                             m_sync_started{false};
     bool                             m_tmp_committed{false};
     put_condition                    m_cond;
+    bool                             m_relaxed{false};
     mutable bool                     m_want_ready{false};
     std::function<void(put_result)>  m_done;
     std::function<void()>            m_ready_cb;
@@ -1055,6 +1061,9 @@ public:
     // leaves one of the two names, decided at the next start by whether `to` is the same file.
     void move(std::string_view bucket, std::string_view from, std::string_view to, bool replace,
               change_origin who, std::function<void(st)> cb);
+    // The key's object file and its folder synced, which a relaxed commit (commit_request::relaxed) left undone: ok
+    // where the key has no file now, its name replaced or removed by a commit that synced its own.
+    void sync_object(std::string_view bucket, std::string_view key, std::function<void(st)> cb);
     // The step itself, which only the owner of `from` may run.
     void move_local(std::string_view bucket, std::string_view from, std::string_view to, bool replace,
                     change_origin who, std::function<void(st)> cb);

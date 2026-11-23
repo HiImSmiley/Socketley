@@ -768,6 +768,14 @@ void put_op::maybe_finish()
         commit_body(fd);
         return;
     }
+    // A relaxed commit's body is synced by the commit that follows it.
+    if (m_relaxed && !m_placed)
+    {
+        m_store->m_loop->close_fd(m_tmp_fd);
+        m_tmp_fd = -1;
+        commit_body(-1);
+        return;
+    }
     m_syncs_left   = m_placed ? 2 : 1;
     auto on_sync = [self](int64_t r)
     {
@@ -818,6 +826,7 @@ void put_op::commit_body(int body_fd)
     req.cause       = m_cause;
     req.who         = m_who;
     req.body_fd     = body_fd;
+    req.relaxed     = m_relaxed;
     auto self = shared_from_this();
     auto done = [self](put_result r2)
     {

@@ -111,6 +111,7 @@ std::string encode_commit(const commit_request& req)
         w.u64(req.base_dev);
     }
     w.bytes(req.moved_from);
+    w.flag(req.relaxed);
     return w.take();
 }
 
@@ -137,6 +138,9 @@ bool decode_commit(std::string_view payload, commit_request& out)
             return false;
     }
     if (!r.bytes(out.moved_from, name_cap))
+        return false;
+    // Absent from a sibling built before it: a commit that syncs.
+    if (r.left() != 0 && !r.flag(out.relaxed))
         return false;
     return decode_record(rec, key, out.meta) && key == out.key;
 }

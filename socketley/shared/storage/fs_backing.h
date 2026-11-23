@@ -250,6 +250,10 @@ public:
     }
     // Made the object at its key, unless the key changed since the staging began from it (fs_err::conflict).
     virtual void commit(std::function<void(fs_err)> cb) = 0;
+    // The same for a file made and not yet written, which a create makes visible at once: nothing synced, since the
+    // commit at its close syncs the file and its folder, and a crash before it leaves the file there empty or not at
+    // all, as a create no one synced is on a disk. A backing that cannot tell commits as commit() does.
+    virtual void commit_visible(std::function<void(fs_err)> cb) { commit(std::move(cb)); }
     // Committed and not written since: what it holds is the key's object, which a reader reads from the store.
     virtual bool settled() const { return false; }
     // [off, off + len), within the size, made a hole that reads zeros (FSCTL_SET_ZERO_DATA, NFS DEALLOCATE);

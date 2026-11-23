@@ -617,7 +617,9 @@ private:
     open* find_open(const std::shared_ptr<work>& w, const file_id& id, uint64_t session_id, uint32_t tree_id);
     // The open's staging, made from its object's bytes or empty, and its writes made the object; both by its id.
     void staged(uint64_t vid, std::function<void(uint32_t)> then);
-    void commit(uint64_t vid, std::function<void(uint32_t)> then);
+    // `visible`: a file a CREATE made, committed empty so a stat finds it, with nothing synced (its close's commit
+    // syncs it; fs::staging::commit_visible).
+    void commit(uint64_t vid, std::function<void(uint32_t)> then, bool visible = false);
     void fill_listing(uint64_t vid, query_directory_req q, std::string out, size_t last, bool first, reply r);
     open* open_of(uint64_t vid);
     // An open the client leaves without a CLOSE (a disconnect, LOGOFF, TREE_DISCONNECT), settled as its CLOSE would be.

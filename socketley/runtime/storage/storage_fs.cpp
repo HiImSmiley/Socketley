@@ -966,8 +966,16 @@ public:
 
     // The staged bytes made the key's object: this file itself, its header written into the room before them, or for
     // a bucket that encrypts a put streamed from them, as a client's PUT of the same bytes would be stored.
+    void commit_visible(std::function<void(fs::fs_err)> cb) override
+    {
+        m_relaxed_pending = true;
+        commit(std::move(cb));
+    }
+
     void commit(std::function<void(fs::fs_err)> cb) override
     {
+        // Asked by commit_visible() for this commit alone: a later one syncs.
+        const bool relaxed = std::exchange(m_relaxed_pending, false);
         // A share's quota: what the file adds, with what its folder holds, may not pass it.
         if (m_share && m_share->quota_bytes && !m_quota_passed && m_size > prior_size())
         {
@@ -983,6 +991,7 @@ public:
                     return;
                 }
                 m_quota_passed = true;
+                m_relaxed_pending = relaxed;
                 commit(std::move(cb));
                 m_quota_passed = false;
             });
@@ -1012,32 +1021,40 @@ public:
         }
         if (m_consumed || ((m_under >= 0 || m_decoded) && !m_dirty))
         {
+            // What a relaxed commit made the object is synced now, with nothing new to commit.
+            if (std::exchange(m_unsynced, false))
+            {
+                m_run.m_store.sync_object(m_bucket, m_key, [cb](st s) { cb(s == st::ok ? fs::fs_err::ok : fs::fs_err::io); });
+                return;
+            }
             cb(fs::fs_err::ok);
             return;
         }
+        // Any other commit syncs its own file and the folder the relaxed one's name is in.
+        m_unsynced = m_unsynced && relaxed;
         if (m_hdr)
             commit_in_place(std::move(cb));
         else
-            start(std::move(cb));
+            start(std::move(cb), relaxed);
     }
 
     // The commit by streaming the bytes into a put, for a bucket that encrypts its objects or keeps versions, once
-    // they are all in this file.
-    void start(std::function<void(fs::fs_err)> cb)
+    // they are all in this file; `relaxed` for one that commit_visible() asked, which syncs nothing.
+    void start(std::function<void(fs::fs_err)> cb, bool relaxed = false)
     {
         auto self = shared_from_this();
-        materialize([this, self, cb](fs::fs_err e) mutable
+        materialize([this, self, cb, relaxed](fs::fs_err e) mutable
         {
             if (e != fs::fs_err::ok)
             {
                 cb(e);
                 return;
             }
-            stream(std::move(cb));
+            stream(std::move(cb), relaxed);
         });
     }
 
-    void stream(std::function<void(fs::fs_err)> cb)
+    void stream(std::function<void(fs::fs_err)> cb, bool relaxed = false)
     {
         s3_error err;
         auto op = m_run.begin_own_put(m_bucket, m_key, object_meta{}, m_size, err, false);
@@ -1047,6 +1064,9 @@ public:
             return;
         }
         op->set_origin(drive_origin());
+        op->set_relaxed(relaxed);
+        if (relaxed)
+            m_unsynced = true;
         auto pm = std::make_shared<pump>();
         pm->op = std::move(op);
         pm->buf.resize(chunk);
@@ -2352,6 +2372,9 @@ private:
     std::string  m_empty_made;
     // The share's quota was looked at for the commit under way.
     bool         m_quota_passed{false};
+    // commit_visible() asked the next commit to sync nothing; and one did, which a later commit syncs.
+    bool         m_relaxed_pending{false};
+    bool         m_unsynced{false};
     int64_t      m_versions_ms{0};
     int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.

@@ -1735,8 +1735,16 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
             commit_staged(c, restamp);
             return;
         }
-        // The body's sync runs beside the event's, and the commit goes on once the body is durable.
+        // The body's sync runs beside the event's, and the commit goes on once the body is durable; a relaxed
+        // commit's is the next commit's to make.
         const int fd = rq.body_fd;
+        if (rq.relaxed)
+        {
+            m_loop->close_fd(fd);
+            c->req.body_fd = -1;
+            commit_staged(c, restamp);
+            return;
+        }
         if (!m_io->sync(fd, true, [this, c, restamp, fd](int64_t r)
             {
                 if (!*c->alive)
@@ -1752,6 +1760,51 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
                 commit_staged(c, restamp);
             }))
             commit_refuse(c, st::io_error);
+    });
+}
+
+void object_store::sync_object(std::string_view bucket_name, std::string_view key, std::function<void(st)> cb)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b || b->closing)
+    {
+        cb(st::no_such_bucket);
+        return;
+    }
+    const std::string rel = object_rel_path(key);
+    const std::string dir = rel.substr(0, rel.find('/'));
+    const int data_fd = b->data_fd;
+    auto fd = std::make_shared<int>(-1);
+    auto ch = std::make_shared<disk_chain>(m_alive);
+    ch->then([this, data_fd, rel, fd](file_io::done d)
+    {
+        return m_io->openat(data_fd, rel, O_RDONLY | O_CLOEXEC, 0, [fd, d](int64_t r)
+        {
+            if (r >= 0)
+                *fd = static_cast<int>(r);
+            d(r);
+        });
+    });
+    ch->then([this, fd](file_io::done d) { return m_io->sync(*fd, true, std::move(d)); });
+    ch->then([this, data_fd, dir, fd](file_io::done d)
+    {
+        m_loop->close_fd(*fd);
+        *fd = -1;
+        return m_io->openat(data_fd, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, [fd, d](int64_t r)
+        {
+            if (r >= 0)
+                *fd = static_cast<int>(r);
+            d(r);
+        });
+    });
+    ch->then([this, fd](file_io::done d) { return m_io->sync(*fd, false, std::move(d)); });
+    ch->run([this, fd, cb](int64_t r)
+    {
+        if (*fd >= 0)
+            m_loop->close_fd(*fd);
+        *fd = -1;
+        // A key with no file now had its name taken by a commit that synced its own.
+        cb(r >= 0 || r == -ENOENT ? st::ok : errno_status(r));
     });
 }
 
@@ -1861,8 +1914,9 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
                     return;
                 }
                 // The rename is in the directory now and durable once the
-                // directory is synced; only then may the journal say so.
-                const bool q2 = m_io->sync(leaf, false, [this, c, leaf](int64_t r2)
+                // directory is synced; only then may the journal say so. A relaxed commit leaves that sync to the
+                // commit after it, whose rename is in the same directory.
+                const auto synced_leaf = [this, c, leaf](int64_t r2)
                 {
                     if (!*c->alive)
                         return;
@@ -1887,7 +1941,13 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
                     journal_append(*bs, rec, nullptr);
                     apply_put(*bs, c->req.key, c->req.meta);
                     invalidate_siblings(c->req.bucket, c->req.key, [this, c]() { commit_done(c, st::ok); });
-                });
+                };
+                if (c->req.relaxed)
+                {
+                    synced_leaf(0);
+                    return;
+                }
+                const bool q2 = m_io->sync(leaf, false, synced_leaf);
                 if (!q2)
                 {
                     m_loop->close_fd(leaf);

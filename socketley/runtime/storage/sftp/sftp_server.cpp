@@ -570,7 +570,7 @@ void session::do_open(const req_ptr& q)
             return;
         }
         const bool fresh = !exists || (pflags & pf_trunc);
-        const auto open_it = [this, alive, q, t, writable, readable, exists, pflags](std::shared_ptr<fs::staging> st)
+        const auto open_it = [this, alive, q, t, writable, readable, pflags](std::shared_ptr<fs::staging> st)
         {
             fs::open_ask ask;
             ask.uses = (readable ? fs::use_read : 0) | (writable ? fs::use_write : 0);
@@ -597,8 +597,9 @@ void session::do_open(const req_ptr& q)
                 s.readable = readable;
                 s.writable = writable;
                 s.append = pflags & pf_append;
-                // An existing file emptied by TRUNC is committed at its close.
-                s.dirty = st && exists;
+                // An existing file emptied by TRUNC is committed at its close, and so is one made, whose commit at
+                // its open synced nothing.
+                s.dirty = st != nullptr;
                 ssh::wire_writer w;
                 w.byte(fxp_handle);
                 w.u32(q->id);
@@ -611,7 +612,8 @@ void session::do_open(const req_ptr& q)
             open_it(nullptr);
             return;
         }
-        // Made empty (or emptied); a new file is committed at once, so it is there before its first write.
+        // Made empty (or emptied); a new file is committed at once, so it is there before its first write -- made
+        // visible and not synced, which its close's commit does.
         m_store.stage(m_who, t.share, t.key, false, [this, alive, q, exists, open_it](fs::fs_err e,
                                                                                     std::shared_ptr<fs::staging> st)
         {
@@ -627,7 +629,7 @@ void session::do_open(const req_ptr& q)
                 open_it(st);
                 return;
             }
-            st->commit([this, alive, q, st, open_it](fs::fs_err ce)
+            st->commit_visible([this, alive, q, st, open_it](fs::fs_err ce)
             {
                 if (!*alive)
                     return;
