@@ -397,9 +397,10 @@ info_entry connection::entry_of(const open& o) const
     }
     e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id | 1;
     e.directory      = o.directory;
-    e.posix_mode     = o.directory ? (o.writable ? 0755 : 0555) : (o.writable ? 0644 : 0444);
-    e.uid            = o.posix_uid;
-    e.gid            = o.posix_gid;
+    e.posix_mode     = o.n.has_posix ? o.n.mode & 07777
+                       : o.directory ? (o.writable ? 0755 : 0555) : (o.writable ? 0644 : 0444);
+    e.uid            = o.n.has_posix ? o.n.uid : o.posix_uid;
+    e.gid            = o.n.has_posix ? o.n.gid : o.posix_gid;
     e.delete_pending = o.delete_on_close;
     e.access         = o.writable ? access_all : access_read;
     return e;
@@ -4439,9 +4440,9 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         {
             const fs::share* psh = share_of(*o);
             const bool ro = !psh || psh->read_only;
-            ie.posix_mode = e.n.directory ? (ro ? 0555 : 0755) : (ro ? 0444 : 0644);
-            ie.uid = o->posix_uid;
-            ie.gid = o->posix_gid;
+            ie.posix_mode = e.n.has_posix ? e.n.mode & 07777 : e.n.directory ? (ro ? 0555 : 0755) : (ro ? 0444 : 0644);
+            ie.uid = e.n.has_posix ? e.n.uid : o->posix_uid;
+            ie.gid = e.n.has_posix ? e.n.gid : o->posix_gid;
         }
         if (!append_entry(out, last, q.info_class, ie, max))
         {

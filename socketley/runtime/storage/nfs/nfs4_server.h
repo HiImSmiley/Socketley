@@ -34,6 +34,8 @@ struct nfs_config
     // The server's owner and scope as EXCHANGE_ID says them.
     std::string server_owner;
     uint32_t    lease_secs{90};
+    // The domain the names of an ACL are given in (user@domain): the runtime's first --domain, "localdomain" else.
+    std::string domain{"localdomain"};
     // The shard this worker is: a client id's top byte and a session id's first byte name the shard that keeps them,
     // which a new connection of the client is handed to (nfs_listener.h).
     uint32_t    shard{0};
@@ -264,9 +266,20 @@ private:
     // The shares this client's address is offered over NFS, each with the user its clients are.
     const std::vector<fs::share>& my_shares();
     fs::who who_for(const fs::share& s) const;
+    // What some attributes need beside the node: the share's space, and the ACL computed from the rights.
+    struct attr_extras
+    {
+        bool space{false};
+        uint64_t total{0}, free{0};
+        bool acl{false};
+        std::string aces;
+    };
     // The attributes `want` asks of `n` (the node of `f`), as a bitmap and its values.
     std::string attrs(const fh& f, const fs::node& n, const std::vector<uint32_t>& want, uint32_t uid, uint32_t gid,
-                      uint64_t change) const;
+                      uint64_t change, const attr_extras* x = nullptr) const;
+    // An nfsace4 list of what the rights let be done: OWNER@, the caller, each user and group the share names
+    // (user@domain, a group with IDENTIFIER_GROUP), EVERYONE@ for "*".
+    std::string aces_of(const fs::rights_view& v, bool directory) const;
     // An open or lock state by a stateid's 16 bytes; null for none (the special stateids read as none).
     state_table::open_state* state_of(std::string_view stateid);
     std::string new_stateid(state_table::open_state s, uint32_t& seqid, std::string& other);

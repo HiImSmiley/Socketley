@@ -21,6 +21,8 @@ public:
 
     std::vector<fs::share> shares(const fs::who& w) override;
     void ids_of(const fs::who& w, uint32_t& uid, uint32_t& gid) override;
+    void set_posix(const fs::who& w, const fs::share& s, std::string key, bool set_mode, uint32_t mode, bool set_owner,
+                   uint32_t uid, uint32_t gid, std::function<void(fs::fs_err)> cb) override;
     std::string nt_hash(std::string_view user) override;
     void may_sign_in(const fs::who& w, std::function<void(int64_t)> cb) override;
     void signed_in(const fs::who& w, bool held) override;

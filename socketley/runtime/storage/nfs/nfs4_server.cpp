@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 
@@ -84,7 +85,9 @@ const std::vector<uint32_t>& supported_41()
         std::vector<uint32_t> b;
         for (const uint32_t a : {fa_supported_attrs, fa_type, fa_fh_expire_type, fa_change, fa_size, fa_link_support,
                                  fa_symlink_support, fa_named_attr, fa_fsid, fa_unique_handles, fa_lease_time,
-                                 fa_rdattr_error, fa_aclsupport, fa_cansettime, fa_case_insensitive,
+                                 fa_rdattr_error, fa_acl, fa_aclsupport, fa_archive, fa_hidden, fa_quota_avail_hard,
+                                 fa_quota_avail_soft, fa_quota_used, fa_system, fa_time_create, fa_time_access_set,
+                                 fa_time_modify_set, fa_cansettime, fa_case_insensitive,
                                  fa_case_preserving, fa_chown_restricted, fa_filehandle, fa_fileid, fa_files_avail,
                                  fa_files_free, fa_files_total, fa_homogeneous, fa_maxfilesize, fa_maxlink,
                                  fa_maxname, fa_maxread, fa_maxwrite, fa_mode, fa_no_trunc, fa_numlinks, fa_owner,
@@ -1037,8 +1040,51 @@ void connection::do_lookup(const std::shared_ptr<compound>& c, bool parent)
 
 // ─── Attributes ─────────────────────────────────────────────────────────────
 
+std::string connection::aces_of(const fs::rights_view& v, bool directory) const
+{
+    // ACE4 masks: read (data, attributes, ACL, named attributes, synchronize, execute/traverse), write beside it (data,
+    // append, attributes, named attributes, delete, delete child), and everything (ACL and owner too).
+    constexpr uint32_t m_read = 0x1 | 0x8 | 0x20 | 0x80 | 0x20000 | 0x100000;
+    constexpr uint32_t m_write = m_read | 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000;
+    constexpr uint32_t m_full = m_write | 0x40000 | 0x80000;
+    const auto mask_of = [](uint8_t g)
+    {
+        return (g & fs::grant_admin) ? m_full : (g & fs::grant_write) ? m_write : (g & fs::grant_read) ? m_read : 0u;
+    };
+    // A folder's ACEs are inherited by what is made in it (FILE_INHERIT | DIRECTORY_INHERIT).
+    const uint32_t inherit = directory ? 0x1 | 0x2 : 0;
+    xdr::writer body;
+    uint32_t n = 0;
+    const auto add = [&](uint32_t flags, uint32_t mask, std::string who)
+    {
+        if (!mask)
+            return;
+        body.u32(0);   // ACE4_ACCESS_ALLOWED_ACE_TYPE
+        body.u32(flags | inherit);
+        body.u32(mask);
+        body.opaque(who);
+        ++n;
+    };
+    add(0, m_full, "OWNER@");
+    if (!v.caller.empty())
+        add(0, mask_of(v.caller_grants), v.caller + "@" + m_cfg.domain);
+    for (const auto& [name, g] : v.named)
+    {
+        if (name == "*")
+            add(0, mask_of(g), "EVERYONE@");
+        else if (name.starts_with("group:"))
+            add(0x40, mask_of(g), name.substr(6) + "@" + m_cfg.domain);   // ACE4_IDENTIFIER_GROUP
+        else
+            add(0, mask_of(g), name + "@" + m_cfg.domain);
+    }
+    xdr::writer w;
+    w.u32(n);
+    w.raw(body.out());
+    return w.take();
+}
+
 std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<uint32_t>& want, uint32_t uid,
-                              uint32_t gid, uint64_t change) const
+                              uint32_t gid, uint64_t change, const attr_extras* x) const
 {
     std::vector<uint32_t> got;
     xdr::writer v;
@@ -1049,9 +1095,17 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
     const bool dir = f.directory || n.directory;
     const int64_t mtime = n.mtime_ms ? n.mtime_ms : 0;
     const auto& sup = supported(m_minor);
+    // Shown as set where NFS, SFTP or SMB3 POSIX set them; the caller's own ids and the share's default mode otherwise.
+    const uint32_t show_uid = n.has_posix ? n.uid : uid, show_gid = n.has_posix ? n.gid : gid;
+    const uint32_t mode = n.has_posix ? n.mode & 07777
+                          : dir         ? (f.share.read_only ? 0555u : 0755u)
+                                        : (f.share.read_only ? 0444u : 0644u);
     for (uint32_t a = 0; a < 32 * std::max<size_t>(want.size(), 1); ++a)
     {
         if (!has(want, a) || !has(sup, a))
+            continue;
+        // Write-only (time_*_set), or needing what was not fetched (an ACL in a listing): not given.
+        if (a == fa_time_access_set || a == fa_time_modify_set || (a == fa_acl && !(x && x->acl)))
             continue;
         set(got, a);
         switch (a)
@@ -1068,7 +1122,15 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
             case fa_unique_handles:  v.boolean(true); break;
             case fa_lease_time:      v.u32(m_cfg.lease_secs); break;
             case fa_rdattr_error:    v.u32(ok); break;
-            case fa_aclsupport:      v.u32(0); break;
+            case fa_acl:             v.raw(x->aces); break;
+            case fa_aclsupport:      v.u32(1); break;   // ACL4_SUPPORT_ALLOW_ACL
+            case fa_archive:         v.boolean(!n.has_attrs || (n.attrs & 0x20)); break;
+            case fa_hidden:          v.boolean(n.has_attrs && (n.attrs & 0x2)); break;
+            case fa_system:          v.boolean(n.has_attrs && (n.attrs & 0x4)); break;
+            case fa_time_create:     put_time(v, n.created_ms ? n.created_ms : mtime); break;
+            case fa_quota_avail_hard:
+            case fa_quota_avail_soft: v.u64(x && x->space && x->total ? x->free : (1ull << 40)); break;
+            case fa_quota_used:      v.u64(x && x->space && x->total ? x->total - std::min(x->free, x->total) : 0); break;
             case fa_cansettime:      v.boolean(true); break;
             case fa_case_insensitive: v.boolean(!f.pseudo_root && !f.share.case_sensitive); break;
             case fa_case_preserving: v.boolean(true); break;
@@ -1084,15 +1146,15 @@ std::string connection::attrs(const fh& f, const fs::node& n, const std::vector<
             case fa_maxname:         v.u32(255); break;
             case fa_maxread:
             case fa_maxwrite:        v.u64(max_io); break;
-            case fa_mode:            v.u32(dir ? (f.share.read_only ? 0555 : 0755) : (f.share.read_only ? 0444 : 0644)); break;
+            case fa_mode:            v.u32(mode); break;
             case fa_no_trunc:        v.boolean(true); break;
             case fa_numlinks:        v.u32(dir ? 2 : 1); break;
-            case fa_owner:           v.opaque(std::to_string(uid)); break;
-            case fa_owner_group:     v.opaque(std::to_string(gid)); break;
+            case fa_owner:           v.opaque(std::to_string(show_uid)); break;
+            case fa_owner_group:     v.opaque(std::to_string(show_gid)); break;
             case fa_rawdev:          v.u32(0); v.u32(0); break;
             case fa_space_avail:
-            case fa_space_free:
-            case fa_space_total:     v.u64(1ull << 40); break;
+            case fa_space_free:      v.u64(x && x->space && x->total ? x->free : (1ull << 40)); break;
+            case fa_space_total:     v.u64(x && x->space && x->total ? x->total : (1ull << 40)); break;
             case fa_space_used:      v.u64(dir ? 4096 : (n.size + 4095) & ~uint64_t{4095}); break;
             case fa_time_access:     put_time(v, n.accessed_ms ? n.accessed_ms : mtime); break;
             case fa_time_delta:      v.u64(0); v.u32(1000000); break;
@@ -1130,6 +1192,74 @@ void connection::with_attrs(const std::shared_ptr<compound>& c, const fh& f, std
         return;
     }
     auto alive = m_alive;
+    // The share's space and the rights, fetched only for an ask that names what needs them.
+    const bool want_space = has(want, fa_space_avail) || has(want, fa_space_free) || has(want, fa_space_total) ||
+                            has(want, fa_quota_avail_hard) || has(want, fa_quota_avail_soft) || has(want, fa_quota_used);
+    const bool want_acl = has(want, fa_acl);
+    if (want_space || want_acl)
+    {
+        auto x = std::make_shared<attr_extras>();
+        const fh f2 = f;
+        const auto then = [this, alive, c, f2, want, cb, x]()
+        {
+            m_store.stat(who_for(f2.share), f2.share, f2.key, [this, alive, c, f2, want, cb, x](fs::node n)
+            {
+                if (!*alive)
+                    return;
+                if (n.err != fs::fs_err::ok)
+                {
+                    cb(status_of(n.err), {});
+                    return;
+                }
+                const auto give = [this, c, f2, n, want, cb, x](uint64_t ch)
+                {
+                    cb(ok, attrs(f2, n, want, c->uid, c->gid, ch, x.get()));
+                };
+                if (f2.directory)
+                    m_store.folder_change(who_for(f2.share), f2.share, f2.key, [alive, give](uint64_t ch)
+                    {
+                        if (*alive)
+                            give(ch);
+                    });
+                else
+                    give(static_cast<uint64_t>(n.mtime_ms) << 20 ^ n.size);
+            });
+        };
+        const auto with_acl = [this, alive, f2, want_acl, x, then]()
+        {
+            if (!want_acl)
+            {
+                then();
+                return;
+            }
+            m_store.rights(who_for(f2.share), f2.share, f2.key, [this, alive, f2, x, then](fs::fs_err e, fs::rights_view v)
+            {
+                if (!*alive)
+                    return;
+                if (e == fs::fs_err::ok)
+                {
+                    x->acl = true;
+                    x->aces = aces_of(v, f2.directory);
+                }
+                then();
+            });
+        };
+        if (!want_space)
+        {
+            with_acl();
+            return;
+        }
+        m_store.space(who_for(f.share), f.share, [alive, x, with_acl](uint64_t total, uint64_t free)
+        {
+            if (!*alive)
+                return;
+            x->space = true;
+            x->total = total;
+            x->free = free;
+            with_acl();
+        });
+        return;
+    }
     m_store.stat(who_for(f.share), f.share, f.key, [this, alive, c, f, want, cb](fs::node n)
     {
         if (!*alive)
@@ -2138,7 +2268,12 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
     xdr::reader v(vals);
     bool has_size = false;
     uint64_t size = 0;
-    int64_t atime = 0, mtime = 0;
+    int64_t atime = 0, mtime = 0, ctime_create = 0;
+    bool has_mode = false, has_owner = false;
+    uint32_t new_mode = 0, new_uid = 0, new_gid = 0;
+    bool owner_given = false, group_given = false;
+    // hidden, system, archive: each set or cleared (bit 0 set, bit 1 cleared) on what the file has.
+    uint32_t attr_on = 0, attr_off = 0;
     std::vector<uint32_t> set_bits;
     for (uint32_t a = 0; a < 32 * bits.size(); ++a)
     {
@@ -2147,9 +2282,39 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
         switch (a)
         {
             case fa_size:  has_size = true; size = v.u64(); break;
-            case fa_mode:  v.u32(); break;
+            case fa_mode:  has_mode = true; new_mode = v.u32(); break;
             case fa_owner:
-            case fa_owner_group: v.opaque(1024); break;
+            case fa_owner_group:
+            {
+                // A number, as Linux sends one over AUTH_SYS; a name (user@domain) is no owner this server keeps.
+                const std::string_view s = v.opaque(1024);
+                uint32_t id = 0;
+                const auto rc = std::from_chars(s.data(), s.data() + s.size(), id);
+                if (s.empty() || rc.ec != std::errc() || rc.ptr != s.data() + s.size())
+                {
+                    done(c, op_setattr, badowner);
+                    return;
+                }
+                has_owner = true;
+                (a == fa_owner ? new_uid : new_gid) = id;
+                (a == fa_owner ? owner_given : group_given) = true;
+                break;
+            }
+            case fa_archive:
+            case fa_hidden:
+            case fa_system:
+            {
+                const uint32_t bit = a == fa_archive ? 0x20u : a == fa_hidden ? 0x2u : 0x4u;
+                (v.boolean() ? attr_on : attr_off) |= bit;
+                break;
+            }
+            case fa_time_create:
+            {
+                const int64_t secs = static_cast<int64_t>(v.u64());
+                const uint32_t ns = v.u32();
+                ctime_create = secs * 1000 + ns / 1000000;
+                break;
+            }
             case fa_time_access_set:
             case fa_time_modify_set:
             {
@@ -2184,11 +2349,66 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
     const fh f = c->cur;
     const fs::who who = who_for(f.share);
     auto alive = m_alive;
-    const auto answer = [this, c, set_bits](fs::fs_err e)
+    const auto answer0 = [this, c, set_bits](fs::fs_err e)
     {
         xdr::writer w;
         put_bitmap(w, e == fs::fs_err::ok ? set_bits : std::vector<uint32_t>{});
         done(c, op_setattr, e == fs::fs_err::ok ? ok : status_of(e), w.out());
+    };
+    // Last the mode and owners, and the Windows attributes and the creation time, each kept in the fs part.
+    const auto answer = [this, alive, f, who, has_mode, new_mode, has_owner, new_uid, new_gid, owner_given,
+                         group_given, attr_on, attr_off, ctime_create, answer0](fs::fs_err e)
+    {
+        if (e != fs::fs_err::ok || f.directory || (!has_mode && !has_owner && !attr_on && !attr_off && !ctime_create))
+        {
+            answer0(e);
+            return;
+        }
+        const auto basics = [this, alive, f, who, attr_on, attr_off, ctime_create, answer0]()
+        {
+            if (!attr_on && !attr_off && !ctime_create)
+            {
+                answer0(fs::fs_err::ok);
+                return;
+            }
+            m_store.stat(who, f.share, f.key, [this, alive, f, who, attr_on, attr_off, ctime_create, answer0](fs::node n)
+            {
+                if (!*alive)
+                    return;
+                const uint32_t was = n.has_attrs ? n.attrs : 0x20;
+                const uint32_t now_attrs = (was | attr_on) & ~attr_off;
+                m_store.set_basics(who, f.share, f.key, ctime_create * 1000000, 0, 0, attr_on || attr_off, now_attrs,
+                                   [alive, answer0](fs::fs_err be)
+                {
+                    if (*alive)
+                        answer0(be == fs::fs_err::not_supported ? fs::fs_err::ok : be);
+                });
+            });
+        };
+        if (!has_mode && !has_owner)
+        {
+            basics();
+            return;
+        }
+        // An owner given alone keeps the group the file shows (and the other way round).
+        m_store.stat(who, f.share, f.key, [this, alive, f, who, has_mode, new_mode, has_owner, new_uid, new_gid,
+                                           owner_given, group_given, basics, answer0](fs::node n)
+        {
+            if (!*alive)
+                return;
+            const uint32_t uid = owner_given ? new_uid : n.has_posix ? n.uid : 1000;
+            const uint32_t gid = group_given ? new_gid : n.has_posix ? n.gid : 1000;
+            m_store.set_posix(who, f.share, f.key, has_mode, new_mode, has_owner, uid, gid,
+                              [alive, basics, answer0](fs::fs_err pe)
+            {
+                if (!*alive)
+                    return;
+                if (pe != fs::fs_err::ok && pe != fs::fs_err::not_supported)
+                    answer0(pe);
+                else
+                    basics();
+            });
+        });
     };
     const auto times = [this, alive, f, who, atime, mtime, answer]()
     {

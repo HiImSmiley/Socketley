@@ -153,6 +153,9 @@ struct node
     std::string finder;
     // A symbolic link's target ("rel:" or "abs:" and the path with '/' between names), empty for a file that is none.
     std::string link;
+    // A POSIX mode and owner NFS, SFTP or SMB3 POSIX set (shown back as they were set; the rights are the share's).
+    bool        has_posix{false};
+    uint32_t    mode{0}, uid{0}, gid{0};
 };
 
 // The largest named stream a file keeps (the store's stream area holds it whole).
@@ -457,6 +460,15 @@ public:
     {
         (void)w, (void)s, (void)key, (void)created_ns, (void)accessed_ns, (void)changed_ns, (void)set_attrs,
             (void)attrs;
+        cb(fs_err::not_supported);
+    }
+    // A file's POSIX mode and owner kept in the header's fs part, `set_mode` and `set_owner` saying which: what
+    // `chmod`, `chown`, `cp -a`, `rsync -a` and `tar -p` set over NFS and SFTP, shown back as they set it, while what
+    // the file's users may do stays the share's and IAM's.
+    virtual void set_posix(const who& w, const share& s, std::string key, bool set_mode, uint32_t mode, bool set_owner,
+                           uint32_t uid, uint32_t gid, std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)set_mode, (void)mode, (void)set_owner, (void)uid, (void)gid;
         cb(fs_err::not_supported);
     }
     // A file made a symbolic link to `target` (node::link's form), or one no more with `target` empty: the object's

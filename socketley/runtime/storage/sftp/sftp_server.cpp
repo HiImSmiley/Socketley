@@ -50,6 +50,10 @@ struct set_attrs
     uint64_t size{0};
     uint32_t atime{0};
     bool has_times{false};
+    bool has_perms{false};
+    uint32_t perms{0};
+    bool has_ids{false};
+    uint32_t uid{0}, gid{0};
 };
 
 bool read_attrs(ssh::wire_reader& r, set_attrs& a)
@@ -62,11 +66,15 @@ bool read_attrs(ssh::wire_reader& r, set_attrs& a)
     }
     if (flags & attr_uidgid)
     {
-        r.u32();
-        r.u32();
+        a.has_ids = true;
+        a.uid = r.u32();
+        a.gid = r.u32();
     }
     if (flags & attr_permissions)
-        r.u32();
+    {
+        a.has_perms = true;
+        a.perms = r.u32();
+    }
     if (flags & attr_acmodtime)
     {
         a.has_times = true;
@@ -252,11 +260,11 @@ std::string session::attrs_of(const fs::node& n, bool read_only) const
     ssh::wire_writer w;
     w.u32(attr_size | attr_uidgid | attr_permissions | attr_acmodtime);
     w.u64(n.directory ? 0 : n.size);
-    w.u32(m_uid);
-    w.u32(m_gid);
-    const uint32_t mode = !n.link.empty() ? 0120777
-                          : n.directory   ? (040000u | (read_only ? 0555u : 0755u))
-                                          : (0100000u | (read_only ? 0444u : 0644u));
+    w.u32(n.has_posix ? n.uid : m_uid);
+    w.u32(n.has_posix ? n.gid : m_gid);
+    const uint32_t perms = n.has_posix ? n.mode & 07777 : n.directory ? (read_only ? 0555u : 0755u)
+                                                                      : (read_only ? 0444u : 0644u);
+    const uint32_t mode = !n.link.empty() ? 0120777 : (n.directory ? 040000u : 0100000u) | perms;
     w.u32(mode);
     const int64_t m = n.mtime_ms / 1000;
     w.u32(static_cast<uint32_t>(n.accessed_ms ? n.accessed_ms / 1000 : m));
@@ -1234,25 +1242,44 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
         status(q, fx_ok);
         return;
     }
-    if ((a.has_size || a.has_times) && t.share.read_only)
+    if ((a.has_size || a.has_times || a.has_perms || a.has_ids) && t.share.read_only)
     {
         status(q, fx_permission_denied);
         return;
     }
     auto alive = m_alive;
-    const auto times = [this, alive, q, t, a]()
+    // Last the mode and owners, kept in the fs part (`chmod`, `chown`, `rsync -a`).
+    const auto finish = [this, alive, q, t, a]()
     {
-        if (!a.has_times || !a.atime)
+        if (!a.has_perms && !a.has_ids)
         {
             status(q, fx_ok);
             return;
         }
-        // The access time is kept; the modify time is the object's own, as SMB and NFS leave it.
-        m_store.set_basics(m_who, t.share, t.key, 0, static_cast<int64_t>(a.atime) * 1000000000, 0, false, 0,
-                           [this, alive, q](fs::fs_err e)
+        m_store.set_posix(m_who, t.share, t.key, a.has_perms, a.perms, a.has_ids, a.uid, a.gid,
+                          [this, alive, q](fs::fs_err e)
         {
             if (*alive)
                 status_of(q, e == fs::fs_err::not_supported ? fs::fs_err::ok : e);
+        });
+    };
+    const auto times = [this, alive, q, t, a, finish]()
+    {
+        if (!a.has_times || !a.atime)
+        {
+            finish();
+            return;
+        }
+        // The access time is kept; the modify time is the object's own, as SMB and NFS leave it.
+        m_store.set_basics(m_who, t.share, t.key, 0, static_cast<int64_t>(a.atime) * 1000000000, 0, false, 0,
+                           [this, alive, q, finish](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok && e != fs::fs_err::not_supported)
+                status_of(q, e);
+            else
+                finish();
         });
     };
     if (!a.has_size)

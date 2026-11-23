@@ -61,7 +61,9 @@ enum attr : uint32_t
 {
     fa_supported_attrs = 0, fa_type = 1, fa_fh_expire_type = 2, fa_change = 3, fa_size = 4, fa_link_support = 5,
     fa_symlink_support = 6, fa_named_attr = 7, fa_fsid = 8, fa_unique_handles = 9, fa_lease_time = 10,
-    fa_rdattr_error = 11, fa_aclsupport = 13, fa_cansettime = 15, fa_case_insensitive = 16, fa_case_preserving = 17,
+    fa_rdattr_error = 11, fa_acl = 12, fa_aclsupport = 13, fa_archive = 14, fa_cansettime = 15,
+    fa_case_insensitive = 16, fa_case_preserving = 17, fa_hidden = 25, fa_quota_avail_hard = 38,
+    fa_quota_avail_soft = 39, fa_quota_used = 40, fa_system = 46, fa_time_create = 50,
     fa_chown_restricted = 18, fa_filehandle = 19, fa_fileid = 20, fa_files_avail = 21, fa_files_free = 22,
     fa_files_total = 23, fa_homogeneous = 24, fa_maxfilesize = 27, fa_maxlink = 28, fa_maxname = 29, fa_maxread = 30,
     fa_maxwrite = 31, fa_mode = 33, fa_no_trunc = 34, fa_numlinks = 35, fa_owner = 36, fa_owner_group = 37,

@@ -165,6 +165,10 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
             if (name == header_stream_afp && data.size() >= 48)
                 n.finder = data.substr(16, 32);
         n.link = fs.link;
+        n.has_posix = fs.has_posix;
+        n.mode = fs.mode;
+        n.uid = fs.uid;
+        n.gid = fs.gid;
     }
     return n;
 }
@@ -3893,6 +3897,58 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
     });
 }
 
+void storage_backing::set_posix(const fs::who& w, const fs::share& s, std::string key, bool set_mode, uint32_t mode,
+                                bool set_owner, uint32_t uid, uint32_t gid, std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, set_mode, mode, set_owner, uid, gid, cb](open_result o)
+    {
+        if (o.fd >= 0)
+            m_run.m_loop.close_fd(o.fd);
+        if (o.status != st::ok)
+        {
+            cb(err_of(o.status));
+            return;
+        }
+        decoded_header::fs_fields fs = o.fs;
+        const decoded_header::fs_fields before = fs;
+        // A mode set alone keeps the owner it had (none: the default owner's 1000), and an owner set alone the mode.
+        if (!fs.has_posix)
+        {
+            fs.mode = 0;
+            fs.uid = fs.gid = 1000;
+        }
+        if (set_mode)
+            fs.mode = mode & 07777;
+        if (set_owner)
+        {
+            fs.uid = uid;
+            fs.gid = gid;
+        }
+        fs.has_posix = true;
+        if (fs.has_posix == before.has_posix && fs.mode == before.mode && fs.uid == before.uid && fs.gid == before.gid)
+        {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        header_change ch;
+        ch.what  = header_change::kind::fs;
+        ch.value = encode_fs_part(fs);
+        ch.who   = m_run.origin_of(*c);
+        if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+            live->take_fs(fs);
+        m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [cb](st r, std::string)
+        {
+            cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+        });
+    });
+}
+
 void storage_backing::set_link(const fs::who& w, const fs::share& s, std::string key, std::string target,
                                std::function<void(fs::fs_err)> cb)
 {
@@ -5191,6 +5247,8 @@ bool storage_run::nfs_start(std::string& err)
     }
     cfg.fh_key.assign(key, sizeof key);
     cfg.records_path = dir + "/nfs-clients." + std::to_string(m_store.shard());
+    if (const std::string domains(m_owner.get_domain()); !domains.empty())
+        cfg.domain = domains.substr(0, domains.find(','));
     ::OPENSSL_cleanse(key, sizeof key);
     cfg.write_verifier.resize(8);
     if (RAND_bytes(reinterpret_cast<unsigned char*>(cfg.write_verifier.data()), 8) != 1)
