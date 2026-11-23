@@ -2603,6 +2603,7 @@ project "fuzz_dns"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/shared/dns/wire.cpp",
+        "socketley/runtime/dns/dns_access.cpp",
         "socketley/runtime/dns/dns_zone.cpp",
         "socketley/shared/dns/svcb.cpp",
         "socketley/runtime/dns/dns_answer.cpp",

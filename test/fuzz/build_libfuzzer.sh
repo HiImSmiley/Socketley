@@ -144,7 +144,7 @@ want fuzz_s3_sigv4 && build fuzz_s3_sigv4 "$ROOT/test/fuzz/fuzz_s3_sigv4.cpp" \
 want fuzz_bucket_policy && build fuzz_bucket_policy "$ROOT/test/fuzz/fuzz_bucket_policy.cpp" \
     "$ROOT/socketley/runtime/storage/bucket_policy.cpp"
 want fuzz_dns && build fuzz_dns "$ROOT/test/fuzz/fuzz_dns.cpp" "$ROOT/socketley/shared/dns/wire.cpp" \
-    "$ROOT/socketley/runtime/dns/dns_zone.cpp" "$ROOT/socketley/runtime/dns/dns_answer.cpp" \
+    "$ROOT/socketley/runtime/dns/dns_access.cpp" "$ROOT/socketley/runtime/dns/dns_zone.cpp" "$ROOT/socketley/runtime/dns/dns_answer.cpp" \
     "$ROOT/socketley/shared/dns/svcb.cpp" \
     "$ROOT/socketley/runtime/dns/dns_sign.cpp" "$ROOT/socketley/shared/dns/canonical.cpp" "$ROOT/socketley/shared/crypto/jws.cpp" \
     "$ROOT/socketley/shared/crypto/key_file.cpp" "$ROOT/socketley/shared/util/base64.cpp" \

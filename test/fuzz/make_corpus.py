@@ -2700,8 +2700,22 @@ def _dns_query(n, t, edns=True, flags=0x0100, qclass=1):
     return b"\0" + m
 
 
+def _recursion(value, mesh, kind, addr):
+    return b"\x02" + value.encode() + b"\n" + mesh.encode() + b"\n" + bytes([kind]) + bytes(addr)
+
+
 def dns_seeds():
     return {
+        # The recursion switch (first byte 2): --recursion, the mesh's blocks, the client.
+        "rec_local_this": _recursion("local", "", 0, [127, 0, 0, 1]),
+        "rec_local_tunnel": _recursion("local", "", 0, [127, 0, 0, 2]),
+        "rec_lan_private": _recursion("lan", "", 0, [192, 168, 1, 7]),
+        "rec_lan_public": _recursion("lan", "", 0, [8, 8, 8, 8]),
+        "rec_lan_mapped_tunnel": _recursion("lan", "", 1, [0] * 10 + [255, 255, 127, 0, 0, 2]),
+        "rec_block_v6": _recursion("2001:db8::/32", "", 1, [0x20, 0x01, 0x0d, 0xb8] + [0] * 11 + [1]),
+        "rec_mesh": _recursion("mesh", "100.64.0.0/10,fd7a:115c:a1e0::/48", 0, [100, 64, 3, 4]),
+        "rec_wide": _recursion("0.0.0.0/0", "", 0, [1, 2, 3, 4]),
+        "rec_unix": _recursion("10.0.0.0/8", "", 2, []),
         "a": _dns_query("example.com", 1),
         "alias": _dns_query("www.example.com", 1),
         "wildcard": _dns_query("x.w.example.com", 1),

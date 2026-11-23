@@ -6,7 +6,9 @@
 // changes.
 //
 // The first byte chooses: even, the rest is a query answered from a fixed zone over UDP and over TCP; odd, the rest
-// is a zone file, and when it is one, every name in it is asked for.
+// is a zone file, and when it is one, every name in it is asked for; 2, the rest is --recursion's value, a line of the
+// mesh's blocks and a client (a byte: IPv4, IPv6 or a unix socket's, then its address) -- whether the client's
+// question is resolved or answered as by a stranger.
 //
 // Properties checked, beyond "did it crash":
 //   * a reply is a response (QR) with the query's ID, and never larger than its transport allows: 512 bytes without
@@ -15,12 +17,19 @@
 //     forward, and its counts are the records it holds;
 //   * a reply's question is the query's, byte for byte;
 //   * answering is deterministic: the same query, the same bytes;
-//   * a zone accepted holds only names at or below its apex, and parsing it again gives the same zone.
+//   * a zone accepted holds only names at or below its apex, and parsing it again gives the same zone;
+//   * --recursion never takes a block wider than /8 or /16, an address on the internet is resolved for only inside a
+//     block it names, a visitor a tunnel hands on from the rest of 127/8 likewise, and a unix socket's peer only
+//     with local or lan.
 #include "fuzz_common.h"
+#include "runtime/dns/dns_access.h"
 #include "runtime/dns/dns_answer.h"
+#include "shared/net/peer_address.h"
+#include "shared/util/text_list.h"
 #include "shared/dns/wire.h"
 #include "runtime/dns/dns_zone.h"
 
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -155,6 +164,61 @@ void check_zone(const uint8_t* data, size_t len)
     }
 }
 
+void check_recursion(const uint8_t* d, size_t n)
+{
+    std::string_view rest(reinterpret_cast<const char*>(d), n);
+    const auto line = [&] {
+        const size_t at = rest.find('\n');
+        const std::string_view l = rest.substr(0, at);
+        rest = at == std::string_view::npos ? std::string_view() : rest.substr(at + 1);
+        return l;
+    };
+    const std::string_view text = line(), mesh = line();
+    dn::recursion_access a;
+    std::string why;
+    if (!dn::parse_recursion(text, a, why))
+    {
+        FUZZ_CHECK(!why.empty(), "a --recursion refused without a word");
+        return;
+    }
+    FUZZ_CHECK(a.any(), "a --recursion taken that admits nobody");
+    for (const auto& b : a.blocks)
+        FUZZ_CHECK(!(b.family == AF_INET && b.bits < 8) && !(b.family == AF_INET6 && b.bits < 16),
+                   "a block wider than /8 or /16 taken: an open resolver");
+    for (std::string_view m = mesh; !m.empty();)
+        if (socketley::ip_block b; socketley::ip_block::parse(socketley::trim_blanks(socketley::take_item(m)), b))
+            a.mesh_blocks.push_back(b);
+
+    sockaddr_storage peer{};
+    const uint8_t kind = rest.empty() ? 0 : static_cast<uint8_t>(rest[0]) % 3;
+    const std::string_view addr = rest.empty() ? rest : rest.substr(1);
+    if (kind == 0)
+    {
+        auto& v4 = reinterpret_cast<sockaddr_in&>(peer);
+        v4.sin_family = AF_INET;
+        std::memcpy(&v4.sin_addr, addr.data(), std::min<size_t>(addr.size(), 4));
+    }
+    else if (kind == 1)
+    {
+        auto& v6 = reinterpret_cast<sockaddr_in6&>(peer);
+        v6.sin6_family = AF_INET6;
+        std::memcpy(&v6.sin6_addr, addr.data(), std::min<size_t>(addr.size(), 16));
+    }
+    else
+        peer.ss_family = AF_UNIX;
+    if (!a.admits(peer))
+        return;
+    const auto* sa = reinterpret_cast<const sockaddr*>(&peer);
+    const bool named = socketley::ip_block::any_contains(a.blocks, sa) ||
+                       (a.mesh && socketley::ip_block::any_contains(a.mesh_blocks, sa));
+    if (peer.ss_family == AF_UNIX)
+        FUZZ_CHECK(a.local || a.lan, "a unix socket's peer resolved for without local or lan");
+    else if (socketley::scope_of(sa) == socketley::address_scope::global)
+        FUZZ_CHECK(named, "an address on the internet resolved for that no block names");
+    else if (socketley::is_loopback(peer) && !socketley::is_entrance_hop(peer))
+        FUZZ_CHECK(named, "a tunnel's visitor from 127/8 resolved for as this machine");
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -162,7 +226,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     fuzz::set_current(data, size);
     if (size < 1)
         return 0;
-    if (data[0] & 1)
+    if (data[0] == 2)
+        check_recursion(data + 1, size - 1);
+    else if (data[0] & 1)
         check_zone(data + 1, size - 1);
     else
         check_query(data + 1, size - 1);
