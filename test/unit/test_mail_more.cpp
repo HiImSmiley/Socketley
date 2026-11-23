@@ -360,7 +360,9 @@ TEST_CASE("search: what a client looks for is found decoded, and what an attachm
     const mime::part root = mime::parse(msg);
     // A quoted-printable soft break, and a charset undone.
     CHECK(body_has(msg, head, &root, "extraordinarily"));
-    CHECK(body_has(msg, head, &root, "GRÜßE AUS KÖLN") == false);
+    // Unicode letters fold as ASCII ones do (text::casefold, ß as ss): the capitals find the text.
+    CHECK(body_has(msg, head, &root, "GRÜSSE AUS KÖLN"));
+    CHECK(body_has(msg, head, &root, "GRÜßE AUS KÖLN"));
     CHECK(body_has(msg, head, &root, "Grüße aus Köln"));
     CHECK(body_has(msg, head, &root, "schöne gäste"));
     // As written, too.
