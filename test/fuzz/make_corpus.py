@@ -2791,6 +2791,10 @@ def mdns_seeds():
     return {
         "q_host_a": _mdns(0, 0, 0, [("nas.local", 1, 1)]),
         "q_two": _mdns(0, 0, 0, [("nas.local", 1, 1), (ptr, 28, 1)]),
+        # A question whose name points into the header (found by the jetson's fuzz run): its legacy reply repeated the
+        # pointer, which there points at the reply's flags.
+        "q_pointer_to_header": bytes.fromhex("00000000000002000000007800036e6173056c6f63616c0000010001c002000000000000"
+                                             "036e6173056c6f63616c000001003ec00c001c0001"),
         "q_services": _mdns(0, 0, 0, [("_services._dns-sd._udp.local", 12, 1)]),
         "q_webdav_ptr": _mdns(0, 0x1234, 0, [("_webdav._tcp.local", 12, 1)]),
         "q_instance_any": _mdns(0, 7, 0, [(b"\x0cfiles on nas" + _dns_name("_webdav._tcp.local"), 255, 0x8001)]),

@@ -24,6 +24,7 @@ namespace
 constexpr uint32_t group_addr = 0xE00000FBu;   // 224.0.0.251
 constexpr uint32_t host_ttl = 120, service_ttl = 4500;   // RFC 6762 10
 constexpr uint16_t cache_flush = 0x8000;
+constexpr size_t max_packet = 9000;   // RFC 6762 17
 constexpr std::string_view local_wire{"\x05local\x00", 7};
 constexpr std::string_view services_wire{"\x09_services\x07_dns-sd\x04_udp\x05local\x00", 30};
 
@@ -157,7 +158,7 @@ bool one_shot(std::string_view name, uint16_t qtype, int timeout_ms, std::vector
         pollfd p{fd, POLLIN, 0};
         if (::poll(&p, 1, static_cast<int>(left)) <= 0)
             break;
-        uint8_t buf[9000];
+        uint8_t buf[max_packet];
         sockaddr_in from{};
         socklen_t fl = sizeof from;
         const ssize_t n = ::recvfrom(fd, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
@@ -452,8 +453,12 @@ std::string responder::reply(const uint8_t* q, size_t n, bool legacy, bool& unic
                 p = after + 10 + dns::rd16(f + 8);
             }
         body += rr;
+        // The question as read, its name whole: a compression pointer copied from the query points elsewhere here.
         if (legacy)
-            questions.append(reinterpret_cast<const char*>(q + at), next + 4 - at);
+        {
+            questions.append(name);
+            questions.append(reinterpret_cast<const char*>(q + next), 4);
+        }
         at = next + 4;
     }
     if (count == 0)
@@ -472,6 +477,9 @@ std::string responder::reply(const uint8_t* q, size_t n, bool legacy, bool& unic
         msg += questions;
     }
     msg += body;
+    // No more than a packet may hold (RFC 6762 17): a query of many pointers to one long name asks for more.
+    if (msg.size() > max_packet)
+        return {};
     return msg;
 }
 
@@ -507,7 +515,7 @@ void responder::run()
         pollfd p{m_fd, POLLIN, 0};
         if (::poll(&p, 1, 250) <= 0)
             continue;
-        uint8_t buf[9000];
+        uint8_t buf[max_packet];
         alignas(cmsghdr) char cbuf[128];
         sockaddr_in from{};
         iovec io{buf, sizeof buf};
