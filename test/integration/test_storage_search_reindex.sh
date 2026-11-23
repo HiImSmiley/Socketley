@@ -34,17 +34,19 @@ for b in alpha beta; do
     curl -s -X PUT "$U/$b" -o /dev/null
     for i in $(seq 1 300); do printf 'x' | curl -s -X PUT --data-binary @- "$U/$b/dir$((i % 7))/report-$i.txt" -o /dev/null; done
 done
+# Every shard's count: stat_of reads the first shard's alone.
+unready() { "$BIN" stats st 2>/dev/null | awk -F: '$1=="search_unready" {n += $2} END {print n+0}'; }
 ui() { curl -s "$U/~ui/search?q=$1" | jq_py 'print(len(d["results"]), d.get("more"), sorted(x["key"] for x in d["results"])[:5])'; }
-for _ in $(seq 1 100); do [ "$(stat_of st search_unready)" = 0 ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do [ "$(unready)" = 0 ] && break; sleep 0.1; done
 before=$(ui report-29); before_wide=$(ui report-2)
-same "the indexes hold the libraries before" "$(stat_of st search_unready) $(ui report-29 | cut -d' ' -f1)" "0 22"
+same "the indexes hold the libraries before" "$(unready) $(ui report-29 | cut -d' ' -f1)" "0 22"
 out=$("$BIN" search-reindex st 2>&1)
 same "search-reindex names the library indexes it makes again" "$(echo "$out" | grep -c 'library indexes to make again')" "1"
 during=$(ui report-29)
 printf 'y' | curl -s -X PUT --data-binary @- "$U/alpha/late/latecomer.txt" -o /dev/null
-for _ in $(seq 1 200); do [ "$(stat_of st search_unready)" = 0 ] && break; sleep 0.1; done
+for _ in $(seq 1 200); do [ "$(unready)" = 0 ] && break; sleep 0.1; done
 same "searches answer the same while it runs" "$during" "$before"
-same "and every library is ready again" "$(stat_of st search_unready)" "0"
+same "and every library is ready again" "$(unready)" "0"
 same "the same after it, a search past the 200 a page holds too" "$(ui report-29) | $(ui report-2)" "$before | $before_wide"
 # A change is gathered up to a second before its batch is written.
 late=""; for _ in $(seq 1 50); do late=$(curl -s "$U/~ui/search?q=latecomer" | jq_py 'print([x["key"] for x in d["results"] if not x.get("dir")])'); [ "$late" = "['late/latecomer.txt']" ] && break; sleep 0.1; done

@@ -595,9 +595,10 @@ void name_index::answer(std::string_view request, std::function<void(std::string
             reply({});
             return;
         }
-        // A bucket this shard has no state for was made since the start and holds none of its keys.
+        // A bucket this shard has no state for was made since the start and holds none of its keys -- once the index
+        // has started: before it, no bucket has a state, and each is listed.
         const auto it = m_buckets.find(o.bucket);
-        o.ready = m_on && m_store.has_bucket(o.bucket) &&
+        o.ready = m_on && m_started && m_store.has_bucket(o.bucket) &&
                   (it == m_buckets.end() || (it->second.ready && it->second.now));
         if (o.ready && it != m_buckets.end())
         {
@@ -729,7 +730,7 @@ uint64_t name_index::unready() const
     for (const bucket_info& bi : m_store.buckets())
     {
         const auto it = m_buckets.find(bi.name);
-        n += !m_on || (it != m_buckets.end() && !it->second.ready);
+        n += !m_on || !m_started || (it != m_buckets.end() && !it->second.ready);
     }
     return n;
 }
