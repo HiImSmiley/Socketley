@@ -14,6 +14,7 @@
 #include "../../shared/http/http_url.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
+#include "../../shared/storage/s3_client.h"
 #include "../../shared/storage/s3_sigv4.h"
 #include "../../shared/util/logging.h"
 
@@ -27,15 +28,6 @@ constexpr int64_t a_day = 86'400'000;
 // A body read this much at a time when TLS keeps it from going by splice.
 constexpr size_t body_piece = 256u << 10;
 
-std::string amz_date_now()
-{
-    char buf[32];
-    const std::time_t t = std::time(nullptr);
-    std::tm tm{};
-    gmtime_r(&t, &tm);
-    std::strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm);
-    return buf;
-}
 
 }   // namespace
 
@@ -166,33 +158,10 @@ void archiver::start(const std::string& name)
     });
     const uint64_t len = static_cast<uint64_t>(st.st_size);
     const std::string key = "/" + m_bucket + "/" + m_prefix + name;
-    const std::string date = amz_date_now();
-    const std::vector<std::pair<std::string, std::string>> headers = {
-        {"host", m_peer->target().authority()},
-        {"x-amz-date", date},
-        {"x-amz-content-sha256", "UNSIGNED-PAYLOAD"},
-        {"content-length", std::to_string(len)}};
-    std::vector<socketley::s3::header_field> fields;
-    for (const auto& [n, v] : headers)
-        fields.push_back({n, v});
-    if (!cred.session_token.empty())
-        fields.push_back({"x-amz-security-token", cred.session_token});
-    socketley::s3::sign_input in;
-    in.method = "PUT";
-    in.raw_path = key;
-    in.headers = fields;
-    in.payload_hash = "UNSIGNED-PAYLOAD";
-    in.access_key = cred.access_key;
-    in.secret = cred.secret;
-    in.region = cred.region;
-    in.amz_date = date;
+    // The one signed head of a storage's clients (H11).
     socketley::http_request rq;
-    rq.head = "PUT " + key + " HTTP/1.1\r\n";
-    for (const auto& [n, v] : headers)
-        rq.head += n + ": " + v + "\r\n";
-    if (!cred.session_token.empty())
-        rq.head += "x-amz-security-token: " + cred.session_token + "\r\n";
-    rq.head += "authorization: " + socketley::s3::sign(in) + "\r\nuser-agent: socketley-metrics\r\n\r\n";
+    rq.head = socketley::storage::signed_head(m_peer->target(), cred, "PUT", key, {}, {}, static_cast<int64_t>(len),
+                                              "socketley-metrics");
     rq.answer_secs = 60;
     if (!m_peer->target().tls)
     {

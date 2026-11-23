@@ -21,6 +21,7 @@
 #include <vector>
 #include <sys/stat.h>
 
+#include "../../shared/storage/storage_target.h"
 #include "sync_index.h"
 
 #include "../../shared/loop/event_loop.h"
@@ -58,13 +59,7 @@ struct sync_stats
 };
 
 // What signs for a target and where its bucket is.
-struct sync_credentials
-{
-    std::string access_key;
-    std::string secret;
-    std::string session_token;
-    std::string region{"us-east-1"};
-};
+using sync_credentials = socketley::storage::storage_credentials;
 
 // Reads a credentials file: `key = value` lines, '#' to the end of a line a comment.
 bool read_sync_credentials(const std::string& path, sync_credentials& out, std::string& why);

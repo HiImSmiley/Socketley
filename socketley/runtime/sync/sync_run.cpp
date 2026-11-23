@@ -24,6 +24,7 @@
 #include "../../shared/storage/s3_sigv4.h"
 #include "../storage/s3_names.h"
 #include "../../shared/http/url.h"
+#include "../../shared/storage/s3_client.h"
 #include "../../shared/storage/storage_target.h"
 
 namespace socketley::sync
@@ -69,15 +70,6 @@ constexpr uint32_t watch_buf_size = 64 * 1024;
 constexpr uint32_t watch_mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_ATTRIB | IN_CREATE |
                                 IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK;
 
-std::string amz_date_now()
-{
-    char buf[32];
-    const std::time_t t = std::time(nullptr);
-    std::tm tm{};
-    gmtime_r(&t, &tm);
-    std::strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm);
-    return buf;
-}
 
 // The text of the first <name> element of an S3 answer, empty when it has none.
 std::string xml_text(std::string_view xml, std::string_view name)
@@ -218,14 +210,7 @@ std::string encode_key(std::string_view key)
 bool read_sync_credentials(const std::string& path, sync_credentials& out, std::string& why)
 {
     // The one credentials file of a storage's clients (S18).
-    socketley::storage::storage_credentials c;
-    if (!socketley::storage::read_storage_credentials(path, c, why))
-        return false;
-    out.access_key = std::move(c.access_key);
-    out.secret = std::move(c.secret);
-    out.session_token = std::move(c.session_token);
-    out.region = std::move(c.region);
-    return true;
+    return socketley::storage::read_storage_credentials(path, out, why);
 }
 
 sync_run::sync_run(sync_instance& rt, event_loop& loop)
@@ -831,37 +816,10 @@ http_request sync_run::signed_request(const target& t, std::string_view method, 
                                       std::string body) const
 {
     const std::string key = "/" + t.bucket + "/" + encode_key(key_of(rel));
-    std::vector<std::pair<std::string, std::string>> headers;
-    const std::string date = amz_date_now();
-    headers.emplace_back("host", t.http.authority());
-    headers.emplace_back("x-amz-date", date);
-    headers.emplace_back("x-amz-content-sha256", "UNSIGNED-PAYLOAD");
-    if (!t.cred.session_token.empty())
-        headers.emplace_back("x-amz-security-token", t.cred.session_token);
-    for (auto& h : extra)
-        headers.push_back(std::move(h));
-
-    std::vector<socketley::s3::header_field> fields;
-    fields.reserve(headers.size());
-    for (const auto& [n, v] : headers)
-        fields.push_back({n, v});
-    socketley::s3::sign_input in;
-    in.method       = method;
-    in.raw_path     = key;
-    in.raw_query    = query;
-    in.headers      = fields;
-    in.payload_hash = "UNSIGNED-PAYLOAD";
-    in.access_key   = t.cred.access_key;
-    in.secret       = t.cred.secret;
-    in.region       = t.cred.region;
-    in.amz_date     = date;
-
+    // The one signed head of a storage's clients (H11).
     http_request rq;
-    rq.head = std::string(method) + " " + key + (query.empty() ? "" : "?" + std::string(query)) + " HTTP/1.1\r\n";
-    for (const auto& [n, v] : headers)
-        rq.head += n + ": " + v + "\r\n";
-    rq.head += "authorization: " + socketley::s3::sign(in) + "\r\nconnection: keep-alive\r\n";
-    rq.head += "user-agent: socketley-sync\r\n\r\n";
+    rq.head = socketley::storage::signed_head(t.http, t.cred, method, key, std::string(query), std::move(extra), -1,
+                                              "socketley-sync");
     rq.body = std::move(body);
     rq.answer_secs = answer_secs;
     return rq;
@@ -1308,30 +1266,8 @@ bool sync_run::idle(const target& t) const
 http_request sync_run::signed_bucket_request(const target& t, std::string_view query) const
 {
     const std::string path = "/" + t.bucket;
-    const std::string date = amz_date_now();
-    std::vector<std::pair<std::string, std::string>> headers = {
-        {"host", t.http.authority()}, {"x-amz-date", date}, {"x-amz-content-sha256", "UNSIGNED-PAYLOAD"}};
-    if (!t.cred.session_token.empty())
-        headers.emplace_back("x-amz-security-token", t.cred.session_token);
-    std::vector<socketley::s3::header_field> fields;
-    for (const auto& [n, v] : headers)
-        fields.push_back({n, v});
-    socketley::s3::sign_input in;
-    in.method       = "GET";
-    in.raw_path     = path;
-    in.raw_query    = query;
-    in.headers      = fields;
-    in.payload_hash = "UNSIGNED-PAYLOAD";
-    in.access_key   = t.cred.access_key;
-    in.secret       = t.cred.secret;
-    in.region       = t.cred.region;
-    in.amz_date     = date;
     http_request rq;
-    rq.head = "GET " + path + "?" + std::string(query) + " HTTP/1.1\r\n";
-    for (const auto& [n, v] : headers)
-        rq.head += n + ": " + v + "\r\n";
-    rq.head += "authorization: " + socketley::s3::sign(in) + "\r\nconnection: keep-alive\r\n";
-    rq.head += "user-agent: socketley-sync\r\n\r\n";
+    rq.head = socketley::storage::signed_head(t.http, t.cred, "GET", path, std::string(query), {}, -1, "socketley-sync");
     rq.answer_secs = answer_secs;
     return rq;
 }

@@ -17958,7 +17958,14 @@ lines, plus
 .B session_token
 and
 .B region
-when they are needed.
+when they are needed; or the storage runtime's own
+.B \-\-credentials
+form, a
+.BI [ user ]
+line and
+.IB ACCESS_KEY : SECRET
+lines, of which the first is used, so one file serves a storage and its
+clients (sync, mail's archive, a stream's tiered storage, a metrics archive).
 .B #
 begins a comment. A file that other users may read is refused, at create and at
 every read:

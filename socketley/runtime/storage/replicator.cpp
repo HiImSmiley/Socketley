@@ -15,6 +15,7 @@
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/storage/s3_client.h"
 #include "../../shared/storage/s3_sigv4.h"
 #include "../../shared/util/hex.h"
 #include "../../shared/util/base64.h"
@@ -43,15 +44,6 @@ std::string version_key(std::string_view bucket, std::string_view key, std::stri
 }
 
 // The time a signature is dated with, as x-amz-date gives it.
-std::string amz_date_now()
-{
-    const std::time_t now = std::time(nullptr);
-    struct tm tm{};
-    ::gmtime_r(&now, &tm);
-    char buf[17];
-    std::strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &tm);
-    return buf;
-}
 
 // The text of the first <name> element in a small answer, empty when there is none.
 std::string element_text(std::string_view xml, std::string_view name)
@@ -1038,34 +1030,13 @@ std::string signed_s3_head(const replication_target& t, std::string_view method,
                            const std::string& query, std::vector<std::pair<std::string, std::string>> headers,
                            uint64_t length, std::string_view agent)
 {
-    const std::string date = amz_date_now();
-    headers.emplace_back("host", t.http.authority());
-    headers.emplace_back("x-amz-date", date);
-    headers.emplace_back("x-amz-content-sha256", "UNSIGNED-PAYLOAD");
-    if (method != "DELETE" || length != 0)
-        headers.emplace_back("content-length", std::to_string(length));
-    std::vector<s3::header_field> fields;
-    fields.reserve(headers.size());
-    for (const auto& [n, v] : headers)
-        fields.push_back({n, v});
-    s3::sign_input in;
-    in.method       = method;
-    in.raw_path     = path;
-    in.raw_query    = query;
-    in.headers      = fields;
-    in.payload_hash = "UNSIGNED-PAYLOAD";
-    in.access_key   = t.access_key;
-    in.secret       = t.secret;
-    in.region       = t.region;
-    in.amz_date     = date;
-    std::string head(method);
-    head += " " + path + (query.empty() ? "" : "?" + query) + " HTTP/1.1\r\n";
-    for (const auto& [n, v] : headers)
-        head += n + ": " + v + "\r\n";
-    head += "authorization: " + s3::sign(in) + "\r\nconnection: keep-alive\r\nuser-agent: ";
-    head += agent;
-    head += "\r\n\r\n";
-    return head;
+    // The one signed head of a storage's clients (H11); a DELETE of nothing says no length.
+    socketley::storage::storage_credentials c;
+    c.access_key = t.access_key;
+    c.secret = t.secret;
+    c.region = t.region;
+    return socketley::storage::signed_head(t.http, c, method, path, query, std::move(headers),
+                                           method == "DELETE" && length == 0 ? -1 : static_cast<int64_t>(length), agent);
 }
 
 std::string target_object_path(const http_target& t, std::string_view bucket, std::string_view key)
