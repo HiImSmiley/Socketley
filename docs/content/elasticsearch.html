@@ -11,10 +11,10 @@ curl -H 'Authorization: ApiKey SECRET' -X PUT localhost:9200/logs -H 'Content-Ty
 <h2>What carries over</h2>
 <div class="feats">
 <div><b>Queries</b><p><code>match</code>, <code>multi_match</code>, <code>bool</code>, <code>term</code>, <code>range</code>, <code>query_string</code>, <code>prefix</code>, <code>wildcard</code>, <code>fuzzy</code>, <code>exists</code>, geo queries and <code>knn</code>.</p></div>
-<div><b>Aggregations</b><p><code>terms</code>, histograms and date histograms, ranges, stats, cardinality, percentiles, nested under each other.</p></div>
+<div><b>Aggregations</b><p><code>terms</code>, histograms and date histograms, ranges, filters, min, max, avg, sum, stats, cardinality, <code>top_hits</code>, <code>missing</code> and <code>global</code>, nested up to four deep.</p></div>
 <div><b>Analysis</b><p>Language analyzers with their stemmers and stop words; kuromoji, nori and smartcn map onto the CJK dictionaries.</p></div>
 <div><b>Vectors</b><p>A <code>dense_vector</code> field is searched by <code>knn</code>; <code>index_options.type</code> chooses int8 (the default), <code>bbq_hnsw</code> or plain <code>hnsw</code>.</p></div>
-<div><b>Highlighting and suggest</b><p><code>highlight</code> with its tags, <code>suggest</code> completions, <code>collapse</code> on a field.</p></div>
+<div><b>Highlighting and suggest</b><p><code>highlight</code> with its tags, the <code>term</code> suggester (only words a search could find), <code>collapse</code> on a field.</p></div>
 <div><b>Operations</b><p><code>_refresh</code>, <code>_flush</code> and <code>_forcemerge</code> answer; a write is visible once its task is done, <code>refresh=wait_for</code> waits for it.</p></div>
 </div>
 
@@ -23,12 +23,13 @@ curl -H 'Authorization: ApiKey SECRET' -X PUT localhost:9200/logs -H 'Content-Ty
 <li><code>keyword</code> compares regardless of case, as Meilisearch's facets do.</li>
 <li>Time zones are offsets such as <code>+01:00</code>, not names.</li>
 <li>An analyzer, tokenizer or filter the index cannot be is refused by name, never replaced by another.</li>
-<li>Scores are BM25 as Lucene computes it, with idf from each partition of an index.</li>
-<li>No scripts (Painless, <code>script_score</code>), ingest pipelines, snapshots, ILM, SQL or <code>_geo_distance</code> sorting. For old data use <code>--keep</code> with day indexes and <code>--archive</code>.</li>
+<li>Scores are BM25 as Lucene computes it, its statistics summed over every partition of an index.</li>
+<li>A document whose <code>_acl</code> holds none of a key's tokens is not there for that key: not found, counted, aggregated or suggested from.</li>
+<li>No scripts (Painless, <code>script_score</code>), ingest pipelines, snapshots, ILM, SQL, <code>percentiles</code>, the completion suggester or <code>_geo_distance</code> sorting. For old data use <code>--keep</code> with day indexes and <code>--archive</code>.</li>
 <li>A cluster of <code>--nodes</code> keeps a full copy on every node; a follower answers a write with a redirect to the leader.</li>
 </ul>
 
 <h2>Moving the data</h2>
 <pre class="code">elasticdump --input=http://old:9200/logs --output=http://localhost:9200/logs --type=mapping
 elasticdump --input=http://old:9200/logs --output=http://localhost:9200/logs --type=data --headers='{"Authorization":"ApiKey SECRET"}'</pre>
-<p>Any tool that reads with scroll and writes with <code>_bulk</code> does the same. Fluent Bit, Vector and Logstash outputs of type <code>elasticsearch</code> write to the runtime as they are; Grafana reads it with its Elasticsearch data source.</p>
+<p>Any tool that reads with scroll and writes with <code>_bulk</code> does the same. Fluent Bit's and Vector's <code>elasticsearch</code> outputs write to the runtime as they are; Grafana reads it with its Elasticsearch data source, its empty query <code>*</code> every document.</p>
