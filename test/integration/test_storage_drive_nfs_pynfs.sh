@@ -69,6 +69,7 @@ EXPECTED=$(cat <<'LIST'
 1.DELEG24	FATTR4_OPEN_ARGUMENTS (the delegation-extensions attribute) is not offered
 1.DELEG25	FATTR4_OPEN_ARGUMENTS (the delegation-extensions attribute) is not offered
 1.COMP5	pynfs itself: xdrlib3 will not encode the undefined op 0, so nothing reaches the server
+1.RECC3	RFC 8881 18.51.3 is a MUST of the client; enforced only during grace, where OPEN/LOCK without reclaim already answer GRACE
 LIST
 )
 
