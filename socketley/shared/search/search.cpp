@@ -1185,13 +1185,37 @@ private:
     void build_nodes();
     bitmap match_set(const std::vector<bool>& active);
     doc_match& match_of(ordinal o);
-    uint32_t level_of(const node& n, ordinal o) const
+    // A document's typo level in a node.  A node asked about for many documents has its three levels made flat sets
+    // once, a bit each, rather than searched three times a document.
+    uint32_t level_of(const node& n, ordinal o)
     {
+        const size_t k = static_cast<size_t>(&n - m_nodes.data());
+        if (m_level_sets.size() < m_nodes.size())
+        {
+            m_level_sets.resize(m_nodes.size());
+            m_level_asked.resize(m_nodes.size(), 0);
+        }
+        if (!m_level_sets[k] && ++m_level_asked[k] > 4096)
+        {
+            auto sets = std::make_unique<std::vector<scope_set>>();
+            for (uint8_t l = 0; l < 3; ++l)
+                sets->emplace_back(n.level[l]);
+            m_level_sets[k] = std::move(sets);
+        }
+        if (const auto& sets = m_level_sets[k])
+        {
+            for (uint8_t l = 0; l < 3; ++l)
+                if ((*sets)[l].contains(o))
+                    return l;
+            return 99;
+        }
         for (uint8_t l = 0; l < 3; ++l)
             if (n.level[l].contains(o))
                 return l;
         return 99;
     }
+    std::vector<std::unique_ptr<std::vector<scope_set>>> m_level_sets;   // per node, once asked often
+    std::vector<uint32_t> m_level_asked;
     void positions_of(const node& n, uint8_t level, ordinal o, bool last_word, std::vector<uint32_t>& out);
     // A document's rank under one rule; its key and details only where `detail`, for the head of a bucket.
     score_part rank_of(const std::string& rule, rule_kind kind, ordinal o, bool detail);
