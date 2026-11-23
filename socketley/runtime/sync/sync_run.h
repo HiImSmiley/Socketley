@@ -20,6 +20,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../../shared/util/path_filter.h"
+
 #include "../../shared/storage/s3_client.h"
 #include <sys/stat.h>
 
@@ -197,7 +199,8 @@ private:
     void carried(target& t, lane& l, const job& j, std::string etag);
     void refused(target& t, lane& l, const job& j, const socketley::http_answer& a);
     // Whether `rel` is one of --exclude's patterns.
-    bool excluded(const std::string& rel) const;
+    // Whether --exclude keeps `rel` out (shared/util/path_filter.h); `dir` where it is known to be a folder.
+    bool excluded(const std::string& rel, bool dir = false) const;
 
     // ── the storage's side, for --mode inout: listed, set against the index and this side, and brought here ──
     struct remote_obj
@@ -265,7 +268,7 @@ private:
     hash_pool      m_resolver;
     sync_index     m_index;
     std::vector<target> m_targets;
-    std::vector<std::string> m_exclude;
+    path_filter::exclude_list m_exclude;
 
     // The walk in progress, and what it has seen, so what it has not seen is what is gone.
     bool m_walking{false};

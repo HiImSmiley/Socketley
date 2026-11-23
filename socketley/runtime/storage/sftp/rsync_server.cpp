@@ -1,5 +1,7 @@
 #include "rsync_server.h"
 
+#include "../../../shared/storage/block_delta.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -82,38 +84,6 @@ std::vector<std::string> words_of(std::string_view s)
     if (in_word)
         out.push_back(std::move(cur));
     return out;
-}
-
-// rsync's rolling checksum (checksum.c get_checksum1): over signed bytes.
-uint32_t sum1(const char* p, size_t n)
-{
-    uint32_t s1 = 0, s2 = 0;
-    for (size_t i = 0; i < n; ++i)
-    {
-        s1 += static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(p[i])));
-        s2 += s1;
-    }
-    return (s1 & 0xffff) + (s2 << 16);
-}
-
-// A block's strong checksum: MD5 of the seed (little-endian, where there is one) and the block, as protocol 30's
-// proper seed order has it.
-std::string sum2(const char* p, size_t n, uint32_t seed)
-{
-    unsigned char out[EVP_MAX_MD_SIZE];
-    unsigned int len = 0;
-    EVP_MD_CTX* c = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(c, EVP_md5(), nullptr);
-    if (seed)
-    {
-        const unsigned char s[4] = {static_cast<unsigned char>(seed), static_cast<unsigned char>(seed >> 8),
-                                    static_cast<unsigned char>(seed >> 16), static_cast<unsigned char>(seed >> 24)};
-        EVP_DigestUpdate(c, s, 4);
-    }
-    EVP_DigestUpdate(c, p, n);
-    EVP_DigestFinal_ex(c, out, &len);
-    EVP_MD_CTX_free(c);
-    return std::string(reinterpret_cast<char*>(out), len);
 }
 
 // The flags of a compressed token stream (token.c): the end of a file, a block's number whole or relative to the run
@@ -1357,34 +1327,26 @@ void rsync_server::generate_file(size_t i, const target& t, std::function<void()
 
 void rsync_server::send_sums(size_t i, const target& t, uint64_t size, uint16_t iflags, std::function<void()> next)
 {
-    // rsync's block size: 700 bytes up to 490,000, else about the square root, a multiple of 8, at most 128 KiB.
-    uint64_t bl = 700;
-    if (size > 700ull * 700ull)
-    {
-        uint64_t r = 1;
-        while (r * r < size)
-            r <<= 1;
-        while ((r >> 1) * (r >> 1) >= size)
-            r >>= 1;
-        bl = std::min<uint64_t>((r + 7) & ~uint64_t{7}, 1u << 17);
-    }
-    basis b;
-    b.blength = static_cast<int32_t>(bl);
-    b.count = static_cast<int32_t>((size + bl - 1) / bl);
-    b.remainder = static_cast<int32_t>(size % bl);
-    if (b.count > (1 << 24))
+    // rsync's blocks of the drive's copy (shared/storage/block_delta.h).
+    const block_delta::layout l = block_delta::layout_for(size);
+    if (l.count > (1 << 24))
     {
         next();
         return;
     }
+    basis b;
+    b.blength = static_cast<int32_t>(l.block);
+    b.count = static_cast<int32_t>(l.count);
+    b.remainder = static_cast<int32_t>(l.remainder);
     struct pass
     {
+        explicit pass(block_delta::layout l, uint32_t seed) : sig(l, seed) {}
         rsync::writer w;
-        std::string block;
+        block_delta::signer sig;
         uint64_t off{0};
         bool whole{false};
     };
-    auto p = std::make_shared<pass>();
+    auto p = std::make_shared<pass>(l, m_seed);
     p->w.i32(b.count);
     p->w.i32(b.blength);
     p->w.i32(16);
@@ -1402,11 +1364,12 @@ void rsync_server::send_sums(size_t i, const target& t, uint64_t size, uint16_t 
             return;
         if (p->off >= size)
         {
-            if (!p->block.empty())
-            {
-                p->w.i32(static_cast<int32_t>(sum1(p->block.data(), p->block.size())));
-                p->w.raw(sum2(p->block.data(), p->block.size(), m_seed));
-            }
+            if (!p->whole)
+                p->sig.finish([p](const block_delta::block_sum& s)
+                {
+                    p->w.i32(static_cast<int32_t>(s.weak));
+                    p->w.raw(s.strong);
+                });
             if (p->whole)
                 m_basis.erase(i);
             else
@@ -1432,7 +1395,6 @@ void rsync_server::send_sums(size_t i, const target& t, uint64_t size, uint16_t 
                 // The drive's copy cannot be read: the file is asked for whole after all.
                 p->off = UINT64_MAX;
                 p->whole = true;
-                p->block.clear();
                 p->w = rsync::writer();
                 for (int k = 0; k < 4; ++k)
                     p->w.i32(0);
@@ -1440,20 +1402,11 @@ void rsync_server::send_sums(size_t i, const target& t, uint64_t size, uint16_t 
                 return;
             }
             p->off += got.size();
-            std::string_view rest = got;
-            const auto bl = static_cast<size_t>(b.blength);
-            while (!rest.empty())
+            p->sig.add(got, [p](const block_delta::block_sum& s)
             {
-                const size_t take = std::min(rest.size(), bl - p->block.size());
-                p->block.append(rest.substr(0, take));
-                rest.remove_prefix(take);
-                if (p->block.size() == bl)
-                {
-                    p->w.i32(static_cast<int32_t>(sum1(p->block.data(), bl)));
-                    p->w.raw(sum2(p->block.data(), bl, m_seed));
-                    p->block.clear();
-                }
-            }
+                p->w.i32(static_cast<int32_t>(s.weak));
+                p->w.raw(s.strong);
+            });
             (*step)();
         });
     };
@@ -2595,7 +2548,7 @@ bool rsync_server::serve_requests()
 }
 
 // A file read and sent a piece at a time; where the client offered blocks, each piece searched for them as it comes
-// with rsync's rolling checksum, so what is held is a piece and a block whatever the file's size. Tokens as rsync
+// (shared/storage/block_delta.h), so what is held is a piece and a block whatever the file's size. Tokens as rsync
 // writes them (plain, or compressed with -z), the file's MD5 after.
 void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
                              std::shared_ptr<std::vector<std::pair<uint32_t, std::string>>> sums, int32_t blength,
@@ -2608,104 +2561,34 @@ void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
     put(m_w.take());
     struct pass
     {
-        std::string buf;           // the file's bytes from a piece read before on
-        size_t lit{0}, i{0};       // in buf: where the literal not yet sent begins, where the search is
-        uint32_t s1{0}, s2{0};     // the rolling sums of the block at i
-        bool rolled{false};
         uint64_t off{0};           // read so far
-        std::unordered_multimap<uint32_t, size_t> by;
         std::unique_ptr<token_out> out;
+        std::unique_ptr<block_delta::matcher> search;
         md5_state md5;
     };
     auto p = std::make_shared<pass>();
     p->out = std::make_unique<token_out>(m_zip);
+    std::vector<block_delta::block_sum> offered;
+    if (blength > 0)
+    {
+        offered.reserve(sums->size());
+        for (auto& [weak, strong] : *sums)
+            offered.push_back({weak, std::move(strong)});
+    }
+    token_out* out = p->out.get();
+    p->search = std::make_unique<block_delta::matcher>(
+        std::move(offered), static_cast<uint32_t>(std::max<int32_t>(blength, 0)),
+        static_cast<uint32_t>(std::max<int32_t>(remainder, 0)), m_seed, 16, chunk,
+        [this, out](std::string_view bytes) { out->literal(bytes, m_w); },
+        [this, out](uint32_t k) { out->block(static_cast<int32_t>(k), m_w); });
     auto alive = m_alive;
     const target t = e.where;
     const uint64_t size = e.size;
-    const bool delta = !sums->empty() && blength > 0;
-    const size_t bl = delta ? static_cast<size_t>(blength) : 0;
-    const size_t last_len = remainder ? static_cast<size_t>(remainder) : bl;
-    if (delta)
-    {
-        p->by.reserve(sums->size());
-        for (size_t k = 0; k < sums->size(); ++k)
-            p->by.emplace((*sums)[k].first, k);
-    }
-    const auto byte = [](const std::string& f, size_t at) {
-        return static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(f[at])));
-    };
-    // The search over what is held: a block found is sent as its number with the literal before it, the bytes it
-    // rolled past sent as a literal once a chunk of them gathers; at the end the client's short last block, and the rest.
-    const auto search = [this, p, sums, bl, last_len, byte](bool final)
-    {
-        std::string& f = p->buf;
-        const auto strong_is = [&](size_t at, size_t len, size_t k) {
-            const std::string& strong = (*sums)[k].second;
-            return sum2(f.data() + at, len, m_seed).compare(0, strong.size(), strong) == 0;
-        };
-        const auto find = [&](size_t at, size_t len, uint32_t weak) -> int64_t {
-            const auto range = p->by.equal_range(weak);
-            for (auto it = range.first; it != range.second; ++it)
-            {
-                const size_t k = it->second;
-                if ((k + 1 == sums->size() ? last_len : bl) == len && strong_is(at, len, k))
-                    return static_cast<int64_t>(k);
-            }
-            return -1;
-        };
-        while (p->i + bl <= f.size())
-        {
-            if (!p->rolled)
-            {
-                p->s1 = p->s2 = 0;
-                for (size_t j = 0; j < bl; ++j)
-                {
-                    p->s1 += byte(f, p->i + j);
-                    p->s2 += p->s1;
-                }
-                p->rolled = true;
-            }
-            if (const int64_t k = find(p->i, bl, (p->s1 & 0xffff) + (p->s2 << 16)); k >= 0)
-            {
-                p->out->literal(std::string_view(f).substr(p->lit, p->i - p->lit), m_w);
-                p->out->block(static_cast<int32_t>(k), m_w);
-                p->i += bl;
-                p->lit = p->i;
-                p->rolled = false;
-                continue;
-            }
-            if (p->i + bl == f.size())
-                break;
-            const uint32_t out = byte(f, p->i), in = byte(f, p->i + bl);
-            p->s1 = p->s1 - out + in;
-            p->s2 = p->s2 - static_cast<uint32_t>(bl) * out + p->s1;
-            ++p->i;
-            // What the search has passed is no block's start: sent once a chunk of it gathers.
-            if (p->i - p->lit >= chunk)
-            {
-                p->out->literal(std::string_view(f).substr(p->lit, p->i - p->lit), m_w);
-                p->lit = p->i;
-            }
-        }
-        if (!final)
-            return;
-        if (last_len != bl && f.size() - p->lit >= last_len)
-        {
-            const size_t at = f.size() - last_len;
-            if (const int64_t k = find(at, last_len, sum1(f.data() + at, last_len)); k >= 0)
-            {
-                p->out->literal(std::string_view(f).substr(p->lit, at - p->lit), m_w);
-                p->out->block(static_cast<int32_t>(k), m_w);
-                p->lit = f.size();
-            }
-        }
-        p->out->literal(std::string_view(f).substr(p->lit), m_w);
-        p->lit = f.size();
-    };
     auto step = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> w_step = step;
     const auto end_file = [this, p]()
     {
+        p->search->finish();
         p->out->end(m_w);
         m_w.raw(p->md5.end());
         put(m_w.take());
@@ -2713,7 +2596,7 @@ void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
         run();
         kick();
     };
-    *step = [this, alive, t, size, delta, p, w_step, search, end_file]()
+    *step = [this, alive, t, size, p, w_step, end_file]()
     {
         // Held by what calls it next, not by itself, so it goes once nothing will.
         auto step = w_step.lock();
@@ -2723,13 +2606,11 @@ void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
             return;
         if (p->off >= size)
         {
-            if (delta)
-                search(true);
             end_file();
             return;
         }
         const auto len = static_cast<uint32_t>(std::min<uint64_t>(read_piece, size - p->off));
-        m_store.read(m_who, t.share, t.key, p->off, len, [this, alive, delta, p, step, search, end_file](fs::fs_err e, std::string got)
+        m_store.read(m_who, t.share, t.key, p->off, len, [this, alive, p, step, end_file](fs::fs_err e, std::string got)
         {
             if (!*alive)
                 return;
@@ -2738,24 +2619,12 @@ void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
                 // A file that changed or went: what was sent ends here, which the client's checksum then refuses.
                 put_msg(rsync::msg_error, "rsync: a file could not be read to its end\n");
                 m_failed = true;
-                if (delta)
-                    search(true);
                 end_file();
                 return;
             }
             p->off += got.size();
             p->md5.add(got);
-            if (delta)
-            {
-                // What was sent or matched let go of once a piece, so the buffer holds about a piece and a block.
-                p->buf.erase(0, p->lit);
-                p->i -= p->lit;
-                p->lit = 0;
-                p->buf.append(got);
-                search(false);
-            }
-            else
-                p->out->literal(got, m_w);
+            p->search->feed(got);
             put(m_w.take());
             // The next piece once the client's window has room for it.
             if (m_out.pending() > (4u << 20))

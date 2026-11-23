@@ -19257,8 +19257,19 @@ line. A pattern with a slash is matched against the whole path below
 .BR \-\-dir ,
 and its
 .B *
-crosses slashes. Nothing that matches is carried, and a matching directory is
-not walked.
+crosses slashes. A pattern that begins with a slash, such as
+.BR /build ,
+is matched from the top of
+.B \-\-dir
+alone, where
+.B *
+stays within one folder and
+.B **
+crosses folders, as rsync matches it. A pattern that ends with a slash, such as
+.BR cache/ ,
+names directories only. Nothing that matches is carried, and a matching
+directory is not walked. rsync's push to the storage applies the same matcher to
+its filter rules.
 .PP
 .B "What it remembers."
 A sync keeps an index of what it last carried, in

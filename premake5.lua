@@ -3517,7 +3517,8 @@ project "fuzz_rsync"
         "test/fuzz/fuzz_common.h",
         "socketley/runtime/storage/sftp/rsync_server.cpp",
         "socketley/runtime/storage/sftp/rsync_wire.cpp",
-        "socketley/runtime/storage/sftp/rsync_filter.cpp",
+        "socketley/shared/storage/block_delta.cpp",
+        "socketley/shared/util/path_filter.cpp",
         "socketley/shared/net/ssh_connection.cpp",
         "socketley/shared/net/ssh_transport.cpp",
         "socketley/shared/crypto/ssh_cipher.cpp",
@@ -5397,7 +5398,7 @@ project "test_watched_file"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
-project "test_rsync_filter"
+project "test_block_delta"
     kind "ConsoleApp"
     language "C++"
     cppdialect "C++latest"
@@ -5410,8 +5411,43 @@ project "test_rsync_filter"
     }
 
     files {
-        "test/unit/test_rsync_filter.cpp",
-        "socketley/runtime/storage/sftp/rsync_filter.cpp"
+        "test/unit/test_block_delta.cpp",
+        "socketley/shared/storage/block_delta.cpp"
+    }
+    links(tls_libs())
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+project "test_path_filter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_path_filter.cpp",
+        "socketley/shared/util/path_filter.cpp"
     }
 
     filter "configurations:Debug"

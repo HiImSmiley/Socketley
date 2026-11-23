@@ -455,7 +455,8 @@ want fuzz_sftp && build fuzz_sftp "$ROOT/test/fuzz/fuzz_sftp.cpp" -I"$ROOT/test/
 want fuzz_rsync && build fuzz_rsync "$ROOT/test/fuzz/fuzz_rsync.cpp" -I"$ROOT/test/unit" \
     "$ROOT/socketley/runtime/storage/sftp/rsync_server.cpp" \
     "$ROOT/socketley/runtime/storage/sftp/rsync_wire.cpp" \
-    "$ROOT/socketley/runtime/storage/sftp/rsync_filter.cpp" \
+    "$ROOT/socketley/shared/util/path_filter.cpp" \
+    "$ROOT/socketley/shared/storage/block_delta.cpp" \
     "$ROOT/socketley/shared/net/ssh_connection.cpp" \
     "$ROOT/socketley/shared/net/ssh_transport.cpp" \
     "$ROOT/socketley/shared/crypto/ssh_cipher.cpp" \

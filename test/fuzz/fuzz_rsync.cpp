@@ -16,7 +16,7 @@
 
 #include "fuzz_common.h"
 #include "../unit/fs_memory_backing.h"
-#include "runtime/storage/sftp/rsync_filter.h"
+#include "shared/util/path_filter.h"
 #include "runtime/storage/sftp/rsync_server.h"
 #include "shared/net/ssh_connection.h"
 #include "shared/net/ssh_transport.h"
@@ -47,7 +47,7 @@ EVP_PKEY* host_key()
 
 void filters(std::string_view in)
 {
-    storage::rsync::filter_list f;
+    path_filter::rule_list f;
     std::string why;
     size_t at = 0;
     bool rules = true;
@@ -75,7 +75,7 @@ void filters(std::string_view in)
                 FUZZ_CHECK(v >= -1 && v <= 1, "a filter verdict that is none");
             }
         if (line.find_first_of("*?[\\") == std::string_view::npos)
-            FUZZ_CHECK(storage::rsync::wildmatch(line, line), "a plain pattern did not match its own text");
+            FUZZ_CHECK(path_filter::wildmatch(line, line), "a plain pattern did not match its own text");
     }
 }
 

@@ -4,7 +4,7 @@
 // for checksums, zlibx for -z), the file list both ways, and the files -- rebuilt from the client's literals and the
 // drive's blocks, or given with rsync's rolling checksums against the client's blocks a piece at a time, so a file the
 // client mostly has costs its changed blocks and no file is held whole. --delete removes what the client's filter
-// rules do not shield (rsync_filter.h). Paths are the drive's (sftp_paths.h); a file's modification time is kept as
+// rules do not shield (shared/util/path_filter.h). Paths are the drive's (sftp_paths.h); a file's modification time is kept as
 // its x-amz-meta-mtime, as rclone keeps it, since the object's own time is its commit's.
 #include <cstdint>
 #include <deque>
@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "rsync_filter.h"
+#include "../../../shared/util/path_filter.h"
 #include "rsync_wire.h"
 #include "sftp_paths.h"
 #include "../../../shared/net/ssh_connection.h"
@@ -154,7 +154,7 @@ private:
     std::string m_last_name;
     int m_ids_left{0};
     std::vector<std::string> m_filters;
-    rsync::filter_list m_rules;
+    path_filter::rule_list m_rules;
     std::string m_rules_why;   // a rule this side cannot apply, after which --delete removes nothing
     bool m_rules_said{false};
     // -z as zlibx, and a pushed file's compressed tokens as they are read.

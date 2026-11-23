@@ -1,9 +1,9 @@
-#include "rsync_filter.h"
+#include "path_filter.h"
 
 #include <cctype>
 #include <optional>
 
-namespace socketley::storage::rsync
+namespace socketley::path_filter
 {
 
 namespace
@@ -40,7 +40,32 @@ bool known_class(std::string_view name)
     return false;
 }
 
-int wild(std::string_view p, size_t pi, std::string_view t, size_t ti)
+// Whether the class opened at `at` is closed: its first member (after '!' or '^') may be ']', a backslash quotes
+// the next character, and "[:name:]" is one member.
+bool class_closes(std::string_view p, size_t at)
+{
+    size_t i = at + 1;
+    if (i < p.size() && (p[i] == '!' || p[i] == '^'))
+        ++i;
+    if (i < p.size() && p[i] == ']')
+        ++i;
+    for (; i < p.size(); ++i)
+    {
+        if (p[i] == '\\')
+            ++i;
+        else if (p[i] == '[' && i + 1 < p.size() && p[i + 1] == ':')
+        {
+            const size_t close = p.find(":]", i + 2);
+            if (close != std::string_view::npos)
+                i = close + 1;
+        }
+        else if (p[i] == ']')
+            return true;
+    }
+    return false;
+}
+
+int wild(std::string_view p, size_t pi, std::string_view t, size_t ti, bool across_all)
 {
     for (; pi < p.size(); ++pi, ++ti)
     {
@@ -58,12 +83,12 @@ int wild(std::string_view p, size_t pi, std::string_view t, size_t ti)
                     return no;
                 continue;
             case '?':
-                if (tc == '/')
+                if (tc == '/' && !across_all)
                     return no;
                 continue;
             case '*':
             {
-                bool across = false;
+                bool across = across_all;
                 if (pi + 1 < p.size() && p[pi + 1] == '*')
                 {
                     while (pi + 1 < p.size() && p[pi + 1] == '*')
@@ -76,7 +101,7 @@ int wild(std::string_view p, size_t pi, std::string_view t, size_t ti)
                     return across || t.find('/', ti) == std::string_view::npos ? yes : no;
                 for (; ti < t.size(); ++ti)
                 {
-                    const int m = wild(p, pi, t, ti);
+                    const int m = wild(p, pi, t, ti, across_all);
                     if (m != no)
                     {
                         if (!across || m != abort_to_starstar)
@@ -89,6 +114,13 @@ int wild(std::string_view p, size_t pi, std::string_view t, size_t ti)
             }
             case '[':
             {
+                // fnmatch takes a '[' with no ']' to close it as itself, which sync's patterns always had.
+                if (across_all && !class_closes(p, pi))
+                {
+                    if (tc != '[')
+                        return no;
+                    continue;
+                }
                 if (++pi >= p.size())
                     return abort_all;
                 bool negated = false;
@@ -154,7 +186,7 @@ int wild(std::string_view p, size_t pi, std::string_view t, size_t ti)
                     if (pi >= p.size())
                         return abort_all;
                 } while (p[pi] != ']');
-                if (matched == negated || tc == '/')
+                if (matched == negated || (tc == '/' && !across_all))
                     return no;
                 continue;
             }
@@ -184,12 +216,12 @@ bool wild_at(std::string_view p, std::string_view t, int where)
     if (where > 0)
     {
         const auto tail = trailing(t, where);
-        return tail && wild(p, 0, *tail, 0) == yes;
+        return tail && wild(p, 0, *tail, 0, false) == yes;
     }
-    int m = wild(p, 0, t, 0);
+    int m = wild(p, 0, t, 0, false);
     if (m != yes && where < 0 && m != abort_all)
         for (size_t i = 0; i < t.size(); ++i)
-            if (t[i] == '/' && (m = wild(p, 0, t, i + 1)) != no && m != abort_to_starstar)
+            if (t[i] == '/' && (m = wild(p, 0, t, i + 1, false)) != no && m != abort_to_starstar)
                 break;
     return m == yes;
 }
@@ -213,10 +245,15 @@ constexpr std::string_view cvs_default =
 
 bool wildmatch(std::string_view pattern, std::string_view text)
 {
-    return wild(pattern, 0, text, 0) == yes;
+    return wild(pattern, 0, text, 0, false) == yes;
 }
 
-void filter_list::push(rule r, std::string_view pattern)
+bool wildmatch_across(std::string_view pattern, std::string_view text)
+{
+    return wild(pattern, 0, text, 0, true) == yes;
+}
+
+void rule_list::push(rule r, std::string_view pattern)
 {
     if (pattern.size() > 1 && pattern.back() == '/')
     {
@@ -240,7 +277,7 @@ void filter_list::push(rule r, std::string_view pattern)
     m_rules.push_back(std::move(r));
 }
 
-bool filter_list::add(std::string_view text, std::string& why)
+bool rule_list::add(std::string_view text, std::string& why)
 {
     if (text.empty())
         return true;
@@ -310,7 +347,7 @@ bool filter_list::add(std::string_view text, std::string& why)
     return true;
 }
 
-bool filter_list::matches(const rule& r, std::string_view name, bool dir, std::string_view abs) const
+bool rule_list::matches(const rule& r, std::string_view name, bool dir, std::string_view abs) const
 {
     const bool hit = !r.negate;
     if (name.empty())
@@ -360,7 +397,7 @@ bool filter_list::matches(const rule& r, std::string_view name, bool dir, std::s
     return !hit;
 }
 
-int filter_list::check(std::string_view name, bool dir, std::string_view abs, bool skip_perishable) const
+int rule_list::check(std::string_view name, bool dir, std::string_view abs, bool skip_perishable) const
 {
     while (!name.empty() && name.front() == '/')
         name.remove_prefix(1);
@@ -378,4 +415,60 @@ int filter_list::check(std::string_view name, bool dir, std::string_view abs, bo
     return 0;
 }
 
-}   // namespace socketley::storage::rsync
+void exclude_list::add(std::string_view text)
+{
+    // A pattern of slashes alone names nothing (before, as now).
+    if (text.find_first_not_of('/') == std::string_view::npos)
+        return;
+    pattern p;
+    if (text.size() > 1 && text.front() == '/')
+    {
+        p.anchored = true;
+        text.remove_prefix(1);
+    }
+    if (text.size() > 1 && text.back() == '/')
+    {
+        p.folder = true;
+        text.remove_suffix(1);
+    }
+    if (text.empty())
+        return;
+    p.text = std::string(text);
+    p.slash = p.text.find('/') != std::string::npos;
+    m_patterns.push_back(std::move(p));
+}
+
+bool exclude_list::excluded(std::string_view rel, bool dir) const
+{
+    for (const pattern& p : m_patterns)
+    {
+        // Each leading part of the path -- every folder on the way, then the entry itself -- in turn.
+        for (size_t from = 0;;)
+        {
+            const size_t slash = rel.find('/', from);
+            const size_t end = slash == std::string_view::npos ? rel.size() : slash;
+            const bool folder = slash != std::string_view::npos || dir;
+            if (!p.folder || folder)
+            {
+                bool hit;
+                if (p.anchored)
+                    // From the top, rsync's way: '*' within one part, "**" across.
+                    hit = wildmatch(p.text, rel.substr(0, end));
+                else if (p.slash)
+                    // As it always matched: the path from the top, its wildcards taking '/' too.
+                    hit = wildmatch_across(p.text, rel.substr(0, end));
+                else
+                    // One part, at any depth.
+                    hit = wildmatch_across(p.text, rel.substr(from, end - from));
+                if (hit)
+                    return true;
+            }
+            if (slash == std::string_view::npos)
+                break;
+            from = slash + 1;
+        }
+    }
+    return false;
+}
+
+}   // namespace socketley::path_filter

@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <fnmatch.h>
 #include <climits>
 #include <cstdlib>
 #include <linux/openat2.h>
@@ -362,12 +361,12 @@ bool sync_run::start(std::string& why)
         while (!one.empty() && (one.back() == ' ' || one.back() == '\t'))
             one.remove_suffix(1);
         if (!one.empty())
-            m_exclude.emplace_back(one);
+            m_exclude.add(one);
     }
 
     // What is being brought from the storage is no file of this side's until it is whole.
     if (pulls())
-        m_exclude.emplace_back(temp_dir);
+        m_exclude.add(temp_dir);
 
     m_stats.indexed = m_index.size();
     // A host given by name is resolved on the pool's thread, whose answers wake this loop only once it is attached.
@@ -482,28 +481,11 @@ size_t sync_run::open_connections() const
     return n;
 }
 
-bool sync_run::excluded(const std::string& rel) const
+bool sync_run::excluded(const std::string& rel, bool dir) const
 {
     // Every folder on the way down is asked too, so a key the storage lists under an excluded folder is out as the
-    // walk keeps it out.
-    std::string part;
-    for (const auto& pat : m_exclude)
-    {
-        // A pattern with no slash names an entry at any depth, as a .gitignore line does.
-        const bool whole = pat.find('/') != std::string::npos;
-        for (size_t from = 0;;)
-        {
-            const size_t slash = rel.find('/', from);
-            const size_t end = slash == std::string::npos ? rel.size() : slash;
-            part.assign(rel, whole ? 0 : from, whole ? end : end - from);
-            if (::fnmatch(pat.c_str(), part.c_str(), 0) == 0)
-                return true;
-            if (slash == std::string::npos)
-                break;
-            from = slash + 1;
-        }
-    }
-    return false;
+    // walk keeps it out; a pattern with no slash names an entry at any depth, as a .gitignore line does.
+    return m_exclude.excluded(rel, dir);
 }
 
 std::string sync_run::key_of(const std::string& rel) const
@@ -585,7 +567,7 @@ bool sync_run::walk_slice()
         if (!is_file && de.is_directory(ec) && !ec)
         {
             // An excluded directory is not walked at all, so `node_modules` or `.git` keeps its whole tree out.
-            if (excluded(rel))
+            if (excluded(rel, true))
                 m_iter->disable_recursion_pending();
             else if (!de.is_symlink(ec))
                 watch_dir(rel);
@@ -805,7 +787,7 @@ void sync_run::on_watch(int64_t res)
             continue;
         const std::string leaf(name, ::strnlen(name, ev.len));
         const std::string rel = w->second.empty() ? leaf : w->second + "/" + leaf;
-        if (excluded(rel))
+        if (excluded(rel, (ev.mask & IN_ISDIR) != 0))
             continue;
         if (ev.mask & IN_ISDIR)
         {

@@ -914,6 +914,9 @@ Three more come with the fleet:
   its machine, a file's time kept as its `x-amz-meta-mtime`, both directions matched against the other side's
   blocks a piece at a time at any size, `-z` (zlibx), `--delete` that keeps what the client's filter rules shield,
   and incremental recursion. `-H`, `-A` and `-X` are refused.
+- sync `--exclude`: a pattern that begins with `/` is matched from the top of `--dir` (rsync's way, `**` across
+  folders), and one that ends with `/` names directories only; the matcher is shared with rsync's filter rules
+  (`shared/util/path_filter`). Every pattern that worked before matches as it did.
 - **NFSv4.1 and 4.2 on `--nfs`**: the shares that name `nfs`, beside SMB and S3 on
   the same files with the same share modes and locks -- sessions with exactly-once
   slots, filehandles that survive renames and restarts, a grace period in which
