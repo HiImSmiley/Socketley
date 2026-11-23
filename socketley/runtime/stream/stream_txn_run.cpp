@@ -38,6 +38,7 @@ constexpr const char* txn_topic_name = "__transaction_state";
 // transaction.max.timeout.ms and transactional.id.expiration.ms as Kafka has them.
 constexpr int32_t max_txn_timeout_ms = 900000;
 constexpr int64_t txn_id_expiration_ms = 7ll * 86400000;
+constexpr int64_t txn_timeout_check_ms = 10000;
 
 }   // namespace
 
@@ -449,11 +450,20 @@ void stream_run::txn_tick(int64_t now_ms)
     if (m_txns.empty() || now_ms - m_last_txn_tick_ms < 1000)
         return;
     m_last_txn_tick_ms = now_ms;
+    // Transactions past their timeout looked for every ten seconds, as Kafka's coordinator does
+    // (transaction.abort.timed.out.transaction.cleanup.interval.ms): a client with a short transaction.timeout.ms
+    // (Jepsen's 1 s) has one aborted between its timeout and ten seconds after, not on the second it runs over.
+    const bool look_for_timed_out = now_ms - m_last_txn_timeout_check_ms >= txn_timeout_check_ms;
+    if (look_for_timed_out)
+        m_last_txn_timeout_check_ms = now_ms;
     std::vector<std::string> timed_out, unmarked, expired;
     for (const auto& [id, m] : m_txns)
     {
         if (m.state == txn::status::ongoing && m.started_ms > 0 && now_ms - m.started_ms > m.timeout_ms)
-            timed_out.push_back(id);
+        {
+            if (look_for_timed_out)
+                timed_out.push_back(id);
+        }
         else if ((m.state == txn::status::prepare_commit || m.state == txn::status::prepare_abort) &&
                  !m_txn_marking.contains(id))
             unmarked.push_back(id);

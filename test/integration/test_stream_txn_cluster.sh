@@ -11,6 +11,7 @@
 #   * a marker not written on a partition another node leads, so its last stable offset never moves and a
 #     read_committed reader gets nothing past the transaction
 #   * an aborted transaction's records given to a read_committed reader
+#   * a transaction past its timeout never aborted by its coordinator
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -95,6 +96,24 @@ if p is not None:
     p.abort_transaction(30)
 check("a transaction is aborted", p is not None and aborted, e)
 
+# A transaction left open past its timeout (1 s) is aborted by its coordinator, which looks every ten seconds as
+# Kafka's does: after thirteen its commit is refused and its records are never read committed.
+stale = set()
+sp = Producer({"bootstrap.servers": bs, "transactional.id": "tx-stale", "transaction.timeout.ms": 1000, "log_level": 0})
+try:
+    sp.init_transactions(30)
+    sp.begin_transaction()
+    for part in range(6):
+        sp.produce("t", value=b"stale-%d" % part, partition=part)
+        stale.add(b"stale-%d" % part)
+    sp.flush(10)
+    time.sleep(13)
+    sp.commit_transaction(10)
+    stale_committed = True
+except Exception as e:
+    stale_committed = False
+check("a transaction open past its timeout is aborted by its coordinator", stale and not stale_committed, "it committed")
+
 c = Consumer({"bootstrap.servers": bs, "group.id": "g-rc", "isolation.level": "read_committed",
               "auto.offset.reset": "earliest", "enable.auto.commit": False, "log_level": 3})
 c.assign([TopicPartition("t", i, 0) for i in range(6)])
@@ -113,10 +132,11 @@ while time.time() < end:
 c.close()
 check("read_committed reads every committed record", committed and committed <= got, sorted(committed - got)[:12])
 check("and none of the aborted transaction", not (got & aborted), sorted(got & aborted))
+check("nor of the one aborted past its timeout", not (got & stale), sorted(got & stale))
 PY
 )
 # A script killed by its timeout prints nothing more: every check it did not reach is counted as failed.
-[ $((PASS + FAIL - p0)) -ge 4 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 4"
+[ $((PASS + FAIL - p0)) -ge 6 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 6"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

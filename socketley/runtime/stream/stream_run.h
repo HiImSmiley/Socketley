@@ -1018,6 +1018,7 @@ private:
     std::map<std::string, txn::meta> m_txns;
     std::set<std::string> m_txn_marking;
     int64_t m_last_txn_tick_ms{0};
+    int64_t m_last_txn_timeout_check_ms{0};
     uint64_t m_txn_aborted{0}, m_txn_committed{0};
     bool coordinates_txn(std::string_view id) const;
     void ensure_txn_topic(std::function<void(bool)> done);
