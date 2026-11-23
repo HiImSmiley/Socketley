@@ -4829,7 +4829,10 @@ project "test_s3_sigv4"
     files {
         "test/unit/test_s3_sigv4.cpp",
         "socketley/shared/storage/s3_sigv4.cpp",
-        "socketley/shared/util/base64.cpp"
+        "socketley/shared/util/base64.cpp",
+        -- The client's signed head (H11), checked against the verify above.
+        "socketley/shared/storage/s3_head.cpp",
+        "socketley/shared/http/http_url.cpp"
     }
 
     filter "configurations:Debug"

@@ -1651,3 +1651,146 @@ TEST_CASE("status names and the S3 code of each result")
     CHECK(std::string(m.code) == "XAmzContentSHA256Mismatch");
     CHECK(m.http_status == 400);
 }
+
+// ─── The client's side (H11): a head signed by storage::signed_head is what this verify takes ───
+
+#include "../../socketley/shared/storage/s3_client.h"
+
+namespace {
+
+// A signed head as the storage would read it: method, path, query, headers.
+struct parsed_head
+{
+    std::string method, path, query;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::vector<s3::header_field> fields() const
+    {
+        std::vector<s3::header_field> f;
+        for (const auto& [n, v] : headers)
+            f.push_back({n, v});
+        return f;
+    }
+    std::string get(sv name) const
+    {
+        for (const auto& [n, v] : headers)
+            if (n == name)
+                return v;
+        return {};
+    }
+};
+
+parsed_head parse_head(const std::string& head)
+{
+    parsed_head p;
+    size_t eol = head.find("\r\n");
+    const std::string line = head.substr(0, eol);
+    const size_t sp1 = line.find(' '), sp2 = line.rfind(' ');
+    p.method = line.substr(0, sp1);
+    std::string target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (const size_t q = target.find('?'); q != std::string::npos)
+    {
+        p.query = target.substr(q + 1);
+        target.resize(q);
+    }
+    p.path = target;
+    for (size_t at = eol + 2; at < head.size();)
+    {
+        const size_t e = head.find("\r\n", at);
+        if (e == at)
+            break;
+        const std::string h = head.substr(at, e - at);
+        const size_t colon = h.find(": ");
+        p.headers.emplace_back(h.substr(0, colon), h.substr(colon + 2));
+        at = e + 2;
+    }
+    return p;
+}
+
+s3::verify_result check_head(const parsed_head& p, sv access_key, sv secret)
+{
+    const auto f = p.fields();
+    const s3::request_view rv{p.method, p.path, p.query, f, {}};
+    auto lookup = [&](sv k) -> sv { return k == access_key ? secret : sv(); };
+    s3::verify_options opts;
+    opts.region = "us-east-1";
+    return s3::verify(rv, opts, lookup, static_cast<int64_t>(std::time(nullptr)));
+}
+
+}   // namespace
+
+TEST_CASE("storage::signed_head: a head it signs is taken by the storage's verify, without a session token and with one")
+{
+    socketley::http_target t;
+    t.host = "127.0.0.1";
+    t.port = 9000;
+    namespace st = socketley::storage;
+    st::storage_credentials c;
+    c.access_key = "AKIDCLIENT";
+    c.secret = "client-secret-of-forty-characters-long-xx";
+    const std::string path = st::object_path(t, "photos", "a dir/b+c.txt");
+    CHECK(path == "/photos/a%20dir/b%2Bc.txt");
+
+    const std::string head = st::signed_head(t, c, "PUT", path, "", {{"content-type", "text/plain"}}, 5, "socketley-test");
+    REQUIRE(head.ends_with("\r\n\r\n"));
+    const parsed_head p = parse_head(head);
+    CHECK(p.method == "PUT");
+    CHECK(p.path == path);
+    CHECK(p.get("host") == "127.0.0.1:9000");
+    CHECK(p.get("x-amz-content-sha256") == "UNSIGNED-PAYLOAD");
+    CHECK(p.get("content-length") == "5");
+    CHECK(p.get("x-amz-security-token").empty());
+    CHECK(p.get("connection") == "keep-alive");
+    CHECK(p.get("user-agent") == "socketley-test");
+    const s3::verify_result ok = check_head(p, c.access_key, c.secret);
+    CHECK(ok.status == s3::sigv4_status::ok);
+    CHECK(ok.access_key() == "AKIDCLIENT");
+    CHECK(ok.payload == s3::payload_kind::unsigned_payload);
+
+    // A query, no length (a GET), and a session token, which is signed with the rest.
+    c.session_token = "FQoGZXIvYXdzE-session";
+    const std::string q = "list-type=2&prefix=a%2F";
+    const parsed_head g = parse_head(st::signed_head(t, c, "GET", "/photos", q, {}, -1, "socketley-test"));
+    CHECK(g.query == q);
+    CHECK(g.get("content-length").empty());
+    CHECK(g.get("x-amz-security-token") == c.session_token);
+    CHECK(g.get("authorization").find("x-amz-security-token") != std::string::npos);
+    CHECK(check_head(g, c.access_key, c.secret).status == s3::sigv4_status::ok);
+}
+
+TEST_CASE("storage::signed_head: what it signs cannot be changed on the way")
+{
+    socketley::http_target t;
+    t.host = "files.example";
+    t.port = 443;
+    t.tls = true;
+    namespace st = socketley::storage;
+    st::storage_credentials c;
+    c.access_key = "AKIDCLIENT";
+    c.secret = "client-secret-of-forty-characters-long-xx";
+    c.session_token = "TOKEN-ONE";
+    const parsed_head p = parse_head(st::signed_head(t, c, "DELETE", "/photos/k", "", {}, 0, "ua"));
+    CHECK(p.get("host") == "files.example");
+    REQUIRE(check_head(p, c.access_key, c.secret).status == s3::sigv4_status::ok);
+    CHECK(check_head(p, c.access_key, "another-secret").status == s3::sigv4_status::signature_mismatch);
+    CHECK(check_head(p, "AKIDOTHER", c.secret).status == s3::sigv4_status::unknown_access_key);
+    for (const char* field : {"host", "x-amz-date", "content-length", "x-amz-security-token"})
+    {
+        INFO(field);
+        parsed_head x = p;
+        for (auto& [n, v] : x.headers)
+            if (n == field)
+            {
+                if (n == "x-amz-date")
+                    v[v.size() - 2] = v[v.size() - 2] == '0' ? '1' : '0';   // a second later or earlier
+                else
+                    v += "0";
+            }
+        CHECK(check_head(x, c.access_key, c.secret).status == s3::sigv4_status::signature_mismatch);
+    }
+    parsed_head m = p;
+    m.method = "GET";
+    CHECK(check_head(m, c.access_key, c.secret).status == s3::sigv4_status::signature_mismatch);
+    parsed_head o = p;
+    o.path = "/photos/other";
+    CHECK(check_head(o, c.access_key, c.secret).status == s3::sigv4_status::signature_mismatch);
+}
