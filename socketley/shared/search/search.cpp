@@ -903,21 +903,95 @@ struct doc_match
     match_path path;
 };
 
-// An array over the ordinals of a view, zeroed by the allocator only where it is touched.
+// An array over the ordinals of a view, zero where nothing was written.  Its memory is this thread's from search to
+// search: handed back with every slot written to zeroed again (or all of it, once most were), so a search pays for the
+// documents it touched, not for the index's size -- neither a page fault per 4 KiB of a fresh mapping nor a memset of
+// the whole.  At most four arrays and 64 MiB wait a thread.
+struct slot_pool
+{
+    std::vector<std::pair<uint32_t*, size_t>> free;   // zeroed arrays and their lengths
+    size_t bytes{0};
+    ~slot_pool()
+    {
+        for (auto& [q, len] : free)
+            std::free(q);
+    }
+};
+thread_local slot_pool t_slots;
+
 struct ordinal_slots
 {
-    struct freer
+    uint32_t* p{nullptr};
+    size_t n{0}, cap{0};
+    std::vector<ordinal> written;   // the slots made non-zero, while they are few
+    bool all{false};                // too many to note: the whole zeroed again
+    ordinal_slots() = default;
+    ordinal_slots(const ordinal_slots&) = delete;
+    ordinal_slots& operator=(const ordinal_slots&) = delete;
+    ordinal_slots(ordinal_slots&& o) noexcept : p(o.p), n(o.n), cap(o.cap), written(std::move(o.written)), all(o.all)
     {
-        void operator()(uint32_t* p) const { std::free(p); }
-    };
-    std::unique_ptr<uint32_t, freer> p;
-    size_t n{0};
+        o.p = nullptr;
+        o.n = o.cap = 0;
+    }
+    ~ordinal_slots() { release(); }
     void make(size_t count)
     {
-        n = count;
-        p.reset(static_cast<uint32_t*>(std::calloc(count ? count : 1, sizeof(uint32_t))));
+        release();
+        n = count ? count : 1;
+        auto& pool = t_slots.free;
+        for (size_t i = 0; i < pool.size(); ++i)
+            if (pool[i].second >= n)
+            {
+                p = pool[i].first;
+                cap = pool[i].second;
+                t_slots.bytes -= cap * sizeof(uint32_t);
+                pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(i));
+                return;
+            }
+        cap = n;
+        p = static_cast<uint32_t*>(std::calloc(cap, sizeof(uint32_t)));
     }
-    uint32_t& operator[](ordinal o) { return p.get()[o]; }
+    // A slot to write; one still zero is noted, to be zeroed again when the array goes back.
+    uint32_t& operator[](ordinal o)
+    {
+        uint32_t& v = p[o];
+        if (!v && !all)
+        {
+            if (written.size() < n / 16)
+                written.push_back(o);
+            else
+            {
+                all = true;
+                std::vector<ordinal>().swap(written);
+            }
+        }
+        return v;
+    }
+    const uint32_t* get() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    void release()
+    {
+        if (!p)
+            return;
+        if (all)
+            std::memset(p, 0, n * sizeof(uint32_t));
+        else
+            for (const ordinal o : written)
+                p[o] = 0;
+        written.clear();
+        all = false;
+        const size_t b = cap * sizeof(uint32_t);
+        auto& pool = t_slots;
+        if (pool.free.size() < 4 && pool.bytes + b <= (size_t{64} << 20))
+        {
+            pool.free.emplace_back(p, cap);
+            pool.bytes += b;
+        }
+        else
+            std::free(p);
+        p = nullptr;
+        n = cap = 0;
+    }
 };
 
 // For a term of many words (a short prefix), per document the least field weight and the least distance from the
@@ -1569,7 +1643,7 @@ bitmap searcher::match_set(const std::vector<bool>& active)
 
 doc_match& searcher::match_of(ordinal o)
 {
-    if (!m_match_slot.p)
+    if (!m_match_slot)
         m_match_slot.make(m_v.live.empty() ? 1 : static_cast<size_t>(m_v.live.max()) + 1);
     uint32_t& slot = m_match_slot[o];
     if (slot)
@@ -1892,7 +1966,7 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
             max += uint64_t{m_f.max_weight} * nd.words;
             if (const term_reach* r = reach_of(k, l))
             {
-                const uint32_t w = r->weight.p.get()[o];
+                const uint32_t w = r->weight.get()[o];
                 cost += uint64_t{w ? std::min(w - 1, m_f.max_weight) : m_f.max_weight} * nd.words;
                 continue;
             }
@@ -1917,7 +1991,7 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
             max += 10ull * nd.words;
             if (const term_reach* r = reach_of(k, l))
             {
-                const uint32_t dist = r->distance.p.get()[o];
+                const uint32_t dist = r->distance.get()[o];
                 uint64_t c = 10ull * nd.words;
                 if (dist)
                 {
@@ -2462,14 +2536,14 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
             if (kind == rule_kind::attribute_rank)
             {
                 const uint64_t max = uint64_t{m_f.max_weight} * nd.words;
-                const uint32_t w = reach->weight.p.get()[o];
+                const uint32_t w = reach->weight.get()[o];
                 const uint64_t cost = uint64_t{w ? std::min(w - 1, m_f.max_weight) : m_f.max_weight} * nd.words;
                 ranks.push_back({o, 1 + max - std::min(cost, max), 1 + max});
             }
             else
             {
                 const uint64_t max = 10ull * nd.words;
-                const uint32_t dist = reach->distance.p.get()[o];
+                const uint32_t dist = reach->distance.get()[o];
                 uint64_t c = max;
                 if (dist)
                 {
