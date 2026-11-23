@@ -2039,6 +2039,16 @@ std::string tls_context::peer_dn(SSL* ssl)
 #endif
 }
 
+void tls_context::client_cert_optional(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    if (ssl && (SSL_get_verify_mode(ssl) & SSL_VERIFY_FAIL_IF_NO_PEER_CERT))
+        SSL_set_verify(ssl, SSL_VERIFY_PEER, SSL_get_verify_callback(ssl));
+#else
+    (void)ssl;
+#endif
+}
+
 bool tls_context::peer_name_matches(SSL* ssl, std::string_view name)
 {
 #if SOCKETLEY_HAS_TLS

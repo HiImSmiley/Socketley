@@ -221,6 +221,9 @@ public:
     static std::string peer_principal(SSL* ssl);
     // The verified client certificate's subject in RFC 2253's form (CN=…,OU=…,O=…), empty when there is none.
     static std::string peer_dn(SSL* ssl);
+    // A context with --ca requires every client's certificate; on this connection one is asked for, and checked when
+    // given, but a client without one is let through as no one (a protocol that names its clients otherwise too).
+    static void client_cert_optional(SSL* ssl);
 
     bool is_initialized() const { return m_ctx != nullptr; }
     // The context itself, for a server whose transport is not this wrapper's -- QUIC, which takes OpenSSL's own

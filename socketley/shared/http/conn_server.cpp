@@ -818,13 +818,16 @@ void conn_server::after_serve(const std::shared_ptr<server_conn>& c)
     arm_read(c);
 }
 
-bool conn_server::start_tls(const std::shared_ptr<server_conn>& c, const tls_context& ctx, std::string_view plain)
+bool conn_server::start_tls(const std::shared_ptr<server_conn>& c, const tls_context& ctx, std::string_view plain,
+                            bool cert_optional)
 {
     if (c->dead || c->ssl || c->fd < 0 || c->wr_pending || c->pl_pending || c->in_held || c->unsent() != 0)
         return false;
     SSL* ssl = ctx.create_ssl_server();
     if (!ssl)
         return false;
+    if (cert_optional)
+        tls_context::client_cert_optional(ssl);
     size_t off = 0;
     while (off < plain.size())
     {

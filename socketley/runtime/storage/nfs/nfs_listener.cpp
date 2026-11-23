@@ -322,7 +322,9 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
         c->nfs->set_tls([this, weak](uint32_t xid)
         {
             auto cc = weak.lock();
-            return cc && !cc->dead && m_server.start_tls(cc, *m_tls, oncrpc::frame(oncrpc::tls_probe_reply(xid)));
+            // A client certificate names its client (tls_user); one without is only from `from`, as `squash`.
+            return cc && !cc->dead &&
+                   m_server.start_tls(cc, *m_tls, oncrpc::frame(oncrpc::tls_probe_reply(xid)), true);
         },
         [weak]() -> std::string
         {
