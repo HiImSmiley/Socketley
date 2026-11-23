@@ -57,6 +57,13 @@ int64_t num_of(const jv& o, std::string_view name, int64_t fallback)
     std::from_chars(f->s.data(), f->s.data() + f->s.size(), n);
     return n;
 }
+// A limit or a wait a client gives as 0 (or below) is its default, as nats-server reads it: nats-py sends ack_wait and
+// duplicate_window as 0 when they are not set, nats.go max_msgs, max_bytes and max_msg_size.
+int64_t set_or(const jv& o, std::string_view name, int64_t fallback)
+{
+    const int64_t n = num_of(o, name, fallback);
+    return n > 0 ? n : fallback;
+}
 bool bool_of(const jv& o, std::string_view name, bool fallback)
 {
     const jv* f = field(o, name);
@@ -827,13 +834,13 @@ void nats_front::load_streams()
         if (s->subjects.empty())
             s->subjects = {sname};
         s->retention = str_of(doc, "retention", "limits");
-        s->max_msgs = num_of(doc, "max_msgs", -1);
-        s->max_bytes = num_of(doc, "max_bytes", -1);
+        s->max_msgs = set_or(doc, "max_msgs", -1);
+        s->max_bytes = set_or(doc, "max_bytes", -1);
         s->max_age_ms = num_of(doc, "max_age", 0) / 1000000;
-        s->max_msg_size = num_of(doc, "max_msg_size", -1);
-        s->max_msgs_per_subject = num_of(doc, "max_msgs_per_subject", -1);
+        s->max_msg_size = set_or(doc, "max_msg_size", -1);
+        s->max_msgs_per_subject = set_or(doc, "max_msgs_per_subject", -1);
         s->discard = str_of(doc, "discard", "old");
-        s->duplicate_window_ms = num_of(doc, "duplicate_window", 120000000000) / 1000000;
+        s->duplicate_window_ms = set_or(doc, "duplicate_window", 120000000000) / 1000000;
         s->allow_rollup = bool_of(doc, "allow_rollup_hdrs", false);
         s->allow_direct = bool_of(doc, "allow_direct", false);
         s->deny_delete = bool_of(doc, "deny_delete", false);
@@ -883,9 +890,9 @@ void nats_front::load_streams()
                     c->deliver_group = str_of(cfgj, "deliver_group");
                     c->deliver_policy = str_of(cfgj, "deliver_policy", "all");
                     c->ack_policy = str_of(cfgj, "ack_policy", "explicit");
-                    c->ack_wait_ms = num_of(cfgj, "ack_wait", 30000000000) / 1000000;
+                    c->ack_wait_ms = set_or(cfgj, "ack_wait", 30000000000) / 1000000;
                     c->max_deliver = num_of(cfgj, "max_deliver", -1);
-                    c->max_ack_pending = num_of(cfgj, "max_ack_pending", 1000);
+                    c->max_ack_pending = set_or(cfgj, "max_ack_pending", 1000);
                     c->idle_heartbeat_ms = num_of(cfgj, "idle_heartbeat", 0) / 1000000;
                     if (const std::string fs = str_of(cfgj, "filter_subject"); !fs.empty())
                         c->filters.push_back(fs);
@@ -1415,7 +1422,7 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
                 tc["retention.ms"] = std::to_string(age / 1000000);
             else
                 tc["retention.ms"] = "-1";
-            tc["retention.bytes"] = std::to_string(num_of(doc, "max_bytes", -1));
+            tc["retention.bytes"] = std::to_string(set_or(doc, "max_bytes", -1));
             if (had)
             {
                 topic_meta* tm = m_run.m_topics.find_mut(topic);
@@ -1624,9 +1631,9 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             k->deliver_group = str_of(*cfg, "deliver_group");
             k->deliver_policy = str_of(*cfg, "deliver_policy", "all");
             k->ack_policy = str_of(*cfg, "ack_policy", "explicit");
-            k->ack_wait_ms = num_of(*cfg, "ack_wait", 30000000000) / 1000000;
+            k->ack_wait_ms = set_or(*cfg, "ack_wait", 30000000000) / 1000000;
             k->max_deliver = num_of(*cfg, "max_deliver", -1);
-            k->max_ack_pending = num_of(*cfg, "max_ack_pending", 1000);
+            k->max_ack_pending = set_or(*cfg, "max_ack_pending", 1000);
             k->idle_heartbeat_ms = num_of(*cfg, "idle_heartbeat", 0) / 1000000;
             k->headers_only = bool_of(*cfg, "headers_only", false);
             if (const std::string fs = str_of(*cfg, "filter_subject"); !fs.empty())
