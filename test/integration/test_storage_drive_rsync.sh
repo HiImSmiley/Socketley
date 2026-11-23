@@ -2,7 +2,8 @@
 # Integration test: rsync -a against a storage's --sftp with no rsync on the server side (`exec rsync --server`,
 # protocol 31): a tree pushed, pushed again with nothing to send, a changed file sent alone and replacing the old
 # one (no conflict copy), a push matched against the drive's copy, the tree pulled back equal, a pull matched against a local file that differs in one place,
-# --delete, and the options a drive does not keep refused.
+# --delete, by itself and with filter rules, -z both ways, a file past 256 MiB matched both ways, a deep tree both
+# ways with incremental recursion and without, and the options a drive does not keep refused.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -12,6 +13,11 @@
 #   * an overwrite kept as "name (conflict ...)" beside the old file
 #   * a pull or a push sending everything where the other side has most of it (no block matched)
 #   * --delete leaving what the source no longer has, or removing what it has
+#   * --delete removing what an exclude or a protect rule shields, or keeping what none does, a folder with a
+#     shielded file in it removed whole
+#   * -z's tokens misread or miswritten: rsync errors out or a file's bytes differ; a compressible file sent as is
+#   * a file past 256 MiB held whole or sent whole: no block matched
+#   * incremental recursion's lists numbered, ordered or ended unlike rsync's: a hang, an error, a file missing
 #   * -H, -A or -X taken and silently not kept
 # suite: isolated
 set -uo pipefail
@@ -89,6 +95,86 @@ check "and the file is the server's" "$(sha "$T/back/sub/b.bin")" "$(sha "$T/src
 rm "$T/src/sub/deep/c.txt"
 rs -a --delete "$T/src/" ann@127.0.0.1:fotos/dest/ >/dev/null
 check "--delete removes what the source no longer has, and only that" "$(keys dest/sub/)" "dest/sub/ dest/sub/b.bin dest/sub/deep/ "
+
+# --delete with filters: an excluded name and a protected folder stay, an extra folder keeps only what a rule shields.
+mkdir -p "$T/f/keep" "$T/f/gone"
+echo a > "$T/f/a.txt"; echo k > "$T/f/keep/k.txt"; echo w > "$T/f/old.keep"; echo t > "$T/f/old.tmp"
+echo g > "$T/f/gone/g.txt"; echo s > "$T/f/gone/s.keep"
+rs -a "$T/f/" ann@127.0.0.1:fotos/filt/ >/dev/null
+rm -rf "$T/f/keep" "$T/f/gone" "$T/f/old.keep" "$T/f/old.tmp"
+rs -a --delete --exclude='*.keep' --filter='P keep/' "$T/f/" ann@127.0.0.1:fotos/filt/ >/dev/null
+check "--delete with filters ends well" "$?" 0
+check "and removes only what no rule shields" "$(keys filt/)" "filt/ filt/a.txt filt/gone/ filt/gone/s.keep filt/keep/ filt/keep/k.txt filt/old.keep "
+rs -a --delete --delete-excluded --exclude='*.keep' "$T/f/" ann@127.0.0.1:fotos/filt/ >/dev/null
+check "--delete-excluded removes what the excludes name too" "$(keys filt/)" "filt/ filt/a.txt "
+
+# -z: zlibx tokens both ways, a compressible file sent small, a delta with it.
+mkdir -p "$T/z"
+for i in $(seq 1 20000); do echo "line $i of a file that compresses well"; done > "$T/z/text.txt"
+head -c 300000 /dev/urandom > "$T/z/noise.bin"
+out=$(rs -az --stats "$T/z/" ann@127.0.0.1:fotos/zip/)
+check "a push with -z ends well" "$?" 0
+check "and keeps the bytes" "$(s3 "$ANN" "$U/fotos/zip/text.txt" | sha256sum | cut -d' ' -f1)" "$(sha "$T/z/text.txt")"
+check "and the noise's" "$(s3 "$ANN" "$U/fotos/zip/noise.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/z/noise.bin")"
+sent=$(echo "$out" | sed -n 's/^Total bytes sent: \([0-9,]*\).*/\1/p' | tr -d ',')
+check "and the text went compressed" "$([ "${sent:-999999999}" -lt 600000 ] && echo small)" small
+echo "one more line" >> "$T/z/text.txt"; touch -d '2022-01-01 00:00:00' "$T/z/text.txt"
+out=$(rs -az --stats "$T/z/" ann@127.0.0.1:fotos/zip/)
+check "a push delta with -z ends well and keeps the bytes" \
+    "$(s3 "$ANN" "$U/fotos/zip/text.txt" | sha256sum | cut -d' ' -f1)" "$(sha "$T/z/text.txt")"
+rm -rf "$T/zb"; mkdir -p "$T/zb"
+rs -az ann@127.0.0.1:fotos/zip/ "$T/zb/" >/dev/null
+check "a pull with -z is the tree" "$(diff -r "$T/z" "$T/zb" >/dev/null && echo same)" same
+printf 'ZZZZ' | dd of="$T/zb/noise.bin" bs=1 seek=150000 conv=notrunc 2>/dev/null
+out=$(rs -az -I --stats ann@127.0.0.1:fotos/zip/ "$T/zb/")
+matched=$(echo "$out" | sed -n 's/^Matched data: \([0-9,]*\).*/\1/p' | tr -d ',')
+check "a pull delta with -z matches the client's blocks" "$([ "${matched:-0}" -gt 250000 ] && echo matched)" matched
+check "and the file is the server's" "$(sha "$T/zb/noise.bin")" "$(sha "$T/z/noise.bin")"
+
+# A file past 256 MiB: matched both ways, read and searched a piece at a time.
+mkdir -p "$T/big"
+head -c $((300 << 20)) /dev/urandom > "$T/big/huge.bin"
+rs -a "$T/big/" ann@127.0.0.1:fotos/big/ >/dev/null
+check "a 300 MiB file pushed" "$(s3 "$ANN" "$U/fotos/big/huge.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/big/huge.bin")"
+printf 'BIGB' | dd of="$T/big/huge.bin" bs=1 seek=$((200 << 20)) conv=notrunc 2>/dev/null
+touch -d '2023-02-03 04:05:06' "$T/big/huge.bin"
+out=$(rs -a --stats "$T/big/" ann@127.0.0.1:fotos/big/)
+matched=$(echo "$out" | sed -n 's/^Matched data: \([0-9,]*\).*/\1/p' | tr -d ',')
+check "pushed again changed in one place, what differs is sent" "$([ "${matched:-0}" -gt $((290 << 20)) ] && echo matched)" matched
+check "and the drive's copy is it" "$(s3 "$ANN" "$U/fotos/big/huge.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/big/huge.bin")"
+cp "$T/big/huge.bin" "$T/huge.local"
+printf 'LOCL' | dd of="$T/huge.local" bs=1 seek=$((100 << 20)) conv=notrunc 2>/dev/null
+out=$(rs -a -I --stats ann@127.0.0.1:fotos/big/huge.bin "$T/huge.local")
+matched=$(echo "$out" | sed -n 's/^Matched data: \([0-9,]*\).*/\1/p' | tr -d ',')
+check "a pull of it matches the client's blocks" "$([ "${matched:-0}" -gt $((290 << 20)) ] && echo matched)" matched
+check "and the file is the server's" "$(sha "$T/huge.local")" "$(sha "$T/big/huge.bin")"
+rm -rf "$T/big" "$T/huge.local"
+
+# A deep tree, more files than the sender keeps ahead in lists: with incremental recursion (rsync's default) and
+# without, both ways.
+mkdir -p "$T/deep"
+for a in 1 2 3; do for b in 1 2 3 4; do
+    mkdir -p "$T/deep/d$a/e$b/f"
+    for i in $(seq 1 120); do echo "$a $b $i" > "$T/deep/d$a/e$b/x$i"; done
+    echo "$a $b" > "$T/deep/d$a/e$b/f/leaf"
+done; done
+out=$(rs -av "$T/deep/" ann@127.0.0.1:fotos/deep/)
+check "a deep tree pushed with incremental recursion" "$?" 0
+check "which the client said it used" "$(echo "$out" | grep -c 'sending incremental file list')" 1
+rm -rf "$T/deepb"; mkdir -p "$T/deepb"
+out=$(rs -av ann@127.0.0.1:fotos/deep/ "$T/deepb/")
+check "pulled back with it" "$(diff -r "$T/deep" "$T/deepb" >/dev/null && echo same)" same
+check "which the client said it used" "$(echo "$out" | grep -c 'receiving incremental file list')" 1
+out=$(rs -a --stats ann@127.0.0.1:fotos/deep/ "$T/deepb/")
+check "pulled again, nothing is sent" "$(moved "$out")" 0
+rm "$T/deep/d3/e4/x120"
+rs -a --delete "$T/deep/" ann@127.0.0.1:fotos/deep/ >/dev/null
+check "--delete in a deep tree with incremental recursion" "$(keys deep/d3/e4/x120)" ""
+check "and only that" "$(keys deep/d3/e4/x119)" "deep/d3/e4/x119 "
+rs -a --no-i-r "$T/deep/" ann@127.0.0.1:fotos/deep2/ >/dev/null
+rm -rf "$T/deepc"; mkdir -p "$T/deepc"
+rs -a --no-i-r ann@127.0.0.1:fotos/deep2/ "$T/deepc/" >/dev/null
+check "and both ways without it" "$(diff -r "$T/deep" "$T/deepc" >/dev/null && echo same)" same
 
 out=$(rs -aH "$T/src/" ann@127.0.0.1:fotos/dest2/)
 check "-H is refused, saying so" "$(echo "$out" | grep -c 'hard links')" 1

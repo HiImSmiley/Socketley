@@ -10715,7 +10715,17 @@ on every shard, and rsync's own protocol (31) for
 in both directions with no rsync on this machine: a file's modification time is
 kept as its
 .B x\-amz\-meta\-mtime
-(as rclone keeps it), a pull is matched against the client's blocks, and
+(as rclone keeps it), a pull is matched against the client's blocks and a push
+against the drive's, a piece at a time whatever the file's size,
+.B \-z
+is rsync's
+.B zlibx
+compression,
+.B \-\-delete
+removes only what the client's exclude and protect rules do not shield (a merge
+file read on the receiving side is refused, and then nothing is deleted), the
+file list goes a folder at a time (incremental recursion) where the client
+offers it, and
 .BR \-H ,
 .B \-A
 and
@@ -16023,8 +16033,13 @@ decides alone, counted as
 .B cluster_lock_home_unreached
 in
 .B stats
-and said in the log. Two shares of one bucket may not name two homes. Opens for
-reading and WebDAV locks stay on each node.
+and said in the log. The bucket's WebDAV locks are the home's too: a LOCK,
+refresh or UNLOCK on another node is decided there, the home sends every change
+of them to the other nodes and each asks for them again every 20 seconds, so a
+WebDAV lock taken on one node refuses an SMB, SFTP or NFS write and a PUT without
+its token on another (a lock taken while the home did not answer is that node's
+alone, and gone once the home answers). Two shares of one bucket may not name
+two homes. Opens for reading stay on each node.
 .TP
 .B audit
 .BR off ,

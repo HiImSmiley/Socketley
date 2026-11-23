@@ -895,10 +895,13 @@ Three more come with the fleet:
   document's field or a batch, so a server or game script says `online` as a client connects and goes.
 - `lock_home = <node>` in a storage share file: one node of the cluster decides the bucket's opens for writing
   and their byte-range locks for every node, so an office at two sites sees a file the other site has open as in
-  use; while the home does not answer each node decides alone (`cluster_lock_home_unreached` in `stats`).
+  use; while the home does not answer each node decides alone (`cluster_lock_home_unreached` in `stats`). The
+  bucket's WebDAV locks are kept at the home as well and sent to every node, so a WebDAV lock on one node refuses
+  an SMB or SFTP write and an untokened PUT on another, and the other way round.
 - rsync's own protocol over a storage runtime's `--sftp` port: `rsync -a` to and from the drive with no rsync on
-  its machine, a file's time kept as its `x-amz-meta-mtime`, a pull matched against the client's blocks. `-H`, `-A`
-  and `-X` are refused.
+  its machine, a file's time kept as its `x-amz-meta-mtime`, both directions matched against the other side's
+  blocks a piece at a time at any size, `-z` (zlibx), `--delete` that keeps what the client's filter rules shield,
+  and incremental recursion. `-H`, `-A` and `-X` are refused.
 - **NFSv4.1 and 4.2 on `--nfs`**: the shares that name `nfs`, beside SMB and S3 on
   the same files with the same share modes and locks -- sessions with exactly-once
   slots, filehandles that survive renames and restarts, a grace period in which

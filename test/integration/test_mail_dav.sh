@@ -13,6 +13,7 @@
 #   * a calendar-query whose component filter gives tasks for events, a multiget that drops a missing entry
 #   * a sync-collection that misses a deletion, takes a token it never gave, or forgets its tokens on a restart
 #   * an entry another client of the bucket put or removed, past the mail runtime, missing from a sync
+#   * the changes of a storage shard other than the one asked left out of a sync (the storage runs three)
 #   * a calendar made twice, a colour not kept, a removed calendar still there
 #   * another user's calendars reachable, the entries showing as mail folders
 set -uo pipefail
@@ -49,7 +50,7 @@ echo "=== Integration: CalDAV and CardDAV ==="
 daemon_start "$BIN"
 printf 'spa - http://localhost:5173/cb\n' > "$T/clients"
 "$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1
-"$BIN" create storage st -p "$PS" --dir "$T/data" --anonymous -s >/dev/null 2>&1
+"$BIN" create storage st -p "$PS" --dir "$T/data" --anonymous --shards 3 -s >/dev/null 2>&1
 for p in "$PI/jwks" "$PS/"; do
     for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
 done
@@ -211,6 +212,16 @@ curl -s -o /dev/null -X DELETE "http://127.0.0.1:$PS/mail/.dav/alice/calendars/p
 got=$(sync_from "$tok2")
 case "$got" in *"personal/s3.ics</d:href><d:status>HTTP/1.1 404"*) ok "and its removal there in the one after" ;;
     *) bad "and its removal there in the one after" "${tok2:-no token} / $got" ;; esac
+# Names that fall to each of the storage's shards: a sync has every one, each shard's ring asked from its own place.
+tok3=$(echo "$got" | sed -n 's|.*<d:sync-token>\([^<]*\)</d:sync-token>.*|\1|p')
+for i in 1 2 3 4 5 6 7 8; do
+    printf 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:m%s\r\nSUMMARY:Viele\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' "$i" |
+        curl -s -o /dev/null -X PUT --data-binary @- "http://127.0.0.1:$PS/mail/.dav/alice/calendars/personal/many$i.ics"
+done
+got=$(sync_from "$tok3")
+n=$(echo "$got" | grep -o 'personal/many[0-9]\.ics</d:href><d:propstat>' | sort -u | wc -l)
+[ "$n" = 8 ] && ok "entries put on every shard of the storage are all in the next sync" ||
+    bad "entries put on every shard of the storage are all in the next sync" "$n of 8 / ${tok3:-no token} / $got"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && echo "  OK" || echo "  FAILED"

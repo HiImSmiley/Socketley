@@ -1,10 +1,11 @@
 #pragma once
 // rsync's own protocol (31, as rsync 3.x speaks it to `rsync --server`) as the program of an `exec` request, so
 // `rsync -a ~/fotos user@drive:fotos/` and back run with no rsync on the server (share_P76 6.7 P4): the handshake (MD5
-// for checksums, no incremental recursion, no compression), the file list both ways, and the files -- taken whole
-// into a staging and committed, or given with rsync's rolling checksums against the client's blocks, so a file the
-// client mostly has costs its changed blocks. Paths are the drive's (sftp_paths.h); a file's modification time is
-// kept as its x-amz-meta-mtime, as rclone keeps it, since the object's own time is its commit's.
+// for checksums, zlibx for -z), the file list both ways, and the files -- rebuilt from the client's literals and the
+// drive's blocks, or given with rsync's rolling checksums against the client's blocks a piece at a time, so a file the
+// client mostly has costs its changed blocks and no file is held whole. --delete removes what the client's filter
+// rules do not shield (rsync_filter.h). Paths are the drive's (sftp_paths.h); a file's modification time is kept as
+// its x-amz-meta-mtime, as rclone keeps it, since the object's own time is its commit's.
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -16,12 +17,15 @@
 #include <unordered_map>
 #include <vector>
 
+#include "rsync_filter.h"
 #include "rsync_wire.h"
 #include "sftp_paths.h"
 #include "../../../shared/net/ssh_connection.h"
 
 namespace socketley::storage::sftp
 {
+
+struct token_in;
 
 class rsync_server final : public ssh::channel_app
 {
@@ -50,6 +54,8 @@ public:
         // The sender's: where it is on the drive.
         target where;
         bool top{false};
+        // The copy of a list's folder before its entries (incremental recursion), which is no entry of its own.
+        bool gap{false};
     };
     // rsync's file list order (flist.c f_name_cmp): at each level the files before the folders, a folder's name as if
     // it ended in '/'.
@@ -79,6 +85,12 @@ private:
     // The drive's file as rsync's blocks, their sums sent with the request so the client sends what differs.
     void send_sums(size_t i, const target& t, uint64_t size, uint16_t iflags, std::function<void()> next);
     void delete_extras(size_t dir, std::function<void()> next);
+    // What folder `key` (named `rel` under the transfer's top) holds that no rule shields removed, the folders in it
+    // the same way; `done` with whether it is empty after.
+    void prune(fs::share share, std::string key, std::string rel, std::function<void(bool)> done);
+    // The next of a file's tokens: a literal's bytes (1), a block's number (2), or the end and the file's MD5 (3);
+    // false where more must come first or the stream is bad.
+    bool next_token(int& kind, int32_t& block, std::string& bytes);
     bool read_files();
     void write_piece(std::string bytes, std::function<void()> then);
     void file_done(bool sum_ok);
@@ -90,7 +102,7 @@ private:
 
     // ─── sending (a pull) ───
     void build_list(size_t arg);
-    void walk(target t, std::string name, std::function<void(bool)> done);
+    void walk(target t, std::string name, bool deep, std::function<void(bool)> done);
     void with_mtime(entry e, std::function<void(entry)> then);
     void send_list();
     bool serve_requests();
@@ -122,10 +134,22 @@ private:
     rsync::reader::ndx_state m_rd_ndx;
 
     // The file list, sorted; the receiver's id lists still to read.
-    std::vector<entry> m_list;
+    // The entries of the lists not yet done, from file index m_base on; with incremental recursion each list's folder
+    // is the entry before its first (a copy, as rsync numbers it), and a list done is let go of.
+    std::deque<entry> m_list;
+    size_t m_base{0};
+    entry& at(size_t ndx) { return m_list[ndx - m_base]; }
+    size_t ndx_end() const { return m_base + m_list.size(); }
+    bool has(size_t ndx) const { return ndx >= m_base && ndx < ndx_end(); }
     std::string m_last_name;
     int m_ids_left{0};
     std::vector<std::string> m_filters;
+    rsync::filter_list m_rules;
+    std::string m_rules_why;   // a rule this side cannot apply, after which --delete removes nothing
+    bool m_rules_said{false};
+    // -z as zlibx, and a pushed file's compressed tokens as they are read.
+    bool m_zip{false};
+    std::shared_ptr<token_in> m_tin;
     target m_dest;
     bool m_dest_is_dir{true};
 
@@ -143,6 +167,50 @@ private:
     uint64_t m_file_off{0};
     std::shared_ptr<struct md5_state> m_md5;
     int m_dones_in{0};
+
+    // ─── incremental recursion (CF_INC_RECURSE) ───
+    // A list of the run: where its entries begin, how many, and on the receiving side how many of its files were
+    // asked for and have come.
+    struct flist
+    {
+        size_t start{0}, count{0}, asked{0}, got{0};
+        bool generated{false};
+    };
+    // Every folder any list held, numbered as rsync's dir_flist (each list's folders in its order), and on the
+    // sending side the tree its lists are sent in: a folder's first child, then its next sibling, then up.
+    struct dir_node
+    {
+        std::string name;
+        target where;
+        int32_t parent{-1}, first_child{-1}, next_sibling{-1};
+    };
+    bool m_inc{false}, m_whole_list{false}, m_flist_eof{false};
+    std::deque<flist> m_flists;
+    std::vector<dir_node> m_dir_list;
+    int32_t m_send_dir{-1};
+    // The folder of the list being read (-1 for the first), its entries so far, and what the next entry takes as the
+    // one before's (rsync keeps it across lists).
+    int32_t m_reading_dir{-1};
+    std::vector<entry> m_incoming;
+    uint32_t m_prev_mode{0};
+    int64_t m_prev_mtime{0};
+    std::string m_sent_last;
+    // A list's end the generator walks to, and what then.
+    size_t m_gen_end{0};
+    std::function<void()> m_gen_done;
+    // The client's answers still owed to the ends of lists this side sent, which are no phase's end.
+    int m_echoes_owed{0};
+    // A list taken in: the folder entry before it, its entries, its folders numbered; and the first list let go of.
+    void start_list(std::vector<entry> items, int32_t parent);
+    void add_dirs(size_t from, size_t to, int32_t parent);
+    void free_front();
+    // The receiver: lists whose files have all come told done, the first first; a list read and generated.
+    void lists_done();
+    void list_read();
+    void count_got(size_t ndx);
+    // The sender: the next folder's list sent, and the encoding of entries.
+    void next_list(std::function<void()> then);
+    void send_entries(size_t from, size_t to);
 
     // Sending: the requests read, phases.
     int m_phase{0};

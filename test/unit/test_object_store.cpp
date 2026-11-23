@@ -1024,6 +1024,69 @@ TEST_CASE("a delete removes the object and a later put brings it back")
     CHECK(r.drop_bucket("bkt") == st::ok);
 }
 
+TEST_CASE("the ring of changes gives a shard's changes in order, a removal as removed, and none past what it kept")
+{
+    tmpdir d;
+    rig r(d.path);
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    REQUIRE(r.make_bucket("other") == st::ok);
+    const uint64_t start = r.store->changes_mark("bkt", "");
+    REQUIRE(r.put("bkt", "a", "1").status == st::ok);
+    REQUIRE(r.put("bkt", "dir/x", "2").status == st::ok);
+    REQUIRE(r.put("other", "dir/x", "3").status == st::ok);
+    REQUIRE(r.put("bkt", "dir/y", "4").status == st::ok);
+    REQUIRE(r.del("bkt", "a") == st::ok);
+
+    std::vector<object_store::change_event> got;
+    bool more = true;
+    REQUIRE(r.store->changes_after("bkt", "", start, 100, got, more));
+    CHECK_FALSE(more);
+    REQUIRE(got.size() == 4);
+    CHECK(got[0].key == "a");
+    CHECK_FALSE(got[0].removed);
+    CHECK(got[1].key == "dir/x");
+    CHECK(got[2].key == "dir/y");
+    CHECK(got[3].key == "a");
+    CHECK(got[3].removed);
+    CHECK(got[0].seq < got[1].seq);
+    CHECK(got[2].seq < got[3].seq);
+
+    // A prefix keeps to its folder and another bucket's change is not the bucket's.
+    REQUIRE(r.store->changes_after("bkt", "dir/", start, 100, got, more));
+    REQUIRE(got.size() == 2);
+    CHECK(got[0].key == "dir/x");
+    CHECK(got[1].key == "dir/y");
+    CHECK(got[0].bucket == "bkt");
+
+    // At most `max`, with more said; and from the last one given, the rest.
+    REQUIRE(r.store->changes_after("bkt", "", start, 2, got, more));
+    CHECK(got.size() == 2);
+    CHECK(more);
+    const uint64_t half = got.back().seq;
+    REQUIRE(r.store->changes_after("bkt", "", half, 100, got, more));
+    CHECK(got.size() == 2);
+    CHECK(got.front().key == "dir/y");
+
+    // The mark is the newest change under the prefix: asked from it, nothing is new.
+    const uint64_t mark = r.store->changes_mark("bkt", "dir/");
+    REQUIRE(r.store->changes_after("bkt", "dir/", mark, 100, got, more));
+    CHECK(got.empty());
+    // A number this shard never gave is not answered as nothing new.
+    CHECK_FALSE(r.store->changes_after("bkt", "", mark + 1000, 100, got, more));
+
+    // Past changes_kept changes, what came before the oldest kept is answered "list again", and what is kept still is.
+    for (size_t i = 0; i < object_store::changes_kept; ++i)
+        REQUIRE(r.put("other", "k", "v").status == st::ok);
+    CHECK_FALSE(r.store->changes_after("bkt", "", start, 100, got, more));
+    const uint64_t now_mark = r.store->changes_mark("bkt", "");
+    REQUIRE(r.store->changes_after("bkt", "", now_mark, 100, got, more));
+    CHECK(got.empty());
+    REQUIRE(r.put("bkt", "late", "5").status == st::ok);
+    REQUIRE(r.store->changes_after("bkt", "", now_mark, 100, got, more));
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].key == "late");
+}
+
 namespace {
 
 std::vector<std::string> keys_of(const list_page& p)
