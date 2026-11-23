@@ -205,7 +205,10 @@ bool storage_run::node_change(const change_note& n, cluster_change& out) const
     if (n.has_object && !n.renamed_from.empty() && out.version_id.empty())
     {
         out.kind    = 'v';
-        out.payload = encode_cluster_record({'v', m_cluster_self, 0, n.renamed_from + '\0' + n.etag, {}});
+        // The old name, the bytes' ETag and when they were written, which a later write of the old name elsewhere is newer
+        // than and keeps it from the removal.
+        out.payload = encode_cluster_record(
+            {'v', m_cluster_self, 0, n.renamed_from + '\0' + n.etag + '\0' + std::to_string(n.mtime_ms), {}});
         return true;
     }
     if (n.has_object)

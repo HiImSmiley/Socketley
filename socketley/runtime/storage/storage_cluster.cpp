@@ -4,6 +4,7 @@
 #include "cluster.h"
 
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 
@@ -283,13 +284,24 @@ void storage_run::op_cluster(const std::shared_ptr<conn>& c)
         {
             // The old name holding the same bytes is renamed here too; otherwise the node that renamed it sends them.
             const size_t nul = rec.value.find('\0');
-            std::string from = rec.value.substr(0, nul), etag = rec.value.substr(nul + 1);
+            const size_t nul2 = rec.value.find('\0', nul + 1);
+            std::string from = rec.value.substr(0, nul), etag = rec.value.substr(nul + 1, nul2 - nul - 1);
             const std::string to = q.key, bucket = q.bucket, sender = rec.owner;
-            // Another node's change, which no node sends on; the old name's removal is made with a stamp of now, as
-            // a removal of the store's own is, so it takes the version it renames.
+            // Another node's change, which no node sends on. The old name's removal is stamped with when the renamed
+            // bytes were written, so it takes that version and anything older here, and not a write of the old name a
+            // third node made since (a store's removal from another node takes only what is older than its stamp). A
+            // sender from before the time was sent names none, and the removal is stamped now as it was.
             change_origin who = origin_of(*c);
-            const int64_t now = static_cast<int64_t>(m_store.now_ms());
-            who.stamp = cluster_stamp_text({{static_cast<uint64_t>(now) * 1000, "null", false}, now});
+            int64_t when = static_cast<int64_t>(m_store.now_ms());
+            if (nul2 != std::string::npos)
+            {
+                int64_t t = 0;
+                const char* b = rec.value.data() + nul2 + 1;
+                const char* e = rec.value.data() + rec.value.size();
+                if (const auto [p, ec] = std::from_chars(b, e, t); ec == std::errc{} && p == e && t > 0)
+                    when = t;
+            }
+            who.stamp = cluster_stamp_text({{static_cast<uint64_t>(when) * 1000, "null", false}, when});
             m_store.stat_object(bucket, from, [this, answer, bucket, from, to, etag, sender, who](st s, const object_meta& m)
             {
                 const auto fetch = [this, answer, bucket, to, sender]()
