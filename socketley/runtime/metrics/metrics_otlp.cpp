@@ -1,5 +1,6 @@
 #include "metrics_otlp.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -89,7 +90,10 @@ bool key_value(std::string_view b, otlp_labels& out)
         else if (!r.skip(t))
             return false;
     }
-    if (!key.empty() && out.size() < 64)
+    // The first of a name holds: the labels the caller gives (a stream's client_id, principal) come first, so a client
+    // naming an attribute alike cannot speak for them, and no series has a label twice.
+    if (!key.empty() && out.size() < 64 &&
+        std::none_of(out.begin(), out.end(), [&](const auto& kv) { return kv.first == key; }))
         out.emplace_back(std::move(key), std::move(value));
     return true;
 }
@@ -245,7 +249,9 @@ bool metric(std::string_view b, const otlp_labels& base, const otlp_sink& sink)
                 for (size_t i = 0; i < p.buckets.size(); ++i)
                 {
                     acc += p.buckets[i];
+                    // The bound is the series' own: an attribute of the name gives way to it.
                     otlp_labels ls = p.labels;
+                    std::erase_if(ls, [](const auto& kv) { return kv.first == "le"; });
                     ls.emplace_back("le", i < p.bounds.size() ? fmt(p.bounds[i]) : std::string("+Inf"));
                     sink(name + "_bucket", ls, p.ts_ms, static_cast<double>(acc));
                 }
@@ -253,7 +259,9 @@ bool metric(std::string_view b, const otlp_labels& base, const otlp_sink& sink)
             else
                 for (const auto& [qt, qv] : p.quantiles)
                 {
+                    // The bound is the series' own: an attribute of the name gives way to it.
                     otlp_labels ls = p.labels;
+                    std::erase_if(ls, [](const auto& kv) { return kv.first == "quantile"; });
                     ls.emplace_back("quantile", fmt(qt));
                     sink(name, ls, p.ts_ms, qv);
                 }

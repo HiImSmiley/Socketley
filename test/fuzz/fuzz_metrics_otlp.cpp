@@ -4,7 +4,7 @@
 //
 // Properties checked, beyond "did it crash":
 //   * every series named is a Prometheus name ([a-zA-Z_:][a-zA-Z0-9_:]*) with labels whose names are too, the extra
-//     labels given among them;
+//     labels given among them with their own values (an attribute of the same name never replaces one), no label twice;
 //   * no more samples come out than the bytes could hold (a point is at least a few bytes), so a small body never
 //     makes the store take millions of series.
 
@@ -43,10 +43,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         ++samples;
         FUZZ_CHECK(prom_name(name), "a series named as Prometheus names none");
         bool has_extra = false;
-        for (const auto& [k, v] : labels)
+        for (size_t i = 0; i < labels.size(); ++i)
         {
+            const auto& [k, v] = labels[i];
             FUZZ_CHECK(prom_name(k), "a label named as Prometheus names none");
             has_extra |= k == "client_id" && v == "fuzz";
+            for (size_t j = 0; j < i; ++j)
+                FUZZ_CHECK(labels[j].first != k, "a series with a label twice");
+            if (k == "client_id")
+                FUZZ_CHECK(v == "fuzz", "a client's attribute spoke for the label the caller gave");
         }
         FUZZ_CHECK(has_extra, "a series without the extra labels");
     }, why);
