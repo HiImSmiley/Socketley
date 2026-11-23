@@ -2124,7 +2124,8 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
             const node& nd = m_nodes[t];
             all += nd.words;
             const deriv& d = nd.derivs.front();
-            const bitmap b = d.words.size() > 1 ? nd.level[0] : m_words.docs(d.words[0], false);
+            // Read in place: a copy here was a bitmap made and freed for each document ranked.
+            const bitmap& b = d.words.size() > 1 ? nd.level[0] : m_words.docs(d.words[0], false);
             if (b.contains(o))
                 got += nd.words;
         }
