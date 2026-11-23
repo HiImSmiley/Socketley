@@ -1660,8 +1660,11 @@ private:
     {
         if (sr != st::ok || is_delete_marker(now))
             return false;
-        if (m_under >= 0 || m_decoded || m_committed_meta.size || !m_under_meta.etag().empty())
-            return !m_under_meta.etag().empty() && !same_version(now, m_under_meta) &&
+        // A base is a version the store had, which has a time: a staging begun empty has none, whose etag() is still
+        // the hex of a zero MD5 and not empty.
+        const bool based = m_under_meta.mtime_ms != 0;
+        if (m_under >= 0 || m_decoded || m_committed_meta.size || based)
+            return based && !same_version(now, m_under_meta) &&
                    !(m_committed_meta.mtime_ms && same_version(now, m_committed_meta));
         return now.mtime_ms > m_started_ms;
     }
