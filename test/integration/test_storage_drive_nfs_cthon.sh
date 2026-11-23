@@ -59,8 +59,11 @@ part() {   # flag dir
     rc=$?
     [ -n "${CTHON_OUT:-}" ] && mkdir -p "$CTHON_OUT" && cp "$T/cthon-$dir.log" "$CTHON_OUT/"
     local done_line; done_line=$(grep -c "All tests completed" "$T/cthon-$dir.log")
-    local why; why=$(grep -iE 'fail|error|cannot|can.t|unexpected|warning' "$T/cthon-$dir.log" | head -5 | tr '\n' ' ')
+    local why; why=$(grep -iE 'fail|error|cannot|can.t|unexpected' "$T/cthon-$dir.log" | grep -v ' 0/[0-9]* fail' | head -5 | tr '\n' ' ')
     check "cthon04 $dir tests" "rc=$rc completed=$([ "$done_line" -gt 0 ] && echo yes || echo no) $why" "rc=0 completed=yes "
+    # A WARNING is cthon04's own verdict short of a failure (lock 13.1: an mmap of a locked file, which Linux's NFS
+    # client allows whatever the server): shown, not counted.
+    grep -i 'WARNING!' "$T/cthon-$dir.log" | head -3 | sed "s/^/  ($dir) /"
 }
 part -b basic
 part -g general
