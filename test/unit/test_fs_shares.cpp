@@ -187,3 +187,60 @@ TEST_CASE("group:<name> grants the members of an IAM group, and nobody else")
     // A user named like a group is not its member.
     CHECK(grants_of(s.shares[0], "familie") == 0);
 }
+
+TEST_CASE("what protects a share's files: audit, av, worm and audit_targets")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("audit_targets = siem, log\n[a]\naudit = all\nav = off\nworm = 10y\n[b]\n", s, why));
+    CHECK(s.audit_targets == std::vector<std::string>{"siem", "log"});
+    using socketley::storage::share_audit_all;
+    using socketley::storage::share_audit_writes;
+    CHECK(s.shares[0].audit == share_audit_all);
+    CHECK_FALSE(s.shares[0].av);
+    CHECK(s.shares[0].worm_ms == 10ll * 365 * 86400000);
+    // Without them: writes audited, clamd given every file, nothing held.
+    CHECK(s.shares[1].audit == share_audit_writes);
+    CHECK(s.shares[1].av);
+    CHECK(s.shares[1].worm_ms == 0);
+    CHECK(refusal("[a]\naudit = some\n") == "line 2: audit is off, writes or all, not some");
+    CHECK(refusal("[a]\nav = maybe\n") == "line 2: av is on or off, not maybe");
+    CHECK(refusal("[a]\nworm = 30s\n").starts_with("line 2: worm is how long a file stays unchangeable"));
+    CHECK(refusal("[a]\nworm = 101y\n").starts_with("line 2: worm is how long"));
+    CHECK(refusal("audit_targets = a b\n") == "line 1: audit_targets is a list of --notify-targets names separated by commas");
+}
+
+TEST_CASE("veto, extensions_denied, hide_dot, max_file, home, recycle and quota")
+{
+    share_set s;
+    std::string why;
+    REQUIRE(parse_shares("[a]\nveto = /*.tmp/.DS_Store/\nextensions_denied = .EXE, js\nhide_dot = on\n"
+                         "max_file = 10G\nhome = on\nrecycle = 30d\nquota = 500G\n", s, why));
+    const auto& r = s.shares[0];
+    CHECK(r.veto == std::vector<std::string>{"*.tmp", ".DS_Store"});
+    CHECK(r.extensions_denied == std::vector<std::string>{"exe", "js"});
+    CHECK(r.hide_dot);
+    CHECK(r.max_file == 10ull << 30);
+    CHECK(r.home);
+    CHECK(r.recycle_days == 30);
+    CHECK(r.quota_bytes == 500ull << 30);
+    CHECK(refusal("[a]\nmax_file = big\n") == "line 2: max_file is the largest file, such as 10G or 500M, not big");
+    CHECK(refusal("[a]\nrecycle = 30\n").starts_with("line 2: recycle is how many days"));
+    CHECK(refusal("[a]\nquota = 1K\n").starts_with("line 2: quota is the share's size, 1M or more"));
+    CHECK(refusal("[a]\nveto = ,\n").starts_with("line 2: veto is a list of names or globs"));
+
+    // What the file layer then holds a name to: any part of the path below the share's folder.
+    socketley::fs::share sh;
+    sh.prefix = "ablage/";
+    sh.veto = r.veto;
+    sh.denied_ext = r.extensions_denied;
+    CHECK(socketley::fs::vetoed(sh, "ablage/x.tmp"));
+    CHECK(socketley::fs::vetoed(sh, "ablage/sub/.DS_Store"));
+    CHECK(socketley::fs::vetoed(sh, "ablage/a.TMP/inner.txt"));
+    CHECK_FALSE(socketley::fs::vetoed(sh, "ablage/x.txt"));
+    sh.case_sensitive = true;
+    CHECK_FALSE(socketley::fs::vetoed(sh, "ablage/a.TMP/inner.txt"));
+    CHECK(socketley::fs::ext_denied(sh, "ablage/Setup.EXE"));
+    CHECK_FALSE(socketley::fs::ext_denied(sh, "ablage/exe"));
+    CHECK_FALSE(socketley::fs::ext_denied(sh, "ablage/folder.exe/"));
+}
