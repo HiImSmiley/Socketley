@@ -2923,6 +2923,9 @@ void stream_run::load_acl(bool first)
     std::vector<acl_rule> all = m_acl.rules();
     all.insert(all.end(), m_acl_api.rules().begin(), m_acl_api.rules().end());
     m_acl_all.assign(std::move(all));
+    // The decisions of the old rules go with them: kept, a principal refused (or let) before the file changed was
+    // answered the same way after, for as long as the stream ran.
+    m_acl_decisions.clear();
 }
 
 bool stream_run::may(const kconn& c, acl_op op, acl_resource kind, std::string_view name) const
