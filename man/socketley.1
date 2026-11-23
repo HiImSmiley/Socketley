@@ -23406,6 +23406,55 @@ unless given, shared out over the shards.
 Copies of a topic made without saying how many; 1, and a stream of one node
 refuses more.
 .TP
+.BI "\-\-nodes " file
+Makes the stream a node of a cluster: partitions replicated across the nodes as
+Kafka's followers fetch them, a controller on Raft among the voters, and every
+node a broker clients can bootstrap from. The file, the same on every node
+but for
+.BR self ,
+names:
+.IP \(bu 2
+this node:
+.BI "self " name ;
+.IP \(bu 2
+every node, this one included:
+.BI "node " "name client" : "port node" : port
+with an optional
+.BI rack= rack
+(placement spreads a partition's replicas over racks) and
+.BI ca= file
+(the node link over TLS, checked against that CA, presenting
+.B \-\-cert
+and
+.BR \-\-key );
+a node's number is its place in the file, so a node is added by a line after
+the last;
+.IP \(bu 2
+the controller's voters:
+.BI "voters " name ...,
+one, three or five (without the line, the first five, three or one);
+.IP \(bu 2
+the key the nodes prove themselves to each other with:
+.BI "key " "name secret" ,
+a secret of 16 characters or more, the same line in every file.
+.IP
+.nf
+self a
+node a  10.0.0.1:9092  10.0.0.1:9192  rack=r1
+node b  10.0.0.2:9092  10.0.0.2:9192  rack=r2
+node c  10.0.0.3:9092  10.0.0.3:9192  rack=r3
+voters a b c
+key cluster CHANGE\-ME\-to\-32\-random\-characters\-or\-more
+.fi
+.IP
+The client address is what Kafka clients are told to reach the node at; the
+node address is where the other nodes dial its link, a node at a public address
+needing
+.BR ca= .
+.B nodes reload
+reads the file again (see
+.BR "socketley stream nodes" ).
+.TP
 .BI "\-\-topics " file
 Topics declared in a file, made and changed to match at start and within a
 second of each change, as a repository holds them:
@@ -23536,6 +23585,23 @@ none does not complete the handshake. One of
 and
 .B \-\-anonymous
 is required.
+.TP
+.BI "\-\-principal\-rules " rules
+How a client certificate's subject (RFC 2253,
+.BR CN=...,OU=... )
+becomes its principal under
+.BR \-\-ca ,
+as Kafka's
+.BR ssl.principal.mapping.rules :
+rules separated by commas, the first that matches the whole subject naming it.
+.BI RULE: pattern / replacement / \fR[\fBL\fR|\fBU\fR]
+puts the pattern's groups in as
+.BR $1 ... $9 ,
+lower or upper case after;
+.B DEFAULT
+is the whole subject. A subject no rule matches signs nobody in. Without it,
+the common name. For example
+.BR RULE:^CN=([^,]+),.*$/$1/L,DEFAULT .
 .TP
 .B \-\-listen
 Refused:
