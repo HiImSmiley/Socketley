@@ -1222,8 +1222,8 @@ TEST_CASE("facets counted a candidate at a time from a field's column equal the 
     }
 }
 
-TEST_CASE("a top-k search by block-max WAND gives the best documents a whole search gives, with their scores and "
-          "how many matched, and a word in two fields is searched whole")
+TEST_CASE("a top-k search by block-max WAND (any word) or leapfrogging (every word) gives the best documents a whole "
+          "search gives, with their scores and how many matched, and a word in two fields is searched whole")
 {
     std::mt19937 rng(11);
     const std::vector<std::string> vocab = {"alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota",
@@ -1286,10 +1286,14 @@ TEST_CASE("a top-k search by block-max WAND gives the best documents a whole sea
                     term.words.push_back({vocab[rng() % vocab.size()], round % 3 ? 1.0 : 0.7});
                     qn.terms.push_back(std::move(term));
                 }
+                // Every third with every word needed, as Elasticsearch's operator and.
+                if (round % 3 == 0 && nt > 1)
+                    qn.need = nt;
                 const size_t k = 1 + rng() % 20;
                 CAPTURE(disk);
                 CAPTURE(two_fields);
                 CAPTURE(round);
+                CAPTURE(qn.need);
                 const scored_docs whole = run_query(*vw, qn, stats);
                 std::vector<std::pair<double, ordinal>> want;
                 for (const auto& [d, s] : whole.score)

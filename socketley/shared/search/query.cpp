@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <queue>
 
 #include "bm25.h"
 #include "hnsw.h"
@@ -1001,7 +1002,10 @@ scored_docs run_query_top(const view& v, const query_node& q, const field_stats&
 {
     // Words in one field, any of them enough, each its one word; every segment with its statistics and nothing
     // deleted, each holding the words in that field alone -- else the whole answer, which scores the same.
-    bool simple = top > 0 && q.k == query_node::kind::words && q.fields.size() == 1 && q.need <= 1 && !q.terms.empty();
+    // Words in one field, any of them enough or every one needed, each its one word.
+    const bool every = q.terms.size() > 1 && q.need >= q.terms.size();
+    bool simple = top > 0 && q.k == query_node::kind::words && q.fields.size() == 1 && (q.need <= 1 || every) &&
+                  !q.terms.empty();
     for (const auto& t : q.terms)
         simple = simple && t.words.size() == 1 && t.words[0].second > 0;
     const int fid = simple ? v.fields->find(q.fields[0].first) : -1;
@@ -1054,6 +1058,63 @@ scored_docs run_query_top(const view& v, const query_node& q, const field_stats&
                 }
         if (terms.empty())
             continue;
+        const auto lens = field_lengths(v.segs[si], static_cast<uint16_t>(fid));
+        const auto len_of = [&](uint32_t o) -> uint32_t {
+            const int64_t l = s.local(o);
+            if (l < 0)
+                return 1;
+            if (lens)
+                return std::max<uint32_t>(1, (*lens)[static_cast<size_t>(l)]);
+            return std::max(1u, field_len(s, static_cast<size_t>(l), static_cast<uint16_t>(fid)));
+        };
+        if (every)
+        {
+            // Every word needed: the documents all the lists hold, by leapfrogging, each scored, the best kept.
+            if (terms.size() < q.terms.size())
+                continue;
+            std::vector<double> idf;
+            for (const bm25_term& t : terms)
+                idf.push_back(bm25_idf(bs.docs, t.df));
+            using entry = std::pair<double, uint32_t>;
+            auto worse = [](const entry& a, const entry& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
+            std::priority_queue<entry, std::vector<entry>, decltype(worse)> heap(worse);
+            uint32_t target = cursors[0]->doc();
+            while (target != bm25_cursor::end)
+            {
+                bool all = true;
+                for (auto& c : cursors)
+                {
+                    const uint32_t d = c->advance(target);
+                    if (d != target)
+                    {
+                        target = d;
+                        all = false;
+                        break;
+                    }
+                }
+                if (!all)
+                    continue;
+                ++matched;
+                const uint32_t len = len_of(target);
+                double score = 0;
+                for (size_t i = 0; i < terms.size(); ++i)
+                    score += terms[i].weight * bm25_score(idf[i], cursors[i]->freq(), len, bs, {});
+                if (heap.size() < top)
+                    heap.push({score, target});
+                else if (score > heap.top().first)
+                {
+                    heap.pop();
+                    heap.push({score, target});
+                }
+                target = cursors[0]->next();
+            }
+            while (!heap.empty())
+            {
+                best.push_back({heap.top().second, heap.top().first});
+                heap.pop();
+            }
+            continue;
+        }
         {
             // The union of the words' documents, each list ascending.
             std::vector<size_t> at(cursors.size(), 0);
@@ -1071,15 +1132,6 @@ scored_docs run_query_top(const view& v, const query_node& q, const field_stats&
                         ++at[i];
             }
         }
-        const auto lens = field_lengths(v.segs[si], static_cast<uint16_t>(fid));
-        const auto len_of = [&](uint32_t o) -> uint32_t {
-            const int64_t l = s.local(o);
-            if (l < 0)
-                return 1;
-            if (lens)
-                return std::max<uint32_t>(1, (*lens)[static_cast<size_t>(l)]);
-            return std::max(1u, field_len(s, static_cast<size_t>(l), static_cast<uint16_t>(fid)));
-        };
         for (const auto& hit : bm25_top(terms, len_of, bs, top))
             best.push_back(hit);
     }
