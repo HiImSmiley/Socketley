@@ -630,6 +630,8 @@ struct conn
     std::function<void(const std::shared_ptr<conn>&, response&)> on_answer;
     // What a header an application added to the request points into.
     std::string app_header;
+    // The copy an application forwards is a drive's (WebDAV's COPY), which keeps its source's parts: taken by the copy.
+    bool        drive_copy{false};
     // The share a request to ~share was let in by, for what it may still do.
     std::string share_id;
     // Its download counted already, off the loop, and the request taken up again.

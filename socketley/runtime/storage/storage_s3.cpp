@@ -1609,7 +1609,8 @@ void storage_run::op_copy_from(const std::shared_ptr<conn>& c, std::string src_b
     const bool names_checksum = algo != checksum_algo::none;
     if (algo == checksum_algo::none)
         algo = checksum_algo_of(src);
-    if (algo == checksum_algo::none)
+    // A drive's copy (WebDAV's COPY) is the same file: no checksum the source has not, so its bytes are not read.
+    if (algo == checksum_algo::none && !c->drive_copy)
         algo = default_checksum_algo;
     if (sse_key probe{}; is_encrypted(src) || src_customer)
     {
@@ -1751,7 +1752,7 @@ void storage_run::op_copy_from(const std::shared_ptr<conn>& c, std::string src_b
         resp.body = copy_result_xml(p.meta);
         send_response(cc, std::move(resp));
         notify_put(cc->req.bucket, cc->req.key, p.meta);
-    }, origin_of(*c));
+    }, origin_of(*c), c->drive_copy ? object_store::copy_as::drive_copy : object_store::copy_as::object);
 }
 
 // ─── DeleteObject ───────────────────────────────────────────────────────────

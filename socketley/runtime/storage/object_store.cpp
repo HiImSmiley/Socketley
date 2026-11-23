@@ -3276,6 +3276,7 @@ struct copy_state
     std::unique_ptr<checksum_stream> ck;
     std::string header;
     change_origin who;
+    bool        keep_parts{false};
     std::function<void(put_result)> cb;
 };
 
@@ -3283,8 +3284,9 @@ struct copy_state
 
 void object_store::copy(std::string_view src_bucket, std::string_view src_key, std::string src_version,
                         std::string_view dst_bucket, std::string_view dst_key, object_meta meta, checksum_algo algo,
-                        std::function<void(put_result)> cb, change_origin who, bool same_file)
+                        std::function<void(put_result)> cb, change_origin who, copy_as as)
 {
+    const bool same_file = as == copy_as::same_file;
     bucket* sb = find_bucket(src_bucket);
     bucket* db = find_bucket(dst_bucket);
     if (!sb || sb->closing || !db || db->closing)
@@ -3305,6 +3307,7 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
     cs->cb         = std::move(cb);
     cs->who        = std::move(who);
     cs->algo       = algo;
+    cs->keep_parts = as != copy_as::object;
     // The copy is a new object, whose version only its owner gives, and a new file with an id of its own -- or the
     // file renamed, the id it had.
     clear_version_extra(cs->meta);
@@ -3365,13 +3368,26 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
             cs->meta.size = o.meta.size;
             cs->reserved  = o.meta.size;
             m_reserved += o.meta.size;
-            // A copy is one part, as in S3, so a multipart source's ETag is replaced by the MD5 of its bytes.
+            // A copy is one part, as in S3, so a multipart source's ETag is replaced by the MD5 of its bytes -- but a
+            // drive's, which keeps the source's parts, their layout and checksums, when the checksum asked is none or the
+            // source's own (a copy takes its source's algorithm by default).
+            const bool keep = cs->keep_parts && o.meta.parts != 0 &&
+                              (cs->algo == checksum_algo::none || cs->algo == o.meta.checksum.algo);
             cs->meta.md5    = o.meta.md5;
-            cs->meta.parts  = 0;
-            cs->new_md5     = o.meta.parts != 0;
+            cs->meta.parts  = keep ? o.meta.parts : 0;
+            cs->new_md5     = !keep && o.meta.parts != 0;
             clear_part_layout(cs->meta);
+            if (keep)
+            {
+                erase_if(cs->meta.extra, [](const auto& e) { return is_checksum_header(e.first); });
+                for (const auto& e : o.meta.extra)
+                    if (e.first == part_sizes_extra || e.first == part_numbers_extra ||
+                        e.first == part_checksums_extra || e.first == part_layout_extra || is_checksum_header(e.first))
+                        cs->meta.extra.push_back(e);
+                cs->meta.checksum = o.meta.checksum;
+            }
             // Its checksum is of its whole bytes too, which the source's header is the one to say it has.
-            if (copy_checksum(cs->meta, o.meta, cs->algo))
+            else if (copy_checksum(cs->meta, o.meta, cs->algo))
                 cs->ck = std::make_unique<checksum_stream>(cs->algo);
             cs->rehash = cs->new_md5 || cs->ck;
             cs->meta.mtime_ms = static_cast<int64_t>(now_ms());

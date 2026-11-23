@@ -7,7 +7,8 @@
 #
 #   * a copy that is not its source byte for byte, or whose ETag is not the source's (a single-part one)
 #   * a copy read and written through the process on XFS: no extent shared (stats share_moves_clone not counted)
-#   * a WebDAV COPY that does not clone where S3's does
+#   * a WebDAV COPY that does not clone where S3's does, or of a file a drive wrote (8 MiB parts) read and hashed anew
+#     instead, or given another ETag than the drive's file has
 #   * a multipart source copied with its parts' digests for bytes they do not hold (its ETag the MD5 of the bytes)
 #   * a copy over the bucket's quota that is made, or half made
 #   * a shard that stops answering while a large copy runs (the copy on the loop rather than on its own thread)
@@ -45,6 +46,8 @@ s3 "$ANN" -o /dev/null -X PUT -T "$T/src.bin" "$U/fotos/src.bin"
 etag() { s3 "$ANN" -I "$U/fotos/$1" | tr -d '\r"' | awk -F': ' 'tolower($1) == "etag" {print $2}'; }
 stat_of() { "$BIN" cpclone stats 2>/dev/null | awk -F: -v k="$1" '$1 == k {s += $2} END {print s + 0}'; }
 clones0=$(stat_of share_moves_clone); clones0=${clones0:-0}
+# The clones counted since the start, once they reach N: a shard's counters reach the stats a moment after its copy.
+clones() { local i n=0; for i in $(seq 1 50); do n=$(( $(stat_of share_moves_clone) - clones0 )); [ "$n" -ge "$1" ] && break; sleep 0.1; done; echo "$n"; }
 
 # A shard answering while the copy runs: a GET every 20 ms beside it, none slower than 1 s.
 ( worst=0; end=$((SECONDS + 4)); while [ $SECONDS -lt $end ]; do
@@ -60,11 +63,23 @@ if [ -n "$XFS" ]; then
     shared=0
     for f in $(find "$XFS" -type f -size +90M); do filefrag -v "$f" 2>/dev/null | grep -q shared && shared=$((shared + 1)); done
     check "on XFS the copy was cloned: both objects' files share their extents" "$shared" 2
-    check "and counted as a clone" "$(( $(stat_of share_moves_clone) - clones0 ))" 1
+    check "and counted as a clone" "$(clones 1)" 1
 fi
 dav "$ANN" -o /dev/null -X COPY -H "Destination: $U/~dav/fotos/davcopy.bin" "$U/~dav/fotos/src.bin"
 check "WebDAV COPY: the copy is the source byte for byte" "$(s3 "$ANN" "$U/fotos/davcopy.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/src.bin")"
-[ -n "$XFS" ] && check "and cloned too" "$(( $(stat_of share_moves_clone) - clones0 ))" 2
+[ -n "$XFS" ] && check "and cloned too" "$(clones 2)" 2
+# A file a drive wrote is of 8 MiB parts (its ETag theirs): WebDAV's COPY keeps them, so it is cloned as well.
+if command -v smbclient >/dev/null 2>&1; then
+    head -c $((40 << 20)) "$T/src.bin" > "$T/drv.bin"
+    smb "$ANN" fotos SMB3 "put $T/drv.bin drv.bin" >/dev/null
+    check "a file SMB wrote has the drive's ETag of 8 MiB parts" "$(etag drv.bin)" "$(drive_etag "$T/drv.bin")"
+    dav "$ANN" -o /dev/null -X COPY -H "Destination: $U/~dav/fotos/drvcopy.bin" "$U/~dav/fotos/drv.bin"
+    check "WebDAV COPY of it: its bytes" "$(s3 "$ANN" "$U/fotos/drvcopy.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/drv.bin")"
+    check "and its ETag, parts and all" "$(etag drvcopy.bin)" "$(etag drv.bin)"
+    check "a part of it read by its number" "$(s3 "$ANN" "$U/fotos/drvcopy.bin?partNumber=2" | sha256sum | cut -d' ' -f1)" \
+        "$(tail -c +$(((8 << 20) + 1)) "$T/drv.bin" | head -c $((8 << 20)) | sha256sum | cut -d' ' -f1)"
+    [ -n "$XFS" ] && check "cloned, not read and hashed anew" "$(clones 3)" 3
+fi
 
 # A multipart source: its copy hashes the bytes, so its ETag is their MD5.
 if python3 -c 'import boto3' 2>/dev/null; then

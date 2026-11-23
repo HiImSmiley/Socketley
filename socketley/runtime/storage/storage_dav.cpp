@@ -2096,7 +2096,7 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
                     remove_then_done(src_key, held);
                 else
                     done(held);
-            }, cc ? origin_of(*cc) : change_origin{});
+            }, cc ? origin_of(*cc) : change_origin{}, object_store::copy_as::drive_copy);
             return;
         }
         // One stored sealed, packed or in a tier is read whole and put again, so one past the bound, or one only its
@@ -2281,6 +2281,8 @@ void storage_run::dav_copy_file(const std::shared_ptr<conn>& c, std::string b, s
                 });
             });
         };
+        // The drive's copy: the source's parts and ETag kept, so the store clones it where the file system can.
+        fc->drive_copy = true;
         app_forward(fc, "PUT", std::move(dst_b), std::move(dst_k), "x-amz-copy-source", std::move(source));
     });
 }

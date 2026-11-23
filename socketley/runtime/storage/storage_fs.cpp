@@ -5727,7 +5727,7 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                                     m_run.notify_delete(s.bucket, from);
                                 cb(err_of(rr.status));
                             });
-                        }, m_run.origin_of(*c), true);
+                        }, m_run.origin_of(*c), object_store::copy_as::same_file);
                     });
                 };
                 if (replace)

@@ -1068,12 +1068,17 @@ public:
     void move_local(std::string_view bucket, std::string_view from, std::string_view to, bool replace,
                     change_origin who, std::function<void(st)> cb);
 
+    // What a copy is to the drives. An S3 copy is one part (its ETag the MD5 of its bytes, read anew from a source of
+    // parts); a drive's copy (WebDAV's COPY) keeps the source's parts and ETag, as the drive's file is the same bytes,
+    // so nothing is read and a file system that shares extents clones it; a drive's rename in a bucket that keeps
+    // versions is that and the same file as well, which keeps the id `meta` records.
+    enum class copy_as : uint8_t { object, drive_copy, same_file };
     // A new body made of an existing object's, or of its version `src_version` when that is not empty, with the
-    // metadata `meta` names and the checksum `algo` of its bytes, or none. A copy is a new file with an id of its
-    // own, unless `same_file` (a drive's rename in a bucket that keeps versions): then it keeps the id `meta` records.
+    // metadata `meta` names and the checksum `algo` of its bytes, or none. A copy is a new file with an id of its own
+    // but as `as` says.
     void copy(std::string_view src_bucket, std::string_view src_key, std::string src_version,
               std::string_view dst_bucket, std::string_view dst_key, object_meta meta, checksum_algo algo,
-              std::function<void(put_result)> cb, change_origin who = {}, bool same_file = false);
+              std::function<void(put_result)> cb, change_origin who = {}, copy_as as = copy_as::object);
     void copy(std::string_view src_bucket, std::string_view src_key, std::string_view dst_bucket,
               std::string_view dst_key, object_meta meta, std::function<void(put_result)> cb,
               checksum_algo algo = checksum_algo::none)
