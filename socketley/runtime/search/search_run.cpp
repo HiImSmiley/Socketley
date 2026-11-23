@@ -11,6 +11,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "search_instance.h"
 #include "../../shared/runtime/runtime_manager.h"
@@ -399,6 +402,17 @@ bool search_run::start(std::string& why)
     m_nshards = std::max<uint32_t>(1, m_owner.get_shards());
     m_shard = m_owner.get_shard_index();
     make_dirs(m_dir + "/indexes");
+#if defined(__GLIBC__)
+    // A search makes tables of a few MB (per document of the index, per term) and lets them go at its end.  Served
+    // by mmap each is faulted in and zeroed page by page and unmapped again, which takes the process's memory lock
+    // the query pool's threads all share: at 1 M documents a twelfth of a search's CPU, and more the more clients.
+    // Kept in the heap instead, and handed back once the runtime is idle (the tick's malloc_trim).
+    if (::in_worker_process())
+    {
+        mallopt(M_MMAP_THRESHOLD, 32 << 20);
+        mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    }
+#endif
     m_origins_text = std::string(m_owner.get_origins());
     m_origins = socketley::http::cors::origins::parse(m_origins_text.empty() ? "*" : m_origins_text);
     m_origins_read = true;
@@ -650,6 +664,20 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
                     });
                     break;
                 }
+#if defined(__GLIBC__)
+        // Searched nothing for a tick and some since the last trim: what the searches' tables left in the heap
+        // goes back to the kernel (start() keeps it there while they run).
+        if (::in_worker_process())
+        {
+            const uint64_t searches = m_owner.m_stat_searches;
+            if (searches == m_trim_searches_seen && searches != m_trim_searches_done)
+            {
+                ::malloc_trim(0);
+                m_trim_searches_done = searches;
+            }
+            m_trim_searches_seen = searches;
+        }
+#endif
         // An embedder left alone after a failure is tried again once its pause is over.
         m_embed_due = true;
         es_expire();

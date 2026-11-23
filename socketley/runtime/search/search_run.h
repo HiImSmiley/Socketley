@@ -900,6 +900,7 @@ private:
     io_request m_tick_req{};
     __kernel_timespec m_tick_ts{};
     bool m_tick_armed{false};
+    uint64_t m_trim_searches_seen{0}, m_trim_searches_done{0};   // the searches counted at the last tick, at the last trim
     bool m_stopped{false};
     void arm_tick();
 };
