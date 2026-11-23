@@ -125,7 +125,20 @@ void replica_fetcher::fetch()
 {
     if (m_phase != phase::fetching || m_waiting || m_stopped)
         return;
-    const std::string body = m_run.build_replica_fetch(m_leader, m_self_broker, fetch_version);
+    bool syncing = false;
+    const std::string body = m_run.build_replica_fetch(m_leader, m_self_broker, fetch_version, syncing);
+    // Records still going to this disk: the fetch waits for them (their sync kicks it, within a fsync), since one sent
+    // now would leave their partition out and park at the leader for its whole wait, and the leader would hear of
+    // them, and move its high watermark, only after it (500 ms for each acks=all write). Not past 200 ms, for a sync
+    // that never comes.
+    const int64_t now = wall::now_ms_coarse();
+    if (syncing && (m_syncing_since_ms == 0 || now - m_syncing_since_ms < 200))
+    {
+        if (m_syncing_since_ms == 0)
+            m_syncing_since_ms = now;
+        return;
+    }
+    m_syncing_since_ms = 0;
     if (body.empty())
         return;
     m_waiting = true;

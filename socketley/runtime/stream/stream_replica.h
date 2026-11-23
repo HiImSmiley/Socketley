@@ -82,6 +82,8 @@ private:
     int32_t m_corr{0};
     int64_t m_asked_ms{0};
     bool m_waiting{false};
+    // Since when a fetch waits for this node's own records to reach the disk (0: none waits).
+    int64_t m_syncing_since_ms{0};
     bool m_stopped{false};
 };
 

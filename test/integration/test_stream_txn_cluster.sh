@@ -13,7 +13,8 @@
 #   * an aborted transaction's records given to a read_committed reader
 #   * a transaction past its timeout never aborted by its coordinator
 #   * an EndTxn or an offset commit answered only after the internal topic's followers' fetch max wait (a second),
-#     its append not waking them
+#     its append not waking them; an acks=all produce answered only after the follower's next fetch came back (500
+#     ms), its synced end held back for it
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -101,8 +102,20 @@ if p is not None:
         took.append(time.time() - a)
         committed.add(b"timed-%d" % n)
 took.sort()
-check("a commit is answered within half a second (median of five)", len(took) == 5 and took[2] < 0.5,
+check("a commit is answered within 200 ms (median of five)", len(took) == 5 and took[2] < 0.2,
       ["%.0f ms" % (x * 1000) for x in took])
+
+# A plain acks=all produce: answered once both followers have the records on their disks (--fsync always), which
+# they tell the leader as soon as they are there, not with the fetch after (its max wait, 500 ms each before).
+ap = Producer({"bootstrap.servers": bs, "acks": "all", "linger.ms": 0, "log_level": 3})
+ap.produce("t", b"warm", partition=1); ap.flush(10)
+took = []
+for n in range(5):
+    a = time.time(); ap.produce("t", b"acked-%d" % n, partition=n % 6); ap.flush(10); took.append(time.time() - a)
+    committed.add(b"acked-%d" % n)
+committed.add(b"warm")
+took.sort()
+check("an acks=all produce is answered within 200 ms (median of five)", took[2] < 0.2, ["%.0f ms" % (x * 1000) for x in took])
 
 p, e = producer("tx-abort", 15)
 aborted = set()
@@ -145,7 +158,7 @@ for n in range(5):
     c.commit(offsets=[TopicPartition("t", 0, 2 + n)], asynchronous=False)
     took.append(time.time() - a)
 took.sort()
-check("an offset commit is answered within half a second (median of five)", took[2] < 0.5,
+check("an offset commit is answered within 200 ms (median of five)", took[2] < 0.2,
       ["%.0f ms" % (x * 1000) for x in took])
 deadline = time.time() + 30
 while time.time() < deadline and not committed <= got:
@@ -165,7 +178,7 @@ check("nor of the one aborted past its timeout", not (got & stale), sorted(got &
 PY
 )
 # A script killed by its timeout prints nothing more: every check it did not reach is counted as failed.
-[ $((PASS + FAIL - p0)) -ge 8 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 8"
+[ $((PASS + FAIL - p0)) -ge 9 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 9"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

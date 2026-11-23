@@ -813,7 +813,9 @@ private:
     void ensure_move_throttle(int64_t rate);
     void nodes_verb(uint64_t ticket, std::string_view payload);
     // The fetch a follower sends a leader, and what its answer brings applied to the local replicas.
-    std::string build_replica_fetch(int32_t leader, int32_t self_broker, int16_t v);
+    // `syncing`: a partition left out because its newest records are still going to the disk (--fsync always), whose
+    // end is told once they are there.
+    std::string build_replica_fetch(int32_t leader, int32_t self_broker, int16_t v, bool& syncing);
     void apply_replica_fetch(int32_t leader, std::string_view body, int16_t v);
     // Each partition's role on this shard set again from the topics (after any change of them).
     void refresh_roles();

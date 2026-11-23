@@ -87,8 +87,9 @@ void stream_run::refresh_roles()
     }
 }
 
-std::string stream_run::build_replica_fetch(int32_t leader, int32_t self_broker, int16_t v)
+std::string stream_run::build_replica_fetch(int32_t leader, int32_t self_broker, int16_t v, bool& syncing)
 {
+    syncing = false;
     k::FetchRequest q;
     q.replica_id = self_broker;
     q.replica_state.replica_id = self_broker;
@@ -120,7 +121,10 @@ std::string stream_run::build_replica_fetch(int32_t leader, int32_t self_broker,
             // disk of every in-sync replica: a partition whose last records are still syncing waits for them,
             // and the fetch goes on without it.
             if (p->log->opts().sync == seglog::sync_policy::always && p->log->end() > p->log->high_watermark())
+            {
+                syncing = syncing || !p->log->offline();
                 continue;
+            }
             if (!ft)
             {
                 ft = &q.topics.emplace_back();
