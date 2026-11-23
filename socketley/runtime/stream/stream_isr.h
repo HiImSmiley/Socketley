@@ -76,7 +76,11 @@ inline std::vector<int32_t> next_in_sync(int64_t now_ms, int64_t lag_ms, int64_t
             if (!lagging || SOCKETLEY_ISR_FAULT(fault_never_shrink))
                 next.push_back(r);
         }
-        else if ((f.end >= 0 && hw >= 0 && f.end >= hw) || (f.end >= 0 && SOCKETLEY_ISR_FAULT(fault_expand_behind_hw)))
+        // Taken back once its end reached the watermark -- and it caught up within the lag bound: an end is only what
+        // its last fetch said, and a follower gone while caught up (an idle partition's end the watermark) was taken
+        // back the moment it left, holding the next acks=all write for another lag on a replica that fetched nothing.
+        else if ((f.end >= 0 && hw >= 0 && f.end >= hw && f.caught_ms >= 0 && now_ms - f.caught_ms <= lag_ms) ||
+                 (f.end >= 0 && SOCKETLEY_ISR_FAULT(fault_expand_behind_hw)))
             next.push_back(r);
     }
     return next;

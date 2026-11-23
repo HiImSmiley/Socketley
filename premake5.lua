@@ -4089,6 +4089,38 @@ project "test_raft"
         optimize "Full"
     filter {}
 
+-- Replication's decisions (runtime/stream/stream_isr.h) under a seeded simulation, built with the planted faults
+-- the simulation has to catch; the stream's copy is compiled without them.
+
+project "test_stream_isr"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    defines { "SOCKETLEY_ISR_FAULTS" }
+
+    files {
+        "test/unit/test_stream_isr.cpp",
+        "socketley/runtime/stream/stream_isr.h"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
     filter "configurations:Sanitize"
         defines { "DEBUG" }
         symbols "On"
