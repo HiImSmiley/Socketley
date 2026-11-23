@@ -796,7 +796,10 @@ TEST_CASE("IPC$'s \\srvsvc lists the shares over IOCTL and over WRITE and READ, 
     REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
     REQUIRE(c.connect("IPC$") == status::success);
     file_id pipe_id;
-    CHECK(c.create("lsarpc", disp_open, 0, pipe_id) == status::object_name_not_found);
+    // A pipe of no interface this server speaks is not there; \lsarpc and \wkssvc are (B57).
+    CHECK(c.create("samr", disp_open, 0, pipe_id) == status::object_name_not_found);
+    CHECK(c.create("lsarpc", disp_open, 0, pipe_id) == status::success);
+    CHECK(c.create("wkssvc", disp_open, 0, pipe_id) == status::success);
     REQUIRE(c.create("srvsvc", disp_open, 0, pipe_id) == status::success);
     const auto transceive = [&c](const file_id& id, const std::string& in, uint32_t max_out, header& h)
     {
