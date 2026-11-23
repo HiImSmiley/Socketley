@@ -25,7 +25,6 @@ namespace
 {
 constexpr int64_t metadata_every_ms = 30000;
 constexpr int64_t groups_every_ms = 60000;
-constexpr int64_t redial_ms = 5000;
 
 std::string_view trim(std::string_view v)
 {
@@ -256,6 +255,7 @@ void mirror::ask_metadata(source_state& s, int64_t now_ms)
         k::reader r(body);
         if (!ok || !resp.decode(r, 12))
             return;
+        st.backoff.reset();
         st.brokers.clear();
         for (const auto& b : resp.brokers)
             st.brokers[b.node_id] = {std::string(b.host), static_cast<uint16_t>(b.port)};
@@ -358,6 +358,8 @@ void mirror::fetch_from(source_state& s, int32_t broker_id)
             st.meta_ms = 0;
             return;
         }
+        if (lt != st.links.end())
+            lt->second.backoff.reset();
         apply(st, broker_id, body);
         fetch_from(st, broker_id);
     });
@@ -599,7 +601,7 @@ void mirror::tick(int64_t now_ms)
             if (now_ms >= s.boot_after_ms)
             {
                 s.boot = dial(s, s.cfg.host, s.cfg.port);
-                s.boot_after_ms = now_ms + redial_ms;
+                s.boot_after_ms = now_ms + s.backoff.next();
                 s.meta_asked = false;
                 s.meta_ms = 0;
             }
@@ -628,14 +630,14 @@ void mirror::tick(int64_t now_ms)
             {
                 m_dead.push_back(std::move(link.conn));
                 link.fetching = false;
-                link.dial_after_ms = now_ms + redial_ms;
+                link.dial_after_ms = now_ms + link.backoff.next();
                 s.meta_ms = 0;
             }
             if (!link.conn && now_ms >= link.dial_after_ms)
                 if (auto br = s.brokers.find(b); br != s.brokers.end())
                 {
                     link.conn = dial(s, br->second.host, br->second.port);
-                    link.dial_after_ms = now_ms + redial_ms;
+                    link.dial_after_ms = now_ms + link.backoff.next();
                 }
             if (link.conn)
             {

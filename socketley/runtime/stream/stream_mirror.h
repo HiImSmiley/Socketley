@@ -20,6 +20,7 @@
 
 #include "stream_kafka_client.h"
 #include "../../shared/crypto/tls_context.h"
+#include "../../shared/net/reconnect_policy.h"
 
 class event_loop;
 
@@ -76,6 +77,8 @@ private:
         std::unique_ptr<kafka_client> conn;
         bool fetching{false};
         int64_t dial_after_ms{0};
+        // mesh L6's backoff: 200 ms doubling to 30 s, back to the first after an answer.
+        socketley::reconnect_policy backoff{200, 30000};
     };
     struct source_state
     {
@@ -84,6 +87,7 @@ private:
         bool tls_ready{false};
         std::unique_ptr<kafka_client> boot;
         int64_t boot_after_ms{0};
+        socketley::reconnect_policy backoff{200, 30000};
         int64_t meta_ms{0};
         bool meta_asked{false};
         std::map<int32_t, broker> brokers;
