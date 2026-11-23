@@ -496,7 +496,10 @@ bool search_run::start(std::string& why)
     if (m_nshards > 1)
         if (auto* mgr = m_owner.get_runtime_manager())
             m_peers = std::make_unique<socketley::ipc::channel_transport>(&mgr->requests(), std::string(m_owner.get_name()));
-    if (const auto n = socketley::settings::number<int64_t>("SOCKETLEY_SEARCH_THREADS").value_or(2); n > 0)
+    // As many as the CPUs the shard's helpers may run on, as Meilisearch searches on every core it is given.
+    if (const auto n = socketley::settings::number<int64_t>("SOCKETLEY_SEARCH_THREADS")
+                           .value_or(static_cast<int64_t>(std::min(64u, event_loop::helper_cpu_count())));
+        n > 0)
     {
         m_query_pool = std::make_unique<socketley::hash_pool>(static_cast<unsigned>(n));
         m_query_pool->name("search-query");

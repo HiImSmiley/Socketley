@@ -23023,7 +23023,8 @@ go through one cache whose bound is
 the coldest let go first. A search of an index with segments on disk runs on
 one of the search threads
 .RB ( SOCKETLEY_SEARCH_THREADS ,
-2 unless set), so a cold read never holds up the other clients. Segments
+as many as the CPUs the shard may run on unless set), so a cold read never
+holds up the other clients. Segments
 written by an older version are read whole and rewritten by the next merge.
 .PP
 The keys of
@@ -30802,7 +30803,8 @@ read most recently are kept, every index of the process sharing this bound.
 .TP
 .B SOCKETLEY_SEARCH_THREADS
 Threads each shard of a search runtime runs a search on when its index has a
-segment on disk or holds 100,000 documents or more, 2 by default; the loop
+segment on disk or holds 100,000 documents or more, as many as the CPUs the shard
+may run on by default (at most 64); the loop
 meanwhile goes on with other requests, and the answer is made on the loop
 again. 0 runs every search on the loop.
 .TP

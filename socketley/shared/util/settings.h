@@ -275,7 +275,7 @@ inline constexpr setting table[] = {
      "milliseconds a mail runtime's shard other than the first keeps a user's index that nothing there asked for"},
     {"SOCKETLEY_SEARCH_DOC_CACHE", kind::number, audience::tuning, 1, 1 << 20, "64",
      "MiB of search documents opened from disk a process keeps, every search index of the process sharing them"},
-    {"SOCKETLEY_SEARCH_THREADS", kind::number, audience::tuning, 0, 64, "2",
+    {"SOCKETLEY_SEARCH_THREADS", kind::number, audience::tuning, 0, 64, "the CPUs the shard may run on",
      "threads a search runtime's shard runs the searches of indexes on disk or large on, off its loop; 0 runs every one on it"},
     {"SOCKETLEY_SEARCH_QUERY_CACHE", kind::number, audience::tuning, 0, 1 << 20, "64",
      "MiB one search may add to the cache of search pages; what it reads past that is used and not kept"},
