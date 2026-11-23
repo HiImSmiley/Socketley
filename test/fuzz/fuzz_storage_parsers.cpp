@@ -313,7 +313,7 @@ void rpc_reply_case(std::string_view in)
     namespace rpc = socketley::storage_rpc;
     if (in.empty())
         return;
-    const auto kind = static_cast<rpc::op>(static_cast<uint8_t>(in[0]) % 11 + 1);
+    const auto kind = static_cast<rpc::op>(static_cast<uint8_t>(in[0]) % rpc::op_last + 1);
     rpc::reply r;
     if (!rpc::decode(in.substr(1), kind, r))
         return;
