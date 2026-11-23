@@ -151,7 +151,9 @@ bool stream_run::get_telemetry_subscriptions(const std::shared_ptr<kconn>& c, in
     resp.accepted_compression_types = {4, 3, 1, 2, 0};
     resp.push_interval_ms = plan.interval_ms;
     resp.telemetry_max_bytes = telemetry_max_bytes;
-    resp.delta_temporality = true;
+    // Cumulative: the metrics runtime keeps each point as it comes, a Prometheus series, so a counter must arrive as its
+    // total -- with delta temporality org_apache_kafka_producer_record_send_total held the last interval's count.
+    resp.delta_temporality = false;
     std::deque<std::string> keep(plan.metrics.begin(), plan.metrics.end());
     for (const auto& m : keep)
         resp.requested_metrics.push_back(m);
