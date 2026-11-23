@@ -871,7 +871,7 @@ private:
 
     // ─── transactions (P3) ───
     // A command for the broker `broker` of whichever node: a shard here, or through shard 0's node link.
-    void ask_broker(int32_t broker, std::string payload, sub_done done);
+    void ask_broker(int32_t broker, std::string payload, std::function<void(bool, std::string_view)> done);
     // The last stable offset: the least first offset of a transaction open in the partition, else its readable end.
     static int64_t stable_end(const partition& p);
     void load_aborted(partition& p);

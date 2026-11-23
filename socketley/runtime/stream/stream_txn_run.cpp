@@ -52,7 +52,7 @@ uint64_t fnv_of(std::string_view s)
 
 // ─── between brokers ────────────────────────────────────────────────────────
 
-void stream_run::ask_broker(int32_t broker, std::string payload, sub_done done)
+void stream_run::ask_broker(int32_t broker, std::string payload, std::function<void(bool, std::string_view)> done)
 {
     const uint32_t node = node_of_broker(broker);
     const uint32_t shard = shard_of_broker(broker) % std::max<uint32_t>(1, m_shards);
