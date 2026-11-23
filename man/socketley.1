@@ -16387,6 +16387,19 @@ on the first: past ten within a quarter hour, a sign-in from there is answered
 STATUS_ACCOUNT_LOCKED_OUT without its password being checked, until the quarter
 hour ends.
 .PP
+A Linux client that asks for the SMB3 POSIX extensions (3.1.1,
+.BR "mount \-t cifs \-o posix" )
+gets names exactly as written, case kept per handle, modes and Unix owners from the
+credentials'
+.B uid
+and
+.BR gid ,
+and symbolic links as such. Each client's connections go to one shard, chosen by
+its ClientGuid at its first NEGOTIATE and handed over there, so its sessions, leases
+and durable handles are found by every channel it opens; directories are leased
+too, and a client's change of a name under its own folder lease (its
+ParentLeaseKey) breaks no one else's.
+.PP
 .B Kerberos.
 With
 .B \-\-idp
