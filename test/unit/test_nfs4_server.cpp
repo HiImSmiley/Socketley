@@ -62,6 +62,8 @@ struct client
     uint64_t client_id{0};
     std::string session;
     uint32_t seq{0};
+    // CREATE_SESSION's sequence id for the next session of this client ID (open_session's was 1).
+    uint32_t create_seq_next{2};
     // The store and the state this client's connection is on: its own, or another client's (a second client of one
     // server), and the owner it says it is.
     fs::test::memory_backing* sp{&store};
@@ -160,7 +162,8 @@ struct client
         s.u64(client_id);
         s.u32(1);
         s.u32(back ? session_conn_back_chan : 0);
-        for (const uint32_t v : {0u, 1u << 20, 1u << 20, 8192u, 16u, slots})
+        // Every COMPOUND of these tests asks for its reply to be kept (sa_cachethis): as much as the server keeps.
+        for (const uint32_t v : {0u, 1u << 20, 1u << 20, 65536u, 16u, slots})
             s.u32(v);
         s.u32(0);
         for (const uint32_t v : {0u, 4096u, 4096u, 0u, 2u, 1u})
@@ -1496,4 +1499,108 @@ TEST_CASE("RENAME as RFC 8881 18.26.3 has it: an empty name INVAL, onto itself n
     CHECK(a.store.objects.contains("empty/"));
     CHECK_FALSE(a.store.objects.contains("dir/"));
     CHECK(a.store.objects["a.txt"] == "alpha");
+}
+
+namespace
+{
+// CREATE_SESSION for `c`'s client ID with the fore channel's maxrequestsize, maxresponsesize, maxresponsesize_cached
+// and maxoperations given (the back channel's the same sizes): its status; with OK the session is `c`'s.
+uint32_t create_session_with(client& c, uint32_t req, uint32_t resp, uint32_t cached, uint32_t ops)
+{
+    xdr::writer s;
+    client::op(s, op_create_session);
+    s.u64(c.client_id);
+    s.u32(c.create_seq_next);
+    s.u32(0);
+    for (const uint32_t v : {0u, req, resp, cached, ops, 4u})
+        s.u32(v);
+    s.u32(0);
+    for (const uint32_t v : {0u, req, resp, 0u, 2u, 1u})
+        s.u32(v);
+    s.u32(0);
+    s.u32(0x40000000);
+    s.u32(0);
+    result r = c.run(s.out(), 1);
+    const uint32_t got_op = r.r->u32(), st = r.r->u32();
+    REQUIRE(got_op == op_create_session);
+    if (st == ok)
+    {
+        c.session.assign(r.r->fixed(16));
+        c.seq = 0;
+        ++c.create_seq_next;
+    }
+    return st;
+}
+}   // namespace
+
+TEST_CASE("a session's limits (RFC 8881 2.10.6.4): TOOSMALL channels, TOO_MANY_OPS, REQ_TOO_BIG, REP_TOO_BIG and "
+          "REP_TOO_BIG_TO_CACHE (pynfs SEQ6, SEQ7, CSESS25-28)")
+{
+    client c;
+    c.open_session();
+    c.store.objects["big.bin"] = std::string(4096, 'b');
+    CHECK(create_session_with(c, 20, 8192, 8192, 16) == toosmall);
+    CHECK(create_session_with(c, 8192, 0, 8192, 16) == toosmall);
+    // Four ops at most: SEQUENCE and three is the most, a fifth op TOO_MANY_OPS at SEQUENCE.
+    REQUIRE(create_session_with(c, 8192, 8192, 8192, 4) == ok);
+    const auto ops = [&c](uint32_t getattrs)
+    {
+        xdr::writer w;
+        c.sequence(w, ++c.seq);
+        client::op(w, op_putrootfh);
+        for (uint32_t i = 0; i < getattrs; ++i)
+        {
+            client::op(w, op_getattr);
+            w.u32(0);
+        }
+        result r = c.run(w.out(), 2 + getattrs);
+        if (r.status == too_many_ops)
+            --c.seq;   // the slot was not taken
+        return r.status;
+    };
+    CHECK(ops(2) == ok);
+    CHECK(ops(3) == too_many_ops);
+    // 512 bytes a request: a LOOKUP of a 500-byte name does not fit.
+    REQUIRE(create_session_with(c, 512, 8192, 8192, 16) == ok);
+    {
+        xdr::writer w;
+        c.sequence(w, ++c.seq);
+        client::op(w, op_putrootfh);
+        client::op(w, op_lookup);
+        w.opaque(std::string(500, 'n'));
+        CHECK(c.run(w.out(), 3).status == req_too_big);
+        --c.seq;
+    }
+    // 512 bytes a reply: a READ of 4 KiB is REP_TOO_BIG; 10 bytes to keep a reply: SEQUENCE with cachethis already
+    // is too big to keep.
+    REQUIRE(create_session_with(c, 8192, 512, 10, 16) == ok);
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(c, "big.bin", n));
+        // in_share's SEQUENCE asks for the reply to be kept: this one must not.
+        xdr::writer seq;
+        client::op(seq, op_sequence);
+        seq.fixed(c.session);
+        seq.u32(c.seq);
+        seq.u32(0);
+        seq.u32(0);
+        seq.boolean(false);
+        std::string body = w.take();
+        // The SEQUENCE in_share wrote is 4 + 16 + 4 * 3 + 4 bytes; the one without cachethis replaces it.
+        body.replace(0, seq.out().size(), seq.out());
+        xdr::writer rd;
+        rd.raw(body);
+        client::op(rd, op_read);
+        rd.fixed(std::string(16, '\0'));
+        rd.u64(0);
+        rd.u32(4096);
+        result r = c.run(rd.out(), n + 1);
+        CHECK(r.status == rep_too_big);
+    }
+    {
+        xdr::writer w;
+        c.sequence(w, ++c.seq);
+        CHECK(c.run(w.out(), 1).status == rep_too_big_to_cache);
+    }
 }

@@ -83,6 +83,7 @@ public:
         uint32_t          max_ops{16};
         uint32_t          max_request{0};
         uint32_t          max_response{0};
+        uint32_t          max_cached{0};
     };
     // An open's state, or a lock's (lock_of naming the open it was taken under).
     struct open_state
@@ -215,6 +216,9 @@ private:
         uint32_t    slot{0};
         bool        sequenced{false};
         bool        cache_this{false};
+        // The session's ca_maxresponsesize, and ca_maxresponsesize_cached where sa_cachethis asked for the reply to
+        // be kept: the most a reply may come to (RFC 8881 2.10.6.4); 0 before SEQUENCE.
+        uint32_t    max_response{0}, max_cached{0};
         uint32_t    uid{0}, gid{0};
         // Under RPCSEC_GSS: its context, sequence number and service, whose reply is signed or sealed as the call was.
         bool        gss{false};

@@ -26,6 +26,9 @@ namespace
 {
 
 constexpr size_t max_ops = 64;
+// The least a channel's ca_maxrequestsize or ca_maxresponsesize may be: an RPC header and a COMPOUND of SEQUENCE and
+// one small op, in or out.
+constexpr uint32_t min_channel_bytes = 128;
 constexpr uint32_t max_io = 1u << 20;
 // The "other" of the special stateids: all zero (anonymous) and all ones (READ bypass).
 const std::string zero12(12, '\0');
@@ -659,6 +662,23 @@ void connection::run(std::shared_ptr<compound> c)
 
 void connection::done(const std::shared_ptr<compound>& c, uint32_t opnum, uint32_t st, std::string_view results)
 {
+    // A reply that this op's results would take past what the session lets a reply be, or be kept, ends here with
+    // REP_TOO_BIG(_TO_CACHE) (RFC 8881 2.10.6.4): the RPC reply's head, the COMPOUND's status, tag and count, the ops
+    // before and this one.
+    if (c->max_response)
+    {
+        const size_t reply = 24 + 12 + ((c->tag.size() + 3) & ~size_t{3}) + c->out.out().size() + 8 + results.size();
+        if (c->max_cached && reply > c->max_cached)
+        {
+            st = rep_too_big_to_cache;
+            results = {};
+        }
+        else if (reply > c->max_response)
+        {
+            st = rep_too_big;
+            results = {};
+        }
+    }
     // The stateid an op gives, the first 16 bytes of its results, becomes the current one; CLOSE's is the invalid.
     if (st == ok)
     {
@@ -1145,6 +1165,14 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
         done(c, op_create_session, seq_misordered);
         return;
     }
+    // A channel whose requests or replies could not hold a SEQUENCE is one no COMPOUND goes over (RFC 8881 18.36.3:
+    // NFS4ERR_TOOSMALL).
+    if (fore[1] < min_channel_bytes || fore[2] < min_channel_bytes || back[1] < min_channel_bytes ||
+        back[2] < min_channel_bytes)
+    {
+        done(c, op_create_session, toosmall);
+        return;
+    }
     ++cl->second.create_seq;
     cl->second.confirmed = true;
     m_st.record(cl->second.owner);
@@ -1163,6 +1191,7 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
     s.max_ops = std::clamp<uint32_t>(fore[4], 2, max_ops);
     s.max_request = std::min<uint32_t>(fore[1], max_io + 64 * 1024);
     s.max_response = std::min<uint32_t>(fore[2], max_io + 64 * 1024);
+    s.max_cached = std::min<uint32_t>(fore[3], 64 * 1024);
     std::string id = random_bytes(16);
     id[0] = static_cast<char>(m_cfg.shard & 0xFF);
     m_st.sessions[id] = s;
@@ -1171,8 +1200,7 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
     w.u32(seq);
     // The back channel on this connection where it was asked for: delegations are recalled over it.
     w.u32(back_chan ? session_conn_back_chan : 0);
-    const uint32_t fore_out[6] = {0, s.max_request, s.max_response, std::min<uint32_t>(fore[3], 64 * 1024), s.max_ops,
-                                  slots};
+    const uint32_t fore_out[6] = {0, s.max_request, s.max_response, s.max_cached, s.max_ops, slots};
     for (const uint32_t v : fore_out)
         w.u32(v);
     w.u32(0);
@@ -1205,6 +1233,17 @@ void connection::do_sequence(const std::shared_ptr<compound>& c)
     if (slotid >= s->second.slots.size())
     {
         done(c, op_sequence, badslot);
+        return;
+    }
+    // More ops, or more bytes, than the session's channel takes (RFC 8881 2.10.6.4, 18.46.3); the slot untouched.
+    if (c->ops_left + 1 > s->second.max_ops)
+    {
+        done(c, op_sequence, too_many_ops);
+        return;
+    }
+    if (s->second.max_request && c->record.size() > s->second.max_request)
+    {
+        done(c, op_sequence, req_too_big);
         return;
     }
     state_table::slot& sl = s->second.slots[slotid];
@@ -1242,6 +1281,8 @@ void connection::do_sequence(const std::shared_ptr<compound>& c)
     c->seq = seq;
     c->table = &m_st;
     c->cache_this = cache;
+    c->max_response = s->second.max_response;
+    c->max_cached = cache ? s->second.max_cached : 0;
     if (const auto cl = m_st.clients.find(s->second.client); cl != m_st.clients.end())
         cl->second.renewed_ms = socketley::wall::now_ms();
     xdr::writer w;
