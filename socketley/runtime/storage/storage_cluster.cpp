@@ -274,7 +274,11 @@ void storage_run::op_cluster(const std::shared_ptr<conn>& c)
             const size_t nul = rec.value.find('\0');
             std::string from = rec.value.substr(0, nul), etag = rec.value.substr(nul + 1);
             const std::string to = q.key, bucket = q.bucket, sender = rec.owner;
-            const change_origin who = origin_of(*c);
+            // Another node's change, which no node sends on; the old name's removal is made with a stamp of now, as
+            // a removal of the store's own is, so it takes the version it renames.
+            change_origin who = origin_of(*c);
+            const int64_t now = static_cast<int64_t>(m_store.now_ms());
+            who.stamp = cluster_stamp_text({{static_cast<uint64_t>(now) * 1000, "null", false}, now});
             m_store.stat_object(bucket, from, [this, answer, bucket, from, to, etag, sender, who](st s, const object_meta& m)
             {
                 const auto fetch = [this, answer, bucket, to, sender]()
