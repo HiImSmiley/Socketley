@@ -23706,6 +23706,51 @@ A file whose first line is an admin key of the runtime
 .B \-\-replicate
 names.
 .TP
+.BI "\-\-nodes " file
+Makes the runtime a node of a search cluster in which every node holds every
+index. The file has a storage cluster's form: this node, every node (this one
+included) by the URL the others reach it at, and the key the nodes speak with,
+the same in every node's file:
+.RS
+.PP
+.nf
+self  a
+node  a  http://10.0.0.1:7700
+node  b  http://10.0.0.2:7700
+node  c  http://10.0.0.3:7700
+key   a\-long\-secret\-the\-nodes\-share
+.fi
+.RE
+.IP
+Every write task is an entry of one Raft log the nodes keep in
+.IB dir /raft\fR:
+the leader proposes it as it is enqueued, and each node runs it, under the
+same task uid and in the log's order, only once a majority holds it. A task
+that succeeded is therefore on most nodes' disks and outlives any fewer of
+them; a write the leader took but could not commit before it lost the
+leadership fails with a message to send it again. Every node answers searches
+and the task list from its own copy; a write sent to a node that does not lead
+is answered
+.B 307
+with the leader's
+.BR Location ,
+which keeps the method and the body (curl needs
+.B \-\-location\-trusted
+to send the key on), or 503 while no node leads. The
+.B \-\-schema
+lines are made by whichever node leads. API keys made through
+.B /keys
+stay on their node; give every node the same
+.BR \-\-keys .
+Not served beside
+.B \-\-shards
+or
+.BR \-\-replicate .
+.B stats
+gives the node's
+.BR cluster_role ,
+term, commit and applied index. Start a cluster from empty nodes.
+.TP
 .BI "\-\-archive " url
 An S3 bucket, with an optional key prefix, that each index's files are copied
 to, as a metrics runtime's

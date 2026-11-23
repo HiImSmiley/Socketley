@@ -285,6 +285,9 @@ Five refusals are new, and a setup that relied on what they refuse needs a chang
   `source=stream://<stream>/<topic>` in a `--schema` line makes an index follow a topic, each record a document, where
   each partition stands kept once it is indexed; a stream's `--routes` takes `search://<runtime>/<index>`, a record
   delivered once its document is indexed.
+  `--nodes file` (a storage cluster's form) makes search runtimes one cluster: every write task goes through a Raft
+  log and runs on each node once a majority holds it, so a task that succeeded outlives the leader; followers answer
+  searches and send writes to the leader with 307.
   Semantic and hybrid search over documents' own vectors (`userProvided` embedders): an HNSW graph per segment,
   `vector` and `hybrid` searches, `semanticHitCount`, `retrieveVectors`, and `/similar`.
   The Elasticsearch subset on the same port (`--apis meilisearch,elasticsearch` by default): indexes with
