@@ -51,9 +51,14 @@ same "a search finds a document by a field not stored" "$(api "$P" POST /indexes
 same "and its hit does not show that field" "$(api "$P" POST /indexes/some/search --data '{"q":"zanzibarite"}' | jq_py 'print(sorted(d["hits"][0]))')" "['id', 'title']"
 same "a facet counts by a field not stored" "$(api "$P" POST /indexes/some/search --data '{"q":"","facets":["genre"],"filter":"genre = poem","limit":0}' | jq_py 'print(d["facetDistribution"]["genre"])')" "{'poem': 150}"
 
-# Written out at the stop: the documents' file of the index that stores a field of three against the one storing all.
-"$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; wait_health "$P"
+# Left alone 30 s each index writes its documents out: the file of the one storing a field of four against the one
+# storing all.
 size_of() { find "$T/s" -path "*$1*" -name 'seg-*.d' -printf '%s\n' | awk '{n += $1} END {print n + 0}'; }
+for _ in $(seq 1 90); do
+    [ "$(size_of /some/)" -gt 0 ] && [ "$(size_of /every/)" -gt 0 ] && break
+    sleep 1
+done
+"$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; wait_health "$P"
 some=$(size_of /some/) every=$(size_of /every/)
 same "the documents' file is a tenth or less of the one storing every field" "$([ "$some" -gt 0 ] && [ $((some * 10)) -le "$every" ] && echo yes || echo "$some vs $every")" "yes"
 same "after a restart a search still finds by the field not stored" "$(api "$P" POST /indexes/some/search --data '{"q":"zanzibarite"}' | hit_ids)" "7"
