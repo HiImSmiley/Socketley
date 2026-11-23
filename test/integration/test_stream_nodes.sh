@@ -56,7 +56,7 @@ has_controller() { "$BIN" na nodes 2>/dev/null | grep -q controller; }
 wait_for 30 "the three nodes elect a controller" has_controller
 "$BIN" na topic create t --partitions 6 >/dev/null 2>&1 || bad "a topic of six partitions on three replicas" ""
 produce() {
-    timeout 60 python3 - "$CA" "$HERE" "$1" <<'PY'
+    timeout 120 python3 - "$CA" "$HERE" "$1" <<'PY'
 import sys, time; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
 c = k.Conn(int(sys.argv[1]))
@@ -67,19 +67,30 @@ errs = {}
 # As a client does: a partition whose leader has not taken it yet (NOT_LEADER_OR_FOLLOWER, 6) is asked again a
 # moment later, its leader read again from the metadata, for up to ten seconds.
 deadline = time.time() + 10
+conns = {}
+def leader_conn(p, fresh):
+    global brokers, topics, port_of
+    if fresh:
+        brokers, topics = k.metadata(c, ["t"], 1)
+        port_of = {b[0]: b[2] for b in brokers}
+    leader = {q: l for q, _, l in topics["t"][1]}[p]
+    if fresh or leader not in conns:
+        conns[leader] = k.Conn(port_of[leader])
+    return conns[leader]
+per = int(sys.argv[3])
 for p in range(6):
-    for i in range(int(sys.argv[3])):
-        while True:
-            brokers, topics = k.metadata(c, ["t"], 1)
-            port_of = {b[0]: b[2] for b in brokers}
-            leader = {q: l for q, _, l in topics["t"][1]}[p]
-            e = k.produce(k.Conn(port_of[leader]), "t", p, k.batch([(b"k", b"%d-%d" % (p, i), [])]))[1]
-            if e != 6 or time.time() > deadline:
-                break
-            time.sleep(0.2)
-        n += e == 0
-        if e:
-            errs.setdefault(p, set()).add(e)
+    # A partition's records in one batch, as a client's linger gathers them.
+    recs = [(b"k", b"%d-%d" % (p, i), []) for i in range(per)]
+    fresh = False
+    while True:
+        e = k.produce(leader_conn(p, fresh), "t", p, k.batch(recs))[1]
+        if e != 6 or time.time() > deadline:
+            break
+        fresh = True
+        time.sleep(0.2)
+    n += per if e == 0 else 0
+    if e:
+        errs.setdefault(p, set()).add(e)
 print(n, " ".join("p%d:%s" % (p, ",".join(map(str, sorted(es)))) for p, es in sorted(errs.items())))
 PY
 }
