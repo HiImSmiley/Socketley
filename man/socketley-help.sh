@@ -1134,6 +1134,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        --idp idp --idp-audience app (accounts search, held to  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        x-socketley-tenantFilter), --schema file (index access  ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        pk= search= filter= facets= sort= max_docs= max_bytes=) ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        source=db://rt/coll or stream://rt/topic follows them   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Copy: --replicate https://src --replicate-key file follows a   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   source's writes, answers searches, refuses writes (403)      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Archive: --archive https://s3/bucket --archive-credentials f;  ${CYAN}│${NC}"

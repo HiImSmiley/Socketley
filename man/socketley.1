@@ -22504,6 +22504,7 @@ orders     db://shop/orders/%k
 sensors.*  cache://live/stream/%t              from=earliest
 alerts     mqtt://broker/alerts/%k
 audit      stream://archive/audit
+orders     search://find/orders                from=earliest
 chat       server://chat                       attempts=3
 .fi
 .PP
@@ -22520,8 +22521,10 @@ are the record's key, topic and partition. A webhook is sent a record a POST as
 JSON (its value and key as JSON, text or base64, its headers), signed as Standard
 Webhooks with
 .BR secret= ;
-a db rule writes the value when it is a JSON object, else the record; a stream
-rule carries the key and headers. Each rule reads each partition the shard
+a db rule writes the value when it is a JSON object, else the record; a search
+rule indexes it as one document, its key the id where the value has none, and
+counts it delivered only once the index holds it, a failed task sending it to
+the dead letters; a stream rule carries the key and headers. Each rule reads each partition the shard
 leads one record at a time, from its end, or its start with
 .BR from=earliest ,
 so a partition's order holds, and where it stands is kept in
@@ -23587,6 +23590,17 @@ under
 .BR \-\-dir ,
 so a start goes on from there; a db that no longer holds the changes after it
 sends the collection whole, and what that copy does not bring is deleted.
+.BI source=stream:// stream / topic
+makes the index follow a topic of a stream runtime instead, from its start:
+each partition read a page of up to 500 records at a time, a JSON object
+record the document (its key the document's id where it has none, its place
+in the topic where it has no key), any other value kept as
+.BR value ,
+and an empty value deleting its key's document. Where each partition stands is
+kept in
+.BI sources/ index .stream
+once the page's tasks are done, so a crash reads a page again rather than
+losing one.
 .B stats
 gives each source's state.
 .BI embedder=ollama: model\fR[\fB@\fIurl\fR]
