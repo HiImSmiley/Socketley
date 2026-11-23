@@ -1033,7 +1033,10 @@ public:
         // Any other commit syncs its own file and the folder the relaxed one's name is in.
         m_unsynced = m_unsynced && relaxed;
         if (m_hdr)
+        {
+            m_relaxed_now = relaxed;
             commit_in_place(std::move(cb));
+        }
         else
             start(std::move(cb), relaxed);
     }
@@ -1745,13 +1748,14 @@ private:
                 return;
             }
             const auto give = [this, self, cb](fs::fs_err e) { end_in_place(cb, e); };
+            // A commit commit_visible() asked syncs nothing; the next syncs this file's object and its folder.
+            const bool relaxed = std::exchange(m_relaxed_now, false);
             if (!m_run.m_io.pwrite(m_fd, header->data(), static_cast<uint32_t>(header->size()), 0,
-                [this, self, header, meta, parts, part, give, target](int64_t w)
+                [this, self, header, meta, parts, part, give, target, relaxed](int64_t w)
                 {
                     if (!*m_alive)
                         return;
-                    if (w != static_cast<int64_t>(header->size()) ||
-                        !m_run.m_io.sync(m_fd, true, [this, self, meta, parts, part, give, target](int64_t r)
+                    const auto synced = [this, self, meta, parts, part, give, target, relaxed](int64_t r)
                         {
                             if (!*m_alive)
                                 return;
@@ -1766,6 +1770,9 @@ private:
                             req.tmp_name = m_tmp;
                             req.meta     = meta;
                             req.who      = drive_origin();
+                            req.relaxed  = relaxed;
+                            if (relaxed)
+                                m_unsynced = true;
                             // The name is the store's from here, whether the commit is made or not; this descriptor
                             // reads the bytes on.
                             m_run.m_store.drop_tmp(m_bucket, {});
@@ -1793,7 +1800,18 @@ private:
                                 }
                                 give(err_of(pr.status));
                             });
-                        }))
+                        };
+                    if (w != static_cast<int64_t>(header->size()))
+                    {
+                        give(fs::fs_err::io);
+                        return;
+                    }
+                    if (relaxed)
+                    {
+                        synced(0);
+                        return;
+                    }
+                    if (!m_run.m_io.sync(m_fd, true, synced))
                         give(fs::fs_err::io);
                 }))
                 give(fs::fs_err::io);
@@ -2375,6 +2393,8 @@ private:
     // commit_visible() asked the next commit to sync nothing; and one did, which a later commit syncs.
     bool         m_relaxed_pending{false};
     bool         m_unsynced{false};
+    // The commit in place (commit_as) under way is a relaxed one.
+    bool         m_relaxed_now{false};
     int64_t      m_versions_ms{0};
     int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
