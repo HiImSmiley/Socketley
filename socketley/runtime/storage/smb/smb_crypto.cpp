@@ -145,7 +145,8 @@ std::string signature_of(uint16_t dialect, uint16_t signing, std::string_view ke
     // The message with its signature field taken as zero, fed in pieces so nothing of it is copied.
     static constexpr char zeros[16] = {};
     const std::string_view head = msg.substr(0, 48), zero(zeros, sizeof zeros), rest = msg.substr(64);
-    if (dialect < dialect_300)
+    // HMAC-SHA256 in 2.x, and in 3.1.1 where a client's SIGNING_CAPABILITIES offered no AES (MS-SMB2 3.1.4.1).
+    if (dialect < dialect_300 || (dialect == dialect_311 && signing == sign_hmac_sha256))
     {
         const std::string mac = crypto::hmac_sha256(key, {head, zero, rest});
         return mac.size() == 32 ? mac.substr(0, 16) : std::string{};

@@ -159,3 +159,30 @@ TEST_CASE("sealed and opened in place, a message is what seal_message and open_m
         CHECK(std::string_view(buf).substr(transform_size) == plain);
     }
 }
+
+TEST_CASE("a message's signature by the algorithm negotiated: HMAC-SHA256 in 2.x and in 3.1.1 when chosen, CMAC, GMAC")
+{
+    std::string msg(64 + 40, '\0');
+    msg[0] = '\xFE';
+    msg[1] = 'S';
+    msg[2] = 'M';
+    msg[3] = 'B';
+    msg[4] = 64;
+    msg[24] = 9;   // MessageId
+    for (size_t i = 64; i < msg.size(); ++i)
+        msg[i] = static_cast<char>(i);
+    const std::string key(16, '\x42');
+    std::string zeroed = msg;
+    const std::string hmac = socketley::crypto::hmac_sha256(key, zeroed).substr(0, 16);
+    const std::string cmac = socketley::crypto::aes_cmac(key, zeroed);
+    CHECK(signature_of(dialect_210, sign_hmac_sha256, key, msg) == hmac);
+    CHECK(signature_of(dialect_311, sign_hmac_sha256, key, msg) == hmac);
+    CHECK(signature_of(dialect_311, sign_aes_cmac, key, msg) == cmac);
+    CHECK(signature_of(dialect_300, sign_aes_cmac, key, msg) == cmac);
+    CHECK(signature_of(dialect_311, sign_aes_gmac, key, msg) != cmac);
+    // What is signed with one is checked with it, and not with another.
+    std::string signed_msg = msg;
+    sign(dialect_311, sign_hmac_sha256, key, signed_msg);
+    CHECK(signature_holds(dialect_311, sign_hmac_sha256, key, signed_msg));
+    CHECK_FALSE(signature_holds(dialect_311, sign_aes_cmac, key, signed_msg));
+}
