@@ -13,6 +13,9 @@ constexpr std::string_view magic = "SKLFST01";
 constexpr size_t footer = 16 + magic.size();
 // The longest key a reader follows, which damaged bytes looping back cannot pass.
 constexpr size_t max_key = 1u << 16;
+// Descents a walk may make beyond the bytes of the keys it gave: a transducer's paths lead to keys, so more than this
+// is damage -- a graph of shared nodes whose paths, exponential in its depth, end in no key.
+constexpr uint64_t spare_descents = 16 * max_key;
 
 void put_varint(std::string& out, uint64_t v)
 {
@@ -269,13 +272,19 @@ void fst_reader::range(std::string_view lo, std::string_view hi,
         return;
     std::string key;
     bool go = true;
+    uint64_t descents = 0, given = 0;
     walk(m_root, key, 0, 0, [&](const std::string& k, uint64_t value, int b, int) -> int {
         if (b < 0)
         {
             if (k >= lo && (hi.empty() || k < hi))
+            {
+                given += k.size() + 1;
                 return fn(k, value) ? 1 : 2;
+            }
             return 1;
         }
+        if (++descents > given + spare_descents)
+            return 2;
         // The prefix with this byte: past `hi` where every key under it is, so every later sibling too; below `lo`
         // where every key under it is.
         std::string p = k;
@@ -300,10 +309,18 @@ void fst_reader::search(const fst_automaton& a, const std::function<bool(std::st
     std::vector<int> states{a.start()};
     std::string key;
     bool go = true;
+    uint64_t descents = 0, given = 0;
     walk(m_root, key, 0, 0, [&](const std::string& k, uint64_t value, int b, int) -> int {
         states.resize(k.size() + 1);
         if (b < 0)
-            return a.accepts(states[k.size()]) ? (fn(k, value) ? 1 : 2) : 1;
+        {
+            if (!a.accepts(states[k.size()]))
+                return 1;
+            given += k.size() + 1;
+            return fn(k, value) ? 1 : 2;
+        }
+        if (++descents > given + spare_descents)
+            return 2;
         const int next = a.step(states[k.size()], static_cast<uint8_t>(b));
         if (next < 0)
             return 0;

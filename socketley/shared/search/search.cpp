@@ -660,8 +660,9 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
             {
                 const uint32_t sub = up[j - 1] + (cp == a[j - 1] ? 0 : 1);
                 uint32_t v = std::min({up[j] + 1, row[j - 1] + 1, sub, cap});
+                // The transposition reads two rows up, at j - 2: indexed from `rows`, never by an offset below `up`.
                 if (d >= 2 && j >= 2 && cp == a[j - 2] && c[d - 2] == a[j - 1])
-                    v = std::min(v, up[j - 2 - stride] + 1);
+                    v = std::min(v, rows[(d - 2) * stride + (j - 2)] + 1);
                 row[j] = v;
                 least = std::min(least, v);
             }
@@ -918,8 +919,8 @@ enum class rule_kind : uint8_t
     attribute_rank,
     word_position,
     exactness,
-    other,
     exact_field,   // x-socketley-exactField: a field that is the query whole first, as Typesense's exact match
+    other,
 };
 
 rule_kind kind_of(const std::string& rule)
@@ -930,8 +931,8 @@ rule_kind kind_of(const std::string& rule)
            : rule == "attributeRank" ? rule_kind::attribute_rank
            : rule == "wordPosition"  ? rule_kind::word_position
            : rule == "exactness"     ? rule_kind::exactness
-                                     : rule_kind::other;
            : rule == "x-socketley-exactField" ? rule_kind::exact_field
+                                     : rule_kind::other;
 }
 
 class searcher
@@ -1825,7 +1826,6 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
                     }
                 }
             }
-        }
             return type;
         };
         const char* type = match_type(typed);
@@ -1847,6 +1847,7 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
             if (detail)
                 p.json = std::string("\"matchType\":\"") + (p.rank == 2 ? "exactMatch" : "noExactMatch") + "\"";
             return p;
+        }
         if (std::strcmp(type, "exactMatch") == 0 || std::strcmp(type, "matchesStart") == 0)
         {
             p.rank = std::strcmp(type, "exactMatch") == 0 ? 3 : 2;

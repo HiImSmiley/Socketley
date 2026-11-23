@@ -5,7 +5,8 @@
 // words of a range, and the words an automaton accepts (a prefix, a typo budget) walk it without unpacking it.
 //
 // The bytes are what fst_builder::finish() returns, read in place by fst_reader; a reader checks every offset it
-// follows, so damaged bytes give no keys rather than a read past the end.
+// follows, so damaged bytes give no keys rather than a read past the end, and a walk ends after a million descents
+// more than the keys it gave took, so paths of shared damaged nodes that lead to no key cannot hold it.
 #include <cstdint>
 #include <functional>
 #include <memory>
