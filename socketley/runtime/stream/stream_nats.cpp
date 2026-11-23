@@ -31,6 +31,8 @@ constexpr size_t max_conns = 10000;
 constexpr size_t max_payload = 1u << 20;
 constexpr size_t max_line = 4096;
 constexpr size_t max_subs = 10000;
+// Consumers a JetStream stream keeps (each persisted beside its partition): a client's to make, so a bound.
+constexpr size_t max_consumers = 1000;
 
 using jv = socketley::json::jvalue;
 
@@ -1333,7 +1335,8 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
                                  "\"storage\":0,\"streams\":" + std::to_string(m_streams.size()) + ",\"consumers\":" +
                                      std::to_string(consumers) +
                                      ",\"limits\":{\"max_memory\":-1,\"max_storage\":-1,\"max_streams\":-1,"
-                                     "\"max_consumers\":-1},\"api\":{\"total\":0,\"errors\":0}}");
+                                     "\"max_consumers\":" + std::to_string(max_consumers) +
+                                     "},\"api\":{\"total\":0,\"errors\":0}}");
     }
     // STREAM.CREATE.<name>, UPDATE, INFO, DELETE, PURGE, MSG.GET, MSG.DELETE; STREAM.LIST, STREAM.NAMES
     if (op == "STREAM.LIST" || op == "STREAM.NAMES")
@@ -1684,6 +1687,8 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             else
                 k->next_seq = first;
             k->ack_floor_sseq = k->next_seq - 1;
+            if (!s->consumers.contains(name) && s->consumers.size() >= max_consumers)
+                return reply_json(reply, js_error(type, 400, 10026, "maximum consumers limit reached"));
             const std::string info = consumer_info(*s, *k);
             s->consumers[name] = std::move(k);
             save_consumers(*s);
