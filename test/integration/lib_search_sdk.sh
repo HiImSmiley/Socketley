@@ -111,7 +111,10 @@ sdk_run_ruby() {
 }
 
 sdk_run_java() {
+    # Gradle 9 gives a registered Test task neither the test classes nor their classpath, so the SDK's integrationTest
+    # ran nothing and left no results: the copy's build names them.
     sdk_copy src/test/java/com/meilisearch/integration && rm -rf build/test-results/integrationTest &&
+        printf '\ntasks.named("integrationTest") {\n\ttestClassesDirs = sourceSets.test.output.classesDirs\n\tclasspath = sourceSets.test.runtimeClasspath\n}\n' >>build.gradle &&
         JAVA_HOME="$SDK_TOOLS/jdk" GRADLE_USER_HOME="$SDK_TOOLS/gradle-home" MEILISEARCH_HOST="$1" \
             ./gradlew --no-daemon -q integrationTest --continue
     cp -r build/test-results/integrationTest "$OUT/xml"
