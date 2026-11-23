@@ -65,6 +65,7 @@ check "a changed file is sent alone" "$(moved "$out")" 1
 check "and replaces the old one, with no conflict copy beside it" "$(keys dest/a)" "dest/a.txt "
 
 printf 'YYYY' | dd of="$T/src/sub/b.bin" bs=1 seek=300000 conv=notrunc 2>/dev/null
+touch -d '2021-03-04 05:06:07' "$T/src/sub/b.bin"
 out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
 matched=$(echo "$out" | sed -n 's/^Matched data: \([0-9,]*\).*/\1/p' | tr -d ',')
 check "a push of a file changed in one place sends what differs" "$([ "${matched:-0}" -gt 900000 ] && echo matched)" matched
