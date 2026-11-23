@@ -1212,6 +1212,33 @@ TEST_CASE("RPCSEC_GSS: a context made of a Kerberos AP-REQ, calls signed and car
         CHECK(d.u32() == op_exchange_id);
         CHECK(d.u32() == ok);
     }
+    // A NULL in the context (pynfs pings so) with integrity and sealed: its empty result carried the same way, the
+    // sequence number alone inside.
+    for (const uint32_t service : {oncrpc::gss_svc_integrity, oncrpc::gss_svc_privacy})
+    {
+        CAPTURE(service);
+        const uint32_t s = g.seq++;
+        out = g.send(g.call(115 + service, proc_null, oncrpc::gss_data, s, service, g.carried(service, s, {})));
+        REQUIRE(out.size() == 1);
+        gss_reply rep(out[0]);
+        REQUIRE(rep.accepted);
+        CHECK(rep.stat == oncrpc::accept_success);
+        CHECK(verf_of_seq(rep, s));
+        std::string data;
+        uint64_t m = 0;
+        if (service == oncrpc::gss_svc_integrity)
+        {
+            data.assign(rep.r->opaque(1 << 20));
+            const std::string mic(rep.r->opaque(1024));
+            CHECK(krb5::gss::verify_acceptor_mic(g.key, data, mic, m));
+        }
+        else
+            CHECK(krb5::gss::unwrap_acceptor(g.key, rep.r->opaque(1 << 20), data, m));
+        CHECK(rep.r->ok());
+        xdr::reader d(data);
+        CHECK(d.u32() == s);
+        CHECK(d.rest().empty());
+    }
     // The same sequence number again: dropped without a word (RFC 2203 5.3.3.1).
     CHECK(g.send(g.call(120, 0, oncrpc::gss_data, g.seq - 1, oncrpc::gss_svc_none, {})).empty());
     // A header whose MIC is not the initiator's: AUTH_ERROR RPCSEC_GSS_CREDPROBLEM.

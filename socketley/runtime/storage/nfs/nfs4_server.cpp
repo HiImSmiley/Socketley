@@ -350,11 +350,6 @@ bool connection::gss_call(std::string_view record, const oncrpc::call& call, com
         m_st.gss.erase(it);
         return false;
     }
-    if (call.proc == proc_null)
-    {
-        m_send(oncrpc::accepted(call.xid, oncrpc::accept_success, {}, 0, 0, oncrpc::rpcsec_gss, verf));
-        return false;
-    }
     // The arguments as the service carries them: plain, behind a MIC of themselves and their sequence number, or
     // sealed with it.
     std::string body;
@@ -391,6 +386,14 @@ bool connection::gss_call(std::string_view record, const oncrpc::call& call, com
     c.gss_seq = g.seq;
     c.gss_service = g.service;
     c.gss_user = ctx.user;
+    // A NULL in the context (a client's ping): its empty result carried as the call was, signed or sealed with the
+    // sequence number (RFC 2203 5.3.3.4) -- an empty body under integrity or privacy no client can open.
+    if (call.proc == proc_null)
+    {
+        c.xid = call.xid;
+        m_send(gss_reply(c, {}));
+        return false;
+    }
     args = std::move(body);
     return true;
 }
@@ -2355,8 +2358,9 @@ void connection::do_read(const std::shared_ptr<compound>& c)
     state_table::open_state* s = state_of(sid);
     auto alive = m_alive;
     // A large READ that ends its COMPOUND, of an open whose bytes are a plain file's and not being written, goes from
-    // the file by sendfile: its bytes never pass through memory here.
-    if (m_send_file && c->ops_left == 0 && !c->cache_this && len >= (64u << 10) && s && s->handle &&
+    // the file by sendfile: its bytes never pass through memory here. Not under RPCSEC_GSS, whose reply is signed or
+    // sealed whole, its verifier a MIC: such a READ is answered from memory.
+    if (m_send_file && !c->gss && c->ops_left == 0 && !c->cache_this && len >= (64u << 10) && s && s->handle &&
         !(s->staging && !s->staging->settled()))
     {
         const std::shared_ptr<fs::handle> h = s->handle;

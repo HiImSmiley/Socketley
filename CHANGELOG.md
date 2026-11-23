@@ -439,6 +439,11 @@ Three more come with the fleet:
   reclaimed.
 
 - Network drives (SMB, NFS, SFTP):
+  - NFS over Kerberos with integrity or privacy (`sec=krb5i`, `sec=krb5p`): a
+    READ of 64 KiB or more is now signed or sealed as every other reply.
+    Before, it went from the file unprotected, and the client refused it (the
+    kernel's read failed with EIO). A client's NULL in its context (pynfs pings
+    so) is now answered signed or sealed as well.
   - A storage with `--tls` and more than one shard now hands each SMB and NFS
     connection to the shard its client belongs to. Before, the shards' mailbox
     could not be made without the node directory, which such a storage has
