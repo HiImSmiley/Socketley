@@ -10681,7 +10681,9 @@ over NFSv4.1 and 4.2 (TCP) on this port, such as
 .B 2049
 or
 .BR 192.168.1.10:2049 ,
-on the first shard. A client without a TLS certificate is the share's
+on every shard; a client's connections, each of its
+.B nconnect
+ones, are handed to one shard by its client id. A client without a TLS certificate is the share's
 .B squash
 user, and only from the addresses its
 .B from
@@ -16425,7 +16427,14 @@ A file handle carries its file's id and a MAC under
 .IR <dir>/.fs/fh.key ,
 so a client can neither forge one nor lose it to a rename. A client is forgotten
 after two leases (90 seconds each) without a request, its opens committed and
-closed; after a restart a client opens again. No delegations, no callback channel.
+closed. The clients a runtime knew are kept in
+.IR <dir>/.fs/nfs-clients.<shard> ,
+and for a lease after a start only they may reclaim their opens and locks
+(CLAIM_PREVIOUS); anyone else is told NFS4ERR_GRACE until they are done. With a
+back channel a client is given read and write delegations, which a change by
+another client, SMB or S3 recalls (CB_RECALL). A file's mode and numeric owner
+are kept as SETATTR sets them, its ACL is computed from the rights (OWNER@, the
+caller, each name of the share), and the quota and space are the share's.
 AUTH_SYS proves nothing, so its uid only says who owns what the client sees: the
 client is the share's
 .B squash
