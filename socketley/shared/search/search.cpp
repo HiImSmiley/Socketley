@@ -1261,6 +1261,10 @@ private:
     }
     std::vector<uint32_t> m_ps;   // positions, reused by the rules
     std::vector<uint32_t> m_left, m_right;   // the proximity rule's two terms' positions, reused
+    // The exactness rule's: each bucket's words as typed, and a document's positions and fields, reused.
+    std::vector<std::unique_ptr<std::vector<std::string>>> m_typed;
+    std::vector<uint32_t> m_exact_ps;
+    std::vector<std::pair<uint16_t, uint64_t>> m_exact_fields;
     size_t m_ranking{0};          // how many documents the rule being applied ranks
     // Per words bucket, the most typos a way through its terms could have; -1 until asked.
     std::vector<int64_t> m_typo_most;
@@ -2133,23 +2137,72 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
     }
     if (kind == rule_kind::exactness || kind == rule_kind::exact_field)
     {
-        // A field that starts with the query's words, in order and as typed; all of it when its count is theirs.
-        std::vector<std::string> typed;
-        bool run = true;
-        for (uint32_t t = 0; t < m_q.terms.size() && run; ++t)
+        // A field that starts with the query's words, in order and as typed; all of it when its count is theirs.  The
+        // words are the bucket's, made once a search, not once a document.
+        const size_t tb = static_cast<size_t>(std::max(0, m.words_bucket));
+        if (m_typed.size() <= tb)
+            m_typed.resize(tb + 1);
+        if (!m_typed[tb])
         {
-            if (!active[t])
-            {
-                run = false;
-                break;
-            }
-            for (const auto& w : m_q.terms[t].words)
-                typed.push_back(w);
+            auto made = std::make_unique<std::vector<std::string>>();
+            for (uint32_t t = 0; t < m_q.terms.size() && active[t]; ++t)
+                for (const auto& w : m_q.terms[t].words)
+                    made->push_back(w);
+            m_typed[tb] = std::move(made);
         }
+        const std::vector<std::string>& typed = *m_typed[tb];
         // Where a field starts with these words in order, and whether it is all of them.
         const auto match_type = [&](const std::vector<std::string>& exact) {
             const char* type = "noExactMatch";
-            if (!exact.empty())
+            if (!exact.empty() && exact.size() <= 64)
+            {
+                // Per field, the words found at their place, one bit each; the document's segment found only for a
+                // field that holds them all, to count its words.
+                std::vector<uint32_t>& ps = m_exact_ps;
+                auto& per_field = m_exact_fields;
+                per_field.clear();
+                uint64_t want = 0;
+                for (size_t k = 0; k < exact.size(); ++k)
+                {
+                    if (exact[k].empty())
+                        continue;
+                    want |= uint64_t{1} << k;
+                    if (!m_words.docs(exact[k], false).contains(o))
+                        return type;
+                    ps.clear();
+                    m_words.positions(exact[k], o, ps);
+                    for (const uint32_t pos : ps)
+                        if (pos_at(pos) == bucketed(static_cast<uint32_t>(k)))
+                        {
+                            auto at = std::find_if(per_field.begin(), per_field.end(),
+                                                   [&](const auto& f) { return f.first == pos_fid(pos); });
+                            if (at == per_field.end())
+                                at = per_field.insert(per_field.end(), {pos_fid(pos), 0});
+                            at->second |= uint64_t{1} << k;
+                        }
+                }
+                std::sort(per_field.begin(), per_field.end());
+                size_t seg = 0, local = 0;
+                bool located = false;
+                for (const auto& [fid, got] : per_field)
+                {
+                    if ((got & want) != want)
+                        continue;
+                    if (!located && !(located = m_v.locate(o, seg, local)))
+                        break;
+                    uint32_t count = 0xffff;
+                    for (const uint32_t x : m_v.segs[seg]->fields_of(local))
+                        if ((x >> 16) == fid)
+                            count = x & 0xffff;
+                    if (count == exact.size() && count <= 30)
+                    {
+                        type = "exactMatch";
+                        break;
+                    }
+                    type = "matchesStart";
+                }
+            }
+            else if (!exact.empty())
             {
                 size_t seg = 0, local = 0;
                 if (m_v.locate(o, seg, local))
