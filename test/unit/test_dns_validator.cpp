@@ -414,8 +414,9 @@ www.example.net. 3600 IN RRSIG A 14 3 3600 (
         WTSSPdz7wnqXL5bdcJzusdnI0RSMROxxwGipWcJm )
 )rfc";
 
-// RFC 8080 6.1 and 6.2, the Ed25519 and Ed448 examples. The RRSIGs as printed lack their algorithm and labels and nest
-// a parenthesis ("RRSIG MX 3 3600 ( 1440021600 ..."); written here as the published erratum 4935 corrects them.
+// RFC 8080 6.1 and 6.2, the Ed25519 and Ed448 examples. The RRSIGs as printed lack their algorithm and nest a parenthesis
+// ("RRSIG MX 3 3600 ( 1440021600 ..."); written here with the algorithm and the labels field 3 they were signed with
+// (they verify with 3 alone), which is more than example.com.'s two labels.
 constexpr const char* rfc8080 = R"rfc(
 example.com. 3600 IN DNSKEY 257 3 15 (
              l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4= )
@@ -423,7 +424,7 @@ example.com. 3600 IN DS 3613 15 2 (
              3aa5ab37efce57f737fc1627013fee07bdf241bd10f3b1964ab55c78e79
              a304b )
 example.com. 3600 IN MX 10 mail.example.com.
-example.com. 3600 IN RRSIG MX 15 2 3600 (
+example.com. 3600 IN RRSIG MX 15 3 3600 (
              1440021600 1438207200 3613 example.com.
              Edk+IB9KNNWg0HAjm7FazXyrd5m3Rk8zNZbvNpAcM+eysqcUOMIjWoevFkj
              H5GaMWeG96GUVZu6ECKOQmemHDg== )
@@ -432,7 +433,7 @@ example.com. 3600 IN DNSKEY 257 3 15 (
 example.com. 3600 IN DS 35217 15 2 (
              401781b934e392de492ec77ae2e15d70f6575a1c0bc59c5275c04ebe80c
              6614c )
-example.com. 3600 IN RRSIG MX 15 2 3600 (
+example.com. 3600 IN RRSIG MX 15 3 3600 (
              1440021600 1438207200 35217 example.com.
              5LL2obmzdqjWI+Xto5eP5adXt/T5tMhasWvwcyW4L3SzfcRawOle9bodhC+
              oip9ayUGjY9T/rL4rN3bOuESGDA== )
@@ -442,7 +443,7 @@ example.com. 3600 IN DNSKEY 257 3 16 (
 example.com. 3600 IN DS 9713 16 2 (
              6ccf18d5bc5d7fc2fceb1d59d17321402f2aa8d368048db93dd811f5cb2
              b19c7 )
-example.com. 3600 IN RRSIG MX 16 2 3600 (
+example.com. 3600 IN RRSIG MX 16 3 3600 (
              1440021600 1438207200 9713 example.com.
              Nmc0rgGKpr3GKYXcB1JmqqS4NYwhmechvJTqVzt3jR+Qy/lSLFoIk1L+9e3
              9GPL+5tVzDPN3f9kAwiu8KCuPPjtl227ayaCZtRKZuJax7n9NuYlZJIusX0
@@ -453,7 +454,7 @@ example.com. 3600 IN DNSKEY 257 3 16 (
 example.com. 3600 IN DS 38353 16 2 (
              645ff078b3568f5852b70cb60e8e696cc77b75bfaaffc118cf79cbda1ba
              28af4 )
-example.com. 3600 IN RRSIG MX 16 2 3600 (
+example.com. 3600 IN RRSIG MX 16 3 3600 (
              1440021600 1438207200 38353 example.com.
              +JjANio/LIzp7osmMYE5XD3H/YES8kXs5Vb9H8MjPS8OAGZMD37+LsCIcjg
              5ivt0d4Om/UaqETEAsJjaYe56CEQP5lhRWuD2ivBqE0zfwJTyp4WqvpULbp
@@ -825,13 +826,14 @@ TEST_CASE("validator, RFC 5155: Appendix A's keys sign B's NSEC3 records, and th
     // B.1: a.c.x.w.example. does not exist -- the closest encloser x.w.example., next closer and wildcard covered.
     nsec3_denial d = nsec3_deny(name_wire("a.c.x.w.example."), type::A, false, false, -1, nsec3s(nx), b);
     CHECK(d.proven);
-    CHECK_FALSE(d.opt_out);
+    CHECK(d.opt_out);   // the example zone's NSEC3 records all have the opt-out flag
     // Without the record over the wildcard the name error is not proven.
     auto two = nsec3s(nx);
     two.pop_back();
     CHECK_FALSE(nsec3_deny(name_wire("a.c.x.w.example."), type::A, false, false, -1, two, b).proven);
     // B.2: ns1.example. has no MX; it has an A.
-    const auto nd = nsec3s(records(rfc5155_no_data));
+    const auto nd_rr = records(rfc5155_no_data);
+    const auto nd = nsec3s(nd_rr);
     CHECK(nsec3_deny(name_wire("ns1.example."), type::MX, false, true, -1, nd, b).proven);
     CHECK_FALSE(nsec3_deny(name_wire("ns1.example."), type::A, false, true, -1, nd, b).proven);
     // B.2.1: y.w.example. is an empty non-terminal.
@@ -844,7 +846,8 @@ TEST_CASE("validator, RFC 5155: Appendix A's keys sign B's NSEC3 records, and th
     CHECK(w.wildcard_labels == 2);
     CHECK(nsec3_deny(name_wire("a.z.w.example."), type::MX, true, true, 2, nsec3s(wild), b).proven);
     // B.5: a.z.w.example. AAAA -- the encloser w.example., the next closer covered, *.w.example. there without AAAA.
-    const auto wnd = nsec3s(records(rfc5155_wildcard_no_data));
+    const auto wnd_rr = records(rfc5155_wildcard_no_data);
+    const auto wnd = nsec3s(wnd_rr);
     CHECK(nsec3_deny(name_wire("a.z.w.example."), type::AAAA, false, true, -1, wnd, b).proven);
     CHECK_FALSE(nsec3_deny(name_wire("a.z.w.example."), type::MX, false, true, -1, wnd, b).proven);
     CHECK_FALSE(nsec3_deny(name_wire("a.z.w.example."), type::AAAA, false, false, -1, wnd, b).proven);
@@ -869,7 +872,8 @@ TEST_CASE("validator, RFC 6605: the P-256 and P-384 examples -- DS, key and sign
     }
 }
 
-TEST_CASE("validator, RFC 8080: the Ed25519 and Ed448 examples -- DS, key and signature, each key its own")
+TEST_CASE("validator, RFC 8080: the Ed25519 and Ed448 examples -- DS and key match, each signature verifies, and its "
+          "labels field past the owner's is refused")
 {
     const auto rs = records(rfc8080);
     const auto keys = all_of(rs, type::DNSKEY);
@@ -880,18 +884,31 @@ TEST_CASE("validator, RFC 8080: the Ed25519 and Ed448 examples -- DS, key and si
     REQUIRE(sigs.size() == 4);
     const std::string owner = name_wire("example.com.");
     const std::vector<std::string> mx = all_of(rs, type::MX, owner);
+    REQUIRE(mx.size() == 1);
     const uint32_t now = 1439000000;
     for (size_t i = 0; i < 4; ++i)
     {
         CAPTURE(i);
         CHECK(ds_matches(owner, keys[i], ds[i]) == 1);
+        // RFC 4034 3.1.8.1: the RRSIG's fields before its signer's name and the signature, then the one record.
+        rrsig_fields f;
+        REQUIRE(parse_rrsig(sigs[i], f));
+        std::string data(f.fields);
+        data += owner;
+        be16(data, type::MX);
+        be16(data, rclass::IN);
+        be32(data, f.original_ttl);
+        be16(data, static_cast<uint16_t>(mx[0].size()));
+        data += mx[0];
+        const std::string key = keys[i].substr(4);
+        const std::string sig(f.signature);
+        CHECK(verify_signature(f.algorithm, key, data, sig) == 1);
+        CHECK(verify_signature(f.algorithm, key, data, spoiled({sig})[0]) == 0);
+        CHECK(verify_signature(f.algorithm, keys[i ^ 1].substr(4), data, sig) == 0);
+        // Its labels field is 3 for a name of two: a signature that claims more labels than its owner has is not
+        // taken (RFC 4035 5.3.1).
         validation_budget b;
         const verdict v = validate_rrset(rrset_view{owner, type::MX, rclass::IN, &mx}, {sigs[i]}, {keys[i]}, owner, now, b);
-        CHECK(v.state == security::secure);
-        // The signature of another key of the same algorithm does not verify under this one.
-        validation_budget b2;
-        const verdict other = validate_rrset(rrset_view{owner, type::MX, rclass::IN, &mx}, {sigs[i ^ 1]}, {keys[i]}, owner,
-                                             now, b2);
-        CHECK(other.state != security::secure);
+        CHECK(v.state == security::bogus);
     }
 }
