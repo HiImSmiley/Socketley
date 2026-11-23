@@ -701,6 +701,11 @@ private:
     void persist_task(const task& t);
     void load_tasks();
     void save_meta();
+    // A task's line of tasks.log as it stands: what it sent only while it is still to run.
+    std::string task_line(const task& t) const;
+    // tasks.log rewritten as the tasks stand, the bodies of finished writes let go but for the newest `keep`, which
+    // a replica may still be sent; one behind them is sent a copy.
+    void compact_tasks(size_t keep);
     void save_keys();
     // The keys made through /keys as keys.json holds them; false where there is no such file yet.
     bool load_api_keys();

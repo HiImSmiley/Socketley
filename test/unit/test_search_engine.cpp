@@ -7,6 +7,9 @@
 #include "../../socketley/shared/search/segment.h"
 #include "../../socketley/shared/search/search.h"
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1051,4 +1054,65 @@ TEST_CASE("a view's field values are made once and kept with it: the next view s
     REQUIRE(parse_filter("color = green OR n >= 2", f, err));
     CHECK(v2->filtered(f).size() == 2);
     CHECK(v1->filtered(f).size() == 1);
+}
+
+TEST_CASE("a whole merge leaves one segment and no deleted document's bytes, and a snapshot opens as the index")
+{
+    char tmpl[] = "/tmp/skl-search-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    const std::string dir = std::string(tmpl) + "/i";
+    std::string why;
+    search_index::options o;
+    o.dir = dir;
+    o.sync = false;
+    o.max_segments = 64;
+    auto ix = search_index::create(o, std::string("id"), why);
+    REQUIRE(ix);
+    for (int i = 0; i < 6; ++i)
+        add(*ix, {"{\"id\":\"" + std::to_string(i) + "\",\"t\":\"word" + std::to_string(i) + " common\"}"});
+    add(*ix, {"{\"id\":\"9\",\"t\":\"qzxerasable common\"}"});
+    remove(*ix, "9");
+    // Under the bound nothing is merged as segments pile up; a whole merge takes them all.
+    CHECK_FALSE(ix->plan_merge());
+    CHECK(ix->current()->segs.size() >= 7);
+    const auto holds = [&](const std::string& needle) {
+        bool found = false;
+        for (const auto& e : std::filesystem::directory_iterator(dir))
+        {
+            std::ifstream f(e.path(), std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            found = found || text.find(needle) != std::string::npos;
+        }
+        return found;
+    };
+    CHECK(holds("qzxerasable"));
+    auto m = ix->plan_merge(true, true);
+    REQUIRE(m);
+    REQUIRE(m->ok);
+    REQUIRE(ix->publish_merge(*m));
+    // The merge's sources are let go before their files can be.
+    m.reset();
+    ix->collect();
+    CHECK(ix->current()->segs.size() == 1);
+    CHECK_FALSE(holds("qzxerasable"));
+    CHECK(ids(*ix->current(), q("common")).size() == 6);
+    // Nothing left to drop: a second whole merge has nothing to do.
+    CHECK_FALSE(ix->plan_merge(true, true));
+
+    // A snapshot of it opens as an equal index.
+    const std::string snap = std::string(tmpl) + "/snap";
+    REQUIRE_MESSAGE(ix->snapshot(snap, why), why);
+    search_index::options so;
+    so.dir = snap;
+    auto copy = search_index::open(so, why);
+    REQUIRE_MESSAGE(copy, why);
+    CHECK(copy->current()->size() == ix->current()->size());
+    CHECK(copy->current()->segs.size() == 1);
+    // As the index answers (a typo away: word0 to word5), the exact one first.
+    const auto found = ids(*copy->current(), q("word4 "));
+    CHECK(found == ids(*ix->current(), q("word4 ")));
+    REQUIRE_FALSE(found.empty());
+    CHECK(found.front() == "4");
+    CHECK(ids(*copy->current(), q("qzxerasable")).empty());
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }

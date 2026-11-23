@@ -248,8 +248,9 @@ public:
     void publish(staged_batch& staged, built_batch& built);
     // A merge of the smallest neighbouring segments when there are too many, or nothing; blocking like build().
     // With `write_manifest` false only the merged segment's files are written: a merge on a lane of its own leaves the
-    // manifest to the owner, who writes it from the view the merge is published into.
-    std::optional<built_batch> plan_merge(bool write_manifest = true) const;
+    // manifest to the owner, who writes it from the view the merge is published into.  With `whole` every disk segment
+    // is merged into one wherever that drops a deleted document's bytes or a segment.
+    std::optional<built_batch> plan_merge(bool write_manifest = true, bool whole = false) const;
     // The manifest of the view as it is, and that text written as the manifest (blocking).
     std::string current_manifest() const;
     bool store_manifest(const std::string& text, std::string& why) const;

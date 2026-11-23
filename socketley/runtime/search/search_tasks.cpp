@@ -633,10 +633,46 @@ void search_run::run_batch(std::vector<task*> batch)
     }
     if (head.type == "indexCompaction")
     {
-        // Segments are merged as they pile up, so a compaction has nothing left to merge.
-        const std::string size = std::to_string(ix->memory()) + " B";
-        finish(head, "{\"preCompactionSize\":" + jstr(size) + ",\"postCompactionSize\":" + jstr(size) + "}", {});
-        done_all(batch);
+        // A compaction (`search repair`) leaves no deleted document's bytes on disk (plan 9.1): the RAM segments
+        // flushed and the journal before them dropped, every partition this shard writes merged into one segment,
+        // and the task log rewritten without what finished writes sent.
+        const std::string pre = std::to_string(ix->memory()) + " B";
+        auto b = std::make_shared<std::vector<task*>>(batch);
+        flush_index(uid, true, [this, uid, b, pre, done_all]() mutable {
+            api_index* now = find_index(uid);
+            std::vector<index*> libs;
+            for (size_t k = 0; now && k < now->parts.size(); ++k)
+                if (now->parts[k] && now->writes[k])
+                    libs.push_back(now->parts[k].get());
+            auto merged = std::make_shared<std::vector<std::optional<built_batch>>>(libs.size());
+            m_lane.submit(0, [libs, merged] {
+                for (size_t k = 0; k < libs.size(); ++k)
+                    (*merged)[k] = libs[k]->plan_merge(true, true);
+            }, [this, uid, b, pre, libs, merged, done_all]() mutable {
+                api_index* still = find_index(uid);
+                std::string error;
+                for (size_t k = 0; k < libs.size(); ++k)
+                {
+                    const bool same = still && std::any_of(still->parts.begin(), still->parts.end(),
+                                                           [&](const auto& x) { return x.get() == libs[k]; });
+                    if (!same)
+                        continue;
+                    if ((*merged)[k] && !(*merged)[k]->ok)
+                        error = (*merged)[k]->error;
+                    else if ((*merged)[k] && libs[k]->publish_merge(*(*merged)[k]))
+                        ++m_fig.merges;
+                    // The merge holds its sources, whose files go only once nothing holds them.
+                    (*merged)[k].reset();
+                    libs[k]->collect();
+                }
+                compact_tasks(0);
+                const std::string post = std::to_string(still ? still->memory() : 0) + " B";
+                for (task* t : *b)
+                    finish(*t, "{\"preCompactionSize\":" + jstr(pre) + ",\"postCompactionSize\":" + jstr(post) + "}",
+                           error.empty() ? std::string() : api_fail("internal", error).json());
+                done_all(*b);
+            });
+        });
         return;
     }
     if (head.type == "settingsUpdate" && head.body.rfind("foreignKeys\n", 0) == 0)

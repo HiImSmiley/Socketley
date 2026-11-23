@@ -1254,20 +1254,31 @@ bool index::store_manifest(const std::string& text, std::string& why) const
     return write_file("MANIFEST", text, why);
 }
 
-std::optional<built_batch> index::plan_merge(bool write_manifest) const
+std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) const
 {
     // A merge reads its segments whole once: none of it is kept in the cache searches read through.
     const cache_budget keep_none(0);
     const view& v = *m_view;
-    if (v.segs.size() <= m_opts.max_segments)
+    size_t best = 0, best_docs = SIZE_MAX, width = 0;
+    if (whole)
+    {
+        // Every disk segment from the first up to a RAM one, worth it where two or more go or a deletion is dropped.
+        bool deletions = false;
+        for (; width < v.segs.size() &&
+               std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[width]) == m_ram_ids.end();
+             ++width)
+            deletions = deletions || !v.deleted[width]->empty();
+        if (width > 1 || (width == 1 && deletions))
+            best_docs = 0;
+    }
+    else if (v.segs.size() <= m_opts.max_segments)
         return std::nullopt;
     // A tiered choice: the run of neighbouring disk segments of like size (the largest at most four times the
     // smallest) that costs least per segment taken away, up to ten at once; past twice the bound any run of the
     // smallest, so the count comes down whatever the sizes.
     const bool any_size = v.segs.size() > 2 * m_opts.max_segments;
-    size_t best = 0, best_docs = SIZE_MAX, width = 0;
     double best_cost = 0;
-    for (size_t i = 0; i < v.segs.size(); ++i)
+    for (size_t i = 0; !whole && i < v.segs.size(); ++i)
     {
         size_t n = 0, lo = SIZE_MAX, hi = 0;
         for (size_t w = 1; w <= 10 && i + w <= v.segs.size(); ++w)

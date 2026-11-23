@@ -1910,22 +1910,74 @@ void search_run::task_done(const task& t)
 
 // ---- tasks: the log ----
 
-void search_run::persist_task(const task& t)
+std::string search_run::task_line(const task& t) const
 {
     std::string line = "{\"task\":" + task_json(t) + ",\"enq\":\"" + std::to_string(t.enqueued_ns) + "\",\"sta\":\"" +
                        std::to_string(t.started_ns) + "\",\"fin\":\"" + std::to_string(t.finished_ns) + "\"";
-    if (t.status == "enqueued")
+    if (t.status == "enqueued" || t.status == "processing")
     {
         line += ",\"work\":{\"body\":" + jstr(t.body) + ",\"pk\":" + (t.primary_key ? jstr(*t.primary_key) : "null") +
                 ",\"received\":" + std::to_string(t.received) + "}";
     }
-    line += "}\n";
+    return line + "}\n";
+}
+
+void search_run::persist_task(const task& t)
+{
+    const std::string line = task_line(t);
     ++m_log_lines;
     const int fd = m_log_fd;
     const bool sync = m_owner.fsync_mode() == socketley::persist::sync_mode::always;
     m_lane.submit(0, [fd, line, sync] {
         if (fd >= 0 && socketley::write_all(fd, line.data(), line.size()) && sync)
             ::fdatasync(fd);
+    }, [] {});
+    // An append-only log grows with every write and keeps what each one sent: rewritten past twice its tasks.
+    if (m_log_lines > 2 * m_tasks.size() + 4096)
+        compact_tasks(256);
+}
+
+void search_run::compact_tasks(size_t keep)
+{
+    if (m_log_fd < 0)
+        return;
+    size_t kept = 0;
+    for (auto it = m_tasks.rbegin(); it != m_tasks.rend(); ++it)
+    {
+        task& t = **it;
+        if (t.status == "enqueued" || t.status == "processing" || t.body.empty())
+            continue;
+        if (kept < keep)
+        {
+            ++kept;
+            continue;
+        }
+        if (replicated_type(t))
+            m_replica_floor = std::max(m_replica_floor, t.uid);
+        t.body.clear();
+        t.body.shrink_to_fit();
+    }
+    std::string all;
+    for (const auto& t : m_tasks)
+        all += task_line(*t);
+    m_log_lines = m_tasks.size();
+    // On the lane after every line before it: the new file put in place, then opened onto the same descriptor, so
+    // lines queued after this go into it.
+    const int fd = m_log_fd;
+    const std::string path = m_dir + "/tasks.log";
+    m_lane.submit(0, [fd, path, all] {
+        std::string why;
+        if (!replace_file(path, all, durability::data_and_dir, &why))
+        {
+            LOG_WARN(("search: " + path + " could not be rewritten: " + why).c_str());
+            return;
+        }
+        const int fresh = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+        if (fresh >= 0)
+        {
+            if (::dup3(fresh, fd, O_CLOEXEC) < 0) {}
+            ::close(fresh);
+        }
     }, [] {});
 }
 
