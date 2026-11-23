@@ -33745,7 +33745,11 @@ topic
 .IB source .checkpoints.internal
 here and commits each group's upstream offset on the mirror (whose offsets are
 the source's) where the group has none there yet, so a move from MM2 takes the
-groups along.
+groups along. A checkpoint names its topic as MM2 named it here:
+.IB source . topic
+under MM2's default replication policy, the bare topic under
+.BR IdentityReplicationPolicy ;
+both are read.
 .SS What can stop the event loop
 A process serves its runtimes on one thread: a worker serves its one runtime,
 and the daemon serves the runtimes that scripts make in it. A call that waits

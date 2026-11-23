@@ -730,7 +730,13 @@ void mirror::import_checkpoints(source_state& s)
     for (const auto& [key, upstream] : latest)
     {
         const auto& [group, topic, part] = key;
-        const auto lt = topics.find(topic);
+        // MM2 names a checkpoint's partition as it is called on the target: "<source>.<topic>" under its default
+        // replication policy, the bare topic under IdentityReplicationPolicy. Its upstream offset is the source
+        // topic's, which is this mirror's own.
+        auto lt = topics.find(topic);
+        if (lt == topics.end() && topic.size() > s.cfg.name.size() + 1 && topic.starts_with(s.cfg.name) &&
+            topic[s.cfg.name.size()] == '.')
+            lt = topics.find(topic.substr(s.cfg.name.size() + 1));
         if (lt == topics.end())
             continue;
         const topic_meta* tm = m_run.m_topics.find(lt->second);

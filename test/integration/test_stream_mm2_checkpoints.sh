@@ -4,8 +4,13 @@
 # this stream, in MM2's Checkpoint format, is read when the topic is mirrored, and each group starts on the mirror
 # (whose offsets are the source's) at its upstream offset, unless it has an offset of its own there.
 #
+# MM2 keys a checkpoint by the partition's name on the target: "<source>.<topic>" under its default replication
+# policy (as connect-mirror-maker.sh writes them), the bare topic under IdentityReplicationPolicy.
+#
 # What each part would catch:
 #   * the checkpoint's key or value read in another layout (a wrong group, topic or offset)
+#   * a checkpoint named as MM2's default policy names it ("src.orders") not matched to the mirror of "orders"
+#   * a checkpoint of another source's name ("other.orders") taken for this one's
 #   * a checkpoint committed over a group's own later offset
 #   * checkpoints of a topic no mirror copies committed anywhere
 set -uo pipefail
@@ -56,7 +61,8 @@ import sys, struct; sys.path.insert(0, sys.argv[2])
 import lib_kafka as k
 def s(x): x = x.encode(); return struct.pack(">h", len(x)) + x
 recs = []
-for g, topic, up in (("g1", "orders", 7), ("g2", "orders", 3), ("g3", "nosuch", 5)):
+for g, topic, up in (("g1", "src.orders", 7), ("g2", "src.orders", 3), ("g3", "src.nosuch", 5), ("g4", "orders", 9),
+                     ("g5", "other.orders", 4)):
     recs.append((s(g) + s(topic) + struct.pack(">i", 0), struct.pack(">hqq", 0, up, up - 2) + s(""), []))
 k.produce(k.Conn(int(sys.argv[1])), "src.checkpoints.internal", 0, k.batch(recs))
 PY
@@ -67,9 +73,12 @@ import lib_kafka as k
 print(k.offset_fetch(k.Conn(int(sys.argv[1])), sys.argv[3], sys.argv[4], 0))
 PY
 }
-for _ in $(seq 1 75); do grep -qw 7 <<<"$(committed g1 orders)" && break; sleep 2; done
-c1=$(committed g1 orders); c2=$(committed g2 orders); c3=$(committed g3 nosuch)
-grep -qw 7 <<<"$c1" && ok || bad "g1 starts on the mirror at the checkpoint's upstream offset 7" "$c1"
+for _ in $(seq 1 75); do grep -qw 9 <<<"$(committed g4 orders)" && break; sleep 2; done
+c1=$(committed g1 orders); c2=$(committed g2 orders); c3=$(committed g3 nosuch); c4=$(committed g4 orders)
+c5=$(committed g5 orders)
+grep -qw 7 <<<"$c1" && ok || bad "g1 (checkpoint of src.orders) starts on the mirror at its upstream offset 7" "$c1"
+grep -qw 9 <<<"$c4" && ok || bad "g4 (checkpoint of orders, identity policy) starts at 9" "$c4"
+! grep -qw 4 <<<"$c5" && ok || bad "a checkpoint of other.orders is not this source's" "$c5"
 grep -qw 12 <<<"$c2" && ok || bad "g2 keeps its own offset 12" "$c2"
 ! grep -qw 5 <<<"$c3" && ok || bad "a checkpoint of a topic no mirror copies is committed nowhere" "$c3"
 
