@@ -114,8 +114,46 @@ double score_of(const scored_docs& s, ordinal o, double constant)
     return it == s.score.end() ? constant : it->second;
 }
 
-// One posting of a word in a field: the document, how often the word stands in the field, the field's words, and
-// where (for phrases).
+// Per segment and field, each local document's word count in that field (0 where it has none), made once and kept
+// while the segment lives: BM25 reads it for every posting, which fields_of() would read through the cache each time.
+struct lengths_cache
+{
+    std::mutex mu;
+    std::map<std::pair<const segment*, uint16_t>,
+             std::pair<std::weak_ptr<const segment>, std::shared_ptr<const std::vector<uint16_t>>>> made;
+};
+
+// Null where the segment's parts could not all be read now (a pass that defers its reads): nothing is kept then.
+std::shared_ptr<const std::vector<uint16_t>> field_lengths(const std::shared_ptr<const segment>& s, uint16_t fid)
+{
+    static lengths_cache c;
+    {
+        std::lock_guard lock(c.mu);
+        const auto it = c.made.find({s.get(), fid});
+        if (it != c.made.end() && it->second.first.lock() == s)
+            return it->second.second;
+    }
+    const size_t n = s->size();
+    const u32_view df = s->doc_fields.range(0, s->doc_fields.size());
+    const u32_view fw = s->field_words.range(0, s->field_words.size());
+    if (df.size() != n + 1 || fw.size() != s->field_words.size())
+        return nullptr;
+    auto out = std::make_shared<std::vector<uint16_t>>(n, 0);
+    for (size_t l = 0; l < n; ++l)
+        for (uint32_t k = df[l]; k < df[l + 1] && k < fw.size(); ++k)
+            if ((fw[k] >> 16) == fid)
+            {
+                (*out)[l] = static_cast<uint16_t>(fw[k] & 0xffff);
+                break;
+            }
+    std::lock_guard lock(c.mu);
+    for (auto it = c.made.begin(); it != c.made.end();)
+        it = it->second.first.expired() ? c.made.erase(it) : std::next(it);
+    c.made[{s.get(), fid}] = {s, out};
+    return out;
+}
+
+// One posting of a word in a field: the document, how often the word stands in the field, the field's words.
 struct hit
 {
     ordinal o;
@@ -123,9 +161,11 @@ struct hit
     uint32_t len;
 };
 
-void postings_in(const view& v, std::string_view word, uint16_t fid, std::vector<hit>& out,
-                 std::unordered_map<ordinal, std::vector<uint32_t>>* where)
+// The live postings of `word` in field `fid`, in ordinal order.
+void postings_in(const view& v, std::string_view word, uint16_t fid, std::vector<hit>& out)
 {
+    const size_t from = out.size();
+    bool ordered = true;
     for (size_t si = 0; si < v.segs.size(); ++si)
     {
         const segment& s = *v.segs[si];
@@ -133,25 +173,37 @@ void postings_in(const view& v, std::string_view word, uint16_t fid, std::vector
         if (w >= s.words.size() || s.words[w] != word)
             continue;
         const segment::posting pv = s.posting_of(w);
+        const auto lens = field_lengths(v.segs[si], fid);
+        const bitmap& gone = *v.deleted[si];
+        // The segment's documents walked along with the posting's, both ascending.
+        auto local_at = s.ordinals.begin();
         for (size_t e = 0; e < pv.docs.size(); ++e)
         {
             const ordinal o = pv.docs[e];
-            if (v.deleted[si]->contains(o) || !v.live.contains(o))
+            if ((!gone.empty() && gone.contains(o)) || !v.live.contains(o))
                 continue;
             uint32_t tf = 0;
             for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
-                if (pos_fid(*p) == fid)
-                {
-                    ++tf;
-                    if (where)
-                        (*where)[o].push_back(pos_at(*p));
-                }
+                tf += pos_fid(*p) == fid;
             if (!tf)
                 continue;
-            const int64_t l = s.local(o);
-            out.push_back({o, tf, l < 0 ? 1u : std::max(1u, field_len(s, static_cast<size_t>(l), fid))});
+            uint32_t len = 1;
+            if (lens)
+            {
+                local_at = std::lower_bound(local_at, s.ordinals.end(), o);
+                if (local_at != s.ordinals.end() && *local_at == o)
+                    len = std::max<uint32_t>(1, (*lens)[static_cast<size_t>(local_at - s.ordinals.begin())]);
+            }
+            else if (const int64_t l = s.local(o); l >= 0)
+                len = std::max(1u, field_len(s, static_cast<size_t>(l), fid));
+            if (out.size() > from && out.back().o > o)
+                ordered = false;
+            out.push_back({o, tf, len});
         }
     }
+    if (!ordered)
+        std::sort(out.begin() + static_cast<std::ptrdiff_t>(from), out.end(),
+                  [](const hit& a, const hit& b) { return a.o < b.o; });
 }
 
 std::unordered_map<ordinal, double> numbers_of(const view& v, const std::string& field)
@@ -202,9 +254,42 @@ struct runner
         return std::max(1.0, static_cast<double>(it->second.second) / static_cast<double>(it->second.first));
     }
 
+    using scored = std::pair<ordinal, double>;
+
+    // Two lists in ordinal order made one: a document in both gets the sum or the larger of its scores.
+    static void fold(std::vector<scored>& into, std::vector<scored>& add, bool sum, std::vector<scored>& tmp)
+    {
+        if (into.empty())
+        {
+            into.swap(add);
+            return;
+        }
+        tmp.clear();
+        tmp.reserve(into.size() + add.size());
+        size_t i = 0, j = 0;
+        while (i < into.size() || j < add.size())
+        {
+            if (j == add.size() || (i < into.size() && into[i].first < add[j].first))
+                tmp.push_back(into[i++]);
+            else if (i == into.size() || add[j].first < into[i].first)
+                tmp.push_back(add[j++]);
+            else
+            {
+                tmp.push_back({into[i].first, sum ? into[i].second + add[j].second : std::max(into[i].second, add[j].second)});
+                ++i;
+                ++j;
+            }
+        }
+        into.swap(tmp);
+    }
+
     scored_docs words(const query_node& q)
     {
-        std::vector<std::unordered_map<ordinal, double>> per_term(q.terms.size());
+        // Per term, its documents in ordinal order and its score: the best of its words in a field, then the fields
+        // summed or the best of them.
+        std::vector<std::vector<scored>> per_term(q.terms.size());
+        std::vector<hit> hits;
+        std::vector<scored> field, tmp;
         bm25_stats bs;
         bs.docs = std::max<uint64_t>(stats.docs, 1);
         for (const auto& [name, fboost] : q.fields)
@@ -215,49 +300,69 @@ struct runner
             bs.avg_len = avg_len(name);
             for (size_t j = 0; j < q.terms.size(); ++j)
             {
-                std::unordered_map<ordinal, double> best;
+                field.clear();
                 for (const auto& [word, weight] : q.terms[j].words)
                 {
-                    std::vector<hit> hits;
-                    postings_in(v, word, static_cast<uint16_t>(fid), hits, nullptr);
+                    hits.clear();
+                    postings_in(v, word, static_cast<uint16_t>(fid), hits);
                     if (hits.empty())
                         continue;
                     const double idf = bm25_idf(bs.docs, hits.size());
+                    std::vector<scored> one;
+                    one.reserve(hits.size());
                     for (const hit& h : hits)
-                    {
-                        const double s = bm25_score(idf, h.tf, h.len, bs, {}) * fboost * weight;
-                        double& b = best[h.o];
-                        b = std::max(b, s);
-                    }
+                        one.push_back({h.o, bm25_score(idf, h.tf, h.len, bs, {}) * fboost * weight});
+                    fold(field, one, false, tmp);
                 }
-                for (const auto& [o, s] : best)
+                fold(per_term[j], field, q.sum_fields, tmp);
+            }
+        }
+        // The documents holding enough of the terms, each scored the sum of its terms'.
+        const size_t need = std::max<size_t>(1, std::min(q.need, q.terms.size()));
+        std::vector<ordinal> docs;
+        std::vector<double> sums;
+        std::vector<size_t> at(per_term.size(), 0);
+        for (;;)
+        {
+            ordinal m = UINT32_MAX;
+            bool any = false;
+            for (size_t j = 0; j < per_term.size(); ++j)
+                if (at[j] < per_term[j].size())
                 {
-                    double& t = per_term[j][o];
-                    t = q.sum_fields ? t + s : std::max(t, s);
+                    m = std::min(m, per_term[j][at[j]].first);
+                    any = true;
                 }
+            if (!any)
+                break;
+            size_t n = 0;
+            double sum = 0;
+            for (size_t j = 0; j < per_term.size(); ++j)
+                if (at[j] < per_term[j].size() && per_term[j][at[j]].first == m)
+                {
+                    ++n;
+                    sum += per_term[j][at[j]++].second;
+                }
+            if (n >= need)
+            {
+                docs.push_back(m);
+                sums.push_back(sum);
             }
         }
         scored_docs out;
-        std::unordered_map<ordinal, std::pair<size_t, double>> all;
-        for (const auto& m : per_term)
-            for (const auto& [o, s] : m)
-            {
-                auto& a = all[o];
-                ++a.first;
-                a.second += s;
-            }
-        std::vector<ordinal> docs;
-        const size_t need = std::max<size_t>(1, std::min(q.need, q.terms.size()));
-        for (const auto& [o, a] : all)
-            if (a.first >= need)
-            {
-                docs.push_back(o);
-                out.score[o] = a.second * q.boost;
-            }
-        std::sort(docs.begin(), docs.end());
+        out.score.reserve(docs.size());
+        for (size_t i = 0; i < docs.size(); ++i)
+            out.score.emplace(docs[i], sums[i] * q.boost);
         out.docs = bitmap::from_sorted(docs);
         return out;
     }
+
+    // A word's posting entry in one segment, for the documents of a phrase.
+    struct entry_ref
+    {
+        ordinal o;
+        uint32_t posting;   // index into the phrase's postings
+        uint32_t entry;
+    };
 
     scored_docs phrase(const query_node& q)
     {
@@ -272,42 +377,94 @@ struct runner
             const int fid = v.fields->find(name);
             if (fid < 0)
                 continue;
+            const uint16_t f16 = static_cast<uint16_t>(fid);
             bs.avg_len = avg_len(name);
-            // Per term, per document, its positions in the field (any of its words), and its idf by the first.
-            std::vector<std::unordered_map<ordinal, std::vector<uint32_t>>> where(q.terms.size());
-            std::unordered_map<ordinal, uint32_t> lens;
+            // Per term, the entries of its words that are live and stand in the field, in ordinal order; its idf by
+            // the documents it is in.
+            std::vector<segment::posting> pvs;
+            std::vector<size_t> seg_of;
+            std::vector<std::vector<entry_ref>> refs(q.terms.size());
             double idf = 0;
             for (size_t j = 0; j < q.terms.size(); ++j)
             {
-                uint64_t df = 0;
+                bool ordered = true;
                 for (const auto& [word, weight] : q.terms[j].words)
-                {
-                    std::vector<hit> hits;
-                    postings_in(v, word, static_cast<uint16_t>(fid), hits, &where[j]);
-                    df += hits.size();
-                    for (const hit& h : hits)
-                        lens[h.o] = h.len;
-                }
-                idf += bm25_idf(bs.docs, std::max<uint64_t>(df, 1));
+                    for (size_t si = 0; si < v.segs.size(); ++si)
+                    {
+                        const segment& s = *v.segs[si];
+                        const size_t w = s.first_word_at_or_after(word);
+                        if (w >= s.words.size() || s.words[w] != word)
+                            continue;
+                        pvs.push_back(s.posting_of(w));
+                        seg_of.push_back(si);
+                        const segment::posting& pv = pvs.back();
+                        const auto pi = static_cast<uint32_t>(pvs.size() - 1);
+                        const bitmap& gone = *v.deleted[si];
+                        for (size_t e = 0; e < pv.docs.size(); ++e)
+                        {
+                            const ordinal o = pv.docs[e];
+                            if ((!gone.empty() && gone.contains(o)) || !v.live.contains(o))
+                                continue;
+                            bool in = false;
+                            for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e) && !in; ++p)
+                                in = pos_fid(*p) == f16;
+                            if (!in)
+                                continue;
+                            if (!refs[j].empty() && refs[j].back().o > o)
+                                ordered = false;
+                            refs[j].push_back({o, pi, static_cast<uint32_t>(e)});
+                        }
+                    }
+                if (!ordered)
+                    std::stable_sort(refs[j].begin(), refs[j].end(),
+                                     [](const entry_ref& a, const entry_ref& b) { return a.o < b.o; });
+                // The documents of each of the term's words, counted per word as the phrase has always counted them.
+                idf += bm25_idf(bs.docs, std::max<uint64_t>(refs[j].size(), 1));
             }
-            for (auto& [o, first] : where[0])
+            // The rarest term's documents tried against the others; positions read for those in every term only.
+            size_t rare = 0;
+            for (size_t j = 1; j < refs.size(); ++j)
+                if (refs[j].size() < refs[rare].size())
+                    rare = j;
+            std::vector<size_t> at(refs.size(), 0);
+            std::vector<std::vector<uint32_t>> where(refs.size());
+            for (size_t k = 0; k < refs[rare].size(); ++k)
             {
+                const ordinal o = refs[rare][k].o;
+                if (k && refs[rare][k - 1].o == o)
+                    continue;
                 bool all = true;
-                for (size_t j = 1; j < where.size() && all; ++j)
-                    all = where[j].count(o) != 0;
+                for (size_t j = 0; j < refs.size() && all; ++j)
+                {
+                    auto& r = refs[j];
+                    const auto it = std::lower_bound(r.begin() + static_cast<std::ptrdiff_t>(at[j]), r.end(), o,
+                                                     [](const entry_ref& a, ordinal x) { return a.o < x; });
+                    at[j] = static_cast<size_t>(it - r.begin());
+                    all = it != r.end() && it->o == o;
+                }
                 if (!all)
                     continue;
-                for (auto& m : where)
-                    std::sort(m[o].begin(), m[o].end());
+                for (size_t j = 0; j < refs.size(); ++j)
+                {
+                    where[j].clear();
+                    for (size_t x = at[j]; x < refs[j].size() && refs[j][x].o == o; ++x)
+                    {
+                        const segment::posting& pv = pvs[refs[j][x].posting];
+                        for (const uint32_t* p = pv.pos_begin(refs[j][x].entry); p != pv.pos_end(refs[j][x].entry); ++p)
+                            if (pos_fid(*p) == f16)
+                                where[j].push_back(pos_at(*p));
+                    }
+                    std::sort(where[j].begin(), where[j].end());
+                }
                 // Each place the first word stands, the others after it nearest first, within the slop.
                 uint32_t freq = 0;
-                for (const uint32_t p0 : where[0][o])
+                for (const uint32_t p0 : where[0])
                 {
                     uint32_t prev = p0;
                     bool ok = true;
                     for (size_t j = 1; j < where.size() && ok; ++j)
                     {
-                        const auto& ps = where[j][o];
+                        const auto& ps = where[j];
                         const auto it = std::upper_bound(ps.begin(), ps.end(), prev);
                         if (it == ps.end())
                             ok = false;
@@ -319,16 +476,22 @@ struct runner
                 }
                 if (!freq)
                     continue;
-                const double s = bm25_score(idf, freq, lens[o], bs, {}) * fboost;
+                const size_t si = seg_of[refs[0][at[0]].posting];
+                uint32_t len = 1;
+                if (const int64_t l = v.segs[si]->local(o); l >= 0)
+                    len = std::max(1u, field_len(*v.segs[si], static_cast<size_t>(l), f16));
+                const double sc = bm25_score(idf, freq, len, bs, {}) * fboost;
                 double& b = scores[o];
-                b = std::max(b, s);
+                b = std::max(b, sc);
             }
         }
         std::vector<ordinal> docs;
-        for (const auto& [o, s] : scores)
+        docs.reserve(scores.size());
+        out.score.reserve(scores.size());
+        for (const auto& [o, sc] : scores)
         {
             docs.push_back(o);
-            out.score[o] = s * q.boost;
+            out.score[o] = sc * q.boost;
         }
         std::sort(docs.begin(), docs.end());
         out.docs = bitmap::from_sorted(docs);

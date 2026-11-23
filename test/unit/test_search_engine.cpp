@@ -2,6 +2,9 @@
 #include "doctest.h"
 #include "../../socketley/shared/search/filter.h"
 #include "../../socketley/shared/search/index.h"
+#include "../../socketley/shared/search/bm25.h"
+#include "../../socketley/shared/search/query.h"
+#include "../../socketley/shared/search/segment.h"
 #include "../../socketley/shared/search/search.h"
 
 #include <algorithm>
@@ -11,6 +14,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unistd.h>
 #include <vector>
 
@@ -734,4 +738,289 @@ TEST_CASE("a damaged segment file is refused, never read past its end")
     std::string bad = bytes;
     bad[bad.size() / 2] ^= 1;
     CHECK_FALSE(segment::read(bad, back));
+}
+
+// The words and phrase nodes of run_query as they were before they merged sorted lists: every match a hash map
+// entry.  Kept here as the reference the faster nodes must answer exactly as.
+namespace reference
+{
+
+uint32_t field_len(const segment& s, size_t local, uint16_t fid)
+{
+    for (const uint32_t x : s.fields_of(local))
+        if ((x >> 16) == fid)
+            return x & 0xffff;
+    return 0;
+}
+
+struct hit
+{
+    ordinal o;
+    uint32_t tf;
+    uint32_t len;
+};
+
+void postings_in(const view& v, std::string_view word, uint16_t fid, std::vector<hit>& out,
+                 std::unordered_map<ordinal, std::vector<uint32_t>>* where)
+{
+    for (size_t si = 0; si < v.segs.size(); ++si)
+    {
+        const segment& s = *v.segs[si];
+        const size_t w = s.first_word_at_or_after(word);
+        if (w >= s.words.size() || s.words[w] != word)
+            continue;
+        const segment::posting pv = s.posting_of(w);
+        for (size_t e = 0; e < pv.docs.size(); ++e)
+        {
+            const ordinal o = pv.docs[e];
+            if (v.deleted[si]->contains(o) || !v.live.contains(o))
+                continue;
+            uint32_t tf = 0;
+            for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                if (pos_fid(*p) == fid)
+                {
+                    ++tf;
+                    if (where)
+                        (*where)[o].push_back(pos_at(*p));
+                }
+            if (!tf)
+                continue;
+            const int64_t l = s.local(o);
+            out.push_back({o, tf, l < 0 ? 1u : std::max(1u, field_len(s, static_cast<size_t>(l), fid))});
+        }
+    }
+}
+
+double avg_len(const field_stats& stats, const std::string& field)
+{
+    const auto it = stats.fields.find(field);
+    if (it == stats.fields.end() || !it->second.first)
+        return 1.0;
+    return std::max(1.0, static_cast<double>(it->second.second) / static_cast<double>(it->second.first));
+}
+
+std::map<ordinal, double> words(const view& v, const field_stats& stats, const query_node& q)
+{
+    std::vector<std::unordered_map<ordinal, double>> per_term(q.terms.size());
+    bm25_stats bs;
+    bs.docs = std::max<uint64_t>(stats.docs, 1);
+    for (const auto& [name, fboost] : q.fields)
+    {
+        const int fid = v.fields->find(name);
+        if (fid < 0)
+            continue;
+        bs.avg_len = avg_len(stats, name);
+        for (size_t j = 0; j < q.terms.size(); ++j)
+        {
+            std::unordered_map<ordinal, double> best;
+            for (const auto& [word, weight] : q.terms[j].words)
+            {
+                std::vector<hit> hits;
+                postings_in(v, word, static_cast<uint16_t>(fid), hits, nullptr);
+                if (hits.empty())
+                    continue;
+                const double idf = bm25_idf(bs.docs, hits.size());
+                for (const hit& h : hits)
+                {
+                    double& b = best[h.o];
+                    b = std::max(b, bm25_score(idf, h.tf, h.len, bs, {}) * fboost * weight);
+                }
+            }
+            for (const auto& [o, s] : best)
+            {
+                double& t = per_term[j][o];
+                t = q.sum_fields ? t + s : std::max(t, s);
+            }
+        }
+    }
+    std::unordered_map<ordinal, std::pair<size_t, double>> all;
+    for (const auto& m : per_term)
+        for (const auto& [o, s] : m)
+        {
+            auto& a = all[o];
+            ++a.first;
+            a.second += s;
+        }
+    std::map<ordinal, double> out;
+    const size_t need = std::max<size_t>(1, std::min(q.need, q.terms.size()));
+    for (const auto& [o, a] : all)
+        if (a.first >= need)
+            out[o] = a.second * q.boost;
+    return out;
+}
+
+std::map<ordinal, double> phrase(const view& v, const field_stats& stats, const query_node& q)
+{
+    std::map<ordinal, double> scores;
+    bm25_stats bs;
+    bs.docs = std::max<uint64_t>(stats.docs, 1);
+    for (const auto& [name, fboost] : q.fields)
+    {
+        const int fid = v.fields->find(name);
+        if (fid < 0)
+            continue;
+        bs.avg_len = avg_len(stats, name);
+        std::vector<std::unordered_map<ordinal, std::vector<uint32_t>>> where(q.terms.size());
+        std::unordered_map<ordinal, uint32_t> lens;
+        double idf = 0;
+        for (size_t j = 0; j < q.terms.size(); ++j)
+        {
+            uint64_t df = 0;
+            for (const auto& [word, weight] : q.terms[j].words)
+            {
+                std::vector<hit> hits;
+                postings_in(v, word, static_cast<uint16_t>(fid), hits, &where[j]);
+                df += hits.size();
+                for (const hit& h : hits)
+                    lens[h.o] = h.len;
+            }
+            idf += bm25_idf(bs.docs, std::max<uint64_t>(df, 1));
+        }
+        for (auto& [o, first] : where[0])
+        {
+            bool all = true;
+            for (size_t j = 1; j < where.size() && all; ++j)
+                all = where[j].count(o) != 0;
+            if (!all)
+                continue;
+            for (auto& m : where)
+                std::sort(m[o].begin(), m[o].end());
+            uint32_t freq = 0;
+            for (const uint32_t p0 : where[0][o])
+            {
+                uint32_t prev = p0;
+                bool ok = true;
+                for (size_t j = 1; j < where.size() && ok; ++j)
+                {
+                    const auto& ps = where[j][o];
+                    const auto it = std::upper_bound(ps.begin(), ps.end(), prev);
+                    if (it == ps.end())
+                        ok = false;
+                    else
+                        prev = *it;
+                }
+                if (ok && prev - p0 - (where.size() - 1) <= q.slop)
+                    ++freq;
+            }
+            if (!freq)
+                continue;
+            double& b = scores[o];
+            b = std::max(b, bm25_score(idf, freq, lens[o], bs, {}) * fboost);
+        }
+    }
+    for (auto& [o, s] : scores)
+        s *= q.boost;
+    return scores;
+}
+
+}   // namespace reference
+
+TEST_CASE("words and phrases answer as the hash-map nodes did: the same documents, the same scores, over batches, "
+          "replacements, deletes, merges and an index on disk")
+{
+    std::mt19937 rng(3);
+    const std::vector<std::string> vocab = {"alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota",
+                                            "kappa", "lam", "mu", "nu", "xi", "omi", "pi", "rho", "sig", "tau", "ups"};
+    auto text = [&](size_t n) {
+        std::string t;
+        for (size_t i = 0; i < n; ++i)
+            t += (i ? " " : "") + vocab[rng() % (i % 3 == 0 ? 6 : vocab.size())];
+        return t;
+    };
+    char tmpl[] = "/tmp/skl-search-q-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    size_t checked = 0, matched = 0;
+    for (const bool disk : {false, true})
+    {
+        std::string why;
+        search_index::options o;
+        if (disk)
+        {
+            o.dir = std::string(tmpl) + "/i";
+            o.sync = false;
+            o.max_segments = 3;
+        }
+        auto ix = search_index::create(o, std::string("id"), why);
+        REQUIRE(ix);
+        for (int batch = 0; batch < 8; ++batch)
+        {
+            std::vector<std::string> docs;
+            for (int i = 0; i < 300; ++i)
+            {
+                // ids repeat across batches, so later batches replace earlier documents
+                const int id = static_cast<int>(rng() % 1500);
+                docs.push_back("{\"id\":\"" + std::to_string(id) + "\",\"a\":\"" + text(1 + rng() % 25) + "\",\"b\":\"" +
+                               text(1 + rng() % 8) + "\"}");
+            }
+            add(*ix, docs);
+            for (int k = 0; k < 20; ++k)
+                remove(*ix, std::to_string(rng() % 1500));
+            if (auto m = ix->plan_merge())
+            {
+                REQUIRE(m->ok);
+                ix->publish_merge(*m);
+            }
+            ix->collect();
+        }
+        if (disk)
+        {
+            ix.reset();
+            ix = search_index::open(o, why);
+            REQUIRE_MESSAGE(ix, why);
+        }
+        const auto vw = ix->current();
+        const field_stats stats = collect_field_stats(*vw, {"a", "b"});
+        for (int round = 0; round < 400; ++round)
+        {
+            query_node qn;
+            const bool phrase = round % 3 == 2;
+            qn.k = phrase ? query_node::kind::phrase : query_node::kind::words;
+            qn.fields = round % 2 ? std::vector<std::pair<std::string, double>>{{"a", 1.0}, {"b", 2.0}}
+                                  : std::vector<std::pair<std::string, double>>{{"a", 1.0}};
+            qn.sum_fields = round % 5 == 1;
+            qn.boost = round % 7 == 3 ? 1.5 : 1.0;
+            const size_t nt = 1 + rng() % 3;
+            for (size_t t = 0; t < nt; ++t)
+            {
+                query_node::term term;
+                term.words.push_back({vocab[rng() % vocab.size()], 1.0});
+                if (rng() % 3 == 0)
+                    term.words.push_back({vocab[rng() % vocab.size()], 0.8});
+                if (!phrase && rng() % 4 == 0)
+                    term.words.push_back({vocab[rng() % vocab.size()], 0.5});
+                qn.terms.push_back(std::move(term));
+            }
+            qn.need = 1 + rng() % nt;
+            qn.slop = static_cast<uint32_t>(rng() % 3);
+            CAPTURE(disk);
+            CAPTURE(round);
+            CAPTURE(phrase);
+            CAPTURE(qn.fields.size());
+            CAPTURE(qn.sum_fields);
+            CAPTURE(qn.need);
+            CAPTURE(nt);
+            const auto want = phrase ? reference::phrase(*vw, stats, qn) : reference::words(*vw, stats, qn);
+            const scored_docs got = run_query(*vw, qn, stats);
+            std::vector<ordinal> got_docs;
+            got.docs.each([&](uint32_t d) {
+                got_docs.push_back(d);
+                return true;
+            });
+            std::vector<ordinal> want_docs;
+            for (const auto& [d, s] : want)
+                want_docs.push_back(d);
+            REQUIRE(got_docs == want_docs);
+            for (const auto& [d, s] : want)
+            {
+                const auto it = got.score.find(d);
+                REQUIRE(it != got.score.end());
+                CHECK(it->second == doctest::Approx(s).epsilon(1e-12));
+            }
+            ++checked;
+            matched += want.size();
+        }
+    }
+    CHECK(checked == 800);
+    CHECK(matched > 10000);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
