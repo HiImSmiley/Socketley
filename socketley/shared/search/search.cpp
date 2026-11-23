@@ -1199,6 +1199,7 @@ private:
         return m_ranking * nd.derivs.size() * 8 > nd.entries;
     }
     std::vector<uint32_t> m_ps;   // positions, reused by the rules
+    std::vector<uint32_t> m_left, m_right;   // the proximity rule's two terms' positions, reused
     size_t m_ranking{0};          // how many documents the rule being applied ranks
     // Per words bucket, the most typos a way through its terms could have; -1 until asked.
     std::vector<int64_t> m_typo_most;
@@ -1922,7 +1923,8 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
     if (kind == rule_kind::proximity)
     {
         uint64_t cost = 0, pairs = 0;
-        std::vector<uint32_t> left, right;
+        std::vector<uint32_t>& left = m_left;
+        std::vector<uint32_t>& right = m_right;
         for (size_t k = 1; k < m.path.size(); ++k)
         {
             const node& a = m_nodes[m.path[k - 1].first];
@@ -1941,15 +1943,34 @@ score_part searcher::rank_of(const std::string& rule, rule_kind kind, ordinal o,
             uint32_t best = 3;
             if (m_s.proximity_by_attribute)
             {
-                for (const uint32_t l : left)
-                    for (const uint32_t r : right)
-                        if (pos_fid(l) == pos_fid(r))
-                            best = 0;
+                // Both sorted by field first: one walk finds a field they share.
+                for (size_t i = 0, j = 0; i < left.size() && j < right.size() && best;)
+                    if (pos_fid(left[i]) == pos_fid(right[j]))
+                        best = 0;
+                    else if (pos_fid(left[i]) < pos_fid(right[j]))
+                        ++i;
+                    else
+                        ++j;
             }
             else
-                for (const uint32_t l : left)
-                    for (const uint32_t r : right)
-                        best = std::min(best, prox_cost(l, r));
+            {
+                // Both sorted: a cost grows with the distance either way, so of the right positions only the nearest
+                // after and the nearest before each left one can be the least -- one walk, not every pair.
+                size_t j = 0;
+                for (size_t i = 0; i < left.size() && best; ++i)
+                {
+                    const uint32_t l = left[i];
+                    while (j < right.size() && right[j] <= l)
+                        ++j;
+                    if (j < right.size())
+                        best = std::min(best, prox_cost(l, right[j]));
+                    size_t before = j;
+                    while (before > 0 && right[before - 1] == l)
+                        --before;
+                    if (before > 0)
+                        best = std::min(best, prox_cost(l, right[before - 1]));
+                }
+            }
             cost += best;
         }
         p.max_rank = 1 + 3 * pairs;
