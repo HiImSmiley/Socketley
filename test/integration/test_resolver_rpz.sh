@@ -10,7 +10,8 @@
 #             the address NXDOMAIN
 #   trust     local data (an A record) blocks with the block answer from a feed the policy does not trust, and answers
 #             with its address from one it does
-#   key       a wrong secret: the transfer fails, `lists` says so, and the rules before stay in force
+#   key       a wrong secret: the transfer fails, `lists` says so, and the rules before stay in force; an answer
+#             signed with another secret than the request's (a forger on the path) is not taken either
 #   refresh   a new serial transferred again after the SOA's refresh
 #
 # Everything is asked of the lab of lib_lab_dns.sh; the primary is lib_rpz_primary.py (dnspython).
@@ -37,7 +38,7 @@ python3 -c 'import dns.tsig' 2>/dev/null || { echo "  SKIP: dnspython is require
 
 daemon_isolate resolver_rpz
 T="$SOCKETLEY_TMPD"
-RS="rs trusting wrongkey"
+RS="rs trusting wrongkey forged"
 PIDS=()
 cleanup() {
     for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
@@ -122,6 +123,21 @@ l=$("$BIN" wrongkey lists 2>/dev/null)
 case "$l" in *transferred*) bad "a wrong secret transfers nothing" "$l" ;; *) ok "a wrong secret transfers nothing" ;; esac
 has "and the primary refused it" "$(cat "$T/rpz.zone.log")" "refused"
 expect "nothing blocked by it" "$(q 5331 ads.example.lab A)" "198.18.0.66"
+# The right key asked, the answer signed with another: the client's MAC check is what refuses it.
+python3 "$HERE/lib_rpz_primary.py" "$T/forged.zone" 127.0.0.60 5301 feed "$SECRET" wrongwrongwrongwrongwrong1234 \
+    > "$T/forged.err" 2>&1 &
+PIDS+=($!)
+cp "$T/rpz.zone" "$T/forged.zone"
+for _ in $(seq 1 50); do [ -e "$T/forged.zone.ready" ] && break; sleep 0.1; done
+"$BIN" create dns forged -p 5332 --bind 127.0.0.1 --recursion local --keys "$T/keys" \
+    --blocklist "rpz://127.0.0.60:5301/rpz.lab?key=feed" --shards 1 -s >/dev/null 2>&1
+lab_wait 127.0.0.1 5332
+sleep 3
+has "the forging primary answered the signed request" "$(cat "$T/forged.zone.log" 2>/dev/null)" "ok "
+l=$("$BIN" forged lists 2>/dev/null)
+case "$l" in *transferred*) bad "an answer signed with another secret transfers nothing" "$l" ;;
+    *) ok "an answer signed with another secret transfers nothing" ;; esac
+expect "nothing blocked by the forged answer" "$(q 5332 ads.example.lab A)" "198.18.0.66"
 
 # ── refresh ─────────────────────────────────────────────────────────────────
 zone 2 "mail.example.lab IN CNAME ."

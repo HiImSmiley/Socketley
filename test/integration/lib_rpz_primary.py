@@ -1,14 +1,18 @@
-# A Response Policy Zone's primary for a test: lib_rpz_primary.py <zone file> <addr> <port> <key name> <secret>.
+# A Response Policy Zone's primary for a test: lib_rpz_primary.py <zone file> <addr> <port> <key name> <secret>
+# [<forged secret>].
 #
 # It serves AXFR of the zone over TCP only to a request signed with TSIG (HMAC-SHA256) by the key given (the secret's
 # bytes as the HMAC key, as a --keys file holds it), signing its answer; any other request is refused (NOTAUTH, as
-# BIND answers a transfer it does not allow). The zone file is read again for each transfer, so a test bumps its serial
+# BIND answers a transfer it does not allow). With a forged secret it signs its answers with that one instead, as one
+# on the path who has not the key would, so a client that checks no MAC takes them. The zone file is read again for each transfer, so a test bumps its serial
 # by writing it. Every transfer is appended to <zone file>.log: "ok <serial>" or "refused <why>".
 import base64, socket, struct, sys, threading
 import dns.message, dns.name, dns.rcode, dns.rdatatype, dns.rrset, dns.tsig, dns.tsigkeyring, dns.zone, dns.flags
 
 path, addr, port, keyname, secret = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
-kr = dns.tsigkeyring.from_text({keyname + ".": ("hmac-sha256", base64.b64encode(secret.encode()).decode())})
+ring = lambda sec: dns.tsigkeyring.from_text({keyname + ".": ("hmac-sha256", base64.b64encode(sec.encode()).decode())})
+kr = ring(secret)
+forged = ring(sys.argv[6]) if len(sys.argv) > 6 else None
 
 def note(s):
     with open(path + ".log", "a") as f:
@@ -41,6 +45,9 @@ def transfer(m):
                 continue
             r.answer.append(dns.rrset.from_rdata_list(name, rds.ttl, rds))
     r.answer.append(dns.rrset.from_rdata_list(z.origin, soa.ttl, soa))
+    if forged:
+        r.use_tsig(forged, keyname=q.keyname, algorithm=q.keyalgorithm)
+        r.request_mac = q.mac
     note("ok %d" % soa[0].serial)
     return r.to_wire(max_size=65535)
 
