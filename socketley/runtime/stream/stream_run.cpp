@@ -117,6 +117,8 @@ bool stream_run::start(std::string& why)
     m_shard = m_owner.get_shard_index();
     if (const char* lose = socketley::settings::text("SOCKETLEY_STREAM_LOSE_ANSWERS"))
         m_lose_prefix = lose;
+    m_producer_expiry_ms = socketley::settings::number<int64_t>("SOCKETLEY_STREAM_PRODUCER_EXPIRY_MS").value_or(producer_id_expiration_ms);
+    m_offsets_retention_ms = socketley::settings::number<int64_t>("SOCKETLEY_STREAM_OFFSETS_RETENTION_MS").value_or(offsets_retention_ms);
     m_shards = std::max<uint32_t>(1, m_owner.get_shards());
     if (const std::string_view nodes = m_owner.get_nodes(); !nodes.empty())
     {
@@ -822,10 +824,10 @@ void stream_run::tick()
                     p->log->retain(now);
         compact_next(now);
         // The offsets of groups empty for offsets.retention.minutes tombstoned, checked each minute.
-        if (now - m_last_offset_expiry_ms >= 60000)
+        if (now - m_last_offset_expiry_ms >= std::min<int64_t>(60000, m_offsets_retention_ms))
         {
             m_last_offset_expiry_ms = now;
-            auto gone = m_groups.expired_offsets(wall::now_ms(), offsets_retention_ms);
+            auto gone = m_groups.expired_offsets(wall::now_ms(), m_offsets_retention_ms);
             if (!gone.empty())
             {
                 std::vector<std::pair<std::string, std::string>> tombstones;
@@ -841,7 +843,7 @@ void stream_run::tick()
         }
         // Kafka's producer.id.expiration.ms (a day): a producer that wrote nothing newer is forgotten, its next batch
         // then refused with UNKNOWN_PRODUCER_ID unless it starts over; checked every ten minutes as Kafka checks.
-        if (now - m_last_producer_expiry_ms >= 600000)
+        if (now - m_last_producer_expiry_ms >= std::min<int64_t>(600000, m_producer_expiry_ms))
         {
             m_last_producer_expiry_ms = now;
             const int64_t wall_now = wall::now_ms();
@@ -849,7 +851,7 @@ void stream_run::tick()
                 for (auto& p : parts)
                     if (p)
                         std::erase_if(p->producers, [&](const auto& kv) {
-                            return kv.second.last_ts >= 0 && wall_now - kv.second.last_ts > producer_id_expiration_ms;
+                            return kv.second.last_ts >= 0 && wall_now - kv.second.last_ts > m_producer_expiry_ms;
                         });
         }
         const int64_t idle = m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : 600;

@@ -975,6 +975,8 @@ private:
     void gather_lag_stats();
     int64_t m_last_lag_ms{0};
     int64_t m_last_producer_expiry_ms{0};
+    // producer.id.expiration.ms and offsets.retention.minutes, Kafka's unless a test shortens them (settings.h).
+    int64_t m_producer_expiry_ms{producer_id_expiration_ms}, m_offsets_retention_ms{offsets_retention_ms};
     int64_t m_last_offset_expiry_ms{0};
     // New producer ids a principal was given this minute, and new connections an address opened this second.
     std::unordered_map<std::string, std::pair<int64_t, uint32_t>> m_pid_rate, m_conn_rate;
