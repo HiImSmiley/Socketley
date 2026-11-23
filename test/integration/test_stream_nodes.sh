@@ -82,6 +82,7 @@ for p in range(6):
     # A partition's records in one batch, as a client's linger gathers them.
     recs = [(b"k", b"%d-%d" % (p, i), []) for i in range(per)]
     fresh = False
+    deadline = time.time() + 30
     while True:
         e = k.produce(leader_conn(p, fresh), "t", p, k.batch(recs))[1]
         if e != 6 or time.time() > deadline:
