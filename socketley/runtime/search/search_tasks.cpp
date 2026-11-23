@@ -910,8 +910,9 @@ void search_run::run_batch(std::vector<task*> batch)
                 fail_all(*b, api_fail("io_error", built->error));
                 return;
             }
-            // Seen by searches once durable, so nothing a crash would lose is ever found.
-            ix->journal->when_durable([this, b, staged, built, uid, lib, done_all, fail_all](bool ok) mutable {
+            // Seen by searches once durable, so nothing a crash would lose is ever found; with --fsync interval or
+            // never once written, as the answer is.
+            std::function<void(bool)> publish = [this, b, staged, built, uid, lib, done_all, fail_all](bool ok) mutable {
                 api_index* ix = find_index(uid);
                 if (!ix || ix->parts.empty() || ix->parts[0].get() != lib)
                 {
@@ -943,7 +944,11 @@ void search_run::run_batch(std::vector<task*> batch)
                     finish(*t, d, {});
                 }
                 flush_index(uid, false, [b, done_all]() mutable { done_all(*b); });
-            });
+            };
+            if (m_owner.fsync_mode() == socketley::persist::sync_mode::always)
+                ix->journal->when_durable(std::move(publish));
+            else
+                publish(true);
         });
         return;
     }

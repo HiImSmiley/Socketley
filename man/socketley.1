@@ -23892,9 +23892,11 @@ unless given.
 .BI "\-\-fsync " always|interval|never
 When a write is on the disk before its task succeeds: synced before
 .RB ( always ,
-the default), or left to the page cache
-.RB ( interval ,
-.BR never ).
+the default), synced within 5 seconds after
+.RB ( interval ),
+or left to the page cache
+.RB ( never ).
+A stop syncs what is not.
 .TP
 .BI "\-\-max\-packet " size
 The largest request body, 100M unless given, Meilisearch's limit; a larger one is

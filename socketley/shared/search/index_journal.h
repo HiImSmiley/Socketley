@@ -56,6 +56,10 @@ public:
     bool rotate(std::string& why);
     // The files of the generations before `gen`, which a manifest now replays from, taken away.
     void drop_before(uint64_t gen);
+    // Appends that begin no sync of their own (--fsync interval or never), put on the disk by sync_soon or sync_now.
+    void set_lazy(bool lazy);
+    void sync_soon();
+    bool sync_now();
     void close();
 
 private:
@@ -64,6 +68,7 @@ private:
     file_io* m_io{nullptr};
     event_loop* m_loop{nullptr};
     uint64_t m_gen{0};
+    bool m_lazy{false};
     std::shared_ptr<durable_journal> m_cur;
 };
 

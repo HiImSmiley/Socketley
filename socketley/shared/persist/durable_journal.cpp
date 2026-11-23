@@ -150,8 +150,16 @@ bool durable_journal::commit_many(const std::vector<std::string>& records, const
         }
         return true;
     }
-    sync_next();
+    if (!m_lazy)
+        sync_next();
     return true;
+}
+
+bool durable_journal::sync_now()
+{
+    if (!m_journal.is_open() || m_synced >= m_committed)
+        return !m_broken;
+    return ::fdatasync(m_journal.fd()) == 0;
 }
 
 void durable_journal::when_durable(std::function<void(bool)> then)

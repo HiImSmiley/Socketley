@@ -81,6 +81,13 @@ public:
     uint64_t records() const { return m_records; }
     bool compacting() const { return m_compacting; }
     bool broken() const { return m_broken; }
+    // Commits that begin no sync of their own, for an owner whose answers do not wait for the disk (--fsync interval
+    // or never): a waiter's sync, sync_soon or sync_now puts them there.
+    void set_lazy(bool lazy) { m_lazy = lazy; }
+    // A sync of what is committed begun now, through the ring, waited for by no one.
+    void sync_soon() { sync_next(); }
+    // What is committed synced before this returns, for a stop; false where the disk refused it.
+    bool sync_now();
 
 private:
     struct compaction;
@@ -108,6 +115,7 @@ private:
     uint64_t m_flushed_end{0};
     bool m_syncing{false};
     bool m_broken{false};
+    bool m_lazy{false};
     std::vector<std::pair<uint64_t, std::function<void(bool)>>> m_waiting;
     // A compaction under way: the commits made since it began, and the one durable point its waiters stop at until
     // the fresh journal that holds them is on the disk -- the old one is unlinked by the rename.

@@ -111,6 +111,24 @@ bool decode_journal_batch(std::string_view in, journal_batch& out)
 
 index_journal::index_journal() = default;
 
+void index_journal::set_lazy(bool lazy)
+{
+    m_lazy = lazy;
+    if (m_cur)
+        m_cur->set_lazy(lazy);
+}
+
+void index_journal::sync_soon()
+{
+    if (m_cur)
+        m_cur->sync_soon();
+}
+
+bool index_journal::sync_now()
+{
+    return !m_cur || m_cur->sync_now();
+}
+
 index_journal::~index_journal()
 {
     close();
@@ -121,6 +139,7 @@ bool index_journal::begin(uint64_t gen, std::string& why)
     auto j = std::make_shared<durable_journal>();
     j->configure(m_dir, "journal." + std::to_string(gen), "journal.snapshot", std::string(owner), 0, {});
     j->set_io(m_io, m_loop);
+    j->set_lazy(m_lazy);
     if (!j->open(0, why))
         return false;
     m_cur = std::move(j);
