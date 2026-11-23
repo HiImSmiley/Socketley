@@ -85,6 +85,8 @@ inline constexpr uint32_t file_too_large          = 0xC0000904;
 inline constexpr uint32_t file_closed             = 0xC0000128;
 inline constexpr uint32_t invalid_device_state    = 0xC0000184;
 inline constexpr uint32_t not_a_reparse_point     = 0xC0000275;
+inline constexpr uint32_t stopped_on_symlink      = 0x8000002D;
+inline constexpr uint32_t io_reparse_tag_invalid  = 0xC0000276;
 inline constexpr uint32_t privilege_not_held      = 0xC0000061;
 inline constexpr uint32_t invalid_security_descr  = 0xC0000079;
 inline constexpr uint32_t fs_driver_required      = 0xC000019C;
@@ -368,7 +370,10 @@ inline constexpr uint32_t fsctl_validate_negotiate_info = 0x00140204, fsctl_pipe
                           fsctl_get_compression = 0x0009003C, fsctl_set_compression = 0x0009C040,
                           fsctl_file_level_trim = 0x00098208, fsctl_offload_read = 0x00094264,
                           fsctl_offload_write = 0x00098268, fsctl_duplicate_extents = 0x00098344,
-                          fsctl_duplicate_extents_ex = 0x000983E8;
+                          fsctl_duplicate_extents_ex = 0x000983E8, fsctl_set_reparse_point = 0x000900A4,
+                          fsctl_delete_reparse_point = 0x000900AC;
+inline constexpr uint32_t reparse_tag_symlink = 0xA000000C, reparse_tag_nfs = 0x80000014,
+                          reparse_tag_lx_symlink = 0xA000001D, attr_reparse_point = 0x400;
 struct ioctl_req
 {
     uint32_t ctl_code{0};

@@ -55,6 +55,125 @@ void put64(std::string& out, uint64_t v)
     put32(out, static_cast<uint32_t>(v >> 32));
 }
 
+// A symbolic link's target as node::link keeps it, out of a reparse buffer a client set (MS-FSCC 2.1.2): a Windows
+// symlink (its print name, else its substitute name less "\\??\\"), an NFS-style one (cifs reparse=nfs) or a WSL
+// one; empty for one that is none of them or malformed.
+std::string link_of_reparse(std::string_view in)
+{
+    if (in.size() < 8)
+        return {};
+    const auto rd16 = [&in](size_t at) { return static_cast<uint16_t>(static_cast<uint8_t>(in[at]) | static_cast<uint8_t>(in[at + 1]) << 8); };
+    const auto rd32 = [&](size_t at) { return static_cast<uint32_t>(rd16(at)) | static_cast<uint32_t>(rd16(at + 2)) << 16; };
+    const uint32_t tag = rd32(0);
+    const uint16_t len = rd16(4);
+    if (in.size() < 8u + len)
+        return {};
+    const std::string_view d = in.substr(8, len);
+    std::string target;
+    bool relative = false;
+    if (tag == reparse_tag_symlink)
+    {
+        if (d.size() < 12)
+            return {};
+        const auto dd16 = [&d](size_t at) { return static_cast<uint16_t>(static_cast<uint8_t>(d[at]) | static_cast<uint8_t>(d[at + 1]) << 8); };
+        const uint16_t so = dd16(0), sl = dd16(2), po = dd16(4), pl = dd16(6);
+        relative = (static_cast<uint8_t>(d[8]) & 1) != 0;
+        const std::string_view buf = d.substr(12);
+        const bool print = pl && static_cast<size_t>(po) + pl <= buf.size();
+        const size_t off = print ? po : so, n = print ? pl : sl;
+        if (off + n > buf.size() || n % 2 || !unicode::from_utf16le(buf.substr(off, n), target))
+            return {};
+        if (target.starts_with("\\??\\"))
+            target.erase(0, 4);
+    }
+    else if (tag == reparse_tag_nfs)
+    {
+        // Its type (8 bytes, "LNK") and the target in UTF-16.
+        if (d.size() < 8 || d.substr(0, 3) != "LNK" || (d.size() - 8) % 2 ||
+            !unicode::from_utf16le(d.substr(8), target))
+            return {};
+        relative = !target.starts_with("/");
+    }
+    else if (tag == reparse_tag_lx_symlink)
+    {
+        if (d.size() < 4)
+            return {};
+        target.assign(d.substr(4));
+        relative = !target.starts_with("/");
+    }
+    else
+        return {};
+    if (target.empty() || target.size() > 4096 || target.find('\0') != std::string::npos)
+        return {};
+    std::replace(target.begin(), target.end(), '\\', '/');
+    return (relative ? "rel:" : "abs:") + target;
+}
+
+// An error response telling a client its CREATE stopped on the symbolic link `link` (MS-SMB2 2.2.2.2.1), which it then
+// follows itself: in 3.1.1 inside an error context (2.2.2.1), before it as the error data alone.
+std::string symlink_error(std::string_view link, uint16_t dialect);
+
+// The REPARSE_DATA_BUFFER of a symbolic link (IO_REPARSE_TAG_SYMLINK) whose target `link` names, as GET_REPARSE_POINT
+// and a STOPPED_ON_SYMLINK answer carry it; `head` false leaves out the tag and length (an error response's form).
+std::string symlink_data(std::string_view link, bool& relative, std::string& wide)
+{
+    relative = link.starts_with("rel:");
+    std::string path(link.substr(std::min<size_t>(4, link.size())));
+    std::replace(path.begin(), path.end(), '/', '\\');
+    wide.clear();
+    if (!unicode::to_utf16le(path, wide))
+        wide.clear();
+    std::string d;
+    put16(d, 0);
+    put16(d, static_cast<uint16_t>(wide.size()));
+    put16(d, static_cast<uint16_t>(wide.size()));
+    put16(d, static_cast<uint16_t>(wide.size()));
+    put32(d, relative ? 1 : 0);
+    d += wide;
+    d += wide;
+    return d;
+}
+
+std::string symlink_error(std::string_view link, uint16_t dialect)
+{
+    bool rel = false;
+    std::string wide;
+    const std::string d = symlink_data(link, rel, wide);
+    // SYMLINK_ERROR_RESPONSE: its length after itself, 'SYML', the tag, the reparse data length, the unparsed part (none:
+    // the link is the last name), then the names as in the reparse buffer.
+    std::string sym;
+    put32(sym, 0x4C4D5953);
+    put32(sym, reparse_tag_symlink);
+    put16(sym, static_cast<uint16_t>(d.size()));
+    put16(sym, 0);
+    sym += d;
+    std::string err;
+    put32(err, static_cast<uint32_t>(sym.size()));
+    err += sym;
+    std::string out;
+    put16(out, 9);
+    if (dialect == 0x0311)
+    {
+        std::string ctx;
+        put32(ctx, static_cast<uint32_t>(err.size()));
+        put32(ctx, 0);
+        ctx += err;
+        while (ctx.size() % 8)
+            ctx += '\0';
+        out += '\x01';
+        out += '\0';
+        put32(out, static_cast<uint32_t>(ctx.size()));
+        out += ctx;
+        return out;
+    }
+    out += '\0';
+    out += '\0';
+    put32(out, static_cast<uint32_t>(err.size()));
+    out += err;
+    return out;
+}
+
+
 uint16_t le16(std::string_view s, size_t at)
 {
     return static_cast<uint16_t>(static_cast<uint8_t>(s[at]) | static_cast<uint8_t>(s[at + 1]) << 8);
@@ -229,6 +348,8 @@ file_basics connection::basics_of(const fs::node& n) const
     }
     else
         b.attributes = n.directory ? attr_directory : attr_archive;
+    if (!n.link.empty())
+        b.attributes = (b.attributes & ~uint32_t{0x80}) | attr_reparse_point;
     return b;
 }
 
@@ -237,6 +358,7 @@ info_entry connection::entry_of(const open& o) const
     info_entry e;
     e.name      = fs::windows_name(fs::leaf(o.key));
     e.basics    = basics_of(o.n);
+    e.reparse_tag = o.n.link.empty() ? 0 : reparse_tag_symlink;
     if (!o.directory && (o.staging || (o.handle && o.handle->staged_size(e.basics.end_of_file))))
     {
         if (o.staging)
@@ -2706,6 +2828,13 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             r(status::not_a_directory, {});
             return;
         }
+        // A symbolic link is opened itself only when asked for (FILE_OPEN_REPARSE_POINT); otherwise the client is
+        // told where it goes and follows it -- the server never does.
+        if (exists && !n.link.empty() && !(q.options & opt_open_reparse_point))
+        {
+            r(status::stopped_on_symlink, symlink_error(n.link, m_dialect));
+            return;
+        }
         uint32_t action = action_opened;
         bool fresh = false;
         switch (q.disposition)
@@ -4238,6 +4367,7 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
         ie.name = e.name;
         ie.basics = basics_of(e.n);
         ie.directory = e.n.directory;
+        ie.reparse_tag = e.n.link.empty() ? 0 : reparse_tag_symlink;
         if (m_aapl)
         {
             const fs::share* sh = share_of(*o);
@@ -5304,7 +5434,8 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
     switch (q.ctl_code)
     {
         case fsctl_srv_enumerate_snapshots: case fsctl_set_sparse: case fsctl_set_zero_data:
-        case fsctl_query_allocated_ranges: case fsctl_get_reparse_point: case fsctl_create_or_get_object_id:
+        case fsctl_query_allocated_ranges: case fsctl_get_reparse_point: case fsctl_set_reparse_point:
+        case fsctl_delete_reparse_point: case fsctl_create_or_get_object_id:
         case fsctl_get_object_id: case fsctl_get_compression: case fsctl_set_compression: case fsctl_file_level_trim:
             break;
         default:
@@ -5553,8 +5684,80 @@ bool connection::do_file_control(open* o, const ioctl_req& q, reply r)
             return true;
         }
         case fsctl_get_reparse_point:
-            r(status::not_a_reparse_point, {});
+        {
+            if (o->n.link.empty())
+            {
+                r(status::not_a_reparse_point, {});
+                return true;
+            }
+            bool rel = false;
+            std::string wide;
+            const std::string d = symlink_data(o->n.link, rel, wide);
+            std::string out;
+            put32(out, reparse_tag_symlink);
+            put16(out, static_cast<uint16_t>(d.size()));
+            put16(out, 0);
+            out += d;
+            if (out.size() > q.max_output)
+            {
+                r(status::buffer_too_small, {});
+                return true;
+            }
+            r(status::success, build_ioctl(q.ctl_code, q.id, out));
             return true;
+        }
+        // A symbolic link made or taken back (the link is the header's; the server never follows one, a client does).
+        case fsctl_set_reparse_point:
+        case fsctl_delete_reparse_point:
+        {
+            if (o->directory || !changes())
+            {
+                if (o->directory)
+                    r(status::not_supported, {});
+                return true;
+            }
+            std::string target;
+            if (q.ctl_code == fsctl_set_reparse_point && (target = link_of_reparse(q.input)).empty())
+            {
+                r(status::io_reparse_tag_invalid, {});
+                return true;
+            }
+            if (q.ctl_code == fsctl_delete_reparse_point && o->n.link.empty())
+            {
+                r(status::not_a_reparse_point, {});
+                return true;
+            }
+            const auto send = [this, alive, vid, target, q, r, sh = *sh]()
+            {
+                open* p = open_of(vid);
+                if (!p)
+                {
+                    r(status::file_closed, {});
+                    return;
+                }
+                m_store.set_link(who_of(*p), sh, p->key, target, [this, alive, vid, target, q, r](fs::fs_err e)
+                {
+                    if (!*alive)
+                        return;
+                    if (e == fs::fs_err::ok)
+                        if (open* x = open_of(vid))
+                            x->n.link = target;
+                    r(e == fs::fs_err::ok ? status::success : status_of(e),
+                      e == fs::fs_err::ok ? build_ioctl(q.ctl_code, q.id, {}) : std::string{});
+                });
+            };
+            // A file this open made is committed first, so its object is there to carry the link.
+            commit(vid, [alive, send, r](uint32_t st)
+            {
+                if (!*alive)
+                    return;
+                if (st != status::success)
+                    r(st, {});
+                else
+                    send();
+            });
+            return true;
+        }
         // FILE_OBJECTID_BUFFER: the file's ID with the share's beside it as its object ID (which the file keeps across
         // renames as its ID does), the server's GUID as the volume it was born on.
         case fsctl_create_or_get_object_id:

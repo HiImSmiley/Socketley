@@ -38,6 +38,9 @@ struct info_entry
     uint64_t    file_id{0};
     bool        directory{false};
     bool        delete_pending{false};
+    // A reparse point's tag (IO_REPARSE_TAG_SYMLINK for a symbolic link), 0 for none: a listing's EaSize and
+    // FileAttributeTagInformation carry it.
+    uint32_t    reparse_tag{0};
     uint32_t    access{0};
 };
 

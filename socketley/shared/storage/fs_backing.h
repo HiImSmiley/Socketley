@@ -92,6 +92,8 @@ struct node
     int64_t     changed_ms{0};
     // The Finder's 32 bytes of FinderInfo, from its AFP_AfpInfo stream; empty for a file with none.
     std::string finder;
+    // A symbolic link's target ("rel:" or "abs:" and the path with '/' between names), empty for a file that is none.
+    std::string link;
 };
 
 // The largest named stream a file keeps (the store's stream area holds it whole).
@@ -387,6 +389,13 @@ public:
     {
         (void)w, (void)s, (void)key, (void)created_ns, (void)accessed_ns, (void)changed_ns, (void)set_attrs,
             (void)attrs;
+        cb(fs_err::not_supported);
+    }
+    // A file made a symbolic link to `target` (node::link's form), or one no more with `target` empty: the object's
+    // bytes stay as they are, the link is the header's fs part's.
+    virtual void set_link(const who& w, const share& s, std::string key, std::string target, std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)target;
         cb(fs_err::not_supported);
     }
     // A file's extended attributes (fs_xattr): its user metadata, user.<name> = x-amz-meta-<name>, within the store's

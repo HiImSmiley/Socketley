@@ -158,6 +158,7 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
         for (const auto& [name, data] : fs.streams)
             if (name == header_stream_afp && data.size() >= 48)
                 n.finder = data.substr(16, 32);
+        n.link = fs.link;
     }
     return n;
 }
@@ -3711,6 +3712,44 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
         ch.value = encode_fs_part(fs);
         ch.who   = m_run.origin_of(*c);
         // A staging of the key on this shard (the file is being written) commits these too.
+        if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
+            live->take_fs(fs);
+        m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [cb](st r, std::string)
+        {
+            cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+        });
+    });
+}
+
+void storage_backing::set_link(const fs::who& w, const fs::share& s, std::string key, std::string target,
+                               std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key) || target.size() > 4096)
+    {
+        cb(target.size() > 4096 ? fs::fs_err::too_long : fs::fs_err::access);
+        return;
+    }
+    m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, target = std::move(target), cb](open_result o) mutable
+    {
+        if (o.fd >= 0)
+            m_run.m_loop.close_fd(o.fd);
+        if (o.status != st::ok)
+        {
+            cb(err_of(o.status));
+            return;
+        }
+        decoded_header::fs_fields fs = o.fs;
+        if (fs.link == target)
+        {
+            cb(fs::fs_err::ok);
+            return;
+        }
+        fs.link = std::move(target);
+        header_change ch;
+        ch.what  = header_change::kind::fs;
+        ch.value = encode_fs_part(fs);
+        ch.who   = m_run.origin_of(*c);
         if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
             live->take_fs(fs);
         m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [cb](st r, std::string)

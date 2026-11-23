@@ -38,6 +38,8 @@ public:
     void when_uncongested(std::function<void()> fn) override;
     void stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb) override;
     void resolve(const fs::who& w, const fs::share& s, std::string key, std::function<void(std::string)> cb) override;
+    void set_link(const fs::who& w, const fs::share& s, std::string key, std::string target,
+                  std::function<void(fs::fs_err)> cb) override;
     void set_basics(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns, int64_t accessed_ns,
                     int64_t changed_ns, bool set_attrs, uint32_t attrs, std::function<void(fs::fs_err)> cb) override;
     void xattrs(const fs::who& w, const fs::share& s, std::string key,

@@ -87,7 +87,7 @@ bool append_entry(std::string& out, size_t& last, uint8_t c, const info_entry& e
         put32(one, static_cast<uint32_t>(name.size()));
         const bool apple = e.aapl && c == fi_id_both_directory;
         if (c != fi_directory)
-            put32(one, apple ? e.max_access : 0);
+            put32(one, apple ? e.max_access : e.reparse_tag);
         if (apple)
         {
             one += '\0';
@@ -184,7 +184,7 @@ std::string file_info(uint8_t c, const info_entry& e, std::string_view path)
             break;
         case fi_attribute_tag:
             put32(out, attributes_of(e));
-            put32(out, 0);
+            put32(out, e.reparse_tag);
             break;
         case fi_stream:
             // A file's one data stream; a folder has none.
