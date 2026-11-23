@@ -7,6 +7,7 @@
 #include "stream_isr.h"
 #include "stream_instance.h"
 #include "kafka/kafka_errors.h"
+#include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/ipc/shard_target.h"
 #include "../../shared/ipc/stream_command.h"
 #include "../../shared/net/endpoint.h"
