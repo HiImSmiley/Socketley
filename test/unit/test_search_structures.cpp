@@ -15,12 +15,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <map>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace socketley::search;
@@ -543,4 +545,89 @@ TEST_CASE("a paged array reads every range across its pages from the file, and a
     CHECK_FALSE(whole.load(bad, values.size(), index));
     ::unlink(("/tmp/socketley_search_structures_" + std::to_string(::getpid()) + "_paged_good").c_str());
     ::unlink(("/tmp/socketley_search_structures_" + std::to_string(::getpid()) + "_paged_bad").c_str());
+}
+
+TEST_CASE("the block cache across its stripes: held to its bound, a hit entry kept past a pass that lets go of unhit "
+          "ones, every entry its own under threads that read and add at once, a file dropped from every stripe")
+{
+    const auto entry = [](const std::string& key, size_t n) { return std::make_shared<const std::string>(key + std::string(n, '.')); };
+    const auto is = [](const std::shared_ptr<const void>& p, const std::string& key) {
+        const auto* s = static_cast<const std::string*>(p.get());
+        return s->compare(0, key.size(), key) == 0 && (s->size() == key.size() || (*s)[key.size()] == '.');
+    };
+    // The bound holds for what all the stripes keep together.
+    set_doc_cache_bytes(1u << 20);
+    const uint64_t a = cache_file_id();
+    size_t worst = 0;
+    for (uint32_t n = 0; n < 2000; ++n)
+    {
+        const std::string k = cache_key(a, 3, n);
+        CHECK(cache_put(k, entry(k, 10000), 10000) != nullptr);
+        worst = std::max(worst, doc_cache_held());
+    }
+    CHECK(worst <= (1u << 20) + 10000);
+    CHECK(doc_cache_held() <= (1u << 20));
+    // A second chance: of entries of one age, those read since go after those not.
+    cache_drop_file(a);
+    const uint64_t b = cache_file_id();
+    for (uint32_t n = 0; n < 100; ++n)
+    {
+        const std::string k = cache_key(b, 3, n);
+        cache_put(k, entry(k, 10000), 10000);
+    }
+    for (int again = 0; again < 3; ++again)
+        for (uint32_t n = 0; n < 100; n += 2)
+            CHECK(cache_get(cache_key(b, 3, n)) != nullptr);
+    const uint64_t c = cache_file_id();
+    for (uint32_t n = 0; n < 50; ++n)   // half the bound more: about 50 of the first 100 must go
+    {
+        const std::string k = cache_key(c, 3, n);
+        cache_put(k, entry(k, 10000), 10000);
+    }
+    size_t hit_kept = 0, unhit_kept = 0;
+    for (uint32_t n = 0; n < 100; ++n)
+    {
+        const auto p = cache_get(cache_key(b, 3, n));
+        (n % 2 ? unhit_kept : hit_kept) += p != nullptr;
+        if (p)
+            CHECK(is(p, cache_key(b, 3, n)));
+    }
+    CAPTURE(hit_kept);
+    CAPTURE(unhit_kept);
+    CHECK(hit_kept + unhit_kept < 100);
+    CHECK(hit_kept > unhit_kept);
+    // Threads reading and adding over the same keys through a small bound: what is found is what was put there.
+    cache_drop_file(b);
+    cache_drop_file(c);
+    set_doc_cache_bytes(256u << 10);
+    const uint64_t d = cache_file_id();
+    std::atomic<size_t> wrong{0}, found{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 8; ++t)
+        ts.emplace_back([&, t] {
+            std::mt19937 rng(static_cast<uint32_t>(t) + 1);
+            for (int i = 0; i < 20000; ++i)
+            {
+                const std::string k = cache_key(d, 3, rng() % 300);
+                auto p = cache_get(k);
+                if (!p)
+                    p = cache_put(k, entry(k, 1000 + rng() % 3000), 4000);
+                else
+                    ++found;
+                if (!p || !is(p, k))
+                    ++wrong;
+            }
+        });
+    for (auto& th : ts)
+        th.join();
+    CHECK(wrong == 0);
+    CHECK(found > 0);
+    CHECK(doc_cache_held() <= (256u << 10));
+    // A file dropped is gone from every stripe.
+    cache_drop_file(d);
+    size_t left = 0;
+    for (uint32_t n = 0; n < 300; ++n)
+        left += cache_get(cache_key(d, 3, n)) != nullptr;
+    CHECK(left == 0);
+    set_doc_cache_bytes(64u << 20);
 }
