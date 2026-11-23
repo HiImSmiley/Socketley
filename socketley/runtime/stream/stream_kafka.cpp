@@ -819,7 +819,11 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
     }
     resp.cluster_id = m_cluster_id;
     resp.cluster_id_null = false;
-    resp.controller_id = m_cluster ? std::max(0, m_cluster->controller_broker()) : broker_id(0);
+    // The broker answering, not the controller's leader: every broker passes an administrative request on to the
+    // controller (as Kafka's KRaft brokers name any live broker), and a client keeps the id it was told -- librdkafka
+    // waits for that broker, and asks no new Metadata, until its request times out. Told the leader's, a client that
+    // asked during or before a failover waited for a gone node for good.
+    resp.controller_id = broker_id(0);
     resp.cluster_authorized_operations = INT32_MIN;
     const auto add = [&](const topic_meta& t) {
         auto& e = resp.topics.emplace_back();
