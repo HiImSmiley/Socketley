@@ -60,6 +60,9 @@ check "a rename over SMB is the other node's too" "$(s3 "$ANN" "$B/fotos/moved.b
     "$(sha "$T/big.bin" | cut -c1-16)"
 wait_for bash -c "! curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 -u '$ANN' -I '$B/fotos/big.bin' | grep -q 200"
 check "and the old name is gone there" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' -I "$B/fotos/big.bin")" 404
+# A runtime's figures are told the daemon every second or so.
+for _ in $(seq 1 50); do [ "$(stat_of dcb cluster_moves_in)" -ge 1 ] && break; sleep 0.2; done
+sleep 1
 sent=$(( $(stat_of dca cluster_sent_bytes) - before ))
 check "without its bytes going again (under 1 MiB sent for the rename)" "$([ "$sent" -lt $((1 << 20)) ] && echo yes || echo "no: $sent")" yes
 check "the other node renamed it itself" "$(stat_of dcb cluster_moves_in)" 1
