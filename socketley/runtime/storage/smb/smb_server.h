@@ -119,8 +119,9 @@ struct server_config
     std::shared_ptr<smb_counters> counters;
     // Durable opens kept while their client reconnects; none keeps none.
     std::shared_ptr<durable_table> durable;
-    // A node of a storage cluster: the hosts of every node, this one first, which each share is a DFS root of
-    // (MS-DFSC), so a client goes on at another node when one is gone; empty for no DFS.
+    // A node of a storage cluster: the hosts of every node, this one first (in a referral by the name the client asked
+    // it by), which each share is a DFS root of (MS-DFSC), so a client goes on at another node when one is gone; empty
+    // for no DFS.
     std::vector<std::string> dfs_targets;
     // The shard's signed-in sessions by id and the connection holding each, which a second connection's binding
     // (multichannel) joins; none takes no binding.
