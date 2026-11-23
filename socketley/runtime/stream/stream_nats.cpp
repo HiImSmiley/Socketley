@@ -1,4 +1,5 @@
 #include "stream_nats.h"
+#include "stream_nats_wire.h"
 
 #include <algorithm>
 #include <charconv>
@@ -84,39 +85,9 @@ std::string q(std::string_view s)
     socketley::json::quote_into(o, s);
     return o;
 }
-std::vector<std::string_view> split_ws(std::string_view line)
-{
-    std::vector<std::string_view> out;
-    size_t at = 0;
-    while (at < line.size())
-    {
-        while (at < line.size() && (line[at] == ' ' || line[at] == '\t'))
-            ++at;
-        const size_t end = std::min(line.find_first_of(" \t", at), line.size());
-        if (end > at)
-            out.push_back(line.substr(at, end - at));
-        at = end;
-    }
-    return out;
-}
-std::vector<std::string_view> tokens(std::string_view s)
-{
-    std::vector<std::string_view> out;
-    for (size_t at = 0; at <= s.size();)
-    {
-        const size_t dot = std::min(s.find('.', at), s.size());
-        out.push_back(s.substr(at, dot - at));
-        at = dot + 1;
-    }
-    return out;
-}
-uint64_t to_u64(std::string_view s, bool& ok)
-{
-    uint64_t n = 0;
-    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
-    ok = ec == std::errc() && p == s.data() + s.size();
-    return n;
-}
+using nats_wire::split_ws;
+using nats_wire::to_u64;
+using nats_wire::tokens;
 std::string rfc3339(int64_t ms)
 {
     std::time_t t = static_cast<std::time_t>(ms / 1000);
@@ -401,39 +372,9 @@ void nats_front::ok(const std::shared_ptr<nconn>& c)
         c->queue_out("+OK\r\n");
 }
 
-bool nats_front::valid_subject(std::string_view s, bool wildcards)
-{
-    if (s.empty() || s.size() > 1024)
-        return false;
-    const auto t = tokens(s);
-    for (size_t i = 0; i < t.size(); ++i)
-    {
-        if (t[i].empty())
-            return false;
-        if (t[i].find_first_of(" \t\r\n") != std::string_view::npos)
-            return false;
-        if (!wildcards && (t[i] == "*" || t[i] == ">"))
-            return false;
-        if (t[i] == ">" && i + 1 != t.size())
-            return false;
-    }
-    return true;
-}
+bool nats_front::valid_subject(std::string_view s, bool wildcards) { return nats_wire::valid_subject(s, wildcards); }
 
-bool nats_front::matches(std::string_view pattern, std::string_view subject)
-{
-    const auto p = tokens(pattern), s = tokens(subject);
-    for (size_t i = 0; i < p.size(); ++i)
-    {
-        if (p[i] == ">")
-            return s.size() > i;
-        if (i >= s.size())
-            return false;
-        if (p[i] != "*" && p[i] != s[i])
-            return false;
-    }
-    return p.size() == s.size();
-}
+bool nats_front::matches(std::string_view pattern, std::string_view subject) { return nats_wire::matches(pattern, subject); }
 
 bool nats_front::allowed(const nconn& c, bool write, std::string_view subject) const
 {
@@ -543,45 +484,39 @@ void nats_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
 
 bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
 {
-    const size_t nl = in.find("\r\n");
-    if (nl == std::string_view::npos)
+    using nats_wire::kind;
+    const nats_wire::op o = nats_wire::next(in, max_line, max_payload);
+    switch (o.k)
     {
-        if (in.size() > max_line)
-        {
-            err(c, "Maximum Control Line Exceeded", true);
-            in = {};
-            return true;
-        }
-        return false;
-    }
-    const std::string_view line = in.substr(0, nl);
-    const auto f = split_ws(line);
-    if (f.empty())
-    {
-        in.remove_prefix(nl + 2);
+    case kind::need_more:
+        // A whole line with its payload still to come is a PUB: refused at once to one not signed in, as before.
+        if (c->connected || in.find("\r\n") == std::string_view::npos)
+            return false;
+        break;
+    case kind::line_too_long:
+        err(c, "Maximum Control Line Exceeded", true);
+        in = {};
         return true;
-    }
-    std::string verb(f[0]);
-    std::transform(verb.begin(), verb.end(), verb.begin(), [](unsigned char ch) { return std::toupper(ch); });
-    if (verb == "PING")
-    {
-        in.remove_prefix(nl + 2);
+    case kind::empty:
+        in.remove_prefix(o.used);
+        return true;
+    case kind::ping:
+        in.remove_prefix(o.used);
         c->queue_out("PONG\r\n");
         return true;
-    }
-    if (verb == "PONG")
-    {
-        in.remove_prefix(nl + 2);
+    case kind::pong:
+        in.remove_prefix(o.used);
         c->pings_out = 0;
         return true;
-    }
-    if (verb == "CONNECT")
+    case kind::connect:
     {
-        const size_t brace = line.find('{');
-        std::string json(brace == std::string_view::npos ? std::string_view() : line.substr(brace));
-        in.remove_prefix(nl + 2);
+        const std::string json(o.json);
+        in.remove_prefix(o.used);
         connect(c, json);
         return true;
+    }
+    default:
+        break;
     }
     if (!c->connected)
     {
@@ -589,35 +524,26 @@ bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
         err(c, "Authorization Violation", true);
         return true;
     }
-    if (verb == "PUB" || verb == "HPUB")
+    if (o.k == kind::payload_too_large)
     {
-        const bool h = verb == "HPUB";
-        // PUB subject [reply] size; HPUB subject [reply] header_size total_size
-        const size_t need = h ? 4 : 3;
-        if (f.size() != need && f.size() != need + 1)
-        {
-            in.remove_prefix(nl + 2);
-            err(c, "Unknown Protocol Operation", false);
-            return true;
-        }
-        bool ok1 = true, ok2 = true;
-        const uint64_t total = to_u64(f.back(), ok1);
-        const uint64_t hsize = h ? to_u64(f[f.size() - 2], ok2) : 0;
-        if (!ok1 || !ok2 || total > max_payload || hsize > total)
-        {
-            in = {};
-            err(c, "Maximum Payload Violation", true);
-            return true;
-        }
-        if (in.size() < nl + 2 + total + 2)
-            return false;
-        const std::string subject(f[1]);
-        const std::string reply = f.size() == need + 1 ? std::string(f[2]) : std::string();
-        const std::string_view body = in.substr(nl + 2, total);
-        in.remove_prefix(nl + 2 + total + 2);
-        // A wildcard in a published subject is refused only to a pedantic client, as nats-server does: nats.go
-        // publishes $JS.API.CONSUMER.CREATE.<stream>.<name>.<filter> with the filter's wildcards in it, and closes
-        // its connection on the -ERR.
+        in = {};
+        err(c, "Maximum Payload Violation", true);
+        return true;
+    }
+    if (o.k == kind::bad_args || o.k == kind::unknown)
+    {
+        in.remove_prefix(o.used);
+        err(c, "Unknown Protocol Operation", false);
+        return true;
+    }
+    if (o.k == kind::pub)
+    {
+        const std::string subject(o.subject), reply(o.reply);
+        // Views of the connection's buffer, which taking the operation off `in` leaves in place.
+        const std::string_view hdr = o.header, body = o.payload;
+        in.remove_prefix(o.used);
+        // A wildcard in a published subject is refused only to a pedantic client, as nats-server does: nats.go and
+        // nats-py publish $JS.API.CONSUMER.CREATE.<stream>.<name>.<filter> with the filter's wildcards in it.
         if (!valid_subject(subject, !c->pedantic))
         {
             err(c, "Invalid Publish Subject", false);
@@ -630,18 +556,13 @@ bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
         }
         ok(c);
         ++messages_in;
-        publish(c, subject, reply, body.substr(0, hsize), body.substr(hsize));
+        publish(c, subject, reply, hdr, body);
         return true;
     }
-    if (verb == "SUB")
+    if (o.k == kind::sub)
     {
-        in.remove_prefix(nl + 2);
-        if (f.size() != 3 && f.size() != 4)
-        {
-            err(c, "Unknown Protocol Operation", false);
-            return true;
-        }
-        const std::string subject(f[1]), queue = f.size() == 4 ? std::string(f[2]) : std::string(), sid(f.back());
+        const std::string subject(o.subject), queue(o.queue), sid(o.sid);
+        in.remove_prefix(o.used);
         if (!valid_subject(subject, true))
         {
             err(c, "Invalid Subject", false);
@@ -669,30 +590,17 @@ bool nats_front::op(const std::shared_ptr<nconn>& c, std::string_view& in)
                 }
         return true;
     }
-    if (verb == "UNSUB")
+    // UNSUB
+    const std::string sid(o.sid);
+    in.remove_prefix(o.used);
+    if (auto it = c->subs.find(sid); it != c->subs.end())
     {
-        in.remove_prefix(nl + 2);
-        if (f.size() != 2 && f.size() != 3)
-        {
-            err(c, "Unknown Protocol Operation", false);
-            return true;
-        }
-        const std::string sid(f[1]);
-        auto it = c->subs.find(sid);
-        if (it != c->subs.end())
-        {
-            bool okn = true;
-            const uint64_t max = f.size() == 3 ? to_u64(f[2], okn) : 0;
-            if (max && okn && it->second.got < max)
-                it->second.max = max;
-            else
-                c->subs.erase(it);
-        }
-        ok(c);
-        return true;
+        if (o.max && o.max_ok && it->second.got < o.max)
+            it->second.max = o.max;
+        else
+            c->subs.erase(it);
     }
-    in.remove_prefix(nl + 2);
-    err(c, "Unknown Protocol Operation", false);
+    ok(c);
     return true;
 }
 

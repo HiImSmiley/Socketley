@@ -4378,6 +4378,34 @@ def streamcluster_seeds():
     return out
 
 
+def nats_seeds():
+    # fuzz_nats: byte 0 even = a connection's bytes (byte 1 where a socket cuts them), odd = pattern NUL subject.
+    session = (b"CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"user\":\"app\",\"pass\":\"x\"}\r\n"
+               b"PING\r\nSUB orders.> 1\r\nSUB work q 2\r\nPUB orders.new 5\r\nhello\r\n"
+               b"PUB svc _INBOX.abc.1 0\r\n\r\nHPUB h.x 22 24\r\nNATS/1.0\r\nTrace: t1\r\n\r\nhi\r\n"
+               b"UNSUB 1 5\r\nUNSUB 2\r\nPONG\r\n")
+    out = {
+        "session": b"\x00\x80" + session,
+        "session_cut_early": b"\x00\x05" + session,
+        "session_cut_late": b"\x00\xf0" + session,
+        "lower_case": b"\x00\x40" + b"connect {}\r\nping\r\nsub a 1\r\npub a 2\r\nhi\r\n",
+        "pub_partial": b"\x00\x10" + b"PUB a 10\r\nhalf",
+        "pub_too_large": b"\x00\x10" + b"PUB a 99999999999\r\n",
+        "hpub_header_past": b"\x00\x10" + b"HPUB a 9 4\r\nNATS\r\n",
+        "pub_not_a_number": b"\x00\x10" + b"PUB a -1\r\n\r\n",
+        "bad_args": b"\x00\x10" + b"SUB a\r\nUNSUB\r\nPUB\r\nUNSUB 1 x\r\nPING\r\n",
+        "unknown_and_empty": b"\x00\x10" + b"\r\nINFO {}\r\n  \t \r\nMSG a 1 2\r\nhi\r\n",
+        "long_line_whole": b"\x00\xff" + b"SUB " + b"x" * 5000 + b" 1\r\n",
+        "subjects_star": b"\x01" + b"orders.*\x00orders.new",
+        "subjects_gt": b"\x01" + b"a.>\x00a.b.c",
+        "subjects_gt_alone": b"\x01" + b">\x00x",
+        "subjects_empty_token": b"\x01" + b"a..b\x00a",
+        "subjects_gt_inner": b"\x01" + b"a.>.b\x00a.x.b",
+        "subjects_jetstream": b"\x01" + b"$JS.API.CONSUMER.CREATE.*.>\x00$JS.API.CONSUMER.CREATE.JOBS.W.jobs.*",
+    }
+    return out
+
+
 def main(argv):
     root = argv[1] if len(argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus")
     total = 0
@@ -4421,6 +4449,7 @@ def main(argv):
                         ("decoders", decoders_seeds()),
                         ("kafka", kafka_seeds()),
                         ("streamcluster", streamcluster_seeds()),
+                        ("nats", nats_seeds()),
                         ("decompress", decompress_seeds()),
                         ("protobufwire", protobufwire_seeds()),
                         ("searchtokenizer", searchtokenizer_seeds()),

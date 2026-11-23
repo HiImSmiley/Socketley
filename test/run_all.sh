@@ -356,6 +356,7 @@ fuzz_corpus_of() {
         fuzz_stream_share_state) corpus=streamsharestate ;;
         fuzz_metrics_otlp)   corpus=metricsotlp ;;
         fuzz_amqp)           corpus=amqp ;;
+        fuzz_nats)           corpus=nats ;;
         *)                   corpus= ;;
     esac
 }

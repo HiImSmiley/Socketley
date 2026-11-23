@@ -2972,6 +2972,22 @@ project "fuzz_amqp"
 
     fuzz_target_settings()
 
+project "fuzz_nats"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_nats.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/stream/stream_nats_wire.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_kafka_request"
     kind "ConsoleApp"
     language "C++"
