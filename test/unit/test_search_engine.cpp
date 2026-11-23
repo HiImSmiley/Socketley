@@ -1448,7 +1448,7 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
     const auto text = [&](int n) {
         std::string t;
         for (int k = 0; k < n; ++k)
-            t += (rng() % 3 == 0 ? "co" + std::to_string(rng() % 150) : "word" + std::to_string(rng() % 40)) + " ";
+            t += (rng() % 3 == 0 ? "co" + std::to_string(rng() % 150) : "w" + std::to_string(rng() % 40)) + " ";
         return t;
     };
     for (int batch = 0; batch < 2; ++batch)
@@ -1463,8 +1463,10 @@ TEST_CASE("a bucket of the first word alone ranks by the groups its segments kee
     add(*ix, {R"({"id":"7","title":"co","body":"co1"})"});
     for (int round = 0; round < 2; ++round)
         // A short start alone; and a common word whose last words bucket holds it alone (no document holds the
-        // second word, some do, a prefix), as a whole word and as one some documents have once replaced.
-        for (const std::string query : {"co", "c", "word3 zzz", "word3 co1", "word3 co", "co word5", "co1 word"})
+        // second word, some do, a prefix), as a whole word and as one some documents have once replaced.  Then two
+        // short words (no typo) alone in a bucket, the second a start (a range), a word as typed, or before a third.
+        for (const std::string query : {"co", "c", "w3 zzz", "w3 co1", "w3 co", "co w5", "co1 w", "w3 c", "w3 w5 ",
+                                        "w3 w5 co", "w12 co", "co w "})
         {
             search_request fast = q(query);
             fast.limit = 1000;

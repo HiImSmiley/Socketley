@@ -219,10 +219,25 @@ struct scope_set
 // A short start's documents grouped by their rank for a term at the query's start, each value ascending: by the
 // least weight of a field any word under it (or the start itself) stands in, and by its least place there plus one.
 uint32_t bucketed(uint32_t p);
+uint32_t prox_cost(uint32_t pl, uint32_t pr);
 
 struct prefix_rank_sets
 {
     std::vector<std::pair<uint32_t, bitmap>> weight, place;
+};
+
+// A term's documents by each place (bucketed) it stands at in a searchable field, values ascending: a document is in
+// every one it has.  What a term away from the query's start ranks its place by.
+struct term_place_sets
+{
+    std::vector<std::pair<uint32_t, bitmap>> at;
+};
+
+// The documents holding a word and, after it, a word (or a start and the words under it), by the least proximity cost
+// of the two (0, 1, 2; a document of cost 3 is in none).
+struct pair_sets
+{
+    bitmap cost[3];
 };
 
 class word_docs
@@ -404,12 +419,7 @@ public:
     std::shared_ptr<const prefix_rank_sets> segment_prefix_ranks(size_t i, const std::string& prefix, bool range)
     {
         const segment& s = *m_v.segs[i];
-        if (m_fields_key.empty())
-        {
-            for (size_t f = 0; f < m_f.searchable.size(); ++f)
-                m_fields_key += m_f.searchable[f] ? std::to_string(m_f.weight[f]) + "," : "-,";
-        }
-        const std::string key = std::string(range ? "ranks:r:" : "ranks:w:") + prefix + '\0' + m_fields_key;
+        const std::string key = std::string(range ? "ranks:r:" : "ranks:w:") + prefix + '\0' + fields_key();
         {
             std::lock_guard lock(s.prefixes->mu);
             if (const auto it = s.prefixes->derived.find(key); it != s.prefixes->derived.end())
@@ -487,6 +497,174 @@ public:
         if (fresh)
             s.prefixes->bytes += bytes;
         return std::static_pointer_cast<const prefix_rank_sets>(it->second);
+    }
+    // The words of a term in segment i: the word itself where it is there, and the words under it where `range`.
+    template <typename F>
+    void each_term_word(size_t i, const std::string& w, bool range, F&& fn) const
+    {
+        const segment& s = *m_v.segs[i];
+        if (const size_t at = s.first_word_at_or_after(w); at < s.words.size() && s.words[at] == w)
+            fn(at);
+        if (range)
+        {
+            const auto under = prefix_range(w)[i];
+            for (size_t at = under.first; at < under.second; ++at)
+                fn(at);
+        }
+    }
+    // Kept with the segment unless its derived ranks already hold 256 MiB; made either way.
+    template <typename T>
+    std::shared_ptr<const T> keep_derived(const segment& s, const std::string& key, std::shared_ptr<T> made, size_t bytes)
+    {
+        std::lock_guard lock(s.prefixes->mu);
+        if (s.prefixes->bytes > (size_t{256} << 20))
+            return made;
+        auto [it, fresh] = s.prefixes->derived.try_emplace(key, made);
+        if (fresh)
+            s.prefixes->bytes += bytes;
+        return std::static_pointer_cast<const T>(it->second);
+    }
+    template <typename T>
+    std::shared_ptr<const T> kept_derived(const segment& s, const std::string& key)
+    {
+        std::lock_guard lock(s.prefixes->mu);
+        const auto it = s.prefixes->derived.find(key);
+        return it == s.prefixes->derived.end() ? nullptr : std::static_pointer_cast<const T>(it->second);
+    }
+    const std::string& fields_key()
+    {
+        if (m_fields_key.empty())
+            for (size_t f = 0; f < m_f.searchable.size(); ++f)
+                m_fields_key += m_f.searchable[f] ? std::to_string(m_f.weight[f]) + "," : "-,";
+        return m_fields_key;
+    }
+    // A term's place sets over every segment, this view's deletions out.
+    const term_place_sets& term_places(const std::string& w, bool range)
+    {
+        auto [it, made] = m_term_places.try_emplace((range ? "r" : "w") + w);
+        if (!made)
+            return *it->second;
+        std::map<uint32_t, bitmap> at;
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const std::string key = std::string(range ? "places:r:" : "places:w:") + w + '\0' + fields_key();
+            auto one = kept_derived<term_place_sets>(s, key);
+            if (!one)
+            {
+                std::map<uint32_t, std::vector<ordinal>> by;
+                each_term_word(i, w, range, [&](size_t word) {
+                    const segment::posting pv = s.posting_of(word);
+                    for (size_t e = 0; e < pv.docs.size(); ++e)
+                        for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e); ++p)
+                            if (searchable(*p))
+                            {
+                                auto& v = by[bucketed(pos_at(*p))];
+                                if (v.empty() || v.back() != pv.docs[e])
+                                    v.push_back(pv.docs[e]);
+                            }
+                });
+                auto made_one = std::make_shared<term_place_sets>();
+                size_t bytes = key.size() + 64;
+                for (auto& [b, docs] : by)
+                {
+                    std::sort(docs.begin(), docs.end());
+                    made_one->at.emplace_back(b, bitmap::from_sorted(docs));
+                    bytes += made_one->at.back().second.memory();
+                }
+                one = keep_derived(s, key, std::move(made_one), bytes);
+            }
+            const bitmap& gone = *m_v.deleted[i];
+            for (const auto& [b, docs] : one->at)
+                at[b] |= gone.empty() ? docs : docs - gone;
+        }
+        auto out = std::make_unique<term_place_sets>();
+        for (auto& [b, docs] : at)
+            out->at.emplace_back(b, std::move(docs));
+        it->second = std::move(out);
+        return *it->second;
+    }
+    // A word followed by a term: the documents by the least proximity cost of the two, over every segment.
+    const pair_sets& pair_costs(const std::string& left, const std::string& right, bool range)
+    {
+        auto [it, made] = m_pairs_kept.try_emplace(left + '\0' + (range ? "r" : "w") + right);
+        if (!made)
+            return *it->second;
+        auto out = std::make_unique<pair_sets>();
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const std::string key = std::string(range ? "pairs:r:" : "pairs:w:") + left + '\0' + right + '\0' + fields_key();
+            auto one = kept_derived<pair_sets>(s, key);
+            if (!one)
+            {
+                auto made_one = std::make_shared<pair_sets>();
+                const size_t at = s.first_word_at_or_after(left);
+                if (at < s.words.size() && s.words[at] == left && !s.ordinals.empty())
+                {
+                    // The left word's searchable places per document, found by ordinal through a flat index.
+                    const segment::posting lw = s.posting_of(at);
+                    const ordinal lo = s.ordinals.front();
+                    std::vector<uint32_t> entry_of(static_cast<size_t>(s.ordinals.back() - lo) + 1, UINT32_MAX);
+                    for (size_t e = 0; e < lw.docs.size(); ++e)
+                        if (lw.docs[e] >= lo && lw.docs[e] - lo < entry_of.size())
+                            entry_of[lw.docs[e] - lo] = static_cast<uint32_t>(e);
+                    std::vector<uint8_t> best(lw.docs.size(), 3);
+                    each_term_word(i, right, range, [&](size_t word) {
+                        const segment::posting rw = s.posting_of(word);
+                        for (size_t e = 0; e < rw.docs.size(); ++e)
+                        {
+                            const ordinal o = rw.docs[e];
+                            if (o < lo || o - lo >= entry_of.size() || entry_of[o - lo] == UINT32_MAX)
+                                continue;
+                            const uint32_t le = entry_of[o - lo];
+                            uint8_t& b = best[le];
+                            if (!b)
+                                continue;
+                            // Both sorted: of the right places only the nearest after and before each left one.
+                            const uint32_t* r0 = rw.pos_begin(e);
+                            const uint32_t* r1 = rw.pos_end(e);
+                            for (const uint32_t* l = lw.pos_begin(le); l != lw.pos_end(le) && b; ++l)
+                            {
+                                if (!searchable(*l))
+                                    continue;
+                                const uint32_t* after = std::upper_bound(r0, r1, *l);
+                                for (const uint32_t* r = after; r != r1; ++r)
+                                    if (searchable(*r))
+                                    {
+                                        b = static_cast<uint8_t>(std::min<uint32_t>(b, prox_cost(*l, *r)));
+                                        break;
+                                    }
+                                for (const uint32_t* r = after; r != r0;)
+                                    if (--r, *r != *l && searchable(*r))
+                                    {
+                                        b = static_cast<uint8_t>(std::min<uint32_t>(b, prox_cost(*l, *r)));
+                                        break;
+                                    }
+                            }
+                        }
+                    });
+                    std::vector<ordinal> by[3];
+                    for (size_t e = 0; e < lw.docs.size(); ++e)
+                        if (best[e] < 3)
+                            by[best[e]].push_back(lw.docs[e]);
+                    for (int c = 0; c < 3; ++c)
+                        made_one->cost[c] = bitmap::from_sorted(by[c]);
+                }
+                size_t bytes = key.size() + 64;
+                for (int c = 0; c < 3; ++c)
+                    bytes += made_one->cost[c].memory();
+                one = keep_derived(s, key, std::move(made_one), bytes);
+            }
+            const bitmap& gone = *m_v.deleted[i];
+            for (int c = 0; c < 3; ++c)
+                out->cost[c] |= gone.empty() ? one->cost[c] : one->cost[c] - gone;
+        }
+        // A document of a lower cost in one segment and a higher in another is one document twice: the lower kept.
+        out->cost[1] -= out->cost[0];
+        out->cost[2] -= out->cost[0] | out->cost[1];
+        it->second = std::move(out);
+        return *it->second;
     }
     // How many distinct words start with `prefix` and are not it, counted no further than `enough`.
     size_t range_count(const std::string& prefix, size_t enough) const
@@ -857,6 +1035,8 @@ private:
     bool m_all_plain{false}, m_any_typo_off{false};
     std::unordered_map<std::string, std::vector<std::pair<ordinal, uint32_t>>> m_pairs;
     std::unordered_map<std::string, std::unique_ptr<prefix_rank_sets>> m_prefix_ranks;   // by start, this search's
+    std::unordered_map<std::string, std::unique_ptr<term_place_sets>> m_term_places;
+    std::unordered_map<std::string, std::unique_ptr<pair_sets>> m_pairs_kept;
     std::string m_fields_key;   // the searchable fields and their weights, a segment's kept ranks are for
 };
 
@@ -1473,6 +1653,70 @@ private:
         std::string word;
     };
     std::vector<lone_term> m_lone;
+    // Where bucket b has the first two terms alone active, each one plain node (as lone_term: a word as typed and its
+    // range, no typo) at places 0 and 1 of the query, and no join of the two holds a document of the bucket: the two.
+    struct pair_terms
+    {
+        int state{-1};
+        lone_term a, b;
+    };
+    std::vector<pair_terms> m_pair;
+    // A node of term t alone (first == last == t), plain, as a lone_term; state 0 where there is none or more.
+    lone_term plain_node(uint32_t t) const
+    {
+        lone_term l;
+        l.state = 0;
+        size_t found = 0, k = 0;
+        for (size_t i = 0; i < m_nodes.size(); ++i)
+            if (m_nodes[i].first == t && m_nodes[i].last == t)
+            {
+                ++found;
+                k = i;
+            }
+        if (found != 1 || m_nodes[k].words != 1 || m_nodes[k].phrase || m_nodes[k].derivs.empty() ||
+            m_nodes[k].derivs.front().words.empty())
+            return l;
+        const node& nd = m_nodes[k];
+        const std::string w = nd.derivs.front().words[0];
+        bool plain = !w.empty(), range = false;
+        for (const deriv& d : nd.derivs)
+        {
+            plain = plain && d.words.size() == 1 && d.typos == 0 && !d.normal_only && d.words[0] == w;
+            range = range || d.range;
+        }
+        if (plain)
+            l = {1, k, range, w};
+        return l;
+    }
+    const pair_terms* pair_of(int b)
+    {
+        if (b < 0 || m_r.show_details || static_cast<size_t>(b) >= m_active.size() || m_q.terms.size() < 2)
+            return nullptr;
+        if (m_pair.size() <= static_cast<size_t>(b))
+            m_pair.resize(static_cast<size_t>(b) + 1);
+        pair_terms& p = m_pair[static_cast<size_t>(b)];
+        if (p.state < 0)
+        {
+            p.state = 0;
+            const std::vector<bool>& active = m_active[static_cast<size_t>(b)];
+            bool two = active.size() >= 2 && active[0] && active[1] && m_q.terms[0].pos == 0 && m_q.terms[1].pos == 1;
+            for (size_t t = 2; t < active.size(); ++t)
+                two = two && !active[t];
+            if (two)
+            {
+                p.a = plain_node(0);
+                p.b = plain_node(1);
+                bool joined = false;
+                for (const node& nd : m_nodes)
+                    if (nd.first == 0 && nd.last == 1)
+                        joined = joined || nd.any.intersects(m_bucket_docs[static_cast<size_t>(b)]);
+                // The left word as a word, not a start: a pair keeps the left one's own places alone.
+                if (p.a.state == 1 && p.b.state == 1 && !p.a.range && !joined)
+                    p.state = 1;
+            }
+        }
+        return p.state == 1 ? &p : nullptr;
+    }
     const lone_term* lone(int b)
     {
         if (b < 0 || m_r.show_details || static_cast<size_t>(b) >= m_active.size())
@@ -2985,6 +3229,124 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
     // the attribute and place rules take its documents grouped by rank, which each segment keeps, best first until
     // the page is full -- not every document's rank made from every position of the word (and those under it).
     // (Each group in ordinal order, as ties keep the order they came in: so only for documents that came ascending.)
+    // A bucket of the first two terms alone, plain: typo is one group; proximity, attribute and place take the groups
+    // each segment keeps, combined best first until the page is full ("the a" as one types: some 860,000 documents).
+    if (!legacy && (kind == rule_kind::typo || kind == rule_kind::proximity || kind == rule_kind::attribute_rank ||
+                    kind == rule_kind::word_position))
+        if (const pair_terms* two = pair_of(bucket_now()); two && std::is_sorted(docs.begin(), docs.end()))
+        {
+            if (kind == rule_kind::typo)
+            {
+                stack.push_back(rank_of(r, kind, docs.front(), true));
+                bucket_sort(docs, rule + 1, stack);
+                stack.pop_back();
+                return;
+            }
+            const bitmap here = docs.size() == m_universe.size() ? m_universe : bitmap::from_sorted(docs.data(), docs.size());
+            // Per term its documents by cost, disjoint, a last group of the most for those in none.
+            using costed = std::vector<std::pair<uint64_t, bitmap>>;
+            const auto by_cost = [&](const std::vector<std::pair<uint32_t, bitmap>>& sets, const auto& cost, uint64_t most) {
+                std::map<uint64_t, bitmap> m;
+                bitmap rest = here;
+                for (const auto& [v, b] : sets)
+                {
+                    bitmap g = b & rest;
+                    if (g.empty())
+                        continue;
+                    rest -= g;
+                    m[std::min(cost(v), most)] |= g;
+                }
+                if (!rest.empty())
+                    m[most] |= rest;
+                return costed(m.begin(), m.end());
+            };
+            std::vector<costed> terms;
+            uint64_t max = 0;
+            if (kind == rule_kind::proximity)
+            {
+                const pair_sets& ps = m_words.pair_costs(two->a.word, two->b.word, two->b.range);
+                costed c;
+                bitmap rest = here;
+                for (uint64_t k = 0; k < 3; ++k)
+                {
+                    bitmap g = ps.cost[k] & rest;
+                    rest -= g;
+                    if (!g.empty())
+                        c.emplace_back(k, std::move(g));
+                }
+                if (!rest.empty())
+                    c.emplace_back(3, std::move(rest));
+                terms.push_back(std::move(c));
+                max = 3;
+            }
+            else if (kind == rule_kind::attribute_rank)
+            {
+                for (const lone_term* t : {&two->a, &two->b})
+                {
+                    const auto& sets = m_words.prefix_ranks(t->word, t->range).weight;
+                    terms.push_back(by_cost(sets, [&](uint32_t w) { return uint64_t{std::min(w, m_f.max_weight)}; },
+                                            m_f.max_weight));
+                    max += m_f.max_weight;
+                }
+            }
+            else
+            {
+                for (const auto& [t, qpos] : {std::pair{&two->a, 0u}, std::pair{&two->b, 1u}})
+                {
+                    // A document's place cost is that of its nearest place to the term's in the query: its places
+                    // taken nearest first, each document at the first it has.
+                    std::vector<std::pair<uint32_t, bitmap>> near(m_words.term_places(t->word, t->range).at);
+                    std::stable_sort(near.begin(), near.end(), [&](const auto& x, const auto& y) {
+                        const uint32_t dx = x.first > qpos ? x.first - qpos : qpos - x.first;
+                        const uint32_t dy = y.first > qpos ? y.first - qpos : qpos - y.first;
+                        return dx < dy;
+                    });
+                    terms.push_back(by_cost(near, [qpos](uint32_t b) {
+                        return uint64_t{distance_cost(b > qpos ? b - qpos : qpos - b)};
+                    }, 10));
+                    max += 10;
+                }
+            }
+            // Every way of the terms' costs, by their sum, best first: one group a sum.
+            std::map<uint64_t, std::vector<std::vector<size_t>>> sums;
+            std::vector<size_t> pick(terms.size(), 0);
+            for (;;)
+            {
+                uint64_t sum = 0;
+                for (size_t t = 0; t < terms.size(); ++t)
+                    sum += terms[t][pick[t]].first;
+                sums[std::min(sum, max)].push_back(pick);
+                size_t t = 0;
+                while (t < terms.size() && ++pick[t] == terms[t].size())
+                    pick[t++] = 0;
+                if (t == terms.size())
+                    break;
+            }
+            for (const auto& [sum, ways] : sums)
+            {
+                if (m_stop || m_out.size() >= m_need)
+                    break;
+                bitmap g;
+                for (const auto& way : ways)
+                {
+                    bitmap one = terms[0][way[0]].second;
+                    for (size_t t = 1; t < terms.size() && !one.empty(); ++t)
+                        one &= terms[t][way[t]].second;
+                    g |= one;
+                }
+                if (g.empty())
+                    continue;
+                std::vector<ordinal> group = g.to_vector();
+                score_part part;
+                part.key = r;
+                part.max_rank = 1 + max;
+                part.rank = part.max_rank - sum;
+                stack.push_back(std::move(part));
+                bucket_sort(group, rule + 1, stack);
+                stack.pop_back();
+            }
+            return;
+        }
     // A bucket of one term alone, as typed: every document has its one way through it at no typo.
     if ((kind == rule_kind::typo || kind == rule_kind::proximity) && !legacy && lone(bucket_now()))
     {
