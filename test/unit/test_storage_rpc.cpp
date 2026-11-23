@@ -31,7 +31,6 @@ request full_request(op kind)
     r.principal    = "tok";
     r.to           = "new";
     r.version_id   = "v1";
-    r.since        = 7;
     return r;
 }
 
@@ -42,7 +41,7 @@ bool same(const request& a, const request& b)
            a.delimiter == b.delimiter && a.start_after == b.start_after && a.max_keys == b.max_keys &&
            a.size == b.size && a.stream == b.stream && a.last == b.last && a.length == b.length &&
            a.if_match == b.if_match && a.if_none_match == b.if_none_match && a.principal == b.principal &&
-           a.to == b.to && a.version_id == b.version_id && a.since == b.since;
+           a.to == b.to && a.version_id == b.version_id;
 }
 
 object_info info(std::string key)
