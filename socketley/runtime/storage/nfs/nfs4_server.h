@@ -192,6 +192,10 @@ private:
         std::string key;        // the file's or the folder's key ("" the share's root folder)
         bool        directory{false};
         uint64_t    file_id{0};
+        // The COMPOUND's current stateid while this is its current filehandle (RFC 8881 16.2.3.1.2): what OPEN,
+        // LOCK, LOCKU and OPEN_DOWNGRADE gave last, empty for none (the invalid one). A new current filehandle comes
+        // without one; SAVEFH and RESTOREFH carry it along. Never part of the filehandle's bytes.
+        std::string sid;
     };
     // One COMPOUND as it is run: its ops still to go, the current and saved filehandles, the reply so far.
     struct compound
@@ -325,6 +329,9 @@ private:
     // An nfsace4 list of what the rights let be done: OWNER@, the caller, each user and group the share names
     // (user@domain, a group with IDENTIFIER_GROUP), EVERYONE@ for "*".
     std::string aces_of(const fs::rights_view& v, bool directory) const;
+    // A stateid argument read: the special {1, 0...0} taken as the COMPOUND's current stateid; false when it names
+    // that one and there is none (NFS4ERR_BAD_STATEID).
+    static bool take_stateid(compound& c, std::string& sid);
     // An open or lock state by a stateid's 16 bytes; null for none (the special stateids read as none).
     state_table::open_state* state_of(std::string_view stateid);
     std::string new_stateid(state_table::open_state s, uint32_t& seqid, std::string& other);

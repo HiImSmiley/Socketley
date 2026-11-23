@@ -649,6 +649,15 @@ void connection::run(std::shared_ptr<compound> c)
 
 void connection::done(const std::shared_ptr<compound>& c, uint32_t opnum, uint32_t st, std::string_view results)
 {
+    // The stateid an op gives, the first 16 bytes of its results, becomes the current one; CLOSE's is the invalid.
+    if (st == ok)
+    {
+        if ((opnum == op_open || opnum == op_lock || opnum == op_locku || opnum == op_open_downgrade) &&
+            results.size() >= 16)
+            c->cur.sid.assign(results.substr(0, 16));
+        else if (opnum == op_close)
+            c->cur.sid.clear();
+    }
     c->out.u32(opnum);
     c->out.u32(st);
     c->out.raw(results);
@@ -856,20 +865,47 @@ void connection::step(std::shared_ptr<compound> c)
         case op_removexattr:     do_xattr(c, opnum); return;
         case op_free_stateid:
         {
-            const std::string_view sid = c->args.fixed(16);
+            std::string sid;
+            if (!take_stateid(*c, sid))
+            {
+                done(c, opnum, bad_stateid);
+                return;
+            }
             const std::string other(sid.substr(std::min<size_t>(4, sid.size())));
+            if (!c->args.ok())
+            {
+                done(c, opnum, badxdr);
+                return;
+            }
+            // A lock state is let go; an open or a delegation is ended by CLOSE or DELEGRETURN, not here (RFC 8881
+            // 18.38.3: NFS4ERR_LOCKS_HELD), and a stateid this table does not have is a bad one.
             const auto it = m_st.states.find(other);
-            if (it != m_st.states.end() && !it->second.lock_of.empty())
-                m_st.states.erase(it);
-            done(c, opnum, c->args.ok() ? ok : badxdr);
+            if (it == m_st.states.end())
+            {
+                done(c, opnum, bad_stateid);
+                return;
+            }
+            if (it->second.lock_of.empty())
+            {
+                done(c, opnum, locks_held);
+                return;
+            }
+            m_st.states.erase(it);
+            done(c, opnum, ok);
             return;
         }
         case op_delegreturn:
         {
-            const std::string sid(c->args.fixed(16));
+            std::string sid;
+            const bool sid_known = take_stateid(*c, sid);
             if (!c->args.ok())
             {
                 done(c, opnum, badxdr);
+                return;
+            }
+            if (!sid_known)
+            {
+                done(c, opnum, bad_stateid);
                 return;
             }
             const auto it = m_st.states.find(sid.substr(4));
@@ -1276,6 +1312,7 @@ void connection::do_lookup(const std::shared_ptr<compound>& c, bool parent)
             return;
         }
         c->cur.key = parent_key(c->cur.key);
+        c->cur.sid.clear();
         done(c, opnum, ok);
         return;
     }
@@ -1801,6 +1838,17 @@ void connection::readdir_emit(const std::shared_ptr<compound>& c, const dir_list
 
 // ─── Opens, reads and writes ────────────────────────────────────────────────
 
+bool connection::take_stateid(compound& c, std::string& sid)
+{
+    sid.assign(c.args.fixed(16));
+    if (sid.size() != 16 || bytes::load_be32(sid.data()) != 1 || sid.compare(4, 12, zero12) != 0)
+        return true;
+    if (!c.has_cur || c.cur.sid.empty())
+        return false;
+    sid = c.cur.sid;
+    return true;
+}
+
 state_table::open_state* connection::state_of(std::string_view stateid)
 {
     if (stateid.size() != 16)
@@ -2108,10 +2156,16 @@ void connection::do_open(const std::shared_ptr<compound>& c)
 void connection::do_close(const std::shared_ptr<compound>& c)
 {
     c->args.u32();
-    const std::string sid(c->args.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     if (!c->args.ok())
     {
         done(c, op_close, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, op_close, bad_stateid);
         return;
     }
     const std::string other = sid.substr(4);
@@ -2145,12 +2199,18 @@ void connection::do_close(const std::shared_ptr<compound>& c)
 
 void connection::do_read(const std::shared_ptr<compound>& c)
 {
-    const std::string sid(c->args.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     const uint64_t off = c->args.u64();
     const uint32_t len = std::min<uint32_t>(c->args.u32(), max_io);
     if (!c->args.ok())
     {
         done(c, op_read, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, op_read, bad_stateid);
         return;
     }
     if (!c->has_cur)
@@ -2284,13 +2344,19 @@ bool connection::read_from_file(const std::shared_ptr<compound>& c, std::vector<
 
 void connection::do_write(const std::shared_ptr<compound>& c)
 {
-    const std::string sid(c->args.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     const uint64_t off = c->args.u64();
     const uint32_t stable = c->args.u32();
     const std::string_view data = c->args.opaque(max_io);
     if (!c->args.ok())
     {
         done(c, op_write, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, op_write, bad_stateid);
         return;
     }
     state_table::open_state* s = state_of(sid);
@@ -2642,12 +2708,18 @@ void connection::do_rename(const std::shared_ptr<compound>& c)
 void connection::do_setattr(const std::shared_ptr<compound>& c)
 {
     xdr::reader& r = c->args;
-    const std::string sid(r.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     const std::vector<uint32_t> bits = read_bitmap(r);
     const std::string_view vals = r.opaque(64 * 1024);
     if (!r.ok())
     {
         done(c, op_setattr, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, op_setattr, bad_stateid);
         return;
     }
     if (!c->has_cur || c->cur.pseudo_root)
@@ -2912,6 +2984,7 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
     xdr::reader& r = c->args;
     const uint32_t type = r.u32();
     std::string sid;
+    bool sid_known = true;
     uint64_t off = 0, len = 0;
     bool reclaim = false;
     if (opnum == op_lock)
@@ -2923,14 +2996,14 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
         if (new_owner)
         {
             r.u32();
-            sid.assign(r.fixed(16));
+            sid_known = take_stateid(*c, sid);
             r.u32();
             r.u64();
             r.opaque(1024);
         }
         else
         {
-            sid.assign(r.fixed(16));
+            sid_known = take_stateid(*c, sid);
             r.u32();
         }
     }
@@ -2944,7 +3017,7 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
     else
     {
         r.u32();
-        sid.assign(r.fixed(16));
+        sid_known = take_stateid(*c, sid);
         off = r.u64();
         len = r.u64();
     }
@@ -2952,6 +3025,11 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
     if (!r.ok())
     {
         done(c, opnum, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, opnum, bad_stateid);
         return;
     }
     if (opnum == op_lock && reclaim != m_st.in_grace(socketley::wall::now_ms()))
@@ -3259,13 +3337,19 @@ void connection::recall(const std::string& other)
 
 void connection::do_open_downgrade(const std::shared_ptr<compound>& c)
 {
-    const std::string sid(c->args.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     c->args.u32();
     const uint32_t access = c->args.u32() & share_access_both;
     const uint32_t deny = c->args.u32() & 3;
     if (!c->args.ok())
     {
         done(c, op_open_downgrade, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, op_open_downgrade, bad_stateid);
         return;
     }
     const auto it = m_st.states.find(sid.substr(4));
@@ -3432,12 +3516,18 @@ void connection::ranges_of(const fh& f, const std::string& open, uint64_t off, u
 
 void connection::do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum)
 {
-    const std::string sid(c->args.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     const uint64_t off = c->args.u64();
     const uint64_t len = c->args.u64();
     if (!c->args.ok())
     {
         done(c, opnum, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, opnum, bad_stateid);
         return;
     }
     if (!c->has_cur)
@@ -3733,12 +3823,18 @@ void connection::copy_chunk(std::shared_ptr<copy_job> j)
 
 void connection::do_seek(const std::shared_ptr<compound>& c)
 {
-    const std::string sid(c->args.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     const uint64_t off = c->args.u64();
     const uint32_t what = c->args.u32();
     if (!c->args.ok())
     {
         done(c, op_seek, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, op_seek, bad_stateid);
         return;
     }
     if (!c->has_cur)
@@ -3806,12 +3902,18 @@ void connection::do_seek(const std::shared_ptr<compound>& c)
 
 void connection::do_read_plus(const std::shared_ptr<compound>& c)
 {
-    const std::string sid(c->args.fixed(16));
+    std::string sid;
+    const bool sid_known = take_stateid(*c, sid);
     const uint64_t off = c->args.u64();
     const uint32_t len = std::min<uint32_t>(c->args.u32(), max_io);
     if (!c->args.ok())
     {
         done(c, op_read_plus, badxdr);
+        return;
+    }
+    if (!sid_known)
+    {
+        done(c, op_read_plus, bad_stateid);
         return;
     }
     if (!c->has_cur)

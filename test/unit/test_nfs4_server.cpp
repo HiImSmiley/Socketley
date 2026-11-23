@@ -1196,3 +1196,112 @@ TEST_CASE("RPCSEC_GSS: a context made of a Kerberos AP-REQ, calls signed and car
     REQUIRE(out.size() == 1);
     CHECK(gss_reply(out[0]).stat == oncrpc::rpcsec_gss_credproblem);
 }
+
+namespace
+{
+// The rest of an OK OPEN's results after its status: stateid, change_info, rflags, attrset; the delegation none.
+std::string skip_open_result(result& r)
+{
+    std::string sid(r.r->fixed(16));
+    r.r->u32();
+    r.r->u64();
+    r.r->u64();
+    r.r->u32();
+    for (uint32_t k = r.r->u32(); k; --k)
+        r.r->u32();
+    REQUIRE(r.r->u32() == 0);
+    return sid;
+}
+const std::string current_sid = std::string("\0\0\0\1", 4) + std::string(12, '\0');
+}   // namespace
+
+TEST_CASE("the current stateid (RFC 8881 16.2.3.1.2): OPEN's taken by WRITE and CLOSE, kept by SAVEFH/RESTOREFH, "
+          "gone with a new filehandle; FREE_STATEID of an open is LOCKS_HELD")
+{
+    client a;
+    a.open_session();
+    {
+        // OPEN, WRITE {1, 0}, SAVEFH, PUTROOTFH, RESTOREFH, CLOSE {1, 0}: one COMPOUND, as the Linux client's
+        // open-write-close of a small file and pynfs's CSID1/CSID3/CSID10 send it.
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(a.in_share(n));
+        open_op(w, a.client_id, share_access_both, 0, claim_null, "cur.txt", true);
+        w.u32(op_write);
+        w.fixed(current_sid);
+        w.u64(0);
+        w.u32(file_sync4);
+        w.opaque("current");
+        w.u32(op_savefh);
+        w.u32(op_putrootfh);
+        w.u32(op_restorefh);
+        w.u32(op_close);
+        w.u32(0);
+        w.fixed(current_sid);
+        result r = a.run(w.out(), n + 6);
+        skip_sequence(r);
+        REQUIRE(r.next(op_putrootfh, ok));
+        REQUIRE(r.next(op_lookup, ok));
+        REQUIRE(r.next(op_open, ok));
+        skip_open_result(r);
+        REQUIRE(r.next(op_write, ok));
+        r.r->u32();
+        r.r->u32();
+        r.r->fixed(8);
+        CHECK(r.next(op_savefh, ok));
+        CHECK(r.next(op_putrootfh, ok));
+        CHECK(r.next(op_restorefh, ok));
+        CHECK(r.next(op_close, ok));
+        CHECK(a.store.objects["cur.txt"] == "current");
+    }
+    {
+        // A new current filehandle has no current stateid: CLOSE {1, 0} after PUTROOTFH is a bad one.
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(a.in_share(n));
+        open_op(w, a.client_id, share_access_both, 0, claim_null, "cur2.txt", true);
+        w.u32(op_putrootfh);
+        w.u32(op_close);
+        w.u32(0);
+        w.fixed(current_sid);
+        result r = a.run(w.out(), n + 3);
+        skip_sequence(r);
+        REQUIRE(r.next(op_putrootfh, ok));
+        REQUIRE(r.next(op_lookup, ok));
+        REQUIRE(r.next(op_open, ok));
+        skip_open_result(r);
+        REQUIRE(r.next(op_putrootfh, ok));
+        CHECK(r.next(op_close, bad_stateid));
+    }
+    {
+        // FREE_STATEID of the open (CSID9): LOCKS_HELD, and the CLOSE after it is not run; a stateid never given:
+        // BAD_STATEID.
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(a.in_share(n));
+        open_op(w, a.client_id, share_access_both, 0, claim_null, "cur3.txt", true);
+        w.u32(op_free_stateid);
+        w.fixed(current_sid);
+        w.u32(op_close);
+        w.u32(0);
+        w.fixed(current_sid);
+        result r = a.run(w.out(), n + 3);
+        CHECK(r.status == locks_held);
+        skip_sequence(r);
+        REQUIRE(r.next(op_putrootfh, ok));
+        REQUIRE(r.next(op_lookup, ok));
+        REQUIRE(r.next(op_open, ok));
+        skip_open_result(r);
+        CHECK(r.next(op_free_stateid, locks_held));
+        uint32_t m = 0;
+        xdr::writer u;
+        u.raw(a.in_share(m));
+        u.u32(op_free_stateid);
+        u.fixed(std::string(4, '\0') + std::string(12, 'x'));
+        result q = a.run(u.out(), m + 1);
+        skip_sequence(q);
+        REQUIRE(q.next(op_putrootfh, ok));
+        REQUIRE(q.next(op_lookup, ok));
+        CHECK(q.next(op_free_stateid, bad_stateid));
+    }
+}
