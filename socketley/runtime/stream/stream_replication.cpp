@@ -231,12 +231,15 @@ void stream_run::pump_fetchers(int64_t now_ms)
         m_loop.deregister_owner(f.get());
         return true;
     });
-    // The leaders this shard follows partitions of.
+    // The leaders this shard follows partitions of; none while it leaves: a node stopping needs nothing more of its
+    // replicas, and one that fetched would look in sync to their leaders, which took it back into the in-sync sets
+    // the controlled shutdown took it out of (most of all after the controller moved, the fence it kept gone with it).
     std::set<int32_t> leaders;
-    for (const auto& [name, parts] : m_parts)
-        for (const auto& p : parts)
-            if (p && p->log && !p->leader && p->leader_broker >= 0)
-                leaders.insert(p->leader_broker);
+    if (!m_leaving && !m_stopped)
+        for (const auto& [name, parts] : m_parts)
+            for (const auto& p : parts)
+                if (p && p->log && !p->leader && p->leader_broker >= 0)
+                    leaders.insert(p->leader_broker);
     for (auto it = m_fetchers.begin(); it != m_fetchers.end();)
     {
         if (!leaders.contains(it->first) || it->second->dead())
