@@ -684,9 +684,9 @@ private:
     // `<state>/partitions`: each topic's partitions and the shard leading each, for other runtimes' processes
     // (shared/ipc/stream_partition_map.h); written by whichever shard changed the topics, and by shard 0 at start.
     void write_partition_map();
-    // One of the stream's own events to every --notify-targets target: `event` and the JSON fields after it.
     // A topic's event (created, grown, deleted) to --notify-targets, the broker's own topics left out.
     void notify_topic(std::string_view event, std::string_view topic, size_t partitions, std::string_view more = {});
+    // One of the stream's own events to every --notify-targets target: `event` and the JSON fields after it.
     void notify(std::string_view event, std::string_view fields);
     void add_partition_dir(partition& p);
     std::string partition_dir(std::string_view topic, int32_t index) const;
@@ -1274,6 +1274,9 @@ private:
     std::unordered_map<uint64_t, sub_done> m_local_asks;
     // A record from another runtime appended here, or passed on to the shard that leads its partition.
     void publish(uint64_t ticket, std::string_view payload);
+    // Empty when `bytes` more may be written to this shard's logs, else why not (the free-disk floor, --max-bytes,
+    // the first refusal of which sends stream.storage.full): every write checks here, a client's and the stream's own.
+    std::string no_room_for(size_t bytes);
     // One record built and appended to a partition this shard leads, `ticket` answered once it is durable.
     void append_one(uint64_t ticket, partition& p, std::string_view key, bool key_null, std::string_view value,
                     std::string_view header_lines, bool value_null = false);

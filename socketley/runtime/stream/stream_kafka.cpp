@@ -1181,24 +1181,11 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 e = err::kafka_storage_error;
             else if (pq.records_null || pq.records.mem.size() < seglog::batch_header)
                 e = err::corrupt_message;
-            else if (m_disk_low)
+            else if (std::string why = no_room_for(pq.records.mem.size()); !why.empty())
             {
                 e = err::policy_violation;
-                pr.error_message = "the disk under --dir has less than 256 MiB free";
+                pr.error_message = std::move(why);
                 pr.error_message_null = false;
-            }
-            else if (m_owner.get_max_bytes() && m_total_bytes + pq.records.mem.size() > m_owner.get_max_bytes())
-            {
-                e = err::policy_violation;
-                pr.error_message = "the stream holds its --max-bytes";
-                pr.error_message_null = false;
-                if (!m_full_said)
-                {
-                    m_full_said = true;
-                    notify("stream.storage.full", "\"shard\":" + std::to_string(m_shard) + ",\"bytes\":" +
-                                                      std::to_string(m_total_bytes) + ",\"max_bytes\":" +
-                                                      std::to_string(m_owner.get_max_bytes()));
-                }
             }
             if (e)
             {

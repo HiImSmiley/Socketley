@@ -4824,9 +4824,29 @@ void stream_run::append_one(uint64_t ticket, partition& p, std::string_view key,
                value_null);
 }
 
+std::string stream_run::no_room_for(size_t bytes)
+{
+    if (m_disk_low)
+        return "the disk under --dir has less than 256 MiB free";
+    if (!m_owner.get_max_bytes() || m_total_bytes + bytes <= m_owner.get_max_bytes())
+        return {};
+    if (!m_full_said)
+    {
+        m_full_said = true;
+        notify("stream.storage.full", "\"shard\":" + std::to_string(m_shard) + ",\"bytes\":" + std::to_string(m_total_bytes) +
+                                          ",\"max_bytes\":" + std::to_string(m_owner.get_max_bytes()));
+    }
+    return "the stream holds its --max-bytes";
+}
+
 void stream_run::append_one(partition& p, std::string_view key, bool key_null, std::string_view value,
                             std::string_view header_lines, std::function<void(std::string)> answer, bool value_null)
 {
+    if (std::string why = no_room_for(key.size() + value.size() + header_lines.size() + seglog::batch_header); !why.empty())
+    {
+        answer("error: " + why);
+        return;
+    }
     std::vector<std::pair<std::string, std::string>> owned;
     for (size_t at = 0; at < header_lines.size();)
     {
@@ -4848,11 +4868,14 @@ void stream_run::append_one(partition& p, std::string_view key, bool key_null, s
     // A topic whose compression.type names a codec has the stream's own batches written in it, as Kafka does.
     const topic_meta* tm = m_topics.find(p.topic);
     const seglog::codec c = tm ? built_codec(*tm) : seglog::codec::none;
-    if (!p.log->append_copy(c == seglog::codec::none ? bb.finish() : bb.finish_packed(c), now, a))
+    std::string built = c == seglog::codec::none ? bb.finish() : bb.finish_packed(c);
+    const size_t built_bytes = built.size();
+    if (!p.log->append_copy(std::move(built), now, a))
     {
         answer("error: " + p.topic + "/" + std::to_string(p.index) + " is offline: " + p.log->offline_why());
         return;
     }
+    m_total_bytes += built_bytes;
     ++m_c.records_in;
     ++m_c.batches_in;
     const std::string done = std::to_string(p.index) + " " + std::to_string(a.base);
