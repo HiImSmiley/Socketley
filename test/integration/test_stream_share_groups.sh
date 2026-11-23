@@ -152,6 +152,48 @@ print("end")
 PY
 )
 
+# B.105's bounds a client could pass: group.max.size members a share group (5 here), a group dropped with its last
+# member, and 1,000 share sessions a shard (SHARE_SESSION_LIMIT_REACHED, 133).
+"$KAFKA_HOME/bin/kafka-configs.sh" --bootstrap-server "127.0.0.1:$P" --command-config "$T/admin.props" --alter --entity-type brokers \
+    --entity-default --add-config group.max.size=5 >/dev/null 2>&1
+tally_to_end < <(timeout 120 python3 -u - "$P" "$HERE" 2>&1 <<'PY'
+import sys, uuid
+port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import lib_kafka as k
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:300]))
+c = k.Conn(port)
+def hb(group, member, epoch):
+    w = k.W(True); w.string(group).string(member).i32(epoch).string(None); w.count(1); w.string("q1"); w.tags()
+    r = c.call(76, 1, w.b, flexible=True)
+    r.i32()
+    return r.i16()
+members = [str(uuid.uuid4()) for _ in range(6)]
+joined = [hb("bounded", m, 0) for m in members[:5]]
+check("five members join a share group under group.max.size=5", joined == [0] * 5, joined)
+check("the sixth is refused GROUP_MAX_SIZE_REACHED (81)", hb("bounded", members[5], 0) == 81)
+for m in members[:5]:
+    hb("bounded", m, -1)
+# ShareGroupDescribe v1 (77): the group's error code
+w = k.W(True); w.count(1); w.string("bounded"); w.i8(0); w.tags()
+r = c.call(77, 1, w.b, flexible=True)
+r.i32(); n = r.uv() - 1
+e = r.i16() if n > 0 else None
+check("the group is gone once its last member left (GROUP_ID_NOT_FOUND, 69)", e == 69, e)
+def open_session(member):
+    w = k.W(True); w.string("sessions").string(member).i32(0).i32(0).i32(1).i32(1 << 20).i32(5).i32(5)
+    w.count(0); w.count(0); w.tags()
+    r = c.call(78, 1, w.b, flexible=True)
+    r.i32()
+    return r.i16()
+codes = [open_session(str(uuid.uuid4())) for _ in range(1001)]
+taken, refused = codes.count(0), codes.count(133)
+check("share sessions are opened up to the shard's 1,000 and the next refused (133)",
+      990 <= taken <= 1000 and refused >= 1 and codes[-1] == 133 and set(codes) <= {0, 133}, (taken, refused, sorted(set(codes))))
+print("end")
+PY
+)
+
 echo ""
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
