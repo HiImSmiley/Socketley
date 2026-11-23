@@ -240,6 +240,9 @@ struct transfer
     bool failed{false};
     bool done{false};
     int64_t asked{0};
+    // An upload's data connection that ended by TLS's close_notify while bytes of it were still to be written: kept
+    // for them (its `in`), since nothing else holds it once it closed.
+    std::shared_ptr<http::server_conn> ended;
     bool down() const { return k != kind::stor && k != kind::appe; }
 };
 
@@ -563,6 +566,13 @@ void listener::impl::ctl_serve(const std::shared_ptr<ctl>& c)
             c->waiting = true;
     }
     c->in_serve = false;
+    // An AUTH read in this loop, with nothing before it still to send: no write will end to begin it, so it begins
+    // here, the ClientHello behind it in `in` going to the handshake.
+    if (c->auth_owed && !c->dead && c->unsent() == 0)
+    {
+        c->auth_owed = false;
+        auth_tls(c);
+    }
 }
 
 const std::vector<fs::share>& listener::impl::shares_of(ctl& c)
@@ -1890,9 +1900,11 @@ void listener::impl::dat_serve(const std::shared_ptr<dat>& d)
         {
             LOG_INFO(("storage: FTP refused a data connection from " + peer_text(d->peer) +
                       " that resumes no TLS session of its control connection").c_str());
-            d->srv->close_conn(d);
+            // The transfer ends first, saying why: closing the connection before would end it as cut off.
             if (c->xfer)
                 end_transfer(c, 425, "The data connection must resume this control connection's TLS session.");
+            if (!d->dead)
+                d->srv->close_conn(d);
             return;
         }
         d->ready = true;
@@ -1968,6 +1980,12 @@ void listener::impl::take_upload(const std::shared_ptr<dat>& d)
         if (x->eof && (!d || d->in.empty()))
         {
             finish_upload(c);
+            return;
+        }
+        // Closed already (close_notify): what it read is taken here, as no read of it will come.
+        if (x->eof && d->dead)
+        {
+            take_upload(d);
             return;
         }
         if (d && !d->dead)
@@ -2090,6 +2108,21 @@ void listener::impl::dat_closing(const std::shared_ptr<dat>& d)
     }
     if (!x->down() && x->eof)
         return;
+    // An upload over TLS that ended with close_notify ended as it should (only a FIN could be an attacker's): what
+    // came before it is the file, the bytes of the last records read with it too.
+    if (!x->down() && d->ready && d->ssl && (SSL_get_shutdown(d->ssl) & SSL_RECEIVED_SHUTDOWN))
+    {
+        x->eof = true;
+        x->ended = d;
+        if (x->writes == 0)
+        {
+            if (!d->in.empty())
+                take_upload(d);
+            else
+                finish_upload(c);
+        }
+        return;
+    }
     x->failed = true;
     end_transfer(c, 426, "The data connection closed; the transfer was cut off.");
 }
