@@ -23308,6 +23308,19 @@ and
 .B showRankingScore
 work as in a search; the document itself is left out.
 .PP
+A request body may come compressed, as Meilisearch's clients send it:
+.B Content\-Encoding gzip
+or
+.B deflate
+is opened, and held to
+.B \-\-max\-packet
+as opened;
+.B br
+and any other are answered 415.
+.B documents/edit
+(Meilisearch's edit by a Rhai function) is answered 501: the runtime runs no
+scripts.
+.PP
 Moving an application from Elasticsearch: point its URL at the runtime's port
 (Basic auth over the entrance, or an
 .B ApiKey
