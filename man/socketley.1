@@ -23119,6 +23119,43 @@ says what each partition has in the bucket and how many segments wait;
 makes the topics the bucket's manifests name and the stream does not have, their
 partitions beginning where the bucket ends.
 .TP
+.BI "\-\-nats " port
+NATS on this port, served by shard 0: the core protocol (PUB, HPUB, SUB with
+queue groups, UNSUB, MSG and HMSG with headers, request and reply, no
+responders) for clients signed in by
+.B \-\-users
+(user and password) or
+.B \-\-keys
+(a token, or the key's name and secret), or anyone with
+.BR \-\-anonymous ;
+under
+.B \-\-tls
+the client must shake hands first (nats.go's
+.BR TLSHandshakeFirst ).
+Subjects are judged by
+.B \-\-acl
+as topics of the same name. JetStream's API answers on
+.BR $JS.API.> :
+a JetStream stream is the topic
+.BI nats. stream
+of one partition, a message's sequence its offset plus one, its subject the
+record's key and its headers the record's headers, so a Kafka consumer reads what
+a NATS client published and the other way round. Streams take subjects, limits
+(max_msgs, max_bytes, max_age, max_msg_size, discard old or new), the retention
+limits, interest or workqueue, the duplicate window by
+.BR Nats\-Msg\-Id ,
+.B Nats\-Expected\-Last\-Sequence
+and
+.BR Nats\-Expected\-Stream ,
+purge, message get and delete (a deleted message is skipped by NATS readers; a
+Kafka reader still sees it), and a mirror of a stream at another site (its
+domain a
+.B \-\-replicate
+source). Consumers are push or pull, durable or not, with the deliver policies
+all, last, new, by start sequence or time, filters, ack none, all or explicit
+(+ACK, \-NAK with a delay, +WPI, +NXT, +TERM), ack_wait, backoff, max_deliver,
+max_ack_pending and idle heartbeats; their state is kept beside the partition.
+.TP
 .BI "\-\-replicate " name = host : port\fR[,...]
 Kafka-compatible clusters (Kafka, Redpanda, Confluent Cloud, MSK, another
 stream) whose topics this stream mirrors. A topic configured

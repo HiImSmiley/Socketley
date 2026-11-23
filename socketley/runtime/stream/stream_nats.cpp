@@ -1080,6 +1080,15 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             const std::string topic = "nats." + name;
             std::map<std::string, std::string> tc;
             tc["nats"] = config;
+            // A JetStream mirror of a stream at another site: the topic mirrors nats.<name> of the --replicate source
+            // its "domain" names, with the same sequences.
+            if (const jv* m = field(doc, "mirror"); m && m->k == jv::kind::object)
+            {
+                const std::string from = str_of(*m, "name"), site = str_of(*m, "domain");
+                if (from.empty() || site.empty() || !m_run.m_mirror || !m_run.m_mirror->has_source(site))
+                    return fail(type, 400, 10029, "a mirror names its stream and, as domain, a --replicate source");
+                tc["mirror"] = site + ":nats." + from;
+            }
             if (const int64_t age = num_of(doc, "max_age", 0); age > 0)
                 tc["retention.ms"] = std::to_string(age / 1000000);
             else
