@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# Integration test: --shards with partitions -- every kind of search answered by 2 and 4 shards as by one (ids, order,
+# totals, facets), writes and deletions seen by every shard, keys made on shard 0 working everywhere, and
+# search-repartition keeping every answer while the index moves to 3 partitions and back to 1.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * partitions merged in the wrong order, or their totals or facet counts not summed
+#   * a page mode, a multi-search or a facet search answered differently over shards
+#   * a deletion by id or by filter, or a settings change, not seen on every shard
+#   * a key made through /keys not known to the other shards
+#   * a repartition changing an answer, or leaving its temporary directories
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_search.sh"
+
+daemon_isolate search_shards
+T="$SOCKETLEY_TMPD"
+P1=$((SL_PORT_BASE+1946)); P2=$((SL_PORT_BASE+1947)); P4=$((SL_PORT_BASE+1948))
+trap daemon_stop EXIT
+
+echo "=== Integration: searches over shards and partitions ==="
+daemon_start "$BIN"
+search_keys "$T/keys"
+"$BIN" create search one -p "$P1" --keys "$T/keys" --dir "$T/one" -s >/dev/null 2>&1 || bad "create one" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" create search two -p "$P2" --keys "$T/keys" --dir "$T/two" --shards 2 -s >/dev/null 2>&1 || bad "create two" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" create search four -p "$P4" --keys "$T/keys" --dir "$T/four" --shards 4 -s >/dev/null 2>&1 || bad "create four" "$(tail -3 "$SOCKETLEY_DLOG")"
+for p in "$P1" "$P2" "$P4"; do wait_health "$p"; done
+python3 - > "$T/docs.json" <<'PY'
+import json, random
+random.seed(4)
+words = "red green blue apple pear plum fast slow river stone light dark north south".split()
+colors = ["red", "green", "blue", "black"]
+docs = [{"id": i, "title": " ".join(random.choice(words) for _ in range(4)), "color": random.choice(colors),
+         "price": random.randint(1, 500), "tags": random.sample(words, 2)} for i in range(2000)]
+print(json.dumps(docs))
+PY
+for p in "$P1" "$P2" "$P4"; do
+    wait_task "$p" "$(api "$p" PATCH /indexes/m/settings --data '{"filterableAttributes":["color","price","tags"],"sortableAttributes":["price"]}' | task_of)" >/dev/null
+    wait_task "$p" "$(api "$p" POST /indexes/m/documents --data-binary @"$T/docs.json" | task_of)" >/dev/null
+done
+
+answer() {
+    local port=$1 path=$2 body=$3
+    api "$port" POST "$path" --data "$body" | jq_py '
+d.pop("processingTimeMs", None); d.pop("requestUid", None)
+for r in d.get("results", []):
+    r.pop("processingTimeMs", None)
+print(json.dumps(d, sort_keys=True))'
+}
+check() {
+    local what=$1 path=$2 body=$3
+    local a b c
+    a=$(answer "$P1" "$path" "$body"); b=$(answer "$P2" "$path" "$body"); c=$(answer "$P4" "$path" "$body")
+    same "$what: 2 shards as one" "$( [ -n "$a" ] && [ "$a" = "$b" ] && echo same)" "same"
+    same "$what: 4 shards as one" "$( [ -n "$a" ] && [ "$a" = "$c" ] && echo same)" "same"
+}
+check "words" /indexes/m/search '{"q":"red apple","limit":30}'
+check "a filter, a sort and facets" /indexes/m/search '{"q":"stone","filter":"price > 100 AND color != black","sort":["price:desc"],"facets":["color","tags"],"limit":25}'
+check "page mode" /indexes/m/search '{"q":"river","page":3,"hitsPerPage":7}'
+check "a federated multi-search" /multi-search '{"federation":{"limit":20},"queries":[{"indexUid":"m","q":"plum"},{"indexUid":"m","q":"north","filter":"color = red"}]}'
+check "a facet search" /indexes/m/facet-search '{"facetName":"tags","facetQuery":"st"}'
+
+for p in "$P1" "$P2" "$P4"; do
+    wait_task "$p" "$(api "$p" DELETE /indexes/m/documents/7 | task_of)" >/dev/null
+    wait_task "$p" "$(api "$p" POST /indexes/m/documents/delete --data '{"filter":"color = black"}' | task_of)" >/dev/null
+done
+check "after deletions by id and by filter" /indexes/m/search '{"q":"","limit":50,"facets":["color"]}'
+key=$(api "$P4" POST /keys --data '{"actions":["search"],"indexes":["m"],"expiresAt":null}' | jq_py 'print(d["key"])')
+codes=""; for _ in $(seq 1 12); do codes="$codes$(curl -s -o /dev/null -w '%{http_code} ' -H "Authorization: Bearer $key" -X POST -H 'Content-Type: application/json' "http://127.0.0.1:$P4/indexes/m/search" --data '{"q":"red"}')"; done
+same "a key made on shard 0 works on every shard" "$(echo "$codes" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " 200 "
+
+before=$(answer "$P2" /indexes/m/search '{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":40}')
+"$BIN" search-repartition two m 3 >/dev/null 2>&1; rc=$?
+same "a repartition to 3 is silent and succeeds" "$rc $(ls "$T/two/indexes/m" | grep -c '^p[0-9]')" "0 3"
+same "and keeps the answers" "$(answer "$P2" /indexes/m/search '{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":40}')" "$before"
+"$BIN" search-repartition two m 1 >/dev/null 2>&1
+same "back to one partition: the plain directory, nothing left behind" "$(ls "$T/two/indexes/m" | grep -cE '^p[0-9]|repartition|\.old')" "0"
+same "and the same answers" "$(answer "$P2" /indexes/m/search '{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":40}')" "$before"
+
+echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 17 ] || exit 1
