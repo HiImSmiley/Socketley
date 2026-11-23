@@ -310,6 +310,24 @@ TEST_CASE("the line index finds every newline and counts the lines on_message is
     }
 }
 
+TEST_CASE("little-endian 16 bits: the least significant byte first, read back at every value")
+{
+    namespace b = socketley::bytes;
+    unsigned char buf[3]{0x55, 0x55, 0x55};
+    b::store16(buf, 0x1234);
+    CHECK((buf[0] == 0x34 && buf[1] == 0x12 && buf[2] == 0x55));
+    CHECK(b::load16(buf) == 0x1234);
+    std::string out;
+    for (uint32_t v = 0; v <= 0xFFFF; ++v)
+        b::append16(out, static_cast<uint16_t>(v));
+    REQUIRE(out.size() == 2u * 65536);
+    bool all = true;
+    for (uint32_t v = 0; v <= 0xFFFF; ++v)
+        all = all && b::load16(out.data() + 2 * v) == v;
+    CHECK(all);
+    CHECK(out.substr(2 * 0xABCD, 2) == "\xCD\xAB");
+}
+
 TEST_CASE("big-endian loads and stores put the most significant byte first, at every width")
 {
     namespace b = socketley::bytes;

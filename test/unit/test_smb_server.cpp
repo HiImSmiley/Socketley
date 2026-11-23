@@ -1629,3 +1629,30 @@ TEST_CASE("NETWORK_INTERFACE_INFO names the bound address, loopback too, and eve
     }
     CHECK(network_interface_info("203.0.113.77").empty());
 }
+
+TEST_CASE("a session ID carries its shard in its top byte, random bits beside it, and is another for every sign-in")
+{
+    socketley::fs::test::memory_backing store;
+    store.hashes["ann"] = ntlm::nt_hash("a-secret-of-twenty-chars-or-more");
+    const auto session_of = [&store](uint8_t shard)
+    {
+        client c(&store);
+        c.cfg.shard = shard;
+        c.conn = std::make_unique<connection>(c.cfg, c.store, "127.0.0.1:1234",
+                                              [&c](std::string f) { c.sent.push_back(std::move(f)); },
+                                              [&c] { return c.now_ft; });
+        c.negotiate({dialect_311});
+        REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+        return c.session;
+    };
+    const uint64_t a = session_of(3), b = session_of(3), z = session_of(0);
+    CHECK(shard_of_session(a) == 3);
+    CHECK(shard_of_session(b) == 3);
+    CHECK(shard_of_session(z) == 0);
+    // Two connections' first sessions are not the same (no counter from 1 a stranger could guess).
+    CHECK(a != b);
+    CHECK((a & 0x00FFFFFFFFFF0000ull) != (b & 0x00FFFFFFFFFF0000ull));
+    CHECK(a != 0);
+    CHECK(z != 0);
+    CHECK(a != ~uint64_t{0});
+}

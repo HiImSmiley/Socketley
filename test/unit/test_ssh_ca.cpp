@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 #include <openssl/ec.h>
@@ -318,6 +319,72 @@ TEST_CASE("a revocation list revokes the serials it names, as ssh-keygen -Q read
     EVP_PKEY* other = ed25519::generate();
     const std::string theirs = write("theirs.krl", ssh::krl_of(ssh::ed25519_blob(ed25519::public_raw(other)), {1000}, 9));
     CHECK(query(theirs, certs[0]) == 0);
+
+    // What sshd's RevokedKeys reads, written by ssh-keygen -k: serials one by one, a range, a run dense enough to be a
+    // bitmap, a key id, an explicit key; krl_revokes reads each as ssh-keygen -Q does.
+    const auto make_cert = [&](uint64_t serial, const std::string& id, std::string& blob) {
+        ssh::cert_request rq;
+        rq.subject_blob = k.blob;
+        rq.kind = ssh::cert_kind::user;
+        rq.serial = serial;
+        rq.key_id = id;
+        rq.principals = {"alice"};
+        rq.valid_before = ~uint64_t{0};
+        blob = ssh::sign_cert(rq, ca, err);
+        return write("s" + std::to_string(serial) + "-cert.pub", ssh::line_of(blob) + "\n");
+    };
+    const std::string ca_pub = write("ca.pub", ssh::line_of(ca_blob) + "\n");
+    std::string spec = "serial: 1000\nserial: 1500-1600\nid: revoked@example.com\n";
+    for (uint64_t sn = 3000; sn < 3200; sn += 2)
+        spec += "serial: " + std::to_string(sn) + "\n";
+    write("spec.txt", spec);
+    const std::string theirs_krl = d.path + "/keygen.krl";
+    REQUIRE(std::system(("ssh-keygen -q -k -f '" + theirs_krl + "' -s '" + ca_pub + "' '" + d.path + "/spec.txt' >/dev/null 2>&1").c_str()) == 0);
+    std::string krl_bytes;
+    {
+        std::ifstream in(theirs_krl, std::ios::binary);
+        krl_bytes.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    REQUIRE(!krl_bytes.empty());
+    struct sn_case
+    {
+        uint64_t serial;
+        std::string id;
+        bool revoked;
+    };
+    for (const sn_case& sc : {sn_case{1000, "a@x", true}, sn_case{1001, "a@x", false}, sn_case{1499, "a@x", false},
+                              sn_case{1500, "a@x", true}, sn_case{1600, "a@x", true}, sn_case{1601, "a@x", false},
+                              sn_case{3000, "a@x", true}, sn_case{3001, "a@x", false}, sn_case{3198, "a@x", true},
+                              sn_case{3199, "a@x", false}, sn_case{3200, "a@x", false},
+                              sn_case{9000, "revoked@example.com", true}, sn_case{9001, "kept@example.com", false}})
+    {
+        CAPTURE(sc.serial);
+        CAPTURE(sc.id);
+        std::string blob;
+        const std::string path = make_cert(sc.serial, sc.id, blob);
+        ssh::cert c;
+        REQUIRE(ssh::parse_cert(blob, c, err));
+        bool revoked = false;
+        REQUIRE(ssh::krl_revokes(krl_bytes, k.blob, &c, revoked, err));
+        CHECK(revoked == sc.revoked);
+        CHECK((query(theirs_krl, path) != 0) == sc.revoked);
+    }
+    // An explicit key and its SHA-256 fingerprint revoke the key itself, certificate or not.
+    write("keys.txt", std::string("key: ") + user_ed + "\n");
+    const std::string by_key = d.path + "/key.krl";
+    REQUIRE(std::system(("ssh-keygen -q -k -f '" + by_key + "' '" + d.path + "/keys.txt' >/dev/null 2>&1").c_str()) == 0);
+    std::string key_krl;
+    {
+        std::ifstream in(by_key, std::ios::binary);
+        key_krl.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    bool revoked = false;
+    REQUIRE(ssh::krl_revokes(key_krl, k.blob, nullptr, revoked, err));
+    CHECK(revoked);
+    REQUIRE(ssh::krl_revokes(key_krl, ca_blob, nullptr, revoked, err));
+    CHECK_FALSE(revoked);
+    // Bytes that are no KRL.
+    CHECK_FALSE(ssh::krl_revokes("SSHKRL\n\0garbage", k.blob, nullptr, revoked, err));
     EVP_PKEY_free(other);
     EVP_PKEY_free(ca);
 }

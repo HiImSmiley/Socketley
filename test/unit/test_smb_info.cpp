@@ -106,3 +106,85 @@ TEST_CASE("a file's QUERY_INFO classes and a file system's, each at its size, an
     CHECK(fs_info(fs_sector_size, v).size() == 28);
     CHECK(fs_info(0x55, v).empty());
 }
+
+TEST_CASE("a Security Descriptor built is read back the same, and one with any offset or size wrong is refused")
+{
+    security_desc d;
+    d.control = se_dacl_present | se_self_relative;
+    d.has_owner = d.has_group = d.has_dacl = true;
+    d.owner = {5, {21, 1, 2, 3, 1000}};
+    d.group = {5, {21, 1, 2, 3, 513}};
+    d.dacl = {{ace_allowed, ace_object_inherit | ace_container_inherit, mask_full, d.owner},
+              {ace_allowed, 0, mask_full, {5, {32, 544}}},
+              {ace_allowed, 0, mask_read, {5, {11}}},
+              {ace_denied, 0, 0x00010000, {1, {0}}}};
+    const uint32_t all = sec_owner | sec_group | sec_dacl;
+    const std::string b = build_security(d, all);
+    security_desc back;
+    REQUIRE(parse_security(b, back));
+    CHECK(same_security(d, back, all));
+    CHECK(build_security(back, all) == b);
+    CHECK(sid_text(back.owner) == "S-1-5-21-1-2-3-1000");
+    // In another order and with other inheritance flags it is the same; with a mask or a SID changed it is not.
+    security_desc moved = back;
+    std::swap(moved.dacl[0], moved.dacl[3]);
+    moved.dacl[1].flags = ace_container_inherit;
+    CHECK(same_security(d, moved, all));
+    security_desc changed = back;
+    changed.dacl[2].mask = mask_modify;
+    CHECK_FALSE(same_security(d, changed, all));
+    changed = back;
+    changed.dacl[1].who.subs.back() = 545;
+    CHECK_FALSE(same_security(d, changed, all));
+    changed = back;
+    changed.dacl.pop_back();
+    CHECK_FALSE(same_security(d, changed, all));
+    // Only the parts asked are compared.
+    changed = back;
+    changed.owner.subs.back() = 1001;
+    CHECK_FALSE(same_security(d, changed, all));
+    CHECK(same_security(d, changed, sec_dacl));
+
+    // Every 32-bit offset of the header and every size field past the end, or a byte short: refused, never read out of.
+    for (size_t at : {4u, 8u, 12u, 16u})
+    {
+        CAPTURE(at);
+        std::string bad = b;
+        const uint32_t past = static_cast<uint32_t>(b.size());
+        bad[at] = static_cast<char>(past & 0xff);
+        bad[at + 1] = static_cast<char>(past >> 8);
+        bad[at + 2] = bad[at + 3] = '\0';
+        security_desc x;
+        CHECK_FALSE(parse_security(bad, x));
+    }
+    for (size_t cut = 0; cut < b.size(); ++cut)
+    {
+        security_desc x;
+        CHECK_FALSE(parse_security(b.substr(0, cut), x));
+    }
+    // A SID of 16 sub-authorities, an ACL that says more ACEs or bytes than it holds.
+    {
+        const uint32_t dacl_off = static_cast<uint32_t>(static_cast<uint8_t>(b[16]) | static_cast<uint8_t>(b[17]) << 8);
+        std::string bad = b;
+        bad[dacl_off + 4] = 0x7f;   // AceCount
+        security_desc x;
+        CHECK_FALSE(parse_security(bad, x));
+        bad = b;
+        bad[dacl_off + 2] = static_cast<char>(0xff);   // AclSize
+        bad[dacl_off + 3] = static_cast<char>(0xff);
+        CHECK_FALSE(parse_security(bad, x));
+        const uint32_t owner_off = static_cast<uint32_t>(static_cast<uint8_t>(b[4]) | static_cast<uint8_t>(b[5]) << 8);
+        bad = b;
+        bad[owner_off + 1] = 16;   // SubAuthorityCount
+        CHECK_FALSE(parse_security(bad, x));
+    }
+    // A descriptor without a DACL (NULL DACL) reads as none, and builds without one.
+    security_desc null_dacl;
+    null_dacl.control = se_self_relative;
+    null_dacl.has_owner = true;
+    null_dacl.owner = d.owner;
+    security_desc nd;
+    REQUIRE(parse_security(build_security(null_dacl, sec_owner), nd));
+    CHECK(nd.has_owner);
+    CHECK_FALSE(nd.has_dacl);
+}

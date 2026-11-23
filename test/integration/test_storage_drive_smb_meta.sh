@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Integration test: what a file has beside its bytes, over SMB with smbclient, rpcclient, smbcacls and the kernel's
+# cifs client -- DOS attributes (setmode, allinfo) kept over a restart, extended attributes (setfattr on cifs) as the
+# object's x-amz-meta-*, named streams, symbolic links, the Security Descriptor computed from the rights and \lsarpc
+# naming its SIDs, holes punched (SET_ZERO_DATA) and their ranges, and a Time Machine share's size.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * setmode +h that allinfo does not show, or that a restart or a listing loses
+#   * an xattr set on cifs that getfattr does not read back, S3 does not see, or a rename loses
+#   * a stream written that allinfo does not list or that reads other bytes, or that S3 sees as a file
+#   * ln -s on cifs that readlink does not read back, or that the client cannot follow
+#   * a Security Descriptor without the owner and the users of the share file with their rights
+#   * lookupsids that does not name a SID the descriptor gave, or names one it does not know
+#   * fallocate -p that changes the size or leaves the bytes; a range query that says the hole is data
+#   * a time_machine share whose volume is the disk's size rather than its own
+# suite: isolated
+set -uo pipefail
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_drive.sh"
+exec 2>&1
+
+echo "=== Integration: storage SMB drive, what a file has beside its bytes ==="
+command -v smbclient >/dev/null 2>&1 || { echo "  SKIP: smbclient is not installed"; exit 0; }
+daemon_isolate smbmeta
+MNT=""
+cleanup() {
+    [ -n "$MNT" ] && { sudo -n umount -l "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null; }
+    daemon_stop
+}
+trap cleanup EXIT
+daemon_start "$BIN"
+cat > "$SOCKETLEY_TMPD/shares" <<SHARES
+[fotos]
+bucket = fotos
+read   = ben
+write  = cid
+
+[tm]
+bucket       = tmbucket
+time_machine = 2G
+SHARES
+drive_start smbmeta --shares "$SOCKETLEY_TMPD/shares"
+s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
+s3 "$ANN" -o /dev/null -X PUT "$U/tmbucket"
+s3 "$ANN" -o /dev/null -X PUT --data-binary 'hello' "$U/fotos/a.txt"
+
+# ── DOS attributes ──
+smb "$ANN" fotos SMB3 'setmode a.txt +h' >/dev/null
+check "setmode +h: allinfo shows HIDDEN" "$(smb "$ANN" fotos SMB3 'allinfo a.txt' | grep -i '^attributes' | grep -c 'H')" 1
+check "a listing shows it hidden" "$(smb "$ANN" fotos SMB3 'ls a.txt' | grep -E ' a.txt +[A-Z]*H' | wc -l)" 1
+"$BIN" stop smbmeta >/dev/null; "$BIN" start smbmeta >/dev/null
+for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PS") 2>/dev/null && break; sleep 0.1; done
+check "and after a restart" "$(smb "$ANN" fotos SMB3 'allinfo a.txt' | grep -i '^attributes' | grep -c 'H')" 1
+smb "$ANN" fotos SMB3 'setmode a.txt -h' >/dev/null
+check "setmode -h takes it away" "$(smb "$ANN" fotos SMB3 'allinfo a.txt' | grep -i '^attributes' | grep -c 'H')" 0
+
+# ── named streams ──
+echo secret > "$T/st"
+smb "$ANN" fotos SMB3 "put $T/st a.txt:geheim" >/dev/null
+check "a stream written reads back" "$(smb "$ANN" fotos SMB3 "get a.txt:geheim $T/sg" >/dev/null; cat "$T/sg")" secret
+check "allinfo lists it with its size" "$(smb "$ANN" fotos SMB3 'allinfo a.txt' | grep -c ':geheim:\$DATA')" 1
+check "the file is unchanged" "$(s3 "$ANN" "$U/fotos/a.txt")" hello
+check "and S3 sees no file of the stream" "$(s3 "$ANN" "$U/fotos?list-type=2" | grep -c geheim)" 0
+smb "$ANN" fotos SMB3 'rename a.txt b.txt' >/dev/null
+check "a renamed file keeps its stream" "$(smb "$ANN" fotos SMB3 "get b.txt:geheim $T/sg2" >/dev/null; cat "$T/sg2")" secret
+smb "$ANN" fotos SMB3 'rename b.txt a.txt' >/dev/null
+
+# ── the Security Descriptor and \lsarpc ──
+if command -v smbcacls >/dev/null 2>&1; then
+    acl=$(smbcacls "//127.0.0.1/fotos" a.txt -p "$PS" -U "$KA%$SA" 2>&1)
+    check "the descriptor names an owner" "$(grep -c '^OWNER:' <<<"$acl")" 1
+    check "and Administrators with full control" "$(grep -cE 'ACL:(BUILTIN\\Administrators|S-1-5-32-544):ALLOWED/(0x0|OI\|CI)?/FULL' <<<"$acl")" 1
+    check "the share file's reader may read" "$(grep -E "ben" <<<"$acl" | grep -cE '/(READ|R)$|0x001200a9')" 1
+    check "and its writer may change" "$(grep -E "cid" <<<"$acl" | grep -cE '/(CHANGE|C)$|0x001301bf')" 1
+    owner=$(smbcacls "//127.0.0.1/fotos" a.txt -p "$PS" -U "$KA%$SA" --numeric 2>&1 | awk -F: '/^OWNER:/ {print $2}')
+    if command -v rpcclient >/dev/null 2>&1; then
+        ls=$(rpcclient "127.0.0.1" -p "$PS" -U "$KA%$SA" -c "lookupsids $owner S-1-5-32-544 S-1-5-21-1-2-3-4242" 2>&1)
+        check "lookupsids names the owner the descriptor gave" "$(grep "^$owner " <<<"$ls" | grep -vc unknown)" 1
+        check "and Administrators" "$(grep -c 'S-1-5-32-544 BUILTIN\\Administrators' <<<"$ls")" 1
+        check "and not a SID it never gave" "$(grep 'S-1-5-21-1-2-3-4242' <<<"$ls" | grep -ciE 'unknown|\*unknown\*')" 1
+        check "wkssvc answers NetWkstaGetInfo" "$(rpcclient 127.0.0.1 -p "$PS" -U "$KA%$SA" -c 'wkssvc_wkstagetinfo' 2>&1 | grep -ciE 'platform|server name|domain')" 1
+    fi
+fi
+
+# ── a Time Machine share's size ──
+du=$(smb "$ANN" tm SMB3 'du' | grep -i 'blocks of size')
+blocks=$(awk '{print $1}' <<<"$du"); bsize=$(awk '{for (i = 1; i <= NF; i++) if ($i == "size") print $(i + 1)}' <<<"$du" | tr -d '.')
+check "a time_machine = 2G share is a volume of 2 GiB" "$((blocks * bsize))" $((2 << 30))
+
+# ── cifs: xattrs, symbolic links, holes ──
+if command -v mount.cifs >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    MNT=$(mktemp -d /tmp/socketley-cifs-XXXXXX)
+    sudo -n mount -t cifs "//127.0.0.1/fotos" "$MNT" \
+        -o "port=$PS,username=$KA,password=$SA,vers=3.1.1,uid=$(id -u),gid=$(id -g),cache=none,actimeo=0,user_xattr" \
+        >"$T/mount.out" 2>&1 || { echo "  FAIL [mount]: $(cat "$T/mount.out")"; exit 1; }
+    if command -v setfattr >/dev/null 2>&1; then
+        setfattr -n user.colour -v blue "$MNT/a.txt"
+        check "an xattr set on cifs reads back" "$(getfattr --only-values -n user.colour "$MNT/a.txt" 2>/dev/null)" blue
+        check "and is the object's x-amz-meta-colour" "$(s3 "$ANN" -I "$U/fotos/a.txt" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-amz-meta-colour" {print $2}')" blue
+        mv "$MNT/a.txt" "$MNT/c.txt"
+        check "a rename keeps it" "$(getfattr --only-values -n user.colour "$MNT/c.txt" 2>/dev/null)" blue
+        setfattr -x user.colour "$MNT/c.txt"
+        check "and it is removed" "$(s3 "$ANN" -I "$U/fotos/c.txt" | grep -ci 'x-amz-meta-colour')" 0
+        check "an xattr over 8 KiB is refused" "$(setfattr -n user.big -v "$(head -c 9000 /dev/zero | tr '\0' x)" "$MNT/c.txt" 2>&1 | grep -c .)" 1
+        mv "$MNT/c.txt" "$MNT/a.txt"
+    fi
+    ln -s a.txt "$MNT/link.txt"
+    check "ln -s on cifs reads back" "$(readlink "$MNT/link.txt")" a.txt
+    check "and is followed" "$(cat "$MNT/link.txt")" hello
+    check "smbclient sees the link's reparse point" "$(smb "$ANN" fotos SMB3 'allinfo link.txt' | grep -ciE 'reparse|attributes: .*\(4[0-9a-f][0-9a-f]\)|symlink')" 1
+    rm "$MNT/link.txt"
+    check "and rm takes it away" "$(s3 "$ANN" -o /dev/null -w '%{http_code}' "$U/fotos/link.txt")" 404
+    head -c $((4 << 20)) /dev/urandom > "$T/h"
+    cp "$T/h" "$MNT/h.bin"
+    fallocate -p -o $((1 << 20)) -l $((1 << 20)) "$MNT/h.bin"
+    python3 - "$T/h" > "$T/h.want" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+b[1 << 20:2 << 20] = bytes(1 << 20)
+sys.stdout.buffer.write(b)
+PY
+    check "a punched hole reads as zeros, the size kept" "$(sha "$MNT/h.bin") $(stat -c %s "$MNT/h.bin")" "$(sha "$T/h.want") $((4 << 20))"
+    check "SEEK_HOLE on the mount finds the hole (QUERY_ALLOCATED_RANGES)" "$(python3 -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+print(os.lseek(fd, 0, os.SEEK_HOLE))' "$MNT/h.bin")" $((1 << 20))
+    for _ in $(seq 1 30); do [ "$(s3 "$ANN" "$U/fotos/h.bin" | sha256sum | cut -d' ' -f1)" = "$(sha "$T/h.want")" ] && break; sleep 0.2; done
+    check "and S3 reads the zeros" "$(s3 "$ANN" "$U/fotos/h.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/h.want")"
+fi
+drive_done

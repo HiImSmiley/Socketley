@@ -6,6 +6,7 @@
 #include <string>
 
 #include "../../socketley/shared/http/conn_server.h"
+#include "../../socketley/shared/util/spare_buffers.h"
 
 using socketley::http::server_conn;
 
@@ -69,4 +70,62 @@ TEST_CASE("what is queued counts as owed, so reading stops behind it as behind o
     c.out.clear();
     c.take_queued();
     CHECK(c.unsent() == server_conn::queue_whole_from + 10);
+}
+
+TEST_CASE("an answer's buffer, once sent and replaced by the next one, is kept for the next answer of its size")
+{
+    namespace spare = socketley::spare;
+    server_conn c;
+    std::string first(1u << 20, 'x');
+    std::string second(1u << 20, 'y');
+    c.queue_out(std::move(first));
+    c.queue_out(std::move(second));
+    // `out` holds the first; once it is sent, the second replaces it and the first's storage is kept.
+    const char* sent = c.out.data();
+    c.take_queued();
+    REQUIRE(c.out.size() == (1u << 20));
+    std::string next;
+    spare::take(next, 1u << 20);
+    CHECK(next.capacity() >= (1u << 20));
+    CHECK(next.data() == sent);
+    CHECK(next.empty());
+}
+
+TEST_CASE("spare buffers keep 64 KiB to 8 MiB + 64 KiB, at most 32 of them and 32 MiB")
+{
+    namespace spare = socketley::spare;
+    const auto kept = [](size_t n)
+    {
+        std::string s;
+        s.reserve(n);
+        spare::give_back(std::move(s));
+        std::string t;
+        spare::take(t, n);
+        return t.capacity() >= n;
+    };
+    CHECK_FALSE(kept(32u << 10));
+    CHECK(kept(64u << 10));
+    CHECK(kept(8u << 20));
+    CHECK_FALSE(kept(9u << 20));
+    // 33 buffers of 1 MiB given back: 32 are kept.
+    for (int i = 0; i < 33; ++i)
+    {
+        std::string s;
+        s.reserve(1u << 20);
+        spare::give_back(std::move(s));
+    }
+    int got = 0;
+    for (int i = 0; i < 40; ++i)
+    {
+        std::string t;
+        spare::take(t, 1u << 20);
+        got += t.capacity() >= (1u << 20);
+    }
+    CHECK(got == 32);
+    // A buffer asked of a string that has room already is not swapped.
+    std::string full;
+    full.reserve(2u << 20);
+    const char* own = full.data();
+    spare::take(full, 1u << 20);
+    CHECK(full.data() == own);
 }

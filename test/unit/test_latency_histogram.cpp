@@ -198,3 +198,29 @@ TEST_CASE("a family whose series come in two runs, as one two runtime types shar
     CHECK(out.find("# HELP socketley_quic_test_total") < out.find("# HELP socketley_other_total"));
     CHECK(count("# HELP socketley_other_total ") == 1);
 }
+
+TEST_CASE("a network drive's figures: the fixed labels before the field's own, every shard's summed")
+{
+    const std::string text = "[shard 0]\nshare_smb_login_ok_ntlm:2\nshare_smb_op_read:5\nshare_smb_err_c000006d:1\n"
+                             "share_smb_bytes_read:100\n[shard 1]\nshare_smb_login_ok_ntlm:1\nshare_smb_login_fail_ntlm:4\n"
+                             "share_smb_op_read:2\nshare_smb_bytes_read:20\n";
+    mc::figures f;
+    f.parse(runtime_storage, text);
+    std::string out;
+    {
+        socketley::metric_text::writer w(out);
+        const mc::source src{"st", &f};
+        mc::emit(*mc::entry_for(runtime_storage), std::span<const mc::source>(&src, 1), w);
+    }
+    CAPTURE(out);
+    CHECK(out.find("socketley_storage_share_logins_total{name=\"st\",protocol=\"smb\",result=\"ok\",method=\"ntlm\"} 3\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_share_logins_total{name=\"st\",protocol=\"smb\",result=\"fail\",method=\"ntlm\"} 4\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_share_requests_total{name=\"st\",protocol=\"smb\",op=\"read\"} 7\n") != std::string::npos);
+    CHECK(out.find("socketley_storage_share_errors_total{name=\"st\",protocol=\"smb\",code=\"c000006d\"} 1\n") !=
+          std::string::npos);
+    CHECK(out.find("socketley_storage_share_bytes_read_total{name=\"st\",protocol=\"smb\"} 120\n") != std::string::npos);
+    // None of them is left to the catch-all.
+    CHECK(out.find("stat=\"share_smb_") == std::string::npos);
+}

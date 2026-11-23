@@ -1,6 +1,7 @@
 # What the network drive tests share -- only ever sourced, since run_all.sh globs test_*.sh.
 #
-# drive_start NAME [create flags...]: a storage runtime NAME with ann, ben and cid in its credentials, S3 on $P1 and
+# drive_start NAME [create flags...]: a storage runtime NAME with ann, ben and cid in its credentials (ann an admin with
+# DRIVE_ANN_ADMIN=1), S3 on $P1 and
 # SMB on $PS (and WebDAV at $U/~dav/); the bucket "fotos" is ann's. Then s3 WHO ..., smb WHO SHARE PROTO CMDS,
 # dav WHO ... and check NAME GOT WANT, and drive_python, which names a Python that has smbprotocol or is empty.
 # The caller has sourced lib_daemon.sh and lib_ports.sh and said daemon_isolate and daemon_start.
@@ -23,6 +24,7 @@ drive_start() {
     cat > "$T/creds" <<CREDS
 [ann]
 $KA:$SA
+${DRIVE_ANN_ADMIN:+admin = true}
 [ben]
 $KB:$SB
 [cid]

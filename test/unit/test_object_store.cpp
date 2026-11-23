@@ -1,12 +1,15 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <algorithm>
+
 #include "runtime/storage/body_reader.h"
 #include "runtime/storage/object_format.h"
 #include "runtime/storage/object_store.h"
 #include "runtime/storage/s3_names.h"
 #include "runtime/storage/s3_xml.h"
 #include "runtime/storage/sse.h"
+#include "shared/storage/fs_names.h"
 #include "shared/loop/event_loop.h"
 #include "shared/loop/file_io.h"
 #include "shared/loop/hash_pool.h"
@@ -678,6 +681,94 @@ TEST_CASE("a rename slot gives the header its new key, and every later slot keep
     CHECK(encode_rename_slot(decode_object_header(encode_object_header("key", fat)), "other", "key", at).empty());
 }
 
+TEST_CASE("the fs part of a slot: every field round trips, a torn sector keeps the other, a rename keeps it")
+{
+    object_meta m;
+    m.size     = 5;
+    m.mtime_ms = 1700000000000;
+    m.md5      = md5_of("hello");
+    std::string h = encode_object_header("dir/f.txt", m);
+    decoded_header d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    decoded_header::fs_fields fs;
+    fs.file_id = 0x1122334455667788ull;
+    fs.has_attrs = true;
+    fs.attrs = 0x22;
+    fs.created_ns = 1600000000123456789;
+    fs.accessed_ns = 1600000001000000000;
+    fs.changed_ns = 1600000002000000000;
+    fs.has_posix = true;
+    fs.mode = 0100640;
+    fs.uid = 1000;
+    fs.gid = 100;
+    fs.link = "rel:../other.txt";
+    fs.streams = {{"Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"}, {"AFP_AfpInfo", std::string(60, '\x01')}};
+
+    // The part alone, as a header change carries it, and back.
+    decoded_header::fs_fields back;
+    REQUIRE(decode_fs_part(encode_fs_part(fs), back));
+    CHECK(back.file_id == fs.file_id);
+    CHECK(back.attrs == fs.attrs);
+    CHECK(back.created_ns == fs.created_ns);
+    CHECK(back.accessed_ns == fs.accessed_ns);
+    CHECK(back.changed_ns == fs.changed_ns);
+    CHECK((back.has_posix && back.mode == fs.mode && back.uid == fs.uid && back.gid == fs.gid));
+    CHECK(back.link == fs.link);
+    CHECK(back.streams == fs.streams);
+    CHECK_FALSE(decode_fs_part(std::string("\x03\x07\0\0\0abc", 8), back));
+
+    // In the slot: the key and the tags kept beside it.
+    uint64_t at = 0;
+    std::string slot = encode_fs_slot(d, fs, at);
+    REQUIRE_FALSE(slot.empty());
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    REQUIRE(d.status == header_status::ok);
+    CHECK(d.key == "dir/f.txt");
+    CHECK(d.fs.file_id == fs.file_id);
+    CHECK(d.fs.attrs == fs.attrs);
+    CHECK(d.fs.link == fs.link);
+    CHECK(d.fs.streams == fs.streams);
+    CHECK(d.meta == m);
+
+    // A second write of the slot goes to the other sector; tearing it leaves the first.
+    decoded_header::fs_fields fs2 = fs;
+    fs2.attrs = 0x01;
+    slot = encode_fs_slot(d, fs2, at);
+    REQUIRE_FALSE(slot.empty());
+    const uint64_t second = at;
+    h.replace(at, slot.size(), slot);
+    CHECK(decode_object_header(h).fs.attrs == 0x01);
+    h[second + 40] ^= 0x10;
+    CHECK(decode_object_header(h).fs.attrs == 0x22);
+
+    // A rename carries it.
+    d = decode_object_header(h);
+    slot = encode_rename_slot(d, "dir/g.txt", "dir/f.txt", at);
+    REQUIRE_FALSE(slot.empty());
+    h.replace(at, slot.size(), slot);
+    d = decode_object_header(h);
+    CHECK(d.key == "dir/g.txt");
+    CHECK(d.fs.file_id == fs.file_id);
+    CHECK(d.fs.streams == fs.streams);
+
+    // Too large for the slot: no slot, not a cut one.
+    decoded_header::fs_fields fat = fs;
+    fat.streams.push_back({"big", std::string(4000, 'b')});
+    CHECK(encode_fs_slot(d, fat, at).empty());
+}
+
+TEST_CASE("a file's default id is the first 64 bits of SHA-256(bucket, 0, key), never 0")
+{
+    // printf 'b\0k' | sha256sum begins 265def662ae38081.
+    CHECK(socketley::fs::default_file_id("b", "k") == socketley::fs::default_file_id("b", "k"));
+    CHECK(socketley::fs::default_file_id("b", "k") != socketley::fs::default_file_id("b", "k2"));
+    CHECK(socketley::fs::default_file_id("b", "k") != socketley::fs::default_file_id("b2", "k"));
+    // The 0 between them: ("ab", "c") is not ("a", "bc").
+    CHECK(socketley::fs::default_file_id("ab", "c") != socketley::fs::default_file_id("a", "bc"));
+    CHECK(socketley::fs::default_file_id("b", "k") == 0x265def662ae38081ull);
+}
+
 TEST_CASE("a tag change keeps the object's bytes, ETag and time, and its file alone brings it back after a crash")
 {
     tmpdir d;
@@ -1191,6 +1282,135 @@ TEST_CASE("a rename gives an object its new key with its bytes, ETag and time, a
     rig third(d.path);
     REQUIRE(third.store->find("bkt", "other") != nullptr);
     CHECK(tags_of(*third.store->find("bkt", "other")) == std::string("t\0" "2\0", 4));
+}
+
+TEST_CASE("a file's named streams: written and read whole, listed, removed, kept through a rename, gone with the file")
+{
+    tmpdir d;
+    rig r(d.path, 4096, 0, 1);
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    REQUIRE(r.put("bkt", "doc.txt", "the file").status == st::ok);
+    const uint64_t fid = file_id_of(*r.store->find("bkt", "doc.txt"), "bkt", "doc.txt");
+    const auto write = [&](const std::string& name, const std::string& data)
+    {
+        st got = st::io_error;
+        bool fired = false;
+        r.store->stream_write("bkt", fid, name, data, [&](st s) { got = s; fired = true; });
+        REQUIRE(r.until([&] { return fired; }));
+        return got;
+    };
+    const auto read = [&](const std::string& name, std::string& out)
+    {
+        st got = st::io_error;
+        bool fired = false;
+        r.store->stream_read("bkt", fid, name, [&](st s, std::string data) { got = s; out = std::move(data); fired = true; });
+        REQUIRE(r.until([&] { return fired; }));
+        return got;
+    };
+    const auto names = [&]()
+    {
+        std::vector<std::string> out;
+        bool fired = false;
+        r.store->stream_names("bkt", fid, [&](st, std::vector<std::string> n) { out = std::move(n); fired = true; });
+        REQUIRE(r.until([&] { return fired; }));
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    const std::string zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    std::string big(1u << 20, '\0');
+    for (size_t i = 0; i < big.size(); ++i)
+        big[i] = static_cast<char>(i * 7);
+    CHECK(write("Zone.Identifier", zone) == st::ok);
+    CHECK(write("dav:props", big) == st::ok);
+    std::string got;
+    CHECK(read("Zone.Identifier", got) == st::ok);
+    CHECK(got == zone);
+    CHECK(read("dav:props", got) == st::ok);
+    CHECK(got == big);
+    CHECK(read("none", got) == st::no_such_key);
+    CHECK(names() == std::vector<std::string>{"Zone.Identifier", "dav:props"});
+    // Written again: the new bytes whole.
+    CHECK(write("Zone.Identifier", "short") == st::ok);
+    CHECK(read("Zone.Identifier", got) == st::ok);
+    CHECK(got == "short");
+    // Past 64 MiB: refused, the stream before it kept.
+    CHECK(write("dav:props", std::string(object_store::stream_max_bytes + 1, 'x')) == st::too_large);
+    CHECK(read("dav:props", got) == st::ok);
+    CHECK(got == big);
+    // Removed: gone from the list.
+    bool fired = false;
+    st rs = st::io_error;
+    r.store->stream_remove("bkt", fid, "dav:props", [&](st s) { rs = s; fired = true; });
+    REQUIRE(r.until([&] { return fired; }));
+    CHECK(rs == st::ok);
+    CHECK(names() == std::vector<std::string>{"Zone.Identifier"});
+    // The file renamed keeps its id, so its streams.
+    CHECK(r.move("bkt", "doc.txt", "moved.txt") == st::ok);
+    CHECK(file_id_of(*r.store->find("bkt", "moved.txt"), "bkt", "moved.txt") == fid);
+    CHECK(read("Zone.Identifier", got) == st::ok);
+    // The sweep sees this file's id among those with streams older than a time to come.
+    std::vector<uint64_t> fids;
+    fired = false;
+    r.store->stream_fids("bkt", static_cast<int64_t>(r.store->now_ms()) + 60000, [&](st, std::vector<uint64_t> f) {
+        fids = std::move(f);
+        fired = true;
+    });
+    REQUIRE(r.until([&] { return fired; }));
+    CHECK(std::find(fids.begin(), fids.end(), fid) != fids.end());
+    fired = false;
+    r.store->stream_fids("bkt", 1, [&](st, std::vector<uint64_t> f) { fids = std::move(f); fired = true; });
+    REQUIRE(r.until([&] { return fired; }));
+    CHECK(fids.empty());
+    // The file deleted (no versions kept): its streams go with it.
+    CHECK(r.del("bkt", "moved.txt") == st::ok);
+    REQUIRE(r.until([&] { std::string x; return read("Zone.Identifier", x) == st::no_such_key; }, 3000));
+    CHECK(names().empty());
+}
+
+TEST_CASE("a folder's change count grows with every change beneath it, deep or not, and with nothing beside it")
+{
+    tmpdir d;
+    rig r(d.path);
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    const auto count = [&](const char* folder) { return r.store->folder_change_count("bkt", folder); };
+    const uint64_t root0 = count(""), a0 = count("a/"), b0 = count("b/");
+    REQUIRE(r.put("bkt", "a/x.txt", "x").status == st::ok);
+    CHECK(count("a/") > a0);
+    CHECK(count("") > root0);
+    CHECK(count("b/") == b0);
+    const uint64_t a1 = count("a/"), deep0 = count("a/deep/");
+    REQUIRE(r.put("bkt", "a/deep/er/y.txt", "y").status == st::ok);
+    CHECK(count("a/") > a1);
+    CHECK(count("a/deep/") > deep0);
+    CHECK(count("a/deep/er/") > 0);
+    const uint64_t a2 = count("a/");
+    CHECK(r.del("bkt", "a/x.txt") == st::ok);
+    CHECK(count("a/") > a2);
+    CHECK(count("b/") == b0);
+    // A folder whose name only begins like another's is another folder.
+    const uint64_t ab0 = count("ab/");
+    REQUIRE(r.put("bkt", "a/z.txt", "z").status == st::ok);
+    CHECK(count("ab/") == ab0);
+}
+
+TEST_CASE("a file id finds its key, under the new name after a rename, and nothing once it is deleted")
+{
+    tmpdir d;
+    rig r(d.path);
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    REQUIRE(r.put("bkt", "one.txt", "1").status == st::ok);
+    REQUIRE(r.put("bkt", "two.txt", "2").status == st::ok);
+    const uint64_t one = file_id_of(*r.store->find("bkt", "one.txt"), "bkt", "one.txt");
+    const uint64_t two = file_id_of(*r.store->find("bkt", "two.txt"), "bkt", "two.txt");
+    CHECK(one != two);
+    CHECK(r.store->key_of_id("bkt", one) == "one.txt");
+    CHECK(r.store->key_of_id("bkt", two) == "two.txt");
+    CHECK(r.move("bkt", "one.txt", "dir/renamed.txt") == st::ok);
+    CHECK(r.store->key_of_id("bkt", one) == "dir/renamed.txt");
+    CHECK(r.del("bkt", "two.txt") == st::ok);
+    CHECK(r.store->key_of_id("bkt", two).empty());
+    CHECK(r.store->key_of_id("bkt", 12345).empty());
+    CHECK(r.store->key_of_id("nobucket", one).empty());
 }
 
 TEST_CASE("a rename in a versioned bucket is left to a copy")
