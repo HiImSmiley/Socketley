@@ -7,6 +7,7 @@
 #
 #   * a request answered unlike OpenSSH's (mkdir, put, rename, ls, get, rm, rmdir, df, an error's text): a line apart
 #   * a write not committed at CLOSE: S3 not reading what sftp put
+#   * an overwrite kept beside the file as a conflict copy: a second name beside kept.bin, a line apart at ls -1 d
 #   * a key the credentials do not name taken: the stranger's batch running
 # suite: isolated
 set -uo pipefail
@@ -44,12 +45,14 @@ ours() { sftp -q -P "$PF" -i "$1" "${SSHO[@]}" -b "$2" ann@127.0.0.1 2>&1; }
 for _ in $(seq 1 30); do printf 'ls /\n' > "$T/probe"; ours "$T/key" "$T/probe" | grep -q fotos && break; sleep 0.3; done
 
 printf 'eins\n' > "$T/a.txt"
+printf 'zwei, laenger\n' > "$T/a2.txt"
 head -c 300000 /dev/urandom > "$T/big.bin"
 mkdir -p "$T/ref"
 # What each side is told, after its own cd into the folder it starts in: errors included (each - goes on past one).
 cat > "$T/batch" <<EOF
 mkdir d
 put $T/a.txt d/a.txt
+put $T/a2.txt d/a.txt
 put $T/big.bin d/big.bin
 rename d/a.txt d/b.txt
 ls -1 d
@@ -73,9 +76,11 @@ fi
 check "a file got back is the file put" "$(sha "$T/back.bin")" "$(sha "$T/big.bin")"
 
 # What only the share can say: the bytes are the bucket's object, and a key it does not know is refused.
-printf 'cd /fotos\nput %s kept.bin\n' "$T/big.bin" > "$T/batch2"
+printf 'cd /fotos\nput %s kept.bin\nput %s kept.bin\n' "$T/a.txt" "$T/big.bin" > "$T/batch2"
 ours "$T/key" "$T/batch2" >/dev/null
 check "a file put over SFTP is the bucket's object" "$(s3 "$ANN" "$U/fotos/kept.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/big.bin")"
+check "a second put over the name replaced it, no conflict copy beside it" \
+    "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=kept" | grep -o '<Key>[^<]*</Key>' | tr '\n' ' ')" "<Key>kept.bin</Key> "
 # (sftp -q quiets ssh's own refusal, so ssh is asked.)
 stranger=$(ssh -T -p "$PF" -i "$T/stranger" "${SSHO[@]}" ann@127.0.0.1 < /dev/null 2>&1)
 check "a key the credentials do not name is refused" \

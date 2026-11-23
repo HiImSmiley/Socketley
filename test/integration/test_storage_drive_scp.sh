@@ -9,6 +9,7 @@
 #   * scp -f not sending a tree, or its window not kept: a download cut short
 #   * -p's T line (or SETSTAT's times) refused: the tree not carried with -p
 #   * a download past the share: a path above / answered
+#   * an overwrite kept beside the file as a conflict copy (seen with every put over a name, H4-6)
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -39,6 +40,7 @@ up() { scp -q -P "$PF" -i "$T/key" "${SSHO[@]}" "$@" 2>&1; }
 for _ in $(seq 1 30); do up /dev/null ann@127.0.0.1:/fotos/.probe >/dev/null && break; sleep 0.3; done
 
 head -c $((3 << 20)) /dev/urandom > "$T/one.bin"
+echo "a smaller file first" > "$T/two.bin"
 mkdir -p "$T/tree/sub"
 echo a > "$T/tree/a.txt"; echo b > "$T/tree/sub/b.txt"
 touch -d '2020-01-02 03:04:05' "$T/tree/a.txt"
@@ -46,6 +48,11 @@ for mode in sftp old; do
     flag=(); [ "$mode" = old ] && flag=(-O)
     up "${flag[@]}" "$T/one.bin" "ann@127.0.0.1:/fotos/$mode-one.bin" >/dev/null
     check "$mode: a file up is the bucket's object" "$(s3 "$ANN" "$U/fotos/$mode-one.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/one.bin")"
+    up "${flag[@]}" "$T/two.bin" "ann@127.0.0.1:/fotos/$mode-two.bin" >/dev/null
+    up "${flag[@]}" "$T/one.bin" "ann@127.0.0.1:/fotos/$mode-two.bin" >/dev/null
+    check "$mode: a second copy over a name replaces it, no conflict copy beside it" \
+        "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=$mode-two" | grep -o '<Key>[^<]*</Key>' | tr '\n' ' ')$(s3 "$ANN" "$U/fotos/$mode-two.bin" | sha256sum | cut -d' ' -f1)" \
+        "<Key>$mode-two.bin</Key> $(sha "$T/one.bin")"
     up "${flag[@]}" -r -p "$T/tree" "ann@127.0.0.1:/fotos/$mode-tree" >/dev/null
     check "$mode: a tree up with -r" "$(s3 "$ANN" "$U/fotos/$mode-tree/sub/b.txt")" "b"
     rm -rf "$T/down-$mode"; mkdir -p "$T/down-$mode"
