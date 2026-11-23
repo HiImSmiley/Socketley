@@ -232,6 +232,11 @@ std::vector<std::string> search_run::acl_tokens_of(const who& w)
     return tokens;
 }
 
+bool search_run::sees(const who& w, const view& v, ordinal o)
+{
+    return w.master || acl_visible(v, acl_tokens_of(w)).contains(o);
+}
+
 std::string search_run::index_json(const api_index& ix) const
 {
     const auto v = ix.current();
@@ -1616,7 +1621,7 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
             const auto v = ix->view_of_key(p[3]);
             const auto o = v->find_key(p[3]);
             // A document whose `_acl` the asker holds no token of is not there for it, as a search does not find it.
-            if (!o || (!w.master && !acl_visible(*v, acl_tokens_of(w)).contains(*o)))
+            if (!o || !sees(w, *v, *o))
                 return fail(api_fail("document_not_found", "Document `" + p[3] + "` not found."));
             std::vector<std::string> fields{"*"};
             if (const jvalue* f = value_at(q, "fields"))
@@ -2888,7 +2893,8 @@ search_run::response search_run::r_similar(request& r, who& w, const std::string
     }
     const auto v = ix->view_of_key(id->s);
     const auto o = v->find_key(id->s);
-    if (!o)
+    // A document the asker's `_acl` tokens do not open is not there to be like, as a read does not find it.
+    if (!o || !sees(w, *v, *o))
         return fail(api_fail("not_found_similar_id", "Document `" + id->s + "` not found."));
     const std::vector<float> vec = v->vector_of(*o, emb->s);
     if (vec.empty())

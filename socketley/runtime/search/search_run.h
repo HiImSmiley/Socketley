@@ -199,6 +199,8 @@ private:
     std::optional<api_error> may_index(const who& w, const std::string& uid, bool search);
     // The `_acl` tokens an asker that is not the master key holds.
     static std::vector<std::string> acl_tokens_of(const who& w);
+    // Whether an asker may see document `o` of `v`: the master key every one, any other one whose `_acl` it holds.
+    static bool sees(const who& w, const view& v, ordinal o);
     bool reload_keys(std::string& why);
     std::string master_key() const;
     std::string key_of(const api_key& k) const;
@@ -369,10 +371,13 @@ private:
         std::vector<std::shared_ptr<const view>> views;
         std::map<std::string, std::string> types;
         bool on_disk{false};   // a segment of it is read from its file
+        // The `_acl` tokens of an asker that is not the master key, which a search of it is held to; none for the master.
+        std::optional<std::vector<std::string>> tokens;
     };
     // `targets` as searched now, or by a point in time's views where `pit` holds them.
     std::vector<es_target> es_snapshot(const std::vector<api_index*>& targets,
-                                       const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit = nullptr) const;
+                                       const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit = nullptr,
+                                       const who* asker = nullptr) const;
     // The documents of a result's page read once, off the loop, so making the answer finds them in the cache.
     void es_warm(const es_result& res) const;
     // Reads nothing of the runtime's own but `targets`: it may run off the loop.

@@ -1006,8 +1006,8 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
             return *e;
         std::string all;
         for (const auto& v : ix->views())
-            v->live.each([&](uint32_t o) {
-                all += (all.empty() ? "" : "\n") + shown(v->doc(o).text);
+            (w.master ? v->live : acl_visible(*v, acl_tokens_of(w))).each([&](uint32_t o) {
+                all += (all.empty() ? "" : "\n") + shown_of(*v, v->doc(o).text);
                 return true;
             });
         response x;
@@ -1019,12 +1019,14 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
     const std::string id = p[3];
     const std::string dk = es_key(id);
     const auto v = ix->view_of_key(dk);
-    const auto o = v->find_key(dk);
+    auto o = v->find_key(dk);
     if (m == "GET")
     {
         if (auto e = auth("documents.get", uid))
             return *e;
-        return o ? out(200, shown(v->doc(*o).text)) : fail(404, "Could not find a document with id: " + id);
+        // A document the asker's `_acl` tokens do not open is not there for it.
+        return o && sees(w, *v, *o) ? out(200, shown_of(*v, v->doc(*o).text))
+                                    : fail(404, "Could not find a document with id: " + id);
     }
     if (!o)
         return fail(404, "Could not find a document with id: " + id);
@@ -1032,7 +1034,7 @@ search_run::response search_run::route_typesense(request& r, std::string_view he
     {
         if (auto e = auth("documents.delete", uid))
             return *e;
-        const std::string body = shown(v->doc(*o).text);
+        const std::string body = shown_of(*v, v->doc(*o).text);
         return es_wait(r, {es_delete(uid, {dk})}, [body] {
             response x;
             x.body = body;
@@ -1094,6 +1096,11 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     const int64_t t0 = now_ns();
     const jvalue meta = ts_meta(*ix);
     std::string text = sp.count("q") ? sp["q"] : std::string();
+    // A stored document as a reader gets it: its displayedAttributes only, as the Meilisearch API shows it.
+    const auto shown_of = [&](const view& v, std::string_view stored) {
+        const std::vector<std::string>& d = v.settings->displayed;
+        return shown(std::find(d.begin(), d.end(), "*") == d.end() ? retrieved(v, stored, {"*"}) : std::string(stored));
+    };
     if (text == "*")
         text.clear();
     // Curation: the overrides whose rule the query meets pin and hide documents, filter, or take the matched words out.
@@ -1248,6 +1255,7 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     api_error err;
     if (!one_search(mq, w, uid, false, body, res, err))
     {
+        // Only the documents the asker's `_acl` tokens open, as a search finds them.
         status = err.status;
         return q(err.message);
     }

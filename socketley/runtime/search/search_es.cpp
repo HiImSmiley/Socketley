@@ -203,11 +203,18 @@ void filter_object(jvalue& o, const std::string& at, const source_filter& f)
 }
 
 // A stored document as ES shows its source: `_id` taken out, filtered as asked.
-std::string source_of(std::string_view stored, const source_filter& f, std::string* id)
+// A stored document as an ES client gets it: its displayedAttributes only, as the Meilisearch API shows it, less the
+// runtime's own fields, then `_source` filtering; `id` is its `_id`, or its primary key where it was written without.
+std::string source_of(const view& v, std::string_view stored, const source_filter& f, std::string* id)
 {
     jvalue d;
-    if (!json::json_reader(stored, json::json_policy{128, true, false, false}).document(d))
+    const std::vector<std::string>& shown = v.settings->displayed;
+    const std::string cut = std::find(shown.begin(), shown.end(), "*") == shown.end() ? retrieved(v, stored, {"*"}) : std::string();
+    if (!json::json_reader(cut.empty() ? stored : std::string_view(cut), json::json_policy{128, true, false, false}).document(d))
         return std::string(stored);
+    if (id && v.primary_key)
+        if (const jvalue* k = value_at(d, *v.primary_key))
+            *id = es_id(text_of(*k));
     std::erase_if(d.members, [&](const auto& m) {
         if (m.first == "_es_v" || m.first == "_es_s")
             return true;
@@ -727,7 +734,7 @@ void search_run::es_auto_create(const std::string& uid, std::vector<uint64_t>& t
 
 std::vector<search_run::es_target> search_run::es_snapshot(
     const std::vector<api_index*>& targets,
-    const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit) const
+    const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit, const who* asker) const
 {
     std::vector<es_target> out;
     for (api_index* ix : targets)
@@ -740,6 +747,8 @@ std::vector<search_run::es_target> search_run::es_snapshot(
                 if (pix == ix)
                     t.views = pviews;
         t.types = es_types(*ix);
+        if (asker && !asker->master)
+            t.tokens = acl_tokens_of(*asker);
         for (const auto& v : t.views)
             for (const auto& sg : v->segs)
                 t.on_disk = t.on_disk || sg->file != nullptr;
@@ -981,12 +990,16 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
             const auto& v = views[vi];
             c.v = v.get();
             scored_docs hits = run_query(*v, per_view[vi], stats);
+            // An asker that is not the master key finds, counts and aggregates only what its `_acl` tokens open.
+            const bitmap seen = t.tokens ? acl_visible(*v, *t.tokens) : v->live;
+            if (t.tokens)
+                hits.docs &= seen;
             if (aggs)
             {
                 if (agg_reqs.empty() && !es_aggs(*aggs, c, agg_reqs, err))
                     return false;
                 agg_parts.push_back({v.get(), hits.docs});
-                agg_all.push_back({v.get(), v->live});
+                agg_all.push_back({v.get(), seen});
             }
             if (post)
             {
@@ -1203,6 +1216,8 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
             std::vector<piece> pieces;
             targets.front().views.front()->cutter->cut_into(text, pieces);
             std::string entries;
+            // What the asker's tokens open per view, made once for the words of the text.
+            std::map<const view*, bitmap> opened;
             for (const piece& pc : pieces)
             {
                 if (pc.kind != piece_kind::word)
@@ -1213,6 +1228,15 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
                     for (const es_target& t : targets)
                         for (const auto& v : t.views)
                         {
+                            // Only what the asker's tokens open is counted, so no word is offered from another's.
+                            const bitmap* seen = nullptr;
+                            if (t.tokens)
+                            {
+                                auto it = opened.find(v.get());
+                                if (it == opened.end())
+                                    it = opened.emplace(v.get(), acl_visible(*v, *t.tokens)).first;
+                                seen = &it->second;
+                            }
                             const int fid = field.empty() ? -1 : v->fields->find(field);
                             for (size_t si = 0; si < v->segs.size(); ++si)
                             {
@@ -1224,7 +1248,7 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
                                 for (size_t e = 0; e < pv.docs.size(); ++e)
                                 {
                                     const ordinal o = pv.docs[e];
-                                    if (!v->live.contains(o) || v->deleted[si]->contains(o))
+                                    if (!v->live.contains(o) || v->deleted[si]->contains(o) || (seen && !seen->contains(o)))
                                         continue;
                                     bool in_field = fid < 0;
                                     for (const uint32_t* p = pv.pos_begin(e); !in_field && p != pv.pos_end(e); ++p)
@@ -1277,7 +1301,7 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
             for (size_t i = r.top_from; i < all.size() && i < r.top_from + r.top_size; ++i)
             {
                 std::string id;
-                const std::string src = source_of(all[i].second.first->doc(all[i].second.second).text, {}, &id);
+                const std::string src = source_of(*all[i].second.first, all[i].second.first->doc(all[i].second.second).text, {}, &id);
                 const es_target* owner = nullptr;
                 for (const es_target& t : targets)
                     for (const auto& v : t.views)
@@ -1304,7 +1328,7 @@ std::string search_run::es_hit_json(const es_hit& h, const source_filter_spec& s
     f.excludes = sf.excludes;
     std::string id;
     const doc_text stored = h.v->doc(h.o);
-    const std::string src = source_of(stored.text, f, &id);
+    const std::string src = source_of(*h.v, stored.text, f, &id);
     std::string out = "{\"_index\":" + q(h.index) + ",\"_id\":" + q(id) + ",\"_score\":" +
                       (res.sorted_by_score ? java_double(h.score) : std::string("null"));
     if (!f.none)
@@ -1810,7 +1834,10 @@ search_run::response search_run::route_es(request& r)
             const api_index* ix = find_index(uid);
             const std::string key = es_key(id);
             const auto v = ix ? ix->view_of_key(key) : nullptr;
-            const auto o = v ? v->find_key(key) : std::nullopt;
+            auto o = v ? v->find_key(key) : std::nullopt;
+            // A document the asker's `_acl` tokens do not open is not found, as a search does not find it.
+            if (o && !sees(w, *v, *o))
+                o.reset();
             docs += (docs.empty() ? "" : ",");
             if (!ix)
                 docs += "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) +
@@ -1822,7 +1849,7 @@ search_run::response search_run::route_es(request& r)
                 docs += "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"_version\":" +
                         std::to_string(es_state(uid, key).version) + ",\"_seq_no\":" +
                         std::to_string(es_state(uid, key).seq) + ",\"_primary_term\":1,\"found\":true" +
-                        (f.none ? std::string() : ",\"_source\":" + source_of(v->doc(*o).text, f, nullptr)) + "}";
+                        (f.none ? std::string() : ",\"_source\":" + source_of(*v, v->doc(*o).text, f, nullptr)) + "}";
             return true;
         };
         if (const jvalue* list = es_at(body, "docs"); list && list->k == jvalue::kind::array)
@@ -1926,7 +1953,7 @@ search_run::response search_run::route_es(request& r)
             bool ok{false};
         };
         auto job = std::make_shared<es_job>();
-        job->targets = es_snapshot(targets, pit_views.empty() ? nullptr : &pit_views);
+        job->targets = es_snapshot(targets, pit_views.empty() ? nullptr : &pit_views, &w);
         job->res.keep_all = params.count("scroll") != 0;
         if (count)
         {
@@ -2040,7 +2067,7 @@ search_run::response search_run::route_es(request& r)
         only.k = jvalue::kind::object;
         if (const jvalue* qq = es_at(*src, "query"))
             only.members.emplace_back("query", *qq);
-        if (!es_search(es_snapshot(targets), only, params, res, err))
+        if (!es_search(es_snapshot(targets, nullptr, &w), only, params, res, err))
             return es_fail(r, err);
         std::vector<uint64_t> waits;
         es_auto_create(dest, waits);
@@ -2329,7 +2356,7 @@ search_run::response search_run::route_es(request& r)
         only.k = jvalue::kind::object;
         if (const jvalue* qq = es_at(body, "query"))
             only.members.emplace_back("query", *qq);
-        if (!es_search(es_snapshot(targets), only, params, res, err))
+        if (!es_search(es_snapshot(targets, nullptr, &w), only, params, res, err))
             return es_fail(r, err);
         std::vector<uint64_t> waits;
         std::map<std::string, std::vector<std::string>> keys;
@@ -2471,11 +2498,11 @@ search_run::response search_run::es_document(request& r, who& w, const request& 
         const std::string key = es_key(id);
         const auto v = ix->view_of_key(key);
         const auto o = v->find_key(key);
-        if (!o)
+        if (!o || !sees(w, *v, *o))
             return ok("{\"_index\":" + q(uid) + ",\"_id\":" + q(id) + ",\"found\":false}", 404);
         source_filter f;
         read_source_filter(nullptr, params, f);
-        const std::string src = source_of(v->doc(*o).text, f, nullptr);
+        const std::string src = source_of(*v, v->doc(*o).text, f, nullptr);
         if (action == "_source")
             return ok(src);
         const es_doc_state st = es_state(uid, key);
@@ -2903,7 +2930,7 @@ search_run::response search_run::es_msearch(request& r, who& w, const request& a
             item.answer = err.json();
         else
         {
-            item.targets = es_snapshot(targets);
+            item.targets = es_snapshot(targets, nullptr, &w);
             item.body = std::move(body);
             for (const es_target& t : item.targets)
                 job->disk = job->disk || t.on_disk;
