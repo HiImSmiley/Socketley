@@ -20,6 +20,5 @@ std::string refused_attachment(std::string_view msg, std::string_view list);
 
 // What clamd finds, asked as every runtime asks it (shared/net/clamd.h).
 using socketley::virus_verdict;
-using socketley::clamav_scan;
 
 }   // namespace socketley::mail

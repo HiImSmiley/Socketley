@@ -2391,10 +2391,15 @@ void mail_run::conn::data_end(std::function<void(rcpt_verdict)> done)
         // What inside it it is refused for: an attachment of a kind that runs, or what clamd found.
         auto refusal = std::make_shared<std::string>();
         auto unread = std::make_shared<bool>(false);
+        // A message clamd is to see, streamed to it on the ring once the lane's checks are done; its bytes kept where
+        // they were read back from the spool.
+        auto wants_scan = std::make_shared<bool>(false);
+        auto scan_bytes = std::make_shared<std::string>();
         const std::string path = r.m_spool.file_of(*e);
         const uint64_t off = e->body_off, len = e->body_len;
         r.m_checks.submit(r.m_checks.next_lane(),
-                          [e, result, spam, tokens, complainants, refusal, unread, ip, helo, path, off, len,
+                          [e, result, spam, tokens, complainants, refusal, unread, wants_scan, scan_bytes, ip, helo, path,
+                           off, len,
                            trusted = r.m_arc_trusted, attachments = std::string(r.m_owner.get_refused_attachments()),
                            clamav = std::string(r.m_owner.get_clamav()),
                            rspamd = std::string(r.m_owner.get_rspamd()),
@@ -2444,21 +2449,19 @@ void mail_run::conn::data_end(std::function<void(rcpt_verdict)> done)
                                   if (const std::string name = refused_attachment(msg, attachments); !name.empty())
                                       *refusal = "Message refused: attachments such as " + name + " are not taken";
                                   else if (!clamav.empty())
-                                  {
-                                      const virus_verdict v = clamav_scan(clamav, msg);
-                                      if (!v.found.empty())
-                                          *refusal = "Message refused: it carries " + v.found;
-                                      else if (!v.scanned)
-                                          LOG_WARN(("mail: clamd at " + clamav + " did not scan a message: " + v.why).c_str());
-                                  }
+                                      *wants_scan = true;
                               }
                               // Its words, for the filter that learns, where Rspamd did not score it.
                               if (scored && !spam->scored && !result->reject())
                                   *tokens = spam_tokens(msg);
+                              if (*wants_scan && !e->body)
+                                  *scan_bytes = std::move(whole);
                           },
-                          [&r, alive, e, done, result, unread, spam, tokens, complainants, refusal, ip] {
+                          [&r, alive, e, done, result, unread, spam, tokens, complainants, refusal, ip, wants_scan,
+                           scan_bytes] {
                               if (!*alive)
                                   return;
+                              auto rest = [&r, alive, e, done, result, unread, spam, tokens, complainants, refusal, ip] {
                               --r.m_checks_out;
                               if (*unread)
                               {
@@ -2553,8 +2556,65 @@ void mail_run::conn::data_end(std::function<void(rcpt_verdict)> done)
                               r.m_spool.note_auth(*e, header, junk ? "Junk" : "");
                               done({250, "OK queued as " + e->id});
                               r.accepted(e);
+                              };
+                              if (!*wants_scan || *unread)
+                              {
+                                  rest();
+                                  return;
+                              }
+                              r.clamd_scan(e, scan_bytes, [alive, refusal, rest](const std::string& found) {
+                                  if (!*alive)
+                                      return;
+                                  if (!found.empty())
+                                      *refusal = "Message refused: it carries " + found;
+                                  rest();
+                              });
                           });
     });
+}
+
+void mail_run::clamd_scan(const entry_ptr& e, std::shared_ptr<std::string> bytes,
+                          std::function<void(const std::string& found)> then)
+{
+    if (m_clamd_running >= clamd_at_once)
+    {
+        m_clamd_waiting.push_back([this, e, bytes, then]() { clamd_scan(e, bytes, then); });
+        return;
+    }
+    ++m_clamd_running;
+    if (!m_clamd_resolver)
+        m_clamd_resolver = std::make_unique<socketley::async_resolver>();
+    const std::string where(m_owner.get_clamav());
+    // The bytes the checks read: held in the entry where it came whole, else read back from the spool on the lane.
+    std::string_view msg = e->body ? std::string_view(*e->body) : std::string_view(*bytes);
+    auto at = std::make_shared<size_t>(0);
+    auto source = [e, bytes, msg, at](char* dst, uint32_t len, std::function<void(int64_t)> got) {
+        const size_t n = std::min<size_t>(len, msg.size() - *at);
+        std::memcpy(dst, msg.data() + *at, n);
+        *at += n;
+        got(static_cast<int64_t>(n));
+    };
+    auto alive = m_alive;
+    auto done = [this, alive, where, then](virus_verdict v) {
+        if (!*alive)
+            return;
+        --m_clamd_running;
+        if (!m_clamd_waiting.empty())
+        {
+            auto next = std::move(m_clamd_waiting.front());
+            m_clamd_waiting.pop_front();
+            next();
+        }
+        if (v.found.empty() && !v.scanned)
+            LOG_WARN(("mail: clamd at " + where + " did not scan a message: " + v.why).c_str());
+        then(v.found);
+    };
+    if (!clamd_scan_async(m_fio, *m_clamd_resolver, where, std::move(source), clamd_timeout_ms, done))
+    {
+        virus_verdict v;
+        v.why = "its address is none";
+        done(std::move(v));
+    }
 }
 
 void mail_run::conn::data_abort(bool too_big)

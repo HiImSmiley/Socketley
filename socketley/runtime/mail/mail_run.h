@@ -30,6 +30,7 @@
 #include "mail_reports.h"
 #include "pop3_session.h"
 #include "jmap_session.h"
+#include "../../shared/net/async_resolver.h"
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/util/deflate.h"
 #include "../../shared/util/inflate.h"
@@ -456,6 +457,16 @@ private:
 
     // Messages refused for an attachment of a kind that runs or for what clamd found in them.
     uint64_t m_content_refused{0};
+    // A message's bytes streamed to --clamav's clamd on the ring, `then` told what it found (empty for nothing, or
+    // for no answer, which is logged and lets the message in, as before).
+    static constexpr uint32_t clamd_timeout_ms = 20'000;
+    void clamd_scan(const entry_ptr& e, std::shared_ptr<std::string> bytes,
+                    std::function<void(const std::string& found)> then);
+    std::unique_ptr<socketley::async_resolver> m_clamd_resolver;
+    // At most this many a shard streams at once, as clamd works through a few at a time; the rest wait in turn.
+    static constexpr size_t clamd_at_once = 4;
+    size_t m_clamd_running{0};
+    std::deque<std::function<void()>> m_clamd_waiting;
     // Recipients a provider's feedback report said called its mail spam, unsubscribed for it.
     uint64_t m_complaints{0};
     void complained(const std::vector<std::string>& who, const std::string& reporter);

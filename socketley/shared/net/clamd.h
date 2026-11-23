@@ -21,14 +21,6 @@ struct virus_verdict
     std::string why;
 };
 
-// A connection to the clamd at `where`, host:port or a unix socket's path, its timeout on every read and write; -1
-// with why where it cannot be made. Blocking.
-int clamd_connect(const std::string& where, int timeout_s, std::string& why);
-
-// `msg` streamed to the clamd at `where`; unscanned, with why, where it does not answer within `timeout_s`. Blocking,
-// for a thread of a pool.
-virus_verdict clamav_scan(const std::string& where, std::string_view msg, int timeout_s = 20);
-
 // The bytes a scan on the ring streams, asked for a piece at a time: `got` with how many were put at `dst` (0 at the
 // end) or a negative errno.
 using clamd_source = std::function<void(char* dst, uint32_t len, std::function<void(int64_t got)> got)>;
