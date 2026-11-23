@@ -1936,6 +1936,99 @@ project "fuzz_spnego"
 
     fuzz_target_settings()
 
+project "fuzz_oncrpc"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_oncrpc.cpp",
+        "socketley/shared/net/oncrpc.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_wsd"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_wsd.cpp",
+        "socketley/shared/net/wsd_soap.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
+project "fuzz_smb_sd"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_smb_sd.cpp",
+        "socketley/runtime/storage/smb/smb_info.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_krb5"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_krb5.cpp",
+        "socketley/shared/crypto/krb5_codec.cpp",
+        "socketley/shared/crypto/krb5_crypto.cpp",
+        "socketley/shared/crypto/krb5_kdc.cpp",
+        "socketley/shared/crypto/krb5_acceptor.cpp",
+        "socketley/shared/util/der.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
+project "fuzz_nfs4"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz", "test/unit" }
+
+    files {
+        "test/fuzz/fuzz_nfs4.cpp",
+        "socketley/runtime/storage/nfs/nfs4_server.cpp",
+        "socketley/shared/net/oncrpc.cpp",
+        "socketley/shared/storage/fs_names.cpp",
+        "socketley/shared/storage/fs_handles.cpp",
+        "socketley/shared/crypto/ntlm.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
 project "fuzz_decoders"
     kind "ConsoleApp"
     language "C++"

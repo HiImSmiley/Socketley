@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_link_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_tls_hello fuzz_mesh_relay_note fuzz_wireguard fuzz_mesh_ts2021 fuzz_derp fuzz_portmap fuzz_mesh_policy fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft fuzz_search_edit fuzz_body_coding fuzz_search_rank_diff fuzz_search_cdc fuzz_search_documents fuzz_search_index_files fuzz_search_es_bulk fuzz_search_template fuzz_amqp fuzz_stream_cluster fuzz_metrics_otlp fuzz_nats fuzz_sasl_scram fuzz_segment_recover fuzz_overload fuzz_cluster_ops"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_link_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_tls_hello fuzz_mesh_relay_note fuzz_wireguard fuzz_mesh_ts2021 fuzz_derp fuzz_portmap fuzz_mesh_policy fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft fuzz_search_edit fuzz_body_coding fuzz_search_rank_diff fuzz_search_cdc fuzz_search_documents fuzz_search_index_files fuzz_search_es_bulk fuzz_search_template fuzz_amqp fuzz_stream_cluster fuzz_metrics_otlp fuzz_nats fuzz_sasl_scram fuzz_segment_recover fuzz_overload fuzz_cluster_ops fuzz_tunnel_mux fuzz_oncrpc fuzz_wsd fuzz_smb_sd fuzz_krb5 fuzz_nfs4"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 # Every target premake builds is built here, from the same sources (check_libfuzzer_sources.py).
@@ -413,6 +413,17 @@ want fuzz_smb_server && build fuzz_smb_server "$ROOT/test/fuzz/fuzz_smb_server.c
     "$ROOT/socketley/shared/crypto/krb5_acceptor.cpp" "$ROOT/socketley/shared/crypto/krb5_codec.cpp" \
     "$ROOT/socketley/shared/crypto/krb5_crypto.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
+want fuzz_oncrpc && build fuzz_oncrpc "$ROOT/test/fuzz/fuzz_oncrpc.cpp" "$ROOT/socketley/shared/net/oncrpc.cpp"
+want fuzz_wsd && build fuzz_wsd "$ROOT/test/fuzz/fuzz_wsd.cpp" "$ROOT/socketley/shared/net/wsd_soap.cpp" -lcrypto
+want fuzz_smb_sd && build fuzz_smb_sd "$ROOT/test/fuzz/fuzz_smb_sd.cpp" \
+    "$ROOT/socketley/runtime/storage/smb/smb_info.cpp" "$ROOT/socketley/shared/util/unicode.cpp"
+want fuzz_krb5 && build fuzz_krb5 "$ROOT/test/fuzz/fuzz_krb5.cpp" "$ROOT/socketley/shared/crypto/krb5_codec.cpp" \
+    "$ROOT/socketley/shared/crypto/krb5_crypto.cpp" "$ROOT/socketley/shared/crypto/krb5_kdc.cpp" \
+    "$ROOT/socketley/shared/crypto/krb5_acceptor.cpp" "$ROOT/socketley/shared/util/der.cpp" -lcrypto
+want fuzz_nfs4 && build fuzz_nfs4 "$ROOT/test/fuzz/fuzz_nfs4.cpp" -I"$ROOT/test/unit" \
+    "$ROOT/socketley/runtime/storage/nfs/nfs4_server.cpp" "$ROOT/socketley/shared/net/oncrpc.cpp" \
+    "$ROOT/socketley/shared/storage/fs_names.cpp" "$ROOT/socketley/shared/storage/fs_handles.cpp" \
+    "$ROOT/socketley/shared/crypto/ntlm.cpp" "$ROOT/socketley/shared/util/unicode.cpp" -lcrypto
 # The QUIC targets link the bundled OpenSSL 3.5 and ngtcp2, as the daemon does: ngtcp2's crypto backend needs 3.5's
 # QUIC API. Each includes the source it fuzzes (quic_endpoint.cpp, doq.cpp), as premake builds it.
 QUIC=(-I"$ROOT/thirdparty/openssl/include" -I"$ROOT/thirdparty/ngtcp2/include" -DSOCKETLEY_HTTP3=1)
