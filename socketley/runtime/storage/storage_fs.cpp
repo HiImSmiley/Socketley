@@ -29,6 +29,7 @@
 #include "../idp/idp_kerberos.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/net/mdns.h"
+#include "../../shared/net/wsd.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/util/hex.h"
@@ -4859,6 +4860,24 @@ bool storage_run::fs_start(std::string& err)
         }
         else
             m_mdns->set_services(std::move(svcs));
+        // And in Windows' "Network" (WS-Discovery): the server's NetBIOS name in its workgroup, under an endpoint id
+        // made of the server's GUID, the same at every start.
+        static constexpr char hexd[] = "0123456789abcdef";
+        std::string uuid = "urn:uuid:";
+        for (size_t i = 0; i < 16; ++i)
+        {
+            if (i == 4 || i == 6 || i == 8 || i == 10)
+                uuid += '-';
+            uuid += hexd[cfg.guid[i] >> 4];
+            uuid += hexd[cfg.guid[i] & 15];
+        }
+        m_wsd = std::make_unique<socketley::wsd::responder>(m_loop, this, m_owner);
+        std::string wwhy;
+        if (!m_wsd->start(cfg.netbios_name, cfg.netbios_domain, uuid, wwhy))
+        {
+            LOG_INFO(("storage " + std::string(m_owner.get_name()) + ": not shown in Windows' Network: " + wwhy).c_str());
+            m_wsd.reset();
+        }
     }
     return true;
 }

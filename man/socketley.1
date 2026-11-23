@@ -15828,7 +15828,10 @@ under the first label of
 naming each
 .B time_machine
 share, so Finder, GNOME, KDE and Android apps find it and a Mac offers the
-Time Machine shares; it says goodbye when it stops. A file a client asks to be durable for (DHnQ, DH2Q) while it caches
+Time Machine shares; it says goodbye when it stops. Windows 10 and 11, which no
+longer browse with SMB1, find it in Network through WS-Discovery (UDP 3702,
+239.255.255.250), its NetBIOS name in its workgroup, the metadata a client asks
+for answered on TCP 5357. A file a client asks to be durable for (DHnQ, DH2Q) while it caches
 its handle (a lease with H, a batch oplock) outlives a lost connection: kept,
 share modes, lease and unsaved writes, 60 seconds or the v2 timeout asked (300 at
 most), and taken back by the same user's reconnect (DHnC, DH2C, a v2 one by its

@@ -36,6 +36,7 @@
 #include "../../shared/http/status.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/net/mdns.h"
+#include "../../shared/net/wsd.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/number_parse.h"
 #include "../../shared/util/settings.h"
@@ -393,6 +394,8 @@ void storage_run::on_cqe(struct io_uring_cqe* cqe)
         accept_done(cqe);
         return;
     }
+    if (m_wsd && m_wsd->on_cqe(req, cqe))
+        return;
     if (h3_owns(req))
     {
         h3_cqe(req, cqe->res);
@@ -740,6 +743,8 @@ void storage_run::on_turn()
     m_node.flush_holds();
     if (m_smb)
         m_smb->on_loop_turn();
+    if (m_wsd)
+        m_wsd->on_loop_turn();
 }
 
 void storage_run::stop()
@@ -761,6 +766,8 @@ void storage_run::stop()
         m_smb->stop();
     if (m_mdns)
         m_mdns->stop();
+    if (m_wsd)
+        m_wsd->stop();
     if (m_listen_fd >= 0)
     {
         ::shutdown(m_listen_fd, SHUT_RDWR);

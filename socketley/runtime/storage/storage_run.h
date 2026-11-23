@@ -79,6 +79,7 @@ class storage_instance;
 namespace socketley::mux { struct request; }
 
 namespace socketley::mdns { class responder; }
+namespace socketley::wsd { class responder; }
 
 namespace socketley::storage
 {
@@ -1668,6 +1669,8 @@ private:
     std::shared_ptr<smb::smb_counters> m_smb_counters;
     // The drive told on the local link (mDNS/DNS-SD), on shard 0.
     std::unique_ptr<socketley::mdns::responder> m_mdns;
+    // The drive shown in Windows' "Network" (WS-Discovery), on shard 0.
+    std::unique_ptr<socketley::wsd::responder> m_wsd;
     std::string cfg_name_for_mdns() const;
 public:
     // --shares: the share file, looked at again at most once a second and read when it changed; a version refused
