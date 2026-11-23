@@ -1397,6 +1397,10 @@ void listener::impl::end_transfer(const std::shared_ptr<ctl>& c, int code, std::
     {
         d->ready = false;
         d->keep_alive = false;
+        d->waiting = false;
+        // A transfer that failed ends without TLS's close_notify, which would vouch for what came as all of it.
+        if (code != 226 && d->ssl)
+            tls_context::withhold_close_notify(d->ssl);
         d->srv->flush(d);
         if (!d->dead && d->unsent() == 0)
             d->srv->close_conn(d);
@@ -1866,6 +1870,9 @@ void listener::impl::dat_ready(const std::shared_ptr<dat>& d)
     auto x = c->xfer;
     if (x->k == transfer::kind::list || x->k == transfer::kind::nlst || x->k == transfer::kind::mlsd)
     {
+        // A connection that came, and over TLS was handshaken, before the command waits no more: its end goes as any
+        // other's, after its close_notify.
+        d->waiting = false;
         d->queue_out(std::move(x->listing));
         x->queued_all = true;
         d->keep_alive = false;

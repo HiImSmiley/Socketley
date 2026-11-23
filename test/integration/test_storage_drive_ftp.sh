@@ -17,6 +17,8 @@
 #   * a TLS data connection that resumes no session taken (resumes() true)
 #   * a wrong secret signed in
 #   * MDTM, SIZE, MLSD and MLST not saying what the file is
+#   * a TLS data connection closed without close_notify: curl ends a listing with "unexpected eof" (rc 56) and never
+#     sends the commands queued after it
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -79,6 +81,10 @@ check "the root over TLS lists the shares offered over FTP" "$(ftps --list-only 
 check "and over the implicit FTPS port alike" \
     "$(curl -s -m 60 --cacert "$T/cert.pem" -u "$KA:$SA" --list-only "ftps://localhost:$PFS/" | tr -d '\r' | sort | tr '\n' ' ')" \
     "fotos scan "
+# A listing is read to the end of its data connection: the end is TLS's close_notify, or curl takes it as cut off.
+lrc=$(ftps --list-only "$E/" -o /dev/null; echo $?)
+check "a listing over TLS ends with its close_notify (curl exits 0)" "$lrc" 0
+[ "$lrc" = 0 ] || ftps -v --list-only "$E/" -o /dev/null 2>&1 | grep -vE 'subject|date|issuer|subjectAlt|CAfile|CApath' | tail -40 | sed 's/^/    | /'
 
 head -c 300000 /dev/urandom > "$T/big"
 ftps -T "$T/big" "$E/fotos/dir/big.bin" --ftp-create-dirs -o /dev/null

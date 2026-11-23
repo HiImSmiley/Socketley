@@ -1010,9 +1010,17 @@ void conn_server::flush(const std::shared_ptr<server_conn>& c)
         c->sent = 0;
         if (next.empty())
         {
-            if (!c->keep_alive && !c->waiting && !m_hooks.keeps_open(*c) && c->out.empty())
+            if (c->keep_alive || c->waiting || m_hooks.keeps_open(*c) || !c->out.empty())
+                return;
+            // A TLS connection's close_notify goes ahead of its FIN, so a client that reads to the end (an FTP
+            // listing over PROT P, RFC 4217) is told the end is the sender's and not a cut; then the close.
+            if (c->ssl && c->ktls == 0 && tls_context::close_notify(c->ssl))
+                tls_context::take_out(c->ssl, next);
+            if (next.empty())
+            {
                 close_conn(c);
-            return;
+                return;
+            }
         }
         c->sending.swap(next);
     }
