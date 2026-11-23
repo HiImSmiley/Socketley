@@ -324,6 +324,11 @@ fuzz_corpus_of() {
         fuzz_search_filter) corpus=searchfilter ;;
         fuzz_search_query) corpus=searchquery ;;
         fuzz_search_segment) corpus=searchsegment ;;
+        fuzz_search_fst) corpus=searchfst ;;
+        fuzz_search_cjk_dict) corpus=searchcjkdict ;;
+        fuzz_search_ts_filter) corpus=searchtsfilter ;;
+        fuzz_search_es_dsl) corpus=searchesdsl ;;
+        fuzz_search_raft) corpus=searchraft ;;
         fuzz_ssh_cert)       corpus=sshcert ;;
         fuzz_decoders)       corpus=decoders ;;
         fuzz_doq)            corpus=doq ;;

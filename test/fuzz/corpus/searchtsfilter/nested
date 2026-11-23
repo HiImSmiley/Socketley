@@ -1,0 +1,2 @@
+((year:<2000) || (author:X)) && tags:[a]
+(author:Tolkien || author:Herbert)

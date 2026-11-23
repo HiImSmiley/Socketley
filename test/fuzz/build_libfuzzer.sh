@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 # Every target premake builds is built here, from the same sources (check_libfuzzer_sources.py).
@@ -116,17 +116,100 @@ want fuzz_stream_routes && build fuzz_stream_routes "$ROOT/test/fuzz/fuzz_stream
 want fuzz_protobuf_wire && build fuzz_protobuf_wire "$ROOT/test/fuzz/fuzz_protobuf_wire.cpp"
 want fuzz_worker_chan && build fuzz_worker_chan "$ROOT/test/fuzz/fuzz_worker_chan.cpp"
 want fuzz_search_tokenizer && build fuzz_search_tokenizer "$ROOT/test/fuzz/fuzz_search_tokenizer.cpp" \
-    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
-    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/text.cpp" "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/crc.cpp"
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_tokenizer
 want fuzz_search_filter && build fuzz_search_filter "$ROOT/test/fuzz/fuzz_search_filter.cpp" \
-    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
-    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/text.cpp" "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/crc.cpp"
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_filter
 want fuzz_search_query && build fuzz_search_query "$ROOT/test/fuzz/fuzz_search_query.cpp" \
-    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
-    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/text.cpp" "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/crc.cpp"
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_query
 want fuzz_search_segment && build fuzz_search_segment "$ROOT/test/fuzz/fuzz_search_segment.cpp" \
-    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
-    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/text.cpp" "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/crc.cpp"
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" fuzz_search_segment
+want fuzz_search_fst && build fuzz_search_fst "$ROOT/test/fuzz/fuzz_search_fst.cpp" \
+    "$ROOT/socketley/shared/search/fst.cpp"
+want fuzz_search_cjk_dict && build fuzz_search_cjk_dict "$ROOT/test/fuzz/fuzz_search_cjk_dict.cpp" \
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp"
+want fuzz_search_ts_filter && build fuzz_search_ts_filter "$ROOT/test/fuzz/fuzz_search_ts_filter.cpp" \
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/runtime/search/ts_filter.cpp"
+want fuzz_search_es_dsl && build fuzz_search_es_dsl "$ROOT/test/fuzz/fuzz_search_es_dsl.cpp" \
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/runtime/search/search_es_dsl.cpp" \
+    "$ROOT/socketley/shared/search/aggs.cpp" "$ROOT/socketley/shared/search/query.cpp" \
+    "$ROOT/socketley/shared/search/bm25.cpp" "$ROOT/socketley/shared/search/postings.cpp" "$ROOT/socketley/shared/search/regex_terms.cpp" \
+    "$ROOT/socketley/shared/util/regex.cpp"
+want fuzz_search_raft && build fuzz_search_raft "$ROOT/test/fuzz/fuzz_search_raft.cpp" \
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/runtime/search/search_cluster_entry.cpp" \
+    "$ROOT/socketley/shared/cluster/raft_codec.cpp" "$ROOT/socketley/shared/cluster/raft.cpp" \
+    "$ROOT/socketley/shared/cluster/cluster_state.cpp"
 want fuzz_decompress && build fuzz_decompress "$ROOT/test/fuzz/fuzz_decompress.cpp" \
     "$ROOT/socketley/shared/persist/segment_log_codec.cpp" "$ROOT/socketley/shared/util/gzip.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \
@@ -174,13 +257,14 @@ want fuzz_mqtt && build fuzz_mqtt "$ROOT/test/fuzz/fuzz_mqtt.cpp" "$ROOT/socketl
     "$ROOT/socketley/runtime/mqtt/mqtt_broker_store.cpp"
 want fuzz_mail && build fuzz_mail "$ROOT/test/fuzz/fuzz_mail.cpp" "$ROOT/socketley/runtime/mail/smtp_session.cpp" \
     "$ROOT/socketley/runtime/mail/mail_compose.cpp" "$ROOT/socketley/runtime/mail/mail_dkim.cpp" \
-    "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/mail_aliases.cpp" \
-    "$ROOT/socketley/runtime/mail/mail_sieve.cpp" "$ROOT/socketley/runtime/mail/mail_sieve_store.cpp" \
-    "$ROOT/socketley/shared/util/regex.cpp" \
+    "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/mail_html.cpp" \
+    "$ROOT/socketley/runtime/mail/mail_aliases.cpp" "$ROOT/socketley/runtime/mail/mail_sieve.cpp" \
+    "$ROOT/socketley/shared/util/regex.cpp" "$ROOT/socketley/runtime/mail/mail_sieve_store.cpp" \
     "$ROOT/socketley/runtime/mail/managesieve_session.cpp" "$ROOT/socketley/runtime/mail/imap_order.cpp" \
     "$ROOT/socketley/runtime/mail/pop3_session.cpp" "$ROOT/socketley/runtime/mail/mail_mbox.cpp" \
     "$ROOT/socketley/runtime/mail/mail_arc.cpp" "$ROOT/socketley/runtime/mail/mail_srs.cpp" \
-    "$ROOT/socketley/runtime/mail/mail_tls_policy.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lssl -lcrypto
+    "$ROOT/socketley/runtime/mail/mail_tls_policy.cpp" "$ROOT/socketley/shared/util/base64.cpp" fuzz_mail -lssl \
+    -lcrypto
 want fuzz_db && build fuzz_db "$ROOT/test/fuzz/fuzz_db.cpp" "$ROOT/socketley/runtime/db/db_doc.cpp" \
     "$ROOT/socketley/runtime/db/db_schema.cpp" "$ROOT/socketley/runtime/db/db_store.cpp" \
     "$ROOT/socketley/shared/crypto/service_keys.cpp" \
@@ -191,11 +275,12 @@ want fuzz_http_codecs && build fuzz_http_codecs "$ROOT/test/fuzz/fuzz_http_codec
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_decoders && build fuzz_decoders "$ROOT/test/fuzz/fuzz_decoders.cpp" "$ROOT/socketley/shared/util/der.cpp" \
     "$ROOT/socketley/runtime/mail/imap_utf7.cpp" "$ROOT/socketley/runtime/mail/mail_mime.cpp" \
-    "$ROOT/socketley/runtime/mail/mail_compose.cpp" "$ROOT/socketley/runtime/mail/smtp_session.cpp" \
-    "$ROOT/socketley/shared/net/idna.cpp" "$ROOT/socketley/shared/net/public_suffix.cpp" \
-    "$ROOT/socketley/shared/util/base64.cpp" "$ROOT/socketley/shared/persist/tar_archive.cpp" \
+    "$ROOT/socketley/runtime/mail/mail_html.cpp" "$ROOT/socketley/runtime/mail/mail_compose.cpp" \
+    "$ROOT/socketley/runtime/mail/smtp_session.cpp" "$ROOT/socketley/shared/net/idna.cpp" \
+    "$ROOT/socketley/shared/net/public_suffix.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
+    "$ROOT/socketley/shared/persist/tar_archive.cpp" "$ROOT/socketley/shared/util/gzip.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \
-    "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/shared/util/gzip.cpp" -lpthread
+    "$ROOT/socketley/shared/util/crc.cpp" fuzz_decoders -lpthread
 want fuzz_smb2 && build fuzz_smb2 "$ROOT/test/fuzz/fuzz_smb2.cpp" "$ROOT/socketley/runtime/storage/smb/smb_codec.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp"
 want fuzz_ntlmssp && build fuzz_ntlmssp "$ROOT/test/fuzz/fuzz_ntlmssp.cpp" "$ROOT/socketley/shared/crypto/ntlm.cpp" \
@@ -245,22 +330,34 @@ want fuzz_h2_session && build fuzz_h2_session "$ROOT/test/fuzz/fuzz_h2_session.c
 want fuzz_sieve_budget && build fuzz_sieve_budget "$ROOT/test/fuzz/fuzz_sieve_budget.cpp" -std=c++23 \
     "$ROOT/socketley/runtime/mail/mail_sieve.cpp" "$ROOT/socketley/runtime/mail/mail_compose.cpp" \
     "$ROOT/socketley/shared/util/regex.cpp" \
-    "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/smtp_session.cpp" \
+    "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/mail_html.cpp" "$ROOT/socketley/runtime/mail/smtp_session.cpp" \
     "$ROOT/socketley/shared/util/base64.cpp" -lssl -lcrypto
 want fuzz_fastcgi && build fuzz_fastcgi "$ROOT/test/fuzz/fuzz_fastcgi.cpp" "$ROOT/socketley/shared/http/fastcgi.cpp"
 want fuzz_lua_json && build fuzz_lua_json "$ROOT/test/fuzz/fuzz_lua_json.cpp" -std=c++23 \
     -isystem "$ROOT/thirdparty/sol2" -isystem "$ROOT/thirdparty/luajit" -L"$ROOT/thirdparty/luajit" -lluajit -ldl
-want fuzz_mail_sessions && build fuzz_mail_sessions "$ROOT/test/fuzz/fuzz_mail_sessions.cpp" -std=c++23 \
+want fuzz_mail_sessions && build fuzz_mail_sessions "$ROOT/test/fuzz/fuzz_mail_sessions.cpp" \
     "$ROOT/socketley/runtime/mail/imap_session.cpp" "$ROOT/socketley/runtime/mail/jmap_session.cpp" \
     "$ROOT/socketley/runtime/mail/jmap_methods.cpp" "$ROOT/socketley/runtime/mail/imap_order.cpp" \
     "$ROOT/socketley/runtime/mail/imap_utf7.cpp" "$ROOT/socketley/runtime/mail/mail_compose.cpp" \
-    "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/mail_text.cpp" \
-    "$ROOT/socketley/runtime/mail/smtp_session.cpp" "$ROOT/socketley/runtime/mail/mail_setup.cpp" \
-    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
-    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
-    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/mail_html.cpp" \
+    "$ROOT/socketley/runtime/mail/mail_text.cpp" "$ROOT/socketley/runtime/mail/smtp_session.cpp" \
+    "$ROOT/socketley/runtime/mail/mail_setup.cpp" "$ROOT/socketley/shared/search/aggs.cpp" \
+    "$ROOT/socketley/shared/search/analyzer.cpp" "$ROOT/socketley/shared/search/bitmap.cpp" \
+    "$ROOT/socketley/shared/search/block_cache.cpp" "$ROOT/socketley/shared/search/bm25.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/fst.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/language.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/search/postings.cpp" \
+    "$ROOT/socketley/shared/search/query.cpp" "$ROOT/socketley/shared/search/regex_terms.cpp" \
+    "$ROOT/socketley/shared/search/search.cpp" "$ROOT/socketley/shared/search/segment.cpp" \
+    "$ROOT/socketley/shared/search/stem.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/tokenizer.cpp" "$ROOT/socketley/shared/search/unicode_segment.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/util/lz4.cpp" \
     "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/crc.cpp" \
-    "$ROOT/socketley/shared/util/base64.cpp" -lssl -lcrypto
+    "$ROOT/socketley/shared/util/base64.cpp" "$ROOT/socketley/shared/util/regex.cpp" fuzz_mail_sessions -std=c++23 \
+    -lssl -lcrypto
 want fuzz_mcp && build fuzz_mcp "$ROOT/test/fuzz/fuzz_mcp.cpp" "$ROOT/socketley/runtime/mcp/mcp_protocol.cpp" \
     "$ROOT/socketley/runtime/mcp/mcp_schema.cpp" "$ROOT/socketley/shared/util/regex.cpp"
 want fuzz_metrics_chunk && build fuzz_metrics_chunk "$ROOT/test/fuzz/fuzz_metrics_chunk.cpp" \

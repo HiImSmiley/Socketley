@@ -25,6 +25,9 @@ struct entry
     size_t bytes{0};
 };
 
+// At namespace scope: clang 18 does not run a consteval constructor inside a default member initializer.
+constexpr settings::key doc_cache_mib{"SOCKETLEY_SEARCH_DOC_CACHE"};
+
 struct the_cache
 {
     std::mutex mu;
@@ -33,7 +36,7 @@ struct the_cache
     std::unordered_map<uint64_t, std::unordered_set<std::string>> by_file;
     size_t held{0};
     uint64_t hits{0}, misses{0}, read_bytes{0}, passed{0};
-    size_t bound{static_cast<size_t>(settings::number<int64_t>("SOCKETLEY_SEARCH_DOC_CACHE").value_or(64) << 20)};
+    size_t bound{static_cast<size_t>(settings::number<int64_t>(doc_cache_mib).value_or(64) << 20)};
 };
 
 the_cache& cache()

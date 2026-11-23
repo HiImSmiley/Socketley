@@ -2070,6 +2070,155 @@ project "fuzz_search_query"
     }
     fuzz_target_settings()
 
+project "fuzz_search_fst"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_fst.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/fst.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_cjk_dict"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_cjk_dict.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/stem.cpp",
+        "socketley/shared/search/decompound.cpp",
+        "socketley/shared/search/hnsw.cpp",
+        "socketley/shared/search/embedder.cpp",
+        "socketley/shared/search/dates.cpp",
+        "socketley/shared/search/vectors.cpp",
+        "socketley/shared/search/doc_store.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_ts_filter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_ts_filter.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/stem.cpp",
+        "socketley/shared/search/decompound.cpp",
+        "socketley/shared/search/hnsw.cpp",
+        "socketley/shared/search/embedder.cpp",
+        "socketley/shared/search/dates.cpp",
+        "socketley/shared/search/vectors.cpp",
+        "socketley/shared/search/doc_store.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/runtime/search/ts_filter.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_es_dsl"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_es_dsl.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/stem.cpp",
+        "socketley/shared/search/decompound.cpp",
+        "socketley/shared/search/hnsw.cpp",
+        "socketley/shared/search/embedder.cpp",
+        "socketley/shared/search/dates.cpp",
+        "socketley/shared/search/vectors.cpp",
+        "socketley/shared/search/doc_store.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/runtime/search/search_es_dsl.cpp",
+        "socketley/shared/search/aggs.cpp",
+        "socketley/shared/search/query.cpp",
+        "socketley/shared/search/bm25.cpp",
+        "socketley/shared/search/postings.cpp",
+        "socketley/shared/search/regex_terms.cpp",
+        "socketley/shared/util/regex.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_raft"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_raft.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/stem.cpp",
+        "socketley/shared/search/decompound.cpp",
+        "socketley/shared/search/hnsw.cpp",
+        "socketley/shared/search/embedder.cpp",
+        "socketley/shared/search/dates.cpp",
+        "socketley/shared/search/vectors.cpp",
+        "socketley/shared/search/doc_store.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/runtime/search/search_cluster_entry.cpp",
+        "socketley/shared/cluster/raft_codec.cpp",
+        "socketley/shared/cluster/raft.cpp",
+        "socketley/shared/cluster/cluster_state.cpp",
+    }
+    fuzz_target_settings()
+
 project "fuzz_search_segment"
     kind "ConsoleApp"
     language "C++"
@@ -2306,14 +2455,38 @@ project "fuzz_mail_sessions"
         "socketley/runtime/mail/mail_text.cpp",
         "socketley/runtime/mail/smtp_session.cpp",
         "socketley/runtime/mail/mail_setup.cpp",
-        "socketley/shared/search/**.cpp",
+        "socketley/shared/search/aggs.cpp",
+        "socketley/shared/search/analyzer.cpp",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/bm25.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/dates.cpp",
+        "socketley/shared/search/decompound.cpp",
+        "socketley/shared/search/doc_store.cpp",
+        "socketley/shared/search/embedder.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/fst.cpp",
+        "socketley/shared/search/hnsw.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/language.cpp",
+        "socketley/shared/search/paged_array.cpp",
+        "socketley/shared/search/postings.cpp",
+        "socketley/shared/search/query.cpp",
+        "socketley/shared/search/regex_terms.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/stem.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/search/tokenizer.cpp",
+        "socketley/shared/search/unicode_segment.cpp",
+        "socketley/shared/search/vectors.cpp",
         "socketley/shared/util/lz4.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
         "socketley/shared/util/base64.cpp",
         "socketley/shared/util/regex.cpp"
     }
-    removefiles { "socketley/shared/search/index_journal.cpp" }
     links(tls_libs())
 
     fuzz_target_settings()

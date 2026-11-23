@@ -19,6 +19,7 @@
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/settings.h"
+#include "search_cluster_entry.h"
 #include "search_instance.h"
 #include "search_json.h"
 
@@ -375,11 +376,15 @@ search_run::response search_run::cluster_receive(const request& r)
 
 bool search_run::cluster_propose(task& t)
 {
-    std::string d = "{\"uid\":" + std::to_string(t.uid) + ",\"type\":" + jstr(t.type) + ",\"indexUid\":" + jstr(t.index_uid) +
-                    ",\"primaryKey\":" + (t.primary_key ? jstr(*t.primary_key) : std::string("null")) +
-                    ",\"received\":" + std::to_string(t.received) +
-                    ",\"details\":" + (t.details.empty() ? std::string("{}") : t.details) + ",\"body\":" + jstr(t.body) + "}";
-    const raft::proposal p = m_cluster->node->propose(std::move(d));
+    cluster_entry e;
+    e.uid = t.uid;
+    e.type = t.type;
+    e.index_uid = t.index_uid;
+    e.primary_key = t.primary_key;
+    e.received = t.received;
+    e.details = t.details;
+    e.body = t.body;
+    const raft::proposal p = m_cluster->node->propose(cluster_entry_json(e));
     if (p.status != raft::propose_status::ok)
         return false;
     t.held = true;
@@ -420,28 +425,21 @@ void search_run::cluster_apply(const raft::ready& r)
 void search_run::cluster_apply_entry(const raft::entry& e)
 {
     cluster_state& c = *m_cluster;
-    const json::json_policy policy{64, true, false, false};
     c.applied = std::max(c.applied, e.index);
     if (e.type != raft::entry_type::normal || e.data.empty())
         return;
-    jvalue v;
-    if (!json::json_reader(e.data, policy).document(v))
+    cluster_entry ce;
+    if (!read_cluster_entry(e.data, ce))
         return;
     // The API keys, as the leader holds them after a change.
-    if (const jvalue* keys = value_at(v, "keys"); keys && keys->k == jvalue::kind::string)
+    if (ce.keys)
     {
         const std::string path = m_dir + "/keys.json";
-        replace_file(path, keys->s, durability::data_and_dir);
+        replace_file(path, *ce.keys, durability::data_and_dir);
         load_api_keys();
         return;
     }
-    const auto text = [&](const char* k) {
-        const jvalue* x = value_at(v, k);
-        return x && x->k == jvalue::kind::string ? std::optional<std::string>(x->s) : std::nullopt;
-    };
-    uint64_t uid = 0;
-    if (const jvalue* u = value_at(v, "uid"))
-        std::from_chars(u->s.data(), u->s.data() + u->s.size(), uid);
+    const uint64_t uid = ce.uid;
     // A task a snapshot's copy already holds is not run again.
     const auto have = m_task_by_uid.find(uid);
     if (uid <= c.applied_uid && !(have != m_task_by_uid.end() && have->second->raft_index == e.index))
@@ -469,14 +467,12 @@ void search_run::cluster_apply_entry(const raft::entry& e)
     // Another node's task, or one this node holds under another entry: the log's is the task under that uid.
     task t;
     t.uid = uid;
-    t.type = text("type").value_or("");
-    t.index_uid = text("indexUid").value_or("");
-    t.primary_key = text("primaryKey");
-    t.body = text("body").value_or("");
-    if (const jvalue* n = value_at(v, "received"))
-        std::from_chars(n->s.data(), n->s.data() + n->s.size(), t.received);
-    if (const jvalue* d = value_at(v, "details"); d && d->k == jvalue::kind::object)
-        write_json(t.details, *d);
+    t.type = std::move(ce.type);
+    t.index_uid = std::move(ce.index_uid);
+    t.primary_key = std::move(ce.primary_key);
+    t.body = std::move(ce.body);
+    t.received = ce.received;
+    t.details = std::move(ce.details);
     t.raft_index = e.index;
     t.enqueued_ns = now_ns();
     if (have != m_task_by_uid.end())
@@ -652,8 +648,9 @@ void search_run::cluster_keys_changed()
     // The leader's keys as a log entry, which every node writes to its keys.json.
     if (!m_cluster || cluster_follower() || m_cluster_local)
         return;
-    std::string d = "{\"keys\":" + jstr(keys_json()) + "}";
-    m_cluster->node->propose(std::move(d));
+    cluster_entry e;
+    e.keys = keys_json();
+    m_cluster->node->propose(cluster_entry_json(e));
     cluster_pump();
 }
 

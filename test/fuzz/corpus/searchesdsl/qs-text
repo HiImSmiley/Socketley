@@ -1,0 +1,1 @@
+t:quick~1 AND (k:red OR k:"Blue") -lazy n:[1 TO 10] d:>2020-01-01
