@@ -1242,6 +1242,8 @@ public:
     void lock_decide(std::string body, std::function<void(std::string)> answer);
     // A lock request run by shard 0, from wherever it is asked.
     void lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
+    // The same in this node's own table, whatever node keeps the bucket's locks.
+    void lock_op_here(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb);
     // An open's share modes, byte-range locks and lease, decided in shard 0's table: H admits one, G gives one up, N
     // follows a rename, Z drops every open of a shard that started again, B locks or unlocks ranges, k takes a
     // break's acknowledgment, Y breaks the leases a write or a removal makes stale; I asks whether an address may try
@@ -1528,14 +1530,31 @@ public:
     // An open for writing asked of `home`: `cb` with ok and its token there, its refusal, or ok and no token where the
     // home did not answer (decided here, counted and logged).
     void lock_home_open(const replication_target& home, const std::string& bucket, const std::string& key,
-                        const fs::open_ask& ask, std::function<void(fs::fs_err, uint64_t)> cb);
+                        const fs::open_ask& ask, const std::string& principal, bool dav_locks,
+                        std::function<void(fs::fs_err, uint64_t)> cb);
+    // A WebDAV LOCK, refresh, UNLOCK or drop of a removed path (lock_op's `body`) of a bucket another node keeps the
+    // locks of, decided there and put in this node's table before `cb`; false where the bucket's locks are kept here.
+    bool lock_home_dav(const std::string& body, const std::function<void(fs::fs_err, fs::lock_entry)>& cb);
+    // On the home: a change of a bucket's WebDAV locks ("a" and an entry, "f" and a token) sent every other node, so
+    // its table, which its WebDAV writes and drive opens check at once, holds the home's locks.
+    void lock_home_push(const std::string& bucket, std::vector<std::string> msgs);
+    // `msgs` put in this node's table on every shard, then `then`.
+    void lock_mirror(std::vector<std::string> msgs, std::function<void()> then);
+    // One on this shard: "a" an entry (unless its token was given up), "f" a token given up, "r" a token the home no
+    // longer has as a resync finds.
+    void lock_mirror_here(std::string_view msg);
+    // Shard 0 asks each home for its buckets' locks, so a node that missed a change or started late has them.
+    void lock_home_resync();
+    std::unordered_set<std::string> m_lock_forgotten;
+    std::deque<std::string> m_lock_forgotten_order;
     // An open's byte-range locks taken or given up at its home too.
     void lock_home_ranges(const std::string& home, uint64_t token, const std::vector<fs::range_req>& ranges,
                           bool unlock, std::function<void(fs::fs_err)> cb);
     void lock_home_release(const std::string& home, uint64_t token);
     // Renews this shard's tokens at their homes, and on a home's shard 0 drops other nodes' opens not renewed.
     void lock_home_tick();
-    // A request of another node's lock link: an open, its close, its byte-range locks, or its renewal.
+    // A request of another node's lock link: an open, its close, its byte-range locks, its renewal, a WebDAV lock
+    // request, a home's change of its WebDAV locks, or the locks of buckets a resync asks for.
     void op_cluster_lock(const std::shared_ptr<conn>& c);
     void lock_home_send(const replication_target& home, std::string body, std::function<void(bool, std::string)> done);
     void lock_home_pump(lock_link& l);

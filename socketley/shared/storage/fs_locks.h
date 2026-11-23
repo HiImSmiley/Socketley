@@ -103,6 +103,12 @@ public:
     void apply(const lock_entry& e);
     void forget(std::string_view token);
     std::vector<lock_entry> all(int64_t now_ms) const;
+    // The lock of `token`, live or not; null for none.
+    const lock_entry* find(std::string_view token) const
+    {
+        const auto it = m_by_token.find(std::string(token));
+        return it == m_by_token.end() ? nullptr : &it->second;
+    }
     size_t size() const { return m_by_token.size(); }
 
 private:

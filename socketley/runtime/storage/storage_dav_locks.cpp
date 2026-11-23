@@ -237,6 +237,11 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             m_locks.forget(body.substr(1));
             reply(true, {});
             return;
+        // A lock home's change to its WebDAV locks, or the resync of them (storage_lock_home.cpp).
+        case 'M':
+            lock_mirror_here(body.substr(1));
+            reply(true, {});
+            return;
         // From shard 0: the shards that watch a bucket.
         case 'V':
             watch_told(body);
@@ -498,6 +503,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
+            lock_home_push(bucket, {"a" + fs::encode_lock(e)});
             tell({"A" + fs::encode_lock(e)}, err_reply(s, &e));
             return;
         }
@@ -512,6 +518,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
+            lock_home_push(e.bucket, {"a" + fs::encode_lock(e)});
             tell({"A" + fs::encode_lock(e)}, err_reply(s, &e));
             return;
         }
@@ -525,6 +532,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
+            lock_home_push(bucket, {"f" + token});
             tell({"F" + token}, err_reply(s));
             return;
         }
@@ -794,9 +802,13 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
         {
             if (!r.bytes(bucket, 255) || !r.bytes(root, 1024) || !r.flag(tree))
                 break;
-            std::vector<std::string> msgs;
+            std::vector<std::string> msgs, pushed;
             for (std::string& t : m_locks.drop(bucket, root, tree))
+            {
+                pushed.push_back("f" + t);
                 msgs.push_back("F" + t);
+            }
+            lock_home_push(bucket, std::move(pushed));
             tell(std::move(msgs), err_reply(fs::fs_err::ok));
             return;
         }
@@ -1217,6 +1229,14 @@ void storage_run::fs_touched(const std::string& bucket, const std::string& key)
 }
 
 void storage_run::lock_op(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb)
+{
+    // A bucket another node keeps the locks of: asked of that node, and what it decided put in this node's table.
+    if (lock_home_dav(body, cb))
+        return;
+    lock_op_here(std::move(body), std::move(cb));
+}
+
+void storage_run::lock_op_here(std::string body, std::function<void(fs::fs_err, fs::lock_entry)> cb)
 {
     auto read = [cb](std::string_view answer)
     {

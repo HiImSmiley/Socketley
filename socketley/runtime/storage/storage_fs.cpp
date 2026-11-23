@@ -4845,7 +4845,8 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
         {
             std::weak_ptr<bool> alive = m_run.m_store.alive_token();
             const std::string name = home->name;
-            m_run.lock_home_open(*home, s.bucket, key, ask, [this, alive, w, c, s, key, ask, cb, name](fs::fs_err e, uint64_t token)
+            m_run.lock_home_open(*home, s.bucket, key, ask, m_run.lock_principal(*c), w.protocol != "webdav",
+                                 [this, alive, w, c, s, key, ask, cb, name](fs::fs_err e, uint64_t token)
             {
                 if (alive.expired() || !*alive.lock())
                     return;
