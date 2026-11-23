@@ -21,8 +21,11 @@ public:
     std::vector<share> share_list{{"files", "b", "", false, false, "test files"}};
     std::map<std::string, std::string> hashes;
     uint64_t total{1u << 30}, free{1u << 29};
+    // The largest file, as the storage's --max-object-bytes: what a protocol refuses before a write reaches it.
+    uint64_t max_bytes{256u << 20};
 
     std::vector<share> shares(const who&) override { return share_list; }
+    uint64_t max_file_bytes() const override { return max_bytes; }
     std::string nt_hash(std::string_view user) override
     {
         const auto it = hashes.find(std::string(user));

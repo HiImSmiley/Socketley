@@ -1626,6 +1626,13 @@ void connection::do_write(const std::shared_ptr<compound>& c)
         done(c, op_write, openmode);
         return;
     }
+    // Nothing past the largest object the store keeps, nor an offset that wraps with the length, as SMB's WRITE: a
+    // sparse file of 8 EiB would be hashed whole at its commit.
+    if (const uint64_t max = m_store.max_file_bytes(); off > max || data.size() > max - off)
+    {
+        done(c, op_write, fbig);
+        return;
+    }
     const std::string other = sid.substr(4);
     auto alive = m_alive;
     // The bytes are the record's, which the compound keeps until it is answered.
@@ -2012,6 +2019,12 @@ void connection::do_setattr(const std::shared_ptr<compound>& c)
     if (!v.ok())
     {
         done(c, op_setattr, badxdr);
+        return;
+    }
+    // No size past the largest object the store keeps, as SMB's end of file (audit R12-H2).
+    if (has_size && size > m_store.max_file_bytes())
+    {
+        done(c, op_setattr, fbig);
         return;
     }
     const fh f = c->cur;

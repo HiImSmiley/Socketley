@@ -4791,6 +4791,39 @@ project "test_storage_fs_handles"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+project "test_nfs4_server"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley",
+        "test/unit"
+    }
+
+    files { "test/unit/test_nfs4_server.cpp", "socketley/runtime/storage/nfs/nfs4_server.cpp", "socketley/shared/net/oncrpc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp" }
+    links(tls_libs())
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_smb_info"
     kind "ConsoleApp"
     language "C++"
