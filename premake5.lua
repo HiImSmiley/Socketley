@@ -4597,6 +4597,7 @@ project "test_dns"
 
     files {
         "test/unit/test_dns.cpp", "test/unit/test_dns_iterator.cpp", "test/unit/test_dns_denial_cache.cpp",
+        "test/unit/test_dns_validator.cpp", "socketley/shared/dns/text.cpp",
         "socketley/shared/dns/wire.cpp", "socketley/shared/dns/message.cpp", "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
         "socketley/shared/dns/resolver.cpp", "socketley/shared/dns/infra.cpp", "socketley/shared/dns/resolver_validate.cpp", "socketley/shared/dns/denial_cache.cpp",
         "socketley/shared/dns/validator.cpp",

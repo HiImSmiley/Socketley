@@ -159,12 +159,17 @@ struct nsec3_denial
 nsec3_denial nsec3_deny(std::string_view name, uint16_t qtype, bool positive, bool nodata, int wildcard_labels,
                         const std::vector<nsec3_record>& records, validation_budget& budget);
 
-// An NSEC or NSEC3 record of a parent's signed answer, as it came.
+// An NSEC or NSEC3 record of a proof, as it came.
 struct proof_record
 {
     uint16_t type{0};
     std::string_view owner, rdata;
 };
+
+// Whether signed NSEC records prove that `name` has no `qtype` (nodata: its own record, or the wildcard's at its closest
+// encloser without the type) or is not there (a span over it and over that wildcard), or, for a wildcard's expansion,
+// that the name itself is not there (RFC 4035 5.4, 3.1.3).
+bool nsec_deny(std::string_view name, uint16_t qtype, bool positive, bool nodata, const std::vector<proof_record>& records);
 
 struct no_ds_proof
 {

@@ -449,56 +449,16 @@ void resolver::evaluate(job& j, int64_t now_ms)
             if (sound)
             {
                 const std::string_view name = j.target;
-                // NSEC: the name's own record without the type (NODATA), or a span over it and over the wildcard
-                // at its closest encloser (NXDOMAIN).
+                // NSEC first, then NSEC3 (RFC 4035 5.4, RFC 5155 8.4-8.8).
                 bool proven = false, too_many = false, opt_out = false, spent = false;
-                std::string_view covering_owner, covering_next;
-                for (const proof_set& p : ps)
+                const bool nodata = j.final_rc == rcode::NOERROR;
                 {
-                    if (p.type != type::NSEC)
-                        continue;
-                    for (const std::string& rd : p.rdata)
-                    {
-                        size_t i = 0;
-                        while (i < rd.size() && rd[i])
-                            i += 1 + static_cast<uint8_t>(rd[i]);
-                        if (i >= rd.size())
-                            continue;
-                        const std::string_view next(rd.data(), i + 1);
-                        const std::string_view bm = std::string_view(rd).substr(i + 1);
-                        if (!positive && j.final_rc == rcode::NOERROR && p.owner == name)
-                            proven = proven || (!bitmap_has(bm, j.qtype) && !bitmap_has(bm, type::CNAME));
-                        else if (nsec_covers(p.owner, next, name))
-                        {
-                            covering_owner = p.owner;
-                            covering_next = next;
-                        }
-                    }
-                }
-                if (!proven && !covering_owner.empty())
-                {
-                    // The closest encloser: the longest ancestor of the name the covering span's ends share.
-                    int ce = 0;
-                    for (int l = label_count(name) - 1; l >= 0 && ce == 0; --l)
-                    {
-                        const std::string_view a = last_labels(name, l);
-                        if (is_subdomain(covering_owner, a) || is_subdomain(covering_next, a))
-                            ce = l;
-                    }
-                    const std::string wild = std::string("\x01*", 2) + std::string(last_labels(name, ce));
-                    bool wild_covered = false;
+                    std::vector<proof_record> nsec;
                     for (const proof_set& p : ps)
                         if (p.type == type::NSEC)
                             for (const std::string& rd : p.rdata)
-                            {
-                                size_t i = 0;
-                                while (i < rd.size() && rd[i])
-                                    i += 1 + static_cast<uint8_t>(rd[i]);
-                                if (i < rd.size() && nsec_covers(p.owner, std::string_view(rd.data(), i + 1), wild))
-                                    wild_covered = true;
-                            }
-                    // A wildcard's expansion needs only the span over the name; NXDOMAIN needs the wildcard's too.
-                    proven = positive ? true : wild_covered;
+                                nsec.push_back(proof_record{type::NSEC, p.owner, rd});
+                    proven = nsec_deny(name, j.qtype, positive, nodata, nsec);
                 }
                 // NSEC3: the name's hash itself (NODATA), or the closest encloser's, a span over the next closer
                 // name's and over the wildcard's (NXDOMAIN).
@@ -509,7 +469,7 @@ void resolver::evaluate(job& j, int64_t now_ms)
                         if (p.type == type::NSEC3)
                             for (const std::string& rd : p.rdata)
                                 n3.push_back(nsec3_record{nsec3_owner_hash(p.owner), rd});
-                    const nsec3_denial d = nsec3_deny(name, j.qtype, positive, j.final_rc == rcode::NOERROR,
+                    const nsec3_denial d = nsec3_deny(name, j.qtype, positive, nodata,
                                                       expanded ? int{expanded_labels} : -1, n3, j.b->checks);
                     proven = d.proven;
                     opt_out = d.opt_out;

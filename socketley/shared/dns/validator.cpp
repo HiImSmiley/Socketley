@@ -573,10 +573,69 @@ nsec3_denial nsec3_deny(std::string_view name, uint16_t qtype, bool positive, bo
                 break;
             d.opt_out = nc->opt_out();
             const std::string wild = std::string("\x01*", 2) + std::string(encloser);
+            // NODATA from a wildcard: its own record there, without the type (RFC 5155 7.2.5, 8.7).
+            if (nodata)
+                if (const nsec3_fields* w = matches(wild))
+                {
+                    d.proven = !bitmap_has(w->bitmap, qtype) && !bitmap_has(w->bitmap, type::CNAME);
+                    break;
+                }
             d.proven = covers(wild) != nullptr || (nodata && d.opt_out);
         }
     d.spent = d.spent && !d.proven;
     return d;
+}
+
+bool nsec_deny(std::string_view name, uint16_t qtype, bool positive, bool nodata, const std::vector<proof_record>& records)
+{
+    // Each record's next name and type bitmap; a record that does not read is passed over.
+    const auto split = [](std::string_view rd, std::string_view& next, std::string_view& bm) {
+        size_t i = 0;
+        while (i < rd.size() && rd[i])
+            i += 1 + static_cast<uint8_t>(rd[i]);
+        if (i >= rd.size())
+            return false;
+        next = rd.substr(0, i + 1);
+        bm = rd.substr(i + 1);
+        return true;
+    };
+    const auto lacks = [&](std::string_view bm) { return !bitmap_has(bm, qtype) && !bitmap_has(bm, type::CNAME); };
+    std::string_view covering_owner, covering_next, next, bm;
+    for (const proof_record& r : records)
+    {
+        if (!split(r.rdata, next, bm))
+            continue;
+        if (!positive && nodata && r.owner == name && lacks(bm))
+            return true;
+        if (nsec_covers(r.owner, next, name))
+        {
+            covering_owner = r.owner;
+            covering_next = next;
+        }
+    }
+    if (covering_owner.empty())
+        return false;
+    // A wildcard's expansion needs only the span over the name.
+    if (positive)
+        return true;
+    // The closest encloser: the longest ancestor of the name the covering span's ends share.
+    int ce = 0;
+    for (int l = label_count(name) - 1; l >= 0 && ce == 0; --l)
+    {
+        const std::string_view a = last_labels(name, l);
+        if (is_subdomain(covering_owner, a) || is_subdomain(covering_next, a))
+            ce = l;
+    }
+    const std::string wild = std::string("\x01*", 2) + std::string(last_labels(name, ce));
+    for (const proof_record& r : records)
+    {
+        if (!split(r.rdata, next, bm))
+            continue;
+        // NXDOMAIN: no wildcard there to answer it; NODATA: the wildcard there, without the type (RFC 4035 3.1.3.4).
+        if (nsec_covers(r.owner, next, wild) || (nodata && r.owner == wild && lacks(bm)))
+            return true;
+    }
+    return false;
 }
 
 no_ds_proof prove_no_ds(std::string_view zone, const std::vector<proof_record>& records, validation_budget& budget)
