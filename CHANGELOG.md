@@ -70,6 +70,9 @@ Sixteen refusals are new, and a setup that relied on what they refuse needs a ch
   where `write = *`; an SMB Security Descriptor set or given at a create is refused
   (STATUS_ACCESS_DENIED) unless it says what the rights already do, and
   `versions = off` in a share file is refused as not taken yet.
+- a storage runtime gives its users and their passwords' hashes (storage_rpc's
+  `users`) to the daemon and to idp runtimes alone; another runtime's script that
+  asked for them is answered `AccessDenied`.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -858,6 +861,29 @@ Three more come with the fleet:
   true while one holds a session that is neither signed out nor expired.
 - **`socketley.search.live`**: a script of any runtime sets live fields as `PATCH x-socketley-live` does, one
   document's field or a batch, so a server or game script says `online` as a client connects and goes.
+- **What protects a storage's files**: `--clamav` streams every object written (S3,
+  WebDAV, a drive) to clamd once its write is answered; what clamd finds is tagged
+  `socketley-av=<name>` and read by admins alone (403, STATUS_VIRUS_INFECTED,
+  NFS4ERR_ACCESS), what it could not scan is tagged `unscanned` and let in. A share's
+  `audit = off|writes|all` writes who made, wrote, renamed, removed or read which file,
+  sign-ins and refusals, to `<dir>/.fs/audit.*`, to the share file's `audit_targets`
+  through the notifier's outbox and into a bucket's server access log, shown by
+  `socketley <storage> audit`; `worm = 10y` keeps a share's files from being
+  overwritten or removed for that long, by an object lock retention. Metrics
+  `socketley_storage_av_total`, alerts in `examples/storage/protection.rules`.
+- **Renames without copies**: a CopyObject with `x-socketley-move: true` renames its
+  source in a socketley storage; the sync runtime asks it for a file renamed here,
+  a cluster sends a drive's rename as one, and mail renames an IMAP folder's
+  messages with one request. A cluster also carries a file's attributes, extended
+  attributes and named streams.
+- **storage_rpc version 5** for other runtimes: move, a folder's move, what changed
+  since, a file's versions and their restore, the drives' sessions, judged as the
+  user an idp access token names or as the asking runtime on a bucket of its own.
+- **`shared/storage/s3_client`**: sync, the metrics archive and replication sign and
+  put through one client.
+- **The dashboard's Drives dialog** shows what clamd found and what `worm` refused,
+  the audit, and edits the share file (`socketley <storage> share-file --set`), checked
+  whole before it is written.
 - **The network drives as Windows and macOS expect them**: Previous Versions and
   `@GMT-…` paths open a file or a folder as it was (versioned buckets), a recycle
   view (`#recycle`, `recycle_name`) where a removed file is read, dragged out to

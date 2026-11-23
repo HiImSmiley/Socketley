@@ -10577,6 +10577,58 @@ so does
 .BR import . See
 .BR "Network drives" .
 .TP
+.BI \-\-nfs " port" "\fR|\fP" address:port
+Serves the shares whose
+.B protocols
+name
+.B nfs
+over NFSv4.1 and 4.2 (TCP) on this port, such as
+.B 2049
+or
+.BR 192.168.1.10:2049 ,
+on the first shard. A client without a TLS certificate is the share's
+.B squash
+user, and only from the addresses its
+.B from
+names; with
+.BR \-\-tls ,
+a client that asks for RPC over TLS (RFC 9289,
+.BR "mount -o xprtsec=tls" )
+is served over TLS, and one whose certificate
+.B \-\-ca
+verifies
+.RB ( xprtsec=mtls )
+is the user its name maps to by the share's
+.BR tls_user ,
+from anywhere. Changed like
+.BR \-\-smb .
+See
+.BR "Network drives" .
+.TP
+.BI \-\-clamav " host:port" "\fR|\fP" socket
+The clamd every object written is streamed to (INSTREAM), once its write was
+answered: a PUT, a multipart upload, a copy, a file a drive committed. What clamd
+finds is the version's tag
+.BI socketley\-av= name\fR,
+and reading it is refused to all but an admin: S3 and WebDAV answer 403 naming
+it, SMB STATUS_VIRUS_INFECTED, NFS NFS4ERR_ACCESS. A file clamd did not scan (it
+did not answer within five minutes, the file is past its
+.BR StreamMaxLength ,
+it is sealed with a client's key) is tagged
+.B socketley\-av=unscanned
+and let in, as mail lets a message in that clamd did not scan, and the log says
+why. Two files are streamed at a time per shard, and up to 10,000 wait; past that
+a file is tagged unscanned. Bytes found clean lately are not streamed again for a
+rename or copy of them. A share's
+.B av = off
+keeps its files from clamd. An admin releases a false alarm by removing the tag
+.RB ( "aws s3api delete-object-tagging" ).
+Both are in the audit. The form and the error are mail's
+.BR \-\-clamav .
+.B import
+changes it while the runtime runs. See
+.BR "Network drives" .
+.TP
 .BI \-\-shares " file"
 Names the share file of the network drives, an absolute path: which buckets, or
 folders of them, the drives offer as shares, under which names, and to whom.
@@ -11271,6 +11323,17 @@ CopyObject each carry at most 5 GiB, as in S3: a larger copy is
 and is made with UploadPartCopy. An object of parts is at most 5 TiB, and so is
 an object another node of the cluster or a replication sends in one request. A
 key is at most 1024 bytes.
+.PP
+A CopyObject with the header
+.B "x\-socketley\-move: true"
+whose source is in the same bucket, names no version, and whose bucket keeps no
+versions, renames its source rather than copy it, with no byte copied, and
+answers
+.BR "x\-socketley\-moved: true" ;
+it is judged as the copy's GetObject and PutObject and a DeleteObject of the
+source. Anything else with the header is the copy S3 makes, and the client then
+deletes the source itself, as any S3, which ignores the header, has it do. The sync
+runtime asks it when a file is renamed.
 .SS Uploads by form
 A POST to a bucket with a
 .B multipart/form\-data
@@ -15688,8 +15751,63 @@ The text the list shows beside it.
 .B protocols
 .BR smb ,
 .B webdav
-or both, the protocols it is offered over; both without it. NFS, SFTP and FTP
-are refused by name, as this release serves none.
+.B nfs
+or a list of them, the protocols it is offered over; all of them without it.
+SFTP and FTP are refused by name, as this release serves neither. A share over
+NFS needs
+.B squash
+and
+.BR from ,
+or
+.B tls_user
+for clients with certificates.
+.TP
+.B squash
+The user (an access key of the credentials) every NFS client from the share's
+.B from
+without a certificate is, whatever uid AUTH_SYS claims, which proves nothing; the
+uid is shown back only as the owner of what it sees.
+.TP
+.B tls_user
+A list of
+.IB name : user
+pairs: the user an NFS client whose certificate
+.B \-\-ca
+verified, by its subject's CN, is;
+.B *
+for any name, and a name no pair has is the user of that name.
+.TP
+.B audit
+.BR off ,
+.B writes
+(without it) or
+.BR all :
+what of the share goes into the audit. writes: sign-ins and those refused,
+sign-outs, files made, written (at each commit) and renamed or removed,
+attributes set, refusals; all adds every open for reading. See
+.B Protection
+below.
+.TP
+.B av
+.B off
+keeps what is written through the share from
+.BR \-\-clamav 's
+clamd, such as a share of backups; on without it.
+.TP
+.B worm
+A duration from
+.B 1m
+to
+.B 100y
+.RB ( 30d ,
+.BR 10y ):
+a file written through the share can be neither overwritten nor removed for that
+long. Each commit gives the version a COMPLIANCE retention that long (never a
+shorter one than it has), and while it holds, an open to change it, a rename and a
+removal through the drives are refused (ACCESS_DENIED) and audited; a folder of
+the share is not renamed at all. Over S3 the retention holds as S3's object lock
+does: an overwrite makes a new version and the held one stays. Give it a bucket
+that keeps versions; in one that does not, only the drives hold it.
 .TP
 .BR read ", " write ", " admin
 Users, by the names their credentials have,
@@ -15771,8 +15889,23 @@ versions has none.
 .PP
 A share name is up to 80 characters, none of
 .BR "\e / : * ? \(dq < > | [ ]" ,
-and the same in any case. Settings the drives do not act on yet (recycle bins' expiry, Time Machine and others) are refused by name, so a
-file never seems to do what it does not.
+and the same in any case. Before the first share, the file may name
+.B audit_targets
+(see
+.BR Protection ).
+Settings the drives do not act on yet
+.RB ( recycle ,
+.BR quota ,
+.BR home ,
+.BR hide_dot ,
+.BR veto ,
+.BR extensions_denied ,
+.BR max_file ,
+.BR encrypt ,
+.BR bind_user ,
+.BR mesh_login ,
+.BR lock_home )
+are refused by name, so a file never seems to do what it does not.
 .PP
 Over WebDAV, a path under
 .B /~dav/
@@ -15857,8 +15990,12 @@ it, in U+F001 to U+F029, as macOS and the Linux client's
 show it, and that name opens the key; a key no Windows name can stand for, such as
 one with an empty name (\(lqa//b\(rq), is left out of the listing. A file's
 .B ::$DATA
-stream is the file itself; any other stream, such as the Zone.Identifier Windows
-writes beside a download, is refused, so no stream becomes a key.
+stream is the file itself; any other,
+.BI file: name\fR,
+such as the Zone.Identifier Windows writes beside a download or a Mac's resource
+fork, is kept beside the file under its file id (up to 64 MiB each, the small ones
+in its header), goes with it when it is renamed and is listed with it, so no
+stream becomes a key.
 .PP
 A file is written at any offset into a file of the bucket's
 .IR tmp/ ,
@@ -15969,12 +16106,8 @@ and Explorer's
 .B \e\eserver
 list the shares a user may see.
 .PP
-Not yet: a directory is granted no lease, a rename in a bucket that
-keeps versions is refused as NOT_SUPPORTED, an object
-stored encrypted, compressed or in a tier is read through S3 or
-.B /~dav/
-only, and the free space a client sees is the disk's under
-.BR \-\-dir .
+Not yet: a folder's rename in a bucket that keeps versions is refused as
+NOT_SUPPORTED (a file's is made by a copy).
 .PP
 SMB on port 445 does not belong on the Internet: bots scan it without pause, and
 many providers block it, and whoever records an NTLM sign-in may guess its
@@ -15995,6 +16128,124 @@ together on every shard and with
 on the first: past ten within a quarter hour, a sign-in from there is answered
 STATUS_ACCOUNT_LOCKED_OUT without its password being checked, until the quarter
 hour ends.
+.PP
+.B Kerberos.
+With
+.B \-\-idp
+naming an idp runtime that runs a KDC
+.RB ( "\-\-kerberos 88" ),
+SMB offers Kerberos beside NTLM: a client with a ticket for
+.BI cifs/ domain
+(MIT
+.BR "kinit alice@EXAMPLE.COM" ,
+whose password is one of the account's device passwords, then
+.B "smbclient \-\-use\-kerberos=required"
+or
+.BR "mount \-t cifs \-o sec=krb5" )
+signs in in one round, its session the storage's user of the account's name.
+The storage reads the idp's keytab, looked at again once a minute. A client that
+cannot reach the KDC, as a Windows laptop outside its network, sends its
+Kerberos messages inside SESSION_SETUP (IAKerb), and the storage hands them to the
+idp. Without the keytab, only NTLM is offered.
+.PP
+.B NFS.
+With
+.BR \-\-nfs ,
+the shares naming
+.B nfs
+are folders of one tree,
+.BR "mount \-t nfs4 \-o vers=4.2 host:/fotos /mnt/fotos" ,
+with the same opens, share modes, byte-range locks and commits as SMB, so a file
+open over one is seen open over the other. NFSv4.1 and 4.2: sessions with a reply
+cache per slot, OPEN, READ, WRITE, COMMIT, LOCK, RENAME, symbolic links, COPY and
+CLONE inside the server (\fBcp \-\-reflink\fP and
+.BR copy_file_range (2)
+send no bytes), SEEK, ALLOCATE, DEALLOCATE and READ_PLUS for sparse files, and
+extended attributes
+.RB ( user.* ,
+the object's
+.BR x\-amz\-meta\-* ).
+A file handle carries its file's id and a MAC under
+.IR <dir>/.fs/fh.key ,
+so a client can neither forge one nor lose it to a rename. A client is forgotten
+after two leases (90 seconds each) without a request, its opens committed and
+closed; after a restart a client opens again. No delegations, no callback channel.
+AUTH_SYS proves nothing, so its uid only says who owns what the client sees: the
+client is the share's
+.B squash
+user from its
+.BR from ,
+or, over TLS with a certificate, the user
+.B tls_user
+maps its name to.
+.PP
+.B Protection.
+Every share's audit
+.RB ( audit ,
+writes without it) is a JSON line per action, with the user, the device of its
+password, the Kerberos principal, the protocol, the address, the share, bucket,
+key, the new name of a rename, the result and a detail (a file's size, what clamd
+named): signin, signin_refused, signout, create, write, attributes, read (all),
+rename, remove, refused (a read held back for a virus), worm_refused, virus and
+unscanned. Each is appended to
+.IR <dir>/.fs/audit.<shard>
+(0600, kept as that file and the
+.B .1
+before it, 4 MiB each), shown by
+.BR "socketley <storage> audit" ,
+sent through the notifier's outbox (at least once, across a crash) to every
+.B \-\-notify\-targets
+target the share file names in
+.B audit_targets = siem, stream
+before its first share (a webhook, a stream or a broker topic, as for a bucket's
+events), and written into a bucket's server access log, when it has one
+(PutBucketLogging), with the operation
+.BR DRIVE. <protocol> . <ACTION>
+such as
+.BR DRIVE.SMB.RENAME .
+The audit holds names of people and files: give its targets and logs the
+retention your rules ask for (a stream's retention, a log bucket's lifecycle).
+With
+.BR \-\-clamav ,
+what clamd finds in a file is held from reading (see the flag); with a share's
+.BR worm ,
+what was written is held from change. Neither trusts the client: an attacker
+with a device password can remove what its user may remove, and versions, the
+recycle view and
+.B worm
+are what bring it back.
+.B examples/storage/protection.rules
+alerts on what clamd finds and on refused changes, through a metrics runtime.
+.PP
+.B A cluster.
+Opens, share modes, byte-range locks and leases are each node's own: two clients
+on two nodes editing one file get the later save as the latest version, the other
+kept as a version where the bucket keeps them. A change that arrives from another
+node breaks the leases of this node's clients as any other change does, and a
+file one of them has unsaved changes in becomes a conflict copy when it is
+saved. A drive's rename travels as a rename, not as the file's bytes: a node with
+the same bytes under the old name renames them too, one without asks for them. A
+file's attributes, times and extended attributes, and its named streams up to
+1 MiB (a larger one stays on its node, which the log says), go to the other
+nodes; its file id is in its header and the same everywhere. Durable handles do
+not move to another node.
+.PP
+.B "socketley <storage> audit"
+.RI [ count ]
+.RB [ \-\-user
+.IR name ]
+.RB [ \-\-action
+.IR action ]
+.RB [ \-\-json ]
+prints every shard's latest audit lines (50 without a count), newest last.
+.B "socketley <storage> share\-file"
+prints the share file, and
+.B "share\-file \-\-set"
+.I text
+replaces it with
+.I text
+once it reads whole (the line that is wrong said otherwise), as the dashboard's
+editor does.
 .SS Git repositories
 The page's Sync section keeps git repositories in a library.
 Each repository is pulled when it is added, whenever its user asks, and on its own
@@ -16537,11 +16788,18 @@ and
 .B _commits_total
 (result: ok, conflict, quota, failed),
 .B _moves_total
-(kind: file, dir, clone, ranged, pumped) and
+(kind: file, dir, clone, ranged, pumped),
 .BR _staged_bytes ,
+.B _audit_lines_total
+and
+.BR _worm_refused_total ,
 each
 .B socketley_storage_share_
-before its name.
+before its name, and
+.B \-\-clamav
+adds
+.B socketley_storage_av_total
+(result: clean, found, unscanned).
 Every other
 .B stats
 figure is exported as
@@ -18600,6 +18858,15 @@ is never.
 .IP
 Between walks, inotify reports which files changed. A file is carried once it
 is written and closed, moved in or touched. It is removed once it is deleted. A
+file renamed inside the directory, which the storage holds under its old name as
+it is, is renamed there with a CopyObject asking
+.B "x\-socketley\-move"
+(see
+.BR "STORAGE FLAGS" ),
+so its bytes are not carried again; a storage that copies it instead has the old
+key removed after, and stats counts the renames in
+.BR moved .
+A
 directory that appears or disappears, or more events than the kernel keeps,
 causes a walk. When inotify is not available or its watches run out
 .RB ( fs.inotify.max_user_watches ),
