@@ -437,7 +437,7 @@ void nats_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         const size_t before = in.size();
         if (!op(c, in))
             break;
-        c->in.erase(0, before - in.size());
+        c->in.consume(before - in.size());
     }
     if (c->in.size() > max_payload + max_line + 64)
     {
