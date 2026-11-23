@@ -1407,3 +1407,30 @@ TEST_CASE("a word of many documents ranked for a few: their positions looked up 
         CHECK(v(whole.begin(), whole.begin() + 3) == v{"a", "b", "c"});
     }
 }
+
+TEST_CASE("a replaced document ranks by the positions of its new version, not those its older segment still holds")
+{
+    // Each word in 150 more documents alone: the two holding both are ranked by a lookup of each word's entries per
+    // document, not by a table of the words' every entry.
+    auto ix = memory_index();
+    std::vector<std::string> first = {R"({"id":"a","t":"alpha one two three beta"})", R"({"id":"b","t":"alpha beta"})"};
+    for (int i = 0; i < 150; ++i)
+    {
+        first.push_back(R"({"id":"x)" + std::to_string(i) + R"(","t":"alpha filler"})");
+        first.push_back(R"({"id":"y)" + std::to_string(i) + R"(","t":"filler beta"})");
+    }
+    add(*ix, first);
+    const auto top2 = [&] {
+        const auto got = ids(*ix->current(), q("alpha beta"));
+        return got.size() >= 2 ? v{got[0], got[1]} : got;
+    };
+    CHECK(top2() == v{"b", "a"});
+    // The new versions in a second segment, the old ones deleted in the first: near and far change places.
+    add(*ix, {R"({"id":"a","t":"alpha beta"})", R"({"id":"b","t":"alpha one two three beta"})"});
+    CHECK(top2() == v{"a", "b"});
+    // A third version of the far one, nearer than the near one's: from the third segment, not the second's.
+    add(*ix, {R"({"id":"b","t":"beta alpha"})"});
+    CHECK(top2() == v{"a", "b"});
+    add(*ix, {R"({"id":"a","t":"alpha two three beta"})"});
+    CHECK(top2() == v{"b", "a"});
+}
