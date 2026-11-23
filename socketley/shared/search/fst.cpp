@@ -172,6 +172,7 @@ bool fst_reader::read_node(uint64_t at, node& n) const
     if (at >= m_b.size())
         return false;
     size_t p = static_cast<size_t>(at);
+    n.start = at;
     const auto flags = static_cast<uint8_t>(m_b[p++]);
     n.final = flags & 1;
     n.final_out = 0;
@@ -183,12 +184,13 @@ bool fst_reader::read_node(uint64_t at, node& n) const
     return true;
 }
 
-bool fst_reader::read_transition(const node&, uint32_t, uint8_t& b, uint64_t& out, uint64_t& target, size_t& at) const
+bool fst_reader::read_transition(const node& n, uint32_t, uint8_t& b, uint64_t& out, uint64_t& target, size_t& at) const
 {
     if (at >= m_b.size())
         return false;
     b = static_cast<uint8_t>(m_b[at++]);
-    return get_varint(m_b, at, out) && get_varint(m_b, at, target) && target < m_b.size();
+    // A node is written after every node it leads to, so a target lies before it: damaged bytes cannot make a cycle.
+    return get_varint(m_b, at, out) && get_varint(m_b, at, target) && target < n.start;
 }
 
 std::optional<uint64_t> fst_reader::get(std::string_view key) const

@@ -106,6 +106,7 @@ private:
         uint64_t final_out{0};
         uint32_t count{0};
         size_t trans{0};   // where its transitions start
+        uint64_t start{0};
     };
     bool read_node(uint64_t at, node& n) const;
     // The `i`th transition of `n`: false where the bytes are damaged.
