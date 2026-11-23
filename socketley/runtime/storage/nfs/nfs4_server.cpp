@@ -162,7 +162,8 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::not_dir:       return notdir;
         case fs::fs_err::is_dir:        return isdir;
         case fs::fs_err::not_empty:     return notempty;
-        case fs::fs_err::access:        return access;
+        case fs::fs_err::access:
+        case fs::fs_err::virus:         return access;
         case fs::fs_err::sharing:       return share_denied;
         case fs::fs_err::lock_conflict: return denied;
         case fs::fs_err::name_invalid:  return badname;

@@ -16,6 +16,12 @@
 # an IAM group (aws iam add-user-to-group), * everyone signed in. A right is given
 # beside what IAM and the bucket's policy give, through this share only: a policy's Deny still
 # refuses, and S3 sees no change.
+#
+# What clients do goes into the audit (audit = writes, the default: sign-ins, changes, refusals;
+# all: opens for reading too; off: nothing), read with `socketley nas audit`. The lines also go to the
+# --notify-targets named here, a SIEM's webhook or a stream (siem https://siem.example/hook in that file),
+# and into a bucket's server access log where one is set (aws s3api put-bucket-logging).
+audit_targets = siem
 
 # The family's photos: everyone the bucket's policy lets in, from the home network only.
 [Fotos]
@@ -24,13 +30,17 @@ comment = Family photos
 from    = 192.168.1.0/24
 
 # A folder of the club's bucket for the scanner's uploads: read-only to the treasurer, written by the
-# scanner's own user, and not listed, so it is reached by its name: \\nas\eingang.
+# scanner's own user, and not listed, so it is reached by its name: \\nas\eingang. Every open is
+# audited, and a scanned receipt can be neither changed nor removed for ten years (worm, held by an
+# object lock retention; the bucket keeps versions: aws s3api put-bucket-versioning).
 [eingang]
 bucket     = verein
 prefix     = scans/
 read       = kasse
 write      = scanner
 browseable = off
+audit      = all
+worm       = 10y
 
 # The club's documents, which every member may read and the board may change.
 [dokumente]
@@ -39,11 +49,13 @@ prefix = dokumente/
 read   = *
 write  = vorstand, kasse
 
-# The public downloads, read-only, which a guest (--anonymous) may reach too.
+# The public downloads, read-only, which a guest (--anonymous) may reach too. With --clamav every file
+# written is streamed to clamd once its write is answered; av = off leaves this share's alone.
 [downloads]
 bucket    = public
 read_only = on
 guest     = on
+av        = off
 
 # A team's files, case-sensitive for its Linux clients, every save its own version (versions = 0) and
 # the recycle view under its own name (the bucket keeps versions: aws s3api put-bucket-versioning).

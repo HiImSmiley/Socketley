@@ -145,6 +145,7 @@ constexpr row rows[] = {
     {"--nfs", "T", "text", "NFS port", "Serve the shares that name nfs, from and squash over NFSv4.1 on this port, or address:port, such as 2049 or 192.168.1.10:2049.", "Network drives"},
     {"--sftp", "T", "text", "SFTP port", "Serve the shares over SFTP and SCP on this port, or address:port, such as 2222 or 192.168.1.10:22; users sign in with their ssh_key lines, idp certificates or passwords.", "Network drives"},
     {"--shares", "T", "path", "Share file", "Which buckets and folders the network drives offer as shares, read again whenever it changes; without it every bucket is a share of its name.", "Network drives", {}, "/etc/socketley/shares"},
+    {"--clamav", "T", "text", "ClamAV", "The clamd every object written over S3, WebDAV or a network drive is streamed to once its write is answered, host:port or its socket; what it finds something in is read by an admin alone.", "Network drives", {}, "127.0.0.1:3310"},
     {"--federation", "T", "path", "Federation", "The OIDC provider and LDAP directory STS trusts.", "Storage extras"},
     {"--nodes", "T", "path", "Cluster nodes", "Make it a node of a storage cluster.", "Storage extras"},
 
@@ -534,6 +535,7 @@ constexpr state_key_row state_keys[] = {
     {"--nfs", "nfs"},
     {"--sftp", "sftp"},
     {"--shares", "shares"},
+    {"--clamav", "clamav"},
     {"--federation", "federation"},
     {"--nodes", "nodes"},
     {"--zone", "zones"},

@@ -4015,12 +4015,18 @@ std::function<void(st, std::string)> object_store::noted_header(const bucket& b,
                                                                 const header_change& c,
                                                                 std::function<void(st, std::string)> cb)
 {
-    // A node of a cluster sends a version's lock on to the others too, which is no event.
-    const bool lock = m_mirror && (c.what == header_change::kind::retention || c.what == header_change::kind::legal_hold);
+    // A node of a cluster sends a version's lock, and the file layer's fields and a file's extended attributes, on to
+    // the others too, which is no event.
+    const bool lock = m_mirror && (c.what == header_change::kind::retention || c.what == header_change::kind::legal_hold ||
+                                   c.what == header_change::kind::fs || c.what == header_change::kind::meta);
     if ((!b.notify && !b.replication && !m_mirror) || !m_sink || (c.what != header_change::kind::tags && !lock))
         return cb;
     const uint16_t bit = lock ? 0 : c.value.empty() ? ev_tagging_del : ev_tagging_put;
-    const uint8_t lock_change = !lock ? 0 : c.what == header_change::kind::retention ? 1 : 2;
+    const uint8_t lock_change = !lock                                         ? 0
+                              : c.what == header_change::kind::retention  ? 1
+                              : c.what == header_change::kind::legal_hold ? 2
+                              : c.what == header_change::kind::fs         ? 3
+                                                                          : 4;
     return [this, bucket = b.name, key = std::string(key), who = c.who, bit, lock_change, value = c.value,
             cb = std::move(cb)](st s, std::string id)
     {

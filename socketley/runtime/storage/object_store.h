@@ -460,7 +460,8 @@ struct change_note
     // A new version's tags, in the encoding of tags_of(), and the replication status it was written with.
     std::string tags;
     std::string replication;
-    // A version's retention (1) or legal hold (2) changed rather than an event, to the value of its extra entry.
+    // A version's retention (1), legal hold (2), file layer fields (3) or user metadata entry (4) changed rather than an
+    // event, to the value of its extra entry (header_change::value).
     uint8_t     lock_change{0};
     std::string lock_value;
     // A delete marker's or a removal's stamp, which the other nodes of a cluster make it with.

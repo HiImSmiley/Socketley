@@ -236,6 +236,33 @@ public:
 
     uint64_t size() const override { return m_size; }
     void set_writer(std::string user) { m_writer = std::move(user); }
+    // Who opened it through which share, whom the audit names for its commits and whose `worm` holds them.
+    void set_share(const fs::who& w, const fs::share& s)
+    {
+        m_who = w;
+        m_share = std::make_unique<fs::share>(s);
+    }
+
+    // A commit made the object `key` (the file's, or a conflict copy's): its events, the audit's line, `worm`'s hold.
+    void committed(const std::string& key, const object_meta& meta)
+    {
+        const bool existed = m_under >= 0 || m_decoded || m_committed_meta.size || !m_under_meta.etag().empty() ||
+                             m_committed_once;
+        m_committed_once = true;
+        m_run.notify_put(m_bucket, key, meta);
+        if (!m_share)
+            return;
+        m_run.worm_hold(*m_share, key, meta);
+        if (m_share->audit == 0)
+            return;
+        fs::audit_record ar;
+        ar.action = existed ? "write" : "create";
+        ar.share = m_share->name;
+        ar.bucket = m_bucket;
+        ar.key = key;
+        ar.detail = std::to_string(meta.size);
+        m_run.audit(m_who, std::move(ar));
+    }
 
     void zero(uint64_t off, uint64_t len, std::function<void(fs::fs_err)> cb) override
     {
@@ -1679,7 +1706,7 @@ private:
                                 m_landing = false;
                                 if (pr.status == st::ok)
                                 {
-                                    m_run.notify_put(m_bucket, target, pr.meta);
+                                    committed(target, pr.meta);
                                     m_committed_meta = meta;
                                     m_committed_parts = parts;
                                     m_committed_part = part;
@@ -1878,7 +1905,7 @@ private:
         m_prior_known = true;
         // What this file held is in the object now; its blocks are given back.
         if (::ftruncate(m_fd, static_cast<off_t>(m_hdr)) < 0 || ::ftruncate(m_fd, static_cast<off_t>(m_hdr + m_size)) < 0) {}
-        m_run.notify_put(m_bucket, m_key, meta);
+        committed(m_key, meta);
         write_part_digests(meta, part, parts);
     }
 
@@ -2166,7 +2193,7 @@ private:
                 if (!q || !*alive || q->done)
                     return;
                 if (pr.status == st::ok)
-                    m_run.notify_put(m_bucket, m_key, pr.meta);
+                    committed(m_key, pr.meta);
                 end(q, err_of(pr.status));
             });
             return;
@@ -2244,6 +2271,9 @@ private:
     bool         m_decoded{false};
     // Who wrote through it, for a conflict copy's name and its log line, and when it began.
     std::string  m_writer;
+    fs::who      m_who;
+    std::unique_ptr<fs::share> m_share;
+    bool         m_committed_once{false};
     int64_t      m_versions_ms{0};
     int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
@@ -2952,6 +2982,8 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.browseable = r.browseable;
         s.grants     = grants;
         s.case_sensitive = r.case_sensitive;
+        s.audit      = r.audit;
+        s.worm_ms    = r.worm_ms;
         if (!r.recycle_name.empty() && m_run.m_store.bucket_versioning(r.bucket) != versioning::off)
             s.recycle = r.recycle_name;
         out.push_back(std::move(s));
@@ -3176,6 +3208,13 @@ void storage_backing::may_sign_in(const fs::who& w, std::function<void(int64_t)>
     });
 }
 
+void storage_backing::signed_out(const fs::who& w)
+{
+    fs::audit_record ar;
+    ar.action = "signout";
+    m_run.audit(w, std::move(ar));
+}
+
 void storage_backing::signed_in(const fs::who& w, bool held)
 {
     fs::audit_record ar;
@@ -3378,11 +3417,12 @@ void storage_backing::read_version(const fs::who& w, const fs::share& s, std::st
             cb(err_of(o.status), 0);
             return;
         }
-        if (!m_run.app_allowed(c, "GET", s.bucket, key, "versionId", &o.meta))
+        const bool held = !storage_run::av_admits(*c) && !storage_run::av_found(o.meta).empty();
+        if (held || !m_run.app_allowed(c, "GET", s.bucket, key, "versionId", &o.meta))
         {
             if (o.fd >= 0)
                 m_run.m_loop.close_fd(o.fd);
-            cb(fs::fs_err::access, 0);
+            cb(held ? fs::fs_err::virus : fs::fs_err::access, 0);
             return;
         }
         if (is_encrypted(o.meta) || is_compressed(o.meta) || is_tiered(o.meta))
@@ -3707,7 +3747,7 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
         return;
     }
     // The fs part as the header has it, its streams too, which the change writes back whole.
-    m_run.m_store.open_object(s.bucket, key, 0, [this, c, s, key, created_ns, accessed_ns, changed_ns, set_attrs, attrs,
+    m_run.m_store.open_object(s.bucket, key, 0, [this, w, c, s, key, created_ns, accessed_ns, changed_ns, set_attrs, attrs,
                                                  cb](open_result o)
     {
         if (o.fd >= 0)
@@ -3743,9 +3783,25 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
         // A staging of the key on this shard (the file is being written) commits these too.
         if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
             live->take_fs(fs);
-        m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [cb](st r, std::string)
+        // A change of the attributes is audited; one of the times alone, which every save makes, is not.
+        const bool attributes = fs.attrs != before.attrs || fs.has_attrs != before.has_attrs;
+        m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, w, s, key, attributes, attrs = fs.attrs, cb](st r, std::string)
         {
-            cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
+            const fs::fs_err e = r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r);
+            if (attributes && s.audit)
+            {
+                char hex[11];
+                std::snprintf(hex, sizeof hex, "0x%08x", attrs);
+                fs::audit_record ar;
+                ar.action = "attributes";
+                ar.share = s.name;
+                ar.bucket = s.bucket;
+                ar.key = key;
+                ar.result = fs::name_of(e);
+                ar.detail = hex;
+                m_run.audit(w, std::move(ar));
+            }
+            cb(e);
         });
     });
 }
@@ -3918,7 +3974,7 @@ void storage_backing::write_stream(const fs::who& w, const fs::share& s, std::st
             m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, s, fid, name, cb](st r, std::string)
             {
                 if (r == st::ok)
-                    m_run.m_store.stream_remove(s.bucket, fid, name, [](st) {});
+                    m_run.stream_put(s.bucket, fid, name, {}, true, [](st) {});
                 cb(r == st::metadata_too_large ? fs::fs_err::too_large : err_of(r));
             });
         });
@@ -3934,9 +3990,9 @@ void storage_backing::write_stream(const fs::who& w, const fs::share& s, std::st
         }
         const uint64_t fid = file_id_of(m, s.bucket, key);
         if (remove)
-            m_run.m_store.stream_remove(s.bucket, fid, name, [cb](st r2) { cb(err_of(r2)); });
+            m_run.stream_put(s.bucket, fid, name, {}, true, [cb](st r2) { cb(err_of(r2)); });
         else
-            m_run.m_store.stream_write(s.bucket, fid, name, std::move(data), [cb](st r2)
+            m_run.stream_put(s.bucket, fid, name, std::move(data), false, [cb](st r2)
             {
                 cb(r2 == st::too_large ? fs::fs_err::too_large : err_of(r2));
             });
@@ -4235,6 +4291,34 @@ void storage_backing::read(const fs::who& w, const fs::share& s, std::string key
     });
 }
 
+void storage_run::read_object_bytes(int fd, uint64_t data_off, const object_meta& m, uint64_t off, uint32_t len,
+                                    char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
+{
+    // Bytes stored sealed, packed or in a tier are decoded from a descriptor of their own, which the decoder closes.
+    if (is_encrypted(m) || is_compressed(m) || is_tiered(m))
+    {
+        const int own = is_tiered(m) ? -1 : ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (!is_tiered(m) && own < 0)
+        {
+            cb(fs::fs_err::io, 0);
+            return;
+        }
+        storage_staging::read_decoded(*this, own, data_off, m, off, len, dst, std::move(cb));
+        return;
+    }
+    if (off >= m.size)
+    {
+        cb(fs::fs_err::ok, 0);
+        return;
+    }
+    const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(len, m.size - off));
+    if (!m_io.pread(fd, dst, n, data_off + off, [cb](int64_t r)
+        {
+            cb(r < 0 ? fs::fs_err::io : fs::fs_err::ok, r < 0 ? 0 : static_cast<uint32_t>(r));
+        }))
+        cb(fs::fs_err::io, 0);
+}
+
 void storage_backing::read_into(const fs::who& w, const fs::share& s, std::string key, uint64_t off, uint32_t len,
                                 char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
 {
@@ -4255,6 +4339,11 @@ void storage_backing::read_into(const fs::who& w, const fs::share& s, std::strin
         if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &o.meta))
         {
             done(fs::fs_err::access);
+            return;
+        }
+        if (!storage_run::av_admits(*c) && !storage_run::av_found(o.meta).empty())
+        {
+            done(fs::fs_err::virus);
             return;
         }
         // Bytes stored sealed, packed or in a tier: their plaintext, as S3 and WebDAV give it.
@@ -4318,7 +4407,7 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
     bw.flag(ask.directory);
     bw.flag(ask.may_wait);
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.handle_call("H" + bw.take(), [this, alive, c, s, key, id, ask, cb](fs::fs_err e, std::string_view more)
+    m_run.handle_call("H" + bw.take(), [this, alive, w, c, s, key, id, ask, cb](fs::fs_err e, std::string_view more)
     {
         if (alive.expired() || !*alive.lock())
             return;
@@ -4348,25 +4437,66 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
             cb(fs::fs_err::ok, h, got);
             return;
         }
+        // An open that would change a file a share's `worm` holds is refused, and audited.
+        const bool changes = (ask.uses & (fs::use_write | fs::use_delete)) || ask.overwrite;
+        const bool worm = changes && s.worm_ms > 0;
         if (!(ask.uses & fs::use_read))
         {
-            if (!got.flushed)
+            if (!got.flushed && !worm)
             {
                 cb(fs::fs_err::ok, h, got);
                 return;
             }
-            m_run.m_store.stat_object(s.bucket, key, [h, cb, got, found](st r, const object_meta& m) mutable
+            m_run.m_store.stat_object(s.bucket, key, [this, w, s, key, h, cb, got, found](st r, const object_meta& m) mutable
             {
                 if (r == st::ok && !is_delete_marker(m))
+                {
+                    if (m_run.worm_refuses(w, s, key, m, "open"))
+                    {
+                        cb(fs::fs_err::access, nullptr, {});
+                        return;
+                    }
                     found(got, m);
+                }
                 cb(fs::fs_err::ok, h, got);
             });
             return;
         }
-        m_run.m_store.open_object(s.bucket, key, 0, [h, cb, got, found](open_result o) mutable
+        m_run.m_store.open_object(s.bucket, key, 0, [this, w, s, key, c, h, cb, got, found](open_result o) mutable
         {
             if (o.status == st::ok && !is_delete_marker(o.meta))
+            {
+                // What clamd found something in is read by an admin alone (share_P76 6.9).
+                const std::string virus = storage_run::av_found(o.meta);
+                if ((!virus.empty() && !storage_run::av_admits(*c)) || m_run.worm_refuses(w, s, key, o.meta, "open"))
+                {
+                    if (!virus.empty() && s.audit)
+                    {
+                        fs::audit_record ar;
+                        ar.action = "refused";
+                        ar.share = s.name;
+                        ar.bucket = s.bucket;
+                        ar.key = key;
+                        ar.result = "virus";
+                        ar.detail = virus;
+                        m_run.audit(w, std::move(ar));
+                    }
+                    if (o.fd >= 0)
+                        m_run.m_loop.close_fd(o.fd);
+                    cb(virus.empty() ? fs::fs_err::access : fs::fs_err::virus, nullptr, {});
+                    return;
+                }
                 found(got, o.meta);
+                if (s.audit == share_audit_all)
+                {
+                    fs::audit_record ar;
+                    ar.action = "read";
+                    ar.share = s.name;
+                    ar.bucket = s.bucket;
+                    ar.key = key;
+                    m_run.audit(w, std::move(ar));
+                }
+            }
             h->pin(std::move(o));
             cb(fs::fs_err::ok, h, got);
         });
@@ -4410,7 +4540,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         return;
     }
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.m_store.open_tmp(s.bucket, [this, alive, c, s, key, keep, cb, shared, writer = w.user](int fd, std::string name)
+    m_run.m_store.open_tmp(s.bucket, [this, alive, c, w, s, key, keep, cb, shared, writer = w.user](int fd, std::string name)
     {
         if (fd < 0)
         {
@@ -4437,6 +4567,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
         auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name), hdr, std::move(base),
                                                      versioned);
         stg->set_writer(writer);
+        stg->set_share(w, s);
         stg->set_versions(s.versions_ms);
         // One made meanwhile by another open is the one, and this one goes unused.
         const auto made = [this, s, key, stg, cb, shared]()
@@ -4505,17 +4636,33 @@ void storage_backing::remove(const fs::who& w, const fs::share& s, std::string k
             if (rr.status == st::ok && rr.existed)
                 m_run.notify_delete(s.bucket, key);
             const fs::fs_err e = rr.status == st::ok ? fs::fs_err::ok : err_of(rr.status);
-            fs::audit_record ar;
-            ar.action = "remove";
-            ar.share = s.name;
-            ar.key = key;
-            ar.result = fs::name_of(e);
-            m_run.audit(w, std::move(ar));
+            if (s.audit)
+            {
+                fs::audit_record ar;
+                ar.action = "remove";
+                ar.share = s.name;
+                ar.bucket = s.bucket;
+                ar.key = key;
+                ar.result = fs::name_of(e);
+                m_run.audit(w, std::move(ar));
+            }
             cb(e);
         });
     };
     if (key.empty() || key.back() != '/')
     {
+        // A file a share's `worm` holds stays, its removal refused and audited.
+        if (s.worm_ms > 0)
+        {
+            m_run.m_store.stat_object(s.bucket, key, [this, w, s, key, cb, gone](st r, const object_meta& m)
+            {
+                if (r == st::ok && m_run.worm_refuses(w, s, key, m, "remove"))
+                    cb(fs::fs_err::access);
+                else
+                    gone();
+            });
+            return;
+        }
         gone();
         return;
     }
@@ -4634,16 +4781,20 @@ void storage_backing::move_tree(std::shared_ptr<tree_move> t)
 void storage_backing::move(const fs::who& w, const fs::share& s, std::string from, std::string to, bool replace,
                            std::function<void(fs::fs_err)> cb)
 {
-    // Every rename, of a file or a folder, done or refused, into the audit ring as it is answered.
+    // Every rename, of a file or a folder, done or refused, into the audit as it is answered.
     cb = [this, w, s, from, to, inner = std::move(cb)](fs::fs_err e)
     {
-        fs::audit_record ar;
-        ar.action = "rename";
-        ar.share = s.name;
-        ar.key = from;
-        ar.to = to;
-        ar.result = fs::name_of(e);
-        m_run.audit(w, std::move(ar));
+        if (s.audit)
+        {
+            fs::audit_record ar;
+            ar.action = "rename";
+            ar.share = s.name;
+            ar.bucket = s.bucket;
+            ar.key = from;
+            ar.to = to;
+            ar.result = fs::name_of(e);
+            m_run.audit(w, std::move(ar));
+        }
         if (e == fs::fs_err::ok)
             ++(!from.empty() && from.back() == '/' ? m_run.m_c.drive_moves_dir : m_run.m_c.drive_moves_file);
         inner(e);
@@ -4653,6 +4804,13 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
     {
         if (to.empty() || to.back() != '/')
             to += '/';
+        // A share's `worm` holds what lies in its folders under their names.
+        if (s.worm_ms > 0)
+        {
+            ++m_run.m_c.worm_refused;
+            cb(fs::fs_err::access);
+            return;
+        }
         if (from == to || to.starts_with(from) || m_run.m_store.bucket_versioning(s.bucket) != versioning::off)
         {
             // Into itself, or a bucket that keeps versions, whose rename would be a copy of every key.
@@ -4711,14 +4869,14 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         cb(fs::fs_err::access);
         return;
     }
-    m_run.m_store.stat_object(s.bucket, from, [this, c, s, from, to, replace, cb](st r, const object_meta& m)
+    m_run.m_store.stat_object(s.bucket, from, [this, w, c, s, from, to, replace, cb](st r, const object_meta& m)
     {
         if (r != st::ok)
         {
             cb(err_of(r));
             return;
         }
-        if (!m_run.app_allowed(c, "GET", s.bucket, from, {}, &m))
+        if (!m_run.app_allowed(c, "GET", s.bucket, from, {}, &m) || m_run.worm_refuses(w, s, from, m, "rename"))
         {
             cb(fs::fs_err::access);
             return;
@@ -5114,6 +5272,11 @@ std::string storage_run::drive_stats()
     line("share_commits_quota", m_c.drive_commits_quota);
     line("share_commits_failed", m_c.drive_commits_failed);
     const auto t = m_store.totals();
+    line("av_clean", m_c.av_clean);
+    line("av_found", m_c.av_found);
+    line("av_unscanned", m_c.av_unscanned);
+    line("share_audit_lines", m_c.audit_lines);
+    line("share_worm_refused", m_c.worm_refused);
     line("share_moves_file", m_c.drive_moves_file);
     line("share_moves_dir", m_c.drive_moves_dir);
     line("share_moves_clone", t.copies_cloned);
@@ -5193,6 +5356,34 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                 row({b.name, b.name, "/", "-"});
         return out;
     }
+    // The audit's latest lines on this shard, the ring's current file and the one before it read from their ends.
+    if (v == "audit")
+    {
+        const std::string path = m_store.options().dir + "/.fs/audit." + shard;
+        std::string text;
+        for (const std::string& p : {path + ".1", path})
+        {
+            const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+                continue;
+            struct stat sb{};
+            if (::fstat(fd, &sb) == 0 && sb.st_size > 0)
+            {
+                const off_t want = std::min<off_t>(sb.st_size, 1 << 20);
+                std::string chunk(static_cast<size_t>(want), '\0');
+                const ssize_t n = ::pread(fd, chunk.data(), chunk.size(), sb.st_size - want);
+                chunk.resize(n > 0 ? static_cast<size_t>(n) : 0);
+                // A line cut by the start of the read is not one.
+                if (want < sb.st_size)
+                    chunk.erase(0, chunk.find('\n') == std::string::npos ? chunk.size() : chunk.find('\n') + 1);
+                text += chunk;
+            }
+            ::close(fd);
+        }
+        if (text.size() > (1u << 20))
+            text.erase(0, text.find('\n', text.size() - (1u << 20)) + 1);
+        return text;
+    }
     std::vector<smb::session_view> sessions;
     std::vector<smb::open_view> opens;
     if (m_smb)
@@ -5253,6 +5444,8 @@ std::string storage_run::drive_verb_join(const std::vector<std::string>& words, 
             n += static_cast<size_t>(std::strtoull(p.c_str(), nullptr, 10));
         return "disconnected " + std::to_string(n) + (n == 1 ? " connection\n" : " connections\n");
     }
+    if (v == "audit")
+        return audit_join(words, parts);
     // `--tsv`: the rows as they are, tab-separated and without a head, for the dashboard.
     if (std::find(words.begin(), words.end(), "--tsv") != words.end())
     {

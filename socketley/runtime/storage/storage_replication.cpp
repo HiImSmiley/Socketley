@@ -185,16 +185,24 @@ bool storage_run::node_change(const change_note& n, cluster_change& out) const
     if (n.lock_change)
     {
         out.kind    = 'l';
-        out.payload = encode_cluster_record({'l', {}, static_cast<uint8_t>(n.lock_change == 1
-                                                                               ? header_change::kind::retention
-                                                                               : header_change::kind::legal_hold),
-                                             n.lock_value, out.version_id});
+        const header_change::kind k = n.lock_change == 1 ? header_change::kind::retention
+                                    : n.lock_change == 2 ? header_change::kind::legal_hold
+                                    : n.lock_change == 3 ? header_change::kind::fs
+                                                         : header_change::kind::meta;
+        out.payload = encode_cluster_record({'l', {}, static_cast<uint8_t>(k), n.lock_value, out.version_id});
         return true;
     }
     if (n.event == ev_tagging_put || n.event == ev_tagging_del)
     {
         out.kind    = 'g';
         out.payload = n.tags;
+        return true;
+    }
+    // A rename is sent as one: a node with the same bytes under the old name renames them too (share_P76 6.16).
+    if (n.has_object && !n.renamed_from.empty() && out.version_id.empty())
+    {
+        out.kind    = 'v';
+        out.payload = encode_cluster_record({'v', m_cluster_self, 0, n.renamed_from + '\0' + n.etag, {}});
         return true;
     }
     if (n.has_object)

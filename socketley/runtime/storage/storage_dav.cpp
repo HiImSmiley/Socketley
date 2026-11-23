@@ -1598,9 +1598,9 @@ void storage_run::dav_proppatch(const std::shared_ptr<conn>& c, const std::strin
                 }
                 const auto done = [answer](st r) { answer(r == st::ok || r == st::no_such_key ? 207 : 500); };
                 if (props.empty())
-                    m_store.stream_remove(bucket, fid, std::string(dead_props_stream), done);
+                    stream_put(bucket, fid, std::string(dead_props_stream), {}, true, done);
                 else
-                    m_store.stream_write(bucket, fid, std::string(dead_props_stream), encode_dead(props), done);
+                    stream_put(bucket, fid, std::string(dead_props_stream), encode_dead(props), false, done);
             });
         };
         if (!fs_changed)

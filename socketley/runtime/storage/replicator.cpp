@@ -101,9 +101,11 @@ std::string node_change_name(char kind, bool has_version)
         case 'g': return "its tags";
         case 'd': return "its removal";
         case 'x': return "a version's removal";
-        case 'l': return "a version's lock";
+        case 'l': return "a version's lock or file fields";
         case 'i': return "a record of the runtime's own";
         case 'q': return "a request for a copy";
+        case 'v': return "its rename";
+        case 'a': return "a file's stream";
         default:  return "the bucket's change";
     }
 }
@@ -333,7 +335,7 @@ bool replicator::open(const std::string& dir, uint32_t shard, const outbox::chan
             ++dropped;
             return false;
         }
-        const bool node = std::string_view("pmgdxlbsiq").find(static_cast<char>(kind)) != std::string_view::npos;
+        const bool node = std::string_view("pmgdxlbsiqva").find(static_cast<char>(kind)) != std::string_view::npos;
         const bool read = node ? r.bytes(t.bucket, 4096) && r.bytes(t.key, 4096) && r.bytes(t.version_id, 4096) &&
                                      r.bytes(t.stamp, 4096) && r.bytes(t.tags, max_record_bytes)
                                : r.bytes(t.bucket, 4096) && r.bytes(t.key, 4096) && r.bytes(t.version_id, 4096) &&
@@ -908,6 +910,8 @@ void replicator::ended(lane& l, const std::shared_ptr<job>& j, outcome o, uint64
         {
             sync_taken(j->t.id, o == outcome::done);
             ++(o == outcome::done ? m_c.node_sent : m_c.node_failed);
+            if (o == outcome::done)
+                m_c.node_bytes += bytes;
             --m_node_pending;
         }
         else if (o == outcome::done)
@@ -1093,7 +1097,7 @@ http_request replicator::node_record(const lane& l, const task& t) const
     while (!path.empty() && path.back() == '/')
         path.pop_back();
     path += "/" + t.bucket;
-    if (t.node_kind == 'l' || t.node_kind == 'q')
+    if (t.node_kind == 'l' || t.node_kind == 'q' || t.node_kind == 'v')
         path = target_object_path(l.target.http, t.bucket, t.key);
     rq.body = t.tags;
     rq.head = signed_head(l, "POST", path, std::string(cluster_query) + "=",

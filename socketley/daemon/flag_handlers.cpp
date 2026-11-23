@@ -4130,6 +4130,18 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
             stg->set_shares(pa.args[++i]);
             return 0;
         }
+        // The clamd every object written is streamed to, as mail's --clamav.
+        case fnv1a("--clamav"):
+        {
+            const std::string_view next = i + 1 < pa.count ? std::string_view(pa.args[i + 1]) : std::string_view{};
+            if (next.empty() || (next.front() != '/' && next.rfind(':') == std::string_view::npos))
+            {
+                flag_out() << "--clamav requires clamd's host:port, such as 127.0.0.1:3310, or its socket's path\n";
+                return 1;
+            }
+            stg->set_clamav(pa.args[++i]);
+            return 0;
+        }
         // The endpoints buckets replicate to, a file of `name url region access_key secret` lines read at every start.
         case fnv1a("--replication-targets"):
         {

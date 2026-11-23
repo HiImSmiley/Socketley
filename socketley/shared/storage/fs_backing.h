@@ -75,6 +75,10 @@ struct share
     uint64_t    time_machine_bytes{0};
     // `squash`: the user an NFS client of the share is (fs::who::user for its requests).
     std::string squash{};
+    // `audit`: 0 nothing goes into the audit, 1 its changes, 2 its opens for reading too.
+    uint8_t     audit{1};
+    // `worm`: how long a file written through the share can be neither overwritten nor removed, 0 for no hold.
+    int64_t     worm_ms{0};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.
@@ -258,6 +262,8 @@ public:
         cb(0);
     }
     virtual void signed_in(const who& w, bool held) { (void)w, (void)held; }
+    // A signed-in session ended by its client (SMB LOGOFF), for the audit.
+    virtual void signed_out(const who& w) { (void)w; }
     // A script's word (Lua on_session, on_file): whether a signed-in session may go on, whether a file may be opened
     // as asked; allowed where there is none, and asked only when hooks_*() says there is.
     struct file_ask

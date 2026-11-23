@@ -111,6 +111,10 @@ public:
     // the new file from then on, once it reads whole.
     void set_shares(std::string_view f);
     std::string_view get_shares() const { return m_shares; }
+    // The clamd every object written is streamed to once its write was answered (--clamav), host:port or a unix
+    // socket's path; live, given to a running runtime too.
+    void set_clamav(std::string_view v);
+    std::string_view get_clamav() const { return m_clamav; }
 
     // The file of `name url region access_key secret` lines naming the endpoints buckets replicate to, read at every
     // start; none refuses every replication configuration.
@@ -220,6 +224,7 @@ private:
     std::string m_website_domain;
     std::string m_notify_targets;
     std::string m_shares;
+    std::string m_clamav;
     std::string m_replication_targets;
     std::string m_tiers_file;
     std::string m_federation_file;

@@ -82,6 +82,38 @@ void storage_run::set_cluster(cluster_config cfg)
     });
 }
 
+void storage_run::stream_put(std::string_view bucket, uint64_t fid, std::string name, std::string data, bool remove,
+                             std::function<void(st)> cb)
+{
+    // Told the other nodes once it is made here: a file's id is the same on every node, being in its header.
+    auto then = [this, b = std::string(bucket), fid, name, data_copy = m_repl.has_nodes() ? data : std::string(),
+                 remove, cb = std::move(cb)](st s) mutable
+    {
+        if (s == st::ok && m_repl.has_nodes())
+        {
+            if (data_copy.size() > cluster_stream_max)
+                LOG_WARN(("storage: the stream " + name + " of a file in " + b + " is past " +
+                          std::to_string(cluster_stream_max >> 20) + " MiB and is kept on this node alone").c_str());
+            else
+            {
+                char hex[17];
+                std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(fid));
+                cluster_change cc;
+                cc.kind    = 'a';
+                cc.bucket  = b;
+                cc.payload = encode_cluster_record({'a', name, static_cast<uint8_t>(remove ? 1 : 0),
+                                                    std::move(data_copy), hex});
+                m_repl.enqueue_nodes(cc);
+            }
+        }
+        cb(s);
+    };
+    if (remove)
+        m_store.stream_remove(bucket, fid, std::move(name), std::move(then));
+    else
+        m_store.stream_write(bucket, fid, std::move(name), std::move(data), std::move(then));
+}
+
 void storage_run::scrub_found(scrubber::finding f)
 {
     const std::string what = f.bucket + "/" + f.key + (f.version_id.empty() ? "" : " (version " + f.version_id + ")");
@@ -187,11 +219,17 @@ void storage_run::op_cluster(const std::shared_ptr<conn>& c)
         return;
     }
     cluster_record rec;
-    if (!decode_cluster_record(c->body, rec) || (rec.kind == 'l' || rec.kind == 'q') == q.key.empty() ||
+    if (!decode_cluster_record(c->body, rec) || (rec.kind == 'l' || rec.kind == 'q' || rec.kind == 'v') == q.key.empty() ||
         (rec.kind == 'i' || rec.kind == 'h') != q.bucket.empty() ||
         (rec.kind == 'd' && rec.what >= std::size(all_bucket_docs)) ||
         (rec.kind == 'l' && rec.what != static_cast<uint8_t>(header_change::kind::retention) &&
-         rec.what != static_cast<uint8_t>(header_change::kind::legal_hold)))
+         rec.what != static_cast<uint8_t>(header_change::kind::legal_hold) &&
+         rec.what != static_cast<uint8_t>(header_change::kind::fs) &&
+         rec.what != static_cast<uint8_t>(header_change::kind::meta)) ||
+        (rec.kind == 'a' && (rec.version_id.size() != 16 ||
+                             rec.version_id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                             rec.owner.empty() || rec.owner.size() > 255 || rec.what > 1)) ||
+        (rec.kind == 'v' && (rec.value.find('\0') == std::string::npos || rec.owner.empty())))
     {
         send_error(c, make_error("InvalidRequest"));
         return;
@@ -230,6 +268,52 @@ void storage_run::op_cluster(const std::shared_ptr<conn>& c)
         case 'h':
             share_take(rec.owner, std::move(rec.value), answer);
             return;
+        case 'v':
+        {
+            // The old name holding the same bytes is renamed here too; otherwise the node that renamed it sends them.
+            const size_t nul = rec.value.find('\0');
+            std::string from = rec.value.substr(0, nul), etag = rec.value.substr(nul + 1);
+            const std::string to = q.key, bucket = q.bucket, sender = rec.owner;
+            const change_origin who = origin_of(*c);
+            m_store.stat_object(bucket, from, [this, answer, bucket, from, to, etag, sender, who](st s, const object_meta& m)
+            {
+                const auto fetch = [this, answer, bucket, to, sender]()
+                {
+                    ++m_c.cluster_moves_fetched;
+                    answer(m_repl.enqueue_node(sender, {'q', bucket, to, {}, {},
+                                                        encode_cluster_record({'q', m_cluster_self, 0, {}, {}})})
+                               ? st::ok : st::unavailable);
+                };
+                if (s != st::ok || is_delete_marker(m) || m.etag() != etag)
+                {
+                    fetch();
+                    return;
+                }
+                m_store.move(bucket, from, to, true, who, [this, answer, fetch](st r)
+                {
+                    if (r != st::ok)
+                    {
+                        fetch();
+                        return;
+                    }
+                    ++m_c.cluster_moves_in;
+                    answer(st::ok);
+                });
+            });
+            return;
+        }
+        case 'a':
+        {
+            const uint64_t fid = std::strtoull(rec.version_id.c_str(), nullptr, 16);
+            if (rec.what == 1)
+                m_store.stream_remove(q.bucket, fid, std::move(rec.owner), [answer](st s)
+                {
+                    answer(s == st::no_such_key ? st::ok : s);
+                });
+            else
+                m_store.stream_write(q.bucket, fid, std::move(rec.owner), std::move(rec.value), answer);
+            return;
+        }
         case 'q':
             // Another node lost its copy to a disk, and is sent this one again.
             // Not taken when this node is stopping or does not know the asker, which asks again rather than wait.

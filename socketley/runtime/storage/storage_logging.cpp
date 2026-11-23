@@ -261,30 +261,35 @@ void storage_run::access_log(const std::shared_ptr<conn>& c, int status, uint64_
     // No access point, and whether an ACL's grant was what admitted the request.
     l += c->by_acl ? "- Yes\n" : "- -\n";
 
+    log_line_to(r.bucket, *cfg, l);
+}
+
+void storage_run::log_line_to(std::string_view bucket, const logging_config& cfg, std::string_view l)
+{
     // Lines for one destination are held together, the date partition's source bucket being part of where they go.
     // The prefix is length-prefixed so none can collide with another, and grants keep a source bucket's lines apart.
-    std::string dest = cfg->target_bucket;
+    std::string dest = cfg.target_bucket;
     dest += '\n';
-    dest += cfg->partitioned ? 'p' : 'n';
-    dest += std::to_string(cfg->target_prefix.size());
+    dest += cfg.partitioned ? 'p' : 'n';
+    dest += std::to_string(cfg.target_prefix.size());
     dest += '\n';
-    dest += cfg->target_prefix;
-    if (cfg->partitioned || !cfg->grants.empty())
+    dest += cfg.target_prefix;
+    if (cfg.partitioned || !cfg.grants.empty())
     {
         dest += '\n';
-        dest += r.bucket;
+        dest += bucket;
     }
     auto it = m_access_logs.find(dest);
     if (it == m_access_logs.end())
     {
         access_log_buffer b;
-        b.target      = cfg->target_bucket;
-        b.prefix      = cfg->target_prefix;
-        b.partitioned = cfg->partitioned;
+        b.target      = cfg.target_bucket;
+        b.prefix      = cfg.target_prefix;
+        b.partitioned = cfg.partitioned;
         s3_error ignored;
-        logging_acl(*cfg, b.acl, ignored);
+        logging_acl(cfg, b.acl, ignored);
         if (b.partitioned)
-            b.prefix += std::string(owner_of(r.bucket)) + "/us-east-1/" + r.bucket + "/";
+            b.prefix += std::string(owner_of(bucket)) + "/us-east-1/" + std::string(bucket) + "/";
         b.since = std::chrono::steady_clock::now();
         it = m_access_logs.emplace(std::move(dest), std::move(b)).first;
         arm_sweep();
@@ -296,6 +301,65 @@ void storage_run::access_log(const std::shared_ptr<conn>& c, int status, uint64_
         m_access_logs.erase(it);
         deliver_access_log(b.target, std::move(b.prefix), b.partitioned, b.acl, std::move(b.data));
     }
+}
+
+void storage_run::drive_access_log(const fs::who& w, const fs::audit_record& ar)
+{
+    if (!m_store.any_logging() || ar.bucket.empty())
+        return;
+    const auto cfg = m_store.bucket_logging(ar.bucket);
+    if (!cfg)
+        return;
+    // The fields of S3's server access log, as a request over HTTP fills them; a drive's operation is
+    // DRIVE.<PROTOCOL>.<ACTION>, its request line the action and key.
+    int status = 500;
+    for (uint8_t i = 0; i <= static_cast<uint8_t>(fs::fs_err_last); ++i)
+        if (ar.result == fs::name_of(static_cast<fs::fs_err>(i)))
+            status = fs::http_status(static_cast<fs::fs_err>(i));
+    std::string& l = m_log_line;
+    l.clear();
+    plain(l, owner_of(ar.bucket));
+    plain(l, ar.bucket);
+    log_time(l, ar.ms);
+    std::string_view ip = w.address;
+    if (ip.size() > 2 && ip.front() == '[')
+        ip = ip.substr(1, ip.find(']') == std::string_view::npos ? ip.size() - 1 : ip.find(']') - 1);
+    else if (const size_t colon = ip.rfind(':'); colon != std::string_view::npos && ip.find(':') == colon)
+        ip = ip.substr(0, colon);
+    plain(l, ip);
+    plain(l, w.guest ? std::string_view{} : std::string_view(w.user));
+    plain(l, {});
+    std::string op = "DRIVE.";
+    for (const char c : w.protocol)
+        op += static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+    op += '.';
+    for (const char c : ar.action)
+        op += static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+    plain(l, op);
+    if (ar.key.empty())
+        l += "- ";
+    else
+    {
+        url_encode_to(l, ar.key, true);
+        l += ' ';
+    }
+    l += '"';
+    escaped(l, ar.action);
+    l += ' ';
+    escaped(l, ar.key);
+    if (!ar.to.empty())
+    {
+        l += ' ';
+        escaped(l, ar.to);
+    }
+    l += "\" ";
+    number(l, static_cast<uint64_t>(status), false);
+    plain(l, ar.result == "ok" ? std::string_view{} : std::string_view(ar.result));
+    l += "- - - - ";
+    quoted(l, {});
+    quoted(l, w.protocol);
+    l += "- - - - - - - - -\n";
+    log_line_to(ar.bucket, *cfg, l);
 }
 
 // ─── Delivery ───────────────────────────────────────────────────────────────

@@ -68,6 +68,7 @@ inline constexpr uint32_t range_not_locked        = 0xC000007E;
 inline constexpr uint32_t disk_full               = 0xC000007F;
 inline constexpr uint32_t insufficient_resources  = 0xC000009A;
 inline constexpr uint32_t media_write_protected   = 0xC00000A2;
+inline constexpr uint32_t virus_infected          = 0xC0000906;
 inline constexpr uint32_t file_is_a_directory     = 0xC00000BA;
 inline constexpr uint32_t not_supported           = 0xC00000BB;
 inline constexpr uint32_t pipe_disconnected       = 0xC00000B0;

@@ -81,8 +81,31 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "recycle", "worm", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
-    "audit", "av", "lock_home", "ftp_ports", "keytab"};
+    "bind_user", "mesh_login", "encrypt", "recycle", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
+    "lock_home", "ftp_ports", "keytab"};
+
+// A comma list's names, trimmed; false for an empty one or one with a space inside.
+bool name_list(std::string_view value, std::vector<std::string>& out)
+{
+    out.clear();
+    size_t pos = 0;
+    while (pos <= value.size())
+    {
+        const size_t comma = value.find(',', pos);
+        std::string_view one = value.substr(pos, comma == std::string_view::npos ? value.size() - pos : comma - pos);
+        while (!one.empty() && (one.front() == ' ' || one.front() == '\t'))
+            one.remove_prefix(1);
+        while (!one.empty() && (one.back() == ' ' || one.back() == '\t'))
+            one.remove_suffix(1);
+        if (one.empty() || one.find_first_of(" \t") != std::string_view::npos)
+            return false;
+        out.emplace_back(one);
+        if (comma == std::string_view::npos)
+            break;
+        pos = comma + 1;
+    }
+    return true;
+}
 
 }   // namespace
 
@@ -156,6 +179,12 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         const std::string_view value = trim(line.substr(eq + 1));
         if (std::find(std::begin(not_yet), std::end(not_yet), key) != std::end(not_yet))
             return fail(key + " is not taken yet by this socketley's network drives");
+        if (!cur && key == "audit_targets")
+        {
+            if (!name_list(value, out.audit_targets))
+                return fail("audit_targets is a list of --notify-targets names separated by commas");
+            continue;
+        }
         if (!cur)
             return fail(key + " is no setting before the first [share]");
         if (key == "bucket")
@@ -312,6 +341,35 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     break;
                 pos = comma + 1;
             }
+        }
+        else if (key == "audit")
+        {
+            if (value != "off" && value != "writes" && value != "all")
+                return fail("audit is off, writes or all, not " + std::string(value));
+            cur->audit = value == "off" ? share_audit_off : value == "all" ? share_audit_all : share_audit_writes;
+        }
+        else if (key == "av")
+        {
+            if (!on_off(value, cur->av))
+                return fail("av is on or off, not " + std::string(value));
+        }
+        else if (key == "worm")
+        {
+            // A duration from a minute to a hundred years: a number and m, h, d or y (365 days); off for none.
+            int64_t n = 0;
+            size_t i = 0;
+            while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 10000000)
+                n = n * 10 + (value[i++] - '0');
+            const std::string_view unit = value.substr(i);
+            const int64_t mult = unit == "m" ? 60000ll : unit == "h" ? 3600000ll : unit == "d" ? 86400000ll
+                               : unit == "y" ? 365ll * 86400000ll : 0;
+            if (value == "off")
+                cur->worm_ms = 0;
+            else if (i == 0 || !mult || n == 0 || n * mult < 60000 || n * mult > 100ll * 365 * 86400000ll)
+                return fail("worm is how long a file stays unchangeable, from 1m to 100y, such as 30d or 10y, not " +
+                            std::string(value));
+            else
+                cur->worm_ms = n * mult;
         }
         else if (key == "squash")
         {

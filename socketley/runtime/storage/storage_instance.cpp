@@ -137,10 +137,17 @@ void storage_instance::set_shares(std::string_view f)
         m_run->set_shares_file(m_shares);
 }
 
+void storage_instance::set_clamav(std::string_view v)
+{
+    m_clamav = std::string(v);
+    if (m_run)
+        m_run->set_clamav(m_clamav);
+}
+
 bool storage_instance::drive_verb(uint64_t ticket, const worker_proto::verb_call& call)
 {
     const std::string& v = call.words.front();
-    if (v != "shares" && v != "sessions" && v != "opens" && v != "disconnect")
+    if (v != "shares" && v != "sessions" && v != "opens" && v != "disconnect" && v != "audit")
         return false;
     if (call.pass == worker_proto::verb_pass::join)
     {
@@ -510,6 +517,7 @@ bool storage_instance::setup(event_loop& loop)
         }
         run->set_shares_file(m_shares);
     }
+    run->set_clamav(m_clamav);
     if (!m_replication_targets.empty())
     {
         std::vector<socketley::storage::replication_target> targets;
@@ -779,6 +787,9 @@ std::string storage_instance::stats_lines() const
         << "replication_reuses:" << m_run->replication().reuses() << "\n"
         << "cluster_pending:" << m_run->replication().node_pending() << "\n"
         << "cluster_sent:" << m_run->replication().counters().node_sent << "\n"
+        << "cluster_sent_bytes:" << m_run->replication().counters().node_bytes << "\n"
+        << "cluster_moves_in:" << m_run->counters().cluster_moves_in << "\n"
+        << "cluster_moves_fetched:" << m_run->counters().cluster_moves_fetched << "\n"
         << "cluster_failed:" << m_run->replication().counters().node_failed << "\n"
         << "cluster_in:" << m_run->counters().cluster_in << "\n"
         << "cluster_seeds:" << m_run->replication().counters().node_seeds << "\n"

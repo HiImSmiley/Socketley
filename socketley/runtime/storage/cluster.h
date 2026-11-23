@@ -45,15 +45,20 @@ inline constexpr std::string_view cluster_legal_hold_header = "x-socketley-clust
 // The query of a POST that applies a record of a bucket's or a version's change, and the most such a record holds.
 inline constexpr std::string_view cluster_query = "x-socketley-cluster";
 inline constexpr uint64_t         cluster_max_body = 2u << 20;
+// The largest named stream a node sends the others, which a record's value carries whole.
+inline constexpr uint64_t         cluster_stream_max = 1u << 20;
 
 // A change no S3 request makes as it was made: a bucket made with its owner, removed, or a document of it set, a
 // version's retention or legal hold changed past what S3 allows a client, the IAM API's users, groups and roles, and
 // the share links.
 struct cluster_record
 {
-    // 'c' made, 'r' removed, 'd' a document set or removed, 'l' a version's lock, 'i' the IAM document, its revision
-    // in `owner`, 'h' a share link, its id in `owner` and nothing for one revoked, and 'q' a version the scrub of the
-    // node `owner` found corrupt, which it asks to be sent again.
+    // 'c' made, 'r' removed, 'd' a document set or removed, 'l' a version's lock or the file layer's fields of its
+    // header, 'i' the IAM document, its revision in `owner`, 'h' a share link, its id in `owner` and nothing for one
+    // revoked, 'q' a version the scrub of the node `owner` found corrupt, which it asks to be sent again, 'v' a file
+    // the node `owner` renamed, its old key and ETag in `value` NUL-separated, which a node that has those bytes renames
+    // too and one that has not asks `owner` for, and 'a' a file's named stream, its name in `owner`, its file id in
+    // `version_id` (16 hex), its bytes in `value` and `what` 1 for one removed.
     char        kind{0};
     std::string owner;
     // A document's kind as bucket_doc numbers it, or a lock's as header_change::kind does.

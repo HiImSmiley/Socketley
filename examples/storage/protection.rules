@@ -1,0 +1,23 @@
+# =============================================================================
+# protection.rules - Alerts on what protects a storage runtime's files
+# =============================================================================
+#
+# USAGE:
+#   socketley create metrics mon -p 9090 --rules /etc/socketley/protection.rules -s
+#   socketley create storage nas -p 9000 --dir /var/lib/socketley/nas --credentials /etc/socketley/nas.creds \
+#       --smb 445 --shares /etc/socketley/shares --clamav 127.0.0.1:3310 -s
+#   socketley metrics mon alerts                      # pending and firing
+#
+# clamd found something in a file written over S3, WebDAV or a network drive: it is tagged
+# socketley-av=<name> and read by an admin alone. Look at it with `socketley nas audit --action virus`.
+alert VirusFound critical for=0s keep=1h summary="{{ $labels.name }}: clamd found a virus in a file written to it"
+    : increase(socketley_storage_av_total{result="found"}[10m]) > 0
+
+# clamd did not answer, or a file was past its StreamMaxLength: such files are let in, tagged
+# socketley-av=unscanned. Ten minutes of them is a clamd that is down.
+alert FilesUnscanned warning for=10m summary="{{ $labels.name }}: files are let in that clamd did not scan"
+    : increase(socketley_storage_av_total{result="unscanned"}[10m]) > 0
+
+# Someone tried to overwrite, rename or remove files a share's worm holds: a client gone wrong or ransomware.
+alert WormRefused warning for=0s keep=30m summary="{{ $labels.name }}: changes of files a worm share holds were refused"
+    : increase(socketley_storage_share_worm_refused_total[10m]) > 5

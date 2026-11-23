@@ -131,6 +131,9 @@ constexpr family storage_share_commits{"socketley_storage_share_commits_total", 
                                        "Files network drives committed as objects, by result."};
 constexpr family storage_share_moves{"socketley_storage_share_moves_total", kind::counter,
                                      "Renames and server-side copies, by kind."};
+constexpr family storage_av{"socketley_storage_av_total", kind::counter,
+                            "Objects streamed to clamd after they were written (--clamav), by what it said: clean, "
+                            "found or unscanned."};
 
 constexpr field storage_fields[] = {
     SOCKETLEY_QUIC_FIELDS,
@@ -233,6 +236,11 @@ constexpr field storage_fields[] = {
     field{"share_breaks_", storage_share_breaks, "cause", {}, merge::sum, true},
     field{"share_commits_", storage_share_commits, "result", {}, merge::sum, true},
     field{"share_moves_", storage_share_moves, "kind", {}, merge::sum, true},
+    field{"av_", storage_av, "result", {}, merge::sum, true},
+    counter("share_audit_lines", "socketley_storage_share_audit_lines_total",
+            "Lines the network drives' audit took: sign-ins, changes, refusals, what clamd found."),
+    counter("share_worm_refused", "socketley_storage_share_worm_refused_total",
+            "Changes of files a share's worm holds, refused."),
     gauge("share_staged_bytes", "socketley_storage_share_staged_bytes", "Bytes network drives hold in files being written."),
     // Every shard holds a whole copy of these.
     unnamed("max_bytes", merge::first),

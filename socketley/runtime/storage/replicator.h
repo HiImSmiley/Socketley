@@ -87,6 +87,8 @@ struct replication_counters
     // Changes another node of the cluster took, and those it refused for good, which the four above do not count.
     uint64_t node_sent{0};
     uint64_t node_failed{0};
+    // Body bytes another node took of the versions and objects sent it.
+    uint64_t node_bytes{0};
     // Versions and objects queued for a node whose data is new to this shard, and the nodes it began to send all to.
     uint64_t node_seeded{0};
     uint64_t node_seeds{0};

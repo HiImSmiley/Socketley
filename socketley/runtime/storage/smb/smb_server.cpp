@@ -333,6 +333,7 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::lease_elsewhere: return status::invalid_parameter;
         case fs::fs_err::too_large:     return status::file_too_large;
         case fs::fs_err::delete_pending: return status::delete_pending;
+        case fs::fs_err::virus:         return status::virus_infected;
         // An I/O that failed is the client's EIO, never a refusal it would read as a missing right.
         case fs::fs_err::io:            return status::unexpected_io_error;
         default:                        return status::access_denied;
@@ -1379,6 +1380,8 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
         });
         // The answer is signed with the session's key, so the session goes once it is made.
         r(status::success, build_empty());
+        if (se.valid)
+            m_store.signed_out(se.who);
         m_sessions.erase(sid);
         return;
     }

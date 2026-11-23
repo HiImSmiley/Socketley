@@ -2218,6 +2218,16 @@ void storage_run::op_get_object(const std::shared_ptr<conn>& c, bool head, bool 
             send_error(cc, make_error("AccessDenied"));
             return;
         }
+        // What clamd found something in is read by an admin alone (--clamav, share_P76 6.9).
+        if (!head && !attributes && !av_admits(*cc))
+            if (const std::string virus = av_found(m); !virus.empty())
+            {
+                close_file();
+                s3_error e = make_error("AccessDenied");
+                e.message = "ClamAV found " + virus + " in this object; only an admin may read it.";
+                send_error(cc, e);
+                return;
+            }
 
         // An encrypted object is read only with the key its record names, and a clear one with none.
         sse_key key{};

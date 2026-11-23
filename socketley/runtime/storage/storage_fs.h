@@ -23,6 +23,7 @@ public:
     std::string nt_hash(std::string_view user) override;
     void may_sign_in(const fs::who& w, std::function<void(int64_t)> cb) override;
     void signed_in(const fs::who& w, bool held) override;
+    void signed_out(const fs::who& w) override;
     bool hooks_sessions() const override;
     void admit_session(const fs::who& w, std::function<void(bool)> cb) override;
     bool hooks_files() const override;

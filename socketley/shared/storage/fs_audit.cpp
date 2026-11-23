@@ -14,6 +14,13 @@ namespace socketley::fs
 
 std::string audit_line(const who& w, const audit_record& r)
 {
+    std::string out = audit_json(w, r);
+    out += '\n';
+    return out;
+}
+
+std::string audit_json(const who& w, const audit_record& r)
+{
     std::string out;
     out.reserve(256);
     out += "{\"ms\":" + std::to_string(r.ms);
@@ -30,11 +37,15 @@ std::string audit_line(const who& w, const audit_record& r)
     out += ",\"address\":\"" + json::escape(w.address) + "\"";
     if (!r.share.empty())
         out += ",\"share\":\"" + json::escape(r.share) + "\"";
+    if (!r.bucket.empty())
+        out += ",\"bucket\":\"" + json::escape(r.bucket) + "\"";
     if (!r.key.empty())
         out += ",\"key\":\"" + json::escape(r.key) + "\"";
     if (!r.to.empty())
         out += ",\"to\":\"" + json::escape(r.to) + "\"";
-    out += "}\n";
+    if (!r.detail.empty())
+        out += ",\"detail\":\"" + json::escape(r.detail) + "\"";
+    out += '}';
     return out;
 }
 

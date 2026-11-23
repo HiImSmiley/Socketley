@@ -55,12 +55,21 @@ struct share_rule
     // `tls_user = <name>:<user>, ...`: the user an NFS client whose certificate has that name (its subject's CN) is,
     // `*` for any name; a name no pair has is the user of that name.
     std::vector<std::pair<std::string, std::string>> tls_user;
+    // `audit = off|writes|all` (share_audit_*): which of what its clients do goes into the audit, `all` adding opens
+    // for reading to the changes and sign-ins.
+    uint8_t audit{1};
+    // `av = off`: what is written through the share is not streamed to --clamav's clamd.
+    bool av{true};
+    // `worm = <duration>`: a file written through the share can be neither overwritten nor removed for this long after,
+    // held by an object lock retention in COMPLIANCE mode (0: none).
+    int64_t worm_ms{0};
 };
 
 // The user an NFS client with the verified certificate name `cn` is on the share `r`.
 std::string tls_user_of(const share_rule& r, std::string_view cn);
 
 inline constexpr uint8_t share_smb = 1, share_webdav = 2, share_nfs = 4, share_sftp = 8;
+inline constexpr uint8_t share_audit_off = 0, share_audit_writes = 1, share_audit_all = 2;
 
 // Whether `sa` is this machine's or a private network's (loopback, RFC 1918, CGNAT, link-local, ULA): where a guest
 // share without `from` is offered.
@@ -72,6 +81,9 @@ uint8_t grants_of(const share_rule& r, std::string_view user, const std::vector<
 struct share_set
 {
     std::vector<share_rule> shares;
+    // `audit_targets = <name>, ...` before the first share: the --notify-targets the audit's lines and what clamd
+    // found are sent to, beside the local audit ring.
+    std::vector<std::string> audit_targets;
 };
 
 // `text` as a share file; false with `why` naming the line and what is wrong with it.

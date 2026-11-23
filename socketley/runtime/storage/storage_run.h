@@ -28,6 +28,8 @@
 #include "../../shared/net/failure_bar.h"
 #include "sync_runners.h"
 #include "../../shared/storage/fs_audit.h"
+#include "../../shared/net/async_resolver.h"
+#include "../../shared/net/clamd.h"
 #include "body_reader.h"
 #include "exif.h"
 #include "bucket_policy.h"
@@ -117,6 +119,9 @@ struct storage_counters
     uint64_t mpu_created{0};
     // Changes of buckets and locks another node of the cluster sent here.
     uint64_t cluster_in{0};
+    // Renames another node sent that were made here without its bytes, and those whose bytes had to be asked for.
+    uint64_t cluster_moves_in{0};
+    uint64_t cluster_moves_fetched{0};
     // The network drives (share_P76 8.7): commits of a staging by how they ended, renames of files and of folders.
     uint64_t drive_commits_ok{0};
     uint64_t drive_commits_conflict{0};
@@ -124,6 +129,13 @@ struct storage_counters
     uint64_t drive_commits_failed{0};
     uint64_t drive_moves_file{0};
     uint64_t drive_moves_dir{0};
+    // Objects streamed to clamd after they were written (--clamav), by what it said; files waiting past the queue.
+    uint64_t av_clean{0};
+    uint64_t av_found{0};
+    uint64_t av_unscanned{0};
+    // Lines the audit took, and changes a share's `worm` refused.
+    uint64_t audit_lines{0};
+    uint64_t worm_refused{0};
     // Corrupt copies the scrub had another node send again, and those no node held a good copy of.
     uint64_t scrub_heals{0};
     uint64_t scrub_unhealed{0};
@@ -733,8 +745,36 @@ public:
     // The blocking-call thread (m_blocking), attached on first use; null where it cannot be waited for, and the caller
     // then takes its fallback through the loop's ring.
     hash_pool* blocking_pool();
-    // A file-layer action into this shard's audit ring (fs_audit.h), appended on the blocking-call thread.
+    // A file-layer action into this shard's audit ring (fs_audit.h), appended on the blocking-call thread, and sent to
+    // the share file's audit_targets and the bucket's access log; in storage_protect.cpp.
     void audit(const fs::who& w, fs::audit_record r);
+
+    // --clamav (share_P76 6.9), in storage_protect.cpp: the clamd every object written is streamed to after its write
+    // was answered, live; empty for none.
+    void set_clamav(std::string where) { m_clamav = std::move(where); }
+    const std::string& clamav() const { return m_clamav; }
+    // The object `m` written as `key` queued for clamd, unless a share it was written through says `av = off`.
+    void av_put(std::string_view bucket, std::string_view key, const object_meta& m);
+    // What clamd found in the version `m`, its tag socketley-av; empty for nothing or a file it did not scan.
+    static std::string av_found(const object_meta& m);
+    // Whether the request may read what clamd found something in: an admin's, or one through a share that makes its
+    // user one.
+    static bool av_admits(const conn& c);
+    // The tags `m` has, with socketley-av set to `value` (none for empty), in the encoding of tags_of().
+    static std::string av_tags(const object_meta& m, std::string_view value);
+    // Bytes [off, off + len) of the object `m`, whose file `fd` holds its body from `data_off`, as their plaintext into
+    // `dst`; `fd` stays the caller's. In storage_fs.cpp.
+    void read_object_bytes(int fd, uint64_t data_off, const object_meta& m, uint64_t off, uint32_t len, char* dst,
+                           std::function<void(fs::fs_err, uint32_t)> cb);
+    // A file's named stream written, or removed with `remove`, and sent to the cluster's other nodes (up to
+    // cluster_stream_max); in storage_cluster.cpp.
+    void stream_put(std::string_view bucket, uint64_t fid, std::string name, std::string data, bool remove,
+                    std::function<void(st)> cb);
+    // A share's `worm`: the version just committed through `s` held unchangeable by a COMPLIANCE retention.
+    void worm_hold(const fs::share& s, std::string key, const object_meta& m);
+    // Whether the version `m` cannot be changed through a share with `worm` now; audited as refused when it cannot.
+    bool worm_refuses(const fs::who& w, const fs::share& s, std::string_view key, const object_meta& m,
+                      std::string_view action);
     shard_node& node() { return m_node; }
     file_io& io() { return m_io; }
     // An authenticator the run keeps for as long as it lives, because a
@@ -1077,6 +1117,10 @@ public:
     // `op`, `key` and `error`, when given, stand for the request's own, as for each key of a DeleteObjects.
     void access_log(const std::shared_ptr<conn>& c, int status, uint64_t bytes, std::string_view op = {},
                     std::string_view key = {}, std::string_view error = {});
+    // A network drive's action in its bucket's access log, when it has one.
+    void drive_access_log(const fs::who& w, const fs::audit_record& ar);
+    // `line` held for the access log of `bucket` that `cfg` configures, delivered once enough is held.
+    void log_line_to(std::string_view bucket, const logging_config& cfg, std::string_view line);
     // Delivers the access logs held longer than the delivery interval, or every one when `all`.
     void flush_access_logs(bool all);
     void deliver_access_log(const std::string& target, std::string key, bool partitioned, const std::string& acl,
@@ -1647,6 +1691,22 @@ private:
     // kernel by ranges (copy_file_range), SEEK_DATA/SEEK_HOLE. Never a lane of m_hash, whose threads compute: a clone of
     // a large file on a slow disk holds its thread for seconds, and a digest behind it would wait as long.
     hash_pool         m_blocking{1};
+    // --clamav: where clamd is, the files waiting to be streamed to it and the scans under way.
+    struct av_job
+    {
+        std::string bucket, key, version_id, etag;
+    };
+    std::string       m_clamav;
+    std::deque<av_job> m_av_queue;
+    uint32_t          m_av_running{0};
+    bool              m_av_full_said{false};
+    std::unique_ptr<socketley::async_resolver> m_av_resolver;
+    // ETags of bytes clamd found clean lately, which a rename or a copy of them does not stream again.
+    std::unordered_set<std::string> m_av_clean;
+    std::deque<std::string> m_av_clean_order;
+    void av_next();
+    void av_scan(av_job j);
+    void av_verdict(const av_job& j, const socketley::virus_verdict& v);
     bool              m_blocking_attached{false};
     bool              m_ldap_attached{false};
     // Passwords the directory refused, by client address, on the bar every other sign-in keeps.
@@ -1707,6 +1767,9 @@ public:
     // line; disconnect's a count), and the CLI's answer made of every shard's.
     std::string drive_verb_part(const std::vector<std::string>& words);
     static std::string drive_verb_join(const std::vector<std::string>& words, const std::vector<std::string>& parts);
+    // `socketley <storage> audit [count] [--user u] [--action a] [--json]`: every shard's latest audit lines, newest
+    // last, as a table or as the JSON lines themselves; in storage_protect.cpp.
+    static std::string audit_join(const std::vector<std::string>& words, const std::vector<std::string>& parts);
 private:
     socketley::watched<share_set> m_shares;
     uint64_t m_shares_looked{0};
