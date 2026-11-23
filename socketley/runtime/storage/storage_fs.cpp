@@ -5286,6 +5286,15 @@ bool storage_run::fs_start(std::string& err)
         m_smb.reset();
         return false;
     }
+    // Every connection of one client served by one shard, so a client that comes back finds its durable handles.
+    if (m_store.shards() > 1)
+    {
+        std::string bwhy;
+        const std::string name(m_owner.get_name());
+        if (!m_smb->listen_handover(static_cast<uint32_t>(m_store.shard()), m_store.shards(),
+                                    [name](uint32_t s) { return storage_instance::smb_shard_socket(name, s); }, bwhy))
+            LOG_WARN(("storage " + name + ": SMB connections are not handed between shards -- " + bwhy).c_str());
+    }
     // Told on the local link (mDNS/DNS-SD) by one shard, unless the drive listens on loopback alone: Finder, GNOME,
     // KDE and Android apps find it; a Time Machine share is offered as one.
     const std::string bound = host.empty() ? std::string(m_owner.get_bind_address()) : host;

@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <unordered_set>
 
+#include "../conn_handover.h"
 #include "../../../shared/net/peer_address.h"
 #include "../../../shared/net/quic_relay.h"
 #include "../../../shared/util/logging.h"
@@ -343,8 +344,54 @@ bool listener::listen(const std::string& host, uint16_t port, std::string& why)
     return true;
 }
 
+bool listener::listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
+                               std::string& why)
+{
+    if (shards <= 1)
+        return true;
+    m_box = std::make_unique<handover_box>(m_loop);
+    m_shard = shard;
+    m_shards = shards;
+    m_box_path = std::move(path_of);
+    return m_box->open(m_box_path(shard), [this](int fd, std::string backlog)
+    {
+        m_adopting = true;
+        if (!m_server.adopt(fd, backlog))
+            ::close(fd);
+        m_adopting = false;
+    }, why);
+}
+
+bool listener::route(const std::shared_ptr<http::server_conn>& sc)
+{
+    auto* c = static_cast<conn*>(sc.get());
+    size_t len = 0;
+    const frame_status f = frame_length(c->in, max_frame, len);
+    if (f == frame_status::need_more || (f == frame_status::ok && c->in.size() < 4 + len))
+        return false;
+    const std::string_view fr = f == frame_status::ok ? c->in.view(4, len) : std::string_view{};
+    // SMB1's multi-protocol NEGOTIATE is answered here first; the SMB2 NEGOTIATE that follows decides.
+    if (fr.size() >= 4 && fr.substr(0, 4) == std::string_view("\xFFSMB", 4))
+        return false;
+    c->routed = true;
+    // An SMB2 NEGOTIATE (command 0): its ClientGuid (body offset 12) names the client's shard.
+    if (fr.size() < 64 + 28 || fr.substr(0, 4) != std::string_view("\xFESMB", 4) || fr[12] != 0 || fr[13] != 0 ||
+        c->unsent() != 0 || c->in_held)
+        return false;
+    uint32_t h = 2166136261u;
+    for (const char ch : fr.substr(64 + 12, 16))
+        h = (h ^ static_cast<uint8_t>(ch)) * 16777619u;
+    const uint32_t to = h % m_shards;
+    if (to == m_shard || !m_box->give(m_box_path(to), c->fd, c->in.view()))
+        return false;
+    m_server.give_away(sc);
+    return true;
+}
+
 void listener::stop()
 {
+    if (m_box)
+        m_box->close();
     m_server.stop();
     if (m_relay)
         m_relay->stop();
@@ -461,6 +508,9 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
     if (m_on_accept)
         m_on_accept();
     auto* c = static_cast<conn*>(sc.get());
+    // One another shard handed over is this shard's client's: served here, never handed on.
+    if (m_adopting)
+        c->routed = true;
     // A connection an entrance relays from QUIC is its client's once the preamble names it (serve()), and only a
     // process of this runtime's own user may hand one over: the node is in the daemon's 0700 directory, and the peer
     // is asked besides.
@@ -573,6 +623,9 @@ void listener::serve(const std::shared_ptr<http::server_conn>& sc)
         start_smb(sc, client);
     }
     if (!c->smb)
+        return;
+    // A connection of another shard's client goes there before anything of it is answered here.
+    if (m_box && !c->routed && !c->relayed && route(sc))
         return;
     while (http::conn_server::takes_more(*c) && !c->smb->busy())
     {

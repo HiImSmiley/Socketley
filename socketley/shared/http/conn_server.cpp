@@ -309,6 +309,13 @@ void conn_server::stop()
 
 void conn_server::on_loop_turn()
 {
+    std::erase_if(m_given, [this](int fd)
+    {
+        if (m_loop.fd_inflight(fd) > 0)
+            return false;
+        m_loop.close_fd(fd);
+        return true;
+    });
     if (!m_accept_pending && !m_stopped)
         arm_accept();
     if (!m_accept6_pending && !m_stopped)
@@ -1065,6 +1072,34 @@ void conn_server::write_done(const std::shared_ptr<server_conn>& c, int res)
         return;
     }
     flush(c);
+}
+
+void conn_server::give_away(const std::shared_ptr<server_conn>& c)
+{
+    if (c->dead)
+        return;
+    c->dead = true;
+    m_hooks.closing(c);
+    if (c->ssl)
+    {
+        tls_context::free_ssl(c->ssl);
+        c->ssl = nullptr;
+    }
+    const int fd = std::exchange(c->fd, -1);
+    m_conns.erase(c->id);
+    m_rt.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
+    if (c->rd.pending || c->wr_pending || c->cn_pending || c->pl_pending)
+        m_closing.push_back(c);
+    if (fd < 0)
+        return;
+    // Not close(): an SQE holds the descriptor's number, so it is closed only once nothing of the ring names it.
+    if (m_loop.fd_inflight(fd) > 0)
+    {
+        m_loop.submit_cancel_fd(fd);
+        m_given.push_back(fd);
+    }
+    else
+        m_loop.close_fd(fd);
 }
 
 void conn_server::close_conn(const std::shared_ptr<server_conn>& c)

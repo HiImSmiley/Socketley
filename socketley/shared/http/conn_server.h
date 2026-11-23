@@ -306,6 +306,10 @@ public:
     // recv's poll, which costs more than the single recv armed after each answer that it saves.
     void reads_singly(const std::shared_ptr<server_conn>& c);
     void close_conn(const std::shared_ptr<server_conn>& c);
+    // The connection given away -- its descriptor handed to another process or shard, which serves it from here on:
+    // nothing more of it is read, sent, shut down or closed here; the descriptor is withdrawn from the ring and let go
+    // of once the ring holds it no more.
+    void give_away(const std::shared_ptr<server_conn>& c);
     // Those with nothing to do for longer than `idle_secs` closed, and the rest trimmed.
     void sweep(int64_t now, int64_t idle_secs);
     // What a burst left in each connection quiet for `quiet_secs`, given back: the capacity its strings kept, and a
@@ -384,6 +388,8 @@ private:
     runtime_instance& m_rt;
     const tls_context* m_tls{nullptr};
     bool m_ktls{false};
+    // Descriptors given away that the ring still held: let go of on a later turn.
+    std::vector<int> m_given;
     size_t m_ktls_min{64u << 10};
     conn_hooks& m_hooks;
 #ifdef SOCKETLEY_INVARIANTS

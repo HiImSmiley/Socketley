@@ -136,6 +136,8 @@ public:
     // it from the entrance, which relays the stream to the node smb_relay_socket() names.
     bool smb_quic() const;
     static std::string smb_relay_socket(std::string_view runtime_name);
+    // The mailbox shard `shard` takes SMB connections other shards hand it on (conn_handover.h).
+    static std::string smb_shard_socket(std::string_view runtime_name, uint32_t shard);
     // What --nfs says: a port or address:port as --smb's, without quic or seal; empty for none.
     void set_nfs(std::string_view v) { m_nfs = std::string(v); }
     std::string_view get_nfs() const { return m_nfs; }

@@ -12,6 +12,7 @@
 #include "../../../shared/http/conn_server.h"
 
 namespace socketley::quic { class app; }
+namespace socketley::storage { class handover_box; }
 
 namespace socketley::storage::smb
 {
@@ -31,6 +32,11 @@ public:
     // The node an entrance hands SMB over QUIC to (quic_relay.h): every connection on it begins with the preamble
     // that names its client, and only a process of this user may open one. false with `why` when it cannot be bound.
     bool listen_relay(const std::string& path, std::string& why);
+    // One shard of `shards`: its mailbox opened at `path_of(shard)`, and from here on a connection whose client
+    // (its NEGOTIATE's ClientGuid) another shard serves is handed there, so every connection of one client -- one
+    // that comes back for its durable handles too -- is served by one shard. false with `why` when it cannot be had.
+    bool listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
+                         std::string& why);
     void stop();
     void on_cqe(struct io_uring_cqe* cqe) override;
     // Told of each connection taken, so the worker's sweep, which closes the silent ones, runs while there are any.
@@ -99,6 +105,8 @@ private:
         bool refused{false};
         // Came by the relay node, its client named by the preamble.
         bool relayed{false};
+        // Its shard is decided: by its first SMB2 NEGOTIATE, or as one a shard handed over.
+        bool routed{false};
     };
 
     event_loop&       m_loop;
@@ -121,6 +129,13 @@ private:
     void reopen();
     uint64_t          m_refused{0};
     std::unique_ptr<quic_side> m_quic;
+    std::unique_ptr<handover_box> m_box;
+    uint32_t          m_shard{0}, m_shards{1};
+    std::function<std::string(uint32_t)> m_box_path;
+    // A connection taken over from another shard, its backlog its first bytes: it is served here, never handed on.
+    bool              m_adopting{false};
+    // Handed to the shard of its client, given away here; false where it stays.
+    bool route(const std::shared_ptr<http::server_conn>& sc);
 };
 
 }   // namespace socketley::storage::smb
