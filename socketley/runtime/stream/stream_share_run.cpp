@@ -78,7 +78,7 @@ share::limits stream_run::share_limits(std::string_view group) const
 
 void stream_run::share_state_write(const std::string& key, std::string value, std::function<void(bool)> done)
 {
-    const auto write = [this, alive = m_alive, key, value = std::move(value), done]() mutable {
+    auto write = [this, alive = m_alive, key, value = std::move(value), done]() mutable {
         if (!*alive)
             return;
         const int32_t b = coordinator_broker(share_topic_name, key);
@@ -342,7 +342,7 @@ bool stream_run::share_group_heartbeat(const std::shared_ptr<kconn>& c, int16_t 
         return refuse(err::group_authorization_failed, "");
     if (coordinator_shard(group) != m_shard)
         return refuse(err::not_coordinator, "");
-    if (const group* other = m_groups.find(group); other && !group_coordinator::memberless(*other))
+    if (const socketley::stream::group* other = m_groups.find(group); other && !group_coordinator::memberless(*other))
         return refuse(err::inconsistent_group_protocol, "Group " + group + " is a consumer group.");
     const int64_t now = wall::now_ms();
     auto& g = m_share_groups[group];
