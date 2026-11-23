@@ -1733,10 +1733,12 @@ void searcher::positions_of(const node& n, uint8_t level, ordinal o, bool last_w
             for (const deriv& d : n.derivs)
                 if (std::min<uint8_t>(d.typos, 2) != level)
                     continue;
-                else if (d.range)
-                    m_words.each_range_position(d.words[0], [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
+                else if (d.range)   // the candidates' positions alone: no other document is ranked
+                    m_words.each_range_position_in(d.words[0], m_universe,
+                                                   [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
                 else
-                    m_words.each_position(word_of(d), [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
+                    m_words.each_position_in(word_of(d), m_universe,
+                                             [&t](ordinal doc, uint32_t pos) { t.emplace_back(doc, pos); });
             group_by_doc(t);
         }
         for (auto at = std::lower_bound(t.begin(), t.end(), std::pair<ordinal, uint32_t>{o, 0}); at != t.end() && at->first == o;
