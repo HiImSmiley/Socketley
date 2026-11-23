@@ -5844,7 +5844,7 @@ void storage_backing::admit_file(const fs::who& w, const fs::share& s, const fil
 void storage_run::sweep_orphan_streams()
 {
     // A stream younger than a day may belong to a file still being made (its staging not committed yet).
-    const int64_t before = static_cast<int64_t>(m_store.now_ms()) - 24ll * 3600 * 1000;
+    const int64_t before = static_cast<int64_t>(m_store.now_ms()) - m_orphan_age_ms;
     for (const bucket_info& b : m_store.buckets())
     {
         const std::string bucket = b.name;

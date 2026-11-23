@@ -33302,6 +33302,12 @@ after the first changed range is written into the object's file and before its
 header, so the next start must apply the commit's journal again. Unset by
 default.
 .TP
+.B SOCKETLEY_STORAGE_ORPHAN_SWEEP
+A test hook for the sweep of named streams whose file is gone:
+.IR first : age
+in seconds, when it first runs after a start (600) and how long a stream must
+have gone unchanged before it is taken (86400). Unset by default.
+.TP
 .B SOCKETLEY_STORAGE_KILL_AFTER_EVENT
 A test hook that kills a storage worker after it records an event and before it
 makes the change.

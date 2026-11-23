@@ -210,6 +210,8 @@ inline constexpr setting table[] = {
      "a commit in place of a key with this prefix kills the worker after its first range"},
     {"SOCKETLEY_STORAGE_KILL_AFTER_EVENT", kind::text, audience::test, 0, 0, "none",
      "an event of a key with this prefix kills the worker"},
+    {"SOCKETLEY_STORAGE_ORPHAN_SWEEP", kind::text, audience::test, 0, 0, "600:86400",
+     "first:age in seconds, when the sweep of streams whose file is gone first runs and how old a stream it takes"},
     {"SOCKETLEY_STORAGE_HOLD_CONFIRM", kind::text, audience::test, 0, 0, "none",
      "a change of a key with this prefix is never confirmed"},
     {"SOCKETLEY_STREAM_LOSE_ANSWERS", kind::text, audience::test, 0, 0, "none",

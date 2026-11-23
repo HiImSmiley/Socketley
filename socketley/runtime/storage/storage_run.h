@@ -958,7 +958,10 @@ public:
     // by a node that never saw them), looked up on every shard first and kept when any does not answer.
     void sweep_orphan_streams();
     int64_t m_orphan_sweep_ms{0};
+    // How old a stream whose file is gone must be before the sweep takes it (a staging may still be making the file).
+    int64_t m_orphan_age_ms{24ll * 3600 * 1000};
     void arm_sweep();
+    void arm_orphan_wake();
 
     // ── HTTP ────────────────────────────────────────────────────────────────
     void process_in(const std::shared_ptr<conn>& c);
@@ -1945,6 +1948,8 @@ private:
         bool armed{false};
     };
     timer       m_sweep_timer;
+    // Wakes the sweep for the orphan streams' pass, which the sweep's own timer, armed only while there is work, misses.
+    timer       m_orphan_timer;
     timer       m_accept_backoff;
     // The pause between the steps of a lifecycle pass.
     timer       m_lc_timer;

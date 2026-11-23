@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <dirent.h>
 #include <cerrno>
+#include <cstdio>
 #include <sys/stat.h>
 #include <charconv>
 #include <cstdlib>
@@ -412,6 +413,13 @@ void storage_run::on_cqe(struct io_uring_cqe* cqe)
             sweep();
         return;
     }
+    if (req == &m_orphan_timer.req)
+    {
+        m_orphan_timer.armed = false;
+        if (!m_stopped)
+            sweep();
+        return;
+    }
     if (req == &m_lc_timer.req)
     {
         m_lc_timer.armed = false;
@@ -621,6 +629,19 @@ void storage_run::arm_sweep()
         m_sweep_timer.armed = true;
 }
 
+void storage_run::arm_orphan_wake()
+{
+    if (m_orphan_timer.armed || m_stopped || m_orphan_sweep_ms == 0)
+        return;
+    const int64_t wait_ms = m_orphan_sweep_ms - socketley::wall::now_ms_coarse();
+    m_orphan_timer.ts  = {std::max<int64_t>(1, (wait_ms + 999) / 1000), 0};
+    m_orphan_timer.req = io_request{};
+    m_orphan_timer.req.owner = this;
+    m_orphan_timer.req.type  = op_timeout;
+    if (m_loop.submit_timeout(&m_orphan_timer.ts, &m_orphan_timer.req))
+        m_orphan_timer.armed = true;
+}
+
 void storage_run::sweep()
 {
     const auto now = std::chrono::steady_clock::now();
@@ -638,14 +659,27 @@ void storage_run::sweep()
             m_ftp->set_ports(file->ftp_ports_lo, file->ftp_ports_hi);
         m_ftp->sweep(socketley::wall::now_sec_coarse(), std::max<int64_t>(idle, 900));
     }
-    // Ten minutes after the start, then once a day.
+    // Ten minutes after the start, then once a day; a test names its own first run and age.
     if (const int64_t now_ms = socketley::wall::now_ms_coarse(); m_orphan_sweep_ms == 0)
-        m_orphan_sweep_ms = now_ms + 10 * 60 * 1000;
+    {
+        int64_t first_s = 600;
+        if (const char* e = settings::text("SOCKETLEY_STORAGE_ORPHAN_SWEEP"))
+        {
+            long long f = 0, a = 0;
+            if (std::sscanf(e, "%lld:%lld", &f, &a) == 2 && f >= 0 && a >= 0)
+            {
+                first_s = f;
+                m_orphan_age_ms = a * 1000;
+            }
+        }
+        m_orphan_sweep_ms = now_ms + first_s * 1000;
+    }
     else if (now_ms >= m_orphan_sweep_ms)
     {
         m_orphan_sweep_ms = now_ms + 24ll * 3600 * 1000;
         sweep_orphan_streams();
     }
+    arm_orphan_wake();
     std::vector<std::shared_ptr<conn>> victims;
     std::vector<std::shared_ptr<conn>> sessions;
     auto judge = [&](const std::shared_ptr<conn>& c)
@@ -804,6 +838,8 @@ void storage_run::stop()
     }
     if (m_sweep_timer.armed)
         m_loop.submit_timeout_remove(&m_sweep_timer.req);
+    if (m_orphan_timer.armed)
+        m_loop.submit_timeout_remove(&m_orphan_timer.req);
     if (m_accept_backoff.armed)
         m_loop.submit_timeout_remove(&m_accept_backoff.req);
     if (m_lc_timer.armed)

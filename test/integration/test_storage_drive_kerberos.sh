@@ -36,7 +36,7 @@ printf '[alice]\n%s:%s\n' "$AK" "$AS" > "$T/creds"
 printf 'files - http://127.0.0.1:9/cb\n' > "$T/clients"
 # A dns runtime of the realm's zone, which the KDC's SRV and TXT records go to (RFC 4120 7.2.3).
 PD=$((SL_PORT_BASE + 1975))
-"$BIN" create dns ns -p "$PD" --zone example.com --proxy none -s >/dev/null 2>&1
+"$BIN" create dns ns -p "$PD" --zone example.com --publish 192.0.2.10 --proxy none -s >/dev/null 2>&1
 "$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" --domain example.com \
     --kerberos "$PK" -s >"$T/idp.out" 2>&1 || { echo "  FAIL [create idp]: $(cat "$T/idp.out")"; exit 1; }
 "$BIN" create storage st -p "$P1" --dir "$T/d" --credentials "$T/creds" --idp auth --smb "127.0.0.1:$PS" -s \
