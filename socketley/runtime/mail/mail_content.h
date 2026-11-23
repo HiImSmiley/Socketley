@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 
+#include "../../shared/net/clamd.h"
+
 namespace socketley::mail
 {
 
@@ -16,16 +18,8 @@ inline constexpr std::string_view default_refused_attachments =
 // The name of the first attachment of `msg` whose extension `list` names ("default", or "none" for none), empty for none.
 std::string refused_attachment(std::string_view msg, std::string_view list);
 
-struct virus_verdict
-{
-    bool scanned{false};
-    // What clamd named, empty for nothing found.
-    std::string found;
-    std::string why;
-};
-
-// `msg` streamed to the clamd at `where`, host:port or a unix socket's path; unscanned, with why, where it does not
-// answer within `timeout_s`, which leaves the message taken.
-virus_verdict clamav_scan(const std::string& where, std::string_view msg, int timeout_s = 20);
+// What clamd finds, asked as every runtime asks it (shared/net/clamd.h).
+using socketley::virus_verdict;
+using socketley::clamav_scan;
 
 }   // namespace socketley::mail
