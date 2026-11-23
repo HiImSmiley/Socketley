@@ -99,8 +99,9 @@ field_stats collect_field_stats(const view& v, const std::vector<std::string>& f
 // The fields a query searches words in, for collect_field_stats().
 void query_fields(const query_node& q, std::vector<std::string>& out);
 
-// The documents of `v` (live ones) `q` matches, scored.
-scored_docs run_query(const view& v, const query_node& q, const field_stats& stats);
+// The documents of `v` (live ones) `q` matches, scored; with `scores` false the words nodes find their documents and
+// score none (a count, a page of no hits), which the boolean nodes over them then take as constants.
+scored_docs run_query(const view& v, const query_node& q, const field_stats& stats, bool scores = true);
 
 // A word's index words within `fuzziness` edits (a transposition one) whose first `prefix_length` code points are the
 // word's, at most `max` of them, the nearest first, each weighted by how near it is.

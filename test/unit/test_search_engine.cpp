@@ -1039,6 +1039,16 @@ TEST_CASE("words and phrases answer as the hash-map nodes did: the same document
             for (const auto& [d, s] : want)
                 want_docs.push_back(d);
             REQUIRE(got_docs == want_docs);
+            // Asked for the documents alone (a count): the same documents, no score.
+            const scored_docs plain = run_query(*vw, qn, stats, false);
+            std::vector<ordinal> plain_docs;
+            plain.docs.each([&](uint32_t d) {
+                plain_docs.push_back(d);
+                return true;
+            });
+            REQUIRE(plain_docs == want_docs);
+            if (!phrase)
+                CHECK(plain.score.empty());
             for (const auto& [d, s] : want)
             {
                 const auto it = got.score.find(d);

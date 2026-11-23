@@ -206,6 +206,38 @@ void postings_in(const view& v, std::string_view word, uint16_t fid, std::vector
                   [](const hit& a, const hit& b) { return a.o < b.o; });
 }
 
+// The live documents holding `word` in field `fid`, in ordinal order: postings_in without counting, lengths or scores.
+void documents_in(const view& v, std::string_view word, uint16_t fid, std::vector<ordinal>& out)
+{
+    const size_t from = out.size();
+    bool ordered = true;
+    for (size_t si = 0; si < v.segs.size(); ++si)
+    {
+        const segment& s = *v.segs[si];
+        const size_t w = s.first_word_at_or_after(word);
+        if (w >= s.words.size() || s.words[w] != word)
+            continue;
+        const segment::posting pv = s.posting_of(w);
+        const bitmap& gone = *v.deleted[si];
+        for (size_t e = 0; e < pv.docs.size(); ++e)
+        {
+            const ordinal o = pv.docs[e];
+            if ((!gone.empty() && gone.contains(o)) || !v.live.contains(o))
+                continue;
+            bool in = false;
+            for (const uint32_t* p = pv.pos_begin(e); p != pv.pos_end(e) && !in; ++p)
+                in = pos_fid(*p) == fid;
+            if (!in)
+                continue;
+            if (out.size() > from && out.back() > o)
+                ordered = false;
+            out.push_back(o);
+        }
+    }
+    if (!ordered)
+        std::sort(out.begin() + static_cast<std::ptrdiff_t>(from), out.end());
+}
+
 std::unordered_map<ordinal, double> numbers_of(const view& v, const std::string& field)
 {
     std::unordered_map<ordinal, double> out;
@@ -245,6 +277,7 @@ struct runner
 {
     const view& v;
     const field_stats& stats;
+    bool scores{true};
 
     double avg_len(const std::string& field) const
     {
@@ -283,8 +316,68 @@ struct runner
         into.swap(tmp);
     }
 
+    // A words node asked for its documents alone: each term's in ordinal order, then those holding enough terms.
+    scored_docs words_docs(const query_node& q)
+    {
+        std::vector<std::vector<ordinal>> per_term(q.terms.size());
+        std::vector<ordinal> tmp;
+        for (const auto& [name, fboost] : q.fields)
+        {
+            const int fid = v.fields->find(name);
+            if (fid < 0)
+                continue;
+            for (size_t j = 0; j < q.terms.size(); ++j)
+                for (const auto& [word, weight] : q.terms[j].words)
+                {
+                    const size_t from = per_term[j].size();
+                    documents_in(v, word, static_cast<uint16_t>(fid), per_term[j]);
+                    if (from && from < per_term[j].size())
+                    {
+                        std::inplace_merge(per_term[j].begin(), per_term[j].begin() + static_cast<std::ptrdiff_t>(from),
+                                           per_term[j].end());
+                        per_term[j].erase(std::unique(per_term[j].begin(), per_term[j].end()), per_term[j].end());
+                    }
+                }
+        }
+        const size_t need = std::max<size_t>(1, std::min(q.need, q.terms.size()));
+        std::vector<ordinal> docs;
+        if (per_term.size() == 1)
+            docs.swap(per_term[0]);
+        else
+        {
+            std::vector<size_t> at(per_term.size(), 0);
+            for (;;)
+            {
+                ordinal m = UINT32_MAX;
+                bool any = false;
+                for (size_t j = 0; j < per_term.size(); ++j)
+                    if (at[j] < per_term[j].size())
+                    {
+                        m = std::min(m, per_term[j][at[j]]);
+                        any = true;
+                    }
+                if (!any)
+                    break;
+                size_t n = 0;
+                for (size_t j = 0; j < per_term.size(); ++j)
+                    if (at[j] < per_term[j].size() && per_term[j][at[j]] == m)
+                    {
+                        ++n;
+                        ++at[j];
+                    }
+                if (n >= need)
+                    docs.push_back(m);
+            }
+        }
+        scored_docs out;
+        out.docs = bitmap::from_sorted(docs);
+        return out;
+    }
+
     scored_docs words(const query_node& q)
     {
+        if (!scores)
+            return words_docs(q);
         // Per term, its documents in ordinal order and its score: the best of its words in a field, then the fields
         // summed or the best of them.
         std::vector<std::vector<scored>> per_term(q.terms.size());
@@ -845,12 +938,14 @@ void query_fields(const query_node& q, std::vector<std::string>& out)
             query_fields(k, out);
 }
 
-scored_docs run_query(const view& v, const query_node& q, const field_stats& stats)
+scored_docs run_query(const view& v, const query_node& q, const field_stats& stats, bool scores)
 {
     const cache_budget budget(cache_budget::query());
-    runner r{v, stats};
+    runner r{v, stats, scores};
     double constant = 0;
     scored_docs out = r.run(q, constant);
+    if (!scores)
+        return out;
     // A constant score is written out per document only where a caller asks for it; the map holds the others.
     if (constant != 0 && out.score.empty())
         out.docs.each([&](uint32_t o) {

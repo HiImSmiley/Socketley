@@ -960,6 +960,9 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
     }
     std::vector<agg_part> agg_parts, agg_all;
     std::vector<agg_request> agg_reqs;
+    // No hit, no score bound, no aggregation and no scroll (a _count, a size of 0): the documents alone, scored by none.
+    const bool scores = !(es_at(body, "size") && std::atol(text_of(*es_at(body, "size")).c_str()) == 0 &&
+                          !es_at(body, "min_score") && !aggs && !out.keep_all);
     for (const es_target& t : targets)
     {
         const std::vector<std::shared_ptr<const view>>& views = t.views;
@@ -989,7 +992,7 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
         {
             const auto& v = views[vi];
             c.v = v.get();
-            scored_docs hits = run_query(*v, per_view[vi], stats);
+            scored_docs hits = run_query(*v, per_view[vi], stats, scores);
             // An asker that is not the master key finds, counts and aggregates only what its `_acl` tokens open.
             const bitmap seen = t.tokens ? acl_visible(*v, *t.tokens) : v->live;
             if (t.tokens)
@@ -1851,10 +1854,11 @@ search_run::response search_run::route_es(request& r)
             const api_index* ix = find_index(uid);
             const std::string key = es_key(id);
             const auto v = ix ? ix->view_of_key(key) : nullptr;
-            auto o = v ? v->find_key(key) : std::nullopt;
             // A document the asker's `_acl` tokens do not open is not found, as a search does not find it.
-            if (o && !sees(w, *v, *o))
-                o.reset();
+            std::optional<ordinal> o;
+            if (v)
+                if (const auto found = v->find_key(key); found && sees(w, *v, *found))
+                    o = *found;
             docs += (docs.empty() ? "" : ",");
             if (!ix)
                 docs += "{\"_index\":" + q(uid) + ",\"_id\":" + q(id) +
