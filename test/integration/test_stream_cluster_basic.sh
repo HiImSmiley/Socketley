@@ -141,7 +141,8 @@ for port in ports:
     c = k.Conn(port)
     got, tries = 0, 0
     # COORDINATOR_LOAD_IN_PROGRESS (14) while a node waits for its next block of ids: asked again, as clients do.
-    while got < 200 and tries < 2000:
+    # 90 a node: a principal is given 100 producer ids a minute (the plan's bound), and these are all ANONYMOUS's.
+    while got < 90 and tries < 2000:
         tries += 1
         e, pid, ep = k.init_producer_id(c)
         if e == 0:
@@ -149,7 +150,7 @@ for port in ports:
         else:
             errs[e] = errs.get(e, 0) + 1
             time.sleep(0.05)
-check("600 InitProducerId over three nodes give 600 distinct ids", len(ids) == 600 and len(set(ids)) == 600, (len(ids), len(set(ids)), errs))
+check("270 InitProducerId over three nodes give 270 distinct ids", len(ids) == 270 and len(set(ids)) == 270, (len(ids), len(set(ids)), errs))
 print("end")
 PY
 )
