@@ -24,6 +24,7 @@
 #include "../../shared/storage/s3_sigv4.h"
 #include "../storage/s3_names.h"
 #include "../../shared/http/url.h"
+#include "../../shared/storage/storage_target.h"
 
 namespace socketley::sync
 {
@@ -216,79 +217,14 @@ std::string encode_key(std::string_view key)
 
 bool read_sync_credentials(const std::string& path, sync_credentials& out, std::string& why)
 {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-    {
-        why = path + ": " + std::strerror(errno);
+    // The one credentials file of a storage's clients (S18).
+    socketley::storage::storage_credentials c;
+    if (!socketley::storage::read_storage_credentials(path, c, why))
         return false;
-    }
-    // Asked of the descriptor read, so the file judged is the file whose secret is used.
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
-    {
-        ::close(fd);
-        why = path + " is not a regular file";
-        return false;
-    }
-    if ((st.st_mode & 0077) != 0)
-    {
-        ::close(fd);
-        why = path + " may be read by other users; chmod 600 it";
-        return false;
-    }
-    std::string text;
-    char buf[4096];
-    for (;;)
-    {
-        const ssize_t n = ::read(fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR)
-            continue;
-        // Half a credentials file is a wrong secret, so a read that breaks off is no read.
-        if (n < 0)
-        {
-            why = path + ": " + std::strerror(errno);
-            ::close(fd);
-            return false;
-        }
-        if (n == 0)
-            break;
-        text.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-
-    for (size_t p = 0; p < text.size();)
-    {
-        const size_t nl = std::min(text.find('\n', p), text.size());
-        std::string_view line(text.data() + p, nl - p);
-        p = nl + 1;
-        if (const size_t hash = line.find('#'); hash != std::string_view::npos)
-            line = line.substr(0, hash);
-        const size_t eq = line.find('=');
-        if (eq == std::string_view::npos)
-            continue;
-        const auto trim = [](std::string_view v)
-        {
-            while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
-                v.remove_prefix(1);
-            while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r'))
-                v.remove_suffix(1);
-            return v;
-        };
-        const std::string_view k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
-        if (k == "access_key")
-            out.access_key.assign(v);
-        else if (k == "secret_key")
-            out.secret.assign(v);
-        else if (k == "session_token")
-            out.session_token.assign(v);
-        else if (k == "region")
-            out.region.assign(v);
-    }
-    if (out.access_key.empty() || out.secret.empty())
-    {
-        why = path + " holds no access_key and secret_key";
-        return false;
-    }
+    out.access_key = std::move(c.access_key);
+    out.secret = std::move(c.secret);
+    out.session_token = std::move(c.session_token);
+    out.region = std::move(c.region);
     return true;
 }
 

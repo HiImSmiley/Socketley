@@ -47,6 +47,7 @@
 #include "../runtime/storage/sync_runners.h"
 #include "../shared/util/number_parse.h"
 #include "../shared/util/text_list.h"
+#include "../shared/storage/storage_target.h"
 
 // Five flags that describe inbound traffic are refused on a client, which
 // accepts none, because they were stored and reported by `show` while no code
@@ -2012,11 +2013,21 @@ int parse_sync_flags(sync_instance* sy, const parsed_args& pa, size_t& i, std::s
         // Where they go: a runtime of this daemon and a bucket, or a URL and a bucket; more than one, comma-separated.
         case fnv1a("--storage"):
         {
-            if (i + 1 >= pa.count || pa.args[i + 1].empty() || pa.args[i + 1].find('/') == std::string_view::npos)
+            if (i + 1 >= pa.count || pa.args[i + 1].empty())
             {
                 flag_out() << "--storage requires a runtime and a bucket (ui/photos), or a URL and one "
                              "(https://storage.example/photos)\n";
                 return 1;
+            }
+            // Each target read by the one --storage grammar (S18).
+            for (const auto& one : socketley::storage::split_storage_targets(pa.args[i + 1]))
+            {
+                socketley::storage::storage_target t;
+                if (std::string why; !socketley::storage::parse_storage_target(one, t, why, true, false))
+                {
+                    flag_out() << "--storage: " << why << "\n";
+                    return 1;
+                }
             }
             sy->set_storage(pa.args[++i]);
             return 0;
@@ -3455,8 +3466,16 @@ int parse_mail_flags(mail_instance* ml, const parsed_args& pa, size_t& i, std::s
             return 0;
         // The storage runtime and bucket the mailboxes are kept in.
         case fnv1a("--storage"):
-            return runtime("--storage requires a storage runtime of this daemon, as name or name/bucket\n",
-                           &mail_instance::set_storage, true);
+        {
+            socketley::storage::storage_target t;
+            if (std::string why; next.empty() || !socketley::storage::parse_storage_target(next, t, why, false, true))
+            {
+                flag_out() << "--storage requires a storage runtime of this daemon, as name or name/bucket\n";
+                return 1;
+            }
+            ml->set_storage(pa.args[++i]);
+            return 0;
+        }
         case fnv1a("--users"):
             return file("--users requires the absolute path of a file socketley mqtt-passwd writes\n",
                         &mail_instance::set_users);

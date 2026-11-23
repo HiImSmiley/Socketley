@@ -13,6 +13,7 @@
 #include "../../shared/runtime/runtime_name.h"
 #include "../../shared/http/outbound_http.h"
 #include "../storage/s3_names.h"
+#include "../../shared/storage/storage_target.h"
 
 std::string sync_index_path(std::string_view runtime_name)
 {
@@ -21,46 +22,11 @@ std::string sync_index_path(std::string_view runtime_name)
 
 bool parse_sync_target(std::string_view entry, sync_target_spec& out, std::string& why)
 {
-    out = sync_target_spec{};
-    out.name.assign(entry);
-    const size_t slash = entry.rfind('/');
-    const std::string_view where = slash == std::string_view::npos ? std::string_view{} : entry.substr(0, slash);
-    const std::string_view bucket = slash == std::string_view::npos ? std::string_view{} : entry.substr(slash + 1);
-    const std::string example = " -- as in ui/photos, 10.0.0.5:9000/photos or https://files.example/photos";
-    if (where.empty() || bucket.empty() || where.ends_with(":/") || where.ends_with("://"))
-    {
-        why = "'" + out.name + "' names no bucket" + example;
+    // The one --storage grammar (S18), a bucket required.
+    socketley::storage::storage_target t;
+    if (!socketley::storage::parse_storage_target(entry, t, why, true, false))
         return false;
-    }
-    if (!socketley::storage::valid_bucket_name(bucket))
-    {
-        why = "'" + std::string(bucket) + "' is not a bucket name: 3 to 63 of a-z, 0-9, '.' and '-'";
-        return false;
-    }
-    out.bucket.assign(bucket);
-    if (where.find("://") != std::string_view::npos || where.find(':') != std::string_view::npos)
-    {
-        out.url = where.find("://") == std::string_view::npos ? "http://" + std::string(where) : std::string(where);
-        socketley::http_target t;
-        if (!socketley::parse_http_url(out.url, t, why))
-        {
-            why = "'" + out.name + "': " + why;
-            return false;
-        }
-        // The bucket is the whole of the path: a host serving its buckets below a path of its own signs another one.
-        if (!t.path.empty() && t.path != "/")
-        {
-            why = "'" + out.name + "' has a path between the host and the bucket, which is not taken" + example;
-            return false;
-        }
-        return true;
-    }
-    if (!socketley::valid_runtime_name(where))
-    {
-        why = "'" + std::string(where) + "' is neither a runtime's name nor an address" + example;
-        return false;
-    }
-    out.runtime.assign(where);
+    out = sync_target_spec{t.name, t.bucket, t.runtime, t.url};
     return true;
 }
 
@@ -104,18 +70,7 @@ void sync_instance::set_dir(std::string_view path)
 
 std::vector<std::string> sync_instance::storage_targets() const
 {
-    std::vector<std::string> out;
-    for (std::string_view rest = m_storage; !rest.empty();)
-    {
-        std::string one(socketley::take_item(rest));
-        while (!one.empty() && (one.front() == ' ' || one.front() == '\t'))
-            one.erase(one.begin());
-        while (!one.empty() && (one.back() == ' ' || one.back() == '\t'))
-            one.pop_back();
-        if (!one.empty())
-            out.push_back(std::move(one));
-    }
-    return out;
+    return socketley::storage::split_storage_targets(m_storage);
 }
 
 uint16_t sync_instance::effective_port() const

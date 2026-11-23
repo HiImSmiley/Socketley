@@ -11,6 +11,7 @@
 #include "../../shared/util/size_suffix.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/util/unicode.h"
+#include "../../shared/storage/storage_target.h"
 
 namespace socketley::mail
 {
@@ -91,15 +92,16 @@ bool mailboxes::configure(std::string& why)
     m_idp = std::string(m_run.owner().get_idp());
     if (spec.empty())
         return true;
-    const size_t slash = spec.find('/');
-    m_storage = std::string(spec.substr(0, slash));
-    if (slash != std::string_view::npos && slash + 1 < spec.size())
-        m_bucket = std::string(spec.substr(slash + 1));
-    if (m_storage.empty())
+    // The one --storage grammar (S18): a runtime of this daemon, its bucket optional.
+    socketley::storage::storage_target t;
+    if (!socketley::storage::parse_storage_target(spec, t, why, false, true))
     {
-        why = "--storage names no storage runtime";
+        why = "--storage " + why;
         return false;
     }
+    m_storage = t.runtime;
+    if (!t.bucket.empty())
+        m_bucket = t.bucket;
     return true;
 }
 
