@@ -57,6 +57,11 @@ enum class verb : uint8_t
     elect = 43,               // topic ("" every), partition (u32, ~0 every), flag unclean -> a line each "<t>\t<p>\t<result>"
     reassign = 44,            // topic, partition, n, n brokers -> "ok": its replicas moved (a shard of this node: a move)
     lease = 45,               // u64 until (wall ms) -> "ok": shard 0 tells a sibling how long the node may lead
+    relay = 46,               // u32 node, u32 shard, payload -> its answer: a command for a broker of any node
+    txn_allow = 47,           // topic, partition, u64 pid, u16 epoch -> "ok": the coordinator lets a transaction in
+    txn_marker = 48,          // topic, partition, u64 pid, u16 epoch, flag commit, u32 coordinator epoch -> "ok"
+    txn_group_marker = 49,    // group, u64 pid, u16 epoch, flag commit -> "ok": at the group's coordinator
+    txn_topic = 50,           // -> "ok": __transaction_state made where it is made (shard 0, the controller)
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

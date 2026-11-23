@@ -36,6 +36,7 @@
 #include "../../shared/net/reconnect_policy.h"
 #include "stream_scram.h"
 #include "stream_topics.h"
+#include "stream_txn.h"
 #include "stream_principal_map.h"
 #include "stream_nodes.h"
 #include "stream_replica.h"
@@ -76,6 +77,8 @@ struct producer_entry
     };
     std::deque<batch> recent;
     int64_t last_ts{-1};
+    // The first offset of its transaction open in the partition, -1 for none (Kafka's currentTxnFirstOffset).
+    int64_t txn_first{-1};
 };
 
 struct fetch_wait;
@@ -93,6 +96,16 @@ struct partition
     bool releasing{false};
     // Whether refresh_roles has set its role once (a partition opened here starts led until then).
     bool role_known{false};
+    // Transactions (P3): the producers allowed a transaction here by its coordinator (AddPartitionsToTxn), each with
+    // its epoch and the first offset it wrote (-1 none yet), which holds the last stable offset back; and the
+    // aborted ones a read_committed fetch is told of (kept in <dir>/aborted-txns).
+    struct open_txn
+    {
+        int16_t epoch;
+        int64_t first{-1};
+    };
+    std::map<int64_t, open_txn> txns;
+    std::vector<txn::aborted> aborted;
     uint64_t bytes_in{0};
     // The replicated high watermark, the least end of the in-sync replicas, which consumers read up to; -1 for a
     // partition of one replica, which reads to its log's.
@@ -235,10 +248,14 @@ struct part_got
     int fd{-1};
     uint64_t pos{0};
     uint32_t len{0};
+    // For read_committed: the last stable offset and the aborted transactions in the span, (producer, first).
+    int64_t lso{-1};
+    std::vector<std::pair<int64_t, int64_t>> aborted;
 
     part_got() = default;
     part_got(part_got&& o) noexcept
-        : error(o.error), hw(o.hw), start(o.start), fd(std::exchange(o.fd, -1)), pos(o.pos), len(o.len) {}
+        : error(o.error), hw(o.hw), start(o.start), fd(std::exchange(o.fd, -1)), pos(o.pos), len(o.len), lso(o.lso),
+          aborted(std::move(o.aborted)) {}
     part_got& operator=(part_got&& o) noexcept
     {
         if (this != &o)
@@ -251,6 +268,8 @@ struct part_got
             fd = std::exchange(o.fd, -1);
             pos = o.pos;
             len = o.len;
+            lso = o.lso;
+            aborted = std::move(o.aborted);
         }
         return *this;
     }
@@ -849,6 +868,53 @@ private:
     void took_offsets_partition(partition& p);
     void left_offsets_partition(const partition& p);
     std::map<std::string, std::string> m_legacy_offsets;
+
+    // ─── transactions (P3) ───
+    // A command for the broker `broker` of whichever node: a shard here, or through shard 0's node link.
+    void ask_broker(int32_t broker, std::string payload, sub_done done);
+    // The last stable offset: the least first offset of a transaction open in the partition, else its readable end.
+    static int64_t stable_end(const partition& p);
+    void load_aborted(partition& p);
+    // A marker written to a partition led here: its producer's transaction there ends; an abort is remembered.
+    void write_marker(partition& p, int64_t pid, int16_t epoch, bool commit, int32_t coordinator_epoch,
+                      std::function<void(bool)> done);
+    // The coordinator: the ids whose partition of __transaction_state this shard leads, their state written there.
+    std::map<std::string, txn::meta> m_txns;
+    std::set<std::string> m_txn_marking;
+    int64_t m_last_txn_tick_ms{0};
+    uint64_t m_txn_aborted{0}, m_txn_committed{0};
+    bool coordinates_txn(std::string_view id) const;
+    void ensure_txn_topic(std::function<void(bool)> done);
+    void make_internal_topic(const std::string& name, int32_t partitions);
+    void persist_txn(const txn::meta& m, std::function<void(bool)> done);
+    void took_txn_partition(partition& p);
+    void left_txn_partition(const partition& p);
+    // A prepared transaction's markers written to every partition and group it touched, then its end written.
+    void write_markers(const std::string& id);
+    void txn_tick(int64_t now_ms);
+    // A transaction aborted by the coordinator (timeout, or a producer starting again), its epoch raised.
+    void abort_by_coordinator(const std::string& id, bool bump);
+    // A group's coordinator: transactional offsets held until their transaction's marker, by producer id.
+    struct txn_offset
+    {
+        std::string group, topic;
+        int32_t partition;
+        committed c;
+    };
+    std::map<int64_t, std::vector<txn_offset>> m_txn_offsets;
+    void apply_offset_batch(const char* p, const seglog::batch_view& b, std::string& opened);
+    bool add_partitions_to_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool add_offsets_to_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool end_txn(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool txn_offset_commit(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool describe_transactions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool list_transactions(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);
+    bool init_transactional(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr,
+                            const socketley::kafka::InitProducerIdRequest& q);
+    // relay, txn_allow, txn_marker, txn_group_marker, txn_topic.
+    void txn_verb(uint64_t ticket, std::string_view payload);
+    // A batch a follower appended as its leader wrote it: its producer noted, a marker ending its transaction.
+    void track_replicated(partition& p, const char* batch, const seglog::batch_view& b);
     // Up to `count` records from `from`: u32 n, u64 next, then each u64 offset, u64 timestamp, bytes key, bytes value,
     // and with `headers` a u32 count and each header's key and value after it.
     std::string consume_records(partition& p, int64_t from, uint32_t count, uint32_t& n, int64_t& next,
@@ -894,7 +960,10 @@ private:
 
     // Offsets: the shard's own log of commits, read back at start.
     bool open_offsets(std::string& why);
-    void persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done);
+    // Offset records written to the group's log; a transaction's (TxnOffsetCommit) carry the producer's id and epoch
+    // and are marked transactional, a marker is one control record.
+    void persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done,
+                         int64_t pid = -1, int16_t epoch = -1, bool control = false);
 
     int64_t next_producer_id();
     // The --users file read again when it changed; a file that does not read keeps the accounts it had.

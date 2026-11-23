@@ -58,6 +58,13 @@ void stream_run::refresh_roles()
                     else if (!p->leader && was)
                         left_offsets_partition(*p);
                 }
+                if (name == "__transaction_state" && p->log)
+                {
+                    if (p->leader && !was)
+                        took_txn_partition(*p);
+                    else if (!p->leader && was)
+                        left_txn_partition(*p);
+                }
                 if (p->leader && !was)
                 {
                     // A new leader takes the log's end as where its followers start being counted from.
@@ -184,6 +191,8 @@ void stream_run::apply_replica_fetch(int32_t leader, std::string_view body, int1
                     seglog::log::appended ap;
                     if (!p->log->append_as_is(std::string(recs.substr(at, b.size())), now, ap))
                         break;
+                    // A replica keeps the producers and transactions as its leader does, to lead them after it.
+                    track_replicated(*p, recs.data() + at, b);
                 }
                 at += b.size();
             }
@@ -1022,20 +1031,7 @@ void stream_run::took_offsets_partition(partition& p)
     for (const auto& id : stale)
         m_groups.forget(id);
     std::string opened;
-    p.log->replay([this, &opened](const char* bp, const seglog::batch_view& b) {
-        const char* bad = nullptr;
-        seglog::for_each_record_opened(bp, b, opened, [this](const seglog::record_view& r) {
-            std::string group, topic;
-            int32_t part = 0;
-            if (r.key_null || !parse_offset_key(r.key, group, topic, part))
-                return;
-            if (r.value_null)
-                return m_groups.apply_delete(group, topic, part);
-            committed c;
-            if (parse_offset_value(r.value, c.offset, c.leader_epoch, c.metadata, c.commit_ms))
-                m_groups.apply_commit(group, topic, part, c);
-        }, bad);
-    });
+    p.log->replay([this, &opened](const char* bp, const seglog::batch_view& b) { apply_offset_batch(bp, b, opened); });
     // A node's offsets from before it was a cluster, for the groups of this partition.
     std::vector<std::pair<std::string, std::string>> carried;
     for (auto it = m_legacy_offsets.begin(); it != m_legacy_offsets.end();)

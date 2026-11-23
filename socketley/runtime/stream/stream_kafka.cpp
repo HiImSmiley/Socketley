@@ -77,7 +77,13 @@ constexpr api_range served[] = {
     {37, 0, 3},   // CreatePartitions
     {43, 0, 2},   // ElectLeaders
     {42, 0, 2},   // DeleteGroups
+    {24, 0, 3},   // AddPartitionsToTxn (v4 and after are the brokers' own)
+    {25, 0, 4},   // AddOffsetsToTxn
+    {26, 0, 4},   // EndTxn
+    {28, 0, 4},   // TxnOffsetCommit
     {44, 0, 1},   // IncrementalAlterConfigs
+    {65, 0, 0},   // DescribeTransactions
+    {66, 0, 2},   // ListTransactions
     {45, 0, 1},   // AlterPartitionReassignments
     {46, 0, 0},   // ListPartitionReassignments
     {47, 0, 0},   // OffsetDelete
@@ -236,7 +242,7 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
     switch (c->forwarded ? -1 : api)
     {
         case 19: case 20: case 21: case 30: case 31: case 33: case 37: case 42: case 43: case 44: case 45: case 47:
-        case 49: case 51:
+        case 49: case 51: case 26:
             for (const auto& s : k::api_specs)
                 if (s.key == api)
                     audit(std::string("request.") + s.name, "cluster", true);
@@ -293,6 +299,12 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 69: return consumer_group_describe(c, v, corr, r);
         case 75: return describe_topic_partitions(c, v, corr, r);
         case 43: return elect_leaders(c, v, corr, r);
+        case 24: return add_partitions_to_txn(c, v, corr, r);
+        case 25: return add_offsets_to_txn(c, v, corr, r);
+        case 26: return end_txn(c, v, corr, r);
+        case 28: return txn_offset_commit(c, v, corr, r);
+        case 65: return describe_transactions(c, v, corr, r);
+        case 66: return list_transactions(c, v, corr, r);
         case 45: return alter_reassignments(c, v, corr, r);
         case 46: return list_reassignments(c, v, corr, r);
         default: break;
@@ -889,6 +901,16 @@ void stream_run::note_producer(partition& p, const seglog::batch_view& b, int64_
         e.epoch = b.producer_epoch;
         e.recent.clear();
     }
+    // A transactional batch: the producer's transaction here begins at the first of them.
+    if (b.transactional())
+    {
+        if (e.txn_first < 0)
+            e.txn_first = base;
+        auto& open = p.txns[b.producer_id];
+        open.epoch = b.producer_epoch;
+        if (open.first < 0)
+            open.first = base;
+    }
     e.recent.push_back({b.base_sequence, last_seq(b.base_sequence, b.last_offset_delta), base, last});
     if (e.recent.size() > 5)
         e.recent.pop_front();
@@ -940,7 +962,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             int16_t e = err::none;
             if (!acks_ok)
                 e = err::invalid_required_acks;
-            else if (!q.transactional_id_null)
+            else if (!q.transactional_id_null && !may(*c, acl_op::write, acl_resource::transactional_id, q.transactional_id))
                 e = err::transactional_id_authorization_failed;
             else if (!tm || pq.index < 0 || static_cast<size_t>(pq.index) >= tm->owners.size())
                 e = err::unknown_topic_or_partition;
@@ -1022,10 +1044,28 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     e = err::corrupt_message;
                     break;
                 }
-                if (b.transactional() || b.control())
+                // A client writes no marker; a transactional batch only with its transactional id, and only where
+                // its coordinator allowed the producer's transaction at this epoch (KIP-890 part 1: a produce that
+                // comes after its transaction ended finds none and is refused, so no transaction hangs open).
+                if (b.control())
                 {
-                    e = err::transactional_id_authorization_failed;
+                    e = err::invalid_record;
+                    pr.error_message = "a client sends no control batch";
                     break;
+                }
+                if (b.transactional())
+                {
+                    const auto open = part->txns.find(b.producer_id);
+                    if (q.transactional_id_null)
+                        e = err::invalid_txn_state;
+                    else if (open == part->txns.end())
+                        e = err::invalid_txn_state;
+                    else if (b.producer_epoch < open->second.epoch)
+                        e = err::invalid_producer_epoch;
+                    else if (b.producer_epoch > open->second.epoch)
+                        e = err::invalid_txn_state;
+                    if (e)
+                        break;
                 }
                 // zstd came with Produce v7 (KIP-110), and a client asking in an older version cannot have sent it.
                 if (b.compression() == seglog::codec::zstd && v < 7)
@@ -1366,8 +1406,11 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
                     continue;
                 }
                 pd.high_watermark = g.hw;
-                pd.last_stable_offset = g.hw;
+                pd.last_stable_offset = g.lso >= 0 ? g.lso : g.hw;
                 pd.log_start_offset = g.start;
+                if (q.isolation_level == 1)
+                    for (const auto& [pid, first] : g.aborted)
+                        pd.aborted_transactions.push_back({pid, first});
                 if ((remaining <= 0 && total > 0) || g.fd < 0 || g.len == 0)
                     continue;
                 pd.records.fd = g.fd;
@@ -1414,7 +1457,7 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
                 advance_hw(*p);
             }
             pd.high_watermark = p->hw >= 0 ? p->hw : log.high_watermark();
-            pd.last_stable_offset = pd.high_watermark;
+            pd.last_stable_offset = stable_end(*p);
             pd.log_start_offset = log.start();
             if (remaining <= 0 && total > 0)
                 continue;
@@ -1449,15 +1492,21 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
                 case seglog::read_status::ok:
                     break;
             }
-            // A consumer reads up to the replicated high watermark, never what only the leader has.
-            if (!from_replica && p->hw >= 0 && s.len)
+            // A consumer reads up to the replicated high watermark, never what only the leader has; read_committed
+            // up to the last stable offset, told which aborted transactions lie in what it gets.
+            const int64_t limit = from_replica ? -1 : q.isolation_level == 1 ? stable_end(*p) : p->hw;
+            if (limit >= 0 && s.len)
             {
-                if (fp.fetch_offset >= p->hw)
+                if (fp.fetch_offset >= limit)
                     s.len = 0;
-                else if (seglog::span lim; log.read(p->hw, 1, lim) == seglog::read_status::ok && lim.fd == s.fd &&
+                else if (seglog::span lim; log.read(limit, 1, lim) == seglog::read_status::ok && lim.fd == s.fd &&
                                            lim.len && lim.pos >= s.pos && lim.pos < s.pos + s.len)
                     s.len = static_cast<uint32_t>(lim.pos - s.pos);
             }
+            if (q.isolation_level == 1 && s.len)
+                for (const auto& a : p->aborted)
+                    if (a.last >= fp.fetch_offset && a.first < limit)
+                        pd.aborted_transactions.push_back({a.producer_id, a.first});
             if (s.len)
             {
                 pd.records.fd = s.fd;
@@ -1765,6 +1814,7 @@ void stream_run::ask_spans(const std::shared_ptr<fetch_gather>& g, uint32_t s, i
     w.u32(static_cast<uint32_t>(wait_ms));
     const auto& parts = g->by_shard[s];
     w.u32(static_cast<uint32_t>(parts.size()));
+    w.u8(static_cast<uint8_t>(q.isolation_level == 1 ? 1 : 0));
     for (const auto& [ti, pi] : parts)
     {
         const auto& t = q.topics[ti];
@@ -1830,8 +1880,18 @@ void stream_run::took_spans(const std::shared_ptr<fetch_gather>& g, uint32_t s, 
         uint32_t error = 0, len = 0;
         uint64_t hw = 0, start = 0, dev = 0, ino = 0, pos = 0;
         std::string path;
-        if (!r.u32(error) || !r.u64(hw) || !r.u64(start) || !r.bytes(path, 4096) || !r.u64(dev) || !r.u64(ino) ||
-            !r.u64(pos) || !r.u32(len))
+        uint64_t lso = 0;
+        uint32_t naborted = 0;
+        bool whole = r.u32(error) && r.u64(hw) && r.u64(start) && r.bytes(path, 4096) && r.u64(dev) && r.u64(ino) &&
+                     r.u64(pos) && r.u32(len) && r.u64(lso) && r.u32(naborted) && naborted <= 100000;
+        for (uint32_t i = 0; whole && i < naborted; ++i)
+        {
+            uint64_t pid = 0, first = 0;
+            whole = r.u64(pid) && r.u64(first);
+            got.aborted.emplace_back(static_cast<int64_t>(pid), static_cast<int64_t>(first));
+        }
+        got.lso = static_cast<int64_t>(lso);
+        if (!whole)
         {
             // The shard did not answer, which the client takes as it takes a leader gone: it asks again.
             got.error = err::not_leader_or_follower;
@@ -1939,7 +1999,9 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
     const auto refuse = [&] {
         complete(ticket, {});
     };
-    if (!r.marker(command_prefix) || !r.u8(verb_byte) || !r.u32(wait_ms) || !r.u32(n) || n > 100000)
+    uint8_t committed_only = 0;
+    if (!r.marker(command_prefix) || !r.u8(verb_byte) || !r.u32(wait_ms) || !r.u32(n) || n > 100000 ||
+        !r.u8(committed_only))
         return refuse();
     for (uint32_t i = 0; i < n; ++i)
     {
@@ -1954,13 +2016,14 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
         asks->push_back(std::move(a));
     }
     // Each partition read as a fetch reads it, the span named by the file it is in, as the kernel names it now.
-    const auto answer = [this, ticket, asks](bool only_if_any) {
+    const auto answer = [this, ticket, asks, committed_only](bool only_if_any) {
         socketley::bytes::writer w;
         bool any = false;
         for (const auto& a : *asks)
         {
             int16_t error = 0;
-            int64_t hw = -1, start = -1;
+            int64_t hw = -1, start = -1, lso = -1;
+            std::vector<std::pair<int64_t, int64_t>> aborted_here;
             seglog::span sp;
             partition* p = local(a.topic, a.partition);
             if (!p)
@@ -1968,6 +2031,7 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
             else
             {
                 hw = readable_end(*p);
+                lso = stable_end(*p);
                 start = p->log->start();
                 switch (p->log->read(a.offset, a.max_bytes, sp))
                 {
@@ -1975,15 +2039,21 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
                     case seglog::read_status::offline: error = err::kafka_storage_error; break;
                     case seglog::read_status::ok: break;
                 }
-                // A consumer of another shard reads up to the replicated watermark too.
-                if (!error && sp.len && p->hw >= 0)
+                // A consumer of another shard reads up to the replicated watermark too, read_committed to the
+                // last stable offset.
+                const int64_t limit = committed_only ? lso : p->hw;
+                if (!error && sp.len && limit >= 0)
                 {
-                    if (a.offset >= hw)
+                    if (a.offset >= limit)
                         sp.len = 0;
-                    else if (seglog::span lim; p->log->read(hw, 1, lim) == seglog::read_status::ok && lim.fd == sp.fd &&
+                    else if (seglog::span lim; p->log->read(limit, 1, lim) == seglog::read_status::ok && lim.fd == sp.fd &&
                                                lim.len && lim.pos >= sp.pos && lim.pos < sp.pos + sp.len)
                         sp.len = static_cast<uint32_t>(lim.pos - sp.pos);
                 }
+                if (committed_only && !error && sp.len)
+                    for (const auto& ab : p->aborted)
+                        if (ab.last >= a.offset && ab.first < limit)
+                            aborted_here.emplace_back(ab.producer_id, ab.first);
             }
             std::string path;
             struct stat st{};
@@ -2006,6 +2076,13 @@ void stream_run::spans(uint64_t ticket, std::string_view payload)
             w.u64(static_cast<uint64_t>(st.st_ino));
             w.u64(sp.pos);
             w.u32(sp.len);
+            w.u64(static_cast<uint64_t>(lso));
+            w.u32(static_cast<uint32_t>(aborted_here.size()));
+            for (const auto& [pid, first] : aborted_here)
+            {
+                w.u64(static_cast<uint64_t>(pid));
+                w.u64(static_cast<uint64_t>(first));
+            }
         }
         if (only_if_any && !any)
             return false;
@@ -2083,7 +2160,7 @@ bool stream_run::list_offsets(const std::shared_ptr<kconn>& c, int16_t v, int32_
             seglog::log& log = *p->log;
             pr.leader_epoch = epoch;
             if (pq.timestamp == -1)
-                pr.offset = readable_end(*p);
+                pr.offset = q.isolation_level == 1 ? stable_end(*p) : readable_end(*p);
             else if (pq.timestamp == -2)
                 pr.offset = log.start();
             else if (pq.timestamp == -3)
@@ -2161,19 +2238,49 @@ bool stream_run::find_coordinator(const std::shared_ptr<kconn>& c, int16_t v, in
     const auto one = [&](std::string_view key, int16_t& e, int32_t& node, std::string_view& h, int32_t& port,
                          std::string_view& msg, bool& msg_null) {
         msg_null = true;
-        if (q.key_type != 0)
+        if (q.key_type != 0 && q.key_type != 1)
         {
-            e = err::coordinator_not_available;
-            msg = "transactions are not served";
+            e = err::invalid_request;
+            msg = "a coordinator of groups (0) or transactions (1)";
             msg_null = false;
             node = -1;
             port = -1;
             return;
         }
-        // In a cluster: the broker leading the key's partition of the internal topic, on whichever node.
-        if (m_clustered)
+        const char* topic = q.key_type == 1 ? "__transaction_state" : "__consumer_offsets";
+        if (q.key_type == 1)
         {
-            const int32_t b = coordinator_broker("__consumer_offsets", key);
+            if (!may(*c, acl_op::describe, acl_resource::transactional_id, key))
+            {
+                e = err::transactional_id_authorization_failed;
+                node = -1;
+                port = -1;
+                return;
+            }
+            // The topic made on first use; the client asks again meanwhile.
+            if (!m_topics.find(topic))
+            {
+                ensure_txn_topic([](bool) {});
+                e = err::coordinator_not_available;
+                node = -1;
+                port = -1;
+                return;
+            }
+        }
+        // In a cluster, or for a transaction: the broker leading the key's partition of the internal topic.
+        if (m_clustered || q.key_type == 1)
+        {
+            const int32_t b = coordinator_broker(topic, key);
+            if (!m_clustered)
+            {
+                const uint32_t s = shard_of_broker(b) % std::max<uint32_t>(1, m_shards);
+                node = b < 0 ? -1 : broker_id(s);
+                h = host;
+                port = b < 0 ? -1 : broker_port(s);
+                if (b < 0)
+                    e = err::coordinator_not_available;
+                return;
+            }
             node = -1;
             port = -1;
             for (const auto& be : brokers)
@@ -3116,7 +3223,8 @@ bool stream_run::init_producer_id(const std::shared_ptr<kconn>& c, int16_t v, in
     resp.producer_id = -1;
     resp.producer_epoch = -1;
     if (!q.transactional_id_null)
-        resp.error_code = err::transactional_id_authorization_failed;
+        return init_transactional(c, v, corr, q);
+    if (false) {}
     else if (v >= 3 && q.producer_id >= 0 && q.producer_epoch >= 0 && q.producer_epoch < INT16_MAX - 1)
     {
         // KIP-360: the producer's own id with its epoch raised, so it starts its sequences again.
@@ -3799,7 +3907,7 @@ bool stream_run::describe_producers(const std::shared_ptr<kconn>& c, int16_t v, 
             else
                 for (const auto& [pid, e] : p->producers)
                     pr.active_producers.push_back(
-                        {pid, e.epoch, e.recent.empty() ? -1 : e.recent.back().last_seq, e.last_ts, -1, -1});
+                        {pid, e.epoch, e.recent.empty() ? -1 : e.recent.back().last_seq, e.last_ts, -1, e.txn_first});
         }
     }
     respond(c, 61, v, corr, resp);

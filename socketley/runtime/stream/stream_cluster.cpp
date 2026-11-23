@@ -575,6 +575,19 @@ void stream_cluster::ask_controller_verb(std::string payload, std::function<void
     send(*l, 'V', w.take());
 }
 
+void stream_cluster::ask_node_verb(uint32_t node, std::string payload, std::function<void(bool, std::string_view)> done)
+{
+    link* l = to_node(node);
+    if (!l)
+        return done(false, "error: no link to node " + std::to_string(node));
+    const uint64_t cookie = m_next_cookie++;
+    m_asked[cookie] = std::move(done);
+    socketley::bytes::writer w;
+    w.u64(cookie);
+    w.bytes(payload);
+    send(*l, 'V', w.take());
+}
+
 bool stream_cluster::send_to(uint32_t node, char tag, std::string_view body)
 {
     link* l = to_node(node);

@@ -68,6 +68,8 @@ public:
     void ask_controller(const kconn& from, std::string frame, std::function<void(bool, std::string_view)> done);
     // A stream command (the CLI's, a script's) only the controller's node runs, its answer to `done`.
     void ask_controller_verb(std::string payload, std::function<void(bool, std::string_view)> done);
+    // A stream command run at node `node`'s shard 0, its answer to `done` (false: no link to it).
+    void ask_node_verb(uint32_t node, std::string payload, std::function<void(bool, std::string_view)> done);
     // A frame of the run's own to another node ('F' and after: replication), false when no link is up.
     bool send_to(uint32_t node, char tag, std::string_view body);
 

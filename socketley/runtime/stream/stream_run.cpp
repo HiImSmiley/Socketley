@@ -617,6 +617,7 @@ void stream_run::tick()
     watch_nodes(now);
     pump_releases(now);
     balance_shards(now);
+    txn_tick(now);
     if (m_shard == 0)
         pump_cdc(now);
     expire_consumes(now);
@@ -1290,9 +1291,21 @@ partition* stream_run::local(std::string_view topic, int32_t index)
 
 void stream_run::recover_producer(partition& p, const seglog::batch_view& b)
 {
-    if (b.producer_id < 0 || b.control())
+    if (b.producer_id < 0)
         return;
+    // A marker ends the producer's transaction here (an abort's place is kept in aborted-txns).
+    if (b.control())
+    {
+        if (auto it = p.producers.find(b.producer_id); it != p.producers.end())
+        {
+            it->second.txn_first = -1;
+            it->second.epoch = std::max(it->second.epoch, b.producer_epoch);
+        }
+        return;
+    }
     producer_entry& e = p.producers[b.producer_id];
+    if (b.transactional() && e.txn_first < 0)
+        e.txn_first = b.base_offset;
     // A batch the snapshot already holds, read again from the active segment after it.
     if (b.producer_epoch == e.epoch && !e.recent.empty() && b.base_offset <= e.recent.back().base)
         return;
@@ -1314,13 +1327,14 @@ namespace
 std::string producers_blob(const std::unordered_map<int64_t, producer_entry>& producers)
 {
     socketley::bytes::writer w;
-    w.u32(1);   // the form's version
+    w.u32(2);   // the form's version: 2 adds the open transaction's first offset
     w.u32(static_cast<uint32_t>(producers.size()));
     for (const auto& [pid, e] : producers)
     {
         w.u64(static_cast<uint64_t>(pid));
         w.u32(static_cast<uint32_t>(static_cast<int32_t>(e.epoch)));
         w.u64(static_cast<uint64_t>(e.last_ts));
+        w.u64(static_cast<uint64_t>(e.txn_first));
         w.u32(static_cast<uint32_t>(e.recent.size()));
         for (const auto& b : e.recent)
         {
@@ -1337,17 +1351,18 @@ bool producers_from(std::string_view blob, std::unordered_map<int64_t, producer_
 {
     socketley::bytes::reader r(blob);
     uint32_t version = 0, n = 0;
-    if (!r.u32(version) || version != 1 || !r.u32(n))
+    if (!r.u32(version) || (version != 1 && version != 2) || !r.u32(n))
         return false;
     for (uint32_t i = 0; i < n; ++i)
     {
-        uint64_t pid = 0, ts = 0;
+        uint64_t pid = 0, ts = 0, first = static_cast<uint64_t>(-1);
         uint32_t epoch = 0, k = 0;
-        if (!r.u64(pid) || !r.u32(epoch) || !r.u64(ts) || !r.u32(k) || k > 5)
+        if (!r.u64(pid) || !r.u32(epoch) || !r.u64(ts) || (version >= 2 && !r.u64(first)) || !r.u32(k) || k > 5)
             return false;
         producer_entry e;
         e.epoch = static_cast<int16_t>(static_cast<int32_t>(epoch));
         e.last_ts = static_cast<int64_t>(ts);
+        e.txn_first = static_cast<int64_t>(first);
         for (uint32_t j = 0; j < k; ++j)
         {
             uint32_t first = 0, last = 0;
@@ -1429,6 +1444,11 @@ bool stream_run::open_partitions(std::string& why)
                     seglog::write_snapshot(dir, end, producers_blob(raw->producers));
                 seglog::prune_snapshots(dir, INT64_MAX, 2);
             });
+            // Transactions open here at the stop, and the aborted ones a read_committed reader skips.
+            for (const auto& [pid, e] : raw->producers)
+                if (e.txn_first >= 0)
+                    raw->txns[pid] = {e.epoch, e.txn_first};
+            load_aborted(*raw);
             if (rec.torn_bytes)
             {
                 m_c.torn_bytes += rec.torn_bytes;
@@ -2287,28 +2307,67 @@ bool stream_run::open_offsets(std::string& why)
     if (::access((dir + "/.shard-offsets").c_str(), F_OK) != 0)
         socketley::replace_file(dir + "/.shard-offsets", "", socketley::durability::data_and_dir, nullptr);
     std::string opened;
-    m_offsets->replay([this, &opened](const char* p, const seglog::batch_view& b) {
-        const char* bad = nullptr;
-        seglog::for_each_record_opened(p, b, opened, [this](const seglog::record_view& r) {
-            std::string group, topic;
-            int32_t part = 0;
-            if (r.key_null || !parse_offset_key(r.key, group, topic, part))
-                return;
-            if (r.value_null)
-            {
-                m_groups.apply_delete(group, topic, part);
-                return;
-            }
-            committed c;
-            if (parse_offset_value(r.value, c.offset, c.leader_epoch, c.metadata, c.commit_ms))
-                m_groups.apply_commit(group, topic, part, c);
-        }, bad);
-    });
+    m_offsets->replay([this, &opened](const char* p, const seglog::batch_view& b) { apply_offset_batch(p, b, opened); });
     return true;
 }
 
-void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done)
+void stream_run::apply_offset_batch(const char* p, const seglog::batch_view& b, std::string& opened)
 {
+    const char* bad = nullptr;
+    // A transaction's marker: its offsets take effect on a commit and are let go on an abort.
+    if (b.control())
+    {
+        int type = -1;
+        seglog::for_each_record_opened(p, b, opened, [&](const seglog::record_view& r) { type = txn::marker_type(r.key); },
+                                       bad);
+        if (auto it = m_txn_offsets.find(b.producer_id); it != m_txn_offsets.end())
+        {
+            if (type == 1)
+                for (const auto& o : it->second)
+                    m_groups.apply_commit(o.group, o.topic, o.partition, o.c);
+            m_txn_offsets.erase(it);
+        }
+        return;
+    }
+    const bool held = b.transactional() && b.producer_id >= 0;
+    seglog::for_each_record_opened(p, b, opened, [&](const seglog::record_view& r) {
+        std::string group, topic;
+        int32_t part = 0;
+        if (r.key_null || !parse_offset_key(r.key, group, topic, part))
+            return;
+        if (r.value_null)
+        {
+            if (!held)
+                m_groups.apply_delete(group, topic, part);
+            return;
+        }
+        committed c;
+        if (!parse_offset_value(r.value, c.offset, c.leader_epoch, c.metadata, c.commit_ms))
+            return;
+        if (held)
+            m_txn_offsets[b.producer_id].push_back({group, topic, part, c});
+        else
+            m_groups.apply_commit(group, topic, part, c);
+    }, bad);
+}
+
+void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>> records, std::function<void(bool)> done,
+                                 int64_t pid, int16_t epoch, bool control)
+{
+    // A transaction's records are marked so; a marker is a control batch of one record.
+    const int16_t attrs = static_cast<int16_t>((pid >= 0 ? seglog::attr::transactional : 0) |
+                                               (control ? seglog::attr::control : 0));
+    // A marker goes to the log of the group it names (its key is the group's, not an offset's).
+    const auto group_of = [&](const std::string& key, std::string& group) {
+        if (control)
+        {
+            group = key;
+            return true;
+        }
+        std::string topic;
+        int32_t part = 0;
+        return parse_offset_key(key, group, topic, part);
+    };
     if (m_clustered)
     {
         // Each group's records to its partition of __consumer_offsets, led here; done once every in-sync replica has
@@ -2316,9 +2375,8 @@ void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>
         std::map<int32_t, std::vector<std::pair<std::string, std::string>>> by_part;
         for (auto& rec : records)
         {
-            std::string group, topic;
-            int32_t part = 0;
-            if (!parse_offset_key(rec.first, group, topic, part))
+            std::string group;
+            if (!group_of(rec.first, group))
                 continue;
             by_part[offsets_partition_of(group)].push_back(std::move(rec));
         }
@@ -2343,9 +2401,12 @@ void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>
             }
             seglog::batch_builder bb(now);
             for (const auto& [key, value] : recs)
-                bb.add(now, key, false, value, value.empty());
+                if (control)
+                    bb.add(now, value.substr(0, 4), false, value.substr(4), false);
+                else
+                    bb.add(now, key, false, value, value.empty());
             seglog::log::appended a;
-            auto batch = std::make_shared<std::string>(bb.finish());
+            auto batch = std::make_shared<std::string>(bb.finish(attrs, pid, epoch, -1));
             const topic_meta* ot = m_topics.find("__consumer_offsets");
             if (!p->log->append(batch->data(), static_cast<uint32_t>(batch->size()),
                                 ot ? epoch_of(*ot, static_cast<size_t>(pi)) : 0, now, false, batch, a))
@@ -2376,9 +2437,12 @@ void stream_run::persist_offsets(std::vector<std::pair<std::string, std::string>
     const int64_t now = wall::now_ms();
     seglog::batch_builder bb(now);
     for (const auto& [key, value] : records)
-        bb.add(now, key, false, value, value.empty());
+        if (control)
+            bb.add(now, value.substr(0, 4), false, value.substr(4), false);
+        else
+            bb.add(now, key, false, value, value.empty());
     seglog::log::appended a;
-    if (!m_offsets->append_copy(bb.finish(), now, a))
+    if (!m_offsets->append_copy(bb.finish(attrs, pid, epoch, -1), now, a))
         return done(false);
     m_offsets->when_durable(a.last + 1, std::move(done));
 }
@@ -3416,7 +3480,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     if (m_cluster && m_shard == 0 && !m_cluster->is_leader() &&
         (static_cast<verb>(v) == verb::topic_create || static_cast<verb>(v) == verb::topic_delete ||
          static_cast<verb>(v) == verb::topic_alter || static_cast<verb>(v) == verb::producer_ids ||
-         static_cast<verb>(v) == verb::elect))
+         static_cast<verb>(v) == verb::elect || static_cast<verb>(v) == verb::txn_topic))
         return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view answer) {
             if (*alive)
                 complete(ticket, answer);
@@ -3465,6 +3529,12 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                     }
             return answer(out);
         }
+        case verb::relay:
+        case verb::txn_allow:
+        case verb::txn_marker:
+        case verb::txn_group_marker:
+        case verb::txn_topic:
+            return txn_verb(ticket, payload);
         case verb::lease:
         {
             uint64_t until = 0;
