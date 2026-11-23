@@ -763,6 +763,9 @@ bool daemon_handler::setup()
             if (alive)
                 s->drain();
         }
+        // And the daemon's own request channel: a crossing those drains relayed was only posted to it, and its
+        // delivery is an event-loop turn this wait does not give -- the put sat there until the 30 s bound.
+        m_manager.requests().deliver_queued();
         m_draining_others = false;
     });
     start_deadline_timer();

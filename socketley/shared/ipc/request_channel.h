@@ -232,6 +232,9 @@ public:
     void withdraw(uint64_t ticket);
 
     size_t parked_count() const { return m_parked.size(); }
+    // What post() queued, delivered now, for a caller that holds the loop (the daemon waiting for one worker): the
+    // no-op post() armed finds the queue empty when it completes, which it takes in its stride.
+    void deliver_queued() { drain(); }
     // Whether `ticket` is still waiting for its answer; a ticket is never handed out twice.
     bool parked(uint64_t ticket) const { return m_parked.contains(ticket); }
 
