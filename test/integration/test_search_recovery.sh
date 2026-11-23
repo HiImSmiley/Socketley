@@ -38,11 +38,14 @@ for round in $(seq 1 8); do
     done
     # An update and a deletion in one round keep their order over the replay.
     t=$(api "$P" POST /indexes/r/documents --data "[{\"id\":$n,\"v\":\"changed $round\"}]" | task_of); wait_task "$P" "$t" >/dev/null
-    api "$P" POST /indexes/r/documents --data "[{\"id\":$((n+1000)),\"v\":\"in flight\"}]" >/dev/null &
+    # Bounded: a connection the killed worker never took waits in the listener the daemon keeps until a worker again.
+    api "$P" POST /indexes/r/documents --data "[{\"id\":$((n+1000)),\"v\":\"in flight\"}]" --max-time 3 >/dev/null &
+    flying=$!
     pid=$(ss -ltnpH "sport = :$P" | grep -o 'pid=[0-9]*' | cut -d= -f2 | grep -vx "$SOCKETLEY_DPID" | head -1)
     sleep 0.0$((RANDOM % 9))
     [ -n "$pid" ] && kill -9 "$pid"
-    wait
+    # That write alone: a bare wait waits for the daemon too, a child of this shell.
+    wait "$flying"
     for _ in $(seq 1 100); do curl -s -o /dev/null "http://127.0.0.1:$P/health" && break; "$BIN" start s >/dev/null 2>&1; sleep 0.2; done
 done
 missing=""
