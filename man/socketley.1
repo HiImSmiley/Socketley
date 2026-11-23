@@ -23119,6 +23119,43 @@ says what each partition has in the bucket and how many segments wait;
 makes the topics the bucket's manifests name and the stream does not have, their
 partitions beginning where the bucket ends.
 .TP
+.BI "\-\-replicate " name = host : port\fR[,...]
+Kafka-compatible clusters (Kafka, Redpanda, Confluent Cloud, MSK, another
+stream) whose topics this stream mirrors. A topic configured
+.BI mirror= source : topic
+(by
+.BR \-\-topics ,
+.B topic create \-\-config
+or
+.BR "mirror add" )
+is a copy of that topic with the same offsets: the source's batches are
+appended byte for byte as a follower appends its leader's, so an offset means
+the same record on both sides; its partitions grow as the source's grow; the
+source's consumer groups' offsets are carried over every minute where the group
+has no members here, so a consumer moved here goes on where it was. A mirror is
+read-only (a produce gets POLICY_VIOLATION) until
+.B mirror promote
+makes it a topic of its own, as when the source's site is gone. A source at a
+public address needs TLS.
+.B socketley
+.I name
+.B mirror list
+shows each mirrored partition's end against the source's and the lag;
+.B mirror add
+.I topic
+.B \-\-from
+.IR source [: topic ]
+makes a mirror with the source's partitions.
+.TP
+.BI "\-\-replicate\-key " file
+A line a source:
+.I name
+.BR mechanism=PLAIN | SCRAM\-SHA\-256 | SCRAM\-SHA\-512
+.BI user= user
+.BI password= password
+.RB [ tls=true ]
+.RI [ ca= file ].
+.TP
 .BI "\-\-credentials " file
 What signs the bucket's requests, the file a sync reads: access_key and
 secret_key, or a storage runtime's

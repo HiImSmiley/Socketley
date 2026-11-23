@@ -61,6 +61,8 @@ kafka_client::kafka_client(event_loop& loop, const sockaddr_storage& addr, sockl
 
 kafka_client::~kafka_client()
 {
+    // Freed once the ring owes it nothing (its owner waits for that); its slot let go here.
+    m_loop.deregister_owner(this);
     tls_context::free_ssl(m_ssl);
     if (m_fd >= 0)
         ::close(m_fd);
