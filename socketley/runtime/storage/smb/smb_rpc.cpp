@@ -1,6 +1,7 @@
 #include "smb_rpc.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 #include "../../../shared/util/unicode.h"
@@ -24,7 +25,8 @@ constexpr std::string_view ndr20_uuid  = std::string_view("\x04\x5d\x88\x8a\xeb\
 // lsarpc 12345778-1234-abcd-ef00-0123456789ab v0.0, wkssvc 6bffd098-a112-3610-9833-46c3f87e345a v1.0.
 constexpr std::string_view lsarpc_uuid = std::string_view("\x78\x57\x34\x12\x34\x12\xcd\xab\xef\x00\x01\x23\x45\x67\x89\xab", 16);
 constexpr std::string_view wkssvc_uuid = std::string_view("\x98\xd0\xff\x6b\x12\xa1\x10\x36\x98\x33\x46\xc3\xf8\x7e\x34\x5a", 16);
-constexpr uint16_t op_lsa_close = 0, op_lsa_lookup_sids = 15, op_lsa_open_policy2 = 44, op_lsa_lookup_sids2 = 57;
+constexpr uint16_t op_lsa_close = 0, op_lsa_lookup_sids = 15, op_lsa_open_policy2 = 44, op_lsa_lookup_sids2 = 57,
+                   op_lsa_lookup_names3 = 68, op_lsa_lookup_sids3 = 76, op_lsa_lookup_names4 = 77;
 constexpr uint16_t op_wksta_get_info = 0;
 constexpr uint32_t status_ok = 0, status_some_not_mapped = 0x00000107, status_none_mapped = 0xC0000073,
                    status_invalid_parameter = 0xC000000D;
@@ -453,6 +455,73 @@ std::string pipe::answer(std::string_view f)
     }
 }
 
+namespace
+{
+
+struct lsa_domain
+{
+    std::string name, sid;
+};
+
+// ReferencedDomains: a pointer to its list, the list, the trust entries and what they point to.
+void put_domains(ndr& o, const std::vector<lsa_domain>& domains)
+{
+    o.ref();
+    o.u32(static_cast<uint32_t>(domains.size()));
+    if (domains.empty())
+        o.u32(0);
+    else
+        o.ref();
+    o.u32(32);
+    if (domains.empty())
+        return;
+    o.u32(static_cast<uint32_t>(domains.size()));
+    for (const lsa_domain& d : domains)
+    {
+        o.ustr_head(utf16_of(d.name));
+        o.ref();
+    }
+    for (const lsa_domain& d : domains)
+    {
+        o.ustr_body(utf16_of(d.name));
+        o.sid(d.sid);
+    }
+}
+
+uint32_t domain_index(std::vector<lsa_domain>& domains, std::string_view name, std::string_view sid)
+{
+    uint32_t di = 0;
+    while (di < domains.size() && domains[di].sid != sid)
+        ++di;
+    if (di == domains.size())
+        domains.push_back({std::string(name), std::string(sid)});
+    return di;
+}
+
+// The well-known names a security dialog shows beside the drive's own.
+const sid_name* well_known(std::string_view sid, sid_name& fixed)
+{
+    if (sid == "S-1-5-32-544")
+        return &(fixed = {"BUILTIN", "Administrators", 4});
+    if (sid == "S-1-5-11")
+        return &(fixed = {"NT AUTHORITY", "Authenticated Users", 5});
+    if (sid == "S-1-1-0")
+        return &(fixed = {"", "Everyone", 5});
+    return nullptr;
+}
+
+bool same_name(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    return true;
+}
+
+}   // namespace
+
 std::string pipe::lsa(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::string_view stub)
 {
     ndr o;
@@ -474,11 +543,13 @@ std::string pipe::lsa(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::strin
         }
         case op_lsa_lookup_sids:
         case op_lsa_lookup_sids2:
+        case op_lsa_lookup_sids3:
         {
-            // PolicyHandle (20), SidEnumBuffer { Entries, SidInfo* -> [ Sid* ... ] then each SID }.
-            if (stub.size() < 28)
+            // PolicyHandle (20; LookupSids3 has none), SidEnumBuffer { Entries, SidInfo* -> [ Sid* ... ] then each SID }.
+            const size_t head = opnum == op_lsa_lookup_sids3 ? 0 : 20;
+            if (stub.size() < head + 8)
                 return fault(call_id, ctx, nca_op_rng_error);
-            size_t at = 20;
+            size_t at = head;
             const uint32_t entries = le32(stub, at);
             at += 8;
             if (entries > 1000)
@@ -504,11 +575,7 @@ std::string pipe::lsa(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::strin
                 }
             }
             // Each SID named where it is known: the domain of the descriptor's SIDs, BUILTIN, NT AUTHORITY.
-            struct dom
-            {
-                std::string name, sid;
-            };
-            std::vector<dom> domains;
+            std::vector<lsa_domain> domains;
             struct one
             {
                 uint16_t use{8};
@@ -525,51 +592,21 @@ std::string pipe::lsa(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::strin
                     if (const auto it = names->find(sid); it != names->end())
                         found = &it->second;
                 sid_name fixed;
-                if (!found && sid == "S-1-5-32-544")
-                    found = &(fixed = {"BUILTIN", "Administrators", 4});
-                else if (!found && sid == "S-1-5-11")
-                    found = &(fixed = {"NT AUTHORITY", "Authenticated Users", 5});
-                else if (!found && sid == "S-1-1-0")
-                    found = &(fixed = {"", "Everyone", 5});
+                if (!found)
+                    found = well_known(sid, fixed);
                 if (found)
                 {
                     const std::string dsid = sid == "S-1-1-0" ? std::string("S-1-1") : domain_sid_of(sid);
-                    uint32_t di = 0;
-                    while (di < domains.size() && domains[di].sid != dsid)
-                        ++di;
-                    if (di == domains.size())
-                        domains.push_back({found->domain, dsid});
                     n.use = found->use;
                     n.name = found->name;
-                    n.domain = di;
+                    n.domain = domain_index(domains, found->domain, dsid);
                     ++mapped;
                 }
                 out_names.push_back(std::move(n));
             }
-            // ReferencedDomains: a pointer to its list, the list, the trust entries and what they point to.
-            o.ref();
-            o.u32(static_cast<uint32_t>(domains.size()));
-            if (domains.empty())
-                o.u32(0);
-            else
-                o.ref();
-            o.u32(32);
-            if (!domains.empty())
-            {
-                o.u32(static_cast<uint32_t>(domains.size()));
-                for (const dom& d : domains)
-                {
-                    o.ustr_head(utf16_of(d.name));
-                    o.ref();
-                }
-                for (const dom& d : domains)
-                {
-                    o.ustr_body(utf16_of(d.name));
-                    o.sid(d.sid);
-                }
-            }
-            // TranslatedNames { Entries, Names* } and each name, with Flags in the _EX form of LookupSids2.
-            const bool ex = opnum == op_lsa_lookup_sids2;
+            put_domains(o, domains);
+            // TranslatedNames { Entries, Names* } and each name, with Flags in the _EX form of LookupSids2 and 3.
+            const bool ex = opnum != op_lsa_lookup_sids;
             o.u32(static_cast<uint32_t>(out_names.size()));
             if (out_names.empty())
                 o.u32(0);
@@ -590,6 +627,127 @@ std::string pipe::lsa(uint32_t call_id, uint16_t ctx, uint16_t opnum, std::strin
             }
             o.u32(mapped);
             o.u32(mapped == out_names.size() ? status_ok : mapped ? status_some_not_mapped : status_none_mapped);
+            return response(call_id, ctx, o.out, max_frag);
+        }
+        case op_lsa_lookup_names3:
+        case op_lsa_lookup_names4:
+        {
+            // PolicyHandle (20; LookupNames4 has none), Count, Names [ RPC_UNICODE_STRING ... ] and their characters.
+            size_t at = opnum == op_lsa_lookup_names4 ? 0 : 20;
+            if (stub.size() < at + 8)
+                return fault(call_id, ctx, nca_op_rng_error);
+            const uint32_t count = le32(stub, at);
+            at += 4;
+            if (count > 1000 || (count && le32(stub, at) != count))
+                return fault(call_id, ctx, nca_op_rng_error);
+            if (count)
+                at += 4;
+            if (stub.size() < at + 8ull * count)
+                return fault(call_id, ctx, nca_op_rng_error);
+            std::vector<uint16_t> lens;
+            std::vector<bool> present;
+            for (uint32_t i = 0; i < count; ++i, at += 8)
+            {
+                lens.push_back(le16(stub, at));
+                present.push_back(le32(stub, at + 4) != 0);
+            }
+            std::vector<std::string> asked;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                std::string name;
+                if (present[i])
+                {
+                    // max, offset, actual, then the UTF-16 characters, to the next four bytes.
+                    if (stub.size() < at + 12)
+                        return fault(call_id, ctx, nca_op_rng_error);
+                    const uint32_t actual = le32(stub, at + 8);
+                    at += 12;
+                    if (actual > 1024 || stub.size() < at + 2ull * actual || 2ull * actual < lens[i])
+                        return fault(call_id, ctx, nca_op_rng_error);
+                    if (!unicode::from_utf16le(stub.substr(at, lens[i]), name))
+                        name.clear();
+                    at += 2ull * actual;
+                    at = (at + 3) & ~size_t{3};
+                }
+                asked.push_back(std::move(name));
+            }
+            // Each name as "DOMAIN\name", "name@domain" or "name", among the drive's users and the well-known ones.
+            std::vector<lsa_domain> domains;
+            struct found_sid
+            {
+                uint16_t use{8};
+                std::string sid;
+                uint32_t domain{0xFFFFFFFF};
+            };
+            std::vector<found_sid> out_sids;
+            uint32_t mapped = 0;
+            for (const std::string& full : asked)
+            {
+                std::string_view want = full, dom;
+                if (const size_t bs = want.find('\\'); bs != std::string_view::npos)
+                {
+                    dom = want.substr(0, bs);
+                    want = want.substr(bs + 1);
+                }
+                else if (const size_t at_sign = want.find('@'); at_sign != std::string_view::npos)
+                {
+                    dom = want.substr(at_sign + 1);
+                    want = want.substr(0, at_sign);
+                }
+                found_sid f;
+                const auto take = [&](const std::string& sid, const sid_name& n)
+                {
+                    f.use = n.use;
+                    f.sid = sid;
+                    f.domain = domain_index(domains, n.domain, sid == "S-1-1-0" ? std::string("S-1-1") : domain_sid_of(sid));
+                };
+                if (!want.empty() && names_ok())
+                    for (const auto& [sid, n] : *names)
+                        if (same_name(n.name, want) && (dom.empty() || same_name(n.domain, dom)))
+                        {
+                            take(sid, n);
+                            break;
+                        }
+                if (f.sid.empty() && !want.empty())
+                    for (const char* sid : {"S-1-5-32-544", "S-1-5-11", "S-1-1-0"})
+                    {
+                        sid_name fixed;
+                        const sid_name* n = well_known(sid, fixed);
+                        if (n && same_name(n->name, want) && (dom.empty() || same_name(n->domain, dom)))
+                        {
+                            take(sid, *n);
+                            break;
+                        }
+                    }
+                if (!f.sid.empty())
+                    ++mapped;
+                out_sids.push_back(std::move(f));
+            }
+            put_domains(o, domains);
+            // TranslatedSids (LSAPR_TRANSLATED_SIDS_EX2): Entries, Sids* -> { Use, Sid*, DomainIndex, Flags } ...
+            o.u32(static_cast<uint32_t>(out_sids.size()));
+            if (out_sids.empty())
+                o.u32(0);
+            else
+            {
+                o.ref();
+                o.u32(static_cast<uint32_t>(out_sids.size()));
+                for (const found_sid& s : out_sids)
+                {
+                    o.u16(s.use);
+                    if (s.sid.empty())
+                        o.u32(0);
+                    else
+                        o.ref();
+                    o.u32(s.domain);
+                    o.u32(0);
+                }
+                for (const found_sid& s : out_sids)
+                    if (!s.sid.empty())
+                        o.sid(s.sid);
+            }
+            o.u32(mapped);
+            o.u32(mapped == out_sids.size() ? status_ok : mapped ? status_some_not_mapped : status_none_mapped);
             return response(call_id, ctx, o.out, max_frag);
         }
         default:

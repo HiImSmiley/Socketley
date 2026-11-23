@@ -264,6 +264,8 @@ private:
         // Opened in the recycle view: a file behind its delete marker (version_id), which a rename restores and a
         // delete purges, or a folder of the view.
         bool       recycled{false};
+        // QUERY_QUOTA_INFO gave its entry: the next asks without RestartScan are at the end.
+        bool       quota_told{false};
         // A durable open (DHnQ, DH2Q): kept for `durable_ms` when its connection is lost, a v2 one by its CreateGuid.
         bool       durable{false};
         uint32_t   durable_ms{0};

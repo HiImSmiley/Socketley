@@ -4633,6 +4633,50 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         });
         return;
     }
+    if (q.type == info_quota)
+    {
+        // QUERY_QUOTA_INFO (MS-SMB2 2.2.37.1, MS-FSCC 2.4.36): the signed-in user's entry -- its use of the share and
+        // the share's bound, both from its space; the SIDs asked of are all answered by that one, as the drive keeps
+        // no quota per SID, and the next ask without RestartScan is at the end.
+        const fs::share* sh = share_of(*o);
+        if (!sh)
+        {
+            r(status::file_closed, {});
+            return;
+        }
+        const bool restart = q.input.size() >= 2 && q.input[1] != 0;
+        if (o->quota_told && !restart)
+        {
+            r(status::no_more_entries, {});
+            return;
+        }
+        o->quota_told = true;
+        const fs::who w = who_of(*o);
+        const std::string me = sid_bytes(user_sid(w.user));
+        const uint32_t room = q.output_length;
+        auto alive = m_alive;
+        m_store.space(w, *sh, [this, alive, me, room, r, give](uint64_t total, uint64_t free)
+        {
+            if (!*alive)
+                return;
+            std::string e;
+            put32(e, 0);
+            put32(e, static_cast<uint32_t>(me.size()));
+            put64(e, m_now());
+            put64(e, total ? total - std::min(free, total) : 0);
+            // A share without a bound has none here either (-1).
+            put64(e, total ? total : ~uint64_t{0});
+            put64(e, total ? total : ~uint64_t{0});
+            e += me;
+            if (e.size() > room)
+            {
+                r(status::buffer_too_small, {});
+                return;
+            }
+            give(std::move(e));
+        });
+        return;
+    }
     r(status::not_supported, {});
 }
 

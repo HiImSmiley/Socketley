@@ -41,6 +41,7 @@ inline constexpr uint32_t notify_cleanup          = 0x0000010B;
 inline constexpr uint32_t notify_enum_dir         = 0x0000010C;
 inline constexpr uint32_t buffer_overflow         = 0x80000005;
 inline constexpr uint32_t no_more_files           = 0x80000006;
+inline constexpr uint32_t no_more_entries         = 0x8000001A;
 inline constexpr uint32_t not_implemented         = 0xC0000002;
 inline constexpr uint32_t invalid_info_class      = 0xC0000003;
 inline constexpr uint32_t info_length_mismatch    = 0xC0000004;
