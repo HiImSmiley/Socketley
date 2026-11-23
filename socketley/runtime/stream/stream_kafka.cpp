@@ -1635,10 +1635,17 @@ size_t stream_run::fill_fetch(fetch_wait& w, k::FetchResponse& out)
             seglog::log& log = *p->log;
             if (from_replica)
             {
-                // Where the follower's log and this one agree, when its last epoch says they went apart.
-                if (v >= 12 && fp.last_fetched_epoch >= 0)
+                // Where the follower's log and this one agree, when its last epoch says they went apart, or it asks
+                // from past this log's end (records it wrote leading that never reached this one, so maybe of no
+                // epoch it kept): told to cut back, or it would ask for them forever.
+                if (v >= 12 && (fp.last_fetched_epoch >= 0 || fp.fetch_offset > log.end()))
                 {
-                    const auto [ep, end] = log.end_offset_for_epoch(fp.last_fetched_epoch);
+                    auto [ep, end] = fp.last_fetched_epoch >= 0 ? log.end_offset_for_epoch(fp.last_fetched_epoch)
+                                                                : std::pair<int32_t, int64_t>{log.latest_epoch(), log.end()};
+                    // No epoch of this log at or below its last: they agree at most up to where this log begins.
+                    if (ep < 0)
+                        end = log.start();
+                    end = std::min(end, log.end());
                     if (ep != fp.last_fetched_epoch || end < fp.fetch_offset)
                     {
                         pd.diverging_epoch.epoch = ep;
