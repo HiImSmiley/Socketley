@@ -25,6 +25,7 @@
 #include "../../shared/http/cors.h"
 #include "../../shared/http/key_bar.h"
 #include "../../shared/http/notifier.h"
+#include "../../shared/http/outbound_http.h"
 #include "../../shared/http/session_verifier.h"
 #include "../../shared/ipc/shard_call.h"
 #include "../../shared/loop/event_loop.h"
@@ -214,6 +215,8 @@ private:
     // /indexes/<i>/similar: the documents nearest to one by its own vector.
     response r_similar(request& r, who& w, const std::string& uid);
     response r_settings(request& r, who& w, const std::string& uid);
+    // POST /export, checked as Meilisearch checks it and enqueued.
+    response r_export(request& r);
     response r_tasks(request& r, who& w);
     response r_batches(request& r, who& w);
     response r_keys(request& r, who& w);
@@ -566,6 +569,22 @@ private:
     uint64_t m_frozen_count{0}, m_restored_count{0};
     void setup_archive();
     void archive_tick();
+
+    // ---- export to a remote Meilisearch (search_export.cpp) ----
+    struct export_job;
+    std::shared_ptr<export_job> m_export, m_export_old;
+    // The export task `t` run, `done` told its details or its error.
+    void run_export(task& t, std::function<void(std::string details, std::string error)> done);
+    void export_send(std::string method, std::string path, std::string body, std::string type,
+                     std::function<void(const http_answer&)> then);
+    void export_flush();
+    void export_tick();
+    void export_end(std::string details, std::string error);
+    void export_stop();
+    void export_index();
+    void export_settings();
+    void export_documents_found();
+    void export_documents();
     void archive_part(const std::string& uid, uint32_t k);
     bool archived_whole(const api_index& ix) const;
     bool freeze(const std::string& uid);

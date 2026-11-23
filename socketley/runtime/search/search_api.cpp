@@ -1041,6 +1041,14 @@ search_run::response search_run::route(request& r)
         t.details = p[0] == "dumps" ? "{\"dumpUid\":null}" : "";
         return enqueue(std::move(t));
     }
+    if (p[0] == "export" && p.size() == 1)
+    {
+        if (m != "POST")
+            return method_not("POST");
+        if (auto e = auth("export"))
+            return fail(*e);
+        return r_export(r);
+    }
     if (p[0] == "multi-search" && p.size() == 1)
     {
         if (m != "POST")

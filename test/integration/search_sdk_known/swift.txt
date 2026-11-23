@@ -1,0 +1,4 @@
+# meilisearch-swift 0.17.0: the tests its suite also fails against Meilisearch 1.56.2 (the SDK is older than the server).
+MeiliSearchIntegrationTests.SearchTests::testSearchWithRankingDetails   # wants an "attribute" detail, which 1.56 names attributeRank and wordPosition
+MeiliSearchIntegrationTests.SettingsTests::testGetRankingRules          # expects the old default rules (attribute, no wordPosition)
+MeiliSearchIntegrationTests.SettingsTests::testGetSettings              # the same old default ranking rules in the whole settings

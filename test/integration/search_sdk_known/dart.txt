@@ -1,0 +1,1 @@
+# meilisearch-dart v0.19.0: its suite passes whole against Meilisearch 1.56.2; nothing is known to fail.

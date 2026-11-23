@@ -529,6 +529,7 @@ void search_run::stop()
         m_notify->stop();
     if (m_embed)
         m_embed->stop();
+    export_stop();
     if (auto* mgr = m_owner.get_runtime_manager())
         mgr->requests().drop_origin(this);
     stop_replica();
@@ -607,6 +608,7 @@ void search_run::on_cqe(struct io_uring_cqe* cqe)
         ping_replicas();
         archive_tick();
         scrub_tick();
+        export_tick();
         for (auto& [uid, ix] : m_indexes)
             for (auto& p : ix->parts)
                 if (p)

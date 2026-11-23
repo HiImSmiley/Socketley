@@ -470,6 +470,14 @@ void search_run::run_batch(std::vector<task*> batch)
         return;
     }
 
+    if (head.type == "export")
+    {
+        run_export(head, [this, batch, done_all](std::string details, std::string error) mutable {
+            finish(*batch.front(), std::move(details), std::move(error));
+            done_all(batch);
+        });
+        return;
+    }
     if (head.type == "indexRepartition")
     {
         repartition(std::move(batch), fail_all, done_all);
