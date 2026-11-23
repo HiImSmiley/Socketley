@@ -30,6 +30,7 @@ for step in slot link committed removed commit; do
     for i in 1 2 3; do
         head -c $((70000 + i)) /dev/urandom > "$T/$step-$i.bin"
         s3 "$ANN" -o /dev/null -X PUT -T "$T/$step-$i.bin" "$U/fotos/k$step/f$i.bin"
+        [ "$step" = commit ] && s3 "$ANN" -o /dev/null -X PUT --data-binary "old $i" "$U/fotos/kcommit/new$i.bin"
     done
 done
 
@@ -56,7 +57,8 @@ for step in slot link committed removed commit; do
     restart_with "$step" || { check "the runtime came back before the $step kill" down up; continue; }
     for i in 1 2 3; do
         if [ "$step" = commit ]; then
-            # A commit killed after its rename: the drive's write of a new key under kcommit/.
+            # A commit killed after its rename: the drive's overwrite of a key under kcommit/ (S3 put its old bytes
+            # before the hook was set, so the drive's one commit is the close's).
             smb "$ANN" fotos SMB3 "put $T/$step-$i.bin kcommit\\new$i.bin" >/dev/null 2>&1
         else
             dav "$ANN" -o /dev/null -X MOVE -H "Destination: $U/~dav/fotos/k$step/moved$i.bin" "$U/~dav/fotos/k$step/f$i.bin"
@@ -68,7 +70,7 @@ for step in slot link committed removed commit; do
     for i in 1 2 3; do
         want=$(sha "$T/$step-$i.bin")
         if [ "$step" = commit ]; then
-            names="kcommit/f$i.bin kcommit/new$i.bin"
+            names="kcommit/new$i.bin"
         else
             names="k$step/f$i.bin k$step/moved$i.bin"
         fi
@@ -77,12 +79,15 @@ for step in slot link committed removed commit; do
             got=$(s3 "$ANN" -w '\n%{http_code}' "$U/fotos/$n" | tail -1)
             if [ "$got" = 200 ]; then
                 found=$((found + 1))
-                [ "$(s3 "$ANN" "$U/fotos/$n" | sha256sum | cut -d' ' -f1)" = "$want" ] && good=$((good + 1))
+                body=$(s3 "$ANN" "$U/fotos/$n" | sha256sum | cut -d' ' -f1)
+                # Killed after its rename, the overwrite is whole or not made: the new bytes or the old.
+                if [ "$body" = "$want" ] || { [ "$step" = commit ] && [ "$body" = "$(printf 'old %s' "$i" | sha256sum | cut -d' ' -f1)" ]; }; then
+                    good=$((good + 1))
+                fi
             fi
         done
         if [ "$step" = commit ]; then
-            # The source stays; the new key, if the commit is kept, is the bytes.
-            check "kill after a commit's rename ($i): the new file is whole or absent" "$([ "$good" -eq "$found" ] && echo ok || echo "found $found good $good")" ok
+            check "kill after a commit's rename ($i): the file is there, the new bytes or the old, whole" "$found $good" "1 1"
         else
             check "kill at $step ($i): the file under exactly one name" "$found" 1
             check "kill at $step ($i): byte for byte" "$good" 1
