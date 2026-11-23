@@ -52,11 +52,19 @@ allow User:client:kafka-svc all group:*
 allow User:client:kafka-svc describe cluster
 allow User:dave read topic:svc.orders
 allow User:dave describe topic:svc.orders
+allow Group:billing read topic:svc.billing
+allow Group:billing describe topic:svc.billing
+allow User:erin read topic:svc.orders
+allow User:erin describe topic:svc.orders
+deny Group:blocked read topic:svc.orders
 EOF
 "$BIN" create idp auth -p "$PI" --clients "$T/clients" --issuer "http://127.0.0.1:$PI" -s >/dev/null 2>&1 \
     && ok || bad "an idp is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PI/jwks")" = 200 ] && break; sleep 0.1; done
 "$BIN" idp-user auth add dave --password davepassword1 >/dev/null 2>&1 || bad "an account is made" ""
+# B.50: an account's idp groups are Group:<name> to the ACL.
+"$BIN" idp-user auth add fay --password faypassword11 --groups billing >/dev/null 2>&1 || bad "an account in group billing is made" ""
+"$BIN" idp-user auth add erin --password erinpassword1 --groups blocked >/dev/null 2>&1 || bad "an account in group blocked is made" ""
 
 out=$("$BIN" create stream nope -p $((P + 5)) --idp auth --dir "$T/nope" 2>&1)
 grep -q -- '--idp-audience must name' <<<"$out" && ok || bad "--idp without --idp-audience is refused" "$out"
@@ -164,6 +172,27 @@ check("as User:dave, who reads svc.orders by the ACL", part[1] == 0 and [x[2] fo
       part[:2])
 e = k.produce(cd, "svc.orders", 0, k.batch([(None, b"no", [])]))[1]
 check("and may not write it", e == 29, e)
+# B.50: groups. fay (billing) reads svc.billing by Group:billing; dave (no group) may not; erin is let read
+# svc.orders as User:erin but is in group blocked, whose deny wins.
+def person(user, pw):
+    v = base64.urlsafe_b64encode(os.urandom(40)).rstrip(b"=").decode()
+    ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+    _, _, hh = at("/authorize", dict(client_id="spa", redirect_uri=cb, response_type="code", scope="openid", state="s",
+                                     code_challenge=ch, code_challenge_method="S256", username=user, password=pw))
+    cc = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(hh.get("Location", "")).query)).get("code")
+    st2, b2, _ = at("/token", dict(grant_type="authorization_code", code=cc, redirect_uri=cb, client_id="spa", code_verifier=v))
+    return json.loads(b2).get("access_token", "") if st2 == 200 else ""
+k.create_topics(c, "svc.billing", 1)
+k.produce(c, "svc.billing", 0, k.batch([(None, b"b1", [])]))
+cf, r = signed_in(person("fay", "faypassword11"))
+check("a person in group billing signs in", r[0] == 0, r)
+err, part = k.fetch(cf, "svc.billing", 0, 0)
+check("and reads svc.billing by the ACL's Group:billing", part[1] == 0 and [x[2] for b in k.read_batches(part[4]) for x in b[2]] == [b"b1"], part[:2])
+err, part = k.fetch(cd, "svc.billing", 0, 0)
+check("one in no group may not", part[1] == 29, part[:2])
+ce, r = signed_in(person("erin", "erinpassword1"))
+err, part = k.fetch(ce, "svc.orders", 0, 0)
+check("a deny of a person's group beats the allow of the person", r[0] == 0 and part[1] == 29, (r, part[:2]))
 # The account disabled, its connection ends within the second or two its standing is asked again in.
 subprocess.run([BIN, "idp-user", "auth", "disable", "dave"], capture_output=True)
 gone, deadline = False, time.time() + 6
