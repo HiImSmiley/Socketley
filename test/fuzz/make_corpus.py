@@ -3502,6 +3502,13 @@ def kafka_seeds():
     out["count_forged"] = bytes([3, 1]) + struct.pack(">i", 0x7fffffff)
     # Responses, the high bit set: an ApiVersions v0 answer and a fetch answer carrying a batch.
     out["resp_apiversions_v0"] = bytes([0x80 | 18, 0]) + struct.pack(">hi", 35, 1) + struct.pack(">hhh", 0, 3, 11)
+    # Captured from real clients through a recording proxy (kafka_captured.txt): Kafka's tools for transactions,
+    # share groups, ACLs, quotas, SCRAM, reassignments, elections and features, librdkafka's transactions and zstd.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kafka_captured.txt")) as f:
+        for line in f:
+            if line.strip() and not line.startswith("#"):
+                name, hexdata = line.split()
+                out["captured_" + name] = bytes.fromhex(hexdata)
     return out
 
 # socketley-mesh/1's messages (fuzz_mesh_netmap.cpp): TLV of u16 field, u32 length and bytes; a hello, a welcome, a
