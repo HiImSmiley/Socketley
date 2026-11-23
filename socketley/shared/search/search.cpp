@@ -1590,8 +1590,22 @@ doc_match& searcher::match_of(ordinal o)
     // The cheapest way through the active terms, by typos.
     const uint32_t n = static_cast<uint32_t>(m_q.terms.size());
     constexpr uint32_t inf = std::numeric_limits<uint32_t>::max() / 2;
-    std::vector<uint32_t> cost(n + 1, inf);
-    std::vector<std::pair<int, uint8_t>> from(n + 1, {-1, 0});
+    // On the stack for a query of up to sixteen terms (one keeps ten), as this runs once a document ranked.
+    std::array<uint32_t, 17> cost_in;
+    std::array<std::pair<int, uint8_t>, 17> from_in;
+    std::vector<uint32_t> cost_out;
+    std::vector<std::pair<int, uint8_t>> from_out;
+    uint32_t* cost = cost_in.data();
+    std::pair<int, uint8_t>* from = from_in.data();
+    if (n + 1 > cost_in.size())
+    {
+        cost_out.resize(n + 1);
+        from_out.resize(n + 1);
+        cost = cost_out.data();
+        from = from_out.data();
+    }
+    std::fill(cost, cost + n + 1, inf);
+    std::fill(from, from + n + 1, std::pair<int, uint8_t>{-1, 0});
     cost[0] = 0;
     for (uint32_t i = 0; i < n; ++i)
     {
