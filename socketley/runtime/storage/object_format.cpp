@@ -1105,6 +1105,10 @@ void read_fs_field(decoded_header::fs_fields& fs, uint8_t tag, std::string_view 
                 fs.changed_ns  = static_cast<int64_t>(bytes::load64(v.data() + 16));
             }
             break;
+        case slot_field::written:
+            if (v.size() == 8)
+                fs.written_ns = static_cast<int64_t>(bytes::load64(v.data()));
+            break;
         case slot_field::posix:
             if (v.size() == 12)
             {
@@ -1405,6 +1409,12 @@ std::string encode_fs_part(const decoded_header::fs_fields& fs)
         bytes::store64(b + 16, static_cast<uint64_t>(fs.changed_ns));
         put_field(fields, static_cast<uint8_t>(slot_field::times), std::string_view(b, 24));
     }
+    // A field of its own, not a fourth time in `times`: a reader before it keeps it as a field it does not know.
+    if (fs.written_ns)
+    {
+        bytes::store64(b, static_cast<uint64_t>(fs.written_ns));
+        put_field(fields, static_cast<uint8_t>(slot_field::written), std::string_view(b, 8));
+    }
     if (fs.has_posix)
     {
         bytes::store32(b, fs.mode);
@@ -1486,7 +1496,7 @@ bool decode_fs_part(std::string_view bytes, decoded_header::fs_fields& fs)
 std::string encode_fs_slot(const decoded_header& d, const decoded_header::fs_fields& fs, uint64_t& at)
 {
     const auto is_fs = [](uint8_t t) { return t >= static_cast<uint8_t>(slot_field::file_id) &&
-                                              t <= static_cast<uint8_t>(slot_field::stream); };
+                                              t <= static_cast<uint8_t>(slot_field::written); };
     std::string fields;
     // The key and a rename in flight first, as encode_rename_slot writes them, and what this version cannot read.
     for (reader f{d.slot_fields}; !f.in.empty();)

@@ -6,6 +6,7 @@
 
 #include "../../shared/crypto/krb5_acceptor.h"
 #include "../../shared/storage/fs_backing.h"
+#include "object_format.h"
 
 namespace socketley::storage
 {
@@ -47,6 +48,8 @@ public:
                   std::function<void(fs::fs_err)> cb) override;
     void set_basics(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns, int64_t accessed_ns,
                     int64_t changed_ns, bool set_attrs, uint32_t attrs, std::function<void(fs::fs_err)> cb) override;
+    void set_written(const fs::who& w, const fs::share& s, std::string key, int64_t written_ns,
+                     std::function<void(fs::fs_err)> cb) override;
     void xattrs(const fs::who& w, const fs::share& s, std::string key,
                 std::function<void(fs::fs_err, std::vector<std::pair<std::string, std::string>>)> cb) override;
     void set_xattr(const fs::who& w, const fs::share& s, std::string key, std::string name, std::string value,
@@ -129,6 +132,9 @@ public:
                     std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb);
 
 private:
+    // The fs part of `key` read, changed by `edit` and written back unless it is the same (set_basics, set_written).
+    void edit_fs(const fs::who& w, const fs::share& s, std::string key, std::shared_ptr<conn> c,
+                 std::function<void(decoded_header::fs_fields&)> edit, std::function<void(fs::fs_err)> cb);
     // A folder's rename, its keys listed and then each renamed.
     void list_tree(std::shared_ptr<tree_move> t, std::string resume);
     void move_tree(std::shared_ptr<tree_move> t);

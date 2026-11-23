@@ -417,6 +417,22 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- SMB, SFTP: a file's last write time can now be set and is kept: Explorer and
+  robocopy copies, `scp -p`, `rsync -t` and `sftp put -p` keep the source's
+  time. It is the file's write time until its bytes are written again. S3's
+  Last-Modified stays the time of the write.
+- SMB: times before 1970 are kept. A file or folder made by CREATE now keeps
+  the attributes the CREATE asked for (read-only, hidden, system, ...).
+- SMB: delete-on-close is refused without DELETE access (ACCESS_DENIED), and
+  for a read-only file, new or existing (CANNOT_DELETE). A CREATE with
+  reserved options, a volume or device attribute, a temporary folder,
+  undefined access bits, an impersonation level past delegate or a name
+  starting with `\` is now refused. Opening a previous version for writing at
+  a time with nothing of that name answers OBJECT_NAME_NOT_FOUND.
+- SMB: a client that reconnects naming its previous session
+  (PreviousSessionId) ends that session, and its durable handles wait to be
+  reclaimed.
+
 - Network drives (SMB, NFS, SFTP):
   - A storage with `--tls` and more than one shard now hands each SMB and NFS
     connection to the shard its client belongs to. Before, the shards' mailbox

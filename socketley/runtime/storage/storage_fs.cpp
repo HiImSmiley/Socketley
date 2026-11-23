@@ -164,6 +164,7 @@ fs::node file_node(std::string_view bucket, std::string_view key, const object_m
         n.has_attrs   = fs.has_attrs;
         n.attrs       = fs.attrs;
         n.created_ms  = fs.created_ns / 1000000;
+        n.written_ms  = fs.written_ns / 1000000;
         n.accessed_ms = fs.accessed_ns / 1000000;
         n.changed_ms  = fs.changed_ns / 1000000;
         for (const auto& [name, data] : fs.streams)
@@ -319,6 +320,7 @@ public:
         }
         auto self = shared_from_this();
         m_dirty = true;
+        forget_written();
         // The range is this file's now (a hole in it), whatever lay below it in the object.
         written_range(off, end);
         const uint64_t first_part = off / drive_part_bytes, last_part = (end - 1) / drive_part_bytes;
@@ -398,6 +400,20 @@ public:
     {
         m_under_fs = encode_fs_part(fs);
         set_fs_extra(m_base, fs);
+        m_written_set = fs.written_ns != 0;
+    }
+    // Bytes written: a last write time a client set before them is past, and the commit's own time is the file's.
+    void forget_written()
+    {
+        if (!m_written_set)
+            return;
+        m_written_set = false;
+        decoded_header::fs_fields fs;
+        if (!decode_fs_part(m_under_fs, fs))
+            return;
+        fs.written_ns = 0;
+        m_under_fs = encode_fs_part(fs);
+        set_fs_extra(m_base, fs);
     }
     // The key's object as it was committed, which a reader of the key reads from the object itself.
     bool settled() const override { return m_consumed && !m_landing; }
@@ -451,6 +467,7 @@ public:
             return;
         }
         m_dirty = true;
+        forget_written();
         written_range(off, end);
         // Every part the write reaches has one more in flight and a new content: it is hashed from the file once its
         // writes are on it.
@@ -712,6 +729,7 @@ public:
             return;
         }
         m_dirty = true;
+        forget_written();
         written_range(off, end);
         const uint64_t first_part = off / drive_part_bytes, last_part = (end - 1) / drive_part_bytes;
         for (uint64_t p = first_part; p <= last_part; ++p)
@@ -883,6 +901,7 @@ public:
         }
         m_size = n;
         m_dirty = true;
+        forget_written();
         // Bytes of the object cut off are not the file's again: only a whole file it is written into can say so.
         if (m_under >= 0 && n < m_under_size)
             m_shrunk = true;
@@ -1139,6 +1158,7 @@ public:
                 }
                 m_under_meta = o.meta;
                 m_under_fs = encode_fs_part(o.fs);
+                m_written_set = o.fs.written_ns != 0;
                 if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                     set_file_id(m_base, fid);
                 set_fs_extra(m_base, o.fs);
@@ -1153,6 +1173,7 @@ public:
             m_under_size = o.meta.size;
             m_under_meta = o.meta;
             m_under_fs = encode_fs_part(o.fs);
+            m_written_set = o.fs.written_ns != 0;
             if (uint64_t fid = 0; recorded_file_id(o.meta, fid))
                 set_file_id(m_base, fid);
             set_fs_extra(m_base, o.fs);
@@ -2399,6 +2420,8 @@ private:
     int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
     std::string  m_under_fs;
+    // m_under_fs holds a last write time a client set, which the next write of bytes drops.
+    bool         m_written_set{false};
     std::map<uint64_t, uint64_t> m_written;
     // The parts' digests of that version, once known, and what the last commit made, which a staging made anew is
     // read over.
@@ -4179,19 +4202,13 @@ void storage_backing::restore(const fs::who& w, const fs::share& s, std::string 
     });
 }
 
-void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns,
-                                 int64_t accessed_ns, int64_t changed_ns, bool set_attrs, uint32_t attrs,
-                                 std::function<void(fs::fs_err)> cb)
+// The fs part of `key` read, changed by `edit` and written back, unless it is the same: what set_basics and set_written
+// share. A staging of the key on this shard (the file is being written) commits the change too, and a change of the
+// attributes is audited -- one of the times alone, which every save makes, is not.
+void storage_backing::edit_fs(const fs::who& w, const fs::share& s, std::string key, std::shared_ptr<conn> c,
+                              std::function<void(decoded_header::fs_fields&)> edit, std::function<void(fs::fs_err)> cb)
 {
-    auto c = judge(w, s);
-    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
-    {
-        cb(fs::fs_err::access);
-        return;
-    }
-    // The fs part as the header has it, its streams too, which the change writes back whole.
-    m_run.m_store.open_object(s.bucket, key, 0, [this, w, c, s, key, created_ns, accessed_ns, changed_ns, set_attrs, attrs,
-                                                 cb](open_result o)
+    m_run.m_store.open_object(s.bucket, key, 0, [this, w, s, key, c, edit = std::move(edit), cb](open_result o)
     {
         if (o.fd >= 0)
             m_run.m_loop.close_fd(o.fd);
@@ -4202,19 +4219,8 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
         }
         decoded_header::fs_fields fs = o.fs;
         const decoded_header::fs_fields before = fs;
-        if (created_ns)
-            fs.created_ns = created_ns;
-        if (accessed_ns)
-            fs.accessed_ns = accessed_ns;
-        if (changed_ns)
-            fs.changed_ns = changed_ns;
-        if (set_attrs)
-        {
-            fs.attrs = attrs;
-            fs.has_attrs = true;
-        }
-        if (fs.created_ns == before.created_ns && fs.accessed_ns == before.accessed_ns &&
-            fs.changed_ns == before.changed_ns && fs.attrs == before.attrs && fs.has_attrs == before.has_attrs)
+        edit(fs);
+        if (encode_fs_part(fs) == encode_fs_part(before))
         {
             cb(fs::fs_err::ok);
             return;
@@ -4223,10 +4229,8 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
         ch.what  = header_change::kind::fs;
         ch.value = encode_fs_part(fs);
         ch.who   = m_run.origin_of(*c);
-        // A staging of the key on this shard (the file is being written) commits these too.
         if (const auto live = std::static_pointer_cast<storage_staging>(m_run.live_staging(s.bucket, key)))
             live->take_fs(fs);
-        // A change of the attributes is audited; one of the times alone, which every save makes, is not.
         const bool attributes = fs.attrs != before.attrs || fs.has_attrs != before.has_attrs;
         m_run.m_store.change_header(s.bucket, key, {}, std::move(ch), [this, w, s, key, attributes, attrs = fs.attrs, cb](st r, std::string)
         {
@@ -4247,6 +4251,46 @@ void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::stri
             cb(e);
         });
     });
+}
+
+void storage_backing::set_basics(const fs::who& w, const fs::share& s, std::string key, int64_t created_ns,
+                                 int64_t accessed_ns, int64_t changed_ns, bool set_attrs, uint32_t attrs,
+                                 std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    edit_fs(w, s, std::move(key), c, [created_ns, accessed_ns, changed_ns, set_attrs, attrs](
+                                                 decoded_header::fs_fields& fs)
+    {
+        if (created_ns)
+            fs.created_ns = created_ns;
+        if (accessed_ns)
+            fs.accessed_ns = accessed_ns;
+        if (changed_ns)
+            fs.changed_ns = changed_ns;
+        if (set_attrs)
+        {
+            fs.attrs = attrs;
+            fs.has_attrs = true;
+        }
+    }, std::move(cb));
+}
+
+void storage_backing::set_written(const fs::who& w, const fs::share& s, std::string key, int64_t written_ns,
+                                  std::function<void(fs::fs_err)> cb)
+{
+    auto c = judge(w, s);
+    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
+    edit_fs(w, s, std::move(key), c, [written_ns](decoded_header::fs_fields& fs) { fs.written_ns = written_ns; },
+            std::move(cb));
 }
 
 void storage_backing::set_posix(const fs::who& w, const fs::share& s, std::string key, bool set_mode, uint32_t mode,

@@ -58,6 +58,7 @@ inline constexpr uint32_t object_name_invalid     = 0xC0000033;
 inline constexpr uint32_t object_name_not_found   = 0xC0000034;
 inline constexpr uint32_t object_name_collision   = 0xC0000035;
 inline constexpr uint32_t cannot_delete           = 0xC0000121;
+inline constexpr uint32_t bad_impersonation_level = 0xC00000A5;
 inline constexpr uint32_t object_path_not_found   = 0xC000003A;
 inline constexpr uint32_t not_found               = 0xC0000225;
 inline constexpr uint32_t sharing_violation       = 0xC0000043;
@@ -259,8 +260,10 @@ inline constexpr uint32_t opt_directory = 0x1, opt_write_through = 0x2, opt_non_
                           // The name is no path but the 8-byte file id of the file to open (MS-SMB2 2.2.13).
                           opt_open_by_file_id = 0x2000;
 inline constexpr uint32_t action_superseded = 0, action_opened = 1, action_created = 2, action_overwritten = 3;
-inline constexpr uint32_t attr_readonly = 0x1, attr_hidden = 0x2, attr_directory = 0x10, attr_archive = 0x20,
-                          attr_normal = 0x80, attr_sparse = 0x200;
+inline constexpr uint32_t attr_readonly = 0x1, attr_hidden = 0x2, attr_system = 0x4, attr_volume = 0x8,
+                          attr_directory = 0x10, attr_archive = 0x20, attr_device = 0x40, attr_normal = 0x80,
+                          attr_temporary = 0x100, attr_sparse = 0x200, attr_offline = 0x1000,
+                          attr_not_content_indexed = 0x2000;
 
 struct create_context
 {
@@ -270,6 +273,8 @@ struct create_context
 struct create_req
 {
     uint8_t  oplock{0};
+    // ImpersonationLevel: anonymous 0 to delegate 3, nothing above (MS-SMB2 2.2.13).
+    uint32_t impersonation{0};
     uint32_t desired_access{0};
     uint32_t attributes{0};
     uint32_t share_access{0};

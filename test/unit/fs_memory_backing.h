@@ -62,6 +62,8 @@ public:
                 n.has_attrs = true;
                 n.attrs = a->second;
             }
+            if (const auto wr = written.find(key); wr != written.end())
+                n.written_ms = wr->second / 1000000;
             if (const auto p = posix.find(key); p != posix.end())
             {
                 n.has_posix = true;
@@ -94,6 +96,19 @@ public:
         }
         if (set_attrs)
             attrs[key] = a;
+        cb(fs_err::ok);
+    }
+
+    // A last write time set (ns), until the key's bytes are committed again.
+    std::map<std::string, int64_t> written;
+    void set_written(const who&, const share&, std::string key, int64_t ns, std::function<void(fs_err)> cb) override
+    {
+        if (!objects.count(key))
+        {
+            cb(fs_err::not_found);
+            return;
+        }
+        written[key] = ns;
         cb(fs_err::ok);
     }
 
@@ -186,11 +201,14 @@ public:
             if (bytes.size() < off + d.size())
                 bytes.resize(off + d.size(), '\0');
             bytes.replace(off, d.size(), d);
+            // Bytes written: a last write time set before them is past, as the storage's staging drops it.
+            b->written.erase(key);
             cb(fs_err::ok);
         }
         void truncate(uint64_t n, std::function<void(fs_err)> cb) override
         {
             bytes.resize(n, '\0');
+            b->written.erase(key);
             cb(fs_err::ok);
         }
         uint64_t size() const override { return bytes.size(); }

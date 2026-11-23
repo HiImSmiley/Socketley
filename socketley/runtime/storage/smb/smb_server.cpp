@@ -432,7 +432,8 @@ file_basics connection::basics_of(const fs::node& n) const
     file_basics b;
     const uint64_t t = fs::filetime_of_ms(n.mtime_ms);
     // The times and attributes a client set (FileBasicInformation, WebDAV's Win32 properties), else the object's time.
-    b.last_write  = t;
+    // The last write a client set since the bytes were last written, else the object's own (share_P76 6.1, Zeiten).
+    b.last_write  = n.written_ms ? fs::filetime_of_ms(n.written_ms) : t;
     b.creation    = n.created_ms ? fs::filetime_of_ms(n.created_ms) : t;
     b.last_access = n.accessed_ms ? fs::filetime_of_ms(n.accessed_ms) : t;
     b.change      = n.changed_ms ? fs::filetime_of_ms(n.changed_ms) : t;
@@ -1658,60 +1659,89 @@ void connection::release(fs::backing& m_store, open& o, const fs::share& share_r
     });
 }
 
+void connection::park_or_let_go(open& o, uint64_t now)
+{
+    // A durable open waits for its client to come back, for its time; then it is let go of as here.
+    const fs::share* sh = share_of(o);
+    if (o.durable && !o.delete_on_close && sh && m_cfg.durable &&
+        m_cfg.durable->parked.size() < durable_table::max_parked)
+    {
+        durable_table::entry e;
+        e.user = who_of(o).user;
+        e.create_guid = o.create_guid;
+        e.expires_ms = now + o.durable_ms;
+        // Its line says until when, so a worker started after this one ends lets it go at the same time.
+        if (o.persistent)
+            set_deadline(*m_cfg.durable, o.id.persistent, e.expires_ms);
+        const fs::share share = *sh;
+        const fs::who who = who_of(o);
+        // A persistent open's writes are made the file now, so a worker that ends meanwhile loses none of them;
+        // a flush asked meanwhile waits for that commit (sink_parked).
+        const bool commit_now = o.persistent && o.staging && o.dirty;
+        if (commit_now)
+            o.dirty = false;
+        auto parked = std::make_shared<open>(std::move(o));
+        if (commit_now)
+        {
+            parked->parked_commit = std::make_shared<std::vector<std::function<void()>>>();
+            std::weak_ptr<open> wp = parked;
+            parked->staging->commit([wp, waiters = parked->parked_commit](fs::fs_err)
+            {
+                if (auto p = wp.lock())
+                    p->parked_commit.reset();
+                for (auto& fn : *waiters)
+                    fn();
+            });
+        }
+        fs::backing* store = &m_store;
+        std::weak_ptr<durable_table> table = m_cfg.durable;
+        e.release = [store, parked, share, who, table]()
+        {
+            if (auto t = table.lock(); t && parked->persistent && t->persistent.erase(parked->id.persistent))
+                t->persistent_dirty = true;
+            release(*store, *parked, share, who);
+        };
+        e.open = parked;
+        sink_parked(parked, m_cfg.durable);
+        m_cfg.durable->parked[parked->id.persistent] = std::move(e);
+        return;
+    }
+    let_go(o);
+}
+
+void connection::end_session(uint64_t sid)
+{
+    end_waiting([sid](const waiting& p) { return p.notify && p.req.session_id == sid; }, status::notify_cleanup);
+    end_waiting([sid](const waiting& p) { return p.req.session_id == sid; }, status::user_session_deleted);
+    const uint64_t now = m_now() / 10000 - 11644473600000ull;
+    for (auto it = m_opens.begin(); it != m_opens.end();)
+    {
+        if (it->second.session != sid)
+        {
+            ++it;
+            continue;
+        }
+        park_or_let_go(it->second, now);
+        it = m_opens.erase(it);
+    }
+    if (const auto s = m_sessions.find(sid); s != m_sessions.end())
+    {
+        if (s->second.valid)
+            m_store.signed_out(s->second.who);
+        m_sessions.erase(s);
+    }
+    if (m_cfg.sessions)
+        if (const auto b = m_cfg.sessions->by_id.find(sid); b != m_cfg.sessions->by_id.end() && b->second == this)
+            m_cfg.sessions->by_id.erase(b);
+}
+
 void connection::closing()
 {
     // Nothing more is answered on a connection that is gone.
     m_pending.clear();
     const uint64_t now = m_now() / 10000 - 11644473600000ull;
     for (auto& [vid, o] : m_opens)
-    {
-        // A durable open waits for its client to come back, for its time; then it is let go of as here.
-        const fs::share* sh = share_of(o);
-        if (o.durable && !o.delete_on_close && sh && m_cfg.durable &&
-            m_cfg.durable->parked.size() < durable_table::max_parked)
-        {
-            durable_table::entry e;
-            e.user = who_of(o).user;
-            e.create_guid = o.create_guid;
-            e.expires_ms = now + o.durable_ms;
-            // Its line says until when, so a worker started after this one ends lets it go at the same time.
-            if (o.persistent)
-                set_deadline(*m_cfg.durable, o.id.persistent, e.expires_ms);
-            const fs::share share = *sh;
-            const fs::who who = who_of(o);
-            // A persistent open's writes are made the file now, so a worker that ends meanwhile loses none of them;
-            // a flush asked meanwhile waits for that commit (sink_parked).
-            const bool commit_now = o.persistent && o.staging && o.dirty;
-            if (commit_now)
-                o.dirty = false;
-            auto parked = std::make_shared<open>(std::move(o));
-            if (commit_now)
-            {
-                parked->parked_commit = std::make_shared<std::vector<std::function<void()>>>();
-                std::weak_ptr<open> wp = parked;
-                parked->staging->commit([wp, waiters = parked->parked_commit](fs::fs_err)
-                {
-                    if (auto p = wp.lock())
-                        p->parked_commit.reset();
-                    for (auto& fn : *waiters)
-                        fn();
-                });
-            }
-            fs::backing* store = &m_store;
-            std::weak_ptr<durable_table> table = m_cfg.durable;
-            e.release = [store, parked, share, who, table]()
-            {
-                if (auto t = table.lock(); t && parked->persistent && t->persistent.erase(parked->id.persistent))
-                    t->persistent_dirty = true;
-                release(*store, *parked, share, who);
-            };
-            e.open = parked;
-            sink_parked(parked, m_cfg.durable);
-            m_cfg.durable->parked[parked->id.persistent] = std::move(e);
-            continue;
-        }
-        let_go(o);
-    }
+        park_or_let_go(o, now);
     m_opens.clear();
     m_sessions.clear();
 }
@@ -2010,11 +2040,14 @@ void connection::do_negotiate(std::string_view msg, reply r)
 void connection::do_session_setup(const std::shared_ptr<work>& w, const header& h, std::string_view msg, reply r)
 {
     session_setup_req q;
+    m_setup_previous = 0;
     if (!parse_session_setup(msg, q))
     {
         r(status::invalid_parameter, {});
         return;
     }
+    // The session a reconnect names, for the one this sign-in makes (it is ended once that one is signed in).
+    m_setup_previous = (q.flags & setup_binding) ? 0 : q.previous_session;
     m_bind_next = 0;
     // Binding (multichannel, MS-SMB2 3.3.5.5.2): a session of another connection of this client, on SMB 3, joined
     // by this connection once it signs in again; the request signed with the session's key.
@@ -2148,6 +2181,7 @@ void connection::do_session_setup(const std::shared_ptr<work>& w, const header& 
         s.ntlm_challenge = ntlm::make_challenge(flags, s.server_challenge, t, m_now());
         s.who.address  = m_peer;
         s.who.protocol = "smb";
+        s.previous = s.binding ? 0 : m_setup_previous;
         const uint64_t sid = s.id;
         const std::string challenge = s.ntlm_challenge;
         m_sessions.emplace(sid, std::move(s));
@@ -2274,6 +2308,7 @@ uint64_t connection::kerberos_session(const std::shared_ptr<work>& w, std::strin
     s.who.address  = m_peer;
     s.who.protocol = "smb";
     s.kerberos = true;
+    s.previous = s.binding ? 0 : m_setup_previous;
     const uint64_t sid = s.id;
     m_sessions.emplace(sid, std::move(s));
     w->made_session = sid;
@@ -2714,6 +2749,14 @@ void connection::signed_in(uint64_t sid, bool ok, std::string key, uint32_t ntlm
     }
     else if (m_cfg.sessions)
         m_cfg.sessions->by_id[sid] = this;
+    // A reconnect names the session it had (PreviousSessionId): the same user's ends here, its durable opens left to
+    // this one to reclaim (MS-SMB2 3.3.5.5.3); another user's is not touched.
+    if (!s.binding && !s.guest && s.previous && s.previous != sid)
+        if (connection* old = holder_of(s.previous))
+            if (const auto os = old->m_sessions.find(s.previous);
+                os != old->m_sessions.end() && os->second.who.user == s.who.user &&
+                os->second.who.account == s.who.account)
+                old->end_session(s.previous);
     if (m_cfg.counters && !s.kerberos)
         ++(s.guest ? m_cfg.counters->logins_guest_ok : m_cfg.counters->logins_ntlm_ok);
     std::string mic;
@@ -2804,6 +2847,40 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
         open_pipe(w, sid, tid, q, std::move(r));
         return;
     }
+    // Rights no object has: bits 9-15 and 21-23 undefined, 26-27 reserved, and ACCESS_SYSTEM_SECURITY, which is a
+    // privilege no client of the drive holds.
+    if (q.desired_access & 0x0DE0FE00u)
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    // CreateOptions outside the ones defined (FILE_VALID_OPTION_FLAGS, 0x00FFFFFF) are no request (MS-SMB2 3.3.5.9),
+    // nor an impersonation level past delegate, nor a file asked to be a volume label or a device, nor a folder
+    // asked to be temporary (MS-FSA 2.1.5.1).
+    if ((q.options & 0xFF000000u) || (q.attributes & (attr_volume | attr_device)) ||
+        ((q.options & opt_directory) && (q.attributes & attr_temporary)))
+    {
+        r(status::invalid_parameter, {});
+        return;
+    }
+    if (q.impersonation > 3)
+    {
+        r(status::bad_impersonation_level, {});
+        return;
+    }
+    // To be deleted at its close an open must be granted DELETE (MS-SMB2 3.3.5.9) ...
+    if ((q.options & opt_delete_on_close) && !(q.desired_access & (access_delete | access_generic_all | access_maximum)))
+    {
+        r(status::access_denied, {});
+        return;
+    }
+    // ... and a file written anew read-only cannot be (MS-FSA 2.1.5.1.1); an existing one is judged once it is found.
+    if ((q.options & opt_delete_on_close) && (q.attributes & attr_readonly) && q.disposition != disp_open &&
+        q.disposition != disp_open_if)
+    {
+        r(status::cannot_delete, {});
+        return;
+    }
     // A DFS path (MS-SMB2 3.3.5.9: the request's DFS flag) names the server and the share first.
     if ((h.flags & flag_dfs) && !m_cfg.dfs_targets.empty())
     {
@@ -2823,6 +2900,13 @@ void connection::do_create(const std::shared_ptr<work>& w, const header& h, uint
                 }))
                 q.name = second == std::string_view::npos ? std::string() : std::string(rest.substr(second + 1));
         }
+    }
+    // A name is relative to the share: one that begins with a separator is no request (MS-SMB2 3.3.5.9), unless it
+    // is a DFS path, whose server and share were taken off above.
+    if (!(h.flags & flag_dfs) && !q.file_id && !q.name.empty() && q.name.front() == '\\')
+    {
+        r(status::invalid_parameter, {});
+        return;
     }
     if (create_replay(w, h, sid, q, r) || durable_reconnect(w, sid, tid, q, r))
         return;
@@ -3301,23 +3385,26 @@ void connection::create_recycled(const std::shared_ptr<work>& w, uint64_t sid, u
 void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, uint32_t tid, create_req q,
                                 std::string key, int64_t at_ms, reply r)
 {
-    // Read only, and only what was there: nothing is made or changed in the past.
-    if (q.disposition != disp_open || (q.desired_access & access_writes) || (q.options & opt_delete_on_close))
-    {
-        r(status::media_write_protected, {});
-        return;
-    }
+    // Read only, and only what was there: nothing is made or changed in the past -- refused once found, so a time
+    // with nothing of the name is not found whatever was asked (MS-SMB2 3.3.5.9.4, smbtorture smb2.create.blob).
+    const bool writing =
+        q.disposition != disp_open || (q.desired_access & access_writes) || (q.options & opt_delete_on_close);
     session& s = m_sessions.at(sid);
     const fs::share share = s.trees.at(tid).share;
     const fs::who who = s.who;
     auto alive = m_alive;
     // A folder as it was: opened as one, its listing what list_at gives at the time.
-    const auto folder = [this, alive, w, sid, tid, q, key, share, at_ms, r]()
+    const auto folder = [this, alive, w, sid, tid, q, key, share, at_ms, writing, r]()
     {
         const auto si = m_sessions.find(sid);
         if (si == m_sessions.end() || !si->second.trees.contains(tid))
         {
             r(status::network_name_deleted, {});
+            return;
+        }
+        if (writing)
+        {
+            r(status::media_write_protected, {});
             return;
         }
         if (q.options & opt_non_directory)
@@ -3352,8 +3439,8 @@ void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, ui
         folder();
         return;
     }
-    m_store.version_at(who, share, key, at_ms, [this, alive, w, sid, tid, q, key, share, who, at_ms, folder, r](
-                                                    fs::fs_err e, fs::version_entry v, fs::node n)
+    m_store.version_at(who, share, key, at_ms, [this, alive, w, sid, tid, q, key, share, who, at_ms, folder, writing,
+                                                 r](fs::fs_err e, fs::version_entry v, fs::node n)
     {
         if (!*alive)
             return;
@@ -3385,6 +3472,11 @@ void connection::create_at_time(const std::shared_ptr<work>& w, uint64_t sid, ui
         if (q.options & opt_directory)
         {
             r(status::not_a_directory, {});
+            return;
+        }
+        if (writing)
+        {
+            r(status::media_write_protected, {});
             return;
         }
         open o;
@@ -3856,6 +3948,17 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                         break;
                     }
             }
+            // A file the CREATE makes or overwrites takes the attributes it asked, ARCHIVE among them (MS-FSA
+            // 2.1.5.1.2.1); NORMAL alone is none.
+            uint32_t asked_attrs = 0;
+            if (o.fresh && !dir)
+                if (const uint32_t want = q.attributes & (attr_readonly | attr_hidden | attr_system | attr_archive |
+                                                          attr_temporary | attr_offline | attr_not_content_indexed))
+                {
+                    asked_attrs = want | attr_archive;
+                    now.has_attrs = o.n.has_attrs = true;
+                    now.attrs = o.n.attrs = asked_attrs;
+                }
             create_resp a;
             a.action = action;
             a.basics = basics_of(now);
@@ -3948,10 +4051,25 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 for (auto& [name, value] : *eas)
                     m_store.set_xattr(who, share, key, name, value, [](fs::fs_err) {});
             };
+            // The attributes asked are the file's before the client hears of it: a CLOSE right after commits the
+            // staging, which has them then (take_fs), instead of racing them.
+            const auto with_attrs = [this, alive, share, who, key, asked_attrs](std::function<void()> then)
+            {
+                if (!asked_attrs)
+                {
+                    then();
+                    return;
+                }
+                m_store.set_basics(who, share, key, 0, 0, 0, true, asked_attrs, [alive, then](fs::fs_err)
+                {
+                    if (*alive)
+                        then();
+                });
+            };
             keep_open(std::move(o));
             if (emptied_now)
             {
-                staged(vid, [this, alive, vid, a, answer, set_eas](uint32_t st)
+                staged(vid, [this, alive, vid, a, answer, set_eas, with_attrs](uint32_t st)
                 {
                     if (!*alive)
                         return;
@@ -3961,8 +4079,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                         answer(st, {});
                         return;
                     }
-                    answer(status::success, build_create(a));
-                    set_eas();
+                    with_attrs([a, answer, set_eas]()
+                    {
+                        answer(status::success, build_create(a));
+                        set_eas();
+                    });
                 });
                 return;
             }
@@ -3973,7 +4094,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 return;
             }
             // A file made is so at once, as on Windows: a stat by its name before the close finds it.
-            commit(vid, [this, alive, vid, a, answer, set_eas](uint32_t st)
+            commit(vid, [this, alive, vid, a, answer, set_eas, with_attrs](uint32_t st)
             {
                 if (!*alive)
                     return;
@@ -3983,8 +4104,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     answer(st, {});
                     return;
                 }
-                answer(status::success, build_create(a));
-                set_eas();
+                with_attrs([a, answer, set_eas]()
+                {
+                    answer(status::success, build_create(a));
+                    set_eas();
+                });
             }, true);
             });
             };
@@ -5913,8 +6037,8 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
     auto alive = m_alive;
     switch (q.info_class)
     {
-        // The creation, access and change times and the attributes, kept in the header's fs part; the last write time
-        // is the object's own and is not set this way. 0 leaves a field, -1 (stop updating it) does too.
+        // The four times and the attributes, kept in the header's fs part; a last write time set stands until the bytes
+        // are written again, the object keeping its own for S3. 0 leaves a field, -1 (stop updating it) does too.
         case fi_basic:
         {
             if (q.buffer.size() < 36)
@@ -5922,15 +6046,27 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 r(status::info_length_mismatch, {});
                 return;
             }
+            // 0 leaves a time, -1 stops its updates and -2 resumes them (MS-FSCC 2.4.7), both leaving it here; a time
+            // past what ns since 1970 hold in 64 bits (year 2262) is left too, as are 1970 itself and 1601 (0 means
+            // none here).
             const auto ns_of = [](uint64_t ft) -> int64_t
             {
-                return ft == 0 || ft == ~uint64_t{0} ? 0 : fs::ms_of_filetime(ft) * 1000000;
+                if (ft == 0 || ft == ~uint64_t{0} || ft == ~uint64_t{1})
+                    return 0;
+                const int64_t ms = fs::ms_of_filetime(ft);
+                return ms > INT64_MAX / 1000000 || ms < INT64_MIN / 1000000 ? 0 : ms * 1000000;
             };
             const int64_t created = ns_of(le64(q.buffer, 0)), accessed = ns_of(le64(q.buffer, 8)),
-                          changed = ns_of(le64(q.buffer, 24));
+                          written = ns_of(le64(q.buffer, 16)), changed = ns_of(le64(q.buffer, 24));
             const uint32_t attrs = le32(q.buffer, 32);
+            // A folder is never temporary (MS-FSA 2.1.5.14.2).
+            if (o->directory && (attrs & attr_temporary))
+            {
+                r(status::invalid_parameter, {});
+                return;
+            }
             const fs::share* sh = share_of(*o);
-            if (!sh || (!created && !accessed && !changed && !attrs) || o->directory)
+            if (!sh || (!created && !accessed && !written && !changed && !attrs) || o->directory)
             {
                 r(sh ? status::success : status::file_closed, sh ? build_set_info() : std::string{});
                 return;
@@ -5940,8 +6076,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 r(status::access_denied, {});
                 return;
             }
-            m_store.set_basics(who_of(*o), *sh, o->key, created, accessed, changed, attrs != 0, attrs,
-                               [this, alive, vid, created, accessed, changed, attrs, r](fs::fs_err e)
+            const auto basics = [this, alive, vid, created, accessed, written, changed, attrs, r](fs::fs_err e)
             {
                 if (!*alive)
                     return;
@@ -5960,6 +6095,8 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                         p->n.accessed_ms = accessed / 1000000;
                     if (changed)
                         p->n.changed_ms = changed / 1000000;
+                    if (written)
+                        p->n.written_ms = written / 1000000;
                     if (attrs)
                     {
                         p->n.has_attrs = true;
@@ -5967,6 +6104,24 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                     }
                 }
                 r(status::success, build_set_info());
+            };
+            const fs::share share = *sh;
+            const std::string key = o->key;
+            const fs::who who = who_of(*o);
+            m_store.set_basics(who, share, key, created, accessed, changed, attrs != 0, attrs,
+                               [this, alive, share, key, who, written, basics](fs::fs_err e)
+            {
+                if (!*alive)
+                    return;
+                if (!written || (e != fs::fs_err::ok && e != fs::fs_err::not_found))
+                {
+                    basics(e);
+                    return;
+                }
+                m_store.set_written(who, share, key, written, [basics, e](fs::fs_err e2)
+                {
+                    basics(e2 == fs::fs_err::ok || e2 == fs::fs_err::not_found ? e : e2);
+                });
             });
             return;
         }

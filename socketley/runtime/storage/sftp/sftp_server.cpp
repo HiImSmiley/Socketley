@@ -53,7 +53,7 @@ struct set_attrs
 {
     bool has_size{false};
     uint64_t size{0};
-    uint32_t atime{0};
+    uint32_t atime{0}, mtime{0};
     bool has_times{false};
     bool has_perms{false};
     uint32_t perms{0};
@@ -84,7 +84,7 @@ bool read_attrs(ssh::wire_reader& r, set_attrs& a)
     {
         a.has_times = true;
         a.atime = r.u32();
-        r.u32();
+        a.mtime = r.u32();
     }
     if (flags & attr_extended)
         for (uint32_t n = r.u32(); n && r.ok(); --n)
@@ -271,7 +271,8 @@ std::string session::attrs_of(const fs::node& n, bool read_only) const
                                                                       : (read_only ? 0444u : 0644u);
     const uint32_t mode = !n.link.empty() ? 0120777 : (n.directory ? 040000u : 0100000u) | perms;
     w.u32(mode);
-    const int64_t m = n.mtime_ms / 1000;
+    // A modify time set (setstat) until the bytes are written again, else the object's.
+    const int64_t m = (n.written_ms ? n.written_ms : n.mtime_ms) / 1000;
     w.u32(static_cast<uint32_t>(n.accessed_ms ? n.accessed_ms / 1000 : m));
     w.u32(static_cast<uint32_t>(m));
     return w.take();
@@ -291,7 +292,7 @@ std::string session::longname(std::string_view name, const fs::node& n, bool rea
     const char* perms = !n.link.empty() ? "lrwxrwxrwx"
                         : n.directory   ? (read_only ? "dr-xr-xr-x" : "drwxr-xr-x")
                                         : (read_only ? "-r--r--r--" : "-rw-r--r--");
-    const time_t t = static_cast<time_t>(n.mtime_ms / 1000);
+    const time_t t = static_cast<time_t>((n.written_ms ? n.written_ms : n.mtime_ms) / 1000);
     tm tmv{};
     gmtime_r(&t, &tmv);
     char when[32];
@@ -1273,21 +1274,45 @@ void session::do_setstat(const req_ptr& q, bool by_handle)
     };
     const auto times = [this, alive, q, t, a, finish]()
     {
-        if (!a.has_times || !a.atime)
+        if (!a.has_times || (!a.atime && !a.mtime))
         {
             finish();
             return;
         }
-        // The access time is kept; the modify time is the object's own, as SMB and NFS leave it.
+        // The access time kept, and the modify time as the file's last write until its bytes are written again (scp -p,
+        // rsync -t, sftp's put -p): the object keeps its own for S3.
+        const auto written = [this, alive, q, t, a, finish]()
+        {
+            if (!a.mtime)
+            {
+                finish();
+                return;
+            }
+            m_store.set_written(m_who, t.share, t.key, static_cast<int64_t>(a.mtime) * 1000000000,
+                                [this, alive, q, finish](fs::fs_err e)
+            {
+                if (!*alive)
+                    return;
+                if (e != fs::fs_err::ok && e != fs::fs_err::not_supported)
+                    status_of(q, e);
+                else
+                    finish();
+            });
+        };
+        if (!a.atime)
+        {
+            written();
+            return;
+        }
         m_store.set_basics(m_who, t.share, t.key, 0, static_cast<int64_t>(a.atime) * 1000000000, 0, false, 0,
-                           [this, alive, q, finish](fs::fs_err e)
+                           [this, alive, q, written](fs::fs_err e)
         {
             if (!*alive)
                 return;
             if (e != fs::fs_err::ok && e != fs::fs_err::not_supported)
                 status_of(q, e);
             else
-                finish();
+                written();
         });
     };
     if (!a.has_size)

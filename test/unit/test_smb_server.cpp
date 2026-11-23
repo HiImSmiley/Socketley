@@ -299,7 +299,7 @@ struct client
 
     // A CREATE's status and file id.
     uint32_t create(const std::string& name, uint32_t disposition, uint32_t options, file_id& id,
-                    uint32_t access = 0x0012019f, uint32_t share = 7)
+                    uint32_t access = 0x0012019f, uint32_t share = 7, uint32_t attributes = 0)
     {
         const std::string n = u16(name);
         std::string b;
@@ -310,7 +310,7 @@ struct client
         p64(b, 0);
         p64(b, 0);
         p32(b, access);
-        p32(b, 0);
+        p32(b, attributes);
         p32(b, share);
         p32(b, disposition);
         p32(b, options);
@@ -2039,4 +2039,169 @@ TEST_CASE("READ needs FILE_READ_DATA or FILE_EXECUTE of the open, WRITE FILE_WRI
     file_id p = opened(0x00000004 | 0x00000080);
     CHECK(c.write(p, 0, "ok") == status::success);
     REQUIRE(c.close(p) == status::success);
+}
+
+TEST_CASE("delete on close needs DELETE granted, and a file made read-only to be deleted is refused")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id id;
+    // smbtorture smb2.delete-on-close-perms OVERWRITE_IF / CREATE_IF: read and write, no DELETE.
+    CHECK(c.create("doc.txt", disp_overwrite_if, opt_delete_on_close | opt_non_directory, id, 0x0012019f) ==
+          status::access_denied);
+    CHECK(c.create("doc.txt", disp_open_if, opt_delete_on_close | opt_non_directory, id, 0x0012019f) ==
+          status::access_denied);
+    CHECK(c.store.objects.count("doc.txt") == 0);
+    // READONLY: a new file asked read-only and deleted at close.
+    CHECK(c.create("doc.txt", disp_create, opt_delete_on_close | opt_non_directory, id, 0x001f01ff, 7,
+                   attr_readonly) == status::cannot_delete);
+    CHECK(c.store.objects.count("doc.txt") == 0);
+    // With DELETE, made and gone at its close.
+    REQUIRE(c.create("doc.txt", disp_create, opt_delete_on_close | opt_non_directory, id, 0x001f01ff) ==
+            status::success);
+    REQUIRE(c.close(id) == status::success);
+    CHECK(c.store.objects.count("doc.txt") == 0);
+}
+
+TEST_CASE("a last write time set (FileBasicInformation) is the file's until its bytes are written again")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    // Creation, access, write, change: the write time alone, as robocopy /COPY:T and Explorer's copy set it.
+    const uint64_t when = 134477141140000000ull;   // 2027-02-21, whole seconds
+    const auto set_write_time = [&c](const file_id& id, uint64_t ft)
+    {
+        std::string info;
+        p64(info, 0);
+        p64(info, 0);
+        p64(info, ft);
+        p64(info, 0);
+        p32(info, 0);
+        p32(info, 0);
+        std::string b;
+        p16(b, 33);
+        b += static_cast<char>(info_file);
+        b += static_cast<char>(fi_basic);
+        p32(b, static_cast<uint32_t>(info.size()));
+        p16(b, 64 + 32);
+        p16(b, 0);
+        p32(b, 0);
+        b += client::id_bytes(id);
+        header h;
+        c.send(cmd::set_info, b + info, h);
+        return h.status;
+    };
+    const auto write_time = [&c](const file_id& id)
+    {
+        std::string out;
+        REQUIRE(c.query_info(id, info_file, fi_basic, out) == status::success);
+        REQUIRE(out.size() >= 40);
+        return g64(out, 16);
+    };
+    file_id f;
+    REQUIRE(c.create("copied.txt", disp_overwrite_if, 0, f) == status::success);
+    REQUIRE(c.write(f, 0, "copied bytes") == status::success);
+    REQUIRE(set_write_time(f, when) == status::success);
+    CHECK(write_time(f) == when);
+    REQUIRE(c.close(f) == status::success);
+    // Kept past the close (the commit), seen by a new open.
+    REQUIRE(c.create("copied.txt", disp_open, 0, f) == status::success);
+    CHECK(write_time(f) == when);
+    // Bytes written again: the file's own time is its write time.
+    REQUIRE(c.write(f, 0, "edited") == status::success);
+    REQUIRE(c.close(f) == status::success);
+    REQUIRE(c.create("copied.txt", disp_open, 0, f) == status::success);
+    CHECK(write_time(f) != when);
+    REQUIRE(c.close(f) == status::success);
+}
+
+TEST_CASE("CREATE refuses what no request may ask, and a file made keeps the attributes it asked")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id id;
+    // smbtorture smb2.create.gentest, .leading-slash, .dosattr_tmp_dir
+    CHECK(c.create("g.txt", disp_open_if, 0xF0000000u, id) == status::invalid_parameter);
+    CHECK(c.create("g.txt", disp_open_if, 0, id, 0x0012019f, 7, attr_volume) == status::invalid_parameter);
+    CHECK(c.create("g.txt", disp_open_if, 0, id, 0x0012019f, 7, attr_device) == status::invalid_parameter);
+    CHECK(c.create("tmpdir", disp_create, opt_directory, id, 0x001f01ff, 7, attr_directory | attr_temporary) ==
+          status::invalid_parameter);
+    CHECK(c.create("g.txt", disp_create, 0, id, 0x08000000u) == status::access_denied);
+    CHECK(c.create("g.txt", disp_create, 0, id, 0x04000000u) == status::access_denied);
+    CHECK(c.create("\\g.txt", disp_open_if, 0, id) == status::invalid_parameter);
+    CHECK(c.store.objects.count("g.txt") == 0);
+    // MS-FSA 2.1.5.1.2.1: the attributes asked, ARCHIVE with them.
+    REQUIRE(c.create("ro.txt", disp_create, opt_non_directory, id, 0x0012019f, 7, attr_readonly) == status::success);
+    REQUIRE(c.close(id) == status::success);
+    REQUIRE(c.create("ro.txt", disp_open, 0, id) == status::success);
+    std::string basic;
+    REQUIRE(c.query_info(id, info_file, fi_basic, basic) == status::success);
+    CHECK((g32(basic, 32) & (attr_readonly | attr_archive)) == (attr_readonly | attr_archive));
+    REQUIRE(c.close(id) == status::success);
+    // smbtorture smb2.delete-on-close-perms READONLY: so it is not deleted at a close.
+    CHECK(c.create("ro.txt", disp_open, opt_delete_on_close, id, 0x00010000 | 0x00120089) == status::cannot_delete);
+}
+
+TEST_CASE("CREATE: an impersonation level past delegate is BAD_IMPERSONATION_LEVEL")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    const std::string n = u16("imp.txt");
+    std::string b;
+    p16(b, 57);
+    b += '\0';
+    b += '\0';
+    p32(b, 4);   // ImpersonationLevel: none is 4 (smbtorture smb2.create.impersonation)
+    p64(b, 0);
+    p64(b, 0);
+    p32(b, 0x0012019f);
+    p32(b, 0);
+    p32(b, 7);
+    p32(b, disp_open_if);
+    p32(b, 0);
+    p16(b, static_cast<uint16_t>(64 + 56));
+    p16(b, static_cast<uint16_t>(n.size()));
+    p32(b, 0);
+    p32(b, 0);
+    b += n;
+    header h;
+    c.send(cmd::create, b, h);
+    CHECK(h.status == status::bad_impersonation_level);
+}
+
+TEST_CASE("CREATE judges the access asked before the attributes; a folder is never made temporary")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    file_id id;
+    // smbtorture smb2.create.gentest: a volume attribute and a reserved access bit -- ACCESS_DENIED, as Windows.
+    CHECK(c.create("v.txt", disp_create, 0, id, 0x04000000u, 7, attr_volume) == status::access_denied);
+    // .dosattr_tmp_dir: FileBasicInformation with TEMPORARY on a folder.
+    REQUIRE(c.create("adir", disp_create, opt_directory, id, 0x001f01ff, 7, attr_directory) == status::success);
+    std::string info(32, '\0');
+    p32(info, attr_directory | attr_temporary);
+    p32(info, 0);
+    std::string b;
+    p16(b, 33);
+    b += static_cast<char>(info_file);
+    b += static_cast<char>(fi_basic);
+    p32(b, static_cast<uint32_t>(info.size()));
+    p16(b, 64 + 32);
+    p16(b, 0);
+    p32(b, 0);
+    b += client::id_bytes(id);
+    header h;
+    c.send(cmd::set_info, b + info, h);
+    CHECK(h.status == status::invalid_parameter);
+    REQUIRE(c.close(id) == status::success);
 }

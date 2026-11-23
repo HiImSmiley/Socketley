@@ -610,10 +610,11 @@ struct decoded_header
         bool     has_attrs{false};
         uint32_t attrs{0};
         // Creation, last access and change times in nanoseconds since 1970, 0 where none was set; the last write is
-        // the object's own mtime.
+        // the object's own mtime unless a client set one since its last write (written_ns, share_P76 6.1 Zeiten).
         int64_t  created_ns{0};
         int64_t  accessed_ns{0};
         int64_t  changed_ns{0};
+        int64_t  written_ns{0};
         // A POSIX mode, owner and group (NFS, SFTP, SMB3 POSIX), and whether they were set.
         bool     has_posix{false};
         uint32_t mode{0};
@@ -626,7 +627,8 @@ struct decoded_header
 
         bool empty() const
         {
-            return !file_id && !has_attrs && !created_ns && !accessed_ns && !changed_ns && !has_posix && link.empty() &&
+            return !file_id && !has_attrs && !created_ns && !accessed_ns && !changed_ns && !written_ns && !has_posix &&
+                   link.empty() &&
                    streams.empty();
         }
     } fs;
@@ -644,6 +646,7 @@ enum class slot_field : uint8_t
     posix      = 6,   // u32 mode, u32 uid, u32 gid
     link       = 7,   // the target
     stream     = 8,   // u16 name length, the name, the bytes
+    written    = 9,   // i64 the last write time a client set (ns since 1970)
 };
 
 // Tags, a retention, a legal hold and a replication status changed after an object was written go

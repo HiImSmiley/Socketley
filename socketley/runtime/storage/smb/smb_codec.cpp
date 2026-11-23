@@ -547,6 +547,7 @@ bool parse_create(std::string_view msg, create_req& out)
         return false;
     out = create_req{};
     out.oplock         = static_cast<uint8_t>(b[3]);
+    out.impersonation  = le32(b, 4);
     out.desired_access = le32(b, 24);
     out.attributes     = le32(b, 28);
     out.share_access   = le32(b, 32);

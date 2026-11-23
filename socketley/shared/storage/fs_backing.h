@@ -156,9 +156,11 @@ struct node
     // Stable while the object is the same one, which a protocol's file id is made from.
     uint64_t    file_id{0};
     // What the file layer keeps beside the bytes (the header's fs part): Windows attributes, when any were set, and
-    // the creation, last access and change times in ms, 0 where none was set (the last write is mtime_ms).
+    // the creation, last access and change times in ms, 0 where none was set (the last write is mtime_ms, unless a
+    // client set one since: written_ms).
     bool        has_attrs{false};
     uint32_t    attrs{0};
+    int64_t     written_ms{0};
     int64_t     created_ms{0};
     int64_t     accessed_ms{0};
     int64_t     changed_ms{0};
@@ -531,6 +533,15 @@ public:
     {
         (void)w, (void)s, (void)key, (void)created_ns, (void)accessed_ns, (void)changed_ns, (void)set_attrs,
             (void)attrs;
+        cb(fs_err::not_supported);
+    }
+    // A file's last write time as a client sets it (SMB FileBasicInformation's LastWriteTime, SFTP's mtime, NFS
+    // time_modify_set), in ns since 1970: shown as the file's write time until its bytes are written again; the object
+    // and S3's Last-Modified keep their own (share_P76 6.1, Zeiten).
+    virtual void set_written(const who& w, const share& s, std::string key, int64_t written_ns,
+                             std::function<void(fs_err)> cb)
+    {
+        (void)w, (void)s, (void)key, (void)written_ns;
         cb(fs_err::not_supported);
     }
     // A file's POSIX mode and owner kept in the header's fs part, `set_mode` and `set_owner` saying which: what

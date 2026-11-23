@@ -277,6 +277,8 @@ private:
     struct session
     {
         uint64_t   id{0};
+        // The session a reconnecting client named (PreviousSessionId): ended once this one is signed in.
+        uint64_t   previous{0};
         bool       valid{false};
         bool       guest{false};
         // A guest sign-in that mesh_login made its mesh user's session: the protocol's guest (no key, no signing),
@@ -633,6 +635,13 @@ private:
     open* open_of(uint64_t vid);
     // An open the client leaves without a CLOSE (a disconnect, LOGOFF, TREE_DISCONNECT), settled as its CLOSE would be.
     void let_go(open& o);
+    // A durable open parked for its client to come back to, for its time; any other let go of.
+    void park_or_let_go(open& o, uint64_t now_ms);
+    // A session ended as a reconnect ends the one it names (MS-SMB2 3.3.5.5.3): its waits answered, its durable
+    // opens parked for the new one to reclaim, the rest let go of.
+    void end_session(uint64_t sid);
+    // The PreviousSessionId of the SESSION_SETUP being taken, which the session it makes keeps.
+    uint64_t m_setup_previous{0};
     // What let_go does, with the share and the user given: an open whose connection is gone (a durable one
     // whose time ran out) is let go of so too.
     static void release(fs::backing& store, open& o, const fs::share& share, const fs::who& who);

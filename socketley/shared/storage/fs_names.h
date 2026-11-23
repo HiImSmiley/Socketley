@@ -65,13 +65,18 @@ bool dos_match(std::string_view pattern, std::string_view name, bool exact = fal
 
 // Windows FILETIME (100 ns since 1601) from milliseconds since 1970, and back.
 inline constexpr uint64_t filetime_epoch = 116444736000000000ull;
+// A time before 1970 is a negative count of ms (a file dated 1968 keeps its date); 0 is 1970 itself.
 inline uint64_t filetime_of_ms(int64_t ms)
 {
-    return ms <= 0 ? filetime_epoch : filetime_epoch + static_cast<uint64_t>(ms) * 10000;
+    if (ms >= 0)
+        return filetime_epoch + static_cast<uint64_t>(ms) * 10000;
+    const uint64_t back = static_cast<uint64_t>(-(ms + 1)) + 1;
+    return back >= filetime_epoch / 10000 ? 0 : filetime_epoch - back * 10000;
 }
 inline int64_t ms_of_filetime(uint64_t ft)
 {
-    return ft <= filetime_epoch ? 0 : static_cast<int64_t>((ft - filetime_epoch) / 10000);
+    return ft >= filetime_epoch ? static_cast<int64_t>((ft - filetime_epoch) / 10000)
+                                : -static_cast<int64_t>((filetime_epoch - ft + 9999) / 10000);
 }
 
 // A snapshot's name as SMB gives it (MS-SMB2 2.2.32.2, "@GMT-YYYY.MM.DD-HH.MM.SS", UTC) for ms since 1970, and back:
