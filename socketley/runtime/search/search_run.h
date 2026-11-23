@@ -78,7 +78,12 @@ struct api_index
     // The view of the partition a document of key `key` lives in.
     std::shared_ptr<const view> view_of_key(std::string_view key) const;
     uint64_t documents() const;
+    // Bytes in memory, made again when a partition's view changed or 10 s passed: the worker's stats are pushed four
+    // times a second, and a view's sum walks every key, word and stored string of every segment.
     size_t memory() const;
+    mutable std::vector<const view*> m_memory_of;
+    mutable size_t m_memory{0};
+    mutable int64_t m_memory_ns{0};
     // With one shard: the batches not yet in a segment file, each answered once its record is synced (8.3.3).
     std::unique_ptr<index_journal> journal;
     int64_t last_write_ns{0};

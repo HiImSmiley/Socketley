@@ -255,10 +255,23 @@ uint64_t api_index::documents() const
 
 size_t api_index::memory() const
 {
-    size_t n = 0;
+    std::vector<std::shared_ptr<const view>> now;
+    std::vector<const view*> of;
     for (const auto& p : parts)
         if (p)
-            n += p->current()->memory();
+        {
+            now.push_back(p->current());
+            of.push_back(now.back().get());
+        }
+    const int64_t t = now_ns();
+    if (of == m_memory_of && m_memory_ns && t - m_memory_ns < 10'000'000'000LL)
+        return m_memory;
+    size_t n = 0;
+    for (const auto& v : now)
+        n += v->memory();
+    m_memory_of = std::move(of);
+    m_memory = n;
+    m_memory_ns = t;
     return n;
 }
 
