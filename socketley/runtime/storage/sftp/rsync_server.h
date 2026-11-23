@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "rsync_wire.h"
@@ -75,10 +76,14 @@ private:
     bool read_ids();
     void generate(size_t i);
     void generate_file(size_t i, const target& t, std::function<void()> next);
+    // The drive's file as rsync's blocks, their sums sent with the request so the client sends what differs.
+    void send_sums(size_t i, const target& t, uint64_t size, uint16_t iflags, std::function<void()> next);
     void delete_extras(size_t dir, std::function<void()> next);
     bool read_files();
     void write_piece(std::string bytes, std::function<void()> then);
     void file_done(bool sum_ok);
+    // A file committed (and moved over its old self): its kept time and mode set, then the next.
+    void settled(size_t i, const target& t, fs::fs_err e);
     void answer_done();
     std::string key_of_entry(const entry& e) const;
     bool dest_target(const entry& e, target& t, bool folder) const;
@@ -126,6 +131,13 @@ private:
 
     // Receiving one file: its entry, the staging it goes into, its bytes so far and their MD5.
     size_t m_file{0};
+    // A file asked for against the drive's copy: its blocks, and the temporary name it is rebuilt under.
+    struct basis
+    {
+        int32_t blength{0}, count{0}, remainder{0};
+    };
+    std::unordered_map<size_t, basis> m_basis;
+    std::string m_tmp_key;
     bool m_in_file{false};
     std::shared_ptr<fs::staging> m_staging;
     uint64_t m_file_off{0};

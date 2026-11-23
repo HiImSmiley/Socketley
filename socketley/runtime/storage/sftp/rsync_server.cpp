@@ -936,13 +936,23 @@ void rsync_server::generate_file(size_t i, const target& t, std::function<void()
             m_total_size += f.size;
             next();
         };
+        // A file the drive has in another state is asked for against its blocks, unless -W asks for it whole.
+        const auto ask_delta = [this, i, t, n, exists, ask, next]()
+        {
+            if (!exists || m_whole || m_dry || n.size == 0)
+            {
+                ask();
+                return;
+            }
+            send_sums(i, t, n.size, static_cast<uint16_t>(it_transfer | it_report_size | it_report_time), next);
+        };
         if (!exists || m_ignore_times || n.size != e.size)
         {
-            ask();
+            ask_delta();
             return;
         }
         // The same size: the same time too (the one rsync last kept, or the object's), and the file is as it is.
-        m_store.xattrs(m_who, t.share, t.key, [this, alive, i, n, ask, next](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa)
+        m_store.xattrs(m_who, t.share, t.key, [this, alive, i, n, ask_delta, next](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa)
         {
             if (!*alive)
                 return;
@@ -952,9 +962,107 @@ void rsync_server::generate_file(size_t i, const target& t, std::function<void()
             if (m_times && kept == m_list[i].mtime)
                 next();
             else
-                ask();
+                ask_delta();
         });
     });
+}
+
+void rsync_server::send_sums(size_t i, const target& t, uint64_t size, uint16_t iflags, std::function<void()> next)
+{
+    // rsync's block size: 700 bytes up to 490,000, else about the square root, a multiple of 8, at most 128 KiB.
+    uint64_t bl = 700;
+    if (size > 700ull * 700ull)
+    {
+        uint64_t r = 1;
+        while (r * r < size)
+            r <<= 1;
+        while ((r >> 1) * (r >> 1) >= size)
+            r >>= 1;
+        bl = std::min<uint64_t>((r + 7) & ~uint64_t{7}, 1u << 17);
+    }
+    basis b;
+    b.blength = static_cast<int32_t>(bl);
+    b.count = static_cast<int32_t>((size + bl - 1) / bl);
+    b.remainder = static_cast<int32_t>(size % bl);
+    if (b.count > (1 << 24))
+    {
+        next();
+        return;
+    }
+    struct pass
+    {
+        rsync::writer w;
+        std::string block;
+        uint64_t off{0};
+        bool whole{false};
+    };
+    auto p = std::make_shared<pass>();
+    p->w.i32(b.count);
+    p->w.i32(b.blength);
+    p->w.i32(16);
+    p->w.i32(b.remainder);
+    auto alive = m_alive;
+    auto step = std::make_shared<std::function<void()>>();
+    *step = [this, alive, i, t, size, iflags, b, p, step, next]()
+    {
+        if (!*alive)
+            return;
+        if (p->off >= size)
+        {
+            if (!p->block.empty())
+            {
+                p->w.i32(static_cast<int32_t>(sum1(p->block.data(), p->block.size())));
+                p->w.raw(sum2(p->block.data(), p->block.size(), m_seed));
+            }
+            if (p->whole)
+                m_basis.erase(i);
+            else
+                m_basis[i] = b;
+            m_w.ndx(static_cast<int32_t>(i));
+            m_w.u8(static_cast<uint8_t>(iflags));
+            m_w.u8(static_cast<uint8_t>(iflags >> 8));
+            put(m_w.take());
+            put(p->w.take());
+            m_total_size += m_list[i].size;
+            next();
+            return;
+        }
+        const auto len = static_cast<uint32_t>(std::min<uint64_t>(read_piece, size - p->off));
+        m_store.read(m_who, t.share, t.key, p->off, len, [this, alive, b, p, step, next](fs::fs_err e, std::string got)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok || got.empty())
+            {
+                // The drive's copy cannot be read: the file is asked for whole after all.
+                p->off = UINT64_MAX;
+                p->whole = true;
+                p->block.clear();
+                p->w = rsync::writer();
+                for (int k = 0; k < 4; ++k)
+                    p->w.i32(0);
+                (*step)();
+                return;
+            }
+            p->off += got.size();
+            std::string_view rest = got;
+            const auto bl = static_cast<size_t>(b.blength);
+            while (!rest.empty())
+            {
+                const size_t take = std::min(rest.size(), bl - p->block.size());
+                p->block.append(rest.substr(0, take));
+                rest.remove_prefix(take);
+                if (p->block.size() == bl)
+                {
+                    p->w.i32(static_cast<int32_t>(sum1(p->block.data(), bl)));
+                    p->w.raw(sum2(p->block.data(), bl, m_seed));
+                    p->block.clear();
+                }
+            }
+            (*step)();
+        });
+    };
+    (*step)();
 }
 
 // With --delete: what the destination folder of entry `dir` holds that the list does not name, removed.
@@ -1046,8 +1154,36 @@ bool rsync_server::read_files()
                 return false;
             if (tok < 0)
             {
-                fail("the client sent a block this server did not offer");
-                return false;
+                // A block of the drive's copy, read and written on as the client's own bytes would be.
+                const auto it = m_basis.find(m_file);
+                const auto k = static_cast<int64_t>(-(static_cast<int64_t>(tok) + 1));
+                if (it == m_basis.end() || k >= it->second.count)
+                {
+                    fail("the client sent a block this server did not offer");
+                    return false;
+                }
+                m_in.erase(0, r.used());
+                const basis& b = it->second;
+                const uint64_t off = static_cast<uint64_t>(k) * static_cast<uint64_t>(b.blength);
+                const auto len = static_cast<uint32_t>(k + 1 == b.count && b.remainder ? b.remainder : b.blength);
+                target t;
+                dest_target(m_list[m_file], t, false);
+                m_busy = true;
+                auto alive = m_alive;
+                m_store.read(m_who, t.share, t.key, off, len, [this, alive, len](fs::fs_err e, std::string got)
+                {
+                    if (!*alive)
+                        return;
+                    m_busy = false;
+                    if (e != fs::fs_err::ok || got.size() != len)
+                    {
+                        fail(m_list[m_file].name + ": its copy on the drive changed while it was sent");
+                        return;
+                    }
+                    m_md5->add(got);
+                    write_piece(std::move(got), [this]() { run(); });
+                });
+                return true;
             }
             if (tok == 0)
             {
@@ -1130,7 +1266,19 @@ bool rsync_server::read_files()
         }
         m_busy = true;
         auto alive = m_alive;
-        m_store.stage(m_who, t.share, t.key, false, [this, alive](fs::fs_err e, std::shared_ptr<fs::staging> sg)
+        // Rebuilt beside the drive's copy, which its blocks are read from, and moved over it at the end, as rsync's
+        // own receiver writes a temporary file.
+        m_tmp_key.clear();
+        std::string key = t.key;
+        if (m_basis.contains(m_file))
+        {
+            const size_t slash = key.rfind('/');
+            const std::string dir = slash == std::string::npos ? std::string() : key.substr(0, slash + 1);
+            const std::string base = slash == std::string::npos ? key : key.substr(slash + 1);
+            m_tmp_key = dir + "." + base + ".rsync" + std::to_string(m_seed % 1000000) + "." + std::to_string(m_file);
+            key = m_tmp_key;
+        }
+        m_store.stage(m_who, t.share, key, false, [this, alive](fs::fs_err e, std::shared_ptr<fs::staging> sg)
         {
             if (!*alive)
                 return;
@@ -1175,6 +1323,7 @@ void rsync_server::write_piece(std::string bytes, std::function<void()> then)
 void rsync_server::file_done(bool sum_ok)
 {
     auto sg = std::exchange(m_staging, {});
+    const std::string tmp = std::exchange(m_tmp_key, {});
     if (!sum_ok)
     {
         // A file whose bytes are not what the client read: not kept, said, and the run ends in error.
@@ -1187,48 +1336,66 @@ void rsync_server::file_done(bool sum_ok)
     const size_t i = m_file;
     // The staging let go of once committed, before its time and mode are set, so those are no other client's change.
     auto hold = std::make_shared<std::shared_ptr<fs::staging>>(std::move(sg));
-    (*hold)->commit([this, alive, hold, i](fs::fs_err e)
+    (*hold)->commit([this, alive, hold, i, tmp](fs::fs_err ce)
     {
         hold->reset();
         if (!*alive)
             return;
         target t;
         dest_target(m_list[i], t, false);
-        const auto done = [this, alive]()
+        if (tmp.empty() || ce != fs::fs_err::ok)
+        {
+            settled(i, t, ce);
+            return;
+        }
+        m_store.move(m_who, t.share, tmp, t.key, true, [this, alive, i, t, tmp](fs::fs_err me)
         {
             if (!*alive)
                 return;
-            m_busy = false;
-            run();
-            kick();
-        };
-        if (e != fs::fs_err::ok)
+            if (me != fs::fs_err::ok)
+                m_store.remove(m_who, t.share, tmp, false, [](fs::fs_err) {});
+            settled(i, t, me);
+        });
+    });
+}
+
+void rsync_server::settled(size_t i, const target& t, fs::fs_err e)
+{
+    auto alive = m_alive;
+    const auto done = [this, alive]()
+    {
+        if (!*alive)
+            return;
+        m_busy = false;
+        run();
+        kick();
+    };
+    if (e != fs::fs_err::ok)
+    {
+        put_msg(rsync::msg_error, "rsync: " + m_list[i].name + ": cannot be kept (" +
+                                      std::to_string(static_cast<int>(e)) + ")\n");
+        m_failed = true;
+        done();
+        return;
+    }
+    // Its time as the client had it, then its permissions.
+    const auto perms = [this, alive, t, i, done]()
+    {
+        if (!m_perms)
         {
-            put_msg(rsync::msg_error, "rsync: " + m_list[i].name + ": cannot be kept (" +
-                                          std::to_string(static_cast<int>(e)) + ")\n");
-            m_failed = true;
             done();
             return;
         }
-        // Its time as the client had it, then its permissions.
-        const auto perms = [this, alive, t, i, done]()
-        {
-            if (!m_perms)
-            {
-                done();
-                return;
-            }
-            m_store.set_posix(m_who, t.share, t.key, true, m_list[i].mode & 07777, false, 0, 0,
-                              [done](fs::fs_err) { done(); });
-        };
-        if (!m_times)
-        {
-            perms();
-            return;
-        }
-        m_store.set_xattr(m_who, t.share, t.key, "mtime", std::to_string(m_list[i].mtime),
-                          [perms](fs::fs_err) { perms(); });
-    });
+        m_store.set_posix(m_who, t.share, t.key, true, m_list[i].mode & 07777, false, 0, 0,
+                          [done](fs::fs_err) { done(); });
+    };
+    if (!m_times)
+    {
+        perms();
+        return;
+    }
+    m_store.set_xattr(m_who, t.share, t.key, "mtime", std::to_string(m_list[i].mtime),
+                      [perms](fs::fs_err) { perms(); });
 }
 
 // The client ended a phase: the next of ours, and after its last the goodbye.
