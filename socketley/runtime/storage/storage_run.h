@@ -78,6 +78,8 @@ class storage_instance;
 // definition is mux_head.h's, which only the files that frame a stream include.
 namespace socketley::mux { struct request; }
 
+namespace socketley::mdns { class responder; }
+
 namespace socketley::storage
 {
 
@@ -1664,6 +1666,9 @@ private:
     std::shared_ptr<storage_backing> m_fs_backing;
     std::shared_ptr<smb::listener>   m_smb;
     std::shared_ptr<smb::smb_counters> m_smb_counters;
+    // The drive told on the local link (mDNS/DNS-SD), on shard 0.
+    std::unique_ptr<socketley::mdns::responder> m_mdns;
+    std::string cfg_name_for_mdns() const;
 public:
     // --shares: the share file, looked at again at most once a second and read when it changed; a version refused
     // keeps the shares before it, and the log says why once.

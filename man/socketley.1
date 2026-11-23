@@ -15816,7 +15816,19 @@ connection 64 sessions and 1,024 requests that wait (locks, CHANGE_NOTIFY, a CRE
 waiting for a lease's break), a LOCK names at most 64 ranges and a file holds at
 most 4,096 byte-range locks; past each, STATUS_INSUFFICIENT_RESOURCES. A 3.0
 client's VALIDATE_NEGOTIATE_INFO that differs from what it negotiated ends the
-connection. A file a client asks to be durable for (DHnQ, DH2Q) while it caches
+connection. Unless SMB listens on loopback alone, one worker tells the local link of it over
+mDNS/DNS-SD (224.0.0.251:5353, on interfaces with a private address):
+.B _smb._tcp
+and
+.B _device-info._tcp
+under the first label of
+.B \-\-domain
+(else the runtime's name), and
+.B _adisk._tcp
+naming each
+.B time_machine
+share, so Finder, GNOME, KDE and Android apps find it and a Mac offers the
+Time Machine shares; it says goodbye when it stops. A file a client asks to be durable for (DHnQ, DH2Q) while it caches
 its handle (a lease with H, a batch oplock) outlives a lost connection: kept,
 share modes, lease and unsaved writes, 60 seconds or the v2 timeout asked (300 at
 most), and taken back by the same user's reconnect (DHnC, DH2C, a v2 one by its

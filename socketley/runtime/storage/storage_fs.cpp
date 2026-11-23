@@ -28,6 +28,7 @@
 #include "smb/smb_listener.h"
 #include "../idp/idp_kerberos.h"
 #include "../../shared/util/wall_clock.h"
+#include "../../shared/net/mdns.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/ntlm.h"
 #include "../../shared/util/hex.h"
@@ -4829,7 +4830,48 @@ bool storage_run::fs_start(std::string& err)
         m_smb.reset();
         return false;
     }
+    // Told on the local link (mDNS/DNS-SD) by one shard, unless the drive listens on loopback alone: Finder, GNOME,
+    // KDE and Android apps find it; a Time Machine share is offered as one.
+    const std::string bound = host.empty() ? std::string(m_owner.get_bind_address()) : host;
+    if (m_store.shard() == 0 && bound != "127.0.0.1" && bound != "::1" && bound != "localhost")
+    {
+        std::string name = cfg_name_for_mdns();
+        std::vector<socketley::mdns::service> svcs;
+        svcs.push_back({name, "_smb._tcp", port, {}});
+        svcs.push_back({name, "_device-info._tcp", 0, {"model=Xserve"}});
+        std::vector<std::string> disks;
+        if (const share_set* file = current_shares())
+            for (const share_rule& r : file->shares)
+                if (r.time_machine_bytes && (r.protocols & share_smb))
+                    disks.push_back("dk" + std::to_string(disks.size()) + "=adVN=" + r.name + ",adVF=0x82");
+        if (!disks.empty())
+        {
+            disks.insert(disks.begin(), "sys=waMa=0,adVF=0x100");
+            svcs.push_back({name, "_adisk._tcp", 9, disks});
+        }
+        // The resolver's responder (shared/net/mdns), on its own thread: this machine's name and these services.
+        m_mdns = std::make_unique<socketley::mdns::responder>();
+        std::string mwhy;
+        if (!m_mdns->start(name, mwhy))
+        {
+            LOG_INFO(("storage " + std::string(m_owner.get_name()) + ": not told on the local link: " + mwhy).c_str());
+            m_mdns.reset();
+        }
+        else
+            m_mdns->set_services(std::move(svcs));
+    }
     return true;
+}
+
+std::string storage_run::cfg_name_for_mdns() const
+{
+    // The host's name on the link: the first label of the first --domain, else the runtime's name.
+    const std::string d(m_owner.get_domain());
+    std::string n = d.empty() ? std::string(m_owner.get_name()) : d.substr(0, d.find_first_of(".,"));
+    for (char& c : n)
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+            c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : '-';
+    return n.empty() ? std::string("socketley") : n;
 }
 
 // ─── Script hooks of the drives ─────────────────────────────────────────────

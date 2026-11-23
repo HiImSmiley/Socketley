@@ -35,6 +35,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/http/status.h"
 #include "../../shared/util/wall_clock.h"
+#include "../../shared/net/mdns.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/number_parse.h"
 #include "../../shared/util/settings.h"
@@ -758,6 +759,8 @@ void storage_run::stop()
     h3_stop();
     if (m_smb)
         m_smb->stop();
+    if (m_mdns)
+        m_mdns->stop();
     if (m_listen_fd >= 0)
     {
         ::shutdown(m_listen_fd, SHUT_RDWR);
