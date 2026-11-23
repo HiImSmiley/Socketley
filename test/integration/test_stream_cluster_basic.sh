@@ -29,6 +29,14 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 . "$HERE/lib_verdicts.sh"
+tally_to_end() {  # tally, and a FAIL when the script did not print its last line "end" (its timeout killed it)
+    local ended=0 line
+    while IFS= read -r line; do
+        [ "$line" = end ] && { ended=1; continue; }
+        tally <<<"$line"
+    done
+    [ "$ended" = 1 ] || bad "the script ran to its end" "it did not finish within its timeout"
+}
 
 echo "=== Integration: a stream cluster of three nodes ==="
 python3 -c 'import confluent_kafka' 2>/dev/null || { echo "  SKIP: python module confluent_kafka is required"; exit 0; }
@@ -59,7 +67,7 @@ up "$PA" "$PB" "$PC" $((PA + 5)) $((PB + 5)) $((PC + 5))
 for _ in $(seq 1 100); do grep -q 'controller term [0-9]*: this node leads it' "$SOCKETLEY_DLOG" && break; sleep 0.1; done
 grep -q 'controller term [0-9]*: this node leads it' "$SOCKETLEY_DLOG" && ok || bad "a node leads the controller" "$(grep -i controller "$SOCKETLEY_DLOG" | tail -3)"
 
-tally < <(timeout 200 python3 - "$PA" "$PB" "$PC" "$HERE" 2>&1 <<'PY'
+tally_to_end < <(timeout 200 python3 -u - "$PA" "$PB" "$PC" "$HERE" 2>&1 <<'PY'
 import sys, time, uuid
 ports = [int(x) for x in sys.argv[1:4]]; sys.path.insert(0, sys.argv[4])
 import lib_kafka as k
@@ -150,6 +158,7 @@ for port in ports:
             errs[e] = errs.get(e, 0) + 1
             time.sleep(0.05)
 check("600 InitProducerId over three nodes give 600 distinct ids", len(ids) == 600 and len(set(ids)) == 600, (len(ids), len(set(ids)), errs))
+print("end")
 PY
 )
 
@@ -163,7 +172,7 @@ for p in $pids; do kill -9 "$p" 2>/dev/null; done
 wait "$STOPPER"
 alive=$(for n in a b c; do [ $n != "$leader" ] && echo $n; done | head -1)
 aport=$PA; [ "$alive" = b ] && aport=$PB; [ "$alive" = c ] && aport=$PC
-tally < <(timeout 120 python3 - "$aport" 2>&1 <<'PY'
+tally_to_end < <(timeout 120 python3 -u - "$aport" 2>&1 <<'PY'
 import sys, time, uuid
 import confluent_kafka as ck, confluent_kafka.admin as cka
 port = int(sys.argv[1])
@@ -187,6 +196,7 @@ while len(got) < 3000 and time.time() < end:
         got.add(m.value())
 c.close()
 check("every acknowledged record is readable from the nodes left", got == {b"r%d" % i for i in range(3000)}, len(got))
+print("end")
 PY
 )
 echo "  (after the loss: $("$BIN" "$alive" nodes 2>&1 | tr '\n' ';'))"
