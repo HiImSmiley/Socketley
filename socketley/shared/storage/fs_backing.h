@@ -4,6 +4,7 @@
 // and its users; a unit or fuzz target answers it from memory. Every call answers once, through its callback, on the
 // loop that asked, and may answer before it returns.
 #include <cstdint>
+#include <fnmatch.h>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -79,7 +80,55 @@ struct share
     uint8_t     audit{1};
     // `worm`: how long a file written through the share can be neither overwritten nor removed, 0 for no hold.
     int64_t     worm_ms{0};
+    // `veto`: globs of names (any part of a path) that are not shown and cannot be made; `extensions_denied`: the
+    // endings, lower case, a file may not be written with; `hide_dot`: a name beginning with '.' is shown hidden;
+    // `max_file`: the largest file, 0 for the store's own bound.
+    std::vector<std::string> veto;
+    std::vector<std::string> denied_ext;
+    bool        hide_dot{false};
+    uint64_t    max_file{0};
 };
+
+// Whether a name on the way to `key`, below the share's folder, is one its `veto` hides.
+inline bool vetoed(const share& s, std::string_view key)
+{
+    if (s.veto.empty())
+        return false;
+    if (key.starts_with(s.prefix))
+        key.remove_prefix(s.prefix.size());
+    while (!key.empty())
+    {
+        const size_t slash = key.find('/');
+        const std::string part(key.substr(0, slash));
+        key = slash == std::string_view::npos ? std::string_view{} : key.substr(slash + 1);
+        if (part.empty())
+            continue;
+        for (const std::string& g : s.veto)
+            if (::fnmatch(g.c_str(), part.c_str(), s.case_sensitive ? 0 : FNM_CASEFOLD) == 0)
+                return true;
+    }
+    return false;
+}
+
+// Whether the file `key` ends in an extension the share's `extensions_denied` names.
+inline bool ext_denied(const share& s, std::string_view key)
+{
+    if (s.denied_ext.empty() || key.empty() || key.back() == '/')
+        return false;
+    const size_t slash = key.rfind('/');
+    const std::string_view name = slash == std::string_view::npos ? key : key.substr(slash + 1);
+    const size_t dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 == name.size())
+        return false;
+    std::string ext(name.substr(dot + 1));
+    for (char& c : ext)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    for (const std::string& e : s.denied_ext)
+        if (e == ext)
+            return true;
+    return false;
+}
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.
 struct node

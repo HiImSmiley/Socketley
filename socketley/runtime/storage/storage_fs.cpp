@@ -243,6 +243,13 @@ public:
         m_share = std::make_unique<fs::share>(s);
     }
 
+    // The largest the file may grow: the store's bound, or the share's max_file below it.
+    uint64_t largest() const
+    {
+        const uint64_t store = m_run.m_store.options().max_object_bytes;
+        return m_share && m_share->max_file ? std::min(store, m_share->max_file) : store;
+    }
+
     // A commit made the object `key` (the file's, or a conflict copy's): its events, the audit's line, `worm`'s hold.
     void committed(const std::string& key, const object_meta& meta)
     {
@@ -394,8 +401,9 @@ public:
             cb(fs::fs_err::io);
             return;
         }
-        // Nothing past the largest object, which every offset below is then safe to add to (audit R12-H2).
-        if (const uint64_t max = m_run.m_store.options().max_object_bytes; off > max || data.size() > max - off)
+        // Nothing past the largest object, which every offset below is then safe to add to (audit R12-H2), nor past
+        // the share's max_file.
+        if (const uint64_t max = largest(); off > max || data.size() > max - off)
         {
             cb(fs::fs_err::too_large);
             return;
@@ -806,7 +814,7 @@ public:
             cb(fs::fs_err::io);
             return;
         }
-        if (n > m_run.m_store.options().max_object_bytes)
+        if (n > largest())
         {
             cb(fs::fs_err::too_large);
             return;
@@ -2986,6 +2994,18 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.case_sensitive = r.case_sensitive;
         s.audit      = r.audit;
         s.worm_ms    = r.worm_ms;
+        s.veto       = r.veto;
+        s.denied_ext = r.extensions_denied;
+        s.hide_dot   = r.hide_dot;
+        s.max_file   = r.max_file;
+        // `home`: the user's own folder of it, which a guest has none of.
+        if (r.home)
+        {
+            const std::string_view who = nfs ? std::string_view(nfs_user) : user;
+            if (who.empty() || who.find('/') != std::string_view::npos)
+                continue;
+            s.prefix = r.prefix + std::string(who) + "/";
+        }
         if (!r.recycle_name.empty() && m_run.m_store.bucket_versioning(r.bucket) != versioning::off)
             s.recycle = r.recycle_name;
         out.push_back(std::move(s));
@@ -4159,10 +4179,35 @@ void storage_backing::resolve(const fs::who& w, const fs::share& s, std::string 
     });
 }
 
+namespace
+{
+
+// A share's `hide_dot`: a name beginning with '.' is shown with FILE_ATTRIBUTE_HIDDEN.
+void dot_hidden(const fs::share& s, std::string_view name, fs::node& n)
+{
+    if (!s.hide_dot)
+        return;
+    if (const size_t slash = name.rfind('/'); slash != std::string_view::npos)
+        name.remove_prefix(slash + 1);
+    if (name.size() > 1 && name.front() == '.')
+    {
+        n.has_attrs = true;
+        n.attrs |= 0x2;
+    }
+}
+
+}   // namespace
+
 void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb)
 {
     if (!key.empty() && key.back() == '/')
         key.pop_back();
+    // A name the share's veto hides is not there.
+    if (fs::vetoed(s, key))
+    {
+        cb(fs::node{});
+        return;
+    }
     if (key.empty() || key + "/" == s.prefix)
     {
         fs::node n;
@@ -4179,6 +4224,7 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
             fs::node n = file_node(s.bucket, key, m);
             if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &m))
                 n.err = fs::fs_err::access;
+            dot_hidden(s, key, n);
             cb(n);
             return;
         }
@@ -4196,6 +4242,7 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
             fs::node n;
             if (r2 == st::ok && (!p.objects.empty() || !p.prefixes.empty()))
             {
+                dot_hidden(s, key, n);
                 n.err = fs::fs_err::ok;
                 n.directory = true;
                 n.file_id = id_of(s.bucket, key + "/");
@@ -4256,6 +4303,10 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
                 e.n.directory = true;
                 e.n.file_id = id_of(s.bucket, sub);
             }
+            // What the share's veto hides is left out, and a dot name shown hidden with hide_dot.
+            if (fs::vetoed(s, folder + e.name))
+                continue;
+            dot_hidden(s, e.name, e.n);
             out.push_back(std::move(e));
         }
         cb(fs::fs_err::ok, std::move(out), p.truncated ? p.resume_at : std::string{});
@@ -4384,6 +4435,17 @@ void storage_backing::read_into(const fs::who& w, const fs::share& s, std::strin
 void storage_backing::open(const fs::who& w, const fs::share& s, std::string key, fs::open_ask ask,
                            std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb)
 {
+    // A name the share's veto hides is not there, and a file with an ending it denies is not written.
+    if (fs::vetoed(s, key))
+    {
+        cb(fs::fs_err::not_found, nullptr, {});
+        return;
+    }
+    if (((ask.uses & fs::use_write) || ask.overwrite) && fs::ext_denied(s, key))
+    {
+        cb(fs::fs_err::access, nullptr, {});
+        return;
+    }
     auto c = judge(w, s);
     // A WebDAV client's lock is a share mode to every other protocol: an open that would write or remove what it
     // covers is refused, a lock's token being nothing a drive's client can give (the table is the same on every shard).
@@ -4520,7 +4582,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
                             std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb)
 {
     auto c = judge(w, s);
-    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    if (fs::vetoed(s, key) || fs::ext_denied(s, key) || !m_run.app_allowed(c, "PUT", s.bucket, key))
     {
         cb(fs::fs_err::access, nullptr);
         return;
@@ -4606,7 +4668,7 @@ void storage_backing::stage(const fs::who& w, const fs::share& s, std::string ke
 void storage_backing::make_folder(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::fs_err)> cb)
 {
     auto c = judge(w, s);
-    if (!m_run.app_allowed(c, "PUT", s.bucket, key))
+    if (fs::vetoed(s, key) || !m_run.app_allowed(c, "PUT", s.bucket, key))
     {
         cb(fs::fs_err::access);
         return;
@@ -4802,6 +4864,17 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         inner(e);
     };
     auto c = judge(w, s);
+    // A name the share's veto hides is not there to rename, nor made by a rename; nor a denied ending.
+    if (fs::vetoed(s, from))
+    {
+        cb(fs::fs_err::not_found);
+        return;
+    }
+    if (fs::vetoed(s, to) || (!from.empty() && from.back() != '/' && fs::ext_denied(s, to)))
+    {
+        cb(fs::fs_err::access);
+        return;
+    }
     if (!from.empty() && from.back() == '/')
     {
         if (to.empty() || to.back() != '/')

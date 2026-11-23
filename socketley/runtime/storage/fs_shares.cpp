@@ -81,8 +81,22 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "recycle", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
-    "lock_home", "ftp_ports", "keytab"};
+    "bind_user", "mesh_login", "encrypt", "recycle", "quota", "lock_home", "ftp_ports", "keytab"};
+
+// A size: a number and K, M, G or T (powers of 1024); 0 for none.
+uint64_t size_of(std::string_view value)
+{
+    uint64_t n = 0;
+    size_t i = 0;
+    while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < (1ull << 40))
+        n = n * 10 + static_cast<uint64_t>(value[i++] - '0');
+    const std::string_view unit = value.substr(i);
+    const uint64_t mult = unit == "K" ? 1ull << 10 : unit == "M" ? 1ull << 20 : unit == "G" ? 1ull << 30
+                        : unit == "T" ? 1ull << 40 : 0;
+    if (i == 0 || !mult || n == 0 || n >= (1ull << 40) || n > UINT64_MAX / mult)
+        return 0;
+    return n * mult;
+}
 
 // A comma list's names, trimmed; false for an empty one or one with a space inside.
 bool name_list(std::string_view value, std::vector<std::string>& out)
@@ -341,6 +355,46 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     break;
                 pos = comma + 1;
             }
+        }
+        else if (key == "veto")
+        {
+            // Names or globs separated by commas or, as Samba writes them, by slashes (/*.tmp/.DS_Store/).
+            cur->veto.clear();
+            std::string_view rest = value;
+            while (!rest.empty())
+            {
+                const size_t cut = rest.find_first_of(",/");
+                const std::string_view one = trim(rest.substr(0, cut));
+                rest = cut == std::string_view::npos ? std::string_view{} : rest.substr(cut + 1);
+                if (!one.empty())
+                    cur->veto.emplace_back(one);
+            }
+            if (cur->veto.empty())
+                return fail("veto is a list of names or globs, such as *.tmp, .DS_Store, Thumbs.db");
+        }
+        else if (key == "extensions_denied")
+        {
+            if (!name_list(value, cur->extensions_denied))
+                return fail("extensions_denied is a list of endings, such as exe, js, scr");
+            for (std::string& e : cur->extensions_denied)
+            {
+                while (!e.empty() && e.front() == '.')
+                    e.erase(0, 1);
+                e = lower(e);
+                if (e.empty() || e.find_first_of("/\\*?") != std::string::npos)
+                    return fail("extensions_denied is a list of endings, such as exe, js, scr");
+            }
+        }
+        else if (key == "hide_dot" || key == "home")
+        {
+            if (!on_off(value, key == "hide_dot" ? cur->hide_dot : cur->home))
+                return fail(key + " is on or off, not " + std::string(value));
+        }
+        else if (key == "max_file")
+        {
+            cur->max_file = size_of(value);
+            if (!cur->max_file)
+                return fail("max_file is the largest file, such as 10G or 500M, not " + std::string(value));
         }
         else if (key == "audit")
         {

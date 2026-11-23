@@ -63,6 +63,14 @@ struct share_rule
     // `worm = <duration>`: a file written through the share can be neither overwritten nor removed for this long after,
     // held by an object lock retention in COMPLIANCE mode (0: none).
     int64_t worm_ms{0};
+    // `veto = *.tmp, .DS_Store`: names not shown and not made; `extensions_denied = exe, js`: endings not written;
+    // `hide_dot = on`: dot names shown hidden; `max_file = 10G`: the largest file (0: the store's bound); `home = on`:
+    // each user's share is the folder `<prefix><user>/`, made as they write into it.
+    std::vector<std::string> veto;
+    std::vector<std::string> extensions_denied;
+    bool hide_dot{false};
+    uint64_t max_file{0};
+    bool home{false};
 };
 
 // The user an NFS client with the verified certificate name `cn` is on the share `r`.
