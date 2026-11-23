@@ -649,6 +649,7 @@ void stream_run::arm_tick()
 void stream_run::tick()
 {
     const int64_t now = wall::now_ms_coarse();
+    m_groups.max_size = group_max_size();
     m_groups.tick(now);
     if (m_web)
         m_web->tick(now);

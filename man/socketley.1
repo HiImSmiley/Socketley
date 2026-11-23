@@ -23059,6 +23059,12 @@ unless given, Kafka's
 .BR group.initial.rebalance.delay.ms .
 .B 0s
 assigns at once, for a group of one or a test.
+A group takes at most 1000 members (Kafka's has no bound, which lets a client
+spend the broker's memory); one more is answered GROUP_MAX_SIZE_REACHED. An
+admin raises or lowers it for the whole stream with
+.B kafka\-configs.sh \-\-alter \-\-entity\-type brokers \-\-entity\-default
+.BR "\-\-add\-config group.max.size=" n
+(1 to 100000), in force at once and kept with the topics.
 .TP
 .BI "\-\-partitions " n
 Partitions of a topic made without saying how many, 1 unless given.

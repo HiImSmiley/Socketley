@@ -3769,7 +3769,6 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
                                                                   : std::string("9223372036854775807"),
                  5},
                 {"group.initial.rebalance.delay.ms", std::to_string(m_groups.initial_delay_ms), 3},
-                {"group.max.size", std::to_string(max_group_members), 3},
                 {"offsets.retention.minutes", std::to_string(offsets_retention_ms / 60000), 3},
                 {"producer.id.expiration.ms", std::to_string(producer_id_expiration_ms), 3},
                 {"max.incremental.fetch.session.cache.slots", std::to_string(max_fetch_sessions), 3},
@@ -3787,6 +3786,17 @@ bool stream_run::describe_configs(const std::shared_ptr<kconn>& c, int16_t v, in
                 cr.config_type = type;
                 cr.read_only = true;
                 cr.config_source = 4;
+                cr.documentation_null = true;
+            }
+            // group.max.size as an admin set it (DYNAMIC_DEFAULT_BROKER_CONFIG), else the plan's bound.
+            if (wanted("group.max.size"))
+            {
+                const auto it = m_topics.broker().find("group.max.size");
+                auto& cr = rr.configs.emplace_back();
+                cr.name = "group.max.size";
+                cr.value = keep.emplace_back(it == m_topics.broker().end() ? std::to_string(max_group_members) : it->second);
+                cr.config_type = 3;
+                cr.config_source = it == m_topics.broker().end() ? 5 : 3;
                 cr.documentation_null = true;
             }
             // The throttles a client sets (DYNAMIC_DEFAULT_BROKER_CONFIG), or Kafka's default of none.
@@ -3953,7 +3963,17 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         else
             for (const auto& [key, value, op] : ops)
             {
-                if (key != "leader.replication.throttled.rate" && key != "follower.replication.throttled.rate")
+                if (key == "group.max.size")
+                {
+                    // An admin's bound on a group's members, the plan's 1000 by default (Kafka's has none).
+                    int64_t n = 0;
+                    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+                    if (op == 0 && (ec != std::errc() || ptr != value.data() + value.size() || n < 1 || n > 100000))
+                        why = "group.max.size takes a number of members from 1 to 100000";
+                    else if (op != 0 && op != 1)
+                        why = "APPEND and SUBTRACT take a list setting, and group.max.size is none";
+                }
+                else if (key != "leader.replication.throttled.rate" && key != "follower.replication.throttled.rate")
                     why = key + " is the runtime's flag or not one this broker has: change flags with socketley edit";
                 else if (op == 0)
                 {
@@ -4190,7 +4210,7 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         {
             // A whole new set: the throttles it does not name are let go.
             std::vector<std::tuple<std::string, std::string, int8_t>> ops;
-            for (const char* key : {"leader.replication.throttled.rate", "follower.replication.throttled.rate"})
+            for (const char* key : {"leader.replication.throttled.rate", "follower.replication.throttled.rate", "group.max.size"})
                 ops.emplace_back(key, std::string(), int8_t{1});
             for (const auto& cf : res.configs)
                 ops.emplace_back(std::string(cf.name), std::string(cf.value_null ? std::string_view() : cf.value),

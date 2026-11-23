@@ -10,6 +10,7 @@
 // of its own, and a fetch has the leading shard name the span of its file, which this shard then sends by sendfile.
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <deque>
 #include <set>
@@ -768,6 +769,16 @@ public:
     // A node's state as the controller's metadata holds it (`node.<name>` among the broker settings): "" serving,
     // "draining" (its replicas moving off, nothing new placed there) or "removed" (no longer one of the cluster's).
     std::string node_state(uint32_t number) const;
+    // A group's most members: group.max.size as an admin set it among the broker settings, else max_group_members.
+    size_t group_max_size() const
+    {
+        const auto it = m_topics.broker().find("group.max.size");
+        size_t n = 0;
+        if (it == m_topics.broker().end() ||
+            std::from_chars(it->second.data(), it->second.data() + it->second.size(), n).ec != std::errc() || n == 0)
+            return max_group_members;
+        return n;
+    }
     bool node_removed(uint32_t number) const { return node_state(number) == "removed"; }
     // Whether new replicas may go to the node: serving, not fenced.
     bool node_placeable(uint32_t number) const;
