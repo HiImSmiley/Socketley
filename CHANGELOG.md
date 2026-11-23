@@ -133,7 +133,9 @@ file holding one keeps the lines read before it, as any refused file does.
   _VERSION) close the open a failed-over client's old node held, on whichever shard
   it is, its writes made first; persistent opens
   keep their byte-range locks through a worker restart; a CREATE replayed on another
-  channel (REPLAY_OPERATION) is answered with the open it made.
+  channel (REPLAY_OPERATION) is answered with the open it made, and a WRITE, SET_INFO
+  or IOCTL of an older ChannelSequence than the open's is refused
+  (FILE_NOT_AVAILABLE).
 - idp: a KDC proxy (MS-KKDCP) at `POST /KdcProxy`.
 
 Three more come with the fleet:

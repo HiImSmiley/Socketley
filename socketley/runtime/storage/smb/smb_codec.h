@@ -88,6 +88,7 @@ inline constexpr uint32_t cancelled               = 0xC0000120;
 inline constexpr uint32_t file_too_large          = 0xC0000904;
 inline constexpr uint32_t file_closed             = 0xC0000128;
 inline constexpr uint32_t file_forced_closed      = 0xC00000B6;
+inline constexpr uint32_t file_not_available      = 0xC0000467;
 inline constexpr uint32_t invalid_device_state    = 0xC0000184;
 inline constexpr uint32_t not_a_reparse_point     = 0xC0000275;
 inline constexpr uint32_t stopped_on_symlink      = 0x8000002D;

@@ -361,6 +361,8 @@ private:
         // (SMB2_CREATE_APP_INSTANCE_ID and _VERSION), which a later open of the same instance from another client
         // closes it by (MS-SMB2 3.3.5.9.13).
         std::string client_guid;
+        // The ChannelSequence its client last sent a change with (its CREATE's at first; MS-SMB2 3.3.5.2.10).
+        uint16_t    channel_seq{0};
         // A parked open's commit under way, and what waits for it to be done.
         std::shared_ptr<std::vector<std::function<void()>>> parked_commit;
         std::string app_id;
@@ -722,6 +724,9 @@ private:
     void finish_binding();
     // A persistent open's line in the durable table, written again as it is now (its locks included).
     void persist(const open& o);
+    // Whether a WRITE, SET_INFO or IOCTL of `o` carries a ChannelSequence (h.status's low 16 bits, 3.x) that is not
+    // older than the open's, which then becomes it (MS-SMB2 3.3.5.2.10).
+    bool channel_sequence_holds(open& o, const header& h) const;
     // An open closed by the server, as at the end of its connection: its writes made, its waits ended.
     void close_by_server(uint64_t vid);
     // A parked open's sink for what shard 0's table tells it: closed for another client's open of its instance.

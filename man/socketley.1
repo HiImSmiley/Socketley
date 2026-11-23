@@ -16516,7 +16516,10 @@ there by the shard its datagrams reached (counted in
 so its sessions, leases and durable handles are found by every channel it opens,
 over TCP or QUIC; directories are leased
 too, and a client's change of a name under its own folder lease (its
-ParentLeaseKey) breaks no one else's.
+ParentLeaseKey) breaks no one else's. A WRITE, SET_INFO or IOCTL of an open that
+carries an older ChannelSequence than the open's last one, as a channel that
+failed sends it again after another sent a newer change, is refused
+(STATUS_FILE_NOT_AVAILABLE), so it cannot undo what came since.
 .PP
 .B Kerberos.
 With

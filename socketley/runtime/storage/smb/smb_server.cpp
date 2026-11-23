@@ -822,6 +822,22 @@ void connection::close_by_server(uint64_t vid)
     drop_open(vid);
 }
 
+bool connection::channel_sequence_holds(open& o, const header& h) const
+{
+    if (m_dialect < dialect_300)
+        return true;
+    const auto seq = static_cast<uint16_t>(h.status & 0xFFFF);
+    const auto ahead = static_cast<uint16_t>(seq - o.channel_seq);
+    if (ahead == 0)
+        return true;
+    if (ahead <= 0x7FFF)
+    {
+        o.channel_seq = seq;
+        return true;
+    }
+    return false;
+}
+
 void connection::persist(const open& o)
 {
     if (!o.persistent || !m_cfg.durable)
@@ -1855,8 +1871,14 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
             r(status::invalid_parameter, {});
             return;
         }
-        do_ioctl(q.id == file_id{~uint64_t{0}, ~uint64_t{0}} && !(h.flags & flag_related)
-                     ? nullptr : find_open(w, q.id, se.id, h.tree_id), msg, std::move(r));
+        open* io = q.id == file_id{~uint64_t{0}, ~uint64_t{0}} && !(h.flags & flag_related)
+                       ? nullptr : find_open(w, q.id, se.id, h.tree_id);
+        if (io && !channel_sequence_holds(*io, h))
+        {
+            r(status::file_not_available, {});
+            return;
+        }
+        do_ioctl(io, msg, std::move(r));
         return;
     }
     // Every other command names an open file by its id, at the same place behind the StructureSize.
@@ -1877,6 +1899,12 @@ void connection::dispatch(const std::shared_ptr<work>& w, const header& h, std::
     }
     w->last_id = o->id;
     const uint64_t vid = o->id.volatile_id;
+    // A change sent again on another channel after a newer one is refused, so it cannot undo what came since.
+    if ((c == cmd::write || c == cmd::set_info) && !channel_sequence_holds(*o, h))
+    {
+        r(status::file_not_available, {});
+        return;
+    }
     switch (c)
     {
         case cmd::close:           do_close(vid, msg, std::move(r)); return;
@@ -3780,6 +3808,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                     break;
                 }
             o.cached = got.lease_state;
+            o.channel_seq = m_dialect >= dialect_300 ? static_cast<uint16_t>(h.status & 0xFFFF) : 0;
             o.client_guid = app.client_guid;
             o.persist_user = who.user;
             o.persist_share = share.name;
