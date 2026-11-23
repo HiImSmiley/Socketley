@@ -6,6 +6,7 @@
 
 #include "s3_tagging.h"
 #include "storage_fs.h"
+#include "storage_instance.h"
 #include "../../shared/util/byte_codec.h"
 
 namespace socketley::storage

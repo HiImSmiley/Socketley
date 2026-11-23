@@ -640,6 +640,16 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
             return true;
         }
 
+        // Version 5's, answered by serve_rpc_drive above.
+        case op::move:
+        case op::move_prefix:
+        case op::changes_since:
+        case op::versions:
+        case op::restore:
+        case op::sessions:
+        case op::disconnect:
+            return true;
+
         case op::abort:
         {
             // A writer that gave up says so, and its stream goes now rather than at the next sweep.
