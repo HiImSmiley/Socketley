@@ -310,6 +310,25 @@ file holding one keeps the lines read before it, as any refused file does.
   and connections, fetch sessions, free disk, producers, ACL refusals and failed sign-ins by mechanism.
 - The daemon's events on a stream: `socketley.runtimes` and `socketley.alerts`, compacted tables keyed by the
   runtime and the alert.
+- stream: a cluster (`--nodes`): nodes with racks, a controller on Raft among one, three or five voters, replicas
+  fetched as Kafka's followers fetch, the in-sync set, `min.insync.replicas`, eligible leaders (KIP-966), leader
+  leases and controlled shutdown, partition reassignment under the replication throttle, preferred leaders
+  rebalanced, producer-id blocks, `nodes [promote]`, `partitions`, `move`, `elect`; KIP-848 groups migrate online
+  both ways.
+- stream: nodes added and removed while it runs: `nodes reload` (a line appended to every node's file, the voters
+  changed one server at a time), `nodes drain|undrain|remove`, `nodes balance [--dry-run]` (replicas spread by bytes
+  and write rate), each move under the replication throttle.
+- stream: `--web` (Confluent's REST Proxy v2 and v3, server-sent events, a webhook inbox, `--origins`), `--routes`
+  to cache, db, mqtt, stream, search and webhooks with dead letters, `source=db://` (Debezium's envelope with
+  `before`) and `source=storage://` (NDJSON objects in a bucket), Lua `transform` and `validate=lua`, OAUTHBEARER
+  with an idp and its groups, `--principal-rules`, `socketley.audit`, lag in time and `lag.alert.ms`.
+- stream: transactions and exactly once (KIP-98, KIP-447, KIP-890 both parts: `transaction.version` 2, epochs
+  raised at every end), share groups (KIP-932, `share-groups`), Kafka clients' own metrics into a metrics runtime
+  (KIP-714, `--client-metrics`).
+- stream: tiered storage (KIP-405) in a storage runtime's bucket or any S3 (`--storage`, `--credentials`,
+  `--cache`, `tier status|restore`), mirrors between sites with the same offsets (`--replicate`, `mirror
+  add|list|promote`, active-active without loops), NATS and JetStream on the same log (`--nats`), JBOD (`--dir`
+  a list), `--scrub`, DescribeQuorum and UpdateFeatures.
 
 - A cache speaks RESP3: `HELLO 3` (with `AUTH` and `SETNAME`) switches a connection to it, and
   each reply then takes the type Redis 8 gives it -- `HGETALL` and `CONFIG GET` a map, `SMEMBERS`

@@ -17,7 +17,7 @@ examples/
 ├── mail/           # A mail server for a domain, its filters and its script
 ├── mcp/            # An MCP server an AI client asks, its tools in a script
 ├── web/            # A static site, and a deploy that swaps releases with no restart
-├── stream/         # A Kafka-compatible event log: shop events, MQTT history, kcat, Python and Lua
+├── stream/         # A Kafka-compatible event log: shop events, MQTT history, CDC, a cluster, exactly once, tiering, mirrors, NATS
 ├── search/         # Product search over the Meilisearch API: typos, facets, sorting, a browser's key;
 │                   # an InstantSearch front, Laravel Scout's settings, indexes declared with --schema,
 │                   # callbacks, an idp's accounts searching their own notes, four shards

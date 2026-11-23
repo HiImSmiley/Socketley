@@ -1,0 +1,12 @@
+# A stream's cluster of three nodes (--nodes), the same file on each but for `self`. A node's number is its place
+# here, so a node is added by a line after the last and never by one in between; a node leaves by `nodes drain` and
+# `nodes remove`, its line staying.
+self a
+#    name  clients            node link           rack
+node a     10.0.0.1:9092      10.0.0.1:9192       rack=r1
+node b     10.0.0.2:9092      10.0.0.2:9192       rack=r2
+node c     10.0.0.3:9092      10.0.0.3:9192       rack=r3
+# The controller's voters: one, three or five.
+voters a b c
+# What the nodes prove themselves with: the same line in every file, kept from everyone else (chmod 600).
+key cluster CHANGE-ME-to-32-random-characters-or-more
