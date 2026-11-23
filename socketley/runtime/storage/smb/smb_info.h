@@ -17,7 +17,7 @@ inline constexpr uint8_t fi_directory = 1, fi_full_directory = 2, fi_both_direct
                          fi_names = 12, fi_disposition = 13, fi_position = 14, fi_mode = 16, fi_alignment = 17,
                          fi_all = 18, fi_allocation = 19, fi_end_of_file = 20, fi_alternate_name = 21,
                          fi_stream = 22, fi_network_open = 34, fi_attribute_tag = 35, fi_id_both_directory = 37,
-                         fi_id_full_directory = 38, fi_disposition_ex = 64,
+                         fi_id_full_directory = 38, fi_disposition_ex = 64, fi_posix = 100,
                          // A file's extended attributes, as a list of FILE_FULL_EA_INFORMATION (MS-FSCC 2.4.15).
                          fi_full_ea = 15;
 // File system information classes.
@@ -42,7 +42,14 @@ struct info_entry
     // FileAttributeTagInformation carry it.
     uint32_t    reparse_tag{0};
     uint32_t    access{0};
+    // The POSIX extensions' view (class 100, the POSIX create context): permission bits and the owner's ids, shown as
+    // the Unix SIDs S-1-22-1-<uid> and S-1-22-2-<gid>.
+    uint32_t    posix_mode{0};
+    uint32_t    uid{1000}, gid{1000};
 };
+
+// The POSIX create context's answer and the tail of class 100: links, reparse tag, mode, owner and group SIDs.
+std::string posix_tail(const info_entry& e);
 
 bool listing_class(uint8_t info_class);
 // Appends `e` to a listing of `info_class` that is at most `max` bytes, NextEntryOffset of the one before set and

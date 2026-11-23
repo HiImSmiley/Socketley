@@ -62,8 +62,38 @@ uint32_t attributes_of(const info_entry& e)
 bool listing_class(uint8_t c)
 {
     return c == fi_directory || c == fi_full_directory || c == fi_both_directory || c == fi_names ||
-           c == fi_id_both_directory || c == fi_id_full_directory;
+           c == fi_id_both_directory || c == fi_id_full_directory || c == fi_posix;
 }
+
+std::string posix_tail(const info_entry& e)
+{
+    std::string out;
+    put32(out, e.directory ? 2 : 1);
+    put32(out, e.reparse_tag);
+    put32(out, e.posix_mode);
+    out += sid_bytes(sid{22, {1, e.uid}});
+    out += sid_bytes(sid{22, {2, e.gid}});
+    return out;
+}
+
+namespace
+{
+
+// SMB2_FILE_POSIX_INFO's fixed part: the four times, EndOfFile then AllocationSize (in that order), the DOS
+// attributes, the inode, a device and a zero, then posix_tail.
+void put_posix(std::string& out, const info_entry& e, uint32_t attrs)
+{
+    put_times(out, e.basics);
+    put64(out, e.directory ? 0 : e.basics.end_of_file);
+    put64(out, e.directory ? 0 : e.basics.allocation);
+    put32(out, attrs);
+    put64(out, e.file_id);
+    put32(out, 0);
+    put32(out, 0);
+    out += posix_tail(e);
+}
+
+}   // namespace
 
 bool append_entry(std::string& out, size_t& last, uint8_t c, const info_entry& e, uint32_t max)
 {
@@ -73,7 +103,13 @@ bool append_entry(std::string& out, size_t& last, uint8_t c, const info_entry& e
     std::string one;
     put32(one, 0);
     put32(one, 0);
-    if (c == fi_names)
+    if (c == fi_posix)
+    {
+        put_posix(one, e, attributes_of(e));
+        put32(one, static_cast<uint32_t>(name.size()));
+        one += name;
+    }
+    else if (c == fi_names)
     {
         put32(one, static_cast<uint32_t>(name.size()));
         one += name;
@@ -185,6 +221,9 @@ std::string file_info(uint8_t c, const info_entry& e, std::string_view path)
         case fi_attribute_tag:
             put32(out, attributes_of(e));
             put32(out, e.reparse_tag);
+            break;
+        case fi_posix:
+            put_posix(out, e, attributes_of(e));
             break;
         case fi_stream:
             // A file's one data stream; a folder has none.

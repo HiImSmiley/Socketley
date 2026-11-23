@@ -365,6 +365,24 @@ file_basics connection::basics_of(const fs::node& n) const
     return b;
 }
 
+bool connection::posix_asked(const create_req& q) const
+{
+    return m_posix && std::any_of(q.contexts.begin(), q.contexts.end(),
+                                  [](const create_context& c) { return c.name == posix_guid && c.data.size() >= 4; });
+}
+
+fs::fs_err connection::posix_path(std::string_view name, std::string& out)
+{
+    out.clear();
+    for (const char ch : name)
+    {
+        if (ch == '/' || ch == '\0')
+            return fs::fs_err::name_invalid;
+        out += ch == '\\' ? '/' : ch;
+    }
+    return fs::fs_err::ok;
+}
+
 info_entry connection::entry_of(const open& o) const
 {
     info_entry e;
@@ -379,6 +397,9 @@ info_entry connection::entry_of(const open& o) const
     }
     e.file_id        = o.n.file_id ? o.n.file_id : o.id.volatile_id | 1;
     e.directory      = o.directory;
+    e.posix_mode     = o.directory ? (o.writable ? 0755 : 0555) : (o.writable ? 0644 : 0444);
+    e.uid            = o.posix_uid;
+    e.gid            = o.posix_gid;
     e.delete_pending = o.delete_on_close;
     e.access         = o.writable ? access_all : access_read;
     return e;
@@ -1546,6 +1567,8 @@ void connection::do_negotiate(std::string_view msg, reply r)
     }
     else if (d >= dialect_300)
         m_cipher = (q.capabilities & cap_encryption) && m_cfg.encrypt ? cipher_aes128_ccm : 0;
+    m_posix = d == dialect_311 && q.posix;
+    a.posix = m_posix;
     m_capabilities = a.capabilities;
     r(status::success, build_negotiate(a));
 }
@@ -2693,7 +2716,8 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     int64_t gmt_ms = 0;
     bool at_gmt = false;
     std::string stream;
-    fs::fs_err pe = fs::windows_path(q.name, path, stream);
+    const bool posix = posix_asked(q);
+    fs::fs_err pe = posix ? posix_path(q.name, path) : fs::windows_path(q.name, path, stream);
     // The recycle view: its first name, in any case, and what lies under it as the keys it shows.
     bool recycled = false;
     if (pe == fs::fs_err::ok && !t.share.recycle.empty())
@@ -3030,6 +3054,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             o.oplock = oplock && got.lease_state;
             o.lease = asked;
             o.lease_v2 = asked.v2;
+            o.posix = posix_asked(q);
+            if (o.posix)
+                m_store.ids_of(who, o.posix_uid, o.posix_gid);
             for (const auto& [v, x] : m_opens)
                 if (leased && x.leased && x.lease.key == asked.key)
                 {
@@ -3079,6 +3106,16 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             for (const create_context& c : q.contexts)
                 if (c.name == "AlSi" && c.data.size() >= 8 && o.fresh && !o.directory)
                     a.basics.allocation = std::max(a.basics.allocation, (le64(c.data, 0) + 4095) & ~uint64_t{4095});
+            // The POSIX create context's answer: links, reparse tag, mode, the owner's and its group's Unix SIDs.
+            if (posix_asked(q))
+            {
+                info_entry pe;
+                pe.directory = dir;
+                pe.reparse_tag = n2.link.empty() ? 0 : reparse_tag_symlink;
+                pe.posix_mode = dir ? (writes ? 0755 : 0555) : (writes ? 0644 : 0444);
+                m_store.ids_of(who, pe.uid, pe.gid);
+                a.contexts.emplace_back(std::string(posix_guid), posix_tail(pe));
+            }
             if (leased)
             {
                 a.oplock = oplock_lease;
@@ -3199,11 +3236,11 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             opened(made, true, true);
         });
     };
-    m_store.stat(who, share, key, [this, alive, share, who, key, decide](fs::node n) mutable
+    m_store.stat(who, share, key, [this, alive, share, who, key, decide, posix](fs::node n) mutable
     {
         if (!*alive)
             return;
-        if (n.err != fs::fs_err::not_found || share.case_sensitive || key == share.prefix)
+        if (n.err != fs::fs_err::not_found || share.case_sensitive || posix || key == share.prefix)
         {
             decide(key, std::move(n));
             return;
@@ -4319,7 +4356,7 @@ void connection::do_query_directory(uint64_t vid, std::string_view msg, reply r)
         r(status::invalid_parameter, {});
         return;
     }
-    if (!listing_class(q.info_class))
+    if (!listing_class(q.info_class) || (q.info_class == fi_posix && !m_posix))
     {
         r(status::invalid_info_class, {});
         return;
@@ -4398,6 +4435,14 @@ void connection::fill_listing(uint64_t vid, query_directory_req q, std::string o
             }
         }
         ie.file_id = e.n.file_id ? e.n.file_id : std::hash<std::string>{}(o->key + e.name);
+        if (q.info_class == fi_posix)
+        {
+            const fs::share* psh = share_of(*o);
+            const bool ro = !psh || psh->read_only;
+            ie.posix_mode = e.n.directory ? (ro ? 0555 : 0755) : (ro ? 0444 : 0644);
+            ie.uid = o->posix_uid;
+            ie.gid = o->posix_gid;
+        }
         if (!append_entry(out, last, q.info_class, ie, max))
         {
             if (out.empty())
@@ -5290,7 +5335,7 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
                 return;
             }
             std::string to, path;
-            if (fs::fs_err e = fs::windows_path(name, path);
+            if (fs::fs_err e = o->posix ? posix_path(name, path) : fs::windows_path(name, path);
                 e != fs::fs_err::ok || (e = fs::path_to_key(path, '/', sh->prefix, o->directory, to)) != fs::fs_err::ok)
             {
                 r(status_of(e), {});

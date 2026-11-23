@@ -326,6 +326,9 @@ bool parse_negotiate(std::string_view msg, negotiate_req& out)
                 if (!unicode::from_utf16le(data, out.netname))
                     out.netname.clear();
                 break;
+            case ctx_posix:
+                out.posix = data == posix_guid;
+                break;
             default:
                 break;
         }
@@ -370,6 +373,8 @@ std::string build_negotiate(const negotiate_resp& r)
             put16(sig, r.signing);
             context(ctx_signing, sig);
         }
+        if (r.posix)
+            context(ctx_posix, std::string(posix_guid));
     }
     std::string out;
     put16(out, 65);

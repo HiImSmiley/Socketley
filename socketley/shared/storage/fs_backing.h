@@ -354,6 +354,13 @@ public:
         c.ok = !nt.empty() && ntlm::verify(a, ntlm::ntowf_v2(nt, a.user, a.domain), challenge, c.key);
         cb(std::move(c));
     }
+    // The uid and gid a user's files are shown with where a protocol shows owners as numbers (SMB3 POSIX, SFTP):
+    // the credentials file's `uid` and `gid`, 1000 and 1000 where it says none.
+    virtual void ids_of(const who& w, uint32_t& uid, uint32_t& gid)
+    {
+        (void)w;
+        uid = gid = 1000;
+    }
     // Whether a sign-in check_ntlm gave an account still holds: the account not disabled or signed out, the device not
     // revoked. True for one of no account.
     virtual bool still_signed_in(const who& w) { (void)w; return true; }

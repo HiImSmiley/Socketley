@@ -151,6 +151,10 @@ struct file_id
 inline constexpr file_id related_id{~uint64_t{0}, ~uint64_t{0}};
 
 // ─── NEGOTIATE ───────────────────────────────────────────────────────────────
+// SMB3 POSIX extensions (Samba's and Linux cifs's "posix"): the negotiate context and the create context, both named
+// by this GUID (93AD2550-9CB4-11E7-B423-83DE968BCD7C).
+inline constexpr uint16_t ctx_posix = 0x100;
+inline constexpr std::string_view posix_guid = std::string_view("\x93\xAD\x25\x50\x9C\xB4\x11\xE7\xB4\x23\x83\xDE\x96\x8B\xCD\x7C", 16);
 inline constexpr uint16_t ctx_preauth = 1, ctx_encryption = 2, ctx_compression = 3, ctx_netname = 5,
                           ctx_transport = 6, ctx_signing = 8;
 inline constexpr uint16_t hash_sha512 = 1;
@@ -174,6 +178,7 @@ struct negotiate_req
     std::vector<uint16_t> ciphers;
     std::vector<uint16_t> signing;
     std::string netname;
+    bool posix{false};
 };
 bool parse_negotiate(std::string_view msg, negotiate_req& out);
 
@@ -191,6 +196,8 @@ struct negotiate_resp
     uint16_t cipher{0};
     uint16_t signing{0};
     bool     has_signing{false};
+    // The POSIX extensions taken (the context echoed).
+    bool     posix{false};
 };
 // The body of the answer, which follows its header in the message.
 std::string build_negotiate(const negotiate_resp& r);

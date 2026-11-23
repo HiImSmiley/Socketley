@@ -266,6 +266,10 @@ private:
         bool       recycled{false};
         // QUERY_QUOTA_INFO gave its entry: the next asks without RestartScan are at the end.
         bool       quota_told{false};
+        // Opened with the POSIX create context: names as written (any byte but '/' and NUL, case kept and compared),
+        // and the owner's ids and mode answered.
+        bool       posix{false};
+        uint32_t   posix_uid{1000}, posix_gid{1000};
         // A durable open (DHnQ, DH2Q): kept for `durable_ms` when its connection is lost, a v2 one by its CreateGuid.
         bool       durable{false};
         uint32_t   durable_ms{0};
@@ -537,6 +541,11 @@ private:
     std::string          m_peer;
     send_fn              m_send;
     std::function<uint64_t()> m_now;
+    // SMB3 POSIX extensions negotiated (3.1.1 with the context).
+    bool m_posix{false};
+    // A path of a POSIX open: '\' between names, every other byte the name's own.
+    static fs::fs_err posix_path(std::string_view name, std::string& out);
+    bool posix_asked(const create_req& q) const;
     std::function<void()> m_idle;
     send_fn              m_push;
     // The frames under way, whether one of them holds the rest, and a frame that waits for them to be done; whether

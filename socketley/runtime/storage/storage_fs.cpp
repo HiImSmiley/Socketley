@@ -2956,6 +2956,17 @@ const share_set* storage_run::current_shares()
     return &m_shares.value();
 }
 
+void storage_backing::ids_of(const fs::who& w, uint32_t& uid, uint32_t& gid)
+{
+    uid = gid = 1000;
+    const auto c = judge(w);
+    if (c->user)
+    {
+        uid = c->user->uid;
+        gid = c->user->gid;
+    }
+}
+
 std::vector<fs::share> storage_backing::shares(const fs::who& w)
 {
     std::vector<fs::share> out;
