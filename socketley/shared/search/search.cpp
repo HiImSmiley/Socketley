@@ -1077,6 +1077,51 @@ void searcher::build_nodes()
             ++k0;
         if (k0 == ws.size())
             return bitmap();
+        // Where few documents hold every word, their places are read a document at a time: the pairs of every place
+        // of a common word (a split's "the", "new") are millions, made and sorted for each search.
+        {
+            size_t total = 0, words = 0;
+            bitmap both;
+            for (size_t k = k0; k < ws.size(); ++k)
+            {
+                if (ws[k].empty())
+                    continue;
+                total += m_words.entries_of(ws[k]);
+                const bitmap& d = m_words.docs(ws[k], false);
+                both = words++ == 0 ? d : both & d;
+                if (both.empty())
+                    return bitmap();
+            }
+            if (both.size() * words * 16 < total)
+            {
+                std::vector<ordinal> keep;
+                std::vector<uint32_t> cand, pk;
+                both.each([&](uint32_t o) {
+                    cand.clear();
+                    m_words.positions(ws[k0], o, cand);
+                    std::sort(cand.begin(), cand.end());
+                    for (size_t k = k0 + 1; k < ws.size() && !cand.empty(); ++k)
+                    {
+                        if (ws[k].empty())
+                            continue;
+                        const auto back = static_cast<uint32_t>(k - k0);
+                        pk.clear();
+                        m_words.positions(ws[k], o, pk);
+                        std::sort(pk.begin(), pk.end());
+                        // A place the later word stands `back` after, in the same field.
+                        size_t w = 0;
+                        for (const uint32_t c : cand)
+                            if (pos_at(c + back) == pos_at(c) + back && std::binary_search(pk.begin(), pk.end(), c + back))
+                                cand[w++] = c;
+                        cand.resize(w);
+                    }
+                    if (!cand.empty())
+                        keep.push_back(o);
+                    return true;
+                });
+                return bitmap::from_sorted(keep);
+            }
+        }
         std::vector<std::pair<ordinal, uint32_t>> cur = m_words.pairs(ws[k0]), next;
         for (size_t k = k0 + 1; k < ws.size() && !cur.empty(); ++k)
         {
