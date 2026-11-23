@@ -58,6 +58,11 @@ public:
         uint32_t    create_seq{1};
         bool        confirmed{false};
         int64_t     renewed_ms{0};
+        // Who made it (RFC 8881 18.35.5's principal): "gss:" and the RPCSEC_GSS user, else "sys:" and AUTH_SYS's
+        // uid and gid.
+        std::string principal;
+        // The last CREATE_SESSION's results, which a retry of its sequence id is given again (RFC 8881 18.36.4).
+        std::string create_reply;
         // RECLAIM_COMPLETE came: what it had before the start is reclaimed.
         bool        reclaim_done{false};
     };
@@ -134,6 +139,8 @@ public:
 
     // Clients silent past two leases forgotten, their opens closed; how many.
     size_t expire(int64_t now_ms, uint32_t lease_secs);
+    // One client let go as expire() lets it go: its sessions, and its opens closed with their writes committed.
+    void drop(uint64_t id);
 
     // The grace period after a start (RFC 8881 8.4.2): the owners of the clients written down before it, which only
     // reclaim until each says RECLAIM_COMPLETE or the period (one lease) is over.
@@ -351,6 +358,8 @@ private:
     // A stateid argument read: the special {1, 0...0} taken as the COMPOUND's current stateid; false when it names
     // that one and there is none (NFS4ERR_BAD_STATEID).
     static bool take_stateid(compound& c, std::string& sid);
+    // RFC 8881 18.35.5's principal of the running call, as a client record keeps it.
+    std::string principal_key(const compound& c) const;
     // An open or lock state by a stateid's 16 bytes; null for none (the special stateids read as none).
     state_table::open_state* state_of(std::string_view stateid);
     std::string new_stateid(state_table::open_state s, uint32_t& seqid, std::string& other);

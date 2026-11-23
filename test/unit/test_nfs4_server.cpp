@@ -64,6 +64,8 @@ struct client
     uint32_t seq{0};
     // CREATE_SESSION's sequence id for the next session of this client ID (open_session's was 1).
     uint32_t create_seq_next{2};
+    // The AUTH_SYS uid calls are made under (its gid the same); ~0 for AUTH_NONE.
+    uint32_t auth_uid{~0u};
     // The store and the state this client's connection is on: its own, or another client's (a second client of one
     // server), and the owner it says it is.
     fs::test::memory_backing* sp{&store};
@@ -98,8 +100,23 @@ struct client
         w.u32(nfs_program);
         w.u32(nfs_version);
         w.u32(proc_compound);
-        w.u32(oncrpc::auth_none);
-        w.opaque("");
+        if (auth_uid == ~0u)
+        {
+            w.u32(oncrpc::auth_none);
+            w.opaque("");
+        }
+        else
+        {
+            // AUTH_SYS: stamp, machine name, uid, gid, no other groups.
+            xdr::writer cred;
+            cred.u32(0);
+            cred.opaque("test");
+            cred.u32(auth_uid);
+            cred.u32(auth_uid);
+            cred.u32(0);
+            w.u32(oncrpc::auth_sys);
+            w.opaque(cred.out());
+        }
         w.u32(oncrpc::auth_none);
         w.opaque("");
         w.opaque(tag);
@@ -1675,4 +1692,116 @@ TEST_CASE("a session's limits (RFC 8881 2.10.6.4): TOOSMALL channels, TOO_MANY_O
         c.sequence(w, ++c.seq);
         CHECK(c.run(w.out(), 1).status == rep_too_big_to_cache);
     }
+}
+
+namespace
+{
+// EXCHANGE_ID of `owner` with `verifier` and `flags`: its status, and the client ID with OK.
+uint32_t exchange_id_with(client& c, const std::string& owner, const std::string& verifier, uint32_t flags,
+                          uint64_t* id = nullptr)
+{
+    xdr::writer w;
+    client::op(w, op_exchange_id);
+    w.fixed(verifier);
+    w.opaque(owner);
+    w.u32(flags);
+    w.u32(0);
+    w.u32(0);
+    result r = c.run(w.out(), 1);
+    REQUIRE(r.r->u32() == op_exchange_id);
+    const uint32_t st = r.r->u32();
+    if (st == ok && id)
+        *id = r.r->u64();
+    return st;
+}
+}   // namespace
+
+TEST_CASE("EXCHANGE_ID and CREATE_SESSION as RFC 8881 18.35.5 and 18.36 have them: flags, an update, a replay, "
+          "another principal, a client that restarted (pynfs EID4-7, CSESS5/9/10/15)")
+{
+    client c;
+    c.auth_uid = 1000;
+    c.open_session();
+    CHECK(exchange_id_with(c, "flags", "verifier", 0x4) == inval);
+    CHECK(exchange_id_with(c, "flags", "verifier", exchgid_confirmed_r) == inval);
+    // An update of a record there is none of, or that is not confirmed, is NOENT.
+    CHECK(exchange_id_with(c, "nobody yet", "verifier", 0x40000000) == noent);
+    // The confirmed record, updated by another principal: PERM; with another verifier: NOT_SAME.
+    c.auth_uid = 2000;
+    CHECK(exchange_id_with(c, c.owner, "verifier", 0x40000000) == perm);
+    c.auth_uid = 1000;
+    CHECK(exchange_id_with(c, c.owner, "other ve", 0x40000000) == not_same);
+    // CREATE_SESSION: a flag there is none of is INVAL; its last request again is answered as it was.
+    {
+        xdr::writer s;
+        client::op(s, op_create_session);
+        s.u64(c.client_id);
+        s.u32(c.create_seq_next);
+        s.u32(0x8);
+        for (const uint32_t v : {0u, 8192u, 8192u, 8192u, 16u, 4u})
+            s.u32(v);
+        s.u32(0);
+        for (const uint32_t v : {0u, 8192u, 8192u, 0u, 2u, 1u})
+            s.u32(v);
+        s.u32(0);
+        s.u32(0x40000000);
+        s.u32(0);
+        result r = c.run(s.out(), 1);
+        CHECK(r.status == inval);
+    }
+    const std::string first_session = c.session;
+    {
+        // open_session's CREATE_SESSION (sequence id 1) again, under another principal too: the same session.
+        xdr::writer s;
+        client::op(s, op_create_session);
+        s.u64(c.client_id);
+        s.u32(1);
+        s.u32(0);
+        for (const uint32_t v : {0u, 1u << 20, 1u << 20, 8192u, 16u, 4u})
+            s.u32(v);
+        s.u32(0);
+        for (const uint32_t v : {0u, 4096u, 4096u, 0u, 2u, 1u})
+            s.u32(v);
+        s.u32(0);
+        s.u32(0x40000000);
+        s.u32(0);
+        c.auth_uid = 2000;
+        result r = c.run(s.out(), 1);
+        c.auth_uid = 1000;
+        REQUIRE(r.next(op_create_session, ok));
+        CHECK(std::string(r.r->fixed(16)) == first_session);
+    }
+    // A record confirmed by another principal than made it: CLID_INUSE.
+    {
+        client d;
+        d.auth_uid = 3000;
+        uint64_t id = 0;
+        REQUIRE(exchange_id_with(d, "collides", "verifier", 0, &id) == ok);
+        d.client_id = id;
+        d.create_seq_next = 1;
+        d.auth_uid = 3001;
+        CHECK(create_session_with(d, 8192, 8192, 8192, 16) == clid_inuse);
+        d.auth_uid = 3000;
+        CHECK(create_session_with(d, 8192, 8192, 8192, 16) == ok);
+    }
+    // A client that restarted (another verifier, the same principal): a new client ID; the old session works until
+    // the new one is confirmed, then it is gone.
+    uint64_t again = 0;
+    REQUIRE(exchange_id_with(c, c.owner, "restartd", 0, &again) == ok);
+    CHECK(again != c.client_id);
+    const auto sequence_status = [&c]()
+    {
+        xdr::writer w;
+        c.sequence(w, ++c.seq);
+        return c.run(w.out(), 1).status;
+    };
+    CHECK(sequence_status() == ok);
+    const uint64_t old_id = c.client_id;
+    c.client_id = again;
+    c.create_seq_next = 1;
+    REQUIRE(create_session_with(c, 8192, 8192, 8192, 16) == ok);
+    c.client_id = old_id;
+    c.session = first_session;
+    c.seq = 1;
+    CHECK(sequence_status() == badsession);
 }

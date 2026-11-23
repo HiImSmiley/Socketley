@@ -1079,7 +1079,7 @@ void connection::do_exchange_id(const std::shared_ptr<compound>& c)
     xdr::reader& r = c->args;
     const std::string verifier(r.fixed(8));
     const std::string owner(r.opaque(1024));
-    r.u32();   // flags
+    const uint32_t flags = r.u32();
     const uint32_t prot = r.u32();
     if (prot != 0)
     {
@@ -1100,23 +1100,71 @@ void connection::do_exchange_id(const std::shared_ptr<compound>& c)
         done(c, op_exchange_id, badxdr);
         return;
     }
-    // The same owner with the same verifier is the same client; with another, a client that restarted.
-    state_table::client* found = nullptr;
+    // A flag RFC 8881 18.35 does not define, or the server's own CONFIRMED_R, is no client's to send.
+    constexpr uint32_t known = exchgid_supp_move_refer | 0x2 | exchgid_bind_princ_stateid | 0x00070000 | 0x40000000;
+    if ((flags & ~known) != 0)
+    {
+        done(c, op_exchange_id, inval);
+        return;
+    }
+    const bool update = flags & 0x40000000;   // EXCHGID4_FLAG_UPD_CONFIRMED_REC_A
+    const std::string princ = principal_key(*c);
+    // The owner's confirmed record and its unconfirmed one, which RFC 8881 18.35.5's cases turn on.
+    state_table::client* conf = nullptr;
+    state_table::client* unconf = nullptr;
     for (auto& [id, cl] : m_st.clients)
         if (cl.owner == owner)
-            found = &cl;
+            (cl.confirmed ? conf : unconf) = &cl;
+    state_table::client* found = nullptr;
     bool confirmed = false;
-    if (found && found->verifier == verifier)
-        confirmed = found->confirmed;
+    if (update)
+    {
+        // An update is of a confirmed record, by its principal, with its verifier (case 6; 7 and 8 refused).
+        if (!conf)
+        {
+            done(c, op_exchange_id, noent);
+            return;
+        }
+        if (conf->principal != princ)
+        {
+            done(c, op_exchange_id, perm);
+            return;
+        }
+        if (conf->verifier != verifier)
+        {
+            done(c, op_exchange_id, not_same);
+            return;
+        }
+        found = conf;
+        confirmed = true;
+    }
+    else if (conf && conf->verifier == verifier && conf->principal == princ)
+    {
+        // Case 2: the same client again.
+        found = conf;
+        confirmed = true;
+    }
     else
     {
-        if (found)
+        // Case 3: another principal names a confirmed record: in use while it has state, else replaced.
+        if (conf && conf->principal != princ)
         {
-            const uint64_t old = found->id;
-            m_st.clients.erase(old);
-            std::erase_if(m_st.sessions, [old](const auto& p) { return p.second.client == old; });
-            std::erase_if(m_st.states, [old](const auto& p) { return p.second.client == old; });
+            const uint64_t old = conf->id;
+            const bool held = std::any_of(m_st.sessions.begin(), m_st.sessions.end(),
+                                          [old](const auto& p) { return p.second.client == old; }) ||
+                              std::any_of(m_st.states.begin(), m_st.states.end(),
+                                          [old](const auto& p) { return p.second.client == old; });
+            if (held)
+            {
+                done(c, op_exchange_id, clid_inuse);
+                return;
+            }
+            m_st.drop(old);
         }
+        // Case 4: an unconfirmed record is replaced; case 5 (a confirmed one with another verifier: a restart): a
+        // new record beside it, which replaces it when its CREATE_SESSION confirms it.
+        if (unconf)
+            m_st.drop(unconf->id);
         if (m_st.clients.size() >= state_table::max_clients)
         {
             done(c, op_exchange_id, delay);
@@ -1127,6 +1175,7 @@ void connection::do_exchange_id(const std::shared_ptr<compound>& c)
                 (static_cast<uint64_t>(m_st.boot & 0xFFFFFF) << 32) | (m_st.next_client++ & 0xFFFFFFFFu);
         cl.owner = owner;
         cl.verifier = verifier;
+        cl.principal = princ;
         found = &m_st.clients.emplace(cl.id, cl).first->second;
     }
     found->renewed_ms = socketley::wall::now_ms();
@@ -1188,15 +1237,41 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
         done(c, op_create_session, badxdr);
         return;
     }
+    // PERSIST, CONN_BACK_CHAN and CONN_RDMA are the flags there are (RFC 8881 18.36.1).
+    if (flags & ~0x7u)
+    {
+        done(c, op_create_session, inval);
+        return;
+    }
     const auto cl = m_st.clients.find(client_id);
     if (cl == m_st.clients.end())
     {
         done(c, op_create_session, stale_clientid);
         return;
     }
+    // A record not confirmed within its lease is gone (RFC 8881 18.35.4).
+    if (!cl->second.confirmed &&
+        socketley::wall::now_ms() - cl->second.renewed_ms > static_cast<int64_t>(m_cfg.lease_secs) * 1000)
+    {
+        m_st.drop(client_id);
+        done(c, op_create_session, stale_clientid);
+        return;
+    }
+    // The last CREATE_SESSION again: its reply again, whoever asks (RFC 8881 18.36.4).
+    if (seq + 1 == cl->second.create_seq && !cl->second.create_reply.empty())
+    {
+        done(c, op_create_session, ok, cl->second.create_reply);
+        return;
+    }
     if (seq != cl->second.create_seq)
     {
         done(c, op_create_session, seq_misordered);
+        return;
+    }
+    // A record is confirmed by the principal that made it (RFC 8881 18.36.3: else CLID_INUSE).
+    if (!cl->second.confirmed && cl->second.principal != principal_key(*c))
+    {
+        done(c, op_create_session, clid_inuse);
         return;
     }
     // A channel whose requests or replies could not hold a SEQUENCE is one no COMPOUND goes over (RFC 8881 18.36.3:
@@ -1208,6 +1283,16 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
         return;
     }
     ++cl->second.create_seq;
+    // Confirming a client that restarted (case 5) lets its old record go (RFC 8881 18.35.5).
+    if (!cl->second.confirmed)
+    {
+        std::vector<uint64_t> old;
+        for (const auto& [id, other] : m_st.clients)
+            if (id != client_id && other.owner == cl->second.owner)
+                old.push_back(id);
+        for (const uint64_t id : old)
+            m_st.drop(id);
+    }
     cl->second.confirmed = true;
     m_st.record(cl->second.owner);
     state_table::session s;
@@ -1241,6 +1326,7 @@ void connection::do_create_session(const std::shared_ptr<compound>& c)
     for (const uint32_t v : back)
         w.u32(v);
     w.u32(0);
+    cl->second.create_reply = w.out();
     done(c, op_create_session, ok, w.out());
 }
 
@@ -1983,6 +2069,13 @@ void connection::readdir_emit(const std::shared_ptr<compound>& c, const dir_list
 }
 
 // ─── Opens, reads and writes ────────────────────────────────────────────────
+
+std::string connection::principal_key(const compound& c) const
+{
+    if (c.gss || !principal().empty())
+        return "gss:" + principal();
+    return "sys:" + std::to_string(c.uid) + ":" + std::to_string(c.gid);
+}
 
 bool connection::take_stateid(compound& c, std::string& sid)
 {
@@ -4594,32 +4687,35 @@ size_t state_table::expire(int64_t now_ms, uint32_t lease_secs)
         if (now_ms - cl.renewed_ms > limit)
             gone.push_back(id);
     for (const uint64_t id : gone)
-    {
-        if (const auto cl = clients.find(id); cl != clients.end())
-            forget(cl->second.owner);
-        clients.erase(id);
-        std::erase_if(sessions, [id](const auto& p) { return p.second.client == id; });
-        for (auto it = states.begin(); it != states.end();)
-        {
-            if (it->second.client != id)
-            {
-                ++it;
-                continue;
-            }
-            auto s = std::make_shared<open_state>(std::move(it->second));
-            it = states.erase(it);
-            const auto close = [s]()
-            {
-                if (s->handle)
-                    s->handle->closing([](bool, bool) {});
-            };
-            if (s->staging && s->dirty)
-                s->staging->commit([close](fs::fs_err) { close(); });
-            else
-                close();
-        }
-    }
+        drop(id);
     return gone.size();
+}
+
+void state_table::drop(uint64_t id)
+{
+    if (const auto cl = clients.find(id); cl != clients.end())
+        forget(cl->second.owner);
+    clients.erase(id);
+    std::erase_if(sessions, [id](const auto& p) { return p.second.client == id; });
+    for (auto it = states.begin(); it != states.end();)
+    {
+        if (it->second.client != id)
+        {
+            ++it;
+            continue;
+        }
+        auto s = std::make_shared<open_state>(std::move(it->second));
+        it = states.erase(it);
+        const auto close = [s]()
+        {
+            if (s->handle)
+                s->handle->closing([](bool, bool) {});
+        };
+        if (s->staging && s->dirty)
+            s->staging->commit([close](fs::fs_err) { close(); });
+        else
+            close();
+    }
 }
 
 }   // namespace socketley::storage::nfs
