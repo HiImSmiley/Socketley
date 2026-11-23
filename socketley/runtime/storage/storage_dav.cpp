@@ -2756,10 +2756,12 @@ void storage_run::dav_apple(const std::shared_ptr<conn>& c, std::string bucket, 
         const auto write_all = [this, backing, c, bucket](std::string dst, apple_double a,
                                                           std::function<void(fs::fs_err)> done)
         {
-            backing->write_stream_as(c, bucket, dst, std::string(stream_afp_info), afp_info_of(a.finder), false,
-                                     [=](fs::fs_err e)
+            // A FinderInfo of nothing (a DELETE's, or all zeros) is none: its stream goes rather than holding zeros.
+            const bool no_finder = a.finder.find_first_not_of('\0') == std::string::npos;
+            backing->write_stream_as(c, bucket, dst, std::string(stream_afp_info), no_finder ? std::string() : afp_info_of(a.finder),
+                                     no_finder, [=](fs::fs_err e)
             {
-                if (e != fs::fs_err::ok)
+                if (e != fs::fs_err::ok && !(no_finder && e == fs::fs_err::not_found))
                 {
                     done(e);
                     return;
