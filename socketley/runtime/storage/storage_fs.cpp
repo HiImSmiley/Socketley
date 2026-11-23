@@ -980,7 +980,7 @@ public:
         if (m_share && m_share->quota_bytes && !m_quota_passed && m_size > prior_size())
         {
             const uint64_t grow = m_size - prior_size();
-            m_run.share_usage(*m_share, [this, alive = m_alive, grow, cb = std::move(cb)](uint64_t used) mutable
+            m_run.share_usage(*m_share, [this, alive = m_alive, grow, relaxed, cb = std::move(cb)](uint64_t used) mutable
             {
                 if (!*alive)
                     return;
