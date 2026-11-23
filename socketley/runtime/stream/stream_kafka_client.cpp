@@ -207,7 +207,9 @@ void kafka_client::scram_step(std::string_view server)
         const std::string nonce = attr(server, 'r'), salt64 = attr(server, 's'), iters = attr(server, 'i');
         std::string salt;
         const int i = std::atoi(iters.c_str());
-        if (!nonce.starts_with(m_nonce) || !socketley::base64::decode(salt64, salt) || i < 4096 || i > 1000000)
+        // Kafka's client takes 4096 to 16384 rounds; more would hold this loop in PBKDF2 at the source's word.
+        if (!nonce.starts_with(m_nonce) || nonce.size() <= m_nonce.size() || !socketley::base64::decode(salt64, salt) ||
+            i < 4096 || i > 16384)
             return fail("the source's SCRAM challenge does not read");
         const std::string salted = socketley::crypto::pbkdf2(md, m_auth.password, salt, i, hlen);
         const std::string client_key = socketley::crypto::hmac(md, salted, "Client Key");
