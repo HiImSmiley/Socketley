@@ -8,6 +8,7 @@
 #include "shared/crypto/krb5_acceptor.h"
 #include "shared/crypto/krb5_codec.h"
 #include "shared/crypto/krb5_crypto.h"
+#include "shared/crypto/krb5_gss.h"
 #include "shared/crypto/krb5_kdc.h"
 
 #include <string>
@@ -474,4 +475,66 @@ TEST_CASE("KDC and acceptor: a TGT buys a service ticket the acceptor takes, onc
     CHECK_FALSE(other.accept(token(4, now_sec, "alice"), ok, err, why));
     CHECK(why == "the ticket does not decrypt under the keytab's key");
     CHECK_FALSE(acc.accept("\x60\x03\x06\x01\x00", ok, err, why));
+}
+
+TEST_CASE("GSS per-message tokens (RFC 4121 4.2): each side's GetMIC and Wrap taken by the other, and only by it")
+{
+    namespace gss = socketley::krb5::gss;
+    for (const int32_t et : {etype_aes128_sha1, etype_aes256_sha1, etype_aes128_sha256, etype_aes256_sha384})
+    {
+        CAPTURE(et);
+        const key k = random_key(et);
+        const key other = random_key(et);
+        const std::string msg = "an RPC call's arguments, as RPCSEC_GSS integrity covers them";
+        uint64_t seq = 0;
+        // GetMIC: the initiator's taken with its sequence number, not over other bytes, another key or as the
+        // acceptor's; the acceptor's taken by the initiator alone.
+        const std::string mic = gss::initiator_mic(k, 41, msg);
+        REQUIRE(mic.size() > 16);
+        CHECK(mic.substr(0, 3) == std::string("\x04\x04\x00", 3));
+        CHECK(gss::verify_mic(k, msg, mic, seq));
+        CHECK(seq == 41);
+        CHECK_FALSE(gss::verify_mic(k, msg + "!", mic, seq));
+        CHECK_FALSE(gss::verify_mic(other, msg, mic, seq));
+        CHECK_FALSE(gss::verify_acceptor_mic(k, msg, mic, seq));
+        const std::string amic = gss::get_mic(k, 7, msg);
+        CHECK(static_cast<uint8_t>(amic[2]) == 0x01);
+        CHECK(gss::verify_acceptor_mic(k, msg, amic, seq));
+        CHECK(seq == 7);
+        CHECK_FALSE(gss::verify_mic(k, msg, amic, seq));
+        // Wrap, sealed: opened whatever the rotation (RRC) the initiator sent it with; the header inside checked.
+        for (const uint16_t rrc : {uint16_t{0}, uint16_t{12}, uint16_t{28}, uint16_t{1000}})
+        {
+            CAPTURE(rrc);
+            const std::string w = gss::initiator_wrap(k, 9, msg, true, rrc);
+            std::string got;
+            REQUIRE(gss::unwrap(k, w, got, seq));
+            CHECK(got == msg);
+            CHECK(seq == 9);
+            std::string bent = w;
+            bent[bent.size() / 2] ^= 1;
+            CHECK_FALSE(gss::unwrap(k, bent, got, seq));
+            CHECK_FALSE(gss::unwrap(other, w, got, seq));
+        }
+        // Wrap with integrity alone: the message in the clear, a checksum behind it (EC its length).
+        const std::string wi = gss::initiator_wrap(k, 3, msg, false, 16);
+        std::string got;
+        REQUIRE(gss::unwrap(k, wi, got, seq));
+        CHECK(got == msg);
+        CHECK(seq == 3);
+        CHECK(wi.find(msg.substr(0, 8)) != std::string::npos);
+        std::string bent = wi;
+        bent[20] ^= 1;
+        CHECK_FALSE(gss::unwrap(k, bent, got, seq));
+        // The acceptor's Wrap: sealed, the initiator opens it; the acceptor itself does not take it as the initiator's.
+        const std::string aw = gss::wrap(k, 5, msg);
+        CHECK(static_cast<uint8_t>(aw[2]) == 0x03);
+        CHECK(gss::unwrap_acceptor(k, aw, got, seq));
+        CHECK(got == msg);
+        CHECK(seq == 5);
+        CHECK_FALSE(gss::unwrap(k, aw, got, seq));
+        // Short or foreign tokens are none.
+        CHECK_FALSE(gss::unwrap(k, std::string("\x05\x04\x02\xFF", 4), got, seq));
+        CHECK_FALSE(gss::verify_mic(k, msg, std::string(16, '\0'), seq));
+    }
 }

@@ -25,4 +25,12 @@ std::string wrap(const key& k, uint64_t seq, std::string_view msg);
 // The initiator's Wrap token opened, sealed or not, whatever its rotation (RRC); false for one that is not.
 bool unwrap(const key& k, std::string_view token, std::string& msg, uint64_t& seq);
 
+// The initiator's side, which a client (and a test of the acceptor) makes: GetMIC, and Wrap sealed or with integrity
+// alone, its data rotated right by `rrc` bytes as Windows' and MIT's initiators may send it.
+std::string initiator_mic(const key& k, uint64_t seq, std::string_view msg);
+std::string initiator_wrap(const key& k, uint64_t seq, std::string_view msg, bool sealed, uint16_t rrc = 0);
+// Whether `token` is the acceptor's GetMIC of `msg` / the acceptor's sealed Wrap opened, as an initiator checks them.
+bool verify_acceptor_mic(const key& k, std::string_view msg, std::string_view token, uint64_t& seq);
+bool unwrap_acceptor(const key& k, std::string_view token, std::string& msg, uint64_t& seq);
+
 }   // namespace socketley::krb5::gss

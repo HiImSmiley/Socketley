@@ -2002,6 +2002,7 @@ project "fuzz_krb5"
         "socketley/shared/crypto/krb5_crypto.cpp",
         "socketley/shared/crypto/krb5_kdc.cpp",
         "socketley/shared/crypto/krb5_acceptor.cpp",
+        "socketley/shared/crypto/krb5_gss.cpp",
         "socketley/shared/util/der.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
@@ -5053,7 +5054,7 @@ project "test_krb5"
         "socketley"
     }
 
-    files { "test/unit/test_krb5.cpp", "socketley/shared/crypto/krb5_codec.cpp", "socketley/shared/crypto/krb5_crypto.cpp", "socketley/shared/crypto/krb5_kdc.cpp", "socketley/shared/crypto/krb5_acceptor.cpp", "socketley/shared/util/der.cpp" }
+    files { "test/unit/test_krb5.cpp", "socketley/shared/crypto/krb5_codec.cpp", "socketley/shared/crypto/krb5_crypto.cpp", "socketley/shared/crypto/krb5_kdc.cpp", "socketley/shared/crypto/krb5_acceptor.cpp", "socketley/shared/util/der.cpp", "socketley/shared/crypto/krb5_gss.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"

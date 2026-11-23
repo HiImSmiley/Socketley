@@ -25,7 +25,15 @@ public:
     // The largest file, as the storage's --max-object-bytes: what a protocol refuses before a write reaches it.
     uint64_t max_bytes{256u << 20};
 
+    // The Kerberos tokens a test hands out: an AP-REQ's bytes and what accepting it gives (none: refused).
+    std::map<std::string, kerberos_check> tickets;
+
     std::vector<share> shares(const who&) override { return share_list; }
+    void accept_kerberos(const who&, std::string token, std::function<void(kerberos_check)> cb) override
+    {
+        const auto it = tickets.find(token);
+        cb(it == tickets.end() ? kerberos_check{} : it->second);
+    }
     uint64_t max_file_bytes() const override { return max_bytes; }
     std::string nt_hash(std::string_view user) override
     {

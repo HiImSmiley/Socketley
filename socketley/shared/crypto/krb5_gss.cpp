@@ -114,4 +114,67 @@ bool unwrap(const key& k, std::string_view token, std::string& msg, uint64_t& se
     return true;
 }
 
+std::string initiator_mic(const key& k, uint64_t seq, std::string_view msg)
+{
+    std::string head("\x04\x04\x00", 3);
+    head.append(5, '\xFF');
+    put64(head, seq);
+    const std::string mac = checksum(k, usage_initiator_sign, std::string(msg) + head);
+    return mac.empty() ? std::string() : head + mac;
+}
+
+std::string initiator_wrap(const key& k, uint64_t seq, std::string_view msg, bool sealed, uint16_t rrc)
+{
+    std::string head("\x05\x04", 2);
+    head += static_cast<char>(sealed ? flag_sealed : 0);
+    head += '\xFF';
+    head.append(4, '\0');
+    put64(head, seq);
+    std::string data;
+    if (sealed)
+        data = encrypt(k, usage_initiator_seal, std::string(msg) + head);
+    else
+    {
+        const std::string mac = checksum(k, usage_initiator_seal, std::string(msg) + head);
+        data = std::string(msg) + mac;
+        head[4] = static_cast<char>(mac.size() >> 8);
+        head[5] = static_cast<char>(mac.size() & 0xff);
+    }
+    if (data.empty())
+        return {};
+    if (rrc && !data.empty())
+    {
+        const size_t r = rrc % data.size();
+        data = data.substr(data.size() - r) + data.substr(0, data.size() - r);
+        head[6] = static_cast<char>(rrc >> 8);
+        head[7] = static_cast<char>(rrc & 0xff);
+    }
+    return head + data;
+}
+
+bool verify_acceptor_mic(const key& k, std::string_view msg, std::string_view token, uint64_t& seq)
+{
+    if (token.size() <= 16 || token.substr(0, 2) != std::string_view("\x04\x04", 2) ||
+        !(static_cast<uint8_t>(token[2]) & flag_sent_by_acceptor))
+        return false;
+    if (!verify_checksum(k, usage_acceptor_sign, std::string(msg) + std::string(token.substr(0, 16)), token.substr(16)))
+        return false;
+    seq = get64(token.substr(8, 8));
+    return true;
+}
+
+bool unwrap_acceptor(const key& k, std::string_view token, std::string& msg, uint64_t& seq)
+{
+    if (token.size() < 16 || token.substr(0, 2) != std::string_view("\x05\x04", 2) ||
+        static_cast<uint8_t>(token[2]) != (flag_sent_by_acceptor | flag_sealed))
+        return false;
+    std::string plain;
+    if (!decrypt(k, usage_acceptor_seal, token.substr(16), plain) || plain.size() < 16 ||
+        plain.compare(plain.size() - 16, 16, token.substr(0, 16)) != 0)
+        return false;
+    seq = get64(token.substr(8, 8));
+    msg = plain.substr(0, plain.size() - 16);
+    return true;
+}
+
 }   // namespace socketley::krb5::gss

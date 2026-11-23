@@ -1,6 +1,6 @@
 // Fuzz target: Kerberos as a stranger reaches it -- the DER messages of shared/crypto/krb5_codec, the KDC's answer
 // (krb5_kdc, on the idp's --kerberos port and through a storage's IAKerb), the acceptor's AP-REQ (krb5_acceptor, in an
-// SMB SESSION_SETUP) and the keytab file.
+// SMB SESSION_SETUP), RFC 4121's per-message tokens (krb5_gss, RPCSEC_GSS) and the keytab file.
 //
 // The first byte picks what the rest is; for the KDC and the acceptor it may also be a real exchange the input
 // mutates: a valid AS-REQ with the right pre-authentication, its TGT used for a TGS-REQ, its ticket for an AP-REQ.
@@ -16,6 +16,7 @@
 #include "shared/crypto/krb5_acceptor.h"
 #include "shared/crypto/krb5_codec.h"
 #include "shared/crypto/krb5_crypto.h"
+#include "shared/crypto/krb5_gss.h"
 #include "shared/crypto/krb5_kdc.h"
 
 #include <string>
@@ -23,6 +24,7 @@
 #include <vector>
 
 using namespace socketley::krb5;
+namespace gss = socketley::krb5::gss;
 
 namespace
 {
@@ -334,6 +336,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         accepted ok;
         std::string err, why;
         FUZZ_CHECK(!acc.accept(in, ok, err, why), "the acceptor took a token no KDC made");
+        // RFC 4121's per-message tokens (RPCSEC_GSS): the input read as a Wrap and a MIC, and the input wrapped and
+        // signed as an initiator coming back whole, sealed or not, whatever its rotation.
+        const key gk = fixed_key(18, 'g');
+        std::string msg;
+        uint64_t seq = 0;
+        (void)gss::unwrap(gk, in, msg, seq);
+        (void)gss::verify_mic(gk, {}, in, seq);
+        const uint16_t rrc = in.empty() ? 0 : static_cast<uint8_t>(in[0]);
+        for (const bool sealed : {true, false})
+        {
+            const std::string w = gss::initiator_wrap(gk, 77, in, sealed, rrc);
+            FUZZ_CHECK(gss::unwrap(gk, w, msg, seq) && msg == in && seq == 77, "a Wrap did not open to what was wrapped");
+        }
+        FUZZ_CHECK(gss::verify_mic(gk, in, gss::initiator_mic(gk, 5, in), seq) && seq == 5, "a MIC did not verify");
         break;
     }
     default: exchange(in); break;

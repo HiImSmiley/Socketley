@@ -11,6 +11,7 @@
 #include "fs_memory_backing.h"
 #include "runtime/storage/nfs/nfs4_proto.h"
 #include "runtime/storage/nfs/nfs4_server.h"
+#include "shared/crypto/krb5_gss.h"
 #include "shared/net/oncrpc.h"
 #include "shared/util/xdr.h"
 
@@ -815,4 +816,239 @@ TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner 
     xdr::writer owner;
     owner.opaque("alice@example.com");
     CHECK(setattr(fa_owner, owner.out()) == badowner);
+}
+
+namespace
+{
+
+// A client speaking RPCSEC_GSS (RFC 2203) over a context the memory backing's Kerberos acceptor makes: the record of
+// a call, signed by the initiator's GetMIC of its header, its arguments as the service carries them.
+struct gss_client
+{
+    client& base;
+    krb5::key key{krb5::random_key(krb5::etype_aes256_sha1)};
+    std::string handle;
+    uint32_t seq{1};
+    uint64_t mic_seq{0};
+    explicit gss_client(client& b) : base(b)
+    {
+        fs::kerberos_check k;
+        k.ok = true;
+        k.key = key.bytes;
+        k.key_etype = key.etype;
+        k.answer = "AP-REP";
+        k.username = "ann";
+        k.principal = "ann@EXAMPLE.TEST";
+        base.store.tickets["AP-REQ"] = k;
+    }
+    static std::string cred(uint32_t proc, uint32_t s, uint32_t service, std::string_view h)
+    {
+        xdr::writer w;
+        w.u32(1);
+        w.u32(proc);
+        w.u32(s);
+        w.u32(service);
+        w.opaque(h);
+        return w.take();
+    }
+    // The call: `proc` of NFS with a credential of (gproc, s, service), its header signed (bent: a wrong MIC).
+    std::string call(uint32_t xid, uint32_t proc, uint32_t gproc, uint32_t s, uint32_t service, std::string_view args,
+                     bool bent = false)
+    {
+        xdr::writer w;
+        w.u32(xid);
+        w.u32(0);
+        w.u32(2);
+        w.u32(nfs_program);
+        w.u32(nfs_version);
+        w.u32(proc);
+        w.u32(oncrpc::rpcsec_gss);
+        w.opaque(cred(gproc, s, service, handle));
+        std::string head = w.out();
+        std::string mic = gproc == oncrpc::gss_init ? std::string() : krb5::gss::initiator_mic(key, mic_seq++, head);
+        if (bent && !mic.empty())
+            mic.back() ^= 1;
+        w.u32(gproc == oncrpc::gss_init ? oncrpc::auth_none : oncrpc::rpcsec_gss);
+        w.opaque(mic);
+        w.raw(args);
+        return w.take();
+    }
+    // The arguments of `body` as `service` carries them under sequence number `s`.
+    std::string carried(uint32_t service, uint32_t s, std::string_view body)
+    {
+        if (service == oncrpc::gss_svc_none)
+            return std::string(body);
+        xdr::writer d;
+        d.u32(s);
+        d.raw(body);
+        xdr::writer w;
+        if (service == oncrpc::gss_svc_integrity)
+        {
+            w.opaque(d.out());
+            w.opaque(krb5::gss::initiator_mic(key, mic_seq++, d.out()));
+        }
+        else
+            w.opaque(krb5::gss::initiator_wrap(key, mic_seq++, d.out(), true, 28));
+        return w.take();
+    }
+    std::vector<std::string> send(const std::string& record)
+    {
+        base.sent.clear();
+        base.c->take(record);
+        base.sp->wake();
+        return base.sent;
+    }
+};
+
+// A reply's head: accepted (its verifier and accept_stat) or denied (its auth_stat); the rest in `r`.
+struct gss_reply
+{
+    bool accepted{false};
+    uint32_t verf_flavor{0}, stat{~0u};
+    std::string verf;
+    std::unique_ptr<xdr::reader> r;
+    std::string raw;
+    explicit gss_reply(std::string rec) : raw(std::move(rec))
+    {
+        r = std::make_unique<xdr::reader>(raw);
+        r->u32();
+        r->u32();
+        accepted = r->u32() == 0;
+        if (accepted)
+        {
+            verf_flavor = r->u32();
+            verf.assign(r->opaque(400));
+            stat = r->u32();
+        }
+        else
+        {
+            r->u32();
+            stat = r->u32();
+        }
+    }
+};
+
+}   // namespace
+
+TEST_CASE("RPCSEC_GSS: a context made of a Kerberos AP-REQ, calls signed and carried with integrity or sealed, replays dropped")
+{
+    client a;
+    gss_client g(a);
+    // An AP-REQ the KDC's keys do not take: GSS_S_FAILURE, no context.
+    {
+        xdr::writer t;
+        t.opaque("NOT-AN-AP-REQ");
+        const auto out = g.send(g.call(100, 0, oncrpc::gss_init, 0, oncrpc::gss_svc_none, t.out()));
+        REQUIRE(out.size() == 1);
+        gss_reply rep(out[0]);
+        REQUIRE(rep.accepted);
+        CHECK(rep.stat == oncrpc::accept_success);
+        rep.r->opaque(64);
+        CHECK(rep.r->u32() == 0x000D0000u);
+    }
+    // The AP-REQ taken: a handle, the window, the AP-REP, and a verifier that is the acceptor's MIC of the window.
+    xdr::writer t;
+    t.opaque("AP-REQ");
+    auto out = g.send(g.call(101, 0, oncrpc::gss_init, 0, oncrpc::gss_svc_none, t.out()));
+    REQUIRE(out.size() == 1);
+    {
+        gss_reply rep(out[0]);
+        REQUIRE(rep.accepted);
+        CHECK(rep.verf_flavor == oncrpc::rpcsec_gss);
+        g.handle.assign(rep.r->opaque(64));
+        CHECK(g.handle.size() == 16);
+        CHECK(rep.r->u32() == 0);
+        CHECK(rep.r->u32() == 0);
+        const uint32_t window = rep.r->u32();
+        CHECK(window == state_table::gss_window);
+        CHECK(rep.r->opaque(64) == "AP-REP");
+        xdr::writer w;
+        w.u32(window);
+        uint64_t s = 0;
+        CHECK(krb5::gss::verify_acceptor_mic(g.key, w.out(), rep.verf, s));
+    }
+    const auto verf_of_seq = [&g](const gss_reply& rep, uint32_t s)
+    {
+        xdr::writer w;
+        w.u32(s);
+        uint64_t m = 0;
+        return rep.verf_flavor == oncrpc::rpcsec_gss && krb5::gss::verify_acceptor_mic(g.key, w.out(), rep.verf, m);
+    };
+    // A NULL in the context: answered, its verifier the MIC of its sequence number.
+    out = g.send(g.call(102, 0, oncrpc::gss_data, g.seq, oncrpc::gss_svc_none, {}));
+    REQUIRE(out.size() == 1);
+    CHECK(verf_of_seq(gss_reply(out[0]), g.seq));
+    ++g.seq;
+    // A COMPOUND (EXCHANGE_ID) with integrity and then sealed: the reply carried the same way, its sequence number
+    // inside, opened with the acceptor's usages.
+    for (const uint32_t service : {oncrpc::gss_svc_integrity, oncrpc::gss_svc_privacy})
+    {
+        CAPTURE(service);
+        xdr::writer ops;
+        ops.u32(op_exchange_id);
+        ops.fixed("verifier");
+        ops.opaque("gss client " + std::to_string(service));
+        ops.u32(0);
+        ops.u32(0);
+        ops.u32(0);
+        const std::string args = a.record(ops.out(), 1, 1, "g").substr(40);
+        const uint32_t s = g.seq++;
+        out = g.send(g.call(110 + service, proc_compound, oncrpc::gss_data, s, service, g.carried(service, s, args)));
+        REQUIRE(out.size() == 1);
+        gss_reply rep(out[0]);
+        REQUIRE(rep.accepted);
+        CHECK(rep.stat == oncrpc::accept_success);
+        CHECK(verf_of_seq(rep, s));
+        std::string data;
+        if (service == oncrpc::gss_svc_integrity)
+        {
+            data.assign(rep.r->opaque(1 << 20));
+            const std::string mic(rep.r->opaque(1024));
+            uint64_t m = 0;
+            CHECK(krb5::gss::verify_acceptor_mic(g.key, data, mic, m));
+        }
+        else
+        {
+            uint64_t m = 0;
+            CHECK(krb5::gss::unwrap_acceptor(g.key, rep.r->opaque(1 << 20), data, m));
+        }
+        xdr::reader d(data);
+        CHECK(d.u32() == s);
+        CHECK(d.u32() == ok);
+        CHECK(d.opaque(64) == "g");
+        CHECK(d.u32() == 1);
+        CHECK(d.u32() == op_exchange_id);
+        CHECK(d.u32() == ok);
+    }
+    // The same sequence number again: dropped without a word (RFC 2203 5.3.3.1).
+    CHECK(g.send(g.call(120, 0, oncrpc::gss_data, g.seq - 1, oncrpc::gss_svc_none, {})).empty());
+    // A header whose MIC is not the initiator's: AUTH_ERROR RPCSEC_GSS_CREDPROBLEM.
+    out = g.send(g.call(121, 0, oncrpc::gss_data, g.seq++, oncrpc::gss_svc_none, {}, true));
+    REQUIRE(out.size() == 1);
+    {
+        gss_reply rep(out[0]);
+        CHECK_FALSE(rep.accepted);
+        CHECK(rep.stat == oncrpc::rpcsec_gss_credproblem);
+    }
+    // Arguments whose integrity checksum is another's: GARBAGE_ARGS.
+    {
+        xdr::writer d;
+        const uint32_t s = g.seq++;
+        d.u32(s);
+        d.raw("rest");
+        xdr::writer w;
+        w.opaque(d.out());
+        w.opaque(krb5::gss::initiator_mic(krb5::random_key(krb5::etype_aes256_sha1), 0, d.out()));
+        out = g.send(g.call(122, proc_compound, oncrpc::gss_data, s, oncrpc::gss_svc_integrity, w.out()));
+        REQUIRE(out.size() == 1);
+        gss_reply rep(out[0]);
+        REQUIRE(rep.accepted);
+        CHECK(rep.stat == oncrpc::garbage_args);
+    }
+    // DESTROY ends the context: the next call in it is CREDPROBLEM.
+    out = g.send(g.call(123, 0, oncrpc::gss_destroy, g.seq++, oncrpc::gss_svc_none, {}));
+    REQUIRE(out.size() == 1);
+    out = g.send(g.call(124, 0, oncrpc::gss_data, g.seq++, oncrpc::gss_svc_none, {}));
+    REQUIRE(out.size() == 1);
+    CHECK(gss_reply(out[0]).stat == oncrpc::rpcsec_gss_credproblem);
 }
