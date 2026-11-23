@@ -87,6 +87,8 @@ struct share
     std::vector<std::string> denied_ext;
     bool        hide_dot{false};
     uint64_t    max_file{0};
+    // `quota`: the share's size, which its files together may not pass (0: none of its own).
+    uint64_t    quota_bytes{0};
 };
 
 // Whether a name on the way to `key`, below the share's folder, is one its `veto` hides.

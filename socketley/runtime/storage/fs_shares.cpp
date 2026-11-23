@@ -81,7 +81,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "quota", "lock_home", "ftp_ports", "keytab"};
+    "bind_user", "mesh_login", "encrypt", "lock_home", "ftp_ports", "keytab"};
 
 // A size: a number and K, M, G or T (powers of 1024); 0 for none.
 uint64_t size_of(std::string_view value)
@@ -403,6 +403,12 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                 return fail("recycle is how many days what was removed is kept, such as 30d, or off, not " + std::string(value));
             else
                 cur->recycle_days = n;
+        }
+        else if (key == "quota")
+        {
+            cur->quota_bytes = size_of(value);
+            if (cur->quota_bytes < (1ull << 20))
+                return fail("quota is the share's size, 1M or more, such as 500G, not " + std::string(value));
         }
         else if (key == "max_file")
         {

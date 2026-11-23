@@ -770,6 +770,10 @@ public:
     // cluster_stream_max); in storage_cluster.cpp.
     void stream_put(std::string_view bucket, uint64_t fid, std::string name, std::string data, bool remove,
                     std::function<void(st)> cb);
+    // A share's `quota`: the bytes under its folder, counted over every shard by a listing kept 30 seconds and moved by
+    // the drives' own commits meanwhile; in storage_protect.cpp.
+    void share_usage(const fs::share& s, std::function<void(uint64_t)> cb);
+    void share_used_add(const fs::share& s, int64_t delta);
     // The share file's `recycle`: each bucket's lifecycle rules socketley-recycle-<share> made to match it, the ones
     // of shares gone or without it taken away; in storage_protect.cpp.
     void recycle_apply(const share_set& shares);
@@ -1714,6 +1718,14 @@ private:
     std::unique_ptr<socketley::async_resolver> m_av_resolver;
     // ETags of bytes clamd found clean lately, which a rename or a copy of them does not stream again.
     std::unordered_set<std::string> m_av_clean;
+    struct share_used
+    {
+        uint64_t bytes{0};
+        int64_t  at_ms{0};
+        bool     counting{false};
+        std::vector<std::function<void(uint64_t)>> waiting;
+    };
+    std::unordered_map<std::string, share_used> m_share_used;
     std::deque<std::string> m_av_clean_order;
     void av_next();
     void av_scan(av_job j);

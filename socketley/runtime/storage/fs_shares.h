@@ -74,6 +74,9 @@ struct share_rule
     // `recycle = 30d`: in a bucket that keeps versions, what was removed through the share, and the versions a save
     // replaced, are removed for good this many days after, by a lifecycle rule of the bucket the runtime keeps (0: none).
     uint32_t recycle_days{0};
+    // `quota = 500G`: the share's size, which its clients see as the volume's and which its files may not pass together
+    // (0: the bucket's and the store's limits alone).
+    uint64_t quota_bytes{0};
 };
 
 // The user an NFS client with the verified certificate name `cn` is on the share `r`.

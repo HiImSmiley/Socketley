@@ -243,6 +243,9 @@ public:
         m_share = std::make_unique<fs::share>(s);
     }
 
+    // The size of what the key held before this file's next commit: its last commit's, or the object below it.
+    uint64_t prior_size() const { return m_committed_once ? m_committed_meta.size : m_under_meta.size; }
+
     // The largest the file may grow: the store's bound, or the share's max_file below it.
     uint64_t largest() const
     {
@@ -255,6 +258,8 @@ public:
     {
         const bool existed = m_under >= 0 || m_decoded || m_committed_meta.size || !m_under_meta.etag().empty() ||
                              m_committed_once;
+        if (m_share && m_share->quota_bytes)
+            m_run.share_used_add(*m_share, static_cast<int64_t>(meta.size) - static_cast<int64_t>(prior_size()));
         m_committed_once = true;
         m_run.notify_put(m_bucket, key, meta);
         if (!m_share)
@@ -942,6 +947,26 @@ public:
     // a bucket that encrypts a put streamed from them, as a client's PUT of the same bytes would be stored.
     void commit(std::function<void(fs::fs_err)> cb) override
     {
+        // A share's quota: what the file adds, with what its folder holds, may not pass it.
+        if (m_share && m_share->quota_bytes && !m_quota_passed && m_size > prior_size())
+        {
+            const uint64_t grow = m_size - prior_size();
+            m_run.share_usage(*m_share, [this, alive = m_alive, grow, cb = std::move(cb)](uint64_t used) mutable
+            {
+                if (!*alive)
+                    return;
+                if (used + grow > m_share->quota_bytes)
+                {
+                    ++m_run.m_c.drive_commits_quota;
+                    cb(fs::fs_err::quota);
+                    return;
+                }
+                m_quota_passed = true;
+                commit(std::move(cb));
+                m_quota_passed = false;
+            });
+            return;
+        }
         // Committed, the bytes are the object's and counted with the store's; until then this file holds them.
         cb = [alive = m_alive, this, cb = std::move(cb)](fs::fs_err e)
         {
@@ -2282,6 +2307,8 @@ private:
     fs::who      m_who;
     std::unique_ptr<fs::share> m_share;
     bool         m_committed_once{false};
+    // The share's quota was looked at for the commit under way.
+    bool         m_quota_passed{false};
     int64_t      m_versions_ms{0};
     int64_t      m_started_ms{0};
     // The file layer's fields of the object below (attributes, times, small streams), which its commit carries.
@@ -3006,6 +3033,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.denied_ext = r.extensions_denied;
         s.hide_dot   = r.hide_dot;
         s.max_file   = r.max_file;
+        s.quota_bytes = r.quota_bytes;
         // `home`: the user's own folder of it, which a guest has none of.
         if (r.home)
         {
@@ -4987,7 +5015,9 @@ void storage_backing::space(const fs::who&, const fs::share& s, std::function<vo
     const std::string dir = m_run.m_store.options().dir;
     // A Time Machine share is a volume of its size, less what its bucket holds: a Mac thins its backups to fit it.
     const uint64_t tm = s.time_machine_bytes;
-    const auto give = [sum, dir, tm, cb]()
+    // The share's own quota and the bytes under its folder.
+    auto shr = std::make_shared<std::pair<uint64_t, uint64_t>>(s.quota_bytes, 0);
+    const auto give = [sum, shr, dir, tm, cb]()
     {
         struct statvfs v{};
         uint64_t total = 0, free = 0;
@@ -5007,8 +5037,37 @@ void storage_backing::space(const fs::who&, const fs::share& s, std::function<vo
         limit(sum->owner_limit, sum->owner_bytes);
         limit(sum->store_limit, sum->store_bytes);
         limit(tm, sum->bucket_bytes);
+        limit(shr->first, shr->second);
         cb(total, std::min(free, total));
     };
+    // A share's quota is its own size, the bytes under its folder counted on every shard.
+    if (s.quota_bytes)
+    {
+        const auto inner = give;
+        m_run.share_usage(s, [this, s, sum, shr, inner](uint64_t used)
+        {
+            shr->second = used;
+            if (m_run.m_store.shards() <= 1)
+            {
+                inner();
+                return;
+            }
+            bytes::writer q;
+            q.bytes(s.bucket);
+            m_run.node().fs_each("q" + q.take(), [sum](uint32_t, bool ok, std::string_view reply)
+            {
+                bytes::reader r(reply);
+                uint64_t b = 0, o = 0, st = 0;
+                if (ok && r.u64(b) && r.u64(o) && r.u64(st))
+                {
+                    sum->bucket_bytes += b;
+                    sum->owner_bytes += o;
+                    sum->store_bytes += st;
+                }
+            }, inner);
+        });
+        return;
+    }
     if (m_run.m_store.shards() <= 1)
     {
         give();

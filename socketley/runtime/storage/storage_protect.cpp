@@ -286,6 +286,79 @@ void storage_run::av_verdict(const av_job& j, const virus_verdict& v)
         m_store.stat_version(j.bucket, j.key, j.version_id, tag);
 }
 
+// ─── quota ──────────────────────────────────────────────────────────────────
+
+void storage_run::share_usage(const fs::share& s, std::function<void(uint64_t)> cb)
+{
+    const std::string id = s.bucket + '\0' + s.prefix;
+    share_used& u = m_share_used[id];
+    const int64_t now = static_cast<int64_t>(m_store.now_ms());
+    if (u.at_ms && now - u.at_ms < 30000)
+    {
+        cb(u.bytes);
+        return;
+    }
+    u.waiting.push_back(std::move(cb));
+    if (u.counting)
+        return;
+    u.counting = true;
+    // Every shard's keys under the folder, a page at a time; at most two million, which the sum then stops at.
+    struct walk
+    {
+        std::string bucket, prefix, id;
+        uint64_t sum{0}, seen{0};
+        std::function<void(std::string)> next;
+    };
+    auto w = std::make_shared<walk>();
+    w->bucket = s.bucket;
+    w->prefix = s.prefix;
+    w->id = id;
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    w->next = [this, alive, w](std::string resume)
+    {
+        list_query q;
+        q.prefix = w->prefix;
+        q.max_keys = 1000;
+        if (!resume.empty())
+        {
+            q.resume_at = resume;
+            q.has_resume = true;
+        }
+        m_node.list(w->bucket, q, [this, alive, w](st r, list_page p)
+        {
+            if (alive.expired() || !*alive.lock())
+                return;
+            for (const list_entry& e : p.objects)
+                w->sum += e.meta.size;
+            w->seen += p.objects.size();
+            if (r == st::ok && p.truncated && w->seen < 2000000)
+            {
+                w->next(p.resume_at);
+                return;
+            }
+            share_used& u2 = m_share_used[w->id];
+            u2.bytes = w->sum;
+            u2.at_ms = static_cast<int64_t>(m_store.now_ms());
+            u2.counting = false;
+            auto waiting = std::move(u2.waiting);
+            u2.waiting.clear();
+            w->next = {};
+            for (auto& f : waiting)
+                f(w->sum);
+        });
+    };
+    w->next({});
+}
+
+void storage_run::share_used_add(const fs::share& s, int64_t delta)
+{
+    const auto it = m_share_used.find(s.bucket + '\0' + s.prefix);
+    if (it == m_share_used.end() || !it->second.at_ms)
+        return;
+    uint64_t& b = it->second.bytes;
+    b = delta < 0 ? b - std::min<uint64_t>(b, static_cast<uint64_t>(-delta)) : b + static_cast<uint64_t>(delta);
+}
+
 // ─── recycle ────────────────────────────────────────────────────────────────
 
 void storage_run::recycle_apply(const share_set& shares)
