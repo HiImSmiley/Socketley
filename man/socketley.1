@@ -22555,6 +22555,22 @@ forgotten.
 .B kafka\-transactions.sh
 lists, describes and aborts them.
 .PP
+Share groups (KIP-932, \fBgroup.type=share\fR, Java's \fBKafkaShareConsumer\fR) share
+partitions among their consumers as a queue: each record is handed to one
+member under a lock (\fBshare.record.lock.duration.ms\fR, 30 s) and acknowledged
+(accept), released for another delivery, rejected, or its lock renewed. A record
+delivered \fBshare.delivery.count.limit\fR times (5) without acknowledgement is
+archived, and copied to \fBerrors.deadletterqueue.topic.name\fR when the group
+names one (KIP-1191; headers \fB__dlq.errors.topic\fR, \fB.partition\fR, \fB.offset\fR,
+\fB.group\fR). Each partition's leader keeps the group's place in it, written to
+the internal topic
+.BR __share_group_state ;
+a group's settings (\fBshare.auto.offset.reset\fR latest or earliest,
+\fBshare.isolation.level\fR) are set with
+.B kafka\-configs.sh \-\-entity\-type groups
+and its start offsets read, set and deleted with
+.BR kafka\-share\-groups.sh .
+.PP
 The broker's address in the metadata is the first name of
 .B \-\-domain
 when it is given, and otherwise the address the client reached it at, so
