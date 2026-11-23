@@ -373,10 +373,45 @@ bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
     // A node saying it lives, counted by the controller's leader (watch_nodes).
     if (tag == 'B')
     {
+        // "<node> <sent ms>": answered with when it was sent and whether the node is fenced, which renews its lease.
+        uint32_t n = 0;
+        int64_t sent = 0;
+        const auto [p, ec] = std::from_chars(body.data(), body.data() + body.size(), n);
+        if (p < body.data() + body.size())
+            std::from_chars(p + 1, body.data() + body.size(), sent);
+        if (n != from || !m_cluster || !m_cluster->is_leader())
+            return true;
+        m_node_seen[from] = wall::now_ms_coarse();
+        m_cluster->send_to(from, 'b', std::to_string(sent) + " " + (m_fenced.contains(from) ? "1" : "0"));
+        return true;
+    }
+    if (tag == 'b')
+    {
+        int64_t sent = 0;
+        const auto [p, ec] = std::from_chars(body.data(), body.data() + body.size(), sent);
+        const bool fenced = p + 1 < body.data() + body.size() && p[1] == '1';
+        if (!fenced && m_cluster && m_cluster->controller_broker() >= 0 &&
+            node_of_broker(m_cluster->controller_broker()) == from)
+            renew_lease(sent + lease_ms);
+        return true;
+    }
+    if (tag == 'S')
+    {
+        // A node stopping: fenced now, not after the session, its partitions led elsewhere at once.
         uint32_t n = 0;
         std::from_chars(body.data(), body.data() + body.size(), n);
-        if (n == from)
-            m_node_seen[from] = wall::now_ms_coarse();
+        if (n != from || !m_cluster || !m_cluster->is_leader())
+            return true;
+        m_node_seen[from] = wall::now_ms_coarse() - 3600000;
+        const cluster_node* node = nullptr;
+        for (const auto& c : m_nodes.nodes)
+            if (c.number == from)
+                node = &c;
+        if (fence_node(from, node ? "node " + node->name : "node " + std::to_string(from)))
+        {
+            std::string why;
+            save_topics(why);
+        }
         return true;
     }
     return false;
@@ -429,7 +464,27 @@ void stream_run::stop()
         m_notify->stop();
     // Answers still waiting for a sync are let go: their connections close with the run.
     m_meta.close();
-    if (m_cluster)
+    // Controlled shutdown: the controller asked to lead this node's partitions elsewhere before its link goes.
+    if (m_cluster && m_cluster->links_up() > 0 && leads_replicated_here())
+    {
+        m_leaving = true;
+        m_leave_deadline_ms = wall::now_ms_coarse() + 5000;
+        if (m_cluster->is_leader())
+        {
+            if (fence_node(m_node_number, "this node"))
+            {
+                std::string why;
+                m_stopped = false;
+                save_topics(why);
+                m_stopped = true;
+            }
+        }
+        else if (const int32_t cb = m_cluster->controller_broker(); cb >= 0)
+            m_cluster->send_to(node_of_broker(cb), 'S', std::to_string(m_node_number));
+        LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": leaving the cluster; the controller leads this "
+                  "node's partitions elsewhere first").c_str());
+    }
+    else if (m_cluster)
         m_cluster->stop();
     for (auto& [b, f] : m_fetchers)
         f->stop();
@@ -439,8 +494,16 @@ void stream_run::stop()
                 p->log->close_clean();
 }
 
-bool stream_run::drained() const
+bool stream_run::drained()
 {
+    if (m_leaving)
+    {
+        if (leads_replicated_here() && wall::now_ms_coarse() < m_leave_deadline_ms)
+            return false;
+        m_leaving = false;
+        if (m_cluster)
+            m_cluster->stop();
+    }
     return m_loop.owner_drained(this) && m_ring.drained() && (!m_cluster || m_cluster->drained());
 }
 
@@ -1676,6 +1739,13 @@ void stream_run::when_meta_done(std::function<void(bool)> fn)
 
 void stream_run::apply_meta_record(std::string_view rec)
 {
+    // A node leaving its cluster keeps following the controller's metadata only to see its partitions led elsewhere.
+    if (m_stopped)
+    {
+        if (topic_meta t; rec.starts_with("T ") && topic_store::parse_line(rec.substr(2), t))
+            m_topics.put(std::move(t));
+        return;
+    }
     if (rec.starts_with("T "))
     {
         topic_meta t;
@@ -3276,6 +3346,14 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                         p->bytes_in = 0;
                     }
             return answer(out);
+        }
+        case verb::lease:
+        {
+            uint64_t until = 0;
+            if (!r.u64(until))
+                return answer("error: the command is cut off");
+            m_lease_until_ms = std::max(m_lease_until_ms, static_cast<int64_t>(until));
+            return answer("ok");
         }
         case verb::nodes_list:
             return answer(m_cluster ? m_cluster->describe_nodes() : std::string("error: the stream is no cluster (--nodes)"));

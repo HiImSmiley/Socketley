@@ -953,6 +953,11 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             }
             else if (!part || !part->leader)
                 e = err::not_leader_or_follower;
+            // A replicated partition is written only while the node's lease holds: one cut off from the controller
+            // stops before the controller leads it elsewhere.
+            else if (m_clustered && replicas_of(*tm, static_cast<size_t>(pq.index)).size() > 1 &&
+                     wall::now_ms_coarse() > m_lease_until_ms)
+                e = err::not_leader_or_follower;
             // acks=all with fewer in-sync replicas than min.insync.replicas is refused before it is written.
             else if (q.acks == -1 && replicas_of(*tm, static_cast<size_t>(pq.index)).size() > 1 &&
                      static_cast<int64_t>(isr_of(*tm, static_cast<size_t>(pq.index)).size()) < min_insync(*tm))

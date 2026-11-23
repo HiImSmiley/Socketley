@@ -334,7 +334,10 @@ void stream_run::watch_nodes(int64_t now_ms)
         m_last_heartbeat_ms = now_ms;
         const int32_t cb = m_cluster->controller_broker();
         if (cb >= 0 && node_of_broker(cb) != m_node_number)
-            m_cluster->send_to(node_of_broker(cb), 'B', std::to_string(m_node_number));
+            m_cluster->send_to(node_of_broker(cb), 'B', std::to_string(m_node_number) + " " + std::to_string(now_ms));
+        // The controller's own node holds its lease while a quorum of voters answers it.
+        else if (cb >= 0 && m_cluster->is_leader() && m_cluster->has_quorum())
+            renew_lease(now_ms + lease_ms);
     }
     if (!m_cluster->is_leader())
     {
@@ -353,53 +356,11 @@ void stream_run::watch_nodes(int64_t now_ms)
                 LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": node " + n.name + " is back").c_str());
             continue;
         }
-        if (!m_fenced.insert(n.number).second)
+        if (m_fenced.contains(n.number))
             continue;
         LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": node " + n.name + " has not been heard from for " +
                   std::to_string(session_timeout_ms / 1000) + " s; its partitions are led elsewhere").c_str());
-        // Each partition it led to the first of its in-sync replicas on a node that lives; none: an unclean
-        // election only where the topic allows it, else the partition waits for it (Kafka's ELR keeps the last ISR).
-        for (const auto& [name, tc] : std::map<std::string, topic_meta>(m_topics.all()))
-        {
-            topic_meta* t = m_topics.find_mut(name);
-            for (size_t i = 0; i < t->owners.size(); ++i)
-            {
-                const auto replicas = replicas_of(*t, i);
-                if (replicas.size() <= 1)
-                    continue;
-                auto isr = isr_of(*t, i);
-                const bool led_there = node_of_broker(t->owners[i]) == n.number;
-                std::erase_if(isr, [&](int32_t r) { return node_of_broker(r) == n.number; });
-                t->isr.resize(t->owners.size());
-                t->replicas.resize(t->owners.size());
-                t->epochs.resize(t->owners.size());
-                if (t->replicas[i].empty())
-                    t->replicas[i] = replicas;
-                if (!led_there)
-                {
-                    if (!isr.empty() && isr != isr_of(*t, i))
-                    {
-                        t->isr[i] = isr;
-                        changed = true;
-                    }
-                    continue;
-                }
-                const auto u = t->configs.find("unclean.leader.election.enable");
-                const bool unclean = u != t->configs.end() && u->second == "true";
-                const auto alive = [&](int32_t r) {
-                    return !m_fenced.contains(node_of_broker(r)) && node_of_broker(r) != n.number;
-                };
-                const int32_t next = isr::elect(replicas, isr, alive, unclean);
-                if (next >= 0 && std::find(isr.begin(), isr.end(), next) == isr.end())
-                    isr = {next};
-                if (next < 0)
-                    continue;
-                t->owners[i] = next;
-                t->isr[i] = isr;
-                t->epochs[i] += 1;
-                changed = true;
-            }
-        }
+        changed = fence_node(n.number, "node " + n.name) || changed;
     }
     // auto.leader.rebalance.enable: every five minutes, each partition led elsewhere than its preferred replica
     // goes back to it when that one lives and is in sync.
@@ -428,6 +389,86 @@ void stream_run::watch_nodes(int64_t now_ms)
         std::string why;
         save_topics(why);
     }
+}
+
+bool stream_run::fence_node(uint32_t number, const std::string& name)
+{
+    if (!m_fenced.insert(number).second)
+        return false;
+    bool changed = false;
+    // Each partition it led to the first of its in-sync replicas on a node that lives; none: an unclean election
+    // only where the topic allows it, else the partition waits for it (Kafka's ELR keeps the last ISR).
+    for (const auto& [tname, tc] : std::map<std::string, topic_meta>(m_topics.all()))
+    {
+        topic_meta* t = m_topics.find_mut(tname);
+        for (size_t i = 0; i < t->owners.size(); ++i)
+        {
+            const auto replicas = replicas_of(*t, i);
+            if (replicas.size() <= 1)
+                continue;
+            auto isr = isr_of(*t, i);
+            const bool led_there = node_of_broker(t->owners[i]) == number;
+            std::erase_if(isr, [&](int32_t r) { return node_of_broker(r) == number; });
+            t->isr.resize(t->owners.size());
+            t->replicas.resize(t->owners.size());
+            t->epochs.resize(t->owners.size());
+            if (t->replicas[i].empty())
+                t->replicas[i] = replicas;
+            if (!led_there)
+            {
+                if (!isr.empty() && isr != isr_of(*t, i))
+                {
+                    t->isr[i] = isr;
+                    changed = true;
+                }
+                continue;
+            }
+            const auto u = t->configs.find("unclean.leader.election.enable");
+            const bool unclean = u != t->configs.end() && u->second == "true";
+            const auto alive = [&](int32_t r) { return !m_fenced.contains(node_of_broker(r)); };
+            const int32_t next = isr::elect(replicas, isr, alive, unclean);
+            if (next < 0)
+            {
+                LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": " + tname + "/" + std::to_string(i) +
+                          " has no in-sync replica but on " + name + "; it waits for it").c_str());
+                continue;
+            }
+            if (std::find(isr.begin(), isr.end(), next) == isr.end())
+                isr = {next};
+            t->owners[i] = next;
+            t->isr[i] = isr;
+            t->epochs[i] += 1;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool stream_run::leads_replicated_here() const
+{
+    for (const auto& [name, t] : m_topics.all())
+        for (size_t i = 0; i < t.owners.size(); ++i)
+            if (led_on_this_node(t.owners[i]) && replicas_of(t, i).size() > 1)
+            {
+                // Only where another replica could lead it: one in sync on another node.
+                for (const int32_t r : isr_of(t, i))
+                    if (!led_on_this_node(r))
+                        return true;
+            }
+    return false;
+}
+
+void stream_run::renew_lease(int64_t until_ms)
+{
+    if (until_ms <= m_lease_until_ms)
+        return;
+    m_lease_until_ms = until_ms;
+    socketley::bytes::writer w(command_prefix);
+    w.u8(static_cast<uint8_t>(verb::lease));
+    w.u64(static_cast<uint64_t>(until_ms));
+    const std::string payload = w.take();
+    for (uint32_t s = 1; s < m_shards; ++s)
+        ask(s, payload, [](bool, std::string_view) {});
 }
 
 bool stream_run::broker_known(int32_t b) const

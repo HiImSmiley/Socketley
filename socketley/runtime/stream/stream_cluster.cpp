@@ -548,6 +548,11 @@ bool stream_cluster::is_leader() const
     return m_group.is_open() && m_group.core().current_role() == raft::role::leader;
 }
 
+bool stream_cluster::has_quorum() const
+{
+    return m_group.is_open() && m_group.core().quorum_active();
+}
+
 int32_t stream_cluster::controller_broker() const
 {
     if (!m_group.is_open())

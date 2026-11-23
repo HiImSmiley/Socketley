@@ -61,6 +61,8 @@ public:
     void propose(std::string record, std::function<void(bool)> done);
     // Whether this node's shard 0 leads the controller, and the broker id of the one that does (-1 for none known).
     bool is_leader() const;
+    // At its leader: whether a quorum of the controller's voters answered within the election timeout.
+    bool has_quorum() const;
     int32_t controller_broker() const;
     // A client's Kafka request handed to the controller's node, its answer's bytes to `done` (empty on failure).
     void ask_controller(const kconn& from, std::string frame, std::function<void(bool, std::string_view)> done);

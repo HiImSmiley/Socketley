@@ -56,6 +56,7 @@ enum class verb : uint8_t
     nodes_promote = 42,       // -> "ok": this node made the controller's only voter (two nodes whose voter is gone)
     elect = 43,               // topic ("" every), partition (u32, ~0 every), flag unclean -> a line each "<t>\t<p>\t<result>"
     reassign = 44,            // topic, partition, n, n brokers -> "ok": its replicas moved (a shard of this node: a move)
+    lease = 45,               // u64 until (wall ms) -> "ok": shard 0 tells a sibling how long the node may lead
     lag_time = 25,       // topic, partition, offset -> the time of the batch holding it in ms, or -1
     publish_batch = 24,  // topic, n, then n times key, key null, value, "k=v" header lines, value null
                          // -> a line each in order, "<p> <offset>" or "error: ..."

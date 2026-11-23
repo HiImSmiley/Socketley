@@ -329,6 +329,9 @@ inline constexpr uint32_t max_producer_ids_per_minute = 100;
 inline constexpr uint32_t max_connections_per_second = 50;
 inline constexpr uint64_t min_free_disk_bytes = 256ull << 20;
 inline constexpr size_t max_fetch_sessions = 1000;
+// How long a heartbeat's answer lets a node lead replicated partitions: the controller's session (9 s, Kafka's
+// broker.session.timeout.ms) less 2 s, counted from when the heartbeat was sent.
+inline constexpr int64_t lease_ms = 7000;
 
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
@@ -349,7 +352,9 @@ public:
     void stop();
     void on_loop_turn();
     void on_cqe(struct io_uring_cqe* cqe) override;
-    bool drained() const;
+    // False while the run is still owed completions, and while a node leaving its cluster waits for the controller
+    // to lead its partitions elsewhere (controlled shutdown).
+    bool drained();
     size_t conn_count() const;
     std::string stats() const;
     // A request on the channel: the CLI's verbs, a sibling shard's, another runtime's records.
@@ -661,6 +666,19 @@ private:
     // minutes each partition led elsewhere than its preferred replica given back to it (auto.leader.rebalance).
     void watch_nodes(int64_t now_ms);
     int64_t m_last_rebalance_ms{0};
+    // At the controller's leader: node `number`'s partitions led by others from their in-sync replicas (unclean where
+    // a topic allows), and it out of every in-sync set; true when the topics changed.
+    bool fence_node(uint32_t number, const std::string& name);
+    // Controlled shutdown: a node that stops asks the controller to fence it at once ('S'), and keeps its link until
+    // the metadata leads none of its replicated partitions here, 5 s at most.
+    bool m_leaving{false};
+    int64_t m_leave_deadline_ms{0};
+    bool leads_replicated_here() const;
+    // The lease: until when this node may take writes for a partition with more replicas than its leader, renewed
+    // by the controller's answer to each heartbeat (from when it was sent, the session less 2 s), so a node cut off
+    // stops writing before the controller hands its partitions to others.
+    int64_t m_lease_until_ms{0};
+    void renew_lease(int64_t until_ms);
     // A partition handed from one shard of this node to another without a copy (its directory is the node's): the
     // shard leading it lets it go, closed clean, then the topics name the other, which opens it; at shard 0, `done`
     // once the topics say so.
