@@ -47,7 +47,7 @@ int64_t num(const socketley::json::jvalue& v)
     return n;
 }
 
-const socketley::json::jvalue* member(const socketley::json::jvalue& o, std::string_view name)
+const socketley::json::jvalue* field_of(const socketley::json::jvalue& o, std::string_view name)
 {
     for (const auto& [k, v] : o.members)
         if (k == name)
@@ -83,10 +83,10 @@ bool parse_manifest(std::string_view text, tier_manifest& m)
     socketley::json::json_reader rd(text);
     if (!rd.document(doc))
         return false;
-    const auto* topic = member(doc, "topic");
-    const auto* id = member(doc, "topic_id");
-    const auto* part = member(doc, "partition");
-    const auto* segs = member(doc, "segments");
+    const auto* topic = field_of(doc, "topic");
+    const auto* id = field_of(doc, "topic_id");
+    const auto* part = field_of(doc, "partition");
+    const auto* segs = field_of(doc, "segments");
     if (!topic || !id || !part || !segs || segs->k != socketley::json::jvalue::kind::array)
         return false;
     m = tier_manifest{};
@@ -96,18 +96,18 @@ bool parse_manifest(std::string_view text, tier_manifest& m)
     for (const auto& s : segs->items)
     {
         remote_segment r;
-        const auto* base = member(s, "base");
-        const auto* last = member(s, "last");
-        const auto* name = member(s, "name");
+        const auto* base = field_of(s, "base");
+        const auto* last = field_of(s, "last");
+        const auto* name = field_of(s, "name");
         if (!base || !last || !name)
             return false;
         r.base = num(*base);
         r.last = num(*last);
-        if (const auto* e = member(s, "epoch"))
+        if (const auto* e = field_of(s, "epoch"))
             r.epoch = static_cast<int32_t>(num(*e));
-        if (const auto* z = member(s, "size"))
+        if (const auto* z = field_of(s, "size"))
             r.size = static_cast<uint64_t>(num(*z));
-        if (const auto* t = member(s, "max_ts"))
+        if (const auto* t = field_of(s, "max_ts"))
             r.max_ts = num(*t);
         r.name = name->s;
         // A name of its own making only: no path may be named through the manifest.
@@ -354,8 +354,11 @@ void tier::upload_next(part_state& s)
         if (auto it = t->configs.find("retention.ms"); it != t->configs.end())
             std::from_chars(it->second.data(), it->second.data() + it->second.size(), keep);
         if (keep > 0)
-            lock = {{"x-amz-object-lock-mode", "COMPLIANCE"},
-                    {"x-amz-object-lock-retain-until-date", socketley::iso8601_of(socketley::wall::now_ms() + keep)}};
+        {
+            lock.emplace_back("x-amz-object-lock-mode", "COMPLIANCE");
+            lock.emplace_back("x-amz-object-lock-retain-until-date",
+                              socketley::civil::iso8601_of(socketley::wall::now_ms() + keep));
+        }
     }
     const auto failed = [this, alive = m_alive, key](std::string why) {
         if (!*alive)
