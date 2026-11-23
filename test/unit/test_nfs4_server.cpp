@@ -1354,3 +1354,98 @@ TEST_CASE("special stateids (RFC 8881 8.2.3): an anonymous WRITE or ALLOCATE of 
     CHECK(write_with(anonymous, 0, "no") == locked);
     CHECK(a.store.objects["a.txt"].substr(0, 6) == "ALPHA!");
 }
+
+TEST_CASE("NOT_ONLY_OP, DESTROY_CLIENTID, SECINFO and RECLAIM_COMPLETE as RFC 8881 has them (pynfs EID8, CSESS2, "
+          "DESCID3/6, SEC2, SECNN3, RECC1)")
+{
+    client c;
+    c.open_session();
+    {
+        // EXCHANGE_ID without SEQUENCE is alone: what follows is NOT_ONLY_OP.
+        xdr::writer w;
+        c.op(w, op_exchange_id);
+        w.fixed("verifier");
+        w.opaque(c.owner);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
+        c.op(w, op_putrootfh);
+        result r = c.run(w.out(), 2);
+        CHECK(r.next(op_exchange_id, not_only_op));
+        CHECK(r.status == not_only_op);
+    }
+    {
+        // After SEQUENCE it runs (the Linux client's EXCHANGE_ID to renew one), as DESTROY_CLIENTID does.
+        xdr::writer w;
+        c.sequence(w, ++c.seq);
+        c.op(w, op_exchange_id);
+        w.fixed("verifier");
+        w.opaque(c.owner);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
+        result r = c.run(w.out(), 2);
+        skip_sequence(r);
+        CHECK(r.next(op_exchange_id, ok));
+    }
+    const auto destroy = [&c](uint64_t id)
+    {
+        xdr::writer w;
+        c.op(w, op_destroy_clientid);
+        w.u64(id);
+        result r = c.run(w.out(), 1);
+        return r.status;
+    };
+    CHECK(destroy(c.client_id + 1000) == stale_clientid);
+    CHECK(destroy(c.client_id) == clientid_busy);
+    {
+        // SECINFO_NO_NAME consumes the current filehandle; its parent style at the root names nothing.
+        xdr::writer w;
+        c.sequence(w, ++c.seq);
+        c.op(w, op_putrootfh);
+        c.op(w, op_secinfo_no_name);
+        w.u32(0);
+        c.op(w, op_getfh);
+        result r = c.run(w.out(), 4);
+        skip_sequence(r);
+        REQUIRE(r.next(op_putrootfh, ok));
+        REQUIRE(r.next(op_secinfo_no_name, ok));
+        for (uint32_t k = r.r->u32(); k; --k)
+            if (r.r->u32() == oncrpc::rpcsec_gss)
+            {
+                r.r->opaque(64);
+                r.r->u32();
+                r.r->u32();
+            }
+        CHECK(r.next(op_getfh, nofilehandle));
+        xdr::writer p;
+        c.sequence(p, ++c.seq);
+        c.op(p, op_putrootfh);
+        c.op(p, op_secinfo_no_name);
+        p.u32(1);
+        result q = c.run(p.out(), 3);
+        skip_sequence(q);
+        REQUIRE(q.next(op_putrootfh, ok));
+        CHECK(q.next(op_secinfo_no_name, noent));
+    }
+    {
+        // RECLAIM_COMPLETE of one file system is not the client's own: that one still answers OK, and only then
+        // COMPLETE_ALREADY.
+        const auto reclaim = [&c](bool one_fs)
+        {
+            xdr::writer w;
+            c.sequence(w, ++c.seq);
+            c.op(w, op_putrootfh);
+            c.op(w, op_reclaim_complete);
+            w.boolean(one_fs);
+            result r = c.run(w.out(), 3);
+            skip_sequence(r);
+            REQUIRE(r.next(op_putrootfh, ok));
+            CHECK(r.r->u32() == op_reclaim_complete);
+            return r.r->u32();
+        };
+        CHECK(reclaim(true) == ok);
+        CHECK(reclaim(false) == ok);
+        CHECK(reclaim(false) == complete_already);
+    }
+}

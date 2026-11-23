@@ -702,9 +702,18 @@ void connection::step(std::shared_ptr<compound> c)
         done(c, opnum, op_not_in_session);
         return;
     }
-    if (c->ops_done > 0 && (opnum == op_sequence || (sessionless && opnum != op_destroy_session)))
+    // One of those without SEQUENCE before it is the COMPOUND's only op: with more after it, it is NOT_ONLY_OP
+    // itself, as is whatever would follow it. After
+    // SEQUENCE, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION and DESTROY_CLIENTID may run (RFC 8881 18.35.3, 18.36.3,
+    // 18.37.3, 18.50.3); BIND_CONN_TO_SESSION never (18.34.3), and SEQUENCE comes first or not at all.
+    if ((c->ops_done == 0 && sessionless && c->ops_left > 0) || (c->ops_done > 0 && !c->sequenced))
     {
-        done(c, opnum, c->ops_done && opnum == op_sequence ? sequence_pos : not_only_op);
+        done(c, opnum, not_only_op);
+        return;
+    }
+    if (c->ops_done > 0 && (opnum == op_sequence || opnum == op_bind_conn_to_session))
+    {
+        done(c, opnum, opnum == op_sequence ? sequence_pos : not_only_op);
         return;
     }
     // NFSv4.2's operations are not in 4.1.
@@ -728,10 +737,30 @@ void connection::step(std::shared_ptr<compound> c)
         case op_destroy_clientid:
         {
             const uint64_t id = c->args.u64();
-            if (const auto cl = m_st.clients.find(id); cl != m_st.clients.end())
-                m_st.forget(cl->second.owner);
-            m_st.clients.erase(id);
-            std::erase_if(m_st.sessions, [id](const auto& p) { return p.second.client == id; });
+            if (!c->args.ok())
+            {
+                done(c, opnum, badxdr);
+                return;
+            }
+            // A client ID this server never gave or has let go is a stale one; one that still has a session or
+            // state is busy (RFC 8881 18.50.3): DESTROY_SESSION and CLOSE first.
+            const auto cl = m_st.clients.find(id);
+            if (cl == m_st.clients.end())
+            {
+                done(c, opnum, stale_clientid);
+                return;
+            }
+            const bool sessions = std::any_of(m_st.sessions.begin(), m_st.sessions.end(),
+                                              [id](const auto& p) { return p.second.client == id; });
+            const bool states = std::any_of(m_st.states.begin(), m_st.states.end(),
+                                            [id](const auto& p) { return p.second.client == id; });
+            if (sessions || states)
+            {
+                done(c, opnum, clientid_busy);
+                return;
+            }
+            m_st.forget(cl->second.owner);
+            m_st.clients.erase(cl);
             done(c, opnum, ok);
             return;
         }
@@ -763,7 +792,13 @@ void connection::step(std::shared_ptr<compound> c)
         case op_reclaim_complete:
         {
             // What this client had before the start is back: the grace period ends once every such client says so.
-            c->args.boolean();
+            // Of one file system (rca_one_fs), as after a migration, which this server does not do: nothing to end,
+            // and not the client's own RECLAIM_COMPLETE (RFC 8881 18.51.3).
+            if (c->args.boolean())
+            {
+                done(c, opnum, !c->args.ok() ? badxdr : c->has_cur ? ok : nofilehandle);
+                return;
+            }
             const auto s = m_st.sessions.find(c->session);
             const auto cl = s == m_st.sessions.end() ? m_st.clients.end() : m_st.clients.find(s->second.client);
             if (cl == m_st.clients.end())
@@ -784,10 +819,30 @@ void connection::step(std::shared_ptr<compound> c)
         case op_secinfo_no_name:
         case op_secinfo:
         {
+            uint32_t style = 0;
             if (opnum == op_secinfo)
                 c->args.opaque(255);
             else
-                c->args.u32();
+                style = c->args.u32();
+            if (!c->args.ok())
+            {
+                done(c, opnum, badxdr);
+                return;
+            }
+            if (!c->has_cur)
+            {
+                done(c, opnum, nofilehandle);
+                return;
+            }
+            // SECINFO_STYLE4_PARENT of the root has no parent to name.
+            if (opnum == op_secinfo_no_name && style == 1 && c->cur.pseudo_root)
+            {
+                done(c, opnum, noent);
+                return;
+            }
+            // Both consume the current filehandle (RFC 8881 2.6.3.1.1.8): what a client asks next names its own.
+            c->has_cur = false;
+            c->cur = fh{};
             // Kerberos first where the storage takes tickets (krb5p, krb5i, krb5: RPCSEC_GSS over RFC 4121's
             // mechanism), then AUTH_SYS.
             xdr::writer w;
