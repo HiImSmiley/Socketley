@@ -192,7 +192,7 @@ TEST_CASE("what protects a share's files: audit, av, worm and audit_targets")
 {
     share_set s;
     std::string why;
-    REQUIRE(parse_shares("audit_targets = siem, log\n[a]\naudit = all\nav = off\nworm = 10y\n[b]\n", s, why));
+    REQUIRE(parse_shares("audit_targets = siem, log\n[akten]\naudit = all\nav = off\nworm = 10y\n[other]\n", s, why));
     CHECK(s.audit_targets == std::vector<std::string>{"siem", "log"});
     using socketley::storage::share_audit_all;
     using socketley::storage::share_audit_writes;
@@ -214,7 +214,7 @@ TEST_CASE("veto, extensions_denied, hide_dot, max_file, home, recycle and quota"
 {
     share_set s;
     std::string why;
-    REQUIRE(parse_shares("[a]\nveto = /*.tmp/.DS_Store/\nextensions_denied = .EXE, js\nhide_dot = on\n"
+    REQUIRE(parse_shares("[ablage]\nveto = /*.tmp/.DS_Store/\nextensions_denied = .EXE, js\nhide_dot = on\n"
                          "max_file = 10G\nhome = on\nrecycle = 30d\nquota = 500G\n", s, why));
     const auto& r = s.shares[0];
     CHECK(r.veto == std::vector<std::string>{"*.tmp", ".DS_Store"});
