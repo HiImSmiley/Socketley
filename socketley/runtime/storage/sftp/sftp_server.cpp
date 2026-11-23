@@ -570,7 +570,7 @@ void session::do_open(const req_ptr& q)
             return;
         }
         const bool fresh = !exists || (pflags & pf_trunc);
-        const auto open_it = [this, alive, q, t, writable, readable, pflags](std::shared_ptr<fs::staging> st)
+        const auto open_it = [this, alive, q, t, writable, readable, exists, pflags](std::shared_ptr<fs::staging> st)
         {
             fs::open_ask ask;
             ask.uses = (readable ? fs::use_read : 0) | (writable ? fs::use_write : 0);
