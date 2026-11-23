@@ -5,7 +5,9 @@
 # SOCKETLEY_SEARCH_SDKS names a directory holding sdk/<lang> (the SDK checked out at the tag its list names) and
 # tools/ (the toolchains: go, rust, ruby, jdk, dotnet, swift, dart-sdk; node_modules in sdk/js, the venv beside, the
 # PHP extensions in phpext).  Without it, or without the language's, the test is skipped with a notice.
-# SDK_URL runs the suite against a server already up instead (key masterKey): Meilisearch itself, for the list.
+# SDK_URL runs the suite against a server already up instead: Meilisearch itself started with --master-key $SDK_KEY,
+# for the list.  The suites hardcode the key `masterKey`, shorter than the 16 characters --keys asks for, so each runs
+# on a copy whose integration tests name SDK_KEY instead (unit tests with mocked answers keep theirs).
 # SDK_KEEP=<dir> keeps the suite's raw output and the ids it failed there.
 
 sdk_main() {
@@ -17,6 +19,7 @@ sdk_main() {
     fi
     SDK_SRC="$sdks/sdk/$lang" SDK_TOOLS="$sdks/tools" SDK_DIR=$sdks
     local known="$HERE/search_sdk_known/$lang.txt"
+    SDK_KEY=${SDK_KEY:-masterKey0123456789}
     OUT=$(mktemp -d)
     local url=${SDK_URL:-}
     if [ -z "$url" ]; then
@@ -25,7 +28,7 @@ sdk_main() {
         P=$((SL_PORT_BASE+1990))
         trap 'daemon_stop; rm -rf "$OUT"' EXIT
         daemon_start "$BIN"
-        printf 'admin masterKey admin\n' >"$T/keys"
+        printf 'admin %s admin\n' "$SDK_KEY" >"$T/keys"
         "$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" -s >/dev/null 2>&1 ||
             { echo "  FAIL: create: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
         url="http://127.0.0.1:$P"
@@ -59,15 +62,26 @@ sdk_main() {
 
 # ---- each suite run, its raw output left in $OUT ----
 
+# A copy of the SDK in $OUT/src, `masterKey` quoted in the files and directories given replaced by SDK_KEY; cd's there.
+sdk_copy() {
+    mkdir -p "$OUT/src" && tar -C "$SDK_SRC" --exclude=.git -cf - . | tar -C "$OUT/src" -xf - || return 1
+    cd "$OUT/src" || return 1
+    local f
+    for f in "$@"; do
+        grep -rlE "[\"']masterKey[\"']" "$f" | xargs -r sed -i -E "s/([\"'])masterKey([\"'])/\1$SDK_KEY\2/g"
+    done
+    ! grep -rqE "[\"']masterKey[\"']" "$@"
+}
+
 sdk_run_go() {
-    cd "$SDK_SRC" && PATH="$SDK_TOOLS/go/bin:$PATH" GOPATH="$SDK_TOOLS/gopath" GOCACHE="$SDK_TOOLS/gocache" \
+    sdk_copy integration/main_test.go && PATH="$SDK_TOOLS/go/bin:$PATH" GOPATH="$SDK_TOOLS/gopath" GOCACHE="$SDK_TOOLS/gocache" \
         GOTOOLCHAIN=local MEILISEARCH_URL="$1" go test -count=1 -p 1 -json -timeout 60m ./integration/ >"$OUT/raw.json"
 }
 
 sdk_run_rust() {
     cd "$SDK_SRC" && RUSTUP_HOME="$SDK_TOOLS/rust/rustup" CARGO_HOME="$SDK_TOOLS/rust/cargo" \
         PATH="$SDK_TOOLS/rust/cargo/bin:$PATH" CARGO_TARGET_DIR="$SDK_TOOLS/rust-target" MEILISEARCH_URL="$1" \
-        MEILISEARCH_API_KEY=masterKey cargo test --no-fail-fast -- --test-threads=4 >"$OUT/raw.txt" 2>&1
+        MEILISEARCH_API_KEY="$SDK_KEY" cargo test --no-fail-fast -- --test-threads=4 >"$OUT/raw.txt" 2>&1
 }
 
 sdk_ruby_env() {
@@ -80,31 +94,33 @@ sdk_ruby_env() {
 sdk_run_ruby() {
     local hp=${1#http://}
     sdk_ruby_env
-    cd "$SDK_SRC" && ruby "$SDK_TOOLS/ruby/bin/bundle" install --quiet &&
+    sdk_copy spec/spec_helper.rb && ruby "$SDK_TOOLS/ruby/bin/bundle" install --quiet &&
         MEILISEARCH_URL=${hp%:*} MEILISEARCH_PORT=${hp##*:} ruby "$SDK_TOOLS/ruby/bin/bundle" exec rspec \
             --format json --out "$OUT/raw.json"
 }
 
 sdk_run_java() {
-    cd "$SDK_SRC" && rm -rf build/test-results/integrationTest &&
+    sdk_copy src/test/java/com/meilisearch/integration && rm -rf build/test-results/integrationTest &&
         JAVA_HOME="$SDK_TOOLS/jdk" GRADLE_USER_HOME="$SDK_TOOLS/gradle-home" MEILISEARCH_HOST="$1" \
             ./gradlew --no-daemon -q integrationTest --continue
     cp -r build/test-results/integrationTest "$OUT/xml"
 }
 
 sdk_run_dotnet() {
-    cd "$SDK_SRC" && DOTNET_ROOT="$SDK_TOOLS/dotnet" PATH="$SDK_TOOLS/dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    sdk_copy tests/Meilisearch.Tests/Fixtures/MeilisearchClientFixture.cs tests/Meilisearch.Tests/TenantTokenTests.cs &&
+        DOTNET_ROOT="$SDK_TOOLS/dotnet" PATH="$SDK_TOOLS/dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1 \
         DOTNET_NOLOGO=1 NUGET_PACKAGES="$SDK_TOOLS/nuget" MEILISEARCH_URL="$1/" \
         dotnet test tests/Meilisearch.Tests --logger "trx;LogFileName=$OUT/raw.trx"
 }
 
+# --parallel with one worker: SwiftPM writes the xUnit file only for a parallel run, and the tests share the server.
 sdk_run_swift() {
-    cd "$SDK_SRC" && PATH="$SDK_TOOLS/swift/usr/bin:$PATH" MEILISEARCH_URL="$1" \
-        swift test --scratch-path "$SDK_TOOLS/swift-build" --xunit-output "$OUT/raw.xml"
+    sdk_copy Tests/MeiliSearchIntegrationTests && PATH="$SDK_TOOLS/swift/usr/bin:$PATH" MEILISEARCH_URL="$1" \
+        swift test --scratch-path "$SDK_TOOLS/swift-build" --parallel --num-workers 1 --xunit-output "$OUT/raw.xml"
 }
 
 sdk_run_dart() {
-    cd "$SDK_SRC" && PATH="$SDK_TOOLS/dart-sdk/bin:$PATH" PUB_CACHE="$SDK_TOOLS/pub-cache" dart pub get >/dev/null &&
+    sdk_copy test/utils/client.dart && PATH="$SDK_TOOLS/dart-sdk/bin:$PATH" PUB_CACHE="$SDK_TOOLS/pub-cache" dart pub get >/dev/null &&
         PATH="$SDK_TOOLS/dart-sdk/bin:$PATH" PUB_CACHE="$SDK_TOOLS/pub-cache" MEILISEARCH_URL="$1" \
             dart test --concurrency=1 --reporter json >"$OUT/raw.json"
 }
@@ -112,7 +128,8 @@ sdk_run_dart() {
 sdk_run_js() {
     local w="$OUT/work"
     mkdir -p "$w" && cp -r "$SDK_SRC/src" "$SDK_SRC/tests" "$SDK_SRC/package.json" "$SDK_SRC/vite.config.ts" \
-        "$SDK_SRC/tsconfig.json" "$w/" && ln -s "$SDK_SRC/node_modules" "$w/node_modules"
+        "$SDK_SRC/tsconfig.json" "$w/" && ln -s "$SDK_SRC/node_modules" "$w/node_modules" &&
+        sed -i "s/^const MASTER_KEY = \"masterKey\";/const MASTER_KEY = \"$SDK_KEY\";/" "$w/tests/utils/meilisearch-test-utils.ts"
     cd "$w" && MEILISEARCH_URL="$1" MEILISEARCH_URL_2="http://127.0.0.1:9" node node_modules/vitest/vitest.mjs run \
         --reporter=junit --outputFile.junit="$OUT/raw.xml"
 }
@@ -120,6 +137,7 @@ sdk_run_js() {
 sdk_run_python() {
     local w="$OUT/work"
     mkdir -p "$w" && cp -r "$SDK_SRC/tests" "$SDK_SRC/datasets" "$w/" && printf '[pytest]\n' >"$w/pytest.ini"
+    sed -i "s/^MASTER_KEY = \"masterKey\"/MASTER_KEY = \"$SDK_KEY\"/" "$w/tests/common.py"
     # wait_for_task measures with datetime.now(); a wall clock stepped back by NTP makes it time out at once.
     cat >>"$w/tests/conftest.py" <<'PY'
 
@@ -137,6 +155,7 @@ PY
 
 sdk_run_php() {
     cd "$SDK_SRC" && PHP_INI_SCAN_DIR="/etc/php/8.3/cli/conf.d:$SDK_DIR/phpext/conf.d" MEILISEARCH_URL="$1" \
+        MEILISEARCH_API_KEY="$SDK_KEY" \
         php vendor/bin/phpunit --log-junit "$OUT/raw.xml"
 }
 
