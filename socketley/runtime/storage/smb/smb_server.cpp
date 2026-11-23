@@ -268,9 +268,8 @@ std::string full_ea_list(const std::vector<std::pair<std::string, std::string>>&
     std::string out;
     for (size_t i = 0; i < eas.size(); ++i)
     {
-        std::string name = eas[i].first;
-        for (char& ch : name)
-            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        // As kept (S3 metadata names are lower case): Windows matches EA names without case, Linux's getfattr -n with.
+        const std::string& name = eas[i].first;
         const size_t start = out.size();
         const std::string& value = eas[i].second;
         if (name.size() > 255 || value.size() > 0xFFFF)

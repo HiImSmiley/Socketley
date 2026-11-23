@@ -100,7 +100,8 @@ if command -v mount.cifs >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
         >"$T/mount.out" 2>&1 || { echo "  FAIL [mount]: $(cat "$T/mount.out")"; exit 1; }
     if command -v setfattr >/dev/null 2>&1; then
         setfattr -n user.colour -v blue "$MNT/a.txt"
-        check "an xattr set on cifs reads back" "$(getfattr --only-values -n user.colour "$MNT/a.txt" 2>/dev/null)" blue
+        check "an xattr set on cifs reads back by its name" "$(getfattr --only-values -n user.colour "$MNT/a.txt" 2>/dev/null)" blue
+        check "and lists under it, its case kept" "$(getfattr -d "$MNT/a.txt" 2>/dev/null | grep -c '^user.colour=')" 1
         check "and is the object's x-amz-meta-colour" "$(s3 "$ANN" -I "$U/fotos/a.txt" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-amz-meta-colour" {print $2}')" blue
         mv "$MNT/a.txt" "$MNT/c.txt"
         check "a rename keeps it" "$(getfattr --only-values -n user.colour "$MNT/c.txt" 2>/dev/null)" blue
