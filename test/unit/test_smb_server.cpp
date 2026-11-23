@@ -1964,3 +1964,47 @@ TEST_CASE("a file overwritten keeps its old version until its close; a file made
     CHECK(c.store.objects["fresh.txt"].empty());
     REQUIRE(c.close(id) == status::success);
 }
+
+TEST_CASE("a read-only file is not deleted: opened to be (delete on close) or marked so, STATUS_CANNOT_DELETE")
+{
+    client c;
+    c.negotiate({dialect_311});
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect("files") == status::success);
+    // FileBasicInformation: four times left as they are (0), then the attributes.
+    const auto set_attributes = [&c](const file_id& id, uint32_t attributes)
+    {
+        std::string info(32, '\0');
+        p32(info, attributes);
+        p32(info, 0);
+        std::string b;
+        p16(b, 33);
+        b += static_cast<char>(info_file);
+        b += static_cast<char>(fi_basic);
+        p32(b, static_cast<uint32_t>(info.size()));
+        p16(b, 64 + 32);
+        p16(b, 0);
+        p32(b, 0);
+        b += client::id_bytes(id);
+        header h;
+        c.send(cmd::set_info, b + info, h);
+        return h.status;
+    };
+    file_id f;
+    REQUIRE(c.create("kept.txt", disp_overwrite_if, 0, f) == status::success);
+    REQUIRE(c.write(f, 0, "keep me") == status::success);
+    REQUIRE(set_attributes(f, attr_readonly | attr_archive) == status::success);
+    REQUIRE(c.close(f) == status::success);
+    file_id g;
+    CHECK(c.create("kept.txt", disp_open, opt_delete_on_close, g, 0x00010000) == status::cannot_delete);
+    REQUIRE(c.create("kept.txt", disp_open, 0, g, 0x00010000 | 0x00000100) == status::success);
+    CHECK(c.set_delete(g) == status::cannot_delete);
+    REQUIRE(c.close(g) == status::success);
+    CHECK(c.store.objects.count("kept.txt") == 1);
+    // Writable again, it goes.
+    REQUIRE(c.create("kept.txt", disp_open, 0, g, 0x00010000 | 0x00000100) == status::success);
+    REQUIRE(set_attributes(g, attr_archive) == status::success);
+    CHECK(c.set_delete(g) == status::success);
+    REQUIRE(c.close(g) == status::success);
+    CHECK(c.store.objects.count("kept.txt") == 0);
+}

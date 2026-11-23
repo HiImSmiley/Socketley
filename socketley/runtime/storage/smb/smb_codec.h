@@ -57,6 +57,7 @@ inline constexpr uint32_t buffer_too_small        = 0xC0000023;
 inline constexpr uint32_t object_name_invalid     = 0xC0000033;
 inline constexpr uint32_t object_name_not_found   = 0xC0000034;
 inline constexpr uint32_t object_name_collision   = 0xC0000035;
+inline constexpr uint32_t cannot_delete           = 0xC0000121;
 inline constexpr uint32_t object_path_not_found   = 0xC000003A;
 inline constexpr uint32_t not_found               = 0xC0000225;
 inline constexpr uint32_t sharing_violation       = 0xC0000043;

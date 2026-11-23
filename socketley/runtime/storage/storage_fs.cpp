@@ -4601,6 +4601,8 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
         fs::node n;
         n.err = fs::fs_err::ok;
         n.directory = true;
+        // The share's root has no marker of its own: its bucket's making is its time, not 1970.
+        n.mtime_ms = m_run.m_store.bucket_created_ms(s.bucket);
         cb(n);
         return;
     }
@@ -4625,7 +4627,7 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
         list_query q;
         q.prefix   = key + "/";
         q.max_keys = 1;
-        m_run.m_node.list(s.bucket, q, [s, key, cb](st r2, list_page p)
+        m_run.m_node.list(s.bucket, q, [this, s, key, cb](st r2, list_page p)
         {
             fs::node n;
             if (r2 == st::ok && (!p.objects.empty() || !p.prefixes.empty()))
@@ -4636,6 +4638,8 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
                 n.file_id = id_of(s.bucket, key + "/");
                 if (!p.objects.empty() && p.objects.front().key == key + "/")
                     n.mtime_ms = p.objects.front().meta.mtime_ms;
+                else
+                    n.mtime_ms = m_run.m_store.bucket_created_ms(s.bucket);
             }
             cb(n);
         });
@@ -4660,7 +4664,7 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
         q.resume_at  = cursor;
         q.has_resume = true;
     }
-    m_run.m_node.list(s.bucket, q, [s, folder, cb](st r, list_page p)
+    m_run.m_node.list(s.bucket, q, [this, s, folder, cb](st r, list_page p)
     {
         if (r != st::ok)
         {
@@ -4697,7 +4701,42 @@ void storage_backing::list(const fs::who& w, const fs::share& s, std::string fol
             dot_hidden(s, e.name, e.n);
             out.push_back(std::move(e));
         }
-        cb(fs::fs_err::ok, std::move(out), p.truncated ? p.resume_at : std::string{});
+        std::string next = p.truncated ? p.resume_at : std::string{};
+        // A folder of the listing is a prefix and has no time; its marker's is it, else the bucket's making, as
+        // stat() gives -- a client shows 1970 for a folder of none (SMB QUERY_DIRECTORY, NFS READDIR, SFTP).
+        std::vector<size_t> folders;
+        for (size_t k = 0; k < out.size(); ++k)
+            if (out[k].n.directory)
+                folders.push_back(k);
+        if (folders.empty())
+        {
+            cb(fs::fs_err::ok, std::move(out), std::move(next));
+            return;
+        }
+        struct pending
+        {
+            std::vector<fs::entry> out;
+            std::string next;
+            size_t left{0};
+            std::function<void(fs::fs_err, std::vector<fs::entry>, std::string)> cb;
+        };
+        auto pd = std::make_shared<pending>();
+        pd->out = std::move(out);
+        pd->next = std::move(next);
+        pd->left = folders.size();
+        pd->cb = cb;
+        const int64_t made = m_run.m_store.bucket_created_ms(s.bucket);
+        for (const size_t k : folders)
+        {
+            pd->out[k].n.mtime_ms = made;
+            m_run.m_store.stat_object(s.bucket, folder + pd->out[k].name + "/", [pd, k](st r2, const object_meta& m)
+            {
+                if (r2 == st::ok && !is_delete_marker(m) && m.mtime_ms)
+                    pd->out[k].n.mtime_ms = m.mtime_ms;
+                if (--pd->left == 0)
+                    pd->cb(fs::fs_err::ok, std::move(pd->out), std::move(pd->next));
+            });
+        }
     });
 }
 
@@ -5387,7 +5426,17 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
                     t->cb(r != st::ok ? err_of(r) : fs::fs_err::exists);
                     return;
                 }
-                list_tree(t, {});
+                // Nor onto a file's name.
+                m_run.m_store.stat_object(t->s.bucket, t->to.substr(0, t->to.size() - 1),
+                                          [this, t](st r2, const object_meta& there)
+                {
+                    if (r2 == st::ok && !is_delete_marker(there))
+                    {
+                        t->cb(fs::fs_err::exists);
+                        return;
+                    }
+                    list_tree(t, {});
+                });
             });
         });
         return;
@@ -5397,90 +5446,103 @@ void storage_backing::move(const fs::who& w, const fs::share& s, std::string fro
         cb(fs::fs_err::access);
         return;
     }
-    m_run.m_store.stat_object(s.bucket, from, [this, w, c, s, from, to, replace, cb](st r, const object_meta& m)
+    // Not onto a folder's name: a file and a folder of one name in one folder is what no client can show. Windows
+    // refuses it, as a collision or, asked to replace, as access denied (MS-FSA 2.1.5.15.12).
+    list_query folder_probe;
+    folder_probe.prefix = to + "/";
+    folder_probe.max_keys = 1;
+    m_run.m_node.list(s.bucket, folder_probe, [this, w, c, s, from, to, replace, cb](st pr, list_page pp)
     {
-        if (r != st::ok)
+        if (pr != st::ok || !pp.objects.empty() || !pp.prefixes.empty())
         {
-            cb(err_of(r));
+            cb(pr != st::ok ? err_of(pr) : replace ? fs::fs_err::access : fs::fs_err::exists);
             return;
         }
-        if (!m_run.app_allowed(c, "GET", s.bucket, from, {}, &m) || m_run.worm_refuses(w, s, from, m, "rename"))
+        m_run.m_store.stat_object(s.bucket, from, [this, w, c, s, from, to, replace, cb](st r, const object_meta& m)
         {
-            cb(fs::fs_err::access);
-            return;
-        }
-        // A bucket that keeps versions keeps the file's under its old name, which the store's move cannot: the new
-        // name is a copy of the file as it is -- its metadata, tags, file id and fs part, so its streams and attributes
-        // go with it -- and the old name gets a delete marker, its versions behind it (share_P76 8.2.3's marker naming
-        // the new key is not there yet). A body stored sealed, packed or in a tier is not copied so.
-        if (m_run.m_store.bucket_versioning(s.bucket) != versioning::off)
-        {
-            if (is_encrypted(m) || is_compressed(m) || is_tiered(m))
+            if (r != st::ok)
             {
-                cb(fs::fs_err::not_supported);
+                cb(err_of(r));
                 return;
             }
-            const auto copy = [this, c, s, from, to, cb]()
+            if (!m_run.app_allowed(c, "GET", s.bucket, from, {}, &m) || m_run.worm_refuses(w, s, from, m, "rename"))
             {
-                m_run.m_store.open_object(s.bucket, from, 0, [this, c, s, from, to, cb](open_result o)
+                cb(fs::fs_err::access);
+                return;
+            }
+            // A bucket that keeps versions keeps the file's under its old name, which the store's move cannot: the new
+            // name is a copy of the file as it is -- its metadata, tags, file id and fs part, so its streams and attributes
+            // go with it -- and the old name gets a delete marker, its versions behind it (share_P76 8.2.3's marker naming
+            // the new key is not there yet). A body stored sealed, packed or in a tier is not copied so.
+            if (m_run.m_store.bucket_versioning(s.bucket) != versioning::off)
+            {
+                if (is_encrypted(m) || is_compressed(m) || is_tiered(m))
                 {
-                    if (o.fd >= 0)
-                        m_run.m_loop.close_fd(o.fd);
-                    if (o.status != st::ok)
+                    cb(fs::fs_err::not_supported);
+                    return;
+                }
+                const auto copy = [this, c, s, from, to, cb]()
+                {
+                    m_run.m_store.open_object(s.bucket, from, 0, [this, c, s, from, to, cb](open_result o)
                     {
-                        cb(err_of(o.status));
-                        return;
-                    }
-                    object_meta meta;
-                    meta.content_type = o.meta.content_type;
-                    for (const auto& [k, v] : o.meta.extra)
-                        if (k.starts_with("x-amz-meta-") || k == "cache-control" || k == "content-disposition" ||
-                            k == "content-encoding" || k == "content-language" || k == "expires")
-                            meta.extra.push_back({k, v});
-                    set_tags_extra(meta, tags_of(o.meta));
-                    // The same file: its id (recorded, or the one its old name gives), under which its streams lie.
-                    set_file_id(meta, file_id_of(o.meta, s.bucket, from));
-                    set_fs_extra(meta, o.fs);
-                    m_run.m_store.copy(s.bucket, from, std::string(), s.bucket, to, std::move(meta),
-                                       checksum_algo::none, [this, s, from, to, cb](put_result pr)
-                    {
-                        if (pr.status != st::ok)
+                        if (o.fd >= 0)
+                            m_run.m_loop.close_fd(o.fd);
+                        if (o.status != st::ok)
                         {
-                            cb(err_of(pr.status));
+                            cb(err_of(o.status));
                             return;
                         }
-                        m_run.notify_put(s.bucket, to, pr.meta);
-                        m_run.m_store.remove_version(s.bucket, from, {}, [this, s, from, cb](remove_result rr)
+                        object_meta meta;
+                        meta.content_type = o.meta.content_type;
+                        for (const auto& [k, v] : o.meta.extra)
+                            if (k.starts_with("x-amz-meta-") || k == "cache-control" || k == "content-disposition" ||
+                                k == "content-encoding" || k == "content-language" || k == "expires")
+                                meta.extra.push_back({k, v});
+                        set_tags_extra(meta, tags_of(o.meta));
+                        // The same file: its id (recorded, or the one its old name gives), under which its streams lie.
+                        set_file_id(meta, file_id_of(o.meta, s.bucket, from));
+                        set_fs_extra(meta, o.fs);
+                        m_run.m_store.copy(s.bucket, from, std::string(), s.bucket, to, std::move(meta),
+                                           checksum_algo::none, [this, s, from, to, cb](put_result pr)
                         {
-                            if (rr.status == st::ok)
-                                m_run.notify_delete(s.bucket, from);
-                            cb(err_of(rr.status));
-                        });
-                    }, m_run.origin_of(*c), true);
+                            if (pr.status != st::ok)
+                            {
+                                cb(err_of(pr.status));
+                                return;
+                            }
+                            m_run.notify_put(s.bucket, to, pr.meta);
+                            m_run.m_store.remove_version(s.bucket, from, {}, [this, s, from, cb](remove_result rr)
+                            {
+                                if (rr.status == st::ok)
+                                    m_run.notify_delete(s.bucket, from);
+                                cb(err_of(rr.status));
+                            });
+                        }, m_run.origin_of(*c), true);
+                    });
+                };
+                if (replace)
+                {
+                    copy();
+                    return;
+                }
+                m_run.m_store.stat_object(s.bucket, to, [copy, cb](st r2, const object_meta& there)
+                {
+                    if (r2 == st::ok && !is_delete_marker(there))
+                        cb(fs::fs_err::exists);
+                    else
+                        copy();
                 });
-            };
-            if (replace)
-            {
-                copy();
                 return;
             }
-            m_run.m_store.stat_object(s.bucket, to, [copy, cb](st r2, const object_meta& there)
+            m_run.m_store.move(s.bucket, from, to, replace, m_run.origin_of(*c), [this, s, from, to, m, cb](st r2)
             {
-                if (r2 == st::ok && !is_delete_marker(there))
-                    cb(fs::fs_err::exists);
-                else
-                    copy();
+                if (r2 == st::ok)
+                {
+                    m_run.notify_delete(s.bucket, from);
+                    m_run.notify_put(s.bucket, to, m);
+                }
+                cb(err_of(r2));
             });
-            return;
-        }
-        m_run.m_store.move(s.bucket, from, to, replace, m_run.origin_of(*c), [this, s, from, to, m, cb](st r2)
-        {
-            if (r2 == st::ok)
-            {
-                m_run.notify_delete(s.bucket, from);
-                m_run.notify_put(s.bucket, to, m);
-            }
-            cb(err_of(r2));
         });
     });
 }

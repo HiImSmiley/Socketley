@@ -57,6 +57,11 @@ public:
             n.mtime_ms = 1'700'000'000'000;
             n.etag = std::to_string(std::hash<std::string>{}(it->second));
             n.file_id = std::hash<std::string>{}(key);
+            if (const auto a = attrs.find(key); a != attrs.end())
+            {
+                n.has_attrs = true;
+                n.attrs = a->second;
+            }
             if (const auto p = posix.find(key); p != posix.end())
             {
                 n.has_posix = true;
@@ -75,6 +80,21 @@ public:
             n.file_id = std::hash<std::string>{}(folder);
         }
         return n;
+    }
+
+    // Windows attributes as FileBasicInformation sets them (the times are not kept here).
+    std::map<std::string, uint32_t> attrs;
+    void set_basics(const who&, const share&, std::string key, int64_t, int64_t, int64_t, bool set_attrs,
+                    uint32_t a, std::function<void(fs_err)> cb) override
+    {
+        if (!objects.count(key))
+        {
+            cb(fs_err::not_found);
+            return;
+        }
+        if (set_attrs)
+            attrs[key] = a;
+        cb(fs_err::ok);
     }
 
     // A file by the id node_of gives it: the key it is under now.

@@ -400,6 +400,15 @@ Three more come with the fleet:
 - The mDNS responder's answer to a one-shot querier repeats its question whole: a
   question whose name pointed into the query's header was copied as the pointer,
   and the answer's question did not read.
+- Network drives (SMB, NFS, SFTP):
+  - A file renamed onto the name of a folder, or a folder onto the name of a
+    file, is now refused, as Windows and Samba refuse it. Before, it left a
+    file and a folder of one name side by side.
+  - Folders in a listing now show their own time, or the bucket's for one with
+    no marker and for the share's root, instead of 1970.
+  - Over SMB, a read-only file can no longer be deleted: deleting it answers
+    STATUS_CANNOT_DELETE, as Windows and Samba do.
+
 - NFS: a second OPEN of a file by the same open-owner now upgrades the first
   one. It gets the same stateid with the seqid advanced and the access of both
   (RFC 8881 18.16.3). Before, every OPEN got a state of its own. The Linux

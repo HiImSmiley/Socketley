@@ -3604,6 +3604,12 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
         const auto opened = [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, r](
                                 fs::node n2, bool fresh2, bool dir)
         {
+            // A read-only file is not opened to be deleted (MS-FSA 2.1.5.1.2.1), as Windows and Samba refuse it.
+            if (!dir && !fresh2 && (q.options & opt_delete_on_close) && (basics_of(n2).attributes & attr_readonly))
+            {
+                r(status::cannot_delete, {});
+                return;
+            }
             // The share modes first: what another open refuses, or refuses it, is a sharing violation.
             const std::string held = dir && !key.empty() && key.back() != '/' ? key + "/" : key;
             fs::open_ask ask;
@@ -5998,6 +6004,12 @@ void connection::do_set_info(const std::shared_ptr<work>& w, const header& h, ui
             if (del && !o->writable)
             {
                 r(status::access_denied, {});
+                return;
+            }
+            // Nor is a read-only file marked for it (MS-FSA 2.1.5.14.3).
+            if (del && !o->directory && (basics_of(o->n).attributes & attr_readonly))
+            {
+                r(status::cannot_delete, {});
                 return;
             }
             if (del && posix && !o->directory)
