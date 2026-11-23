@@ -101,7 +101,15 @@ TEST_CASE("every refusal names its line")
 TEST_CASE("a setting this socketley's drives do not act on yet is refused by name, never ignored")
 {
     CHECK(refusal("[okay]\nencrypt = required\n") == "line 2: encrypt is not taken yet by this socketley's network drives");
-    CHECK(refusal("[okay]\nlock_home = node1\n") == "line 2: lock_home is not taken yet by this socketley's network drives");
+}
+
+TEST_CASE("lock_home names one node, and a bucket's shares name at most one")
+{
+    CHECK(refusal("[okay]\nlock_home = node1\n") == "taken");
+    CHECK(refusal("[okay]\nlock_home = two words\n").starts_with("line 2: lock_home names one node of the cluster file"));
+    CHECK(refusal("[a]\nbucket = docs\nlock_home = n1\n[b]\nbucket = docs\nlock_home = n1\n") == "taken");
+    CHECK(refusal("[a]\nbucket = docs\nlock_home = n1\n[b]\nbucket = docs\nlock_home = n2\n").starts_with(
+        "the shares a and b of bucket docs name two lock homes"));
 }
 
 TEST_CASE("from names this machine and private networks only, SMB being served to no one on the internet")
