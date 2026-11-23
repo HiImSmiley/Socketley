@@ -10,6 +10,8 @@
 //   * a decode never reads past the bytes it was given, whole or cut at any length;
 //   * a batch the walk accepts has its records inside it, their count what the header says.
 //
+// The responses are what the stream's own Kafka client (mirrors, stream_kafka_client.cpp) decodes from another cluster.
+//
 // WHAT THIS TARGET DOES NOT COVER: what the broker does with a request (stream_run, stream_kafka.cpp), which needs a
 // ring; the records of compressed batches.
 
@@ -143,6 +145,45 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         case 60: pair<k::DescribeClusterRequest, k::DescribeClusterResponse>(body, vbyte, response); break;
         case 61: pair<k::DescribeProducersRequest, k::DescribeProducersResponse>(body, vbyte, response); break;
         case 75: pair<k::DescribeTopicPartitionsRequest, k::DescribeTopicPartitionsResponse>(body, vbyte, response); break;
+// The P2 and P3 APIs (transactions, cluster administration, share and streams groups) by their own key, which the
+// specification gives the message.
+#define API(n) case k::n##Request::api_key: pair<k::n##Request, k::n##Response>(body, vbyte, response); break
+        API(AddPartitionsToTxn);
+        API(AddOffsetsToTxn);
+        API(EndTxn);
+        API(WriteTxnMarkers);
+        API(TxnOffsetCommit);
+        API(CreateAcls);
+        API(DeleteAcls);
+        API(AlterReplicaLogDirs);
+        API(CreateDelegationToken);
+        API(RenewDelegationToken);
+        API(ExpireDelegationToken);
+        API(DescribeDelegationToken);
+        API(ElectLeaders);
+        API(AlterPartitionReassignments);
+        API(ListPartitionReassignments);
+        API(DescribeClientQuotas);
+        API(AlterClientQuotas);
+        API(DescribeUserScramCredentials);
+        API(AlterUserScramCredentials);
+        API(DescribeQuorum);
+        API(UpdateFeatures);
+        API(DescribeTransactions);
+        API(ListTransactions);
+        API(GetTelemetrySubscriptions);
+        API(PushTelemetry);
+        API(ListConfigResources);
+        API(ShareGroupHeartbeat);
+        API(ShareGroupDescribe);
+        API(ShareFetch);
+        API(ShareAcknowledge);
+        API(StreamsGroupHeartbeat);
+        API(StreamsGroupDescribe);
+        API(DescribeShareGroupOffsets);
+        API(AlterShareGroupOffsets);
+        API(DeleteShareGroupOffsets);
+#undef API
         case 127:
         {
             // The header every request opens with, then its body taken as a records field.
