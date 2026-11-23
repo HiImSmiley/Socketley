@@ -43,8 +43,11 @@ enum class fs_err : uint8_t
     too_large,
     // The file is to be removed once its last open closes, and opens no more (MS-FSA 2.1.5.1: STATUS_DELETE_PENDING).
     delete_pending,
+    // An open of the same application instance by another client, of a version not older, stays (MS-SMB2 3.3.5.9.15:
+    // STATUS_FILE_FORCED_CLOSED).
+    forced_closed,
 };
-inline constexpr fs_err fs_err_last = fs_err::delete_pending;
+inline constexpr fs_err fs_err_last = fs_err::forced_closed;
 
 // The status a WebDAV or HTTP client is answered for each, share_P76 8.2.8.
 inline int http_status(fs_err e)
@@ -77,6 +80,7 @@ inline int http_status(fs_err e)
         case fs_err::lease_elsewhere: return 409;
         case fs_err::too_large:       return 413;
         case fs_err::delete_pending:  return 404;
+        case fs_err::forced_closed:   return 409;
         case fs_err::io:            return 500;
     }
     return 500;
@@ -113,6 +117,7 @@ inline const char* name_of(fs_err e)
         case fs_err::lease_elsewhere: return "lease_elsewhere";
         case fs_err::too_large:       return "too_large";
         case fs_err::delete_pending:  return "delete_pending";
+        case fs_err::forced_closed:   return "forced_closed";
     }
     return "io";
 }

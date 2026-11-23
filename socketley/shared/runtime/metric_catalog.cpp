@@ -240,6 +240,8 @@ constexpr field storage_fields[] = {
     member("share_smb_compressed_out", storage_share_compressed, "direction", "out"),
     counter("share_smb_channels_bound", "socketley_storage_share_smb_channels_bound_total",
             "SMB connections bound to a session as a further channel (multichannel)."),
+    counter("share_smb_relayed_to_shard", "socketley_storage_share_smb_relayed_to_shard_total",
+            "SMB over QUIC connections taken by one shard and relayed to the shard that serves their client."),
     field{"share_commits_", storage_share_commits, "result", {}, merge::sum, true},
     field{"share_moves_", storage_share_moves, "kind", {}, merge::sum, true},
     field{"av_", storage_av, "result", {}, merge::sum, true},

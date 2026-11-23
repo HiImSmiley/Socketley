@@ -5032,6 +5032,11 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
     bw.flag(ask.overwrite);
     bw.flag(ask.directory);
     bw.flag(ask.may_wait);
+    bw.bytes(ask.app);
+    bw.flag(ask.app_versioned);
+    bw.u64(ask.app_high);
+    bw.u64(ask.app_low);
+    bw.bytes(ask.client);
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
     m_run.handle_call("H" + bw.take(), [this, alive, w, c, s, key, id, ask, cb, home, token](fs::fs_err e, std::string_view more)
     {
@@ -6233,6 +6238,7 @@ std::string storage_run::drive_stats()
         line("share_smb_compressed_in", c->compressed_in);
         line("share_smb_compressed_out", c->compressed_out);
         line("share_smb_channels_bound", c->channels_bound);
+        line("share_smb_relayed_to_shard", c->relayed_to_shard);
     }
     line("share_commits_ok", m_c.drive_commits_ok);
     line("share_commits_conflict", m_c.drive_commits_conflict);

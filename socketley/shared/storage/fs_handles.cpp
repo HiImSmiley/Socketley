@@ -161,7 +161,11 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, uint32_t uses, uin
                     m_opens.erase(std::string(key));
                 return fs_err::sharing;
             }
-    list.push_back({id, uses, shares, {}});
+    open_entry e;
+    e.id = id;
+    e.uses = uses;
+    e.shares = shares;
+    list.push_back(std::move(e));
     m_keys[id] = std::string(key);
     return fs_err::ok;
 }
@@ -437,6 +441,36 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
     if (!ask.lease.key.empty())
         if (const auto f = m_lease_files.find(ask.lease.key); f != m_lease_files.end() && f->second != k)
             return fs_err::lease_elsewhere;
+    // An application instance (MS-SMB2 3.3.5.9.13, .15): another client's opens of this key under it are closed for
+    // this one, wherever they are held, told to their shards as breaks are; one whose version is not older stays.
+    std::vector<uint64_t> forced_writers;
+    if (!ask.app.empty())
+        if (const auto mine = m_opens.find(k); mine != m_opens.end())
+        {
+            const auto same = [&ask](const open_entry& e) { return e.app == ask.app && e.client != ask.client; };
+            for (const open_entry& e : mine->second)
+                if (same(e) && ask.app_versioned && e.app_versioned &&
+                    (e.app_high > ask.app_high || (e.app_high == ask.app_high && e.app_low >= ask.app_low)))
+                    return fs_err::forced_closed;
+            std::vector<uint64_t> gone;
+            for (const open_entry& e : mine->second)
+                if (same(e))
+                {
+                    gone.push_back(e.id);
+                    // What it wrote on another shard is committed before the new open is answered (got.flush).
+                    if ((e.uses & use_write) && (e.id >> 48) != (id >> 48))
+                        forced_writers.push_back(e.id);
+                }
+            for (const uint64_t g : gone)
+            {
+                release(g);
+                lease_break b;
+                b.open = g;
+                b.key = k;
+                b.forced = true;
+                breaks.push_back(std::move(b));
+            }
+        }
     const auto op = m_opens.find(k);
     // `others`: an open of another lease, or of none, that reads, writes or deletes; an open of attributes alone
     // stands in nobody's way.
@@ -541,7 +575,8 @@ fs_err handle_table::admit(std::string_view key, uint64_t id, const open_ask& as
         for (const open_entry& e : op->second)
             if ((e.uses & use_write) && (e.id >> 48) != (id >> 48))
                 got.flush.push_back(e.id);
-    m_opens[k].push_back({id, uses, shares, held});
+    got.flush.insert(got.flush.end(), forced_writers.begin(), forced_writers.end());
+    m_opens[k].push_back({id, uses, shares, held, ask.app, ask.app_versioned, ask.app_high, ask.app_low, ask.client});
     m_keys[id] = k;
     return fs_err::ok;
 }

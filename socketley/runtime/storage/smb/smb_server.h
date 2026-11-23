@@ -59,6 +59,8 @@ struct smb_counters
     uint64_t breaks{0};
     // COMPRESSION_TRANSFORM_HEADER frames opened and sent; connections that became a channel of a session.
     uint64_t compressed_in{0}, compressed_out{0}, channels_bound{0};
+    // Connections this shard's QUIC endpoint took for a client another shard serves, relayed there.
+    uint64_t relayed_to_shard{0};
 };
 
 // Opens kept while their client is away (durable handles, MS-SMB2 3.3.5.9.6/7/10/12), by persistent id: who may take
@@ -359,6 +361,8 @@ private:
         // (SMB2_CREATE_APP_INSTANCE_ID and _VERSION), which a later open of the same instance from another client
         // closes it by (MS-SMB2 3.3.5.9.13).
         std::string client_guid;
+        // A parked open's commit under way, and what waits for it to be done.
+        std::shared_ptr<std::vector<std::function<void()>>> parked_commit;
         std::string app_id;
         bool        app_versioned{false};
         uint64_t    app_high{0}, app_low{0};
@@ -718,11 +722,10 @@ private:
     void finish_binding();
     // A persistent open's line in the durable table, written again as it is now (its locks included).
     void persist(const open& o);
-    // The opens of this shard of `key` in `share` under the application instance `app` that other clients made: closed,
-    // parked ones too; false where one of them has a version this one's does not pass (FILE_FORCED_CLOSED).
-    bool close_app_instance(const open& app, const std::string& share, const std::string& key);
     // An open closed by the server, as at the end of its connection: its writes made, its waits ended.
     void close_by_server(uint64_t vid);
+    // A parked open's sink for what shard 0's table tells it: closed for another client's open of its instance.
+    static void sink_parked(const std::shared_ptr<open>& o, const std::shared_ptr<durable_table>& table);
     // What a LOCK that was granted or an unlock that was done leaves a persistent open holding.
     void track_locks(open& o, const std::vector<fs::range_req>& ranges, bool unlock);
     std::map<uint64_t, waiting> m_pending;

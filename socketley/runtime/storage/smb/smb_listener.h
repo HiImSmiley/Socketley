@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 // SMB's port in the storage worker: the connections conn_server accepts and reads, each with its smb::connection,
 // Direct TCP frames cut out of what it read and handed over whole, and its answers written back. A frame whose answer
 // waits on the store holds the connection's reading until it is sent. And SMB over QUIC (MS-SMB2 2.1, share_P76
@@ -113,7 +114,16 @@ private:
         bool relayed{false};
         // Its shard is decided: by its first SMB2 NEGOTIATE, or as one a shard handed over.
         bool routed{false};
+        // A relayed connection's preamble as it came, which goes ahead of its bytes when it is handed to its shard.
+        std::string preamble;
     };
+    // The shard that serves every connection of the client whose SMB2 NEGOTIATE `frame` is (by its ClientGuid), or
+    // none for a frame that is no SMB2 NEGOTIATE: the one place a connection's shard is decided, by TCP, by the
+    // entrance's relay and by this shard's own QUIC endpoint alike.
+    std::optional<uint32_t> owner_of(std::string_view frame) const;
+    // The relay node's server, made when first asked: the entrance's relay listens on it, and the connections other
+    // shards relay here (their own QUIC clients') are adopted by it.
+    http::conn_server& relay_server();
 
     event_loop&       m_loop;
     runtime_instance& m_rt;
@@ -135,6 +145,9 @@ private:
     void reopen();
     uint64_t          m_refused{0};
     std::unique_ptr<quic_side> m_quic;
+    // This shard's own QUIC clients relayed to the shard of their ClientGuid: the local ends of their socket pairs.
+    std::unique_ptr<http::conn_hooks> m_pump_hooks;
+    std::unique_ptr<http::conn_server> m_pumps;
     std::unique_ptr<handover_box> m_box;
     uint32_t          m_shard{0}, m_shards{1};
     std::function<std::string(uint32_t)> m_box_path;

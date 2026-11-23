@@ -77,6 +77,9 @@ struct lease_break
     uint32_t    to{0};
     uint16_t    epoch{0};
     bool        ack{false};
+    // Not a break: the open is closed by the server, an open of its application instance by another client having
+    // taken its place (MS-SMB2 3.3.5.9.13), and is no longer in the table.
+    bool        forced{false};
 };
 
 // What an open asks of the table beside its share modes, and what it is given.
@@ -91,6 +94,13 @@ struct open_ask
     bool      directory{false};
     // It may wait for its breaks to be acknowledged; one that may not is admitted while they go on.
     bool      may_wait{true};
+    // The application instance it is made under (SMB2_CREATE_APP_INSTANCE_ID, 16 bytes; empty for none), its version
+    // where one is given, and the client making it (its ClientGuid): an open of the same key and instance by another
+    // client is closed for it, every shard's alike, or this one refused when that one's version is not older.
+    std::string app;
+    bool        app_versioned{false};
+    uint64_t    app_high{0}, app_low{0};
+    std::string client;
 };
 struct open_got
 {
@@ -122,6 +132,11 @@ struct open_entry
     uint32_t shares{0};
     // The lease it holds, empty for none.
     std::string lease;
+    // Its application instance, version and client (open_ask).
+    std::string app;
+    bool        app_versioned{false};
+    uint64_t    app_high{0}, app_low{0};
+    std::string client;
 };
 
 class handle_table

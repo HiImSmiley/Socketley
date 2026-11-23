@@ -419,6 +419,7 @@ uint32_t connection::status_of(fs::fs_err e) const
         case fs::fs_err::lease_elsewhere: return status::invalid_parameter;
         case fs::fs_err::too_large:     return status::file_too_large;
         case fs::fs_err::delete_pending: return status::delete_pending;
+        case fs::fs_err::forced_closed: return status::file_forced_closed;
         case fs::fs_err::virus:         return status::virus_infected;
         // An I/O that failed is the client's EIO, never a refusal it would read as a missing right.
         case fs::fs_err::io:            return status::unexpected_io_error;
@@ -769,55 +770,45 @@ connection* connection::holder_of(uint64_t sid) const
     return s != it->second->m_sessions.end() && s->second.valid && !s->second.guest ? it->second : nullptr;
 }
 
-bool connection::close_app_instance(const open& app, const std::string& share, const std::string& key)
+// A parked open hears from shard 0's table only that it is closed for another client's open of its application
+// instance (a lease break finds nobody to tell): its entry goes and it is let go of as its time running out would.
+void connection::sink_parked(const std::shared_ptr<open>& o, const std::shared_ptr<durable_table>& table)
 {
-    const auto same = [&](const open& o, const std::string& guid)
+    if (!o || !o->handle || o->app_id.empty())
+        return;
+    std::weak_ptr<durable_table> weak = table;
+    // Asked to commit what it wrote (before another client's open of its instance is answered): its staging made the
+    // file now, as its release would.
+    std::weak_ptr<open> wo = o;
+    o->handle->on_flush([wo](std::function<void()> done)
     {
-        return !o.app_id.empty() && o.app_id == app.app_id && o.key == key && o.persist_share == share && guid != app.client_guid;
-    };
-    // MS-SMB2 3.3.5.9.15: an open of a version not older than the one asking stays, and the CREATE fails.
-    const auto stays = [&app](const open& o)
-    {
-        return app.app_versioned && o.app_versioned && (o.app_high > app.app_high || (o.app_high == app.app_high && o.app_low >= app.app_low));
-    };
-    if (m_cfg.durable)
-        for (const auto& [id, e] : m_cfg.durable->parked)
-            if (const auto* o = static_cast<const open*>(e.open.get()); o && same(*o, o->client_guid) && stays(*o))
-                return false;
-    std::vector<connection*> others;
-    if (m_cfg.sessions)
-        for (const auto& [sid, c] : m_cfg.sessions->by_id)
-            if (c != this && std::find(others.begin(), others.end(), c) == others.end())
-                others.push_back(c);
-    for (connection* c : others)
-        for (const auto& [vid, o] : c->m_opens)
-            if (same(o, std::string(reinterpret_cast<const char*>(c->m_offer.client_guid.data()), 16)) && stays(o))
-                return false;
-    // Parked ones let go of as their time running out would; live ones closed by the server.
-    if (m_cfg.durable)
-        for (auto it = m_cfg.durable->parked.begin(); it != m_cfg.durable->parked.end();)
+        auto p = wo.lock();
+        if (p && p->parked_commit)
         {
-            const auto* o = static_cast<const open*>(it->second.open.get());
-            if (o && same(*o, o->client_guid))
-            {
-                auto release = std::move(it->second.release);
-                it = m_cfg.durable->parked.erase(it);
-                if (release)
-                    release();
-            }
-            else
-                ++it;
+            p->parked_commit->push_back(std::move(done));
+            return;
         }
-    for (connection* c : others)
+        if (!p || !p->staging || !p->dirty)
+        {
+            done();
+            return;
+        }
+        p->dirty = false;
+        p->staging->commit([done](fs::fs_err) { done(); });
+    });
+    o->handle->on_break([weak, id = o->id.persistent](const fs::lease_break& b)
     {
-        std::vector<uint64_t> gone;
-        for (const auto& [vid, o] : c->m_opens)
-            if (same(o, std::string(reinterpret_cast<const char*>(c->m_offer.client_guid.data()), 16)))
-                gone.push_back(vid);
-        for (const uint64_t vid : gone)
-            c->close_by_server(vid);
-    }
-    return true;
+        auto t = weak.lock();
+        if (!b.forced || !t)
+            return;
+        const auto it = t->parked.find(id);
+        if (it == t->parked.end())
+            return;
+        auto release = std::move(it->second.release);
+        t->parked.erase(it);
+        if (release)
+            release();
+    });
 }
 
 void connection::close_by_server(uint64_t vid)
@@ -1672,13 +1663,24 @@ void connection::closing()
                 set_deadline(*m_cfg.durable, o.id.persistent, e.expires_ms);
             const fs::share share = *sh;
             const fs::who who = who_of(o);
-            // A persistent open's writes are made the file now, so a worker that ends meanwhile loses none of them.
-            if (o.persistent && o.staging && o.dirty)
-            {
+            // A persistent open's writes are made the file now, so a worker that ends meanwhile loses none of them;
+            // a flush asked meanwhile waits for that commit (sink_parked).
+            const bool commit_now = o.persistent && o.staging && o.dirty;
+            if (commit_now)
                 o.dirty = false;
-                o.staging->commit([](fs::fs_err) {});
-            }
             auto parked = std::make_shared<open>(std::move(o));
+            if (commit_now)
+            {
+                parked->parked_commit = std::make_shared<std::vector<std::function<void()>>>();
+                std::weak_ptr<open> wp = parked;
+                parked->staging->commit([wp, waiters = parked->parked_commit](fs::fs_err)
+                {
+                    if (auto p = wp.lock())
+                        p->parked_commit.reset();
+                    for (auto& fn : *waiters)
+                        fn();
+                });
+            }
             fs::backing* store = &m_store;
             std::weak_ptr<durable_table> table = m_cfg.durable;
             e.release = [store, parked, share, who, table]()
@@ -1688,6 +1690,7 @@ void connection::closing()
                 release(*store, *parked, share, who);
             };
             e.open = parked;
+            sink_parked(parked, m_cfg.durable);
             m_cfg.durable->parked[parked->id.persistent] = std::move(e);
             continue;
         }
@@ -2371,6 +2374,7 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
                     forget();
                     release(*sp, *o, share, who);
                 };
+                sink_parked(o, t);
                 t->parked[rec.id] = std::move(pe);
             });
         });
@@ -3675,11 +3679,12 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                         app.app_low = c.data.size() >= 24 ? le64(c.data, 16) : 0;
                     }
                 }
-            if (!app.app_id.empty() && !close_app_instance(app, share.name, key))
-            {
-                r(status::file_forced_closed, {});
-                return;
-            }
+            // Shard 0's table closes the other clients' opens of the instance, every shard's, parked ones too.
+            ask.app = app.app_id;
+            ask.app_versioned = app.app_versioned;
+            ask.app_high = app.app_high;
+            ask.app_low = app.app_low;
+            ask.client = app.client_guid;
             // A folder's lease (directory leasing, 3.0 and up) is a v2 lease of reads and handles; the open table grants
             // no write caching on one. An oplock of a folder there is none of.
             leased = leased && (!dir || (asked.v2 && m_dialect >= dialect_300));
@@ -4261,6 +4266,12 @@ uint8_t connection::oplock_of_cached(uint32_t cached)
 
 void connection::send_break(uint64_t vid, const fs::lease_break& b)
 {
+    // Not a break: another client's open of its application instance took its place (handle_table::admit).
+    if (b.forced)
+    {
+        close_by_server(vid);
+        return;
+    }
     if (m_cfg.counters)
         ++m_cfg.counters->breaks;
     open* o = open_of(vid);

@@ -331,8 +331,8 @@ void storage_run::fs_serve(std::string_view body, shard_node::fs_reply reply)
             fs::lease_break b;
             bytes::reader r(body.substr(1));
             uint32_t epoch = 0;
-            if (!r.u64(b.open) || !r.bytes(b.key, 64) || !r.u32(b.from) || !r.u32(b.to) || !r.u32(epoch) ||
-                !r.flag(b.ack))
+            if (!r.u64(b.open) || !r.bytes(b.key, 2048) || !r.u32(b.from) || !r.u32(b.to) || !r.u32(epoch) ||
+                !r.flag(b.ack) || !r.flag(b.forced))
             {
                 reply(false, {});
                 return;
@@ -546,7 +546,8 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             if (!r.bytes(bucket, 2048) || !r.u64(id) || !r.u32(ask.uses) || !r.u32(ask.shares) ||
                 !r.bytes(ask.lease.key, 64) || !r.u32(ask.lease.want) || !r.u32(epoch) ||
                 !r.flag(ask.lease.level_only) || !r.flag(ask.overwrite) || !r.flag(ask.directory) ||
-                !r.flag(ask.may_wait))
+                !r.flag(ask.may_wait) || !r.bytes(ask.app, 16) || !r.flag(ask.app_versioned) || !r.u64(ask.app_high) ||
+                !r.u64(ask.app_low) || !r.bytes(ask.client, 16))
                 break;
             ask.lease.epoch = static_cast<uint16_t>(epoch);
             fs::open_got got;
@@ -562,11 +563,24 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             w.flag(got.breaking);
             w.flag(!got.flush.empty());
             std::string out = err_reply(s) + w.take();
+            // An open of the instance closed for this one changed what the key holds (its ranges too).
+            // The opens closed for this one's application instance are told so once what they wrote is committed
+            // (they are among the flushes), so the new open reads it.
+            std::vector<fs::lease_break> forced;
+            for (auto it = breaks.begin(); it != breaks.end();)
+                if (it->forced)
+                {
+                    forced.push_back(std::move(*it));
+                    it = breaks.erase(it);
+                }
+                else
+                    ++it;
             breaks_sent(std::move(breaks));
-            const bool changed = m_handles.leases_of(bucket) != before;
+            const bool changed = !forced.empty() || m_handles.leases_of(bucket) != before;
             // What other shards' opens wrote is committed first, so the open reads it.
-            flushes_sent(got.flush, [this, bucket, changed, answer, out = std::move(out)]()
+            flushes_sent(got.flush, [this, bucket, changed, answer, forced = std::move(forced), out = std::move(out)]() mutable
             {
+                breaks_sent(std::move(forced));
                 if (!changed)
                 {
                     answer(out);
@@ -949,6 +963,7 @@ void storage_run::breaks_sent(std::vector<fs::lease_break> breaks)
         w.u32(b.to);
         w.u32(b.epoch);
         w.flag(b.ack);
+        w.flag(b.forced);
         // Waits for room rather than leave the break to its deadline; a shard that does not take it has lost the open.
         m_node.fs_call_patiently(shard, "K" + w.take(), [](bool, std::string_view) {});
     }

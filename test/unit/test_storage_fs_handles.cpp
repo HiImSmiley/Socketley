@@ -315,3 +315,57 @@ TEST_CASE("handle caching by default; a file's rename breaks the handles other l
     REQUIRE(br.size() == 1);
     CHECK(br[0].key == "L2");
 }
+
+TEST_CASE("an open under an application instance closes another client's open of it, on any shard, flushed first")
+{
+    handle_table t;
+    const auto ask_of = [](std::string app, std::string client, uint32_t uses, uint32_t shares)
+    {
+        open_ask a;
+        a.uses = uses;
+        a.shares = shares;
+        a.app = std::move(app);
+        a.client = std::move(client);
+        a.may_wait = false;
+        return a;
+    };
+    const std::string X(16, 'x'), A(16, 'a'), B(16, 'b');
+    // Client A's open (shard 0, id 1) writes and shares nothing.
+    open_got got;
+    std::vector<lease_break> breaks;
+    REQUIRE(t.admit("b/k", 1, ask_of(X, A, use_read | use_write, 0), 0, got, breaks) == fs_err::ok);
+    // Another instance, or none, meets the share mode.
+    CHECK(t.admit("b/k", (uint64_t{1} << 48) | 2, ask_of(std::string(16, 'y'), B, use_read, use_all), 0, got, breaks) ==
+          fs_err::sharing);
+    CHECK(t.admit("b/k", (uint64_t{1} << 48) | 3, ask_of({}, B, use_read, use_all), 0, got, breaks) == fs_err::sharing);
+    // The same client's own second open under the instance closes nothing of its own.
+    CHECK(t.admit("b/k", 4, ask_of(X, A, use_read, use_all), 0, got, breaks) == fs_err::sharing);
+    // Client B on shard 1 under the same instance: A's open is released, told as a forced break, and flushed first.
+    breaks.clear();
+    const uint64_t bid = (uint64_t{1} << 48) | 5;
+    REQUIRE(t.admit("b/k", bid, ask_of(X, B, use_read | use_write, 0), 0, got, breaks) == fs_err::ok);
+    REQUIRE(breaks.size() == 1);
+    CHECK(breaks[0].forced);
+    CHECK(breaks[0].open == 1);
+    CHECK(got.flush == std::vector<uint64_t>{1});
+    CHECK(t.opens_of("b/k").size() == 1);
+    CHECK(t.opens_of("b/k")[0].id == bid);
+    // Versions: a not older open stays and the asking one is FORCED_CLOSED; a newer one takes over.
+    open_ask v5 = ask_of(std::string(16, 'v'), A, use_read | use_write, 0);
+    v5.app_versioned = true;
+    v5.app_high = 5;
+    REQUIRE(t.admit("b/v", 10, v5, 0, got, breaks) == fs_err::ok);
+    open_ask v4 = ask_of(std::string(16, 'v'), B, use_read, use_all);
+    v4.app_versioned = true;
+    v4.app_high = 4;
+    v4.app_low = 99;
+    CHECK(t.admit("b/v", 11, v4, 0, got, breaks) == fs_err::forced_closed);
+    v4.app_high = 5;
+    v4.app_low = 0;
+    CHECK(t.admit("b/v", 12, v4, 0, got, breaks) == fs_err::forced_closed);
+    v4.app_low = 1;
+    breaks.clear();
+    CHECK(t.admit("b/v", 13, v4, 0, got, breaks) == fs_err::ok);
+    CHECK(breaks.size() == 1);
+    CHECK(got.flush.empty());   // the old open was on this shard: one staging, nothing to flush
+}

@@ -16004,8 +16004,9 @@ committed is lost, as on any file server without write-through. On any share, an
 open made under an application instance (SMB2_CREATE_APP_INSTANCE_ID, what a
 failover cluster's node sends) closes the open another client made of the same
 file under the same instance, as Windows does when a clustered application
-moves; one of an older _VERSION is refused (STATUS_FILE_FORCED_CLOSED). Only the
-opens of the shard the client is served by are seen.
+moves; one of an older _VERSION is refused (STATUS_FILE_FORCED_CLOSED). The opens
+of every shard are seen, a persistent one parked by its client's end too, and the
+old open's writes are committed before the new one is answered.
 .TP
 .B case
 .B insensitive
@@ -16509,8 +16510,11 @@ credentials'
 and
 .BR gid ,
 and symbolic links as such. Each client's connections go to one shard, chosen by
-its ClientGuid at its first NEGOTIATE and handed over there, so its sessions, leases
-and durable handles are found by every channel it opens; directories are leased
+its ClientGuid at its first NEGOTIATE and handed over there, a QUIC one relayed
+there by the shard its datagrams reached (counted in
+.BR share_smb_relayed_to_shard ),
+so its sessions, leases and durable handles are found by every channel it opens,
+over TCP or QUIC; directories are leased
 too, and a client's change of a name under its own folder lease (its
 ParentLeaseKey) breaks no one else's.
 .PP
