@@ -85,6 +85,8 @@ struct ndr
     // An RPC_UNICODE_STRING's head (Length, MaximumLength, Buffer); its characters go deferred, by ustr_body.
     void ustr_head(std::string_view utf16)
     {
+        // The structure holds a pointer, so it begins at four (after a 16-bit Use, as in LSAPR_TRANSLATED_NAME).
+        align(4);
         u16(static_cast<uint16_t>(utf16.size()));
         u16(static_cast<uint16_t>(utf16.size()));
         if (utf16.empty())

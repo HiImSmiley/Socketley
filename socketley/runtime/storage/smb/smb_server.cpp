@@ -5186,28 +5186,40 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
         }
         o->quota_told = true;
         const fs::who w = who_of(*o);
-        const std::string me = sid_bytes(user_sid(w.user));
         const uint32_t room = q.output_length;
         auto alive = m_alive;
-        m_store.space(w, *sh, [this, alive, me, room, r, give](uint64_t total, uint64_t free)
+        // The user's SID as the descriptor and \lsarpc give it: of the account the sign-in found, not of the name signed
+        // in with (an access key, a principal), so the Quota tab names the entry.
+        m_store.rights(w, *sh, o->key, [this, alive, w, share = *sh, room, r, give](fs::fs_err err, fs::rights_view v)
         {
             if (!*alive)
                 return;
-            std::string e;
-            put32(e, 0);
-            put32(e, static_cast<uint32_t>(me.size()));
-            put64(e, m_now());
-            put64(e, total ? total - std::min(free, total) : 0);
-            // A share without a bound has none here either (-1).
-            put64(e, total ? total : ~uint64_t{0});
-            put64(e, total ? total : ~uint64_t{0});
-            e += me;
-            if (e.size() > room)
+            if (err != fs::fs_err::ok)
             {
-                r(status::buffer_too_small, {});
+                r(status_of(err), {});
                 return;
             }
-            give(std::move(e));
+            const std::string me = sid_bytes(user_sid(v.caller.empty() ? w.user : v.caller));
+            m_store.space(w, share, [this, alive, me, room, r, give](uint64_t total, uint64_t free)
+            {
+                if (!*alive)
+                    return;
+                std::string e;
+                put32(e, 0);
+                put32(e, static_cast<uint32_t>(me.size()));
+                put64(e, m_now());
+                put64(e, total ? total - std::min(free, total) : 0);
+                // A share without a bound has none here either (-1).
+                put64(e, total ? total : ~uint64_t{0});
+                put64(e, total ? total : ~uint64_t{0});
+                e += me;
+                if (e.size() > room)
+                {
+                    r(status::buffer_too_small, {});
+                    return;
+                }
+                give(std::move(e));
+            });
         });
         return;
     }
