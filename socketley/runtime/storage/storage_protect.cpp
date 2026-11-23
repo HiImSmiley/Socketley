@@ -314,8 +314,12 @@ void storage_run::share_usage(const fs::share& s, std::function<void(uint64_t)> 
     w->prefix = s.prefix;
     w->id = id;
     std::weak_ptr<bool> alive = m_store.alive_token();
-    w->next = [this, alive, w](std::string resume)
+    // The walk is held by the listing under way, and the step holds it weakly, so nothing is left behind it.
+    w->next = [this, alive, weak = std::weak_ptr<walk>(w)](std::string resume)
     {
+        const auto w = weak.lock();
+        if (!w)
+            return;
         list_query q;
         q.prefix = w->prefix;
         q.max_keys = 1000;
@@ -342,7 +346,6 @@ void storage_run::share_usage(const fs::share& s, std::function<void(uint64_t)> 
             u2.counting = false;
             auto waiting = std::move(u2.waiting);
             u2.waiting.clear();
-            w->next = {};
             for (auto& f : waiting)
                 f(w->sum);
         });
