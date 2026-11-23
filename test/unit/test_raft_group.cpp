@@ -1,0 +1,350 @@
+// test_raft_group: raft_group (shared/cluster/raft_group.h, L18) as the stream's controller hosts it -- three groups
+// on one real io_uring loop, each with its own WAL in its own directory, their messages carried by an in-memory
+// transport that the test delivers by hand:
+//
+//   * an election: exactly one leader, every member told of it (on_soft)
+//   * proposals applied on every member, in the leader's order, each once
+//   * a member stopped and opened again from its directory recovers (its snapshot handed back as `data`, the rest
+//     replayed through apply) and catches up with what was committed while it was away
+//   * compaction every N applied (snapshot_of asked, the WAL's segments rotated), and a member so far behind that the
+//     leader's log no longer holds what it lacks given the snapshot (apply's restore)
+//
+// What each part would catch: messages sent before their ready is durable or out of order with it, entries applied
+// twice or skipped, a recovered snapshot not handed to the owner, compaction never asked or a restore not applied.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include "shared/loop/event_loop.h"
+#include "shared/cluster/raft.h"
+#include "shared/cluster/raft_group.h"
+
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace raft = socketley::raft;
+namespace fs = std::filesystem;
+
+namespace
+{
+
+struct tmpdir
+{
+    std::string path;
+    tmpdir()
+    {
+        std::string tmpl = (fs::temp_directory_path() / "socketley-raftgroup-XXXXXX").string();
+        path = ::mkdtemp(tmpl.data());
+    }
+    ~tmpdir()
+    {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+// A member's state machine: the proposals' data in the order applied, a snapshot the lines joined.
+std::string join(const std::vector<std::string>& v)
+{
+    std::string s;
+    for (const auto& x : v)
+        s += x + "\n";
+    return s;
+}
+
+std::vector<std::string> split(const std::string& s)
+{
+    std::vector<std::string> v;
+    for (size_t at = 0; at < s.size();)
+    {
+        const size_t nl = s.find('\n', at);
+        v.push_back(s.substr(at, nl - at));
+        at = nl + 1;
+    }
+    return v;
+}
+
+struct member
+{
+    raft::node_id id;
+    std::string dir;
+    std::unique_ptr<raft::raft_group> g;
+    // Groups stopped for a restart: kept (their WALs stay registered with the loop) until the loop is shut.
+    std::vector<std::unique_ptr<raft::raft_group>> stopped;
+    std::vector<std::string> sm;
+    raft::soft_state soft;
+    int restores = 0, snapshots_asked = 0;
+    bool fatal = false;
+    bool up() const { return g && g->is_open(); }
+};
+
+struct cluster
+{
+    event_loop loop{256};
+    tmpdir root;
+    std::map<raft::node_id, member> m;
+    std::deque<raft::message> wire;
+    uint64_t compact_every = 1000;
+
+    cluster()
+    {
+        REQUIRE(loop.init());
+        for (raft::node_id id : {1, 2, 3})
+        {
+            member& x = m[id];
+            x.id = id;
+            x.dir = root.path + "/n" + std::to_string(id);
+            fs::create_directories(x.dir);
+        }
+    }
+
+    ~cluster()
+    {
+        loop.shutdown_ring();
+    }
+
+    bool open(raft::node_id id)
+    {
+        member& x = m[id];
+        raft::options o;
+        o.id = id;
+        o.seed = id * 7919;
+        raft::persisted fresh;
+        fresh.snap.voters = {1, 2, 3};
+        raft::raft_group::hooks h;
+        h.send = [this](const raft::message& msg) { wire.push_back(msg); };
+        h.apply = [&x](const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed) {
+            if (restore)
+            {
+                x.sm = split(restore->data);
+                ++x.restores;
+            }
+            for (const raft::entry& e : committed)
+                if (e.type == raft::entry_type::normal && !e.data.empty())
+                    x.sm.push_back(e.data);
+        };
+        h.snapshot_of = [&x]() {
+            ++x.snapshots_asked;
+            return join(x.sm);
+        };
+        h.on_soft = [&x](const raft::soft_state& s) { x.soft = s; };
+        h.on_fatal = [&x](const std::string&) { x.fatal = true; };
+        x.g = std::make_unique<raft::raft_group>();
+        x.g->compact_every = compact_every;
+        std::string data, why;
+        if (!x.g->open(loop, x.dir, o, &fresh, std::move(h), data, why))
+        {
+            INFO(why);
+            return false;
+        }
+        // The recovered snapshot's state machine, loaded before anything is applied.
+        x.sm = split(data);
+        return true;
+    }
+
+    void stop(raft::node_id id)
+    {
+        member& x = m[id];
+        settle();
+        x.g->stop();
+        x.stopped.push_back(std::move(x.g));
+    }
+
+    // Messages delivered, completions reaped, a tick now and then; `ticks` rounds.
+    void run(int ticks)
+    {
+        for (int t = 0; t < ticks; ++t)
+        {
+            for (auto& [id, x] : m)
+                if (x.up())
+                    x.g->tick();
+            settle();
+        }
+    }
+
+    // Until nothing is on the wire and no write is in flight (a bounded number of rounds).
+    void settle()
+    {
+        for (int round = 0; round < 2000; ++round)
+        {
+            loop.poll_completions(0);
+            if (wire.empty())
+            {
+                // One more short wait for an fsync still running, then done when nothing came of it.
+                loop.poll_completions(1);
+                if (wire.empty())
+                    return;
+            }
+            while (!wire.empty())
+            {
+                raft::message msg = std::move(wire.front());
+                wire.pop_front();
+                auto it = m.find(msg.to);
+                if (it != m.end() && it->second.up())
+                    it->second.g->step(msg);
+            }
+        }
+    }
+
+    raft::node_id leader()
+    {
+        raft::node_id l = raft::no_node;
+        int n = 0;
+        for (auto& [id, x] : m)
+            if (x.up() && x.g->core().current_role() == raft::role::leader)
+            {
+                l = id;
+                ++n;
+            }
+        return n == 1 ? l : raft::no_node;
+    }
+
+    raft::node_id elect()
+    {
+        for (int i = 0; i < 200 && leader() == raft::no_node; ++i)
+            run(1);
+        run(5);
+        return leader();
+    }
+
+    // `n` proposals at the leader, each data "<tag>-<i>", the cluster run until all are applied everywhere up.
+    void propose(const std::string& tag, int n)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const raft::node_id l = leader();
+            REQUIRE(l != raft::no_node);
+            REQUIRE(m[l].g->propose(tag + "-" + std::to_string(i)).status == raft::propose_status::ok);
+            if (i % 7 == 0)
+                settle();
+        }
+        run(20);
+    }
+};
+
+std::vector<std::string> expected(std::initializer_list<std::pair<const char*, int>> parts)
+{
+    std::vector<std::string> v;
+    for (const auto& [tag, n] : parts)
+        for (int i = 0; i < n; ++i)
+            v.push_back(std::string(tag) + "-" + std::to_string(i));
+    return v;
+}
+
+}   // namespace
+
+TEST_CASE("three groups on one loop: one leader, proposals applied everywhere in order, once")
+{
+    cluster c;
+    for (raft::node_id id : {1, 2, 3})
+        REQUIRE(c.open(id));
+    const raft::node_id l = c.elect();
+    REQUIRE(l != raft::no_node);
+    for (auto& [id, x] : c.m)
+    {
+        INFO("member " << id);
+        CHECK(x.soft.leader == l);
+        CHECK(x.sm.empty());
+        CHECK_FALSE(x.fatal);
+    }
+    c.propose("a", 40);
+    const auto want = expected({{"a", 40}});
+    for (auto& [id, x] : c.m)
+    {
+        INFO("member " << id);
+        CHECK(x.sm == want);
+        CHECK(x.g->applied() == c.m[l].g->applied());
+    }
+    // A follower refuses a proposal; nothing it says is applied.
+    const raft::node_id f = l == 1 ? 2 : 1;
+    CHECK(c.m[f].g->propose("not-at-leader").status == raft::propose_status::not_leader);
+    c.run(10);
+    CHECK(c.m[l].sm == want);
+}
+
+TEST_CASE("a member stopped and opened again recovers from its directory and catches up")
+{
+    cluster c;
+    for (raft::node_id id : {1, 2, 3})
+        REQUIRE(c.open(id));
+    raft::node_id l = c.elect();
+    REQUIRE(l != raft::no_node);
+    c.propose("a", 25);
+    const raft::node_id down = l == 3 ? 2 : 3;
+    c.stop(down);
+    // Two of three commit on their own.
+    c.propose("b", 15);
+    for (auto& [id, x] : c.m)
+        if (id != down)
+            CHECK(x.sm == expected({{"a", 25}, {"b", 15}}));
+    REQUIRE(c.open(down));
+    c.run(30);
+    CHECK(c.m[down].sm == expected({{"a", 25}, {"b", 15}}));
+    CHECK(c.m[down].restores == 0);   // the leader's log still held all it lacked
+
+    // And the leader itself stopped: the others elect another, which has every committed entry.
+    l = c.leader();
+    REQUIRE(l != raft::no_node);
+    c.stop(l);
+    const raft::node_id l2 = c.elect();
+    REQUIRE(l2 != raft::no_node);
+    CHECK(l2 != l);
+    c.propose("c", 10);
+    REQUIRE(c.open(l));
+    c.run(30);
+    for (auto& [id, x] : c.m)
+    {
+        INFO("member " << id);
+        CHECK(x.sm == expected({{"a", 25}, {"b", 15}, {"c", 10}}));
+        CHECK_FALSE(x.fatal);
+    }
+}
+
+TEST_CASE("compaction every N applied, a restart from the snapshot, and a member far behind given it")
+{
+    cluster c;
+    c.compact_every = 10;
+    for (raft::node_id id : {1, 2, 3})
+        REQUIRE(c.open(id));
+    const raft::node_id l = c.elect();
+    REQUIRE(l != raft::no_node);
+    c.propose("a", 35);
+    for (auto& [id, x] : c.m)
+    {
+        INFO("member " << id);
+        CHECK(x.snapshots_asked >= 3);
+        CHECK(x.g->core().current_snapshot().index >= 30);
+        bool snap_file = false;
+        for (const auto& e : fs::directory_iterator(x.dir))
+            snap_file |= e.path().filename().string().find("snap") != std::string::npos;
+        CHECK(snap_file);
+    }
+
+    // A follower restarted: its state machine comes back from its own snapshot plus the entries after it.
+    const raft::node_id f = l == 1 ? 2 : 1;
+    c.stop(f);
+    REQUIRE(c.open(f));
+    CHECK(c.m[f].sm.size() >= 30);   // the snapshot's part, before anything is applied
+    c.run(30);
+    CHECK(c.m[f].sm == expected({{"a", 35}}));
+
+    // The third member away while the leader applies and compacts well past it: the leader sends its snapshot.
+    const raft::node_id away = 6 - l - f;
+    c.stop(away);
+    c.propose("b", 40);
+    REQUIRE(c.m[l].g->core().current_snapshot().index > c.m[away].stopped.back()->applied());
+    REQUIRE(c.open(away));
+    c.run(40);
+    CHECK(c.m[away].restores >= 1);
+    for (auto& [id, x] : c.m)
+    {
+        INFO("member " << id);
+        CHECK(x.sm == expected({{"a", 35}, {"b", 40}}));
+        CHECK_FALSE(x.fatal);
+    }
+}
