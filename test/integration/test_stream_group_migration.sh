@@ -51,7 +51,16 @@ class Member:
             conf.update({"session.timeout.ms": 10000, "heartbeat.interval.ms": 500, "partition.assignment.strategy": "cooperative-sticky"})
         self.c = ck.Consumer(conf)
         self.name, self.gone = name, threading.Event()
-        self.c.subscribe(["t"])
+        # What it holds, kept by its own poll thread's callbacks: a consumer is not called from two threads (the
+        # main thread's assignment() beside the poll deadlocked librdkafka 2.16's client).
+        self.parts, self.plock = set(), threading.Lock()
+        def assigned(c, tps):
+            with self.plock:
+                self.parts |= {tp.partition for tp in tps}
+        def revoked(c, tps):
+            with self.plock:
+                self.parts -= {tp.partition for tp in tps}
+        self.c.subscribe(["t"], on_assign=assigned, on_revoke=revoked, on_lost=revoked)
         self.t = threading.Thread(target=self.run, daemon=True); self.t.start()
     def run(self):
         while not stop.is_set() and not self.gone.is_set():
@@ -61,7 +70,8 @@ class Member:
                     seen.append(m.value())
         self.c.close()
     def held(self):
-        return sorted(tp.partition for tp in self.c.assignment())
+        with self.plock:
+            return sorted(self.parts)
 p = ck.Producer({"bootstrap.servers": B, "linger.ms": 5})
 sent = []
 def produce(n):
