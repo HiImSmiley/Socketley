@@ -5412,7 +5412,8 @@ project "test_block_delta"
 
     files {
         "test/unit/test_block_delta.cpp",
-        "socketley/shared/storage/block_delta.cpp"
+        "socketley/shared/storage/block_delta.cpp",
+        "socketley/shared/storage/s3_delta.cpp"
     }
     links(tls_libs())
 

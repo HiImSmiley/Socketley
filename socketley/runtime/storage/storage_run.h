@@ -1620,6 +1620,12 @@ public:
                       std::string src_version, bool replace, const object_meta& src_meta);
     void op_delete_objects(const std::shared_ptr<conn>& c);
     void op_put_object(const std::shared_ptr<conn>& c);
+    // ?x-socketley-delta (storage_delta.cpp, shared/storage/s3_delta.h): whether an object's blocks can be had, its
+    // signature, and an object rebuilt from literals and the blocks of the one it replaces.
+    void op_delta(const std::shared_ptr<conn>& c);
+    void op_delta_head(const std::shared_ptr<conn>& c);
+    void op_delta_signature(const std::shared_ptr<conn>& c);
+    void op_delta_put(const std::shared_ptr<conn>& c);
     void start_put(const std::shared_ptr<conn>& c, std::string key, object_meta meta,
                    put_op::committer committer, checksum_algo forced_algo = checksum_algo::none,
                    const put_condition& cond = {}, const part_place& place = {}, const sse_seal_spec* seal = nullptr);

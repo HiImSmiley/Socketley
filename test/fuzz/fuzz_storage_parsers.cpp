@@ -15,6 +15,8 @@
 // and 0xF2, 0xF3 what a WebDAV client and a sibling shard say of locks: an If header, a lock entry
 // and 0xF0, 0xF1 what another runtime's script asks over storage_rpc, and a reply, of the op the next byte names
 // and 0xEE, 0xEF what a network drive keeps beside an object: the file of its parts' digests, and an apply journal
+// and 0xEC, 0xED what ?x-socketley-delta carries: an object's signature, and a PUT's tokens against a copy of as
+//      many blocks as the next eight bytes say
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -30,12 +32,15 @@
 //     the same bytes and is taken into a table that then holds it;
 //   * a storage_rpc request or reply that decodes encodes to bytes that decode and encode to themselves;
 //   * a file of parts' digests read for the version it names encodes to its bytes again and makes that version's
-//     ETag, and an apply journal that reads encodes to the head it was read from, its ranges inside the file.
+//     ETag, and an apply journal that reads encodes to the head it was read from, its ranges inside the file;
+//   * a delta signature that decodes encodes to its bytes again, and tokens that decode name only blocks the copy
+//     has, each literal inside the body.
 
 #include <chrono>
 
 #include "fuzz_common.h"
 #include "runtime/storage/compression.h"
+#include "shared/storage/s3_delta.h"
 #include "runtime/storage/drive_parts.h"
 #include "runtime/storage/exif.h"
 #include "runtime/storage/lifecycle.h"
@@ -427,6 +432,33 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             header_case(in);
         else
             journal_case(in);
+        return 0;
+    }
+    if (data[0] == 0xEC)
+    {
+        socketley::s3::delta::signature sig;
+        if (socketley::s3::delta::decode_signature(in, sig))
+            FUZZ_CHECK(socketley::s3::delta::encode_signature(sig) == in, "a delta signature encodes to other bytes");
+        return 0;
+    }
+    if (data[0] == 0xED)
+    {
+        if (in.size() < 8)
+            return 0;
+        uint64_t count = 0;
+        for (int i = 0; i < 8; ++i)
+            count |= uint64_t{static_cast<uint8_t>(in[i])} << (8 * i);
+        const std::string_view body = in.substr(8);
+        std::vector<socketley::s3::delta::token> toks;
+        if (socketley::s3::delta::decode_tokens(body, count, toks))
+            for (const auto& t : toks)
+            {
+                if (t.literal)
+                    FUZZ_CHECK(t.bytes.data() >= body.data() && t.bytes.data() + t.bytes.size() <= body.data() + body.size(),
+                               "a literal outside the body");
+                else
+                    FUZZ_CHECK(t.run > 0 && t.first < count && t.run <= count - t.first, "a run past the copy's blocks");
+            }
         return 0;
     }
     if (data[0] == 0xEE || data[0] == 0xEF)

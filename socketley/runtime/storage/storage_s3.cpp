@@ -1,6 +1,7 @@
 // The S3 operations: routing a parsed request to one of them and answering it.
 #include "storage_run.h"
 
+#include "../../shared/storage/s3_delta.h"
 #include "../../shared/crypto/cert_keeper.h"
 
 #include <algorithm>
@@ -412,6 +413,13 @@ void storage_run::route(const std::shared_ptr<conn>& c)
         return;
     }
 
+    // A delta upload's tokens are taken whole, as small a body as the literals it carries (shared/storage/s3_delta.h).
+    if (!service && !bucket_level && r.has_query(socketley::s3::delta::query))
+    {
+        collect_body(c, socketley::s3::delta::max_body + 4096);
+        return;
+    }
+
     if (r.method == "PUT" && !service && !bucket_level && !r.has_header("x-amz-copy-source") &&
         !r.has_query("tagging") && !r.has_query("acl") && !lock_attr && !unsupported_subresource(r, true))
     {
@@ -443,6 +451,11 @@ void storage_run::route_small(const std::shared_ptr<conn>& c)
     const bool svc = q.bucket.empty();
     const bool bkt = !svc && q.key.empty();
     const std::string_view m = q.method;
+    if (!svc && !bkt && q.has_query(socketley::s3::delta::query))
+    {
+        op_delta(c);
+        return;
+    }
     if ((m == "POST" || (m == "GET" && svc)) && q.has_query(cluster_query))
     {
         op_cluster(c);

@@ -11483,6 +11483,29 @@ it is judged as the copy's GetObject and PutObject and a DeleteObject of the
 source. Anything else with the header is the copy S3 makes, and the client then
 deletes the source itself, as any S3, which ignores the header, has it do. The sync
 runtime asks it when a file is renamed.
+.PP
+An object's
+.B ?x\-socketley\-delta
+is a delta upload, which any other S3 ignores: a HEAD answers
+.B "x\-socketley\-delta: 1"
+where the object's blocks can be had (a plain object: not encrypted, compressed
+or moved to a tier) and
+.B 0
+where they cannot; a GET answers the signature of its blocks (rsync's rolling
+and MD5 sums) with its ETag; a PUT of literals and block numbers, with
+.B x\-socketley\-delta\-base
+(the ETag the signature was of),
+.B x\-socketley\-delta\-size
+and
+.BR x\-socketley\-delta\-md5 ,
+rebuilds the object from them and the blocks of the one it replaces and commits it
+as a PutObject does, or answers
+.B 412
+where the object is no longer that one and
+.B 400 BadDigest
+where the rebuilt bytes are not the MD5 named, committing nothing. Its body is
+at most 64 MiB. It is judged as a GetObject and a PutObject. The sync runtime
+sends a changed file of 4 MiB or more so.
 .SS Uploads by form
 A POST to a bucket with a
 .B multipart/form\-data
@@ -19227,6 +19250,19 @@ it is, is renamed there with a CopyObject asking
 so its bytes are not carried again; a storage that copies it instead has the old
 key removed after, and stats counts the renames in
 .BR moved .
+A changed file of 4 MiB or more whose earlier copy the storage still has goes
+as its difference from that copy
+.RB ( ?x\-socketley\-delta ,
+see
+.BR "STORAGE FLAGS" ):
+the storage gives the copy's block sums, only the changed bytes and the numbers
+of the blocks it has go, and the storage rebuilds the file and keeps it whole or
+not at all. A target that is no socketley storage, a copy changed since, or a
+change larger than half the file or 64 MiB, sends the file whole, as before;
+stats counts the files in
+.B delta_carried
+and their changed bytes in
+.BR delta_literal_bytes .
 A
 directory that appears or disappears, or more events than the kernel keeps,
 causes a walk. When inotify is not available or its watches run out
@@ -19370,6 +19406,8 @@ runtime that is not a storage, or does not exist, is a failure of the same kind.
 .BR carried ,
 .BR removed ,
 .BR bytes_carried ,
+.BR delta_carried ,
+.BR delta_literal_bytes ,
 .B waiting
 (what is queued),
 .BR failures ,

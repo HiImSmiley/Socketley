@@ -48,6 +48,9 @@ struct sync_stats
     // Files renamed here that the storage renamed too (x-socketley-move), without their bytes going again.
     uint64_t moved{0};
     uint64_t bytes_carried{0};
+    // Changed files sent as their difference from the storage's copy, and the literal bytes those sent.
+    uint64_t delta_carried{0};
+    uint64_t delta_literal_bytes{0};
     uint64_t waiting{0};
     uint64_t failures{0};
     // Failures since the last thing that went through, which is what an alert is raised on.
@@ -154,6 +157,8 @@ private:
         std::deque<job> queue;
         // Said once per walk, so a host that is down does not fill the log.
         bool told{false};
+        // Whether it takes ?x-socketley-delta: not asked yet (0), yes (1), no (-1).
+        int8_t delta{0};
     };
 
     bool resolve_targets(std::string& why);
@@ -189,6 +194,11 @@ private:
     void carry(target& t, lane& l, const job& j);
     // A file past multipart_above, carried in parts.
     void begin_upload(target& t, lane& l, const job& j, std::shared_ptr<int> fd);
+    // The file whole: one PUT, or in parts past multipart_above.
+    void send_whole(target& t, lane& l, const job& j, std::shared_ptr<int> fd);
+    // A changed file sent as its difference from the copy the storage has (shared/storage/s3_delta.h), where the
+    // target is a socketley storage that can give that copy's blocks; whole otherwise.
+    void send_delta(target& t, lane& l, const job& j, std::shared_ptr<int> fd, std::string base);
     void remove(target& t, lane& l, const job& j);
     // A file renamed here: a CopyObject with x-socketley-move, which a socketley storage makes a rename; any other S3
     // copies, and the old key is then removed.

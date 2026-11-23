@@ -917,6 +917,11 @@ Three more come with the fleet:
 - sync `--exclude`: a pattern that begins with `/` is matched from the top of `--dir` (rsync's way, `**` across
   folders), and one that ends with `/` names directories only; the matcher is shared with rsync's filter rules
   (`shared/util/path_filter`). Every pattern that worked before matches as it did.
+- A storage's `?x-socketley-delta` (HEAD, GET of an object's block signature, PUT of literals and block numbers
+  rebuilt into the object and committed whole) and the sync runtime on it: a changed file of 4 MiB or more goes to
+  a socketley storage as its difference from the copy there (`delta_carried`, `delta_literal_bytes` in `stats`);
+  any other S3 gets the whole file as before. The rolling-checksum delta is shared with rsync
+  (`shared/storage/block_delta`).
 - **NFSv4.1 and 4.2 on `--nfs`**: the shares that name `nfs`, beside SMB and S3 on
   the same files with the same share modes and locks -- sessions with exactly-once
   slots, filehandles that survive renames and restarts, a grace period in which

@@ -5,6 +5,7 @@
 #include "doctest.h"
 
 #include "shared/storage/block_delta.h"
+#include "shared/storage/s3_delta.h"
 
 #include <random>
 #include <string>
@@ -131,4 +132,54 @@ TEST_CASE("a block whose weak sum matches but whose strong one does not is no ma
     const outcome o = roundtrip(old_copy, now, 700, 7);
     CHECK(o.rebuilt == now);
     CHECK(o.matched == 0);
+}
+
+TEST_CASE("?x-socketley-delta's framing: a signature round-trips, runs of blocks are one record, a bad body is refused")
+{
+    namespace d = socketley::s3::delta;
+    const std::string old_copy = noise(5000, 9);
+    d::signature sig;
+    sig.size = old_copy.size();
+    sig.layout = layout_for(sig.size);
+    sig.seed = 42;
+    signer sg(sig.layout, sig.seed);
+    sg.add(old_copy, [&](const block_sum& s) { sig.sums.push_back(s); });
+    sg.finish([&](const block_sum& s) { sig.sums.push_back(s); });
+    const std::string bytes = d::encode_signature(sig);
+    d::signature back;
+    REQUIRE(d::decode_signature(bytes, back));
+    CHECK(back.size == sig.size);
+    CHECK(back.seed == 42);
+    CHECK(back.sums.size() == sig.sums.size());
+    CHECK(back.sums[3].strong == sig.sums[3].strong);
+    CHECK(d::encode_signature(back) == bytes);
+    // A layout that is not its size's, and a signature cut short, are none.
+    std::string wrong = bytes;
+    wrong[16] ^= 1;
+    CHECK_FALSE(d::decode_signature(wrong, back));
+    CHECK_FALSE(d::decode_signature(std::string_view(bytes).substr(0, bytes.size() - 1), back));
+
+    d::token_writer w;
+    w.literal("ab");
+    w.block(2);
+    w.block(3);
+    w.block(4);
+    w.block(1);
+    w.literal("c");
+    const std::string toks = w.finish();
+    CHECK(w.literal_bytes() == 3);
+    std::vector<d::token> got;
+    REQUIRE(d::decode_tokens(toks, 8, got));
+    REQUIRE(got.size() == 4);
+    CHECK(got[0].literal);
+    CHECK(got[0].bytes == "ab");
+    CHECK(got[1].first == 2);
+    CHECK(got[1].run == 3);
+    CHECK(got[2].first == 1);
+    CHECK(got[2].run == 1);
+    CHECK(got[3].bytes == "c");
+    CHECK_FALSE(d::decode_tokens(toks, 4, got));                       // block 4 is past a copy of 4
+    CHECK_FALSE(d::decode_tokens(toks.substr(0, toks.size() - 1), 8, got));   // no end
+    CHECK_FALSE(d::decode_tokens(toks + "x", 8, got));                  // bytes after the end
+    CHECK_FALSE(d::decode_tokens("SKDTQ", 8, got));
 }

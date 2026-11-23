@@ -207,6 +207,8 @@ std::string sync_instance::stats_lines() const
         << "removed:" << s.removed << "\n"
         << "moved:" << s.moved << "\n"
         << "bytes_carried:" << s.bytes_carried << "\n"
+        << "delta_carried:" << s.delta_carried << "\n"
+        << "delta_literal_bytes:" << s.delta_literal_bytes << "\n"
         << "waiting:" << s.waiting << "\n"
         << "failures:" << s.failures << "\n"
         << "failing:" << s.failing << "\n"
