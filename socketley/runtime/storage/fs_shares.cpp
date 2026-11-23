@@ -257,13 +257,14 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "commit_after")
         {
-            // 100ms to 1h: ms, s or m.
+            // 100ms to 1h: ms, s, m or h.
             int64_t n = 0;
             size_t i = 0;
             while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < 10000000)
                 n = n * 10 + (value[i++] - '0');
             const std::string_view unit = value.substr(i);
-            const int64_t ms = unit == "ms" ? n : unit == "s" ? n * 1000 : unit == "m" ? n * 60000 : -1;
+            const int64_t ms = unit == "ms" ? n : unit == "s" ? n * 1000 : unit == "m" ? n * 60000
+                             : unit == "h" ? n * 3600000 : -1;
             if (i == 0 || ms < 100 || ms > 3600000)
                 return fail("commit_after is a time from 100ms to 1h, such as 2s, not " + std::string(value));
             cur->commit_after_ms = ms;
