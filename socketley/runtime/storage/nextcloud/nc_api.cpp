@@ -64,7 +64,7 @@ target classify(std::string_view p)
     for (const std::string_view v : {"/ocs/v1.php/cloud/", "/ocs/v2.php/cloud/"})
         if (p.starts_with(v))
         {
-            t.ocs_v1 = v[7] == '1';
+            t.ocs_v1 = v[6] == '1';
             const std::string_view what = p.substr(v.size());
             t.r = what == "capabilities" ? route::capabilities : what == "user" ? route::user : route::none;
             return t;
@@ -94,6 +94,13 @@ target classify(std::string_view p)
         t.r = decode(p.substr(std::min<size_t>(p.size(), 19)), t.rest) ? route::files : route::none;
         return t;
     }
+    // The roots a client probes, before the prefixes they begin (files/ with no user is the root, not a user's).
+    if (p == "/remote.php/dav" || p == "/remote.php/dav/" || p == "/remote.php/dav/files" ||
+        p == "/remote.php/dav/files/")
+    {
+        t.r = route::dav_root;
+        return t;
+    }
     static constexpr struct
     {
         std::string_view prefix;
@@ -107,9 +114,6 @@ target classify(std::string_view p)
                 t.r = d.r;
             return t;
         }
-    if (p == "/remote.php/dav" || p == "/remote.php/dav/" || p == "/remote.php/dav/files" ||
-        p == "/remote.php/dav/files/")
-        t.r = route::dav_root;
     return t;
 }
 
