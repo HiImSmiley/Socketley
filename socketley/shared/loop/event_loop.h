@@ -199,7 +199,8 @@ public:
     bool submit_write(int fd, const char* buf, uint32_t len, io_request* req);
     bool submit_writev(int fd, struct iovec* iovs, uint32_t count, io_request* req);
     bool submit_sendmsg(int fd, struct msghdr* msg, io_request* req);
-    bool submit_recvmsg(int fd, struct msghdr* msg, io_request* req);
+    // poll_first as for submit_read: the caller has just drained this socket (a UDP receive never says so itself).
+    bool submit_recvmsg(int fd, struct msghdr* msg, io_request* req, bool poll_first = false);
     bool submit_timeout(struct __kernel_timespec* ts, io_request* req);
 
     // A submission that does nothing but report, so a handler can ask the loop

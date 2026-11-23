@@ -1035,7 +1035,9 @@ void dns_run::arm_udp(udp_ep& ep)
     ep.rd.owner = this;
     ep.rd.type = op_recvmsg;
     ep.rd.fd = ep.fd;
-    ep.rd_pending = m_loop.submit_recvmsg(ep.fd, &ep.msg, &ep.rd);
+    // Armed once recvmmsg has taken what was queued, so the kernel waits for the next datagram rather than first trying
+    // a receive that is all but sure to say EAGAIN (one still queued makes the poll fire at once).
+    ep.rd_pending = m_loop.submit_recvmsg(ep.fd, &ep.msg, &ep.rd, true);
 }
 
 void dns_run::udp_done(udp_ep& ep, int res)

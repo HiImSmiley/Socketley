@@ -1743,12 +1743,14 @@ bool event_loop::submit_sendmsg(int fd, struct msghdr* msg, io_request* req)
     return true;
 }
 
-bool event_loop::submit_recvmsg(int fd, struct msghdr* msg, io_request* req)
+bool event_loop::submit_recvmsg(int fd, struct msghdr* msg, io_request* req, bool poll_first)
 {
     struct io_uring_sqe* sqe = get_sqe();
     if (!sqe) return false;
 
     io_uring_prep_recvmsg(sqe, fd, msg, 0);
+    if (poll_first && m_recv_poll_first)
+        sqe->ioprio |= IORING_RECVSEND_POLL_FIRST;
     io_uring_sqe_set_data(sqe, req);
     arm(req, raw_target(fd));
     return true;
