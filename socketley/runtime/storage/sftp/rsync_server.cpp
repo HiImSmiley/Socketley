@@ -41,6 +41,8 @@ constexpr int32_t ndx_flist_eof = -2, ndx_flist_offset = -101;
 constexpr size_t lookahead = 1000;
 // Files received and being committed at once.
 constexpr size_t settling_max = 32;
+// Files whose state on the drive the generator asks for ahead of the one it is at.
+constexpr size_t look_ahead = 16;
 
 std::vector<std::string> words_of(std::string_view s)
 {
@@ -1252,13 +1254,64 @@ void rsync_server::generate(size_t i)
     generate_file(i, t, next);
 }
 
-void rsync_server::generate_file(size_t i, const target& t, std::function<void()> next)
+// A file's state on the drive, asked ahead of the generator (look_ahead files at once), as each costs a round trip
+// to its shard: its node, and the time rsync last kept for it where its size is the client's.
+void rsync_server::look(size_t i)
 {
+    if (m_looks.contains(i) || !has(i))
+        return;
+    const entry& e = at(i);
+    target t;
+    if (e.gap || !is_reg(e.mode) || !dest_target(e, t, false) || t.root || t.share_root)
+        return;
+    auto l = std::make_shared<looked>();
+    m_looks[i] = l;
     auto alive = m_alive;
-    m_store.stat(m_who, t.share, t.key, [this, alive, i, t, next](fs::node n)
+    const auto ready = [l]()
+    {
+        l->done = true;
+        if (auto w = std::exchange(l->waiter, {}))
+            w();
+    };
+    const uint64_t size = e.size;
+    m_store.stat(m_who, t.share, t.key, [this, alive, l, t, size, ready](fs::node n)
     {
         if (!*alive)
             return;
+        l->n = n;
+        l->kept = n.mtime_ms / 1000;
+        const bool exists = n.err == fs::fs_err::ok && !n.directory;
+        if (!exists || m_ignore_times || n.size != size)
+        {
+            ready();
+            return;
+        }
+        m_store.xattrs(m_who, t.share, t.key, [alive, l, ready](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa)
+        {
+            if (!*alive)
+                return;
+            if (xe == fs::fs_err::ok)
+                mtime_of(xa, l->kept);
+            ready();
+        });
+    });
+}
+
+void rsync_server::generate_file(size_t i, const target& t, std::function<void()> next)
+{
+    for (size_t k = i; k < m_gen_end && k < i + look_ahead; ++k)
+        look(k);
+    const auto it = m_looks.find(i);
+    if (it == m_looks.end())
+    {
+        next();
+        return;
+    }
+    const std::shared_ptr<looked> l = it->second;
+    auto decide = [this, i, t, l, next]()
+    {
+        m_looks.erase(i);
+        const fs::node& n = l->n;
         const entry& e = at(i);
         const bool exists = n.err == fs::fs_err::ok && !n.directory;
         const auto ask = [this, i, exists, next]()
@@ -1283,34 +1336,23 @@ void rsync_server::generate_file(size_t i, const target& t, std::function<void()
             next();
         };
         // A file the drive has in another state is asked for against its blocks, unless -W asks for it whole.
-        const auto ask_delta = [this, i, t, n, exists, ask, next]()
+        if (exists && !m_ignore_times && n.size == e.size && m_times && l->kept == e.mtime)
         {
-            if (!exists || m_whole || m_dry || n.size == 0)
-            {
-                ask();
-                return;
-            }
-            send_sums(i, t, n.size, static_cast<uint16_t>(it_transfer | it_report_size | it_report_time), next);
-        };
-        if (!exists || m_ignore_times || n.size != e.size)
-        {
-            ask_delta();
+            // The same size and the same time (the one rsync last kept, or the object's): the file is as it is.
+            next();
             return;
         }
-        // The same size: the same time too (the one rsync last kept, or the object's), and the file is as it is.
-        m_store.xattrs(m_who, t.share, t.key, [this, alive, i, n, ask_delta, next](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa)
+        if (!exists || m_whole || m_dry || n.size == 0)
         {
-            if (!*alive)
-                return;
-            int64_t kept = n.mtime_ms / 1000;
-            if (xe == fs::fs_err::ok)
-                mtime_of(xa, kept);
-            if (m_times && kept == at(i).mtime)
-                next();
-            else
-                ask_delta();
-        });
-    });
+            ask();
+            return;
+        }
+        send_sums(i, t, n.size, static_cast<uint16_t>(it_transfer | it_report_size | it_report_time), next);
+    };
+    if (l->done)
+        decide();
+    else
+        l->waiter = std::move(decide);
 }
 
 void rsync_server::send_sums(size_t i, const target& t, uint64_t size, uint16_t iflags, std::function<void()> next)

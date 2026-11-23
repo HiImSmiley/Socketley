@@ -82,6 +82,16 @@ private:
     bool read_ids();
     void generate(size_t i);
     void generate_file(size_t i, const target& t, std::function<void()> next);
+    // A file's state on the drive asked ahead: its node and the time rsync kept for it.
+    struct looked
+    {
+        fs::node n;
+        int64_t kept{0};
+        bool done{false};
+        std::function<void()> waiter;
+    };
+    void look(size_t i);
+    std::unordered_map<size_t, std::shared_ptr<looked>> m_looks;
     // The drive's file as rsync's blocks, their sums sent with the request so the client sends what differs.
     void send_sums(size_t i, const target& t, uint64_t size, uint16_t iflags, std::function<void()> next);
     void delete_extras(size_t dir, std::function<void()> next);
