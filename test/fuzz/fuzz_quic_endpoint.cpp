@@ -20,7 +20,7 @@ tls_context::~tls_context() {}
 bool tls_context::init_server(std::string_view, std::string_view, std::string_view) { return false; }
 // And of the ring, which an endpoint without one (loop null) never calls.
 void event_loop::close_fd(int) {}
-bool event_loop::submit_recvmsg(int, struct msghdr*, io_request*) { return false; }
+bool event_loop::submit_recvmsg(int, struct msghdr*, io_request*, bool) { return false; }
 bool event_loop::submit_timeout(struct __kernel_timespec*, io_request*) { return false; }
 bool event_loop::submit_timeout_remove(io_request*) { return false; }
 bool event_loop::submit_cancel_request(const io_request*) { return false; }
