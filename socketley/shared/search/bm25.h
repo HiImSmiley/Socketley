@@ -36,6 +36,12 @@ struct bm25_term
 
 // The term's weight: idf = ln(1 + (N - df + 0.5) / (df + 0.5)).
 double bm25_idf(uint64_t docs, uint64_t df);
+// A field's length as Lucene keeps it, in one byte (SmallFloat.intToByte4): exact to 23, then four significant bits.
+uint8_t norm_byte(uint32_t len);
+// The length a norm byte stands for (SmallFloat.byte4ToInt), what a document's length is scored as.
+uint32_t norm_length(uint8_t b);
+// A document's length scored as Lucene scores it: `len` through its byte.
+inline uint32_t scored_length(uint32_t len) { return norm_length(norm_byte(len)); }
 double bm25_score(double idf, uint32_t tf, uint32_t len, const bm25_stats& s, const bm25_params& p);
 
 // The best `k` documents and their scores, best first; `doc_len` gives a document's length in words.

@@ -376,3 +376,23 @@ TEST_CASE("a search's cache budget: what it reads past it is used and not kept, 
     CHECK(cache_get(cache_key(file, 7, 300)) == nullptr);
     cache_drop_file(file);
 }
+
+TEST_CASE("a document's length is scored as Lucene's one-byte norm keeps it")
+{
+    // Lucene's SmallFloat.byte4ToInt(intToByte4(n)): exact below 24, then four significant bits of n - 24, so exact
+    // to 39 and every other one from 40.
+    for (uint32_t n = 0; n < 40; ++n)
+        CHECK(scored_length(n) == n);
+    CHECK(scored_length(41) == 40);
+    CHECK(scored_length(100) == 96);
+    CHECK(scored_length(1000) == 984);
+    CHECK(norm_byte(2147483647u) == 255);
+    for (uint32_t b = 0; b < 256; ++b)
+        CHECK(norm_byte(norm_length(static_cast<uint8_t>(b))) == b);
+    // So a 100-word document scores as Elasticsearch scores it: as 96 words long.
+    bm25_stats s;
+    s.docs = 1000;
+    s.avg_len = 50;
+    const double idf = bm25_idf(1000, 10);
+    CHECK(bm25_score(idf, 1, 100, s, {}) == doctest::Approx(idf * 2.2 / (1 + 1.2 * (0.25 + 0.75 * 96 / 50.0))));
+}

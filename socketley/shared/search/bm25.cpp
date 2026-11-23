@@ -1,6 +1,7 @@
 #include "bm25.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <queue>
 
@@ -20,10 +21,47 @@ double bm25_idf(uint64_t docs, uint64_t df)
     return std::log(1.0 + (static_cast<double>(docs) - static_cast<double>(df) + 0.5) / (static_cast<double>(df) + 0.5));
 }
 
+namespace
+{
+
+// SmallFloat's four-bit float of a non-negative integer: three bits below an implicit one, and the shift plus one.
+uint32_t long_to_int4(uint64_t i)
+{
+    const int bits = 64 - std::countl_zero(i);
+    if (bits < 4)
+        return static_cast<uint32_t>(i);
+    const int shift = bits - 4;
+    return (static_cast<uint32_t>(i >> shift) & 0x07) | static_cast<uint32_t>(shift + 1) << 3;
+}
+
+uint64_t int4_to_long(uint32_t i)
+{
+    const uint64_t bits = i & 0x07;
+    const int shift = static_cast<int>(i >> 3) - 1;
+    return shift < 0 ? bits : (bits | 0x08) << shift;
+}
+
+// The lengths kept as they are: 255 less the code of the largest int (231).
+constexpr uint32_t free_values = 24;
+
+}   // namespace
+
+uint8_t norm_byte(uint32_t len)
+{
+    return static_cast<uint8_t>(len < free_values ? len : free_values + long_to_int4(len - free_values));
+}
+
+uint32_t norm_length(uint8_t b)
+{
+    return b < free_values ? b : static_cast<uint32_t>(free_values + int4_to_long(b - free_values));
+}
+
 double bm25_score(double idf, uint32_t tf, uint32_t len, const bm25_stats& s, const bm25_params& p)
 {
     const double f = tf;
-    const double norm = p.k1 * (1.0 - p.b + p.b * static_cast<double>(len) / std::max(s.avg_len, 1e-9));
+    // The length as Lucene scores it, its norm byte's: Elasticsearch's scores come out the same.
+    const double dl = scored_length(len);
+    const double norm = p.k1 * (1.0 - p.b + p.b * dl / std::max(s.avg_len, 1e-9));
     return idf * f * (p.k1 + 1.0) / (f + norm);
 }
 
