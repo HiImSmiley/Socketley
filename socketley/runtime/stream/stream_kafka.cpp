@@ -1228,8 +1228,13 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 if (b.transactional())
                 {
                     const auto open = part->txns.find(b.producer_id);
+                    const auto seen = part->producers.find(b.producer_id);
                     if (q.transactional_id_null)
                         e = err::invalid_txn_state;
+                    // An epoch a marker has passed is fenced, whether or not a transaction is open (KIP-890 part 2:
+                    // the late write of an ended transaction).
+                    else if (seen != part->producers.end() && b.producer_epoch < seen->second.epoch)
+                        e = err::invalid_producer_epoch;
                     else if (open == part->txns.end())
                         e = err::invalid_txn_state;
                     else if (b.producer_epoch < open->second.epoch)
