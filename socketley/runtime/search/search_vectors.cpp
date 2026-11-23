@@ -3,6 +3,7 @@
 // as the runtime's own task, which checks first that each document still renders to the text that was sent.  A search
 // whose embedder computes vectors has its query's made first, from the cache or with a deadline.
 #include "search_run.h"
+#include "../../shared/search/block_cache.h"
 
 #include <charconv>
 
@@ -166,44 +167,82 @@ void search_run::pump_index(const std::string& uid, api_index& ix)
         {
             const auto have = with_vectors_of(ix, name);
             const size_t most = st.one_by_one ? 1 : std::min<size_t>(c.batch_limit(), 128);
+            // The batch's documents chosen here, from the bitmaps alone; read and rendered on the query pool where
+            // they are in files, then sent from the loop.
             struct one
             {
                 uint32_t part;
                 ordinal o;
                 std::string key, tag;
             };
-            std::vector<one> batch;
-            std::vector<std::string> texts;
-            for (size_t p = 0; p < views.size() && batch.size() < most; ++p)
+            struct prepared
+            {
+                std::vector<std::shared_ptr<const view>> views;
+                std::vector<std::pair<uint32_t, ordinal>> chosen, unreadable;
+                std::vector<one> batch;
+                std::vector<std::string> texts;
+            };
+            auto job = std::make_shared<prepared>();
+            job->views = views;
+            for (size_t p = 0; p < views.size() && job->chosen.size() < most; ++p)
             {
                 const bitmap waiting = views[p]->live - have[p] - st.out[p] - st.given_up[p];
                 waiting.each([&](uint32_t o) {
-                    jvalue d;
-                    const doc_text t = views[p]->doc(o);
-                    if (!json::json_reader(t.text, json::json_policy{128, true, false, false}).document(d))
-                    {
-                        st.given_up[p].add(o);
-                        return true;
-                    }
-                    const jvalue* k = pk ? value_at(d, *pk) : nullptr;
-                    std::string text = role->tmpl->render(d, role->searchable, role->max_bytes);
-                    batch.push_back({static_cast<uint32_t>(p), o, k ? key_text(*k) : std::string(),
-                                     embed_tag(role->fingerprint, text)});
-                    texts.push_back(std::move(text));
-                    return batch.size() < most;
+                    job->chosen.push_back({static_cast<uint32_t>(p), o});
+                    return job->chosen.size() < most;
                 });
             }
-            if (batch.empty())
+            if (job->chosen.empty())
                 break;
-            for (const one& b : batch)
-                st.out[b.part].add(b.o);
+            for (const auto& [p, o] : job->chosen)
+                st.out[p].add(o);
             ++st.flying;
             if (st.one_by_one)
                 --st.one_by_one;
+            const auto render = [job, role, pk] {
+                const cache_budget budget(cache_budget::query());
+                for (const auto& [p, o] : job->chosen)
+                {
+                    jvalue d;
+                    const doc_text t = job->views[p]->doc(o);
+                    if (!json::json_reader(t.text, json::json_policy{128, true, false, false}).document(d))
+                    {
+                        job->unreadable.push_back({p, o});
+                        continue;
+                    }
+                    const jvalue* k = pk ? value_at(d, *pk) : nullptr;
+                    std::string text = role->tmpl->render(d, role->searchable, role->max_bytes);
+                    job->batch.push_back({p, o, k ? key_text(*k) : std::string(), embed_tag(role->fingerprint, text)});
+                    job->texts.push_back(std::move(text));
+                }
+            };
             auto alive = m_alive;
-            m_embed->embed(c, std::move(texts), false, {},
-                           [this, alive, uid, name, setting, batch](bool ok, std::vector<std::vector<float>> v,
-                                                                    std::string fault) {
+            const auto send = [this, alive, uid, name, setting, job, c] {
+                if (!*alive)
+                    return;
+                auto ix_states = m_embedding.find(uid);
+                if (ix_states == m_embedding.end())
+                    return;
+                auto sit = ix_states->second.find(name);
+                if (sit == ix_states->second.end() || sit->second.setting != setting)
+                    return;
+                embed_state& state = sit->second;
+                for (const auto& [p, o] : job->unreadable)
+                    if (p < state.given_up.size())
+                    {
+                        state.given_up[p].add(o);
+                        state.out[p].remove(o);
+                    }
+                if (job->batch.empty())
+                {
+                    --state.flying;
+                    m_embed_due = true;
+                    return;
+                }
+                const std::vector<one> batch = job->batch;
+                m_embed->embed(c, std::move(job->texts), false, {},
+                               [this, alive, uid, name, setting, batch](bool ok, std::vector<std::vector<float>> v,
+                                                                        std::string fault) {
                 if (!*alive)
                     return;
                 m_embed_due = true;
@@ -239,7 +278,19 @@ void search_run::pump_index(const std::string& uid, api_index& ix)
                     state.one_by_one = batch.size();
                 else
                     state.quiet_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-            });
+                });
+            };
+            bool disk = false;
+            for (const auto& v : views)
+                for (const auto& sg : v->segs)
+                    disk = disk || sg->stored != nullptr;
+            if (disk && m_query_pool)
+                m_query_pool->submit(m_query_next++, render, send);
+            else
+            {
+                render();
+                send();
+            }
         }
     }
     std::erase_if(states, [&](const auto& kv) { return !named.count(kv.first); });
