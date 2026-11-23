@@ -127,6 +127,7 @@ constexpr config_key config_keys[] = {
     { "replication_targets", "--replication-targets", key_kind::text   },
     { "tiers",              "--tiers",              key_kind::text    },
     { "smb",                "--smb",                key_kind::text    },
+    { "nfs",                "--nfs",                key_kind::text    },
     { "shares",             "--shares",             key_kind::text    },
     { "federation",         "--federation",         key_kind::text    },
     { "tls_offloaded",      "--tls-offloaded",      key_kind::text    },

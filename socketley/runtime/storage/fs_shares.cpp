@@ -82,7 +82,7 @@ bool block_is_private(const ip_block& b)
 // not.
 constexpr std::string_view not_yet[] = {
     "bind_user", "mesh_login", "encrypt", "recycle", "worm", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
-    "audit", "av", "squash", "tls_user", "lock_home", "ftp_ports", "keytab"};
+    "audit", "av", "tls_user", "lock_home", "ftp_ports", "keytab"};
 
 }   // namespace
 
@@ -260,10 +260,12 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     cur->protocols |= share_smb;
                 else if (p == "webdav")
                     cur->protocols |= share_webdav;
-                else if (p == "nfs" || p == "sftp" || p == "ftp")
-                    return fail(p + " is not served by this socketley yet; protocols names smb and webdav");
+                else if (p == "nfs")
+                    cur->protocols |= share_nfs;
+                else if (p == "sftp" || p == "ftp")
+                    return fail(p + " is not served by this socketley yet; protocols names smb, nfs and webdav");
                 else
-                    return fail("protocols is a list of smb and webdav, not " + (p.empty() ? std::string("an empty name") : p));
+                    return fail("protocols is a list of smb, nfs and webdav, not " + (p.empty() ? std::string("an empty name") : p));
                 if (comma == std::string_view::npos)
                     break;
                 pos = comma + 1;
@@ -279,10 +281,26 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
                     return fail("from names addresses on the internet, which SMB is not served to; name this machine "
                                 "or private networks");
         }
+        else if (key == "squash")
+        {
+            if (value.empty() || value.size() > 128 || value.find_first_of(" \t,") != std::string_view::npos)
+                return fail("squash names one user, the access key every NFS client of the share is");
+            cur->squash = std::string(value);
+        }
         else
             return fail(key + " is no share setting");
     }
-    return ended();
+    if (!ended())
+        return false;
+    // A share that names nfs is one an NFS client can reach: it says from where, and as whom.
+    for (const share_rule& r : out.shares)
+        if (r.protocols != 0xFF && (r.protocols & share_nfs) && (r.from.empty() || r.squash.empty()))
+        {
+            why = "the share " + r.name + " names nfs in protocols, which needs from = <addresses> and squash = <user>: "
+                  "NFS's AUTH_SYS proves nothing, so the address is the proof and squash who its clients are";
+            return false;
+        }
+    return true;
 }
 
 bool address_is_private(const sockaddr* sa)

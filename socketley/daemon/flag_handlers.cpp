@@ -4155,6 +4155,19 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
             stg->set_smb(pa.args[++i]);
             return 0;
         }
+        // NFSv4.1 for network drives: a port, or an address and a port, as --smb's (storage/nfs/nfs_listener.h).
+        case fnv1a("--nfs"):
+        {
+            socketley::storage::smb::smb_flag f;
+            if (i + 1 >= pa.count || !socketley::storage::smb::parse_nfs_flag(pa.args[i + 1], f))
+            {
+                flag_out() << "--nfs requires a port from 1 to 65535 or an address:port, such as 2049, "
+                              "192.168.1.10:2049 or [fd00::10]:2049\n";
+                return 1;
+            }
+            stg->set_nfs(pa.args[++i]);
+            return 0;
+        }
         // The tiers a lifecycle moves versions to, a file of `name url region access_key secret` lines read at every start.
         case fnv1a("--tiers"):
         {

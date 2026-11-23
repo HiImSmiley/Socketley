@@ -743,6 +743,8 @@ void apply_storage_config(storage_instance& stg, const runtime_config& cfg, bool
         stg.set_tiers_file(cfg.storage_tiers);
     if (asked("smb", !cfg.storage_smb.empty()))
         stg.set_smb(cfg.storage_smb);
+    if (asked("nfs", !cfg.storage_nfs.empty()))
+        stg.set_nfs(cfg.storage_nfs);
     if (asked("federation", !cfg.storage_federation.empty()))
         stg.set_federation_file(cfg.storage_federation);
     if (asked("tls_offloaded", !cfg.storage_tls_offloaded.empty()))

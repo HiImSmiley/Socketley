@@ -328,6 +328,7 @@ enum class phase : uint8_t
 class storage_run;
 class storage_backing;
 namespace smb { class listener; struct smb_counters; }
+namespace nfs { class listener; }
 struct iam_state;
 
 struct response;
@@ -686,6 +687,8 @@ public:
     bool open(std::string& err);
     // The file protocols' ports (--smb), started once the store is open; false with `err` when one cannot be had.
     bool fs_start(std::string& err);
+    // --nfs's port and its filehandle key, on shard 0.
+    bool nfs_start(std::string& err);
     bool listen_on(int fd);
     // A descriptor accepted somewhere else (the companion node), which becomes a
     // connection exactly as one of this run's own accepts does.
@@ -1667,6 +1670,8 @@ private:
     std::shared_ptr<storage_backing> m_fs_backing;
     std::shared_ptr<smb::listener>   m_smb;
     std::shared_ptr<smb::smb_counters> m_smb_counters;
+    // NFS's port, on shard 0 (nfs/nfs_listener.h).
+    std::shared_ptr<nfs::listener>   m_nfs;
     // The drive told on the local link (mDNS/DNS-SD), on shard 0.
     std::unique_ptr<socketley::mdns::responder> m_mdns;
     // The drive shown in Windows' "Network" (WS-Discovery), on shard 0.

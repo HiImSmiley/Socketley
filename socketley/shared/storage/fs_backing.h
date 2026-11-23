@@ -73,6 +73,8 @@ struct share
     int64_t     commit_after_ms{1000};
     // `time_machine`: the size a Mac's Time Machine sees as the volume, 0 for a share that is none.
     uint64_t    time_machine_bytes{0};
+    // `squash`: the user an NFS client of the share is (fs::who::user for its requests).
+    std::string squash{};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.

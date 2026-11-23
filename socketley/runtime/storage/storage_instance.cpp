@@ -69,6 +69,8 @@ void storage_instance::listen_addresses(std::vector<std::string>& out) const
 {
     if (const uint16_t smb = smb_port())
         out.push_back("tcp:" + std::to_string(smb));
+    if (const uint16_t nfs = nfs_port())
+        out.push_back("tcp:" + std::to_string(nfs));
     const std::string listen_path(get_listen_path());
     if (!listen_path.empty())
     {
@@ -88,6 +90,18 @@ std::string storage_instance::smb_host() const
 {
     socketley::storage::smb::smb_flag f;
     return socketley::storage::smb::parse_smb_flag(m_smb, f) ? f.host : std::string{};
+}
+
+uint16_t storage_instance::nfs_port() const
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_nfs_flag(m_nfs, f) ? f.port : 0;
+}
+
+std::string storage_instance::nfs_host() const
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_nfs_flag(m_nfs, f) ? f.host : std::string{};
 }
 
 void storage_instance::set_shares(std::string_view f)

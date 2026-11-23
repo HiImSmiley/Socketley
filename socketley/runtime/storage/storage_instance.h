@@ -129,6 +129,11 @@ public:
     // it from the entrance, which relays the stream to the node smb_relay_socket() names.
     bool smb_quic() const;
     static std::string smb_relay_socket(std::string_view runtime_name);
+    // What --nfs says: a port or address:port as --smb's, without quic or seal; empty for none.
+    void set_nfs(std::string_view v) { m_nfs = std::string(v); }
+    std::string_view get_nfs() const { return m_nfs; }
+    uint16_t nfs_port() const;
+    std::string nfs_host() const;
     // The tiers a lifecycle moves versions to (--tiers), a file of `name url region access_key secret` lines.
     void set_tiers_file(std::string_view f) { m_tiers_file = std::string(f); }
     std::string_view get_tiers_file() const { return m_tiers_file; }
@@ -196,6 +201,7 @@ private:
     bool        m_anonymous{false};
     std::string m_idp;
     std::string m_smb;
+    std::string m_nfs;
     bool        m_acls{false};
     bool        m_search_index{false};
     std::string m_search_runtime;

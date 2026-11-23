@@ -8,6 +8,7 @@
 #include "storage_fs.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <ctime>
 #include <cstring>
@@ -17,6 +18,8 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/falloc.h>
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <netinet/in.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -26,6 +29,7 @@
 #include "storage_instance.h"
 #include "storage_run.h"
 #include "smb/smb_listener.h"
+#include "nfs/nfs_listener.h"
 #include "../idp/idp_kerberos.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/net/mdns.h"
@@ -2895,22 +2899,34 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
     const std::string_view user = c->anonymous || !c->user ? std::string_view{} : std::string_view(c->user->id);
     static const std::vector<std::string> none;
     const std::vector<std::string>& groups = c->anonymous || !c->user ? none : c->user->groups;
+    const bool nfs = w.protocol == "nfs";
     for (const share_rule& r : file->shares)
     {
         // Offered from the addresses it names, of a bucket that is there, to a user the share grants something or
-        // who may list the bucket.
-        if (!(r.protocols & share_smb) ||
+        // who may list the bucket. Over NFS only a share with `from` and `squash`, its client the squash user.
+        if (!(r.protocols & (nfs ? share_nfs : share_smb)) ||
             (!r.from.empty() && (!addressed || !ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&peer)))))
             continue;
+        if (nfs && (r.from.empty() || r.squash.empty()))
+            continue;
         const auto b = std::find_if(all.begin(), all.end(), [&r](const bucket_info& i) { return i.name == r.bucket; });
-        const uint8_t grants = grants_of(r, user, groups);
+        std::shared_ptr<conn> as_squash;
+        if (nfs)
+        {
+            fs::who sw = w;
+            sw.user = r.squash;
+            as_squash = judge(sw);
+            if (as_squash->anonymous || !as_squash->user)
+                continue;
+        }
+        const uint8_t grants = nfs ? grants_of(r, as_squash->user->id, as_squash->user->groups) : grants_of(r, user, groups);
         // A guest is offered only a guest share (with --anonymous), and one without `from` only on this machine and
         // private networks, never from the Internet (share_P76 6.3.4).
         const bool guest_share = anonymous && r.guest;
         if (w.guest && (!guest_share || (r.from.empty() && (!addressed ||
                                                             !address_is_private(reinterpret_cast<const sockaddr*>(&peer))))))
             continue;
-        if (b == all.end() || (!w.guest && !grants && !m_run.lists_bucket(c, *b)))
+        if (b == all.end() || (!w.guest && !grants && !m_run.lists_bucket(nfs ? as_squash : c, *b)))
             continue;
         fs::share s;
         s.name       = r.name;
@@ -2922,6 +2938,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.versions_ms = r.versions_ms;
         s.commit_after_ms = r.commit_after_ms;
         s.time_machine_bytes = r.time_machine_bytes;
+        s.squash     = r.squash;
         s.comment    = r.comment;
         s.browseable = r.browseable;
         s.grants     = grants;
@@ -4764,12 +4781,89 @@ void storage_backing::space(const fs::who&, const fs::share& s, std::function<vo
 
 // ─── The port ───────────────────────────────────────────────────────────────
 
+bool storage_run::nfs_start(std::string& err)
+{
+    // One shard serves NFS: a client's sessions and stateids are that worker's (nfs_listener.h).
+    if (m_store.shard() != 0)
+        return true;
+    nfs::nfs_config cfg;
+    // The key filehandles are sealed with, kept in <dir>/.fs/fh.key (0600) so a handle holds across restarts.
+    const std::string dir = m_store.options().dir + "/.fs";
+    const std::string path = dir + "/fh.key";
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
+    {
+        err = "storage: --nfs: cannot make " + dir + ": " + std::strerror(errno);
+        return false;
+    }
+    char key[32];
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0)
+    {
+        const ssize_t n = ::read(fd, key, sizeof key);
+        ::close(fd);
+        if (n != static_cast<ssize_t>(sizeof key))
+        {
+            err = "storage: --nfs: " + path + " is not a key of 32 bytes; remove it to have one made (every NFS "
+                  "client then mounts again)";
+            return false;
+        }
+    }
+    else
+    {
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(key), sizeof key) != 1)
+        {
+            err = "storage: --nfs: no random bytes for the filehandle key";
+            return false;
+        }
+        const std::string tmp = path + ".new";
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        const bool written = fd >= 0 && ::write(fd, key, sizeof key) == static_cast<ssize_t>(sizeof key) &&
+                             ::fsync(fd) == 0;
+        if (fd >= 0)
+            ::close(fd);
+        if (!written || ::rename(tmp.c_str(), path.c_str()) != 0)
+        {
+            ::unlink(tmp.c_str());
+            err = "storage: --nfs: cannot write " + path + ": " + std::strerror(errno);
+            return false;
+        }
+    }
+    cfg.fh_key.assign(key, sizeof key);
+    ::OPENSSL_cleanse(key, sizeof key);
+    cfg.write_verifier.resize(8);
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(cfg.write_verifier.data()), 8) != 1)
+        cfg.write_verifier = std::to_string(m_store.now_ms()).substr(0, 8);
+    cfg.write_verifier.resize(8, '\0');
+    // The same at every start, as a client that meets the server again after a restart expects.
+    cfg.server_owner = hex_encode(crypto::hmac_sha256("socketley nfs server owner",
+                                                      std::string(m_owner.get_name()) + '\0' + m_store.options().dir))
+                           .substr(0, 32);
+    const size_t max_conns = m_owner.get_max_connections() ? m_owner.get_max_connections() : 1024;
+    m_nfs = std::make_shared<nfs::listener>(m_loop, m_owner, *m_fs_backing, std::move(cfg), max_conns);
+    m_nfs->set_on_accept([this] { arm_sweep(); });
+    const uint16_t port = m_owner.nfs_port();
+    const std::string host = m_owner.nfs_host();
+    std::string why;
+    if (!m_nfs->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
+    {
+        err = "storage: --nfs " + std::to_string(port) + ": " + why +
+              (port < 1024 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+        m_nfs.reset();
+        return false;
+    }
+    return true;
+}
+
 bool storage_run::fs_start(std::string& err)
 {
     const uint16_t port = m_owner.smb_port();
-    if (!port && !m_owner.smb_quic())
+    if (!port && !m_owner.smb_quic() && !m_owner.nfs_port())
         return true;
     m_fs_backing = std::make_shared<storage_backing>(*this);
+    if (m_owner.nfs_port() && !nfs_start(err))
+        return false;
+    if (!port && !m_owner.smb_quic())
+        return true;
     smb::server_config cfg;
     std::string name(m_owner.get_name());
     for (char& ch : name)
@@ -5067,9 +5161,15 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
                 if (r.versions_ms != share_rule{}.versions_ms)
                     add("versions=" + std::to_string(r.versions_ms / 1000) + "s");
                 if (r.protocols != 0xFF)
-                    add(std::string("protocols=") + ((r.protocols & share_smb) ? "smb" : "") +
-                        ((r.protocols & share_smb) && (r.protocols & share_webdav) ? "," : "") +
-                        ((r.protocols & share_webdav) ? "webdav" : ""));
+                {
+                    std::string ps;
+                    for (const auto& [bit, name] : {std::pair{share_smb, "smb"}, {share_nfs, "nfs"}, {share_webdav, "webdav"}})
+                        if (r.protocols & bit)
+                            ps += (ps.empty() ? "" : ",") + std::string(name);
+                    add("protocols=" + ps);
+                }
+                if (!r.squash.empty())
+                    add("squash=" + r.squash);
                 if (!r.from.empty())
                     add("from=" + std::to_string(r.from.size()) + " blocks");
                 row({r.name, r.bucket, r.prefix.empty() ? "/" : r.prefix, set.empty() ? "-" : set});

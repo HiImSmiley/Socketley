@@ -66,4 +66,10 @@ inline bool parse_smb_flag(std::string_view whole, smb_flag& out)
     return place || out.quic;
 }
 
+// What --nfs says: one TCP place as --smb's, and nothing else (no QUIC, no sealing: NFS's own is TLS, P2).
+inline bool parse_nfs_flag(std::string_view whole, smb_flag& out)
+{
+    return parse_smb_flag(whole, out) && !out.quic && !out.seal && out.port != 0;
+}
+
 }   // namespace socketley::storage::smb

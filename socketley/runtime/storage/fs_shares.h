@@ -44,11 +44,16 @@ struct share_rule
     // policy let them do and short of what they deny (share_P76 6.3.10); `group:<name>` the members of an IAM group,
     // `*` every signed-in user.
     std::vector<std::string> read, write, admin;
-    // The protocols it is offered over (share_protocol bits): SMB and WebDAV unless `protocols` names fewer.
+    // The protocols it is offered over (share_protocol bits): every one served unless `protocols` names fewer. NFS
+    // only to a share with `from` and `squash` (share_P76 5.4): AUTH_SYS proves nothing, so the address is the proof
+    // and the share says who its clients are.
     uint8_t protocols{0xFF};
+    // `squash = <user>`: the user (an access key of the credentials) every NFS client of the share is, whatever uid
+    // it claims; the uid is shown back only as the owner of what it sees.
+    std::string squash;
 };
 
-inline constexpr uint8_t share_smb = 1, share_webdav = 2;
+inline constexpr uint8_t share_smb = 1, share_webdav = 2, share_nfs = 4;
 
 // Whether `sa` is this machine's or a private network's (loopback, RFC 1918, CGNAT, link-local, ULA): where a guest
 // share without `from` is offered.
