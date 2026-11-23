@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Integration test: rsync -a against a storage's --sftp with no rsync on the server side (`exec rsync --server`,
 # protocol 31): a tree pushed, pushed again with nothing to send, a changed file sent alone and replacing the old
-# one (no conflict copy), the tree pulled back equal, a pull matched against a local file that differs in one place,
+# one (no conflict copy), a push matched against the drive's copy, the tree pulled back equal, a pull matched against a local file that differs in one place,
 # --delete, and the options a drive does not keep refused.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
@@ -10,7 +10,7 @@
 #   * files numbered in another order than rsync's: the wrong file's bytes under a name
 #   * a file's time not kept (x-amz-meta-mtime): every push sends everything again
 #   * an overwrite kept as "name (conflict ...)" beside the old file
-#   * a pull sending everything where the client has most of it (no block matched)
+#   * a pull or a push sending everything where the other side has most of it (no block matched)
 #   * --delete leaving what the source no longer has, or removing what it has
 #   * -H, -A or -X taken and silently not kept
 # suite: isolated
@@ -63,6 +63,13 @@ echo "changed" >> "$T/src/a.txt"
 out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
 check "a changed file is sent alone" "$(moved "$out")" 1
 check "and replaces the old one, with no conflict copy beside it" "$(keys dest/a)" "dest/a.txt "
+
+printf 'YYYY' | dd of="$T/src/sub/b.bin" bs=1 seek=300000 conv=notrunc 2>/dev/null
+out=$(rs -a --stats "$T/src/" ann@127.0.0.1:fotos/dest/)
+matched=$(echo "$out" | sed -n 's/^Matched data: \([0-9,]*\).*/\1/p' | tr -d ',')
+check "a push of a file changed in one place sends what differs" "$([ "${matched:-0}" -gt 900000 ] && echo matched)" matched
+check "and the drive's copy is the file" "$(s3 "$ANN" "$U/fotos/dest/sub/b.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/src/sub/b.bin")"
+check "with no temporary file left beside it" "$(keys dest/sub/.)" ""
 
 rm -rf "$T/back"; mkdir -p "$T/back"
 out=$(rs -a --stats ann@127.0.0.1:fotos/dest/ "$T/back/")
