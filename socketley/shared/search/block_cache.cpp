@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -23,25 +24,43 @@ struct entry
 {
     std::shared_ptr<const void> obj;
     size_t bytes{0};
+    // Found since eviction last passed it: a hit sets it under the stripe's shared lock instead of moving the entry
+    // to the front, and eviction moves an entry so marked to the front once instead of letting it go (second chance).
+    mutable std::atomic<bool> used{false};
+    entry() = default;
+    entry(const entry& o) : obj(o.obj), bytes(o.bytes), used(o.used.load(std::memory_order_relaxed)) {}
+    entry& operator=(const entry& o)
+    {
+        obj = o.obj;
+        bytes = o.bytes;
+        used.store(o.used.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
 };
 
 // At namespace scope: clang 18 does not run a consteval constructor inside a default member initializer.
 constexpr settings::key doc_cache_mib{"SOCKETLEY_SEARCH_DOC_CACHE"};
 
 // The cache in stripes by key, each with its own lock and order of use: the query pool's threads looking pages up at
-// once (some 80,000 a search at 1 M documents) wait on one stripe's lock, not one lock of the whole cache.  The bound
-// is of all stripes together; a stripe let go of its own coldest first, then of the others'.
+// once (some 80,000 a search at 1 M documents) share a stripe's lock for a hit, which changes nothing but the entry's
+// mark, and hold it alone only to add or let go.  (With a hit moving its entry to the front, every lookup held the
+// lock alone, and at 16 clients the pool's threads slept on it: 88 % of their switches.)  The bound is of all stripes
+// together; a stripe let go of its own coldest first, then of the others'.
 struct stripe
 {
-    std::mutex mu;
+    std::shared_mutex mu;
     util::lru_index<entry> entries;
     // Each file's keys, so a file closed lets its entries go; a key evicted meanwhile is simply not found.
     std::unordered_map<uint64_t, std::unordered_set<std::string>> by_file;
     size_t held{0};
-    uint64_t hits{0}, misses{0}, passed{0};
+    std::atomic<uint64_t> misses{0}, passed{0};
 };
 
-constexpr size_t stripe_count = 16;
+constexpr size_t stripe_count = 64;
+
+// Hits counted by each thread and added to the whole 256 at a time, so a hit writes no line another core reads.
+std::atomic<uint64_t> g_hits{0};
+thread_local uint64_t t_hits = 0;
 
 struct the_cache
 {
@@ -72,6 +91,16 @@ stripe& stripe_of(const std::string& key)
 // The coldest of `st` let go, under its lock; false when it holds nothing but `keep`.
 bool evict_one(stripe& st, const std::string* keep)
 {
+    // The coldest marked found since last passed goes to the front once more, its mark cleared, until one unmarked
+    // is coldest; every entry passed at most once, so it ends.  No hit runs meanwhile: this holds the lock alone.
+    for (size_t passed = 0, n = st.entries.size(); passed < n; ++passed)
+    {
+        const auto [k, cold] = st.entries.coldest();
+        if (!k || (keep && *k == *keep) || !cold->used.load(std::memory_order_relaxed))
+            break;
+        cold->used.store(false, std::memory_order_relaxed);
+        st.entries.touch(*k);
+    }
     if (st.entries.empty())
         return false;
     const auto [k, cold] = st.entries.coldest();
@@ -167,13 +196,19 @@ std::shared_ptr<const void> cache_get(const std::string& key)
         if (auto v = recent(key))
             return v;
     stripe& st = stripe_of(key);
-    std::lock_guard lock(st.mu);
-    if (auto* v = st.entries.touch(key))
+    std::shared_lock lock(st.mu);
+    if (const entry* v = st.entries.find(key))
     {
-        ++st.hits;
+        if (!v->used.load(std::memory_order_relaxed))
+            v->used.store(true, std::memory_order_relaxed);
+        if (++t_hits == 256)
+        {
+            g_hits.fetch_add(t_hits, std::memory_order_relaxed);
+            t_hits = 0;
+        }
         return v->obj;
     }
-    ++st.misses;
+    st.misses.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
 }
 
@@ -322,13 +357,13 @@ size_t doc_cache_held()
 doc_cache_figures doc_cache_counts()
 {
     doc_cache_figures out;
+    out.hits = g_hits.load(std::memory_order_relaxed) + t_hits;
     out.read_bytes = cache().read_bytes.load(std::memory_order_relaxed);
     for (stripe& st : cache().stripes)
     {
         std::lock_guard lock(st.mu);
-        out.hits += st.hits;
-        out.misses += st.misses;
-        out.passed += st.passed;
+        out.misses += st.misses.load(std::memory_order_relaxed);
+        out.passed += st.passed.load(std::memory_order_relaxed);
     }
     return out;
 }
