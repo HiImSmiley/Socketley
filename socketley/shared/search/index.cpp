@@ -97,11 +97,11 @@ bitmap view::with_grams(std::string_view needle) const
     std::vector<ordinal> out, next;
     for (size_t i = 0; i < segs.size(); ++i)
     {
-        const segment& s = *segs[i];
+        const auto gref = segs[i]->grams();
         std::vector<std::pair<const ordinal*, const ordinal*>> ranges;
         for (const uint32_t g : grams)
         {
-            const auto r = s.gram_range(g);
+            const auto r = gref->gram_range(g);
             if (r.first == r.second)
             {
                 ranges.clear();
@@ -148,14 +148,16 @@ bitmap view::with_runs(std::string_view needle, const std::vector<std::string>& 
             unsure |= s.all() - *deleted[i];
             continue;
         }
+        const auto rref = s.run_postings();
+        const segment::run_set& R = *rref;
         bitmap found;
         const auto take = [&](uint32_t r) {
-            const std::string& run = s.runs[r];
+            const std::string& run = R.runs[r];
             const auto fid = static_cast<uint16_t>(static_cast<unsigned char>(run[0]) << 8 | static_cast<unsigned char>(run[1]));
             if (!std::binary_search(fids.begin(), fids.end(), fid) ||
                 std::string_view(run).substr(2).find(low) == std::string_view::npos)
                 return;
-            found |= bitmap::from_sorted(s.run_docs.data() + s.run_off[r], s.run_off[r + 1] - s.run_off[r]);
+            found |= bitmap::from_sorted(R.run_docs.data() + R.run_off[r], R.run_off[r + 1] - R.run_off[r]);
         };
         if (!grams.empty())
         {
@@ -163,14 +165,14 @@ bitmap view::with_runs(std::string_view needle, const std::vector<std::string>& 
             std::vector<std::pair<const uint32_t*, const uint32_t*>> ranges;
             for (const uint32_t g : grams)
             {
-                const auto it = std::lower_bound(s.run_gram_keys.begin(), s.run_gram_keys.end(), g);
-                if (it == s.run_gram_keys.end() || *it != g)
+                const auto it = std::lower_bound(R.run_gram_keys.begin(), R.run_gram_keys.end(), g);
+                if (it == R.run_gram_keys.end() || *it != g)
                 {
                     ranges.clear();
                     break;
                 }
-                const size_t k = static_cast<size_t>(it - s.run_gram_keys.begin());
-                ranges.emplace_back(s.run_gram_runs.data() + s.run_gram_off[k], s.run_gram_runs.data() + s.run_gram_off[k + 1]);
+                const size_t k = static_cast<size_t>(it - R.run_gram_keys.begin());
+                ranges.emplace_back(R.run_gram_runs.data() + R.run_gram_off[k], R.run_gram_runs.data() + R.run_gram_off[k + 1]);
             }
             if (ranges.empty())
                 continue;
@@ -191,9 +193,9 @@ bitmap view::with_runs(std::string_view needle, const std::vector<std::string>& 
             for (const uint16_t fid : fids)
             {
                 const std::string from{static_cast<char>(fid >> 8), static_cast<char>(fid & 0xff)};
-                for (auto it = std::lower_bound(s.runs.begin(), s.runs.end(), from);
-                     it != s.runs.end() && it->compare(0, 2, from) == 0; ++it)
-                    take(static_cast<uint32_t>(it - s.runs.begin()));
+                for (auto it = std::lower_bound(R.runs.begin(), R.runs.end(), from);
+                     it != R.runs.end() && it->compare(0, 2, from) == 0; ++it)
+                    take(static_cast<uint32_t>(it - R.runs.begin()));
             }
         out |= found - *deleted[i];
     }
@@ -243,12 +245,14 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
             unsure |= s.all() - *deleted[i];
             continue;
         }
+        const auto rref = s.run_postings();
+        const segment::run_set& R = *rref;
         std::optional<bitmap> seg_docs;
         for (const part& p : parts)
         {
             bitmap found;
             const auto take = [&](uint32_t r) {
-                found |= bitmap::from_sorted(s.run_docs.data() + s.run_off[r], s.run_off[r + 1] - s.run_off[r]);
+                found |= bitmap::from_sorted(R.run_docs.data() + R.run_off[r], R.run_off[r + 1] - R.run_off[r]);
             };
             for (const uint16_t fid : fids)
             {
@@ -257,16 +261,16 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
                 if (p.before && p.after)
                 {
                     // Separators on both sides: the run is the stretch itself.
-                    if (const auto it = std::lower_bound(s.runs.begin(), s.runs.end(), key); it != s.runs.end() && *it == key)
-                        take(static_cast<uint32_t>(it - s.runs.begin()));
+                    if (const auto it = std::lower_bound(R.runs.begin(), R.runs.end(), key); it != R.runs.end() && *it == key)
+                        take(static_cast<uint32_t>(it - R.runs.begin()));
                 }
                 else if (p.before)
                 {
                     // A separator before it and none after, the needle's last stretch: the run starts with it, the
                     // field's runs that do standing together.
-                    for (auto it = std::lower_bound(s.runs.begin(), s.runs.end(), key);
-                         it != s.runs.end() && it->compare(0, key.size(), key) == 0; ++it)
-                        take(static_cast<uint32_t>(it - s.runs.begin()));
+                    for (auto it = std::lower_bound(R.runs.begin(), R.runs.end(), key);
+                         it != R.runs.end() && it->compare(0, key.size(), key) == 0; ++it)
+                        take(static_cast<uint32_t>(it - R.runs.begin()));
                 }
                 else
                 {
@@ -274,7 +278,7 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
                     // trigrams where it has three bytes, else among every run of the field.
                     const std::string_view want = p.text;
                     const auto ends = [&](uint32_t r) {
-                        const std::string& run = s.runs[r];
+                        const std::string& run = R.runs[r];
                         if (run.size() < 2 + want.size() || run.compare(0, 2, key, 0, 2) != 0)
                             return;
                         if (std::string_view(run).substr(run.size() - want.size()) == want)
@@ -288,15 +292,15 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
                         bool first = true;
                         for (const uint32_t g : grams)
                         {
-                            const auto it = std::lower_bound(s.run_gram_keys.begin(), s.run_gram_keys.end(), g);
-                            if (it == s.run_gram_keys.end() || *it != g)
+                            const auto it = std::lower_bound(R.run_gram_keys.begin(), R.run_gram_keys.end(), g);
+                            if (it == R.run_gram_keys.end() || *it != g)
                             {
                                 have.clear();
                                 break;
                             }
-                            const size_t k = static_cast<size_t>(it - s.run_gram_keys.begin());
-                            const uint32_t* b = s.run_gram_runs.data() + s.run_gram_off[k];
-                            const uint32_t* e = s.run_gram_runs.data() + s.run_gram_off[k + 1];
+                            const size_t k = static_cast<size_t>(it - R.run_gram_keys.begin());
+                            const uint32_t* b = R.run_gram_runs.data() + R.run_gram_off[k];
+                            const uint32_t* e = R.run_gram_runs.data() + R.run_gram_off[k + 1];
                             if (first)
                                 have.assign(b, e);
                             else
@@ -311,9 +315,9 @@ bitmap view::with_run_parts(std::string_view needle, const std::vector<std::stri
                             ends(r);
                     }
                     else
-                        for (auto it = std::lower_bound(s.runs.begin(), s.runs.end(), key.substr(0, 2));
-                             it != s.runs.end() && it->compare(0, 2, key, 0, 2) == 0; ++it)
-                            ends(static_cast<uint32_t>(it - s.runs.begin()));
+                        for (auto it = std::lower_bound(R.runs.begin(), R.runs.end(), key.substr(0, 2));
+                             it != R.runs.end() && it->compare(0, 2, key, 0, 2) == 0; ++it)
+                            ends(static_cast<uint32_t>(it - R.runs.begin()));
                 }
             }
             seg_docs = seg_docs ? *seg_docs & found : found;
@@ -360,8 +364,12 @@ std::map<std::string, uint64_t> view::field_distribution() const
 {
     std::map<std::string, uint64_t> out;
     for (size_t i = 0; i < segs.size(); ++i)
-        for (const auto& [fid, f] : segs[i]->facets)
+        for (const uint16_t fid : segs[i]->facet_fids())
         {
+            const auto fr = segs[i]->facet_of(fid);
+            if (!fr)
+                continue;
+            const segment::facet& f = *fr;
             const uint64_t n = deleted[i]->empty() ? f.exists.size() : (f.exists - *deleted[i]).size();
             if (n)
                 out[fields->name(fid)] += n;
@@ -377,13 +385,17 @@ view::field_values view::values_of(std::string_view field, bool with_children) c
     for (size_t i = 0; i < segs.size(); ++i)
     {
         const bitmap& gone = *deleted[i];
-        for (const auto& [fid, f] : segs[i]->facets)
+        for (const uint16_t fid : segs[i]->facet_fids())
         {
             const std::string& name = fields->name(fid);
             const bool mine = name == field || (with_children && name.size() > field.size() &&
                                                 name.compare(0, field.size(), field) == 0 && name[field.size()] == '.');
             if (!mine)
                 continue;
+            const auto fr = segs[i]->facet_of(fid);
+            if (!fr)
+                continue;
+            const segment::facet& f = *fr;
             for (size_t k = 0; k < f.strings.size(); ++k)
             {
                 bitmap d = gone.empty() ? f.string_docs[k] : f.string_docs[k] - gone;
@@ -475,7 +487,8 @@ bitmap view::filtered(const filter_node& f, bool contains_enabled) const
             std::vector<ordinal> hit;
             for (size_t i = 0; i < segs.size(); ++i)
             {
-                const segment& s = *segs[i];
+                const auto gp = segs[i]->geo_points();
+                const segment::geo_set& s = *gp;
                 for (size_t g = 0; g < s.geo_doc.size(); ++g)
                 {
                     if (deleted[i]->contains(s.geo_doc[g]))

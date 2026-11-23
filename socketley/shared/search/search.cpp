@@ -2084,11 +2084,13 @@ void searcher::bucket_sort(std::vector<ordinal> docs, size_t rule, std::vector<s
                 if (m_v.locate(o, s, l))
                 {
                     const segment& seg = *m_v.segs[s];
-                    const auto it = std::lower_bound(seg.geo_doc.begin(), seg.geo_doc.end(), o);
-                    if (it != seg.geo_doc.end() && *it == o)
+                    const auto gp = seg.geo_points();
+                    const segment::geo_set& gs = *gp;
+                    const auto it = std::lower_bound(gs.geo_doc.begin(), gs.geo_doc.end(), o);
+                    if (it != gs.geo_doc.end() && *it == o)
                     {
-                        const size_t g = static_cast<size_t>(it - seg.geo_doc.begin());
-                        dist = geo::haversine_m(sp.lat, sp.lng, seg.geo_lat[g], seg.geo_lng[g]);
+                        const size_t g = static_cast<size_t>(it - gs.geo_doc.begin());
+                        dist = geo::haversine_m(sp.lat, sp.lng, gs.geo_lat[g], gs.geo_lng[g]);
                     }
                 }
                 if (dist < 0)

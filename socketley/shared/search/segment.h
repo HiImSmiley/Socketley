@@ -193,29 +193,65 @@ struct segment
     };
     std::unordered_map<uint16_t, facet> facets;
     // Documents with a _geo point.
-    std::vector<ordinal> geo_doc;
-    std::vector<double> geo_lat, geo_lng;
+    struct geo_set
+    {
+        std::vector<ordinal> geo_doc;
+        std::vector<double> geo_lat, geo_lng;
+    };
+    geo_set geo;
     // Each field a document has, flattened (`a.b`), for fieldDistribution.
     std::unordered_map<uint16_t, uint32_t> field_docs;
     // Trigram postings of the fields given grams: the trigrams ascending, per trigram its first entry in gram_docs
     // (one more at the end), and the documents holding it, ascending per trigram.
-    std::vector<uint32_t> gram_keys, gram_off, gram_docs;
-    // The documents of trigram `g`, as a range of gram_docs; empty where none holds it.
-    std::pair<const ordinal*, const ordinal*> gram_range(uint32_t g) const;
-    // Run postings of the fields given runs, where has_runs: every run those fields hold, folded as text::casefold folds, after its
-    // field id in two bytes (big-endian), ascending, with its documents (run_off, one more at the end, into run_docs);
-    // and per trigram of the runs (without the field id) the runs holding it, ascending.  A string of run bytes stands
-    // in a field exactly where it stands in one of the field's runs, so these answer a substring search without a look
-    // at the text.
+    struct gram_set
+    {
+        std::vector<uint32_t> gram_keys, gram_off, gram_docs;
+        // The documents of trigram `g`, as a range of gram_docs; empty where none holds it.
+        std::pair<const ordinal*, const ordinal*> gram_range(uint32_t g) const;
+    };
+    gram_set gs;
+    // Run postings of the fields given runs, where has_runs: every run those fields hold, folded as text::casefold folds,
+    // after its field id in two bytes (big-endian), ascending, with its documents (run_off, one more at the end, into
+    // run_docs); and per trigram of the runs (without the field id) the runs holding it, ascending.  A string of run
+    // bytes stands in a field exactly where it stands in one of the field's runs, so these answer a substring search
+    // without a look at the text.
+    struct run_set
+    {
+        std::vector<std::string> runs;
+        std::vector<uint32_t> run_off, run_docs;
+        std::vector<uint32_t> run_gram_keys, run_gram_off, run_gram_runs;
+        // The trigrams of the runs, made from them; not written to disk.
+        void index_runs();
+    };
     bool has_runs{false};
-    std::vector<std::string> runs;
-    std::vector<uint32_t> run_off, run_docs;
-    std::vector<uint32_t> run_gram_keys, run_gram_off, run_gram_runs;
-    // The trigrams of the runs, made from them; not written to disk.
-    void index_runs();
+    run_set rs;
     // Documents a field of which had words past the last position a field holds, so its words are not all here; known
     // where has_runs.
     std::vector<ordinal> cut;
+    // A part of a segment on disk read whole when it is first needed and kept in the block cache: its facets (a field
+    // each), its geo points, its trigram and its run postings.  A reader holds the ref while it reads.
+    template <class T>
+    struct part_ref
+    {
+        const T* p{nullptr};
+        std::shared_ptr<const void> hold;
+        const T& operator*() const { return *p; }
+        const T* operator->() const { return p; }
+        explicit operator bool() const { return p != nullptr; }
+    };
+    struct lazy_part
+    {
+        uint64_t at{0}, len{0};
+        uint32_t crc{0};
+        uint32_t kind{0};
+    };
+    std::unordered_map<std::string, lazy_part> lazy;
+    std::vector<uint16_t> lazy_facets;
+    part_ref<gram_set> grams() const;
+    part_ref<run_set> run_postings() const;
+    part_ref<geo_set> geo_points() const;
+    part_ref<facet> facet_of(uint16_t fid) const;
+    std::vector<uint16_t> facet_fids() const;
 
     // Primary key -> local number, made by index_keys() once the segment is whole; not written to disk.
     std::unordered_map<std::string, uint32_t> key_local;
@@ -262,9 +298,10 @@ struct segment
     bool page_out(const std::string& path, std::string& why);
     // A copy with every paged part in memory, for a merge.
     std::shared_ptr<const segment> materialized() const;
-    // The body of v1/v2, the `meta` part of v3 (the paged arrays in it only with `arrays`), and back; `counts` are the
+    // The body of v1/v2, the `meta` part of v3 (the paged arrays in it only with `arrays`, the facets, geo points,
+    // trigram and run postings only with `groups`), and back; `counts` are the
     // paged arrays' lengths where they stand in parts of their own.
-    void write_body(std::string& out, bool outside, bool arrays) const;
+    void write_body(std::string& out, bool outside, bool arrays, bool groups = true) const;
     static bool parse_body(std::string_view body, bool outside, segment& out, const size_t* counts);
     // The paged arrays' bounds one against another.
     bool check_arrays() const;

@@ -259,7 +259,7 @@ const segment::prefix_summary* segment::prefix_of(std::string_view key) const
     return it->second.get();
 }
 
-void segment::index_runs()
+void segment::run_set::index_runs()
 {
     std::vector<std::pair<uint32_t, uint32_t>> pairs;
     std::vector<uint32_t> g;
@@ -287,7 +287,7 @@ void segment::index_runs()
     run_gram_off.push_back(static_cast<uint32_t>(run_gram_runs.size()));
 }
 
-std::pair<const ordinal*, const ordinal*> segment::gram_range(uint32_t g) const
+std::pair<const ordinal*, const ordinal*> segment::gram_set::gram_range(uint32_t g) const
 {
     const auto it = std::lower_bound(gram_keys.begin(), gram_keys.end(), g);
     if (it == gram_keys.end() || *it != g)
@@ -311,11 +311,11 @@ size_t segment::memory() const
 {
     size_t n = ordinals.capacity() * 4 + post_doc.memory() + post_pos.memory() + positions.memory() +
                word_post.capacity() * 4 + doc_fields.memory() + field_words.memory() +
-               tombstones.capacity() * 4 + geo_doc.capacity() * 20 +
-               4 * (gram_keys.capacity() + gram_off.capacity() + gram_docs.capacity()) +
-               4 * (run_off.capacity() + run_docs.capacity() + run_gram_keys.capacity() + run_gram_off.capacity() +
-                    run_gram_runs.capacity() + cut.capacity());
-    for (const auto& r : runs)
+               tombstones.capacity() * 4 + geo.geo_doc.capacity() * 20 +
+               4 * (gs.gram_keys.capacity() + gs.gram_off.capacity() + gs.gram_docs.capacity()) +
+               4 * (rs.run_off.capacity() + rs.run_docs.capacity() + rs.run_gram_keys.capacity() + rs.run_gram_off.capacity() +
+                    rs.run_gram_runs.capacity() + cut.capacity());
+    for (const auto& r : rs.runs)
         n += r.capacity() + sizeof(std::string);
     for (const auto& k : keys)
         n += k.capacity() + sizeof(std::string);
@@ -856,9 +856,9 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
             double lat = 0, lng = 0;
             if (const jvalue* g = value_at(d.doc, roles->geo_field); g && es_point(*g, lat, lng))
             {
-                seg->geo_doc.push_back(d.o);
-                seg->geo_lat.push_back(lat);
-                seg->geo_lng.push_back(lng);
+                seg->geo.geo_doc.push_back(d.o);
+                seg->geo.geo_lat.push_back(lat);
+                seg->geo.geo_lng.push_back(lng);
             }
         }
         else if (const jvalue* g = value_at(d.doc, "_geo"); g && g->k == jvalue::kind::object)
@@ -866,9 +866,9 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
             double lat = 0, lng = 0;
             if (coordinate(value_at(*g, "lat"), lat) && coordinate(value_at(*g, "lng"), lng))
             {
-                seg->geo_doc.push_back(d.o);
-                seg->geo_lat.push_back(lat);
-                seg->geo_lng.push_back(lng);
+                seg->geo.geo_doc.push_back(d.o);
+                seg->geo.geo_lat.push_back(lat);
+                seg->geo.geo_lng.push_back(lng);
             }
         }
     }
@@ -935,18 +935,18 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
     }
     seg->field_docs = std::move(b.field_docs);
     std::sort(b.grams.begin(), b.grams.end());
-    seg->gram_docs.reserve(b.grams.size());
+    seg->gs.gram_docs.reserve(b.grams.size());
     for (size_t i = 0; i < b.grams.size(); ++i)
     {
         if (i == 0 || b.grams[i].first != b.grams[i - 1].first)
         {
-            seg->gram_keys.push_back(b.grams[i].first);
-            seg->gram_off.push_back(static_cast<uint32_t>(seg->gram_docs.size()));
+            seg->gs.gram_keys.push_back(b.grams[i].first);
+            seg->gs.gram_off.push_back(static_cast<uint32_t>(seg->gs.gram_docs.size()));
         }
-        seg->gram_docs.push_back(b.grams[i].second);
+        seg->gs.gram_docs.push_back(b.grams[i].second);
     }
-    if (!seg->gram_keys.empty())
-        seg->gram_off.push_back(static_cast<uint32_t>(seg->gram_docs.size()));
+    if (!seg->gs.gram_keys.empty())
+        seg->gs.gram_off.push_back(static_cast<uint32_t>(seg->gs.gram_docs.size()));
     if (roles && !roles->runs.empty())
     {
         seg->has_runs = true;
@@ -955,25 +955,25 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         for (uint32_t i = 0; i < order.size(); ++i)
             order[i] = i;
         std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return b.run_names[x] < b.run_names[y]; });
-        seg->runs.reserve(order.size());
+        seg->rs.runs.reserve(order.size());
         for (uint32_t i = 0; i < order.size(); ++i)
         {
             place[order[i]] = i;
-            seg->runs.push_back(std::move(b.run_names[order[i]]));
+            seg->rs.runs.push_back(std::move(b.run_names[order[i]]));
         }
         for (auto& [r, o] : b.runs)
             r = place[r];
         std::sort(b.runs.begin(), b.runs.end());
-        seg->run_off.assign(seg->runs.size() + 1, 0);
-        seg->run_docs.reserve(b.runs.size());
+        seg->rs.run_off.assign(seg->rs.runs.size() + 1, 0);
+        seg->rs.run_docs.reserve(b.runs.size());
         for (const auto& [r, o] : b.runs)
         {
-            ++seg->run_off[r + 1];
-            seg->run_docs.push_back(o);
+            ++seg->rs.run_off[r + 1];
+            seg->rs.run_docs.push_back(o);
         }
-        for (size_t i = 1; i < seg->run_off.size(); ++i)
-            seg->run_off[i] += seg->run_off[i - 1];
-        seg->index_runs();
+        for (size_t i = 1; i < seg->rs.run_off.size(); ++i)
+            seg->rs.run_off[i] += seg->rs.run_off[i - 1];
+        seg->rs.index_runs();
         seg->cut = std::move(b.cut);
         std::sort(seg->cut.begin(), seg->cut.end());
     }
@@ -1184,29 +1184,29 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
         seg->field_docs[id] = static_cast<uint32_t>(out.exists.size());
     }
     for (uint32_t p = 0; p < parts.size(); ++p)
-        for (size_t i = 0; i < parts[p]->geo_doc.size(); ++i)
-            if (!deleted[p].contains(parts[p]->geo_doc[i]))
+        for (size_t i = 0; i < parts[p]->geo.geo_doc.size(); ++i)
+            if (!deleted[p].contains(parts[p]->geo.geo_doc[i]))
             {
-                seg->geo_doc.push_back(parts[p]->geo_doc[i]);
-                seg->geo_lat.push_back(parts[p]->geo_lat[i]);
-                seg->geo_lng.push_back(parts[p]->geo_lng[i]);
+                seg->geo.geo_doc.push_back(parts[p]->geo.geo_doc[i]);
+                seg->geo.geo_lat.push_back(parts[p]->geo.geo_lat[i]);
+                seg->geo.geo_lng.push_back(parts[p]->geo.geo_lng[i]);
             }
     {
-        std::vector<size_t> idx(seg->geo_doc.size());
+        std::vector<size_t> idx(seg->geo.geo_doc.size());
         for (size_t i = 0; i < idx.size(); ++i)
             idx[i] = i;
-        std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return seg->geo_doc[a] < seg->geo_doc[b]; });
+        std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return seg->geo.geo_doc[a] < seg->geo.geo_doc[b]; });
         std::vector<ordinal> d;
         std::vector<double> la, ln;
         for (const size_t i : idx)
         {
-            d.push_back(seg->geo_doc[i]);
-            la.push_back(seg->geo_lat[i]);
-            ln.push_back(seg->geo_lng[i]);
+            d.push_back(seg->geo.geo_doc[i]);
+            la.push_back(seg->geo.geo_lat[i]);
+            ln.push_back(seg->geo.geo_lng[i]);
         }
-        seg->geo_doc = std::move(d);
-        seg->geo_lat = std::move(la);
-        seg->geo_lng = std::move(ln);
+        seg->geo.geo_doc = std::move(d);
+        seg->geo.geo_lat = std::move(la);
+        seg->geo.geo_lng = std::move(ln);
     }
     // Trigram postings: per trigram, the live documents of every part, which are distinct across parts.
     {
@@ -1216,67 +1216,67 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
             uint32_t g = UINT32_MAX;
             bool any = false;
             for (uint32_t p = 0; p < parts.size(); ++p)
-                if (at[p] < parts[p]->gram_keys.size() && (!any || parts[p]->gram_keys[at[p]] < g))
+                if (at[p] < parts[p]->gs.gram_keys.size() && (!any || parts[p]->gs.gram_keys[at[p]] < g))
                 {
-                    g = parts[p]->gram_keys[at[p]];
+                    g = parts[p]->gs.gram_keys[at[p]];
                     any = true;
                 }
             if (!any)
                 break;
-            const size_t first = seg->gram_docs.size();
+            const size_t first = seg->gs.gram_docs.size();
             for (uint32_t p = 0; p < parts.size(); ++p)
             {
                 const segment& s = *parts[p];
-                if (at[p] >= s.gram_keys.size() || s.gram_keys[at[p]] != g)
+                if (at[p] >= s.gs.gram_keys.size() || s.gs.gram_keys[at[p]] != g)
                     continue;
-                for (uint32_t i = s.gram_off[at[p]]; i < s.gram_off[at[p] + 1]; ++i)
-                    if (!deleted[p].contains(s.gram_docs[i]))
-                        seg->gram_docs.push_back(s.gram_docs[i]);
+                for (uint32_t i = s.gs.gram_off[at[p]]; i < s.gs.gram_off[at[p] + 1]; ++i)
+                    if (!deleted[p].contains(s.gs.gram_docs[i]))
+                        seg->gs.gram_docs.push_back(s.gs.gram_docs[i]);
                 ++at[p];
             }
-            if (seg->gram_docs.size() == first)
+            if (seg->gs.gram_docs.size() == first)
                 continue;
-            std::sort(seg->gram_docs.begin() + static_cast<ptrdiff_t>(first), seg->gram_docs.end());
-            seg->gram_keys.push_back(g);
-            seg->gram_off.push_back(static_cast<uint32_t>(first));
+            std::sort(seg->gs.gram_docs.begin() + static_cast<ptrdiff_t>(first), seg->gs.gram_docs.end());
+            seg->gs.gram_keys.push_back(g);
+            seg->gs.gram_off.push_back(static_cast<uint32_t>(first));
         }
-        seg->gram_off.push_back(static_cast<uint32_t>(seg->gram_docs.size()));
-        if (seg->gram_keys.empty())
-            seg->gram_off.clear();
+        seg->gs.gram_off.push_back(static_cast<uint32_t>(seg->gs.gram_docs.size()));
+        if (seg->gs.gram_keys.empty())
+            seg->gs.gram_off.clear();
     }
     // Run postings, where every part has them: per run, the live documents of every part.
     if (std::all_of(parts.begin(), parts.end(), [](const auto& p) { return p->has_runs; }))
     {
         seg->has_runs = true;
-        seg->run_off.push_back(0);
+        seg->rs.run_off.push_back(0);
         std::vector<size_t> at(parts.size(), 0);
         for (;;)
         {
             const std::string* r = nullptr;
             for (uint32_t p = 0; p < parts.size(); ++p)
-                if (at[p] < parts[p]->runs.size() && (!r || parts[p]->runs[at[p]] < *r))
-                    r = &parts[p]->runs[at[p]];
+                if (at[p] < parts[p]->rs.runs.size() && (!r || parts[p]->rs.runs[at[p]] < *r))
+                    r = &parts[p]->rs.runs[at[p]];
             if (!r)
                 break;
             const std::string run = *r;
-            const size_t first = seg->run_docs.size();
+            const size_t first = seg->rs.run_docs.size();
             for (uint32_t p = 0; p < parts.size(); ++p)
             {
                 const segment& s = *parts[p];
-                if (at[p] >= s.runs.size() || s.runs[at[p]] != run)
+                if (at[p] >= s.rs.runs.size() || s.rs.runs[at[p]] != run)
                     continue;
-                for (uint32_t i = s.run_off[at[p]]; i < s.run_off[at[p] + 1]; ++i)
-                    if (!deleted[p].contains(s.run_docs[i]))
-                        seg->run_docs.push_back(s.run_docs[i]);
+                for (uint32_t i = s.rs.run_off[at[p]]; i < s.rs.run_off[at[p] + 1]; ++i)
+                    if (!deleted[p].contains(s.rs.run_docs[i]))
+                        seg->rs.run_docs.push_back(s.rs.run_docs[i]);
                 ++at[p];
             }
-            if (seg->run_docs.size() == first)
+            if (seg->rs.run_docs.size() == first)
                 continue;
-            std::sort(seg->run_docs.begin() + static_cast<ptrdiff_t>(first), seg->run_docs.end());
-            seg->runs.push_back(run);
-            seg->run_off.push_back(static_cast<uint32_t>(seg->run_docs.size()));
+            std::sort(seg->rs.run_docs.begin() + static_cast<ptrdiff_t>(first), seg->rs.run_docs.end());
+            seg->rs.runs.push_back(run);
+            seg->rs.run_off.push_back(static_cast<uint32_t>(seg->rs.run_docs.size()));
         }
-        seg->index_runs();
+        seg->rs.index_runs();
         for (uint32_t p = 0; p < parts.size(); ++p)
             for (const ordinal o : parts[p]->cut)
                 if (!deleted[p].contains(o))
@@ -1475,6 +1475,164 @@ bool segment::read_vectors(std::string_view in, segment& out)
 namespace
 {
 
+// The parts v3 keeps apart from its meta, each read whole when a reader first needs it.
+void write_facet_part(std::string& out, const segment::facet& f)
+{
+    put_v(out, f.strings.size());
+    for (size_t i = 0; i < f.strings.size(); ++i)
+    {
+        put_s(out, f.strings[i]);
+        put_s(out, f.originals[i]);
+        put_bitmap(out, f.string_docs[i]);
+    }
+    put_v(out, f.numbers.size());
+    for (size_t i = 0; i < f.numbers.size(); ++i)
+    {
+        put_f64(out, f.numbers[i]);
+        put_bitmap(out, f.number_docs[i]);
+    }
+    put_bitmap(out, f.exists);
+    put_bitmap(out, f.nulls);
+    put_bitmap(out, f.empties);
+}
+
+bool read_facet_part(std::string_view in, segment::facet& f)
+{
+    reader r{in};
+    const size_t ns = r.count(3);
+    for (size_t k = 0; k < ns && r.ok; ++k)
+    {
+        f.strings.emplace_back(r.s());
+        f.originals.emplace_back(r.s());
+        f.string_docs.push_back(r.bm());
+    }
+    const size_t nn = r.count(9);
+    for (size_t k = 0; k < nn && r.ok; ++k)
+    {
+        f.numbers.push_back(r.f64());
+        f.number_docs.push_back(r.bm());
+    }
+    f.exists = r.bm();
+    f.nulls = r.bm();
+    f.empties = r.bm();
+    return r.ok && r.at == in.size();
+}
+
+void write_geo_part(std::string& out, const segment::geo_set& g)
+{
+    put_u32s(out, g.geo_doc, true);
+    for (size_t i = 0; i < g.geo_doc.size(); ++i)
+    {
+        put_f64(out, g.geo_lat[i]);
+        put_f64(out, g.geo_lng[i]);
+    }
+}
+
+bool read_geo_part(std::string_view in, segment::geo_set& g)
+{
+    reader r{in};
+    r.u32s(g.geo_doc, true);
+    for (size_t i = 0; i < g.geo_doc.size() && r.ok; ++i)
+    {
+        g.geo_lat.push_back(r.f64());
+        g.geo_lng.push_back(r.f64());
+    }
+    return r.ok && r.at == in.size() && ascending(g.geo_doc, true);
+}
+
+void write_grams_part(std::string& out, const segment::gram_set& g)
+{
+    put_u32s(out, g.gram_keys, true);
+    put_u32s(out, g.gram_keys.empty() ? std::vector<uint32_t>{0} : g.gram_off, true);
+    put_v(out, g.gram_docs.size());
+    for (size_t k = 0; k < g.gram_keys.size(); ++k)
+        for (uint32_t i = g.gram_off[k], prev = 0; i < g.gram_off[k + 1]; prev = g.gram_docs[i++])
+            put_v(out, g.gram_docs[i] - prev);
+}
+
+bool read_grams_part(std::string_view in, segment::gram_set& g)
+{
+    reader r{in};
+    r.u32s(g.gram_keys, true);
+    r.u32s(g.gram_off, true);
+    const size_t n = r.count();
+    if (!r.ok || g.gram_off.size() != g.gram_keys.size() + 1 || g.gram_off.front() != 0 || g.gram_off.back() != n ||
+        !ascending(g.gram_keys, true) || !ascending(g.gram_off, false))
+        return false;
+    g.gram_docs.resize(n);
+    for (size_t k = 0; k < g.gram_keys.size() && r.ok; ++k)
+    {
+        uint64_t prev = 0;
+        for (uint32_t i = g.gram_off[k]; i < g.gram_off[k + 1] && r.ok; ++i)
+        {
+            const uint64_t x = r.v() + prev;
+            if (x > 0xffffffffu || (i > g.gram_off[k] && x == prev))
+                return false;
+            g.gram_docs[i] = static_cast<uint32_t>(prev = x);
+        }
+    }
+    if (g.gram_keys.empty())
+        g.gram_off.clear();
+    return r.ok && r.at == in.size();
+}
+
+void write_runs_part(std::string& out, const segment::run_set& rs)
+{
+    put_v(out, rs.runs.size());
+    for (const auto& run : rs.runs)
+        put_s(out, run);
+    put_v(out, rs.run_docs.size());
+    for (size_t k = 0; k < rs.runs.size(); ++k)
+    {
+        put_v(out, rs.run_off[k + 1] - rs.run_off[k]);
+        for (uint32_t i = rs.run_off[k], prev = 0; i < rs.run_off[k + 1]; prev = rs.run_docs[i++])
+            put_v(out, rs.run_docs[i] - prev);
+    }
+}
+
+bool read_runs_part(std::string_view in, segment::run_set& rs)
+{
+    reader r{in};
+    const size_t n = r.count(3);
+    rs.runs.reserve(n);
+    for (size_t k = 0; k < n && r.ok; ++k)
+    {
+        const std::string_view run = r.s();
+        if (run.size() < 3 || (k > 0 && !(rs.runs.back() < run)))
+            return false;
+        rs.runs.emplace_back(run);
+    }
+    const size_t total = r.count();
+    rs.run_off.assign(1, 0);
+    rs.run_docs.reserve(total);
+    for (size_t k = 0; k < rs.runs.size() && r.ok; ++k)
+    {
+        const size_t m = r.count();
+        if (m == 0 || rs.run_docs.size() + m > total)
+            return false;
+        uint64_t prev = 0;
+        for (size_t i = 0; i < m && r.ok; ++i)
+        {
+            const uint64_t x = r.v() + prev;
+            if (x > 0xffffffffu || (i > 0 && x == prev))
+                return false;
+            rs.run_docs.push_back(static_cast<uint32_t>(prev = x));
+        }
+        rs.run_off.push_back(static_cast<uint32_t>(rs.run_docs.size()));
+    }
+    if (!r.ok || rs.run_docs.size() != total || r.at != in.size())
+        return false;
+    rs.index_runs();
+    return true;
+}
+
+constexpr uint32_t kind_grams = 100, kind_runs = 101, kind_geo = 102, kind_facet = 1000;
+
+}   // namespace
+
+namespace
+{
+
 // The paged parts of a v3 segment, in their order.
 constexpr const char* paged_names[5] = {"post_doc", "post_pos", "positions", "doc_fields", "field_words"};
 
@@ -1503,7 +1661,7 @@ void segment::write(std::string& out) const
     };
     std::string meta;
     meta += static_cast<char>(outside ? 1 : 0);
-    write_body(meta, outside, false);
+    write_body(meta, outside, false, false);
     add("meta", meta, 0);
     const u32_array* arrays[5] = {&post_doc, &post_pos, &positions, &doc_fields, &field_words};
     for (int i = 0; i < 5; ++i)
@@ -1513,6 +1671,34 @@ void segment::write(std::string& out) const
         u32_array::write_pages(values, pages, index);
         add(paged_names[i], pages, values.size());
         add(std::string(paged_names[i]) + ".idx", index, values.size());
+    }
+    std::vector<uint16_t> fids;
+    for (const auto& [id, f] : facets)
+        fids.push_back(id);
+    std::sort(fids.begin(), fids.end());
+    for (const uint16_t id : fids)
+    {
+        std::string part;
+        write_facet_part(part, facets.at(id));
+        add("facet." + std::to_string(id), part, 0);
+    }
+    if (!geo.geo_doc.empty())
+    {
+        std::string part;
+        write_geo_part(part, geo);
+        add("geo", part, 0);
+    }
+    if (!gs.gram_keys.empty())
+    {
+        std::string part;
+        write_grams_part(part, gs);
+        add("grams", part, 0);
+    }
+    if (has_runs && !rs.runs.empty())
+    {
+        std::string part;
+        write_runs_part(part, rs);
+        add("runs", part, 0);
     }
     std::string toc;
     put_v(toc, parts.size());
@@ -1529,8 +1715,17 @@ void segment::write(std::string& out) const
     bytes::append32(out, crc::crc32c(std::string_view(out).substr(8)));
 }
 
-void segment::write_body(std::string& out, bool outside, bool arrays) const
+void segment::write_body(std::string& out, bool outside, bool arrays, bool groups) const
 {
+    // v3's meta leaves the facets, geo points, trigram and run postings to parts of their own.
+    static const std::unordered_map<uint16_t, facet> no_facets;
+    static const geo_set no_geo;
+    static const gram_set no_grams;
+    static const run_set no_runs;
+    const auto& FA = groups ? facets : no_facets;
+    const geo_set& GE = groups ? geo : no_geo;
+    const gram_set& GS = groups ? gs : no_grams;
+    const run_set& RS = groups ? rs : no_runs;
     const auto big = [&](const u32_array& a) { return arrays ? a.all() : std::vector<uint32_t>{}; };
     put_u32s(out, ordinals, true);
     for (size_t i = 0; i < ordinals.size(); ++i)
@@ -1549,14 +1744,14 @@ void segment::write_body(std::string& out, bool outside, bool arrays) const
     put_u32s(out, big(positions), false);
     put_u32s(out, big(doc_fields), true);
     put_u32s(out, big(field_words), false);
-    put_v(out, facets.size());
+    put_v(out, FA.size());
     std::vector<uint16_t> ids;
-    for (const auto& [id, f] : facets)
+    for (const auto& [id, f] : FA)
         ids.push_back(id);
     std::sort(ids.begin(), ids.end());
     for (const uint16_t id : ids)
     {
-        const facet& f = facets.at(id);
+        const facet& f = FA.at(id);
         put_v(out, id);
         put_v(out, f.strings.size());
         for (size_t i = 0; i < f.strings.size(); ++i)
@@ -1575,11 +1770,11 @@ void segment::write_body(std::string& out, bool outside, bool arrays) const
         put_bitmap(out, f.nulls);
         put_bitmap(out, f.empties);
     }
-    put_u32s(out, geo_doc, true);
-    for (size_t i = 0; i < geo_doc.size(); ++i)
+    put_u32s(out, GE.geo_doc, true);
+    for (size_t i = 0; i < GE.geo_doc.size(); ++i)
     {
-        put_f64(out, geo_lat[i]);
-        put_f64(out, geo_lng[i]);
+        put_f64(out, GE.geo_lat[i]);
+        put_f64(out, GE.geo_lng[i]);
     }
     put_v(out, field_docs.size());
     for (const uint16_t id : [&] {
@@ -1595,28 +1790,28 @@ void segment::write_body(std::string& out, bool outside, bool arrays) const
     }
     // The trigram postings come last and only where there are any or run postings follow, so a segment written before
     // them reads as one; then the run postings, where it has them.
-    if (!gram_keys.empty() || has_runs || outside)
+    if (!GS.gram_keys.empty() || has_runs || outside)
     {
-        put_u32s(out, gram_keys, true);
-        put_u32s(out, gram_keys.empty() ? std::vector<uint32_t>{0} : gram_off, true);
-        put_v(out, gram_docs.size());
-        for (size_t k = 0; k < gram_keys.size(); ++k)
-            for (uint32_t i = gram_off[k], prev = 0; i < gram_off[k + 1]; prev = gram_docs[i++])
-                put_v(out, gram_docs[i] - prev);
+        put_u32s(out, GS.gram_keys, true);
+        put_u32s(out, GS.gram_keys.empty() ? std::vector<uint32_t>{0} : GS.gram_off, true);
+        put_v(out, GS.gram_docs.size());
+        for (size_t k = 0; k < GS.gram_keys.size(); ++k)
+            for (uint32_t i = GS.gram_off[k], prev = 0; i < GS.gram_off[k + 1]; prev = GS.gram_docs[i++])
+                put_v(out, GS.gram_docs[i] - prev);
     }
     if (outside)
         put_v(out, has_runs ? 1 : 0);
     if (has_runs)
     {
-        put_v(out, runs.size());
-        for (const auto& r : runs)
+        put_v(out, RS.runs.size());
+        for (const auto& r : RS.runs)
             put_s(out, r);
-        put_v(out, run_docs.size());
-        for (size_t k = 0; k < runs.size(); ++k)
+        put_v(out, RS.run_docs.size());
+        for (size_t k = 0; k < RS.runs.size(); ++k)
         {
-            put_v(out, run_off[k + 1] - run_off[k]);
-            for (uint32_t i = run_off[k], prev = 0; i < run_off[k + 1]; prev = run_docs[i++])
-                put_v(out, run_docs[i] - prev);
+            put_v(out, RS.run_off[k + 1] - RS.run_off[k]);
+            for (uint32_t i = RS.run_off[k], prev = 0; i < RS.run_off[k + 1]; prev = RS.run_docs[i++])
+                put_v(out, RS.run_docs[i] - prev);
         }
         put_u32s(out, cut, true);
     }
@@ -1685,7 +1880,7 @@ bool read_toc(std::string_view tail, uint64_t size, std::vector<toc_entry>& out)
     std::string_view t = tail.substr(tail.size() - 8 - len, len);
     size_t at = 0;
     uint64_t n = 0;
-    if (!bytes::load_uvarint(t.data(), t.size(), at, n) || n > 64)
+    if (!bytes::load_uvarint(t.data(), t.size(), at, n) || n > 70000)
         return false;
     const uint64_t toc_at = size - 8 - len;
     for (uint64_t i = 0; i < n; ++i)
@@ -1753,6 +1948,24 @@ bool segment::read(std::string_view in, segment& out)
             const toc_entry* p = find_part(toc, paged_names[i]);
             const toc_entry* x = find_part(toc, std::string(paged_names[i]) + ".idx");
             if (!x || !arrays[i]->load(bytes_of(*p), counts[i], bytes_of(*x)))
+                return false;
+        }
+        for (const auto& e : toc)
+        {
+            bool ok = true;
+            if (e.name == "grams")
+                ok = read_grams_part(bytes_of(e), out.gs);
+            else if (e.name == "runs")
+                ok = out.has_runs && read_runs_part(bytes_of(e), out.rs);
+            else if (e.name == "geo")
+                ok = read_geo_part(bytes_of(e), out.geo);
+            else if (e.name.rfind("facet.", 0) == 0)
+            {
+                uint32_t fid = 0;
+                ok = std::from_chars(e.name.data() + 6, e.name.data() + e.name.size(), fid).ec == std::errc{} &&
+                     fid <= 0xffff && read_facet_part(bytes_of(e), out.facets[static_cast<uint16_t>(fid)]);
+            }
+            if (!ok)
                 return false;
         }
         return out.check_arrays();
@@ -1824,11 +2037,11 @@ bool segment::parse_body(std::string_view body, bool outside, segment& out, cons
         f.nulls = r.bm();
         f.empties = r.bm();
     }
-    r.u32s(out.geo_doc, true);
-    for (size_t i = 0; i < out.geo_doc.size() && r.ok; ++i)
+    r.u32s(out.geo.geo_doc, true);
+    for (size_t i = 0; i < out.geo.geo_doc.size() && r.ok; ++i)
     {
-        out.geo_lat.push_back(r.f64());
-        out.geo_lng.push_back(r.f64());
+        out.geo.geo_lat.push_back(r.f64());
+        out.geo.geo_lng.push_back(r.f64());
     }
     const size_t nfd = r.count(2);
     for (size_t i = 0; i < nfd && r.ok; ++i)
@@ -1841,45 +2054,45 @@ bool segment::parse_body(std::string_view body, bool outside, segment& out, cons
     }
     if (r.ok && (outside || r.at < body.size()))
     {
-        r.u32s(out.gram_keys, true);
-        r.u32s(out.gram_off, true);
+        r.u32s(out.gs.gram_keys, true);
+        r.u32s(out.gs.gram_off, true);
         const size_t n = r.count();
-        if (!r.ok || out.gram_off.size() != out.gram_keys.size() + 1 || out.gram_off.front() != 0 ||
-            out.gram_off.back() != n || !ascending(out.gram_keys, true) || !ascending(out.gram_off, false))
+        if (!r.ok || out.gs.gram_off.size() != out.gs.gram_keys.size() + 1 || out.gs.gram_off.front() != 0 ||
+            out.gs.gram_off.back() != n || !ascending(out.gs.gram_keys, true) || !ascending(out.gs.gram_off, false))
             return false;
-        out.gram_docs.resize(n);
-        for (size_t k = 0; k < out.gram_keys.size() && r.ok; ++k)
+        out.gs.gram_docs.resize(n);
+        for (size_t k = 0; k < out.gs.gram_keys.size() && r.ok; ++k)
         {
             uint64_t prev = 0;
-            for (uint32_t i = out.gram_off[k]; i < out.gram_off[k + 1] && r.ok; ++i)
+            for (uint32_t i = out.gs.gram_off[k]; i < out.gs.gram_off[k + 1] && r.ok; ++i)
             {
                 const uint64_t x = r.v() + prev;
-                if (x > 0xffffffffu || (i > out.gram_off[k] && x == prev))
+                if (x > 0xffffffffu || (i > out.gs.gram_off[k] && x == prev))
                     return false;
-                out.gram_docs[i] = static_cast<uint32_t>(prev = x);
+                out.gs.gram_docs[i] = static_cast<uint32_t>(prev = x);
             }
         }
-        if (out.gram_keys.empty())
-            out.gram_off.clear();
+        if (out.gs.gram_keys.empty())
+            out.gs.gram_off.clear();
     }
     if (r.ok && (outside ? r.v() == 1 : r.at < body.size()))
     {
         const size_t n = r.count(3);
-        out.runs.reserve(n);
+        out.rs.runs.reserve(n);
         for (size_t k = 0; k < n && r.ok; ++k)
         {
             const std::string_view run = r.s();
-            if (run.size() < 3 || (k > 0 && !(out.runs.back() < run)))
+            if (run.size() < 3 || (k > 0 && !(out.rs.runs.back() < run)))
                 return false;
-            out.runs.emplace_back(run);
+            out.rs.runs.emplace_back(run);
         }
         const size_t total = r.count();
-        out.run_off.assign(1, 0);
-        out.run_docs.reserve(total);
-        for (size_t k = 0; k < out.runs.size() && r.ok; ++k)
+        out.rs.run_off.assign(1, 0);
+        out.rs.run_docs.reserve(total);
+        for (size_t k = 0; k < out.rs.runs.size() && r.ok; ++k)
         {
             const size_t m = r.count();
-            if (m == 0 || out.run_docs.size() + m > total)
+            if (m == 0 || out.rs.run_docs.size() + m > total)
                 return false;
             uint64_t prev = 0;
             for (size_t i = 0; i < m && r.ok; ++i)
@@ -1887,15 +2100,15 @@ bool segment::parse_body(std::string_view body, bool outside, segment& out, cons
                 const uint64_t x = r.v() + prev;
                 if (x > 0xffffffffu || (i > 0 && x == prev))
                     return false;
-                out.run_docs.push_back(static_cast<uint32_t>(prev = x));
+                out.rs.run_docs.push_back(static_cast<uint32_t>(prev = x));
             }
-            out.run_off.push_back(static_cast<uint32_t>(out.run_docs.size()));
+            out.rs.run_off.push_back(static_cast<uint32_t>(out.rs.run_docs.size()));
         }
         r.u32s(out.cut, true);
-        if (!r.ok || out.run_docs.size() != total || !ascending(out.cut, true))
+        if (!r.ok || out.rs.run_docs.size() != total || !ascending(out.cut, true))
             return false;
         out.has_runs = true;
-        out.index_runs();
+        out.rs.index_runs();
     }
     if (r.ok && outside)
     {
@@ -1954,11 +2167,15 @@ std::shared_ptr<segment> segment::open_file(const std::string& path, std::string
             return why = path + " is damaged", nullptr;
         return seg;
     }
-    // The TOC from the end, then `meta` whole; the paged arrays keep only their index in memory.
-    const uint64_t tail_len = std::min<uint64_t>(size, 64 * 1024);
-    std::string tail;
-    if (!read_at(file->fd, size - tail_len, tail_len, tail))
+    // The TOC from the end (its length in the last 8 bytes), then `meta` whole; the paged arrays keep only their
+    // index in memory, the other parts only their place.
+    std::string last;
+    if (!read_at(file->fd, size - 8, 8, last))
         return why = path + " cannot be read", nullptr;
+    const uint64_t tail_len = uint64_t{bytes::load32(last.data())} + 8;
+    std::string tail;
+    if (tail_len + 8 > size || !read_at(file->fd, size - tail_len, tail_len, tail))
+        return why = path + " has no readable table of its parts", nullptr;
     std::vector<toc_entry> toc;
     if (!read_toc(tail, size, toc))
         return why = path + " has no readable table of its parts", nullptr;
@@ -1992,6 +2209,28 @@ std::shared_ptr<segment> segment::open_file(const std::string& path, std::string
     }
     if (!seg->check_arrays())
         return why = path + ": its postings do not agree with its words", nullptr;
+    for (const toc_entry& e : toc)
+    {
+        uint32_t kind = 0;
+        if (e.name == "grams")
+            kind = kind_grams;
+        else if (e.name == "runs")
+            kind = kind_runs;
+        else if (e.name == "geo")
+            kind = kind_geo;
+        else if (e.name.rfind("facet.", 0) == 0)
+        {
+            uint32_t fid = 0;
+            if (std::from_chars(e.name.data() + 6, e.name.data() + e.name.size(), fid).ec != std::errc{} || fid > 0xffff)
+                return why = path + ": a part named " + e.name + " is no facet", nullptr;
+            kind = kind_facet + fid;
+            seg->lazy_facets.push_back(static_cast<uint16_t>(fid));
+        }
+        else
+            continue;
+        seg->lazy[e.name] = lazy_part{e.at, e.len, e.crc, kind};
+    }
+    std::sort(seg->lazy_facets.begin(), seg->lazy_facets.end());
     seg->file = std::move(file);
     return seg;
 }
@@ -2008,13 +2247,111 @@ bool segment::page_out(const std::string& path, std::string& why)
     positions = std::move(opened->positions);
     doc_fields = std::move(opened->doc_fields);
     field_words = std::move(opened->field_words);
+    lazy = std::move(opened->lazy);
+    lazy_facets = std::move(opened->lazy_facets);
+    gs = gram_set{};
+    rs = run_set{};
+    geo = geo_set{};
+    facets.clear();
     file = opened->file;
     return true;
+}
+
+namespace
+{
+
+// A group part of a segment on disk, decoded through the cache.
+template <class T, class Read>
+std::shared_ptr<const T> load_part(const seg_file& f, const segment::lazy_part& p, Read&& read)
+{
+    const std::string key = cache_key(f.id, p.kind, 0);
+    if (auto held = cache_get(key))
+        return std::static_pointer_cast<const T>(held);
+    std::string bytes;
+    if (!read_at(f.fd, p.at, p.len, bytes) || crc::crc32c(bytes) != p.crc)
+        return nullptr;
+    auto obj = std::make_shared<T>();
+    if (!read(bytes, *obj))
+        return nullptr;
+    // The decoded part weighs about what its bytes did, a little more for what they unpack into.
+    return std::static_pointer_cast<const T>(cache_put(key, std::move(obj), bytes.size() * 2 + 256));
+}
+
+}   // namespace
+
+segment::part_ref<segment::gram_set> segment::grams() const
+{
+    static const gram_set none;
+    const auto it = file ? lazy.find("grams") : lazy.end();
+    if (it == lazy.end())
+        return {file ? &none : &gs, nullptr};
+    auto p = load_part<gram_set>(*file, it->second, read_grams_part);
+    return p ? part_ref<gram_set>{p.get(), p} : part_ref<gram_set>{&none, nullptr};
+}
+
+segment::part_ref<segment::run_set> segment::run_postings() const
+{
+    static const run_set none;
+    const auto it = file ? lazy.find("runs") : lazy.end();
+    if (it == lazy.end())
+        return {file ? &none : &rs, nullptr};
+    auto p = load_part<run_set>(*file, it->second, read_runs_part);
+    return p ? part_ref<run_set>{p.get(), p} : part_ref<run_set>{&none, nullptr};
+}
+
+segment::part_ref<segment::geo_set> segment::geo_points() const
+{
+    static const geo_set none;
+    const auto it = file ? lazy.find("geo") : lazy.end();
+    if (it == lazy.end())
+        return {file ? &none : &geo, nullptr};
+    auto p = load_part<geo_set>(*file, it->second, read_geo_part);
+    return p ? part_ref<geo_set>{p.get(), p} : part_ref<geo_set>{&none, nullptr};
+}
+
+segment::part_ref<segment::facet> segment::facet_of(uint16_t fid) const
+{
+    if (!file)
+    {
+        const auto it = facets.find(fid);
+        return it == facets.end() ? part_ref<facet>{} : part_ref<facet>{&it->second, nullptr};
+    }
+    const auto it = lazy.find("facet." + std::to_string(fid));
+    if (it == lazy.end())
+        return {};
+    auto p = load_part<facet>(*file, it->second, read_facet_part);
+    return p ? part_ref<facet>{p.get(), p} : part_ref<facet>{};
+}
+
+std::vector<uint16_t> segment::facet_fids() const
+{
+    if (file)
+        return lazy_facets;
+    std::vector<uint16_t> out;
+    for (const auto& [fid, f] : facets)
+        out.push_back(fid);
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 std::shared_ptr<const segment> segment::materialized() const
 {
     auto copy = std::make_shared<segment>(*this);
+    if (file)
+    {
+        // The group parts read into memory, as a merge walks them.
+        if (const auto g = grams(); g)
+            copy->gs = *g;
+        if (const auto r = run_postings(); r)
+            copy->rs = *r;
+        if (const auto g = geo_points(); g)
+            copy->geo = *g;
+        for (const uint16_t fid : facet_fids())
+            if (const auto f = facet_of(fid); f)
+                copy->facets[fid] = *f;
+        copy->lazy.clear();
+        copy->lazy_facets.clear();
+    }
     // Its own prefix summaries: the cache is per segment and holds no paged bytes.
     copy->prefixes = std::make_shared<prefix_cache>();
     for (u32_array* a : {&copy->post_doc, &copy->post_pos, &copy->positions, &copy->doc_fields, &copy->field_words})
