@@ -1436,7 +1436,7 @@ TEST_CASE("a replaced document ranks by the positions of its new version, not th
     CHECK(top2() == v{"b", "a"});
 }
 
-TEST_CASE("one short start, the whole query, ranks by the groups its segments keep as by every document's rank")
+TEST_CASE("a bucket of the first word alone ranks by the groups its segments keep as by every document's rank")
 {
     // 150 words under "co" in title and body at many places, over two segments, one deleted and one replaced: the
     // query "co" ranks by the kept groups (attribute, then place), and the same query with details by each
@@ -1462,14 +1462,16 @@ TEST_CASE("one short start, the whole query, ranks by the groups its segments ke
     remove(*ix, "5");
     add(*ix, {R"({"id":"7","title":"co","body":"co1"})"});
     for (int round = 0; round < 2; ++round)
-        for (const std::string query : {"co", "c"})
+        // A short start alone; and a common word whose last words bucket holds it alone (no document holds the
+        // second word, some do, a prefix), as a whole word and as one some documents have once replaced.
+        for (const std::string query : {"co", "c", "word3 zzz", "word3 co1", "word3 co", "co word5", "co1 word"})
         {
             search_request fast = q(query);
             fast.limit = 1000;
             search_request each = fast;
             each.show_details = true;
             const auto a = ids(*ix->current(), fast);
-            CHECK(a.size() > 500);
+            CHECK(!a.empty());
             CHECK(a == ids(*ix->current(), each));
         }
 }

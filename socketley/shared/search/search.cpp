@@ -374,11 +374,11 @@ public:
         }
         return out;
     }
-    // A start's documents by rank (prefix_rank_sets) over every segment, made once a search from each segment's, which
-    // the segment keeps for the next search of the same fields.
-    const prefix_rank_sets& prefix_ranks(const std::string& prefix)
+    // A word's documents by rank (prefix_rank_sets) over every segment, with every word it starts where `range`,
+    // made once a search from each segment's, which the segment keeps for the next search of the same fields.
+    const prefix_rank_sets& prefix_ranks(const std::string& prefix, bool range)
     {
-        auto [it, made] = m_prefix_ranks.try_emplace(prefix);
+        auto [it, made] = m_prefix_ranks.try_emplace((range ? "r" : "w") + prefix);
         if (!made)
             return *it->second;
         std::map<uint32_t, bitmap> weight, place;
@@ -386,7 +386,7 @@ public:
         {
             // A segment's groups hold its deleted documents too, whose ordinal a newer segment may hold again (a
             // replaced document keeps its own): this view's deletions taken out before they are joined.
-            const auto one = segment_prefix_ranks(i, prefix);
+            const auto one = segment_prefix_ranks(i, prefix, range);
             const bitmap& gone = *m_v.deleted[i];
             for (const auto& [w, b] : one->weight)
                 weight[w] |= gone.empty() ? b : b - gone;
@@ -401,7 +401,7 @@ public:
         it->second = std::move(out);
         return *it->second;
     }
-    std::shared_ptr<const prefix_rank_sets> segment_prefix_ranks(size_t i, const std::string& prefix)
+    std::shared_ptr<const prefix_rank_sets> segment_prefix_ranks(size_t i, const std::string& prefix, bool range)
     {
         const segment& s = *m_v.segs[i];
         if (m_fields_key.empty())
@@ -409,7 +409,7 @@ public:
             for (size_t f = 0; f < m_f.searchable.size(); ++f)
                 m_fields_key += m_f.searchable[f] ? std::to_string(m_f.weight[f]) + "," : "-,";
         }
-        const std::string key = "ranks:" + prefix + '\0' + m_fields_key;
+        const std::string key = std::string(range ? "ranks:r:" : "ranks:w:") + prefix + '\0' + m_fields_key;
         {
             std::lock_guard lock(s.prefixes->mu);
             if (const auto it = s.prefixes->derived.find(key); it != s.prefixes->derived.end())
@@ -434,17 +434,20 @@ public:
             if (w != UINT32_MAX)
                 rows.push_back({o, w, d});
         };
-        if (const segment::prefix_summary* sum = s.prefix_of(prefix))
-            for (size_t k = 0; k < sum->docs.size(); ++k)
-                take(sum->docs[k], sum->least.data() + sum->off[k], sum->least.data() + sum->off[k + 1]);
-        else
+        if (range)
         {
-            const auto range = prefix_range(prefix)[i];
-            for (size_t at = range.first; at < range.second; ++at)
+            if (const segment::prefix_summary* sum = s.prefix_of(prefix))
+                for (size_t k = 0; k < sum->docs.size(); ++k)
+                    take(sum->docs[k], sum->least.data() + sum->off[k], sum->least.data() + sum->off[k + 1]);
+            else
             {
-                const segment::posting pv = s.posting_of(at);
-                for (size_t e = 0; e < pv.docs.size(); ++e)
-                    take(pv.docs[e], pv.pos_begin(e), pv.pos_end(e));
+                const auto under = prefix_range(prefix)[i];
+                for (size_t at = under.first; at < under.second; ++at)
+                {
+                    const segment::posting pv = s.posting_of(at);
+                    for (size_t e = 0; e < pv.docs.size(); ++e)
+                        take(pv.docs[e], pv.pos_begin(e), pv.pos_end(e));
+                }
             }
         }
         if (const size_t at = s.first_word_at_or_after(prefix); at < s.words.size() && s.words[at] == prefix)
@@ -1455,40 +1458,61 @@ private:
     }
     std::vector<uint32_t> m_ps;   // positions, reused by the rules
     std::vector<uint32_t> m_left, m_right;   // the proximity rule's two terms' positions, reused
-    // The start when the query is one short start at its own start, its derivations that start itself and the range of
-    // words under it alone, no typo; null otherwise.  Asked once.
-    int m_lone{-1};
-    std::string m_lone_start;
-    const std::string* lone_prefix()
+    // The words bucket the documents being ranked are all of, where the words rule took them a bucket at a time; -1
+    // where that is not known (the single bucket aside).
+    int m_in_bucket{-1};
+    int bucket_now() const { return m_in_bucket >= 0 ? m_in_bucket : m_bucket_docs.size() == 1 ? 0 : -1; }
+    // Where bucket b has one active term alone, at the query's start, a node of that word as typed and (a short start)
+    // the range of words under it, no typo: its node, and whether it has the range.  Its documents then rank alike
+    // by typo and proximity, and by field and place from the groups each segment keeps.  Asked once a bucket.
+    struct lone_term
     {
-        if (m_lone < 0)
+        int state{-1};   // -1 not asked, 0 no, 1 yes
+        size_t node{0};
+        bool range{false};
+        std::string word;
+    };
+    std::vector<lone_term> m_lone;
+    const lone_term* lone(int b)
+    {
+        if (b < 0 || m_r.show_details || static_cast<size_t>(b) >= m_active.size())
+            return nullptr;
+        if (m_lone.size() <= static_cast<size_t>(b))
+            m_lone.resize(static_cast<size_t>(b) + 1);
+        lone_term& l = m_lone[static_cast<size_t>(b)];
+        if (l.state < 0)
         {
-            m_lone = 0;
-            if (m_nodes.size() == 1 && m_q.terms.size() == 1 && m_bucket_docs.size() == 1 && m_q.terms[0].pos == 0 &&
-                !m_active.empty() && !m_active[0].empty() && m_active[0][0] && !m_r.show_details)
+            l.state = 0;
+            const std::vector<bool>& active = m_active[static_cast<size_t>(b)];
+            size_t on = 0;
+            for (size_t t = 0; t < active.size(); ++t)
+                on += active[t] ? 1 : 0;
+            if (on == 1 && !active.empty() && active[0] && m_q.terms[0].pos == 0)
             {
-                const node& nd = m_nodes[0];
-                const deriv* range = nullptr;
-                bool plain = true;
-                for (const deriv& d : nd.derivs)
-                {
-                    plain = plain && d.words.size() == 1 && d.typos == 0 && !d.normal_only;
-                    if (d.range)
-                        range = &d;
-                }
-                if (plain && range)
-                {
-                    for (const deriv& d : nd.derivs)
-                        plain = plain && d.words[0] == range->words[0];
-                    if (plain)
+                // The one node of the first term alone; a join of it with later terms is inactive here.
+                size_t found = 0, k = 0;
+                for (size_t i = 0; i < m_nodes.size(); ++i)
+                    if (m_nodes[i].first == 0 && m_nodes[i].last == 0)
                     {
-                        m_lone_start = range->words[0];
-                        m_lone = 1;
+                        ++found;
+                        k = i;
                     }
+                if (found == 1 && m_nodes[k].words == 1 && !m_nodes[k].phrase && !m_nodes[k].derivs.empty())
+                {
+                    const node& nd = m_nodes[k];
+                    const std::string w = nd.derivs.front().words.empty() ? std::string() : nd.derivs.front().words[0];
+                    bool plain = !w.empty(), range = false;
+                    for (const deriv& d : nd.derivs)
+                    {
+                        plain = plain && d.words.size() == 1 && d.typos == 0 && !d.normal_only && d.words[0] == w;
+                        range = range || d.range;
+                    }
+                    if (plain)
+                        l = {1, k, range, w};
                 }
             }
         }
-        return m_lone ? &m_lone_start : nullptr;
+        return l.state == 1 ? &l : nullptr;
     }
     // The exactness rule's: each bucket's words as typed, and a document's positions and fields, reused.
     std::vector<std::unique_ptr<std::vector<std::string>>> m_typed;
@@ -2957,17 +2981,25 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
         stack.pop_back();
         return;
     }
-    // One short start at the query's start, the whole query (the first keystrokes of a search as one types): the
-    // attribute and place rules take its documents grouped by rank, which each segment keeps, best first until the
-    // page is full -- not every candidate's rank made from every word under the start for each search.
+    // A bucket of the first term alone, as typed (a search's first keystrokes; the last bucket of "the daily breeze"):
+    // the attribute and place rules take its documents grouped by rank, which each segment keeps, best first until
+    // the page is full -- not every document's rank made from every position of the word (and those under it).
     // (Each group in ordinal order, as ties keep the order they came in: so only for documents that came ascending.)
+    // A bucket of one term alone, as typed: every document has its one way through it at no typo.
+    if ((kind == rule_kind::typo || kind == rule_kind::proximity) && !legacy && lone(bucket_now()))
+    {
+        stack.push_back(rank_of(r, kind, docs.front(), true));
+        bucket_sort(docs, rule + 1, stack);
+        stack.pop_back();
+        return;
+    }
     if ((kind == rule_kind::attribute_rank || kind == rule_kind::word_position) && !legacy)
-        if (const std::string* start = lone_prefix(); start && std::is_sorted(docs.begin(), docs.end()))
+        if (const lone_term* one = lone(bucket_now()); one && std::is_sorted(docs.begin(), docs.end()))
         {
-            const prefix_rank_sets& sets = m_words.prefix_ranks(*start);
+            const prefix_rank_sets& sets = m_words.prefix_ranks(one->word, one->range);
             const bool attr = kind == rule_kind::attribute_rank;
             const auto& by = attr ? sets.weight : sets.place;
-            const node& nd = m_nodes[0];
+            const node& nd = m_nodes[one->node];
             const uint64_t max = attr ? uint64_t{m_f.max_weight} * nd.words : 10ull * nd.words;
             const auto cost = [&](uint32_t v) -> uint64_t {
                 if (attr)
@@ -3026,7 +3058,10 @@ void searcher::bucket_sort(std::span<ordinal> docs, size_t rule, std::vector<sco
                 continue;
             std::vector<ordinal> group = m_bucket_docs[b].to_vector();
             stack.push_back(rank_of(r, kind, group.front(), true));
+            const int was = m_in_bucket;
+            m_in_bucket = static_cast<int>(b);
             bucket_sort(group, rule + 1, stack);
+            m_in_bucket = was;
             stack.pop_back();
         }
         return;
