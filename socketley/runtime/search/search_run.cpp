@@ -1641,7 +1641,17 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 }
                 const int64_t started = now_ns();
                 m_serving = c;
-                const response out = route_typesense(r, ts_key);
+                // A search, and a multi-search, read an index on disk on the query pool.
+                const auto& tp = r.parts;
+                const bool ts_search_path = (r.method == "GET" && tp.size() == 4 && tp[0] == "collections" &&
+                                             tp[2] == "documents" && tp[3] == "search") ||
+                                            (r.method == "POST" && tp.size() == 1 && tp[0] == "multi_search");
+                const response out =
+                    ts_search_path ? pooled(r, "typesense",
+                                            [this, rq = r, key = std::string(ts_key)]() mutable {
+                                                return route_typesense(rq, key);
+                                            })
+                                   : route_typesense(r, ts_key);
                 m_serving.reset();
                 if (out.deferred)
                 {

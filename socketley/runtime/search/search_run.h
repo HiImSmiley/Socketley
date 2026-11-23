@@ -211,6 +211,8 @@ private:
     response r_search(request& r, who& w, const std::string& uid);
     response r_multi_search(request& r, who& w);
     response r_facet_search(request& r, who& w, const std::string& uid);
+    // /indexes/<i>/similar: the documents nearest to one by its own vector.
+    response r_similar(request& r, who& w, const std::string& uid);
     response r_settings(request& r, who& w, const std::string& uid);
     response r_tasks(request& r, who& w);
     response r_batches(request& r, who& w);
@@ -247,6 +249,22 @@ private:
                         api_error& err);
     bool finish_search(search_job& job, std::string& out, api_error& err);
     // A search of one index; false with `err`, the result JSON in `out` otherwise.
+    // `work`, which reads nothing of the runtime's own, on the query pool, then `done` on the loop, whose answer goes to
+    // the client being served, counted under `api`; false where there is no pool or no client, and nothing ran.
+    bool off_loop(const request& r, std::string_view api, std::function<void()> work, std::function<response()> done);
+    // A handler whose searches go through one_search, run so each search of an index with segments on disk is read
+    // on the query pool (8.3.6): once on the loop with each search only prepared, the prepared ones run on the pool,
+    // then again on the loop with each search's result taken in the order it was asked.  A handler that searches
+    // nothing on disk is answered by its first run, or by a second one with its searches run here.
+    response pooled(request& r, std::string_view api, const std::function<response()>& handler);
+    static response refused(const api_error& e);
+    struct replay_state
+    {
+        bool collecting{false};
+        std::vector<std::shared_ptr<search_job>> jobs;
+        size_t next{0};
+    };
+    replay_state* m_replay{nullptr};
     bool one_search(const json::jvalue& q, const who& w, const std::string& uid, bool federated, std::string& out,
                     search_result& res, api_error& err, double weight = 1.0, size_t query_at = 0);
 
@@ -259,7 +277,8 @@ private:
     };
     struct es_hit
     {
-        api_index* ix{nullptr};
+        std::string index;   // its index's uid: a scroll outlives the request, and may outlive the index
+
         std::shared_ptr<const view> v;
         ordinal o{0};
         double score{0};
@@ -335,9 +354,22 @@ private:
     std::string es_settings(const api_index& ix) const;
     std::string es_check_analysis(const json::jvalue& settings) const;
     std::vector<api_index*> es_targets(std::string_view names, es_error& err, bool must_exist);
-    bool es_search(const std::vector<api_index*>& targets, const json::jvalue& body,
-                   const std::map<std::string, std::string>& params, es_result& out, es_error& err,
-                   const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit);
+    // An index as a search of it reads it, taken on the loop so the search itself may run on the query pool.
+    struct es_target
+    {
+        std::string uid;
+        std::vector<std::shared_ptr<const view>> views;
+        std::map<std::string, std::string> types;
+        bool on_disk{false};   // a segment of it is read from its file
+    };
+    // `targets` as searched now, or by a point in time's views where `pit` holds them.
+    std::vector<es_target> es_snapshot(const std::vector<api_index*>& targets,
+                                       const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit = nullptr) const;
+    // The documents of a result's page read once, off the loop, so making the answer finds them in the cache.
+    void es_warm(const es_result& res) const;
+    // Reads nothing of the runtime's own but `targets`: it may run off the loop.
+    bool es_search(const std::vector<es_target>& targets, const json::jvalue& body,
+                   const std::map<std::string, std::string>& params, es_result& out, es_error& err) const;
     std::string es_hit_json(const es_hit& h, const source_filter_spec& sf, const es_result& res,
                             const json::jvalue* highlight, const std::vector<std::string>& words) const;
     std::string es_result_json(const es_result& res, const json::jvalue& body,

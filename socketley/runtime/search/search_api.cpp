@@ -1046,7 +1046,13 @@ search_run::response search_run::route(request& r)
             return method_not("POST");
         if (auto e = auth("search"))
             return fail(*e);
-        return r_multi_search(r, w);
+        // Each pass asks who the request is from: the keys may have been read again meanwhile.
+        return pooled(r, "meilisearch", [this, rq = r]() mutable {
+            who wc;
+            if (auto e = authenticate(rq, "search", wc))
+                return refused(*e);
+            return r_multi_search(rq, wc);
+        });
     }
     if (p[0] == "swap-indexes" && p.size() == 1)
     {
@@ -1249,125 +1255,12 @@ search_run::response search_run::route(request& r)
             return fail(*e);
         if (auto e = may_index(w, uid, true))
             return fail(*e);
-        jvalue body;
-        if (m == "POST")
-        {
-            bool good = false;
-            body = parse_json(r.body.empty() ? std::string_view("{}") : std::string_view(r.body), good);
-            if (!good || body.k != jvalue::kind::object)
-                return fail(api_fail("bad_request", "Invalid value type: expected an object"));
-        }
-        else
-        {
-            // GET: its parameters as strings, numbers where they are.
-            body.k = jvalue::kind::object;
-            for (size_t at = 0; at < r.query.size();)
-            {
-                const size_t amp = std::min(r.query.find('&', at), r.query.size());
-                const std::string pair = r.query.substr(at, amp - at);
-                at = amp + 1;
-                const size_t eq = pair.find('=');
-                if (eq == std::string::npos)
-                    continue;
-                jvalue x;
-                x.s = url_decode(pair.substr(eq + 1));
-                const std::string key = url_decode(pair.substr(0, eq));
-                const bool digits = !x.s.empty() && x.s.find_first_not_of("0123456789") == std::string::npos;
-                x.k = digits && key != "id" ? jvalue::kind::number
-                    : (x.s == "true" || x.s == "false") ? jvalue::kind::boolean
-                                                        : jvalue::kind::string;
-                x.b = x.s == "true";
-                body.members.emplace_back(key, std::move(x));
-            }
-        }
-        api_index* ix = find_index(uid);
-        if (!ix)
-            return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
-        const jvalue* id = value_at(body, "id");
-        const jvalue* emb = value_at(body, "embedder");
-        if (!id || (id->k != jvalue::kind::string && id->k != jvalue::kind::number))
-            return fail(api_fail("invalid_similar_id", "Missing field `id`"));
-        if (!emb || emb->k != jvalue::kind::string)
-            return fail(api_fail("invalid_similar_embedder", "Missing field `embedder`"));
-        {
-            bool known = false;
-            for (const embedder_role& e : ix->current()->settings->roles.embedders)
-                known = known || e.name == emb->s;
-            if (!known)
-                return fail(api_fail("invalid_similar_embedder", "Cannot find embedder with name `" + emb->s + "`."));
-        }
-        const auto v = ix->view_of_key(id->s);
-        const auto o = v->find_key(id->s);
-        if (!o)
-            return fail(api_fail("not_found_similar_id", "Document `" + id->s + "` not found."));
-        const std::vector<float> vec = v->vector_of(*o, emb->s);
-        if (vec.empty())
-            return fail(api_fail("invalid_similar_id", "Document `" + id->s + "` has no vector of the embedder `" +
-                                                           emb->s + "`."));
-        size_t offset = 0, limit = 20;
-        if (const jvalue* x = value_at(body, "offset"))
-            std::from_chars(x->s.data(), x->s.data() + x->s.size(), offset);
-        if (const jvalue* x = value_at(body, "limit"))
-            std::from_chars(x->s.data(), x->s.data() + x->s.size(), limit);
-        // The search asked for one more, the document itself dropped from what comes back.
-        jvalue q;
-        q.k = jvalue::kind::object;
-        for (const char* keep : {"filter", "showRankingScore", "showRankingScoreDetails", "retrieveVectors",
-                                 "attributesToRetrieve", "rankingScoreThreshold"})
-            if (const jvalue* x = value_at(body, keep))
-                q.members.emplace_back(keep, *x);
-        const auto num = [](size_t n) {
-            jvalue j;
-            j.k = jvalue::kind::number;
-            j.s = std::to_string(n);
-            return j;
-        };
-        q.members.emplace_back("offset", num(0));
-        q.members.emplace_back("limit", num(offset + limit + 1));
-        jvalue vj;
-        vj.k = jvalue::kind::array;
-        for (const float f : vec)
-            vj.items.push_back(num(0)), vj.items.back().s = std::to_string(f);
-        q.members.emplace_back("vector", vj);
-        jvalue hy;
-        hy.k = jvalue::kind::object;
-        jvalue en;
-        en.k = jvalue::kind::string;
-        en.s = emb->s;
-        hy.members.emplace_back("embedder", en);
-        hy.members.emplace_back("semanticRatio", num(1));
-        q.members.emplace_back("hybrid", hy);
-        search_result res;
-        std::string ignored;
-        api_error err;
-        const int64_t t0 = now_ns();
-        if (!one_search(q, w, uid, false, ignored, res, err))
-            return fail(err);
-        const jvalue* rv = value_at(body, "retrieveVectors");
-        const bool vectors = rv && ((rv->k == jvalue::kind::boolean && rv->b) || rv->s == "true");
-        std::string hits;
-        size_t taken = 0, skipped = 0;
-        const auto pk = ix->current()->primary_key;
-        for (const auto& h : res.hits)
-        {
-            // The document itself, by its key: an ordinal names a document only within its partition.
-            jvalue d;
-            if (pk && json::json_reader(h.json, json::json_policy{128, true, false, false}).document(d))
-                if (const jvalue* k = value_at(d, *pk); k && key_text(*k) == id->s)
-                    continue;
-            if (skipped < offset)
-            {
-                ++skipped;
-                continue;
-            }
-            if (taken == limit)
-                break;
-            hits += (taken++ ? "," : "") + with_vectors(h.json, vectors);
-        }
-        return ok("{\"hits\":[" + hits + "],\"id\":" + jstr(id->s) + ",\"processingTimeMs\":" +
-                  std::to_string((now_ns() - t0) / 1000000) + ",\"limit\":" + std::to_string(limit) +
-                  ",\"offset\":" + std::to_string(offset) + ",\"estimatedTotalHits\":" +
-                  std::to_string(res.total ? res.total - 1 : 0) + "}");
+        return pooled(r, "meilisearch", [this, rq = r, uid]() mutable {
+            who wc;
+            if (auto e = authenticate(rq, "search", wc))
+                return refused(*e);
+            return r_similar(rq, wc, uid);
+        });
     }
     if (what == "facet-search" && p.size() == 3)
     {
@@ -1377,7 +1270,12 @@ search_run::response search_run::route(request& r)
             return fail(*e);
         if (auto e = may_index(w, uid, true))
             return fail(*e);
-        return r_facet_search(r, w, uid);
+        return pooled(r, "meilisearch", [this, rq = r, uid]() mutable {
+            who wc;
+            if (auto e = authenticate(rq, "search", wc))
+                return refused(*e);
+            return r_facet_search(rq, wc, uid);
+        });
     }
     if (what == "settings")
     {
@@ -2389,17 +2287,109 @@ bool search_run::one_search(const jvalue& q, const who& w, const std::string& ui
 {
     (void)weight;
     (void)query_at;
-    search_job job;
-    if (!prepare_search(q, w, uid, federated, job, err))
+    // Replayed: the search prepared and run in the first pass, taken in turn while it is the same index's.
+    if (m_replay && !m_replay->collecting)
+        if (m_replay->next < m_replay->jobs.size() && m_replay->jobs[m_replay->next]->uid == uid &&
+            m_replay->jobs[m_replay->next]->federated == federated)
+        {
+            search_job& job = *m_replay->jobs[m_replay->next++];
+            if (!job.ran)
+            {
+                err = api_fail(job.se.code, job.se.message);
+                return false;
+            }
+            const bool ok = finish_search(job, out, err);
+            res = std::move(job.res);
+            return ok;
+        }
+    auto job = std::make_shared<search_job>();
+    if (!prepare_search(q, w, uid, federated, *job, err))
         return false;
-    if (!run_search(job.views, job.req, job.res, job.se, uid))
+    if (m_replay && m_replay->collecting)
     {
-        err = api_fail(job.se.code, job.se.message);
+        // Prepared only, its result given in the second pass; what this one hands back is never answered.
+        m_replay->jobs.push_back(std::move(job));
+        out = "{\"hits\":[]";
+        res = search_result{};
+        return true;
+    }
+    if (!run_search(job->views, job->req, job->res, job->se, uid))
+    {
+        err = api_fail(job->se.code, job->se.message);
         return false;
     }
-    const bool ok = finish_search(job, out, err);
-    res = std::move(job.res);
+    const bool ok = finish_search(*job, out, err);
+    res = std::move(job->res);
     return ok;
+}
+
+bool search_run::off_loop(const request& r, std::string_view api, std::function<void()> work,
+                          std::function<response()> done)
+{
+    if (!m_query_pool || !m_serving)
+        return false;
+    auto c = m_serving;
+    request counted;
+    counted.method = r.method;
+    counted.parts = r.parts;
+    const int64_t t0 = now_ns();
+    auto run = std::make_shared<std::function<void()>>(std::move(work));
+    m_query_pool->submit(m_query_next++, [run] { (*run)(); },
+                         [this, c, counted, origin = r.origin, api = std::string(api), done = std::move(done), t0]() {
+                             const response out = done();
+                             count_request(counted, api, out.status, t0);
+                             c->waiting = false;
+                             if (c->dead)
+                                 return;
+                             answer(c, out, origin);
+                             m_http.resume(c);
+                         });
+    return true;
+}
+
+search_run::response search_run::refused(const api_error& e)
+{
+    response out;
+    out.status = e.status;
+    out.body = e.json();
+    return out;
+}
+
+search_run::response search_run::pooled(request& r, std::string_view api, const std::function<response()>& handler)
+{
+    if (!m_query_pool || !m_serving || m_replay)
+        return handler();
+    auto st = std::make_shared<replay_state>();
+    st->collecting = true;
+    m_replay = st.get();
+    response first = handler();
+    m_replay = nullptr;
+    if (first.deferred || st->jobs.empty())
+        return first;
+    bool disk = false;
+    for (const auto& j : st->jobs)
+        for (const auto& v : j->views)
+            for (const auto& sg : v->segs)
+                disk = disk || sg->file != nullptr;
+    st->collecting = false;
+    const auto run_all = [st] {
+        for (const auto& j : st->jobs)
+            j->ran = run_search(j->views, j->req, j->res, j->se, j->uid);
+    };
+    const auto again = [this, st, handler]() {
+        m_replay = st.get();
+        response out = handler();
+        m_replay = nullptr;
+        return out;
+    };
+    if (disk && off_loop(r, api, run_all, again))
+    {
+        response out;
+        out.deferred = true;
+        return out;
+    }
+    run_all();
+    return again();
 }
 
 search_run::response search_run::r_search(request& r, who& w, const std::string& uid)
@@ -2822,6 +2812,135 @@ search_run::response search_run::r_multi_search(request& r, who& w)
         out.body += ",\"performanceDetails\":{}";
     out.body += "}";
     return out;
+}
+
+search_run::response search_run::r_similar(request& r, who& w, const std::string& uid)
+{
+    const auto fail = [](const api_error& e) { return refused(e); };
+    const auto ok = [](std::string body) {
+        response x;
+        x.body = std::move(body);
+        return x;
+    };
+    jvalue body;
+    if (r.method == "POST")
+    {
+        bool good = false;
+        body = parse_json(r.body.empty() ? std::string_view("{}") : std::string_view(r.body), good);
+        if (!good || body.k != jvalue::kind::object)
+            return fail(api_fail("bad_request", "Invalid value type: expected an object"));
+    }
+    else
+    {
+        // GET: its parameters as strings, numbers where they are.
+        body.k = jvalue::kind::object;
+        for (size_t at = 0; at < r.query.size();)
+        {
+            const size_t amp = std::min(r.query.find('&', at), r.query.size());
+            const std::string pair = r.query.substr(at, amp - at);
+            at = amp + 1;
+            const size_t eq = pair.find('=');
+            if (eq == std::string::npos)
+                continue;
+            jvalue x;
+            x.s = url_decode(pair.substr(eq + 1));
+            const std::string key = url_decode(pair.substr(0, eq));
+            const bool digits = !x.s.empty() && x.s.find_first_not_of("0123456789") == std::string::npos;
+            x.k = digits && key != "id" ? jvalue::kind::number
+                : (x.s == "true" || x.s == "false") ? jvalue::kind::boolean
+                                                    : jvalue::kind::string;
+            x.b = x.s == "true";
+            body.members.emplace_back(key, std::move(x));
+        }
+    }
+    api_index* ix = find_index(uid);
+    if (!ix)
+        return fail(api_fail("index_not_found", "Index `" + uid + "` not found."));
+    const jvalue* id = value_at(body, "id");
+    const jvalue* emb = value_at(body, "embedder");
+    if (!id || (id->k != jvalue::kind::string && id->k != jvalue::kind::number))
+        return fail(api_fail("invalid_similar_id", "Missing field `id`"));
+    if (!emb || emb->k != jvalue::kind::string)
+        return fail(api_fail("invalid_similar_embedder", "Missing field `embedder`"));
+    {
+        bool known = false;
+        for (const embedder_role& e : ix->current()->settings->roles.embedders)
+            known = known || e.name == emb->s;
+        if (!known)
+            return fail(api_fail("invalid_similar_embedder", "Cannot find embedder with name `" + emb->s + "`."));
+    }
+    const auto v = ix->view_of_key(id->s);
+    const auto o = v->find_key(id->s);
+    if (!o)
+        return fail(api_fail("not_found_similar_id", "Document `" + id->s + "` not found."));
+    const std::vector<float> vec = v->vector_of(*o, emb->s);
+    if (vec.empty())
+        return fail(api_fail("invalid_similar_id", "Document `" + id->s + "` has no vector of the embedder `" +
+                                                       emb->s + "`."));
+    size_t offset = 0, limit = 20;
+    if (const jvalue* x = value_at(body, "offset"))
+        std::from_chars(x->s.data(), x->s.data() + x->s.size(), offset);
+    if (const jvalue* x = value_at(body, "limit"))
+        std::from_chars(x->s.data(), x->s.data() + x->s.size(), limit);
+    // The search asked for one more, the document itself dropped from what comes back.
+    jvalue q;
+    q.k = jvalue::kind::object;
+    for (const char* keep : {"filter", "showRankingScore", "showRankingScoreDetails", "retrieveVectors",
+                             "attributesToRetrieve", "rankingScoreThreshold"})
+        if (const jvalue* x = value_at(body, keep))
+            q.members.emplace_back(keep, *x);
+    const auto num = [](size_t n) {
+        jvalue j;
+        j.k = jvalue::kind::number;
+        j.s = std::to_string(n);
+        return j;
+    };
+    q.members.emplace_back("offset", num(0));
+    q.members.emplace_back("limit", num(offset + limit + 1));
+    jvalue vj;
+    vj.k = jvalue::kind::array;
+    for (const float f : vec)
+        vj.items.push_back(num(0)), vj.items.back().s = std::to_string(f);
+    q.members.emplace_back("vector", vj);
+    jvalue hy;
+    hy.k = jvalue::kind::object;
+    jvalue en;
+    en.k = jvalue::kind::string;
+    en.s = emb->s;
+    hy.members.emplace_back("embedder", en);
+    hy.members.emplace_back("semanticRatio", num(1));
+    q.members.emplace_back("hybrid", hy);
+    search_result res;
+    std::string ignored;
+    api_error err;
+    const int64_t t0 = now_ns();
+    if (!one_search(q, w, uid, false, ignored, res, err))
+        return fail(err);
+    const jvalue* rv = value_at(body, "retrieveVectors");
+    const bool vectors = rv && ((rv->k == jvalue::kind::boolean && rv->b) || rv->s == "true");
+    std::string hits;
+    size_t taken = 0, skipped = 0;
+    const auto pk = ix->current()->primary_key;
+    for (const auto& h : res.hits)
+    {
+        // The document itself, by its key: an ordinal names a document only within its partition.
+        jvalue d;
+        if (pk && json::json_reader(h.json, json::json_policy{128, true, false, false}).document(d))
+            if (const jvalue* k = value_at(d, *pk); k && key_text(*k) == id->s)
+                continue;
+        if (skipped < offset)
+        {
+            ++skipped;
+            continue;
+        }
+        if (taken == limit)
+            break;
+        hits += (taken++ ? "," : "") + with_vectors(h.json, vectors);
+    }
+    return ok("{\"hits\":[" + hits + "],\"id\":" + jstr(id->s) + ",\"processingTimeMs\":" +
+              std::to_string((now_ns() - t0) / 1000000) + ",\"limit\":" + std::to_string(limit) +
+              ",\"offset\":" + std::to_string(offset) + ",\"estimatedTotalHits\":" +
+              std::to_string(res.total ? res.total - 1 : 0) + "}");
 }
 
 search_run::response search_run::r_facet_search(request& r, who& w, const std::string& uid)

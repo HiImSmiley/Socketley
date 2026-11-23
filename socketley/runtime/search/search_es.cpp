@@ -725,9 +725,39 @@ void search_run::es_auto_create(const std::string& uid, std::vector<uint64_t>& t
 
 // ---- search ----
 
-bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue& body,
-                           const std::map<std::string, std::string>& params, es_result& out, es_error& err,
-                           const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit)
+std::vector<search_run::es_target> search_run::es_snapshot(
+    const std::vector<api_index*>& targets,
+    const std::vector<std::pair<api_index*, std::vector<std::shared_ptr<const view>>>>* pit) const
+{
+    std::vector<es_target> out;
+    for (api_index* ix : targets)
+    {
+        es_target t;
+        t.uid = ix->uid;
+        t.views = ix->views();
+        if (pit)
+            for (const auto& [pix, pviews] : *pit)
+                if (pix == ix)
+                    t.views = pviews;
+        t.types = es_types(*ix);
+        for (const auto& v : t.views)
+            for (const auto& sg : v->segs)
+                t.on_disk = t.on_disk || sg->file != nullptr;
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+void search_run::es_warm(const es_result& res) const
+{
+    // The documents of the page answered, read here so the loop finds their blocks in the cache.
+    for (size_t i = res.from; i < res.hits.size() && i < res.from + res.size; ++i)
+        if (res.hits[i].v)
+            (void)res.hits[i].v->doc(res.hits[i].o);
+}
+
+bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& body,
+                           const std::map<std::string, std::string>& params, es_result& out, es_error& err) const
 {
     // A retriever (ES 8.14): standard and knn are a query and a knn search; rrf fuses the ranked lists of the ones it
     // holds by reciprocal rank, each hit scored the sum of 1 / (rank_constant + its rank) over the lists it is in.
@@ -761,12 +791,12 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
             }
             else if (q || f)
                 next.members.emplace_back("query", *(q ? q : f));
-            return es_search(targets, next, params, out, err, pit);
+            return es_search(targets, next, params, out, err);
         }
         if (kind == "knn")
         {
             next.members.emplace_back("knn", spec);
-            return es_search(targets, next, params, out, err, pit);
+            return es_search(targets, next, params, out, err);
         }
         if (kind != "rrf")
         {
@@ -783,7 +813,7 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
                                   ? static_cast<size_t>(std::atol(text_of(*es_at(spec, "rank_window_size")).c_str()))
                                   : 10;
         const double k = es_at(spec, "rank_constant") ? std::atof(text_of(*es_at(spec, "rank_constant")).c_str()) : 60.0;
-        std::map<std::tuple<api_index*, const view*, ordinal>, std::pair<double, es_hit>> fused;
+        std::map<std::tuple<std::string, const view*, ordinal>, std::pair<double, es_hit>> fused;
         for (const jvalue& sub : subs->items)
         {
             jvalue one;
@@ -794,14 +824,14 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
             size.s = std::to_string(std::max<size_t>(window, 1));
             one.members.emplace_back("size", size);
             es_result r;
-            if (!es_search(targets, one, params, r, err, pit))
+            if (!es_search(targets, one, params, r, err))
                 return false;
             for (size_t rank = 0; rank < r.hits.size(); ++rank)
             {
                 es_hit& h = r.hits[rank];
-                auto& slot = fused[{h.ix, h.v.get(), h.o}];
+                auto& slot = fused[{h.index, h.v.get(), h.o}];
                 slot.first += 1.0 / (k + static_cast<double>(rank + 1));
-                if (!slot.second.ix)
+                if (!slot.second.v)
                     slot.second = std::move(h);
             }
         }
@@ -816,7 +846,7 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
         std::stable_sort(out.hits.begin(), out.hits.end(), [](const es_hit& a, const es_hit& b) {
             if (a.score != b.score)
                 return a.score > b.score;
-            return a.ix->uid != b.ix->uid ? a.ix->uid < b.ix->uid : a.o < b.o;
+            return a.index != b.index ? a.index < b.index : a.o < b.o;
         });
         out.total = out.hits.size();
         out.from = es_at(body, "from") ? static_cast<size_t>(std::atol(text_of(*es_at(body, "from")).c_str())) : 0;
@@ -921,15 +951,11 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
     }
     std::vector<agg_part> agg_parts, agg_all;
     std::vector<agg_request> agg_reqs;
-    for (api_index* ix : targets)
+    for (const es_target& t : targets)
     {
-        std::vector<std::shared_ptr<const view>> views = ix->views();
-        if (pit)
-            for (const auto& [pix, pviews] : *pit)
-                if (pix == ix)
-                    views = pviews;
+        const std::vector<std::shared_ptr<const view>>& views = t.views;
         es_context c;
-        c.types = es_types(*ix);
+        c.types = t.types;
         c.now_ms = now;
         // BM25's statistics over the whole index, summed over its partitions.
         field_stats stats;
@@ -1002,7 +1028,7 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
             }
             hits.docs.each([&](uint32_t o) {
                 es_hit h;
-                h.ix = ix;
+                h.index = t.uid;
                 h.v = v;
                 h.o = o;
                 const auto it = hits.score.find(o);
@@ -1061,8 +1087,8 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
             if (c)
                 return sorts[i].desc ? c > 0 : c < 0;
         }
-        if (a.ix != b.ix)
-            return a.ix->uid < b.ix->uid;
+        if (a.index != b.index)
+            return a.index < b.index;
         return a.o < b.o;
     };
     // search_after: only the hits after the given sort values.
@@ -1175,7 +1201,7 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
             const std::string mode = es_at(*term, "suggest_mode") ? text_of(*es_at(*term, "suggest_mode")) : "missing";
             const std::string text = text_of(*t);
             std::vector<piece> pieces;
-            targets.front()->current()->cutter->cut_into(text, pieces);
+            targets.front().views.front()->cutter->cut_into(text, pieces);
             std::string entries;
             for (const piece& pc : pieces)
             {
@@ -1184,8 +1210,8 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
                 // How many live documents hold a word in the field, over every index searched.
                 const auto freq = [&](const std::string& w) {
                     uint64_t n = 0;
-                    for (api_index* ix : targets)
-                        for (const auto& v : ix->views())
+                    for (const es_target& t : targets)
+                        for (const auto& v : t.views)
                         {
                             const int fid = field.empty() ? -1 : v->fields->find(field);
                             for (size_t si = 0; si < v->segs.size(); ++si)
@@ -1211,7 +1237,7 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
                 };
                 std::map<std::string, std::pair<double, uint64_t>> opts;
                 if (mode == "always" || freq(pc.lemma) == 0)
-                    for (const auto& v : targets.front()->views())
+                    for (const auto& v : targets.front().views)
                         for (const auto& [w, weight] : fuzzy_words(*v, pc.lemma, 2, 1, 20))
                             if (w != pc.lemma && !opts.count(w))
                                 if (const uint64_t f = freq(w))
@@ -1252,11 +1278,11 @@ bool search_run::es_search(const std::vector<api_index*>& targets, const jvalue&
             {
                 std::string id;
                 const std::string src = source_of(all[i].second.first->doc(all[i].second.second).text, {}, &id);
-                const api_index* owner = nullptr;
-                for (api_index* ix : targets)
-                    for (const auto& v : ix->views())
+                const es_target* owner = nullptr;
+                for (const es_target& t : targets)
+                    for (const auto& v : t.views)
                         if (v.get() == all[i].second.first)
-                            owner = ix;
+                            owner = &t;
                 hits += std::string(i > r.top_from ? "," : "") + "{\"_index\":" + q(owner ? owner->uid : "") +
                         ",\"_id\":" + q(id) + ",\"_score\":1.0,\"_source\":" + src + "}";
             }
@@ -1279,7 +1305,7 @@ std::string search_run::es_hit_json(const es_hit& h, const source_filter_spec& s
     std::string id;
     const doc_text stored = h.v->doc(h.o);
     const std::string src = source_of(stored.text, f, &id);
-    std::string out = "{\"_index\":" + q(h.ix->uid) + ",\"_id\":" + q(id) + ",\"_score\":" +
+    std::string out = "{\"_index\":" + q(h.index) + ",\"_id\":" + q(id) + ",\"_score\":" +
                       (res.sorted_by_score ? java_double(h.score) : std::string("null"));
     if (!f.none)
         out += ",\"_source\":" + src;
@@ -1416,7 +1442,8 @@ std::string search_run::es_result_json(const es_result& res, const jvalue& body,
     {
         es_context c;
         c.v = res.hits.front().v.get();
-        c.types = es_types(*res.hits.front().ix);
+        if (const api_index* ix = find_index(res.hits.front().index))
+            c.types = es_types(*ix);
         c.now_ms = wall_ms();
         query_node qn;
         es_error ignored;
@@ -1890,60 +1917,89 @@ search_run::response search_run::route_es(request& r)
             if (auto e = auth("search", ix->uid))
                 return *e;
         const int64_t t0 = now_ns();
-        es_result res;
-        res.keep_all = params.count("scroll") != 0;
-        es_error err;
+        struct es_job
+        {
+            std::vector<es_target> targets;
+            jvalue body;
+            es_result res;
+            es_error err;
+            bool ok{false};
+        };
+        auto job = std::make_shared<es_job>();
+        job->targets = es_snapshot(targets, pit_views.empty() ? nullptr : &pit_views);
+        job->res.keep_all = params.count("scroll") != 0;
         if (count)
         {
-            jvalue only;
-            only.k = jvalue::kind::object;
+            // _count: the query alone, no hits.
+            job->body.k = jvalue::kind::object;
             if (const jvalue* qq = es_at(body, "query"))
-                only.members.emplace_back("query", *qq);
+                job->body.members.emplace_back("query", *qq);
             jvalue zero;
             zero.k = jvalue::kind::number;
             zero.s = "0";
-            only.members.emplace_back("size", zero);
-            if (!es_search(targets, only, params, res, err, nullptr))
-                return es_fail(r, err);
-            return ok("{\"count\":" + std::to_string(res.total) + ",\"_shards\":" + shards_json() + "}");
+            job->body.members.emplace_back("size", zero);
         }
-        if (!es_search(targets, body, params, res, err, pit_views.empty() ? nullptr : &pit_views))
-            return es_fail(r, err);
-        std::string head;
-        if (const auto it = params.find("scroll"); it != params.end())
+        else
+            job->body = body;
+        // The answer, made on the loop: the count, or the page with a scroll kept for the next ones.
+        const auto finish = [this, rq = r, body, params, count, t0, job]() -> response {
+            es_result& res = job->res;
+            if (!job->ok)
+                return es_fail(rq, job->err);
+            if (count)
+                return es_out(rq, 200, "{\"count\":" + std::to_string(res.total) + ",\"_shards\":" + shards_json() + "}");
+            std::string head;
+            if (const auto it = params.find("scroll"); it != params.end())
+            {
+                // A scroll keeps every hit in order; each call of _search/scroll hands out the next page.
+                es_scroll_state st;
+                st.hits = std::move(res.hits);
+                st.at = res.size;
+                st.size = res.size;
+                st.body = body;
+                st.params = params;
+                st.total = res.total;
+                st.sorted_by_score = res.sorted_by_score;
+                st.sorts = res.sorts;
+                int64_t keep = 60'000;
+                parse_fixed_interval(it->second, keep);
+                st.until_ms = wall_ms() + keep;
+                const std::string id = uuid_v7();
+                es_result first_page;
+                first_page.hits.assign(st.hits.begin(),
+                                       st.hits.begin() + static_cast<ptrdiff_t>(std::min(st.hits.size(), st.size)));
+                first_page.total = st.total;
+                first_page.size = st.size;
+                first_page.sorted_by_score = st.sorted_by_score;
+                first_page.sorts = st.sorts;
+                for (const es_hit& h : first_page.hits)
+                    first_page.max_score = std::max(first_page.max_score, h.score);
+                first_page.aggregations = res.aggregations;
+                first_page.has_aggs = res.has_aggs;
+                m_es_scrolls[id] = std::move(st);
+                head = "\"_scroll_id\":" + q(id) + ",";
+                return es_out(rq, 200, es_result_json(first_page, body, params, (now_ns() - t0) / 1'000'000, head));
+            }
+            if (const jvalue* pit = es_at(body, "pit"))
+                if (const jvalue* id = es_at(*pit, "id"))
+                    head = "\"pit_id\":" + q(text_of(*id)) + ",";
+            return es_out(rq, 200, es_result_json(res, body, params, (now_ns() - t0) / 1'000'000, head));
+        };
+        const auto run = [this, job, params] {
+            job->ok = es_search(job->targets, job->body, params, job->res, job->err);
+            if (job->ok)
+                es_warm(job->res);
+        };
+        // An index read from its files is searched on the query pool (8.3.6), the loop going on meanwhile.
+        const bool disk = std::any_of(job->targets.begin(), job->targets.end(), [](const es_target& t) { return t.on_disk; });
+        if (disk && off_loop(r, "elasticsearch", run, finish))
         {
-            // A scroll keeps every hit in order; each call of _search/scroll hands out the next page.
-            es_scroll_state s;
-            s.hits = std::move(res.hits);
-            s.at = res.size;
-            s.size = res.size;
-            s.body = body;
-            s.params = params;
-            s.total = res.total;
-            s.sorted_by_score = res.sorted_by_score;
-            s.sorts = res.sorts;
-            int64_t keep = 60'000;
-            parse_fixed_interval(it->second, keep);
-            s.until_ms = wall_ms() + keep;
-            const std::string id = uuid_v7();
-            es_result first_page;
-            first_page.hits.assign(s.hits.begin(), s.hits.begin() + static_cast<ptrdiff_t>(std::min(s.hits.size(), s.size)));
-            first_page.total = s.total;
-            first_page.size = s.size;
-            first_page.sorted_by_score = s.sorted_by_score;
-            first_page.sorts = s.sorts;
-            for (const es_hit& h : first_page.hits)
-                first_page.max_score = std::max(first_page.max_score, h.score);
-            first_page.aggregations = res.aggregations;
-            first_page.has_aggs = res.has_aggs;
-            m_es_scrolls[id] = std::move(s);
-            head = "\"_scroll_id\":" + q(id) + ",";
-            return ok(es_result_json(first_page, body, params, (now_ns() - t0) / 1'000'000, head));
+            response later;
+            later.deferred = true;
+            return later;
         }
-        if (const jvalue* pit = es_at(body, "pit"))
-            if (const jvalue* id = es_at(*pit, "id"))
-                head = "\"pit_id\":" + q(text_of(*id)) + ",";
-        return ok(es_result_json(res, body, params, (now_ns() - t0) / 1'000'000, head));
+        job->ok = es_search(job->targets, job->body, params, job->res, job->err);
+        return finish();
     }
 
     if (first == "_reindex" && m == "POST")
@@ -1984,7 +2040,7 @@ search_run::response search_run::route_es(request& r)
         only.k = jvalue::kind::object;
         if (const jvalue* qq = es_at(*src, "query"))
             only.members.emplace_back("query", *qq);
-        if (!es_search(targets, only, params, res, err, nullptr))
+        if (!es_search(es_snapshot(targets), only, params, res, err))
             return es_fail(r, err);
         std::vector<uint64_t> waits;
         es_auto_create(dest, waits);
@@ -2273,7 +2329,7 @@ search_run::response search_run::route_es(request& r)
         only.k = jvalue::kind::object;
         if (const jvalue* qq = es_at(body, "query"))
             only.members.emplace_back("query", *qq);
-        if (!es_search(targets, only, params, res, err, nullptr))
+        if (!es_search(es_snapshot(targets), only, params, res, err))
             return es_fail(r, err);
         std::vector<uint64_t> waits;
         std::map<std::string, std::vector<std::string>> keys;
@@ -2286,10 +2342,10 @@ search_run::response search_run::route_es(request& r)
                 jvalue j;
                 json::json_reader(d.text, json::json_policy{128, true, false, false}).document(j);
                 if (const jvalue* k = es_at(j, "_id"))
-                    keys[h.ix->uid].push_back(text_of(*k));
+                    keys[h.index].push_back(text_of(*k));
             }
             else
-                docs[h.ix->uid] += (docs[h.ix->uid].empty() ? "" : ",") + std::string(d.text);
+                docs[h.index] += (docs[h.index].empty() ? "" : ",") + std::string(d.text);
         }
         for (const auto& [ix, ks] : keys)
             waits.push_back(es_delete(ix, ks));
@@ -2782,7 +2838,23 @@ search_run::response search_run::es_msearch(request& r, who& w, const request& a
                                             const std::map<std::string, std::string>& params)
 {
     const int64_t t0 = now_ns();
-    std::string responses;
+    // One search of the request: an answer already (refused, no index), or what to run and what it gave.
+    struct msearch_item
+    {
+        std::string answer;
+        std::vector<es_target> targets;
+        jvalue body;
+        es_result res;
+        es_error err;
+        bool ok{false};
+        int64_t took_ms{0};
+    };
+    struct msearch_job
+    {
+        std::vector<msearch_item> items;
+        bool disk{false};
+    };
+    auto job = std::make_shared<msearch_job>();
     std::string_view rest = r.body;
     while (!rest.empty())
     {
@@ -2813,38 +2885,70 @@ search_run::response search_run::es_msearch(request& r, who& w, const request& a
             else
                 target = text_of(*ix);
         }
-        responses += responses.empty() ? "" : ",";
         es_error err;
         const auto targets = es_targets(target, err, target != "*");
         bool allowed = !authenticate(authed, "search", w);
         for (api_index* ix : targets)
             allowed = allowed && !may_index(w, ix->uid, true);
+        msearch_item item;
         if (!allowed)
         {
             es_error denied;
             denied.status = 403;
             denied.type = "security_exception";
             denied.reason = "action [indices:data/read/search] is unauthorized";
-            responses += denied.json();
-            continue;
+            item.answer = denied.json();
         }
-        if (targets.empty() && err.status == 404)
+        else if (targets.empty() && err.status == 404)
+            item.answer = err.json();
+        else
         {
-            responses += err.json();
-            continue;
+            item.targets = es_snapshot(targets);
+            item.body = std::move(body);
+            for (const es_target& t : item.targets)
+                job->disk = job->disk || t.on_disk;
         }
-        es_result res;
-        const int64_t t1 = now_ns();
-        if (!es_search(targets, body, params, res, err, nullptr))
-        {
-            responses += err.json();
-            continue;
-        }
-        std::string one = es_result_json(res, body, params, (now_ns() - t1) / 1'000'000, {});
-        one.insert(one.size() - 1, ",\"status\":200");
-        responses += one;
+        job->items.push_back(std::move(item));
     }
-    return es_out(r, 200, "{\"took\":" + std::to_string((now_ns() - t0) / 1'000'000) + ",\"responses\":[" + responses + "]}");
+    // Every search of the request, then each answer in its turn: on the query pool where an index is read from its
+    // files, the answers made on the loop.
+    const auto run = [this, job, params] {
+        for (msearch_item& it : job->items)
+            if (it.answer.empty())
+            {
+                const int64_t t1 = now_ns();
+                it.ok = es_search(it.targets, it.body, params, it.res, it.err);
+                it.took_ms = (now_ns() - t1) / 1'000'000;
+                if (it.ok)
+                    es_warm(it.res);
+            }
+    };
+    const auto finish = [this, rq = r, job, params, t0]() -> response {
+        std::string responses;
+        for (msearch_item& it : job->items)
+        {
+            responses += responses.empty() ? "" : ",";
+            if (!it.answer.empty())
+                responses += it.answer;
+            else if (!it.ok)
+                responses += it.err.json();
+            else
+            {
+                std::string one = es_result_json(it.res, it.body, params, it.took_ms, {});
+                one.insert(one.size() - 1, ",\"status\":200");
+                responses += one;
+            }
+        }
+        return es_out(rq, 200, "{\"took\":" + std::to_string((now_ns() - t0) / 1'000'000) + ",\"responses\":[" + responses + "]}");
+    };
+    if (job->disk && off_loop(r, "elasticsearch", run, finish))
+    {
+        response later;
+        later.deferred = true;
+        return later;
+    }
+    run();
+    return finish();
 }
 
 search_run::response search_run::es_scroll(request& r, const std::map<std::string, std::string>& params)
