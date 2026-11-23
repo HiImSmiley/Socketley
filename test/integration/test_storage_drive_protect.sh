@@ -9,6 +9,7 @@
 #   * audit = off ignored: lines for its share
 #   * worm not held: a second put, a rename or a removal of a held file going through, or not audited
 #   * the retention not set: no COMPLIANCE retention on the version
+#   * a held file in a bucket without versions replaced past the share: an S3 PUT or a CopyObject over it taken
 #   * veto not applied: a vetoed name listed or made; extensions_denied: a .exe written
 #   * hide_dot not shown: a dot file without the H attribute; max_file: a file past it written
 #   * home not made the user's folder: ann's files outside ann/
@@ -52,10 +53,15 @@ bucket = fotos
 prefix = heim/
 write = *
 home = on
+[siegel]
+bucket = siegel
+write = *
+worm = 1d
 SHARES
 drive_start drprotect --shares "$T/shares"
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 s3 "$ANN" -o /dev/null -X PUT -H 'x-amz-bucket-object-lock-enabled: true' "$U/archiv"
+s3 "$ANN" -o /dev/null -X PUT "$U/siegel"
 echo 'eins' > "$T/a.txt"
 echo 'zwei' > "$T/b.txt"
 audit() { "$BIN" drprotect audit 500 --json; }
@@ -80,6 +86,15 @@ check "a rename is refused" "$(smb "$BEN" akten SMB3_11 'rename beleg.txt other.
 check "a removal is refused" "$(smb "$BEN" akten SMB3_11 'rm beleg.txt' | grep -c NT_STATUS_ACCESS_DENIED)" 1
 check "and the file is as it was" "$(s3 "$ANN" "$U/archiv/beleg.txt")" "eins"
 check "every refusal is audited" "$(audit | grep -c '"action":"worm_refused"')" 3
+# A bucket without versions has no version to keep beside a new one: the held file is not replaced past the share either.
+smb "$BEN" siegel SMB3_11 "put $T/a.txt beleg.txt" >/dev/null
+s3 "$ANN" -o /dev/null -X PUT --data-binary 'anders' "$U/fotos/quelle.txt"
+sleep 1
+check "in a bucket without versions, an S3 PUT over a held file is refused" \
+    "$(printf 'over' | s3 "$ANN" -o /dev/null -w '%{http_code}' -X PUT --data-binary @- "$U/siegel/beleg.txt")" 403
+check "and so is a CopyObject onto it" \
+    "$(s3 "$ANN" -o /dev/null -w '%{http_code}' -X PUT -H 'x-amz-copy-source: /fotos/quelle.txt' "$U/siegel/beleg.txt")" 403
+check "and the file is as it was" "$(s3 "$ANN" "$U/siegel/beleg.txt")" "eins"
 check "audit = all audits a read" \
     "$(smb "$BEN" akten SMB3_11 "get beleg.txt $T/r.txt" >/dev/null; sleep 1; audit | grep -c '"action":"read".*"key":"beleg.txt"')" 1
 

@@ -1678,6 +1678,18 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
         // which that node judged it by.
         cluster_stamp stamp;
         const bool cluster = !rq.moved && cluster_stamp_of(rq.meta, stamp);
+        // A bucket that keeps no versions would put this write in the place of the one there; one a retention holds (a
+        // share's `worm` sets one on a bucket without versioning, which S3's object lock never is) stays, as a held
+        // null version does in vop_behind. Another node's write was judged there, and a drive's commit by its open:
+        // the file layer refuses an open to change a held file, and an open made before the hold commits its writes in
+        // turn (the empty file a CREATE made first, then its bytes, which the hold of the first would otherwise refuse).
+        if (!cluster && !rq.who.drive && !versioned(*bp, rq.key))
+            if (const auto cur = bp->objects.find(rq.key);
+                cur != bp->objects.end() && lock_holds(cur->second, static_cast<int64_t>(now_ms()), false))
+            {
+                commit_refuse(c, st::locked);
+                return;
+            }
         if (cluster)
             if (const st cv = cluster_verdict(*bp, rq.key, rq.meta, stamp); cv != st::ok)
             {
