@@ -2,7 +2,9 @@
 // slots answer a retry from their cache and refuse what is out of order; a COMPOUND opens with SEQUENCE and repeats
 // its tag; filehandles are sealed, so a changed one is refused; a file opened, written, committed, read and closed
 // reaches the store; nothing is written or sized past the largest object the store keeps; NFSv4.2's operations are
-// not had in 4.1.
+// not had in 4.1. And (B77-B79): READDIR of a large folder ends and gives each name once; the grace period after a
+// start; LOCKT seen from another client; OPEN_DOWNGRADE lowering share modes; a delegation recalled when another
+// client opens; a mode set and shown back.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
@@ -12,9 +14,15 @@
 #include "shared/net/oncrpc.h"
 #include "shared/util/xdr.h"
 
+#include <cstdio>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
+
+#include "shared/util/wall_clock.h"
 
 using namespace socketley;
 using namespace socketley::storage::nfs;
@@ -53,6 +61,17 @@ struct client
     uint64_t client_id{0};
     std::string session;
     uint32_t seq{0};
+    // The store and the state this client's connection is on: its own, or another client's (a second client of one
+    // server), and the owner it says it is.
+    fs::test::memory_backing* sp{&store};
+    state_table* tp{&st};
+    std::string owner{"test client"};
+
+    // A second client of `base`'s server: its store and state, a connection of its own.
+    client(client& base, std::string name) : sp(&base.store), tp(&base.st), owner(std::move(name))
+    {
+        c = std::make_unique<connection>(base.cfg, *tp, *sp, "127.0.0.2", [this](std::string r) { sent.push_back(std::move(r)); });
+    }
 
     client()
     {
@@ -91,7 +110,7 @@ struct client
     {
         sent.clear();
         c->take(record(ops, n, minor, tag));
-        store.wake();
+        sp->wake();
         result res;
         REQUIRE(sent.size() == 1);
         res.raw = sent.front();
@@ -122,12 +141,13 @@ struct client
         w.boolean(true);
     }
 
-    void open_session(uint32_t slots = 4)
+    // With `back`, a back channel on this connection (CONN_BACK_CHAN, AUTH_NONE callbacks), which delegations need.
+    void open_session(uint32_t slots = 4, bool back = false)
     {
         xdr::writer w;
         op(w, op_exchange_id);
         w.fixed("verifier");
-        w.opaque("test client");
+        w.opaque(owner);
         w.u32(0);
         w.u32(0);
         w.u32(0);
@@ -138,7 +158,7 @@ struct client
         op(s, op_create_session);
         s.u64(client_id);
         s.u32(1);
-        s.u32(0);
+        s.u32(back ? session_conn_back_chan : 0);
         for (const uint32_t v : {0u, 1u << 20, 1u << 20, 8192u, 16u, slots})
             s.u32(v);
         s.u32(0);
@@ -146,7 +166,13 @@ struct client
             s.u32(v);
         s.u32(0);
         s.u32(0x40000000);
-        s.u32(0);
+        if (back)
+        {
+            s.u32(1);
+            s.u32(oncrpc::auth_none);
+        }
+        else
+            s.u32(0);
         result cs = run(s.out(), 1);
         REQUIRE(cs.next(op_create_session, ok));
         session.assign(cs.r->fixed(16));
@@ -455,4 +481,338 @@ TEST_CASE("ACCESS: 4.2 gives the xattr bits (RFC 8276), which a Linux client ask
     c.c = std::make_unique<connection>(c.cfg, c.st, c.store, "127.0.0.1", [&c](std::string r) { c.sent.push_back(std::move(r)); });
     access(2, ro);
     CHECK(ro.second == (access_read | access_lookup | access_execute | access_xaread | access_xalist));
+}
+
+namespace
+{
+
+// What a SEQUENCE's result holds, passed over.
+void skip_sequence(result& r)
+{
+    REQUIRE(r.next(op_sequence, ok));
+    r.r->fixed(16);
+    for (int i = 0; i < 5; ++i)
+        r.r->u32();
+}
+
+// OPEN's arguments: of `name` in the current folder (claim_null), or of the current file (claim_previous).
+void open_op(xdr::writer& w, uint64_t client_id, uint32_t access, uint32_t deny, uint32_t claim,
+             const std::string& name, bool create)
+{
+    w.u32(op_open);
+    w.u32(0);
+    w.u32(access);
+    w.u32(deny);
+    w.u64(client_id);
+    w.opaque("owner");
+    if (create)
+    {
+        w.u32(1);
+        w.u32(createmode_unchecked);
+        w.u32(0);
+        w.opaque("");
+    }
+    else
+        w.u32(0);
+    w.u32(claim);
+    if (claim == claim_null)
+        w.opaque(name);
+    else
+        w.u32(0);   // claim_previous: the delegation it had, none
+}
+
+struct opened
+{
+    uint32_t status{~0u};
+    std::string sid;
+    uint32_t deleg{0};
+};
+
+// SEQUENCE, the share's folder, OPEN; the OPEN's status, stateid and delegation type.
+opened open_file(client& c, const std::string& name, uint32_t access, uint32_t deny, bool create)
+{
+    uint32_t n = 0;
+    xdr::writer w;
+    w.raw(c.in_share(n));
+    open_op(w, c.client_id, access, deny, claim_null, name, create);
+    result r = c.run(w.out(), n + 1);
+    skip_sequence(r);
+    REQUIRE(r.next(op_putrootfh, ok));
+    REQUIRE(r.next(op_lookup, ok));
+    opened o;
+    const uint32_t got_op = r.r->u32();
+    o.status = r.r->u32();
+    REQUIRE(got_op == op_open);
+    if (o.status != ok)
+        return o;
+    o.sid.assign(r.r->fixed(16));
+    r.r->u32();
+    r.r->u64();
+    r.r->u64();
+    r.r->u32();
+    for (uint32_t k = r.r->u32(); k; --k)
+        r.r->u32();
+    o.deleg = r.r->u32();
+    REQUIRE(r.r->ok());
+    return o;
+}
+
+// SEQUENCE, the share's folder, LOOKUP `name`: the file as the current filehandle; `n` the ops so far.
+std::string at_file(client& c, const std::string& name, uint32_t& n)
+{
+    xdr::writer w;
+    w.raw(c.in_share(n));
+    w.u32(op_lookup);
+    w.opaque(name);
+    ++n;
+    return w.take();
+}
+
+void skip_to_file(result& r)
+{
+    skip_sequence(r);
+    REQUIRE(r.next(op_putrootfh, ok));
+    REQUIRE(r.next(op_lookup, ok));
+    REQUIRE(r.next(op_lookup, ok));
+}
+
+}   // namespace
+
+TEST_CASE("READDIR: a folder of 25,000 names ends, each name once, with a name made between its pages")
+{
+    client c;
+    for (int i = 0; i < 25000; ++i)
+    {
+        char k[32];
+        std::snprintf(k, sizeof k, "big/n%05d", i);
+        c.store.objects[k] = "x";
+    }
+    c.open_session();
+    std::set<std::string> seen;
+    uint64_t cookie = 0;
+    bool eof = false;
+    int pages = 0;
+    size_t twice = 0;
+    while (!eof && pages < 400)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(c, "big", n));
+        w.u32(op_readdir);
+        w.u64(cookie);
+        w.fixed(std::string(8, '\0'));
+        w.u32(8192);
+        w.u32(32768);
+        w.u32(0);   // no attributes
+        result r = c.run(w.out(), n + 1);
+        skip_to_file(r);
+        REQUIRE(r.next(op_readdir, ok));
+        r.r->fixed(8);
+        while (r.r->boolean())
+        {
+            cookie = r.r->u64();
+            const std::string name(r.r->opaque(255));
+            r.r->u32();
+            r.r->opaque(1u << 20);
+            if (!seen.insert(name).second)
+                ++twice;
+        }
+        eof = r.r->boolean();
+        REQUIRE(r.r->ok());
+        if (pages == 3)
+            c.store.objects["big/a-made-between"] = "x";
+        ++pages;
+    }
+    CHECK(eof);
+    CHECK(twice == 0);
+    CHECK(seen.size() >= 25000);
+}
+
+TEST_CASE("grace: after a start only a client written down reclaims, until it says RECLAIM_COMPLETE")
+{
+    client c;
+    // The client is on the list a start finds (its owner in hex), so the grace period is on.
+    char path[] = "/tmp/test_nfs4_clients_XXXXXX";
+    const int fd = ::mkstemp(path);
+    REQUIRE(fd >= 0);
+    static constexpr char hexd[] = "0123456789abcdef";
+    std::string line;
+    for (const char ch : c.owner)
+        (line += hexd[static_cast<uint8_t>(ch) >> 4]) += hexd[static_cast<uint8_t>(ch) & 15];
+    line += '\n';
+    REQUIRE(::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size()));
+    ::close(fd);
+    c.st.load(path, socketley::wall::now_ms(), 90);
+    c.open_session();
+    client other(c, "another client");
+    other.open_session();
+
+    // A new open in the grace period: refused, for anyone.
+    CHECK(open_file(c, "a.txt", share_access_read, 0, false).status == grace);
+    // A reclaim of the file it had: taken from the client written down, refused from one that is not.
+    for (client* who : {&c, &other})
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(*who, "a.txt", n));
+        open_op(w, who->client_id, share_access_read, 0, claim_previous, "", false);
+        result r = who->run(w.out(), n + 1);
+        skip_to_file(r);
+        CHECK(r.r->u32() == op_open);
+        CHECK(r.r->u32() == (who == &c ? ok : reclaim_bad));
+    }
+    // RECLAIM_COMPLETE once; again is COMPLETE_ALREADY; with every client written down done the grace period is over.
+    for (const uint32_t want : {static_cast<uint32_t>(ok), static_cast<uint32_t>(complete_already)})
+    {
+        xdr::writer w;
+        c.sequence(w, ++c.seq);
+        w.u32(op_reclaim_complete);
+        w.boolean(false);
+        result r = c.run(w.out(), 2);
+        skip_sequence(r);
+        CHECK(r.next(op_reclaim_complete, want));
+    }
+    CHECK(open_file(other, "a.txt", share_access_read, 0, false).status == ok);
+    ::unlink(path);
+}
+
+TEST_CASE("LOCKT: another client's lock is in the way, the client's own is not")
+{
+    client a;
+    a.open_session();
+    const std::string sid = a.open_new("l.txt");
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "l.txt", n));
+        w.u32(op_lock);
+        w.u32(write_lt);
+        w.boolean(false);
+        w.u64(0);
+        w.u64(10);
+        w.boolean(true);   // a new lock owner, under the open
+        w.u32(0);
+        w.fixed(sid);
+        w.u32(0);
+        w.u64(a.client_id);
+        w.opaque("locker");
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        REQUIRE(r.next(op_lock, ok));
+    }
+    client b(a, "another client");
+    b.open_session();
+    const auto lockt = [](client& who)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(who, "l.txt", n));
+        w.u32(op_lockt);
+        w.u32(write_lt);
+        w.u64(0);
+        w.u64(10);
+        w.u64(who.client_id);
+        w.opaque("tester");
+        result r = who.run(w.out(), n + 1);
+        skip_to_file(r);
+        CHECK(r.r->u32() == op_lockt);
+        return r.r->u32();
+    };
+    CHECK(lockt(b) == denied);
+    CHECK(lockt(a) == ok);
+}
+
+TEST_CASE("OPEN_DOWNGRADE: a deny dropped lets another client in, and nothing is asked past what the open had")
+{
+    client a;
+    a.open_session();
+    const opened o = open_file(a, "d.txt", share_access_both, share_access_write, true);
+    REQUIRE(o.status == ok);
+    client b(a, "another client");
+    b.open_session();
+    CHECK(open_file(b, "d.txt", share_access_write, 0, false).status == share_denied);
+    const auto downgrade = [&a, &o](uint32_t access, uint32_t deny)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "d.txt", n));
+        w.u32(op_open_downgrade);
+        w.fixed(o.sid);
+        w.u32(0);
+        w.u32(access);
+        w.u32(deny);
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        CHECK(r.r->u32() == op_open_downgrade);
+        return r.r->u32();
+    };
+    CHECK(downgrade(share_access_read, 0) == ok);
+    CHECK(open_file(b, "d.txt", share_access_write, 0, false).status == ok);
+    CHECK(downgrade(share_access_both, 0) == inval);
+}
+
+TEST_CASE("delegations: a read delegation given over a back channel, recalled when another client opens to write")
+{
+    client a;
+    a.open_session(4, true);
+    const opened o = open_file(a, "a.txt", share_access_read, 0, false);
+    REQUIRE(o.status == ok);
+    CHECK(o.deleg == 1);   // OPEN_DELEGATE_READ
+    // Without a back channel no delegation is given.
+    client b(a, "another client");
+    b.open_session();
+    a.sent.clear();
+    CHECK(open_file(b, "a.txt", share_access_write, 0, false).status == ok);
+    // The lease broken: a CB_COMPOUND (a CALL of the client's callback program, CB_COMPOUND) on a's connection.
+    REQUIRE(a.sent.size() == 1);
+    xdr::reader cb(a.sent.front());
+    cb.u32();
+    CHECK(cb.u32() == 0);
+    CHECK(cb.u32() == 2);
+    CHECK(cb.u32() == 0x40000000u);
+    CHECK(cb.u32() == 1);
+    CHECK(cb.u32() == 1);
+}
+
+TEST_CASE("SETATTR: a mode is kept and shown back; an owner by name is no owner this server keeps")
+{
+    client c;
+    c.open_session();
+    c.open_new("m.txt");
+    const auto setattr = [&c](uint32_t attr, const std::string& vals)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(c, "m.txt", n));
+        w.u32(op_setattr);
+        w.fixed(std::string(16, '\0'));
+        w.u32(2);
+        w.u32(attr < 32 ? 1u << attr : 0);
+        w.u32(attr < 32 ? 0 : 1u << (attr - 32));
+        w.opaque(vals);
+        result r = c.run(w.out(), n + 1);
+        skip_to_file(r);
+        CHECK(r.r->u32() == op_setattr);
+        return r.r->u32();
+    };
+    xdr::writer mode;
+    mode.u32(0600);
+    CHECK(setattr(fa_mode, mode.out()) == ok);
+    uint32_t n = 0;
+    xdr::writer w;
+    w.raw(at_file(c, "m.txt", n));
+    w.u32(op_getattr);
+    w.u32(2);
+    w.u32(0);
+    w.u32(1u << (fa_mode - 32));
+    result r = c.run(w.out(), n + 1);
+    skip_to_file(r);
+    REQUIRE(r.next(op_getattr, ok));
+    for (uint32_t k = r.r->u32(); k; --k)
+        r.r->u32();
+    xdr::reader v(r.r->opaque(1024));
+    CHECK(v.u32() == 0600u);
+    xdr::writer owner;
+    owner.opaque("alice@example.com");
+    CHECK(setattr(fa_owner, owner.out()) == badowner);
 }

@@ -4,6 +4,7 @@
 #include <vector>
 // fs::backing from memory, for the file layer's unit and fuzz targets: one bucket of keys and their bytes, a folder
 // being its marker or what lies under it, every answer given before the call returns.
+#include <array>
 #include <map>
 #include <memory>
 #include <string>
@@ -48,6 +49,13 @@ public:
             n.mtime_ms = 1'700'000'000'000;
             n.etag = std::to_string(std::hash<std::string>{}(it->second));
             n.file_id = std::hash<std::string>{}(key);
+            if (const auto p = posix.find(key); p != posix.end())
+            {
+                n.has_posix = true;
+                n.mode = p->second[0];
+                n.uid = p->second[1];
+                n.gid = p->second[2];
+            }
             return n;
         }
         const std::string folder = key + "/";
@@ -266,6 +274,26 @@ public:
     }
 
     void space(const who&, const share&, std::function<void(uint64_t, uint64_t)> cb) override { cb(total, free); }
+    // A file's POSIX mode, uid and gid as set_posix set them.
+    std::map<std::string, std::array<uint32_t, 3>> posix;
+    void set_posix(const who&, const share&, std::string key, bool set_mode, uint32_t mode, bool set_owner,
+                   uint32_t uid, uint32_t gid, std::function<void(fs_err)> cb) override
+    {
+        if (!objects.contains(key))
+        {
+            cb(fs_err::not_found);
+            return;
+        }
+        auto [it, fresh] = posix.try_emplace(key, std::array<uint32_t, 3>{0, 1000, 1000});
+        if (set_mode)
+            it->second[0] = mode & 07777;
+        if (set_owner)
+        {
+            it->second[1] = uid;
+            it->second[2] = gid;
+        }
+        cb(fs_err::ok);
+    }
 
     // The key's bytes while it has any, and the bytes it was opened with once it is gone, as an object file's
     // descriptor keeps them.

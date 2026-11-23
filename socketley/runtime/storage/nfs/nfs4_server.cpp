@@ -1965,6 +1965,10 @@ void connection::do_open(const std::shared_ptr<compound>& c)
                 s.write = share_access & share_access_write;
                 s.access = share_access;
                 s.deny = share_deny;
+                // An open to write ends what other clients cache of the file, a read delegation's lease too (RFC 8881
+                // 10.4.1: a conflicting OPEN recalls it), where SMB's table breaks reads only at the first write.
+                if (share_access & share_access_write)
+                    h->written();
                 s.handle = std::move(h);
                 uint32_t seqid = 0;
                 std::string other;
@@ -2908,8 +2912,13 @@ void connection::do_lock(const std::shared_ptr<compound>& c, uint32_t opnum)
             d.opaque({});
             done(c, opnum, denied, d.out());
         };
+        // The asking client's own open of the file: blocked() leaves an open's own locks out, so another client's open
+        // would count this client's locks as no one's, and a lock in the way as none when it is its holder's.
+        const auto sess = m_st.sessions.find(c->session);
+        const uint64_t asker = sess == m_st.sessions.end() ? 0 : sess->second.client;
         for (const auto& [other_id, st] : m_st.states)
-            if (st.lock_of.empty() && st.handle && st.key == c->cur.key && st.share.name == c->cur.share.name)
+            if (st.lock_of.empty() && !st.deleg && st.handle && st.client == asker && st.key == c->cur.key &&
+                st.share.name == c->cur.share.name)
             {
                 answer(st.handle->blocked(off, tl, w));
                 return;
