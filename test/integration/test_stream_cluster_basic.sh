@@ -8,6 +8,7 @@
 #
 # What each part would catch:
 #   * a node that does not know the others' brokers, or gives another's under its own id
+#   * nodes of one cluster each giving their own cluster id (librdkafka: "connected to multiple clusters")
 #   * a topic made on one node only, or with replicas on one node
 #   * a record acknowledged with acks=all and missing after a node dies
 #   * a group split by the node its members dialled
@@ -74,6 +75,18 @@ def admin(port):
 md = admin(ports[0]).list_topics(timeout=10)
 brokers = sorted((b.id, b.port) for b in md.brokers.values())
 check("node a's Metadata names every node's broker: 0, 1000, 2000 at their ports", brokers == [(0, ports[0]), (1000, ports[1]), (2000, ports[2])], brokers)
+def cluster_id(port):
+    # Metadata v2, no topics: its brokers, then the cluster id.
+    w = k.W(False); w.count(0)
+    r = k.Conn(port).call(3, 2, w.b)
+    r.array(lambda: (r.i32(), r.string(), r.i32(), r.string()))
+    return r.string()
+for _ in range(50):
+    ids = [cluster_id(p) for p in ports]
+    if len(set(ids)) == 1:
+        break
+    time.sleep(0.1)
+check("every node answers with the one cluster id (one Kafka cluster to its clients, tier and mirrors)", len(set(ids)) == 1 and ids[0], ids)
 f = admin(ports[1]).create_topics([cka.NewTopic("orders", 6, 3)])
 try:
     f["orders"].result(30); made = True

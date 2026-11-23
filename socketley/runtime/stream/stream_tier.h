@@ -72,6 +72,8 @@ public:
 
     // `tier status`: a line a partition watched here.
     std::string status() const;
+    // The cluster's id once its controller's log names it, under which this stream's own objects are kept.
+    void set_cluster_id(std::string id) { m_cluster_id = std::move(id); }
     // `tier restore`: the manifests in the bucket for `topic` (empty: every topic), each one's topic id, partitions and
     // range, as lines "<topic> <topic id> <partitions>"; `done` with the lines or an error.
     // With `cluster`, only that cluster's manifests (a read replica's origin).

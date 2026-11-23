@@ -932,6 +932,9 @@ private:
     bool on_node_frame(uint32_t from, char tag, std::string_view body);
     // A committed metadata record of the controller applied to the topics, saved for the siblings.
     void apply_meta_record(std::string_view rec);
+    // In a cluster, the id its controller's log committed first (the broker setting cluster.id) taken as this
+    // node's and shard's: every node of a cluster is one Kafka cluster to its clients, its tier and its mirrors.
+    void adopt_cluster_id();
     // `fn(ok)` once the metadata changes made so far are durable: the local journal's sync, or in a cluster their
     // commit in the controller's log.
     void when_meta_done(std::function<void(bool)> fn);

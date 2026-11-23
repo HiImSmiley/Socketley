@@ -185,6 +185,7 @@ bool stream_run::start(std::string& why)
 
     if (!m_topics.load(m_state_dir + "/meta/topics", why))
         return false;
+    adopt_cluster_id();
     if (m_shard == 0 && m_clustered)
     {
         // A cluster's topics are the controller's: its log, applied here as it commits, is what this node holds.
@@ -201,13 +202,19 @@ bool stream_run::start(std::string& why)
                 apply_meta_record(rec);
         };
         m_cluster->on_leadership = [this](bool leader) {
+            if (!leader)
+                return;
             // A leader that finds the controller's metadata empty and topics of its own (a stream made a cluster)
             // proposes them, so the cluster starts with what the node held.
-            if (leader && m_meta_lines.empty() && !m_topics.all().empty())
+            if (m_meta_lines.empty() && !m_topics.all().empty())
             {
                 std::string why;
                 save_topics(why);
             }
+            // And the cluster's id, its own, while the log names none: the first committed is every node's (a
+            // stream made a cluster keeps its id, and its tiered objects their place in the bucket).
+            if (!m_meta_lines.contains(std::string(meta_broker_key) + "cluster.id"))
+                m_cluster->propose("B cluster.id=" + m_cluster_id, [](bool) {});
         };
         mkdirs(m_state_dir + "/meta/controller");
         if (!m_cluster->start(m_state_dir + "/meta/controller", why))
@@ -1769,6 +1776,7 @@ void stream_run::topics_changed()
             ++it;
     }
     m_topics = std::move(fresh);
+    adopt_cluster_id();
     if (!open_partitions(why))
         LOG_ERROR(("stream " + std::string(m_owner.get_name()) + ": " + why).c_str());
     for (const auto& [name, parts] : m_parts)
@@ -1836,6 +1844,19 @@ void stream_run::tell_siblings()
     for (uint32_t s = 0; s < m_shards; ++s)
         if (s != m_shard)
             mgr->requests().post(this, 0, shard_target(m_owner.get_name(), s), payload, request_class::background);
+}
+
+void stream_run::adopt_cluster_id()
+{
+    if (!m_clustered)
+        return;
+    const auto& b = m_topics.broker();
+    const auto it = b.find("cluster.id");
+    if (it == b.end() || it->second.empty() || it->second.size() > 64 || it->second == m_cluster_id)
+        return;
+    m_cluster_id = it->second;
+    if (m_tier)
+        m_tier->set_cluster_id(m_cluster_id);
 }
 
 void stream_run::remove_doomed(std::vector<std::string> dirs)
@@ -2000,11 +2021,19 @@ void stream_run::apply_meta_record(std::string_view rec)
         if (eq == std::string_view::npos)
             return;
         const std::string key(rec.substr(2, eq - 2)), value(rec.substr(eq + 1));
+        // The cluster's id is the first the log committed; one a leader proposed before it had applied that is let be.
+        if (key == "cluster.id")
+        {
+            if (m_meta_lines.contains(std::string(meta_broker_key) + key) || value.empty() || value.size() > 64)
+                return;
+        }
         if (value.empty())
             m_meta_lines.erase(std::string(meta_broker_key) + key);
         else
             m_meta_lines[std::string(meta_broker_key) + key] = key + "=" + value;
         m_topics.set_broker(key, value);
+        if (key == "cluster.id")
+            adopt_cluster_id();
     }
     else if (rec.starts_with("D "))
     {
