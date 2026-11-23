@@ -71,7 +71,9 @@ void stream_run::pump_bucket_sources(int64_t now_ms)
     {
         const auto src = t.configs.find("source");
         auto it = m_bucket_sources.find(name);
-        if (src == t.configs.end() || !src->second.starts_with("storage://"))
+        // In a cluster the node leading the topic's first partition follows its bucket, and no other.
+        if (src == t.configs.end() || !src->second.starts_with("storage://") ||
+            (m_clustered && (t.owners.empty() || !led_on_this_node(t.owners[0]))))
         {
             if (it != m_bucket_sources.end())
                 m_bucket_sources.erase(it);

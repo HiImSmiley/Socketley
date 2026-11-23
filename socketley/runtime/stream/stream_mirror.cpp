@@ -687,7 +687,8 @@ void mirror::partitions_of(const std::string& source, const std::string& topic,
             }
         if (n < 0)
             return done(-1, "the source has no topic " + topic, {});
-        const std::string cluster = resp.cluster_id_null ? std::string() : std::string(resp.cluster_id);
+        const std::string cluster =
+            resp.cluster_id_null || resp.cluster_id.size() > 64 ? std::string() : std::string(resp.cluster_id);
         // The topic's mirror.origin, which only a socketley stream has; any other source is the origin itself.
         if (s.boot.get() != boot || boot->dead())
             return done(n, {}, cluster);
@@ -705,7 +706,8 @@ void mirror::partitions_of(const std::string& source, const std::string& topic,
                 for (const auto& res : dr.results)
                     if (!res.error_code)
                         for (const auto& c : res.configs)
-                            if (c.name == "mirror.origin" && !c.value_null && !c.value.empty())
+                            // A cluster id is 22 characters; anything longer is no origin of ours.
+                            if (c.name == "mirror.origin" && !c.value_null && !c.value.empty() && c.value.size() <= 64)
                                 origin = std::string(c.value);
             done(n, {}, origin);
         });

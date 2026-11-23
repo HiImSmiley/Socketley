@@ -690,8 +690,10 @@ void stream_run::pump_cdc(int64_t now_ms)
             }
         }
         auto it = m_cdc.find(name);
-        // storage:// is a bucket's objects, followed by pump_bucket_sources.
-        if (url.empty() || url.starts_with("storage://") || coll.empty() || (runtime.empty() && key.empty()))
+        // storage:// is a bucket's objects, followed by pump_bucket_sources. In a cluster one node follows a source,
+        // the one leading the topic's first partition, or every node would write each change once.
+        if (url.empty() || url.starts_with("storage://") || coll.empty() || (runtime.empty() && key.empty()) ||
+            (m_clustered && (t.owners.empty() || !led_on_this_node(t.owners[0]))))
         {
             if (it != m_cdc.end())
                 m_cdc.erase(it);

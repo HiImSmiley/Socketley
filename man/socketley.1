@@ -18713,6 +18713,12 @@ from the last change it read, with
 .B Last\-Event\-ID
 (or
 .BR ?since= ).
+With
+.B ?before=1
+each change also carries
+.BR "\(dqbefore\(dq" ,
+the version it replaced (none for a first version); the database keeps those
+from the first such stream on, so a change written before it has none.
 While a stream is open on any shard, and for two minutes after the last one
 closed, the database keeps about 32 MiB of changes on every shard, so a stream
 that resumes may reach any of them.
@@ -22819,7 +22825,7 @@ orders     db://shop/orders/%k
 sensors.*  cache://live/stream/%t              from=earliest
 alerts     mqtt://broker/alerts/%k
 audit      stream://archive/audit
-orders     search://find/orders                from=earliest
+products   search://find/products
 chat       server://chat                       attempts=3
 .fi
 .PP
@@ -22837,9 +22843,9 @@ JSON (its value and key as JSON, text or base64, its headers), signed as Standar
 Webhooks with
 .BR secret= ;
 a db rule writes the value when it is a JSON object, else the record; a search
-rule indexes it as one document, its key the id where the value has none, and
-counts it delivered only once the index holds it, a failed task sending it to
-the dead letters; a stream rule carries the key and headers. Each rule reads each partition the shard
+rule indexes the value, a JSON object, as a document of the index whose id is
+the record's key, and a tombstone deletes that document; a stream rule carries
+the key and headers. Each rule reads each partition the shard
 leads one record at a time, from its end, or its start with
 .BR from=earliest ,
 so a partition's order holds, and where it stands is kept in
@@ -22974,10 +22980,19 @@ unless given; with
 .B \-\-shards
 the shards' own ports follow it.
 .TP
-.BI "\-\-dir " directory
+.BI "\-\-dir " directory\fR[\fB,\fIdirectory\fR...]
 Where the partitions' directories are kept, absolute;
 .B <state>/stream/<name>/data
-unless given. Under the systemd unit, a directory outside
+unless given. Several, comma-separated, are disks of their own (JBOD): a new
+partition goes to the one with the most free bytes, a partition is found on
+whichever holds it at the start, and
+.B kafka\-reassign\-partitions.sh
+with
+.B log_dirs
+(AlterReplicaLogDirs) moves one to another of them, copied off the loop while it
+is served, then swapped in;
+.B kafka\-log\-dirs.sh \-\-describe
+lists each with its partitions. Under the systemd unit, a directory outside
 .B /var/lib/socketley
 needs
 .B ReadWritePaths=
@@ -23168,6 +23183,51 @@ source). Consumers are push or pull, durable or not, with the deliver policies
 all, last, new, by start sequence or time, filters, ack none, all or explicit
 (+ACK, \-NAK with a delay, +WPI, +NXT, +TERM), ack_wait, backoff, max_deliver,
 max_ack_pending and idle heartbeats; their state is kept beside the partition.
+.TP
+.BI "\-\-client\-metrics " runtime
+Kafka clients' own metrics (KIP-714) into this metrics runtime, which takes them
+with
+.BR \-\-receive :
+.B kafka\-client\-metrics.sh
+sets what each client sends and how often (its
+.BR metrics ,
+.B interval.ms
+and
+.B match
+by client id, software, instance or address, regular expressions each), kept
+with the cluster's settings; a client is told its subscription
+(GetTelemetrySubscriptions) and pushes OTLP (PushTelemetry, at most 1 MiB, zstd,
+lz4, gzip, snappy or none), handed on with its client id, software, principal
+and the stream as labels. A push for a subscription that changed is answered
+UNKNOWN_SUBSCRIPTION_ID, and the client asks again.
+.TP
+.BI "\-\-scrub " duration
+Every sealed segment read back once each
+.I duration
+(at least 1h, such as
+.BR 7d ),
+paced over it, and each batch's CRC checked, so a disk that rots under data
+nobody reads is found before a consumer needs it: a bad segment is logged,
+counted
+.RB ( scrub_errors
+beside
+.B scrub_segments
+and
+.B scrub_bytes
+in
+.BR stats )
+and sent to
+.B \-\-notify\-targets
+as
+.BR stream.storage.corrupt .
+.IP
+Kafka's tools for the controller read it too:
+.B kafka\-metadata\-quorum.sh describe
+(DescribeQuorum: the leader, its term and high watermark, each voter and
+observer with its log end) and
+.B kafka\-features.sh describe|upgrade|downgrade
+(UpdateFeatures: the levels ApiVersions finalizes, within what the stream
+serves; metadata.version stays the stream's own).
 .TP
 .BI "\-\-replicate " name = host : port\fR[,...]
 Kafka-compatible clusters (Kafka, Redpanda, Confluent Cloud, MSK, another
@@ -23412,7 +23472,11 @@ as a replica follows it, at a public address only. Each change of the collection
 writes one: the key
 .BR {"id":...} ,
 the value
-.B {"before":null,"after":...,"source":{...},"op":...,"ts_ms":...}
+.B {"before":...,"after":...,"source":{...},"op":...,"ts_ms":...}
+(\fBbefore\fR the document's version before an update or a delete, which the db
+keeps for its feed's
+.BR before=1 ,
+null for a snapshot or a first version)
 with
 .B op
 .B r

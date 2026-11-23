@@ -3559,6 +3559,22 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
     {
         const std::string& from = request_channel::serving().from;
         m_actor = from.empty() ? "Runtime:socketley" : "Runtime:" + from;
+        // What the stream's own shards and nodes say to each other is taken from them (and the daemon) alone: another
+        // runtime's script naming one would write a transaction's markers, let a partition go, or forge a lease.
+        switch (static_cast<verb>(v))
+        {
+            case verb::topics_changed: case verb::cluster_isr: case verb::producer_ids: case verb::partition_release:
+            case verb::shard_load: case verb::lease: case verb::relay: case verb::txn_allow: case verb::txn_marker:
+            case verb::txn_group_marker: case verb::txn_topic: case verb::internal_topic: case verb::share_state_read:
+            case verb::share_state_write: case verb::share_reset: case verb::txn_add: case verb::replica_sizes:
+            case verb::node_sizes:
+                if (!from.empty() && from != m_owner.get_name())
+                    return answer("error: Runtime:" + from + " may not send " + std::string(m_owner.get_name()) +
+                                  " what only its own shards and nodes do");
+                break;
+            default:
+                break;
+        }
     }
     // In a cluster, topics are made, changed and deleted at the controller's node: a command for that here, at a node
     // that does not lead it, goes there.
@@ -3568,10 +3584,35 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
          static_cast<verb>(v) == verb::elect || static_cast<verb>(v) == verb::txn_topic ||
          static_cast<verb>(v) == verb::internal_topic || static_cast<verb>(v) == verb::nodes_drain ||
          static_cast<verb>(v) == verb::nodes_remove || static_cast<verb>(v) == verb::nodes_balance))
+    {
+        // The controller runs it as the node link's, which is the stream's own: another runtime asking is judged
+        // here first, or it would administer topics through a node that does not lead the controller.
+        if (const std::string& from = request_channel::serving().from; !from.empty() && from != m_owner.get_name())
+        {
+            std::string why;
+            const verb vb = static_cast<verb>(v);
+            bool ok = false;
+            if (vb == verb::topic_create || vb == verb::topic_delete || vb == verb::topic_alter)
+            {
+                socketley::bytes::reader rr(payload);
+                uint8_t skip = 0;
+                std::string topic;
+                ok = rr.marker(command_prefix) && rr.u8(skip) && rr.bytes(topic, 255) &&
+                     runtime_admin_may(vb == verb::topic_create   ? acl_op::create
+                                       : vb == verb::topic_delete ? acl_op::del
+                                                                  : acl_op::alter,
+                                       acl_resource::topic, topic, why);
+            }
+            else
+                ok = runtime_admin_may(acl_op::alter, acl_resource::cluster, "kafka-cluster", why);
+            if (!ok)
+                return answer(why.empty() ? std::string("error: the command is cut off") : why);
+        }
         return m_cluster->ask_controller_verb(std::string(payload), [this, alive = m_alive, ticket](bool, std::string_view answer) {
             if (*alive)
                 complete(ticket, answer);
         });
+    }
     switch (static_cast<verb>(v))
     {
         case verb::topics_changed:
@@ -4864,6 +4905,9 @@ std::string stream_run::stats() const
     st::put(out, "storage_errors", m_ring.write_errors);
     st::put(out, "duplicate_batches", m_c.duplicates);
     st::put(out, "txn_implicit_adds", m_c.txn_implicit_adds);
+    st::put(out, "scrub_segments", m_scrub.segments);
+    st::put(out, "scrub_bytes", m_scrub.bytes);
+    st::put(out, "scrub_errors", m_scrub.errors);
     st::put(out, "transactions_open",
             static_cast<uint64_t>(std::count_if(m_txns.begin(), m_txns.end(),
                                                 [](const auto& kv) { return kv.second.state == txn::status::ongoing; })));

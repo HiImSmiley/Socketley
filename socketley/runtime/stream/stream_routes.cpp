@@ -98,7 +98,7 @@ bool parse_routes(std::string_view text, std::vector<stream_route>& out, std::st
         std::string bad;
         if (!socketley::parse_runtime_target(w[1], rules, r.target, bad))
         {
-            why = where + bad + " (a stream's rule sends to cache, db, server, mqtt, stream or a webhook)";
+            why = where + bad + " (a stream's rule sends to cache, db, server, mqtt, stream, search or a webhook)";
             return false;
         }
         for (size_t i = 2; i < w.size(); ++i)

@@ -9,9 +9,13 @@
 #include "kafka/kafka_errors.h"
 #include "../../runtime/metrics/metrics_otlp.h"
 #include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/util/gzip.h"
 #include "../../shared/util/hex.h"
+#include "../../shared/util/lz4.h"
+#include "../../shared/util/snappy.h"
 #include "../../shared/util/regex.h"
 #include "../../shared/util/uuid.h"
+#include "../../shared/util/zstd.h"
 
 namespace socketley::stream
 {
@@ -24,6 +28,22 @@ namespace
 constexpr int32_t telemetry_max_bytes = 1 << 20;
 constexpr int16_t unknown_subscription_id = 117;
 constexpr int16_t telemetry_too_large = 118;
+// What a push opens to at most: sixteen times what it may send.
+constexpr size_t telemetry_open_limit = 16u << 20;
+
+// A push's metrics opened by the codec it names (Kafka's ids: 1 gzip, 2 snappy in snappy-java's framing, 3 lz4's
+// frame, 4 zstd), as a batch's records are; false when they do not open within the limit.
+bool open_push(int8_t type, std::string_view in, std::string& out)
+{
+    switch (type)
+    {
+        case 1: return socketley::gzip::decompress(in, out, telemetry_open_limit);
+        case 2: return socketley::snappy::decompress_java(in, out, telemetry_open_limit);
+        case 3: return socketley::lz4::decompress_frames(in, out, telemetry_open_limit);
+        case 4: return socketley::zstd::decompress(in, out, telemetry_open_limit);
+        default: return false;
+    }
+}
 
 uint32_t fnv32(std::string_view s)
 {
@@ -127,7 +147,8 @@ bool stream_run::get_telemetry_subscriptions(const std::shared_ptr<kconn>& c, in
     resp.client_instance_id = c->telemetry_id;
     const telemetry_plan plan = telemetry_for(*c);
     resp.subscription_id = plan.id;
-    resp.accepted_compression_types = {0};
+    // Kafka's order: zstd first, then lz4, gzip, snappy, and none.
+    resp.accepted_compression_types = {4, 3, 1, 2, 0};
     resp.push_interval_ms = plan.interval_ms;
     resp.telemetry_max_bytes = telemetry_max_bytes;
     resp.delta_temporality = true;
@@ -148,12 +169,15 @@ bool stream_run::push_telemetry(const std::shared_ptr<kconn>& c, int16_t v, int3
     const std::string target(m_owner.get_client_metrics());
     if (q.client_instance_id != c->telemetry_id || plan.id == 0 || q.subscription_id != plan.id)
         resp.error_code = unknown_subscription_id;
-    else if (q.compression_type != 0)
+    else if (q.compression_type < 0 || q.compression_type > 4)
         resp.error_code = err::unsupported_compression_type;
     else if (q.metrics.size() > static_cast<size_t>(telemetry_max_bytes))
         resp.error_code = telemetry_too_large;
+    else if (std::string opened; q.compression_type != 0 && !open_push(q.compression_type, q.metrics, opened))
+        resp.error_code = err::invalid_record;
     else if (!q.metrics.empty() && !target.empty())
     {
+        const std::string_view metrics = q.compression_type != 0 ? std::string_view(opened) : std::string_view(q.metrics);
         // To the metrics runtime: the client's labels, then its OTLP as it sent it.
         socketley::bytes::writer w(socketley::metrics::otlp_marker);
         const std::pair<const char*, std::string> labels[] = {
@@ -171,9 +195,9 @@ bool stream_run::push_telemetry(const std::shared_ptr<kconn>& c, int16_t v, int3
             w.bytes(val);
         }
         std::string payload = w.take();
-        payload.append(q.metrics);
+        payload.append(metrics);
         ++m_telemetry_pushes;
-        m_telemetry_bytes += q.metrics.size();
+        m_telemetry_bytes += metrics.size();
         if (auto* mgr = m_owner.get_runtime_manager())
         {
             const uint64_t cookie = m_next_cookie++;
