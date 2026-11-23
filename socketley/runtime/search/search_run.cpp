@@ -16,6 +16,7 @@
 #include "../../shared/runtime/runtime_manager.h"
 #include "search_json.h"
 #include "../../shared/crypto/mac.h"
+#include "../../shared/http/body_coding.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/http/status.h"
@@ -23,10 +24,7 @@
 #include "../../shared/loop/blocking_write.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
-#include "../../shared/util/ascii.h"
 #include "../../shared/util/base64.h"
-#include "../../shared/util/gzip.h"
-#include "../../shared/util/inflate.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/util/wall_clock.h"
@@ -36,40 +34,6 @@ namespace socketley::search
 
 namespace
 {
-
-// A zlib stream (RFC 1950, HTTP's `deflate`): its two-byte header, the DEFLATE, the Adler-32 of what it opens to.
-bool zlib_open(std::string_view in, std::string& out, size_t limit)
-{
-    if (in.size() < 6)
-        return false;
-    const auto cmf = static_cast<uint8_t>(in[0]), flg = static_cast<uint8_t>(in[1]);
-    if ((cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20))
-        return false;
-    socketley::inflater z;
-    z.feed(reinterpret_cast<const uint8_t*>(in.data()) + 2, in.size() - 2);
-    z.end();
-    for (;;)
-    {
-        const auto r = z.run(out, limit - std::min(limit, out.size()));
-        if (r == socketley::inflater::result::done)
-            break;
-        if (r != socketley::inflater::result::output_full || out.size() >= limit)
-            return false;
-    }
-    const std::string_view rest = z.rest();
-    if (rest.size() != 4)
-        return false;
-    uint32_t a = 1, b = 0;
-    for (const char ch : out)
-    {
-        a = (a + static_cast<uint8_t>(ch)) % 65521;
-        b = (b + a) % 65521;
-    }
-    const uint32_t want = static_cast<uint32_t>(static_cast<uint8_t>(rest[0])) << 24 |
-                          static_cast<uint32_t>(static_cast<uint8_t>(rest[1])) << 16 |
-                          static_cast<uint32_t>(static_cast<uint8_t>(rest[2])) << 8 | static_cast<uint8_t>(rest[3]);
-    return want == ((b << 16) | a);
-}
 
 constexpr size_t max_conns = 4096;
 constexpr size_t max_head = 64 * 1024;
@@ -866,7 +830,7 @@ void search_run::arm_tick()
 
 std::shared_ptr<socketley::http::server_conn> search_run::make_conn()
 {
-    return std::make_shared<socketley::http::server_conn>();
+    return std::make_shared<search_conn>();
 }
 
 void search_run::accepted(const std::shared_ptr<socketley::http::server_conn>&)
@@ -1506,8 +1470,14 @@ void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, 
     o += "HTTP/1.1 " + std::to_string(r.status) + " " + socketley::http::status_text(r.status) + "\r\n";
     if (!r.body.empty() && r.extra.find("Content-Type:") == std::string::npos)
         o += "Content-Type: application/json\r\n";
-    o += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
-    o += "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n";
+    // An answer goes out in the coding its client takes (meilisearch-go with WithContentEncoding reads every one in it).
+    const std::string_view coding = static_cast<const search_conn&>(*c).coding;
+    const std::string coded = coding.empty() || r.body.empty() ? std::string() : socketley::http::encode_body(coding, r.body);
+    const std::string& body = coded.empty() ? r.body : coded;
+    if (!coded.empty())
+        o += "Content-Encoding: " + std::string(coding) + "\r\n";
+    o += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    o += "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Accept-Encoding\r\n";
     if (!origin.empty())
         if (const auto a = socketley::http::cors::decide(m_origins, origin, false); a.allowed)
             o += a.headers;
@@ -1574,7 +1544,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         bool acrm = false;
         bool typesense_key = false;
         std::string ts_key;
-        std::string body_coding;
+        std::string coding, dechunked, accepted;
         const int got = socketley::http::take_request(c->in, max_head, m_owner.get_max_packet(), v, refusal,
                                                       [&](std::string_view f, std::string_view value) {
             if (header_name_equals(f, "authorization", 13))
@@ -1599,13 +1569,16 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             }
             else if (header_name_equals(f, "accept", 6))
                 r.accept.assign(value);
-            else if (header_name_equals(f, "content-encoding", 16))
-                body_coding.assign(value);
             else if (header_name_equals(f, "last-event-id", 13))
                 r.last_event_id.assign(value);
-        });
+            else if (header_name_equals(f, "content-encoding", 16))
+                coding.append(coding.empty() ? "" : ", ").append(value);
+            else if (header_name_equals(f, "accept-encoding", 15))
+                accepted.append(accepted.empty() ? "" : ", ").append(value);
+        }, &dechunked);
         if (got == 0)
             break;
+        static_cast<search_conn&>(*c).coding = got > 0 ? socketley::http::answer_coding(accepted) : std::string_view();
         if (got < 0)
         {
             c->keep_alive = false;
@@ -1622,37 +1595,37 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         r.method = std::string(v.method);
         r.path = std::string(v.path);
         r.query = std::string(v.query);
-        r.body = std::string(c->in.view(v.head_len, v.body_len));
+        // A chunked body (reqwest's and .NET's HttpClient's way to send one) was opened by take_request.
+        r.body = v.chunked ? std::move(dechunked) : std::string(c->in.view(v.head_len, v.body_len));
         r.include_metadata = meta;
         c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
-        // A body sent compressed, as Meilisearch's clients send one: opened, held to the same bound as one sent plain.
-        if (!body_coding.empty() && !socketley::ascii::iequals(body_coding, "identity"))
+        // A compressed body is opened before anything reads it, to no more than a body may be.
+        if (!coding.empty())
         {
-            std::string opened;
-            const bool gzip = socketley::ascii::iequals(body_coding, "gzip") || socketley::ascii::iequals(body_coding, "x-gzip");
-            const bool deflate = socketley::ascii::iequals(body_coding, "deflate");
-            response no;
-            if (!gzip && !deflate)
+            std::string why;
+            const auto opened = socketley::http::decode_body(coding, r.body, m_owner.get_max_packet(), why);
+            if (opened != socketley::http::body_coding_status::ok)
             {
-                no.status = 415;
-                no.body = api_fail("invalid_content_type", "The Content-Encoding `" + body_coding +
-                                                               "` is not supported. Supported encodings are `gzip`, "
-                                                               "`deflate` and `identity`.")
-                              .json();
-            }
-            else if (!(gzip ? socketley::gzip::decompress(r.body, opened, m_owner.get_max_packet())
-                            : zlib_open(r.body, opened, m_owner.get_max_packet())))
-            {
-                no.status = 400;
-                no.body = api_fail("malformed_payload", "The payload could not be opened as `" + body_coding + "`.").json();
-            }
-            if (no.status != 200)
-            {
+                response no;
+                if (opened == socketley::http::body_coding_status::too_large)
+                {
+                    no.status = 413;
+                    no.body = api_fail("payload_too_large",
+                                       "The provided payload reached the size limit. The maximum accepted payload size is " +
+                                           std::to_string(m_owner.get_max_packet() / 1000000) + " MB.")
+                                  .json();
+                }
+                else
+                {
+                    no.status = opened == socketley::http::body_coding_status::unsupported ? 415 : 400;
+                    no.body = api_fail(no.status == 415 ? "unsupported_media_type" : "malformed_payload",
+                                       "The request body could not be opened: " + why + ".")
+                                  .json();
+                }
                 answer(c, no, r.origin);
                 continue;
             }
-            r.body = std::move(opened);
         }
         // A page of an origin --origins does not name is refused, its preflight as well.
         if (!r.origin.empty() && !socketley::http::cors::decide(m_origins, r.origin, false).allowed)

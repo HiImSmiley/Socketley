@@ -221,6 +221,11 @@ want fuzz_search_raft && build fuzz_search_raft "$ROOT/test/fuzz/fuzz_search_raf
     "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/runtime/search/search_cluster_entry.cpp" \
     "$ROOT/socketley/shared/cluster/raft_codec.cpp" "$ROOT/socketley/shared/cluster/raft.cpp" \
     "$ROOT/socketley/shared/cluster/cluster_state.cpp"
+want fuzz_body_coding && build fuzz_body_coding "$ROOT/test/fuzz/fuzz_body_coding.cpp" \
+    "$ROOT/socketley/shared/http/body_coding.cpp" "$ROOT/socketley/shared/util/brotli.cpp" \
+    "$ROOT/socketley/shared/util/base64.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \
+    "$ROOT/socketley/shared/util/gzip.cpp" "$ROOT/socketley/shared/util/inflate.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_decompress && build fuzz_decompress "$ROOT/test/fuzz/fuzz_decompress.cpp" \
     "$ROOT/socketley/shared/persist/segment_log_codec.cpp" "$ROOT/socketley/shared/util/gzip.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \

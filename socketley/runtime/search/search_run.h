@@ -168,6 +168,11 @@ private:
         // Answered later, on the connection being served (a search run on the query pool).
         bool deferred{false};
     };
+    // A connection that keeps the coding its request's answer goes out in (Accept-Encoding), answered on it later.
+    struct search_conn : socketley::http::server_conn
+    {
+        std::string_view coding;
+    };
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;

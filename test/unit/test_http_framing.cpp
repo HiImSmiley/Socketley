@@ -162,6 +162,45 @@ TEST_CASE("a request not yet whole waits, and one that cannot be read is refused
     CHECK(take("GET / HTTP/1.1\nHost: h\r\n\r\n").r == -1);
 }
 
+TEST_CASE("a chunked body is opened where the caller takes one, bounded, the next request behind it left alone")
+{
+    const auto chunked = [](std::string_view in, std::string& body, size_t max_body = 64) {
+        taken t;
+        t.r = socketley::http::take_request(in, 1024, max_body, t.v, t.status, [](std::string_view, std::string_view) {}, &body);
+        return t;
+    };
+    const std::string req = "POST /i/d HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            "5\r\nhello\r\n1;ext=1\r\n \r\n5\r\nworld\r\n0\r\nX-T: 1\r\n\r\nGET / HTTP/1.1\r\n\r\n";
+    std::string body;
+    taken t = chunked(req, body);
+    REQUIRE(t.r == 1);
+    CHECK(t.v.chunked);
+    CHECK(body == "hello world");
+    taken next = take(std::string_view(req).substr(t.v.head_len + t.v.body_len));
+    CHECK(next.r == 1);
+    CHECK(next.v.method == "GET");
+    // Every cut short of the last chunk's end waits.
+    for (size_t cut = req.find("\r\n\r\n") + 4; cut < t.v.head_len + t.v.body_len; ++cut)
+    {
+        CAPTURE(cut);
+        std::string b;
+        CHECK(chunked(std::string_view(req).substr(0, cut), b).r == 0);
+    }
+    // Opened past max_body: 413; a size that is not hex, or a chunk without its CRLF: 400.
+    std::string b;
+    taken big = chunked("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n41\r\n" + std::string(65, 'x') + "\r\n0\r\n\r\n", b);
+    CHECK(big.r == -1);
+    CHECK(big.status == 413);
+    taken hex = chunked("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n", b);
+    CHECK(hex.r == -1);
+    CHECK(hex.status == 400);
+    taken crlf = chunked("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n", b);
+    CHECK(crlf.r == -1);
+    // gzip under chunked is not opened here, and stays refused; so does Content-Length beside Transfer-Encoding.
+    CHECK(chunked("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", b).status == 411);
+    CHECK(chunked("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n0\r\n\r\n", b).status == 400);
+}
+
 TEST_CASE("keep-alive is the version's, and the last Connection field's when there is one")
 {
     CHECK(take("GET / HTTP/1.0\r\n\r\n").v.close);

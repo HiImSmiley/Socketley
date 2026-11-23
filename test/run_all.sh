@@ -318,6 +318,7 @@ fuzz_corpus_of() {
         fuzz_stream_web)     corpus=streamweb ;;
         fuzz_stream_routes)  corpus=streamroutes ;;
         fuzz_decompress)     corpus=decompress ;;
+        fuzz_body_coding)    corpus=bodycoding ;;
         fuzz_protobuf_wire)  corpus=protobufwire ;;
         fuzz_worker_chan)    corpus=workerchan ;;
         fuzz_search_tokenizer) corpus=searchtokenizer ;;
@@ -327,8 +328,8 @@ fuzz_corpus_of() {
         fuzz_search_fst) corpus=searchfst ;;
         fuzz_search_cjk_dict) corpus=searchcjkdict ;;
         fuzz_search_ts_filter) corpus=searchtsfilter ;;
-        fuzz_search_es_dsl) corpus=searchesdsl ;;
         fuzz_search_edit) corpus=searchedit ;;
+        fuzz_search_es_dsl) corpus=searchesdsl ;;
         fuzz_search_raft) corpus=searchraft ;;
         fuzz_ssh_cert)       corpus=sshcert ;;
         fuzz_decoders)       corpus=decoders ;;

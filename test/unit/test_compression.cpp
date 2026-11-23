@@ -4,10 +4,13 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "shared/http/body_coding.h"
 #include "shared/persist/segment_log_codec.h"
 #include "shared/util/base64.h"
+#include "shared/util/brotli.h"
 #include "shared/util/crc.h"
 #include "shared/util/deflate.h"
 #include "shared/util/gzip.h"
@@ -44,10 +47,30 @@ const hash_case hashes[] = {
 #include "compression_hashes.inc"
 };
 
-// The generator gen_compression_cases.py mirrors: JSON lines of orders by a 64-bit LCG, or the LCG's bytes.
+struct brotli_case
+{
+    const char* input;
+    const char* kind;
+    size_t length;
+    int quality;
+    int window_bits;
+    int mode;
+    const char* compressed_b64;
+};
+
+const brotli_case brotli_cases[] = {
+#include "brotli_cases.inc"
+};
+
+// The generator gen_compression_cases.py mirrors: JSON lines of orders by a 64-bit LCG, or the LCG's bytes; and
+// gen_brotli_cases.py's prose, English words some capitalized.
 std::string make_input(std::string_view kind, size_t n)
 {
     static const char* const status[] = {"paid", "shipped", "returned", "open"};
+    static const char* const words[] = {"the", "of", "and", "time", "people", "year", "world", "house", "information",
+                                        "government", "between", "important", "children", "following", "something",
+                                        "because", "without", "through"};
+    static const char* const after[] = {" ", ", ", ". ", "ing ", "\n"};
     uint64_t x = 0x2545F4914F6CDD1Dull;
     std::string out;
     size_t i = 0;
@@ -61,6 +84,17 @@ std::string make_input(std::string_view kind, size_t n)
                                         status[(x >> 33) % 4], static_cast<unsigned long long>((x >> 40) % 1000));
             out.append(b, static_cast<size_t>(k));
             ++i;
+        }
+        else if (kind == "prose")
+        {
+            std::string w = words[(x >> 33) % 18];
+            if ((x >> 50) % 5 == 0)
+                w[0] = static_cast<char>(w[0] - 'a' + 'A');
+            else if ((x >> 50) % 11 == 1)
+                for (char& c : w)
+                    c = static_cast<char>(c - 'a' + 'A');
+            out += w;
+            out += after[(x >> 40) % 5];
         }
         else
             out.push_back(static_cast<char>(x >> 56));
@@ -258,4 +292,142 @@ TEST_CASE("a batch's records open whatever its codec, and an unknown codec or a 
         REQUIRE(sl::batch_view::parse(cut.data(), cut.size(), bv, why));
         CHECK_FALSE(sl::for_each_record_opened(cut.data(), bv, buf, [](const sl::record_view&) {}, why));
     }
+}
+
+TEST_CASE("every stream the reference brotli encoder wrote opens to its input, at each quality, window and mode")
+{
+    namespace br = socketley::brotli;
+    for (const auto& c : brotli_cases)
+    {
+        CAPTURE(c.input);
+        CAPTURE(c.quality);
+        CAPTURE(c.window_bits);
+        CAPTURE(c.mode);
+        std::string packed, out = "kept";
+        REQUIRE(socketley::base64::decode(c.compressed_b64, packed));
+        CHECK(br::decompress(packed, out, c.length) == br::status::ok);
+        CHECK(out == "kept" + make_input(c.kind, c.length));
+        // One byte short of the limit is refused as too large, never held past it.
+        if (c.length > 0)
+        {
+            out.clear();
+            CHECK(br::decompress(packed, out, c.length - 1) == br::status::too_large);
+            CHECK(out.size() <= c.length - 1);
+        }
+        // Cut short, or with a byte after its end, it is refused.
+        if (packed.size() > 1)
+        {
+            out.clear();
+            CHECK(br::decompress(std::string_view(packed).substr(0, packed.size() - 1), out, c.length) != br::status::ok);
+        }
+        out.clear();
+        CHECK(br::decompress(packed + "x", out, c.length + 1) == br::status::bad);
+    }
+}
+
+TEST_CASE("a damaged brotli stream is refused or opens to something else, and never reads or writes out of bounds")
+{
+    namespace br = socketley::brotli;
+    for (const auto& c : brotli_cases)
+    {
+        if (std::string_view(c.input) != "prose" || c.quality != 11 || c.window_bits != 22)
+            continue;
+        std::string packed;
+        REQUIRE(socketley::base64::decode(c.compressed_b64, packed));
+        const std::string want = make_input(c.kind, c.length);
+        for (size_t i = 0; i < packed.size(); i += 7)
+            for (const uint8_t flip : {uint8_t{0x01}, uint8_t{0x80}, uint8_t{0x5a}})
+            {
+                std::string bad = packed;
+                bad[i] = static_cast<char>(bad[i] ^ flip);
+                std::string out;
+                if (br::decompress(bad, out, 4 * c.length) == br::status::ok)
+                    CHECK(out.size() <= 4 * c.length);
+            }
+    }
+    // The large-window marker of RFC 7932's successor is not RFC 7932's, and an empty input is no stream.
+    std::string out;
+    CHECK(br::decompress(std::string_view("\x11\x01", 2), out, 100) == br::status::bad);
+    CHECK(br::decompress("", out, 100) == br::status::bad);
+}
+
+// A request body a client compressed (Content-Encoding), as Python's zlib wrote each: gzip, the zlib stream "deflate"
+// names, the raw DEFLATE some clients send under that name, and deflate then gzip over one body; br as the reference
+// encoder wrote it.
+TEST_CASE("a compressed request body opens by its Content-Encoding, and a wrong or unknown one is refused")
+{
+    namespace h = socketley::http;
+    using st = h::body_coding_status;
+    std::string plain;
+    for (int i = 0; i < 3; ++i)
+        plain += R"([{"id":1,"title":"Le Petit Prince"},{"id":2,"title":"Harry Potter and the Half-Blood Prince"}])";
+    const auto b64 = [](const char* s) {
+        std::string raw;
+        REQUIRE(socketley::base64::decode(s, raw));
+        return raw;
+    };
+    const std::string gz = b64("H4sIAAAAAAACA4uuVspMUbIy1FEqySzJSVWyUvJJVQhIBXIUAooy85JTlWp1IEqMEEo8EouKKhUC8ktKUosUEvNSFEoyUhU8EnPSdJ1y8vNT4Dpjo4ew6QDFG4OKGgEAAA==");
+    const std::string zl = b64("eNqLrlbKTFGyMtRRKsksyUlVslLySVUISAVyFAKKMvOSU5VqdSBKjBBKPBKLiioVAvJLSlKLFBLzUhRKMlIVPBJz0nSdcvLzU+A6Y6OHsOkAm0Fcgw==");
+    const std::string raw = b64("i65WykxRsjLUUSrJLMlJVbJS8klVCEgFchQCijLzklOVanUgSowQSjwSi4oqFQLyS0pSixQS81IUSjJSFTwSc9J0nXLy81PgOmOjh7DpAA==");
+    const std::string both = b64("H4sIAAAAAAACAwFVAKr/eNqLrlbKTFGyMtRRKsksyUlVslLySVUISAVyFAKKMvOSU5VqdSBKjBBKPBKLiioVAvJLSlKLFBLzUhRKMlIVPBJz0nSdcvLzU+A6Y6OHsOkAm0Fcgzv+ATxVAAAA");
+    const std::string br = b64("GxkBwJwJdkwLvNJ0eE7w/c5p1Zu/gW2VQTmllNJtCgmqmNJKp88p55p6W0KB5QFIB6eDhyyVs37JaJ8TJaAvQKm8/dbYDAAq1Va9tt4aFeOs7E2Ue7t3Aw==");
+    const auto open = [](std::string_view codings, std::string body, size_t limit = 1u << 20) {
+        std::string why;
+        const st s = h::decode_body(codings, body, limit, why);
+        return std::pair{s, s == st::ok ? body : why};
+    };
+    for (const auto& [codings, body] : {std::pair<std::string_view, std::string>{"gzip", gz}, {"x-gzip", gz},
+                                        {"GZip", gz}, {"deflate", zl}, {"deflate", raw}, {"deflate, gzip", both},
+                                        {"identity, gzip", gz}, {"identity", plain}, {"br", br}, {"BR", br}})
+    {
+        CAPTURE(codings);
+        CHECK(open(codings, body) == std::pair{st::ok, plain});
+    }
+    // A coding none of these is refused as unsupported, a body that is not its coding as bad.
+    CHECK(open("compress", zl).first == st::unsupported);
+    CHECK(open("gzip, zstd", gz).first == st::unsupported);
+    CHECK(open("br", gz).first == st::bad);
+    CHECK(open("br", br, plain.size() - 1).first == st::too_large);
+    CHECK(open("gzip", zl).first == st::bad);
+    CHECK(open("gzip", gz.substr(0, gz.size() - 2)).first == st::bad);
+    // The Adler-32 a zlib stream ends with is checked.
+    std::string flipped = zl;
+    flipped.back() = static_cast<char>(flipped.back() ^ 1);
+    CHECK(open("deflate", flipped).first == st::bad);
+    CHECK(open("deflate", raw + "x").first == st::bad);
+    // Opening past the limit is refused, exactly the limit is not.
+    CHECK(open("gzip", gz, plain.size() - 1).first == st::too_large);
+    CHECK(open("deflate", zl, plain.size() - 1).first == st::too_large);
+    CHECK(open("deflate", zl, plain.size()).first == st::ok);
+    const std::string bomb = socketley::gzip_of(std::string(8u << 20, '\0'));
+    CHECK(open("gzip", bomb).first == st::too_large);
+}
+
+TEST_CASE("an answer is encoded in the coding its client takes, and opens again to itself")
+{
+    namespace h = socketley::http;
+    CHECK(h::answer_coding("") == "");
+    CHECK(h::answer_coding("gzip") == "gzip");
+    CHECK(h::answer_coding("br") == "br");
+    CHECK(h::answer_coding("deflate") == "deflate");
+    CHECK(h::answer_coding("gzip, deflate, br") == "gzip");
+    CHECK(h::answer_coding("gzip;q=0, br") == "br");
+    CHECK(h::answer_coding("identity") == "");
+    CHECK(h::answer_coding("zstd") == "");
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{4000}, size_t{70000}, size_t{1} << 21})
+        for (const std::string_view c : {"gzip", "deflate", "br"})
+        {
+            CAPTURE(n);
+            CAPTURE(c);
+            const std::string in = make_input(n % 2 ? "noise" : "text", n);
+            std::string back = h::encode_body(c, in), why;
+            CHECK(h::decode_body(c, back, n + 1, why) == h::body_coding_status::ok);
+            CHECK(back == in);
+        }
+    // br's meta-blocks are the bytes as they are: one of more than 16 MiB is cut in two.
+    const std::string big(17u << 20, 'z');
+    std::string back = h::encode_body("br", big), why;
+    CHECK(back.size() < big.size() + 64);
+    CHECK(h::decode_body("br", back, big.size(), why) == h::body_coding_status::ok);
+    CHECK(back == big);
 }
