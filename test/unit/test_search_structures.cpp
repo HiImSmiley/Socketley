@@ -1,0 +1,328 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+#include "../../socketley/shared/json/json_doc.h"
+#include "../../socketley/shared/search/bm25.h"
+#include "../../socketley/shared/search/cjk_dict.h"
+#include "../../socketley/shared/search/dates.h"
+#include "../../socketley/shared/search/embedder.h"
+#include "../../socketley/shared/search/fst.h"
+#include "../../socketley/shared/search/postings.h"
+#include "../../socketley/shared/search/segment.h"
+#include "../../socketley/shared/util/crc.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace socketley::search;
+
+namespace
+{
+
+std::string temp_file(const std::string& name, const std::string& text)
+{
+    const std::string path = "/tmp/socketley_search_structures_" + std::to_string(::getpid()) + "_" + name;
+    std::ofstream(path, std::ios::binary) << text;
+    return path;
+}
+
+std::vector<std::string> words_of(const cjk_dict& d, const std::string& run)
+{
+    std::vector<cjk_word> w;
+    d.segment(run, w);
+    std::vector<std::string> out;
+    for (const cjk_word& x : w)
+        out.push_back(run.substr(x.start, x.end - x.start) + (x.reading.empty() ? "" : "/" + std::string(x.reading)));
+    return out;
+}
+
+}   // namespace
+
+TEST_CASE("an FST maps every key to its value, in order, and nothing else")
+{
+    std::mt19937 rng(11);
+    std::map<std::string, uint64_t> keys;
+    while (keys.size() < 20000)
+    {
+        std::string k(1 + rng() % 12, 'a');
+        for (char& c : k)
+            c = static_cast<char>('a' + rng() % 6);
+        keys[k] = rng() % 100000;
+    }
+    fst_builder b;
+    for (const auto& [k, v] : keys)
+        REQUIRE(b.add(k, v));
+    const std::string bytes = b.finish();
+    fst_reader r;
+    REQUIRE(r.open(bytes));
+    CHECK(r.size() == keys.size());
+    for (const auto& [k, v] : keys)
+        CHECK(r.get(k) == v);
+    CHECK_FALSE(r.get("zzzz").has_value());
+    CHECK_FALSE(r.get("").has_value());
+    std::vector<std::string> in_range;
+    r.range("b", "c", [&](std::string_view k, uint64_t) { in_range.emplace_back(k); return true; });
+    std::vector<std::string> want;
+    for (auto it = keys.lower_bound("b"); it != keys.end() && it->first < "c"; ++it)
+        want.push_back(it->first);
+    CHECK(in_range == want);
+    std::vector<std::string> pre;
+    r.search(fst_prefix("abc"), [&](std::string_view k, uint64_t) { pre.emplace_back(k); return true; });
+    want.clear();
+    for (auto it = keys.lower_bound("abc"); it != keys.end() && it->first.rfind("abc", 0) == 0; ++it)
+        want.push_back(it->first);
+    CHECK(pre == want);
+}
+
+TEST_CASE("an FST builder refuses keys out of order, and a reader refuses bytes that are not one")
+{
+    fst_builder b;
+    CHECK(b.add("b", 1));
+    CHECK_FALSE(b.add("a", 2));
+    fst_reader r;
+    CHECK_FALSE(r.open("not an fst at all"));
+    std::mt19937 rng(3);
+    fst_builder ok;
+    for (int i = 0; i < 100; ++i)
+        ok.add("k" + std::to_string(1000 + i), i);
+    std::string bytes = ok.finish();
+    // Damaged bytes are refused or read without running past their end.
+    for (int i = 0; i < 500; ++i)
+    {
+        std::string d = bytes;
+        d[rng() % d.size()] ^= static_cast<char>(1 + rng() % 255);
+        fst_reader x;
+        if (x.open(d))
+        {
+            x.get("k1050");
+            x.range("", "", [](std::string_view, uint64_t) { return true; });
+        }
+    }
+}
+
+TEST_CASE("postings give back every document, frequency and position, and skip forward to a target")
+{
+    std::mt19937 rng(5);
+    std::map<uint32_t, std::vector<uint32_t>> docs;
+    uint32_t d = 0;
+    while (docs.size() < 1000)
+    {
+        d += 1 + rng() % 7;
+        std::vector<uint32_t> pos;
+        uint32_t p = 0;
+        for (uint32_t i = 0, n = 1 + rng() % 5; i < n; ++i)
+            pos.push_back(p += 1 + rng() % 9);
+        docs[d] = pos;
+    }
+    postings_writer w;
+    for (const auto& [doc, pos] : docs)
+        w.add(doc, pos);
+    const std::string bytes = w.finish();
+    postings_cursor c;
+    REQUIRE(c.open(bytes));
+    CHECK(c.size() == docs.size());
+    auto it = docs.begin();
+    for (uint32_t x = c.doc(); x != postings_cursor::end; x = c.next(), ++it)
+    {
+        REQUIRE(it != docs.end());
+        CHECK(x == it->first);
+        CHECK(c.freq() == it->second.size());
+        CHECK(c.positions() == it->second);
+    }
+    CHECK(it == docs.end());
+    postings_cursor s;
+    REQUIRE(s.open(bytes));
+    for (uint32_t target = 0; target < d; target += 97)
+    {
+        const auto want = docs.lower_bound(target);
+        const uint32_t got = s.advance(target);
+        CHECK(got == (want == docs.end() ? postings_cursor::end : want->first));
+        if (got == postings_cursor::end)
+            break;
+    }
+}
+
+TEST_CASE("an intersection of postings is the documents both hold")
+{
+    postings_writer a, b;
+    std::set<uint32_t> sa, sb;
+    for (uint32_t i = 0; i < 3000; i += 3)
+    {
+        a.add(i, {1});
+        sa.insert(i);
+    }
+    for (uint32_t i = 0; i < 3000; i += 5)
+    {
+        b.add(i, {1});
+        sb.insert(i);
+    }
+    const std::string ba = a.finish(), bb = b.finish();
+    postings_cursor ca, cb;
+    REQUIRE(ca.open(ba));
+    REQUIRE(cb.open(bb));
+    std::vector<uint32_t> want;
+    std::set_intersection(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(want));
+    CHECK(intersect(ca, cb) == want);
+}
+
+TEST_CASE("BM25 is Lucene's, and its top documents are those a full scoring gives")
+{
+    CHECK(bm25_idf(100, 10) == doctest::Approx(2.2637452596777816));
+    const bm25_stats s{1000, 10.0};
+    const bm25_params p;
+    const double idf = bm25_idf(1000, 50);
+    CHECK(bm25_score(idf, 2, 10, s, p) == doctest::Approx(idf * 2 * 2.2 / (2 + 1.2)));
+    std::mt19937 rng(9);
+    std::map<uint32_t, uint32_t> len;
+    std::vector<std::map<uint32_t, uint32_t>> tf(3);
+    std::vector<std::string> bytes(3);
+    for (int t = 0; t < 3; ++t)
+    {
+        postings_writer w;
+        for (uint32_t doc = 0; doc < 2000; ++doc)
+            if (rng() % (t + 2) == 0)
+            {
+                const uint32_t f = 1 + rng() % 4;
+                std::vector<uint32_t> pos;
+                for (uint32_t i = 0; i < f; ++i)
+                    pos.push_back(i + 1);
+                w.add(doc, pos);
+                tf[t][doc] = f;
+            }
+        bytes[t] = w.finish();
+    }
+    for (uint32_t doc = 0; doc < 2000; ++doc)
+        len[doc] = 5 + rng() % 30;
+    bm25_stats st{2000, 0};
+    for (const auto& [doc, l] : len)
+        st.avg_len += l;
+    st.avg_len /= 2000;
+    std::vector<postings_cursor> cur(3);
+    std::vector<bm25_term> terms;
+    for (int t = 0; t < 3; ++t)
+    {
+        REQUIRE(cur[t].open(bytes[t]));
+        terms.push_back({&cur[t], tf[t].size(), 1.0});
+    }
+    const auto top = bm25_top(terms, [&](uint32_t doc) { return len[doc]; }, st, 10);
+    std::vector<std::pair<double, uint32_t>> all;
+    for (uint32_t doc = 0; doc < 2000; ++doc)
+    {
+        double sc = 0;
+        for (int t = 0; t < 3; ++t)
+            if (const auto it = tf[t].find(doc); it != tf[t].end())
+                sc += bm25_score(bm25_idf(2000, tf[t].size()), it->second, len[doc], st, p);
+        if (sc > 0)
+            all.push_back({-sc, doc});
+    }
+    std::sort(all.begin(), all.end());
+    REQUIRE(top.size() == 10);
+    for (size_t i = 0; i < 10; ++i)
+        CHECK(top[i].second == doctest::Approx(-all[i].first));
+}
+
+TEST_CASE("dates: ISO 8601 in and out, calendar rounding, date math")
+{
+    int64_t ms = 0;
+    REQUIRE(parse_iso_date("2026-11-20T10:00:00Z", ms));
+    CHECK(ms == 1795168800000);
+    REQUIRE(parse_iso_date("2026-11-20T12:00:00+02:00", ms));
+    CHECK(ms == 1795168800000);
+    REQUIRE(parse_iso_date("2026-11-20", ms));
+    CHECK(ms == 1795132800000);
+    CHECK_FALSE(parse_iso_date("2026-13-01", ms));
+    CHECK_FALSE(parse_iso_date("yesterday", ms));
+    CHECK(format_iso_date(1795168800000) == "2026-11-20T10:00:00.000Z");
+    CHECK(round_down(1795168800000, date_unit::day) == 1795132800000);
+    CHECK(round_down(1795168800000, date_unit::month) == 1793491200000);
+    CHECK(round_down(1795168800000, date_unit::week) == 1794787200000);
+    CHECK(round_down(1795168800000, date_unit::year) == 1767225600000);
+    CHECK(add_units(1795132800000, -1, date_unit::day) == 1795132800000 - 86400000);
+    int64_t fixed = 0;
+    REQUIRE(parse_fixed_interval("90m", fixed));
+    CHECK(fixed == 5400000);
+    REQUIRE(date_math("now-1d/d", 1795168800000, false, 0, ms));
+    CHECK(ms == 1795132800000 - 86400000);
+    REQUIRE(date_math("2026-11-20||+2h", 0, false, 0, ms));
+    CHECK(ms == 1795132800000 + 7200000);
+    int off = 0;
+    REQUIRE(parse_offset("+02:00", off));
+    CHECK(off == 120);
+    CHECK(round_down(1795168800000, date_unit::day, 120) == 1795132800000 - 7200000);
+}
+
+TEST_CASE("a document template renders the Liquid subset Meilisearch's embedders take")
+{
+    using socketley::json::jvalue;
+    jvalue d;
+    REQUIRE(socketley::json::json_reader(R"({"id":1,"title":"Red Apple","tags":["a","b"],"n":null})",
+                                         socketley::json::json_policy{16, true, false, false})
+                .document(d));
+    std::string why;
+    const auto t = doc_template::parse("{{ doc.title | downcase }}!", why);
+    REQUIRE(t);
+    CHECK(t->render(d, {}, 0) == "red apple!");
+    CHECK(doc_template::parse("{{ title }}", why) == nullptr);
+    CHECK_FALSE(why.empty());
+    const auto all = doc_template::parse(default_document_template(), why);
+    REQUIRE(all);
+    CHECK(all->render(d, {"id", "title"}, 0) == "id: 1\ntitle: Red Apple\n");
+    // Cut at a character's boundary, never inside one.
+    const auto u = doc_template::parse("{{ doc.title }}", why);
+    jvalue e;
+    REQUIRE(socketley::json::json_reader(R"({"title":"äöü"})", socketley::json::json_policy{16, true, false, false}).document(e));
+    CHECK(u->render(e, {}, 3) == "ä");
+}
+
+TEST_CASE("a jieba dictionary cuts a run by its most probable words")
+{
+    cjk_dict d;
+    std::string why;
+    REQUIRE(d.load(temp_file("jieba", "北京 3000 ns\n大学 2000 n\n北京大学 2500 nt\n生 500 n\n活 300 n\n生活 1200 vn\n"), why));
+    CHECK(words_of(d, "北京大学生活") == std::vector<std::string>{"北京大学", "生活"});
+    // A Han character no word covers stays single.
+    CHECK(words_of(d, "北京人") == std::vector<std::string>{"北京", "人"});
+    CHECK_FALSE(d.load("/nonexistent/dictionary", why));
+}
+
+TEST_CASE("a MeCab dictionary gives each word its reading, and unknown kana stay one word")
+{
+    cjk_dict d;
+    std::string why;
+    REQUIRE(d.load(temp_file("mecab", "東京,1293,1293,3003,名詞,固有名詞,地域,一般,*,*,東京,トウキョウ,トーキョー\n"
+                                      "大学,1285,1285,4000,名詞,一般,*,*,*,*,大学,ダイガク,ダイガク\n"),
+                   why));
+    CHECK(words_of(d, "東京大学") == std::vector<std::string>{"東京/トウキョウ", "大学/ダイガク"});
+    CHECK(words_of(d, "東京のだいがく") == std::vector<std::string>{"東京/トウキョウ", "のだいがく"});
+}
+
+TEST_CASE("a word list cuts Thai, the longest words first where they fit")
+{
+    cjk_dict d;
+    std::string why;
+    REQUIRE(d.load(temp_file("thai", "สวัสดี\nครับ\nภาษา\nไทย\nภาษาไทย\n"), why));
+    CHECK(words_of(d, "สวัสดีครับภาษาไทย") == std::vector<std::string>{"สวัสดี", "ครับ", "ภาษาไทย"});
+    CHECK(d.load(temp_file("empty", "# nothing\n\n"), why) == false);
+}
+
+TEST_CASE("a segment file's checksum is checked, a flipped byte found")
+{
+    std::string body = "some segment body bytes";
+    std::string f = "SKLSEG01" + body;
+    const uint32_t c = socketley::crc::crc32c(body);
+    for (int i = 0; i < 4; ++i)
+        f += static_cast<char>((c >> (8 * i)) & 0xff);
+    CHECK(segment::check_file(f));
+    std::string bad = f;
+    bad[10] ^= 1;
+    CHECK_FALSE(segment::check_file(bad));
+    CHECK_FALSE(segment::check_file("SKLSEG01"));
+    CHECK_FALSE(segment::check_file("XXXXXXXX" + body + f.substr(f.size() - 4)));
+}
