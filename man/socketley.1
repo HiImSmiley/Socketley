@@ -23992,8 +23992,9 @@ and
 the block cache's
 .BR socketley_search_cache_hits_total ,
 .BR _misses_total ,
-.B _bytes
-and
+.BR _bytes ,
+.B _passed_total
+(pages a search read past its budget, used and not kept) and
 .BR socketley_search_fetch_bytes_total ,
 and the histograms
 .B socketley_search_request_seconds
@@ -30802,6 +30803,11 @@ Threads each shard of a search runtime runs a search on when its index has a
 segment on disk or holds 100,000 documents or more, 2 by default; the loop
 meanwhile goes on with other requests, and the answer is made on the loop
 again. 0 runs every search on the loop.
+.TP
+.B SOCKETLEY_SEARCH_QUERY_CACHE
+MiB one search may add to that cache, 64 by default: what it reads past that
+is used and not kept, so a search over much of an index leaves the pages other
+searches read where they are. A merge keeps none of what it reads.
 .TP
 .B SOCKETLEY_SEARCH_RAFT_COMPACT
 Entries a search cluster's Raft log
