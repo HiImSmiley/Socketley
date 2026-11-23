@@ -354,7 +354,10 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
                 std::cerr << "line " << sent + 1 << " is no JSON object\n";
                 return 1;
             }
-            if (const auto* k = socketley::json::member(v, "key"); k && k->k == socketley::json::jvalue::kind::string)
+            // An empty key is a record without one (export writes a keyless record's key as ""), and is sent as none:
+            // an empty argument travels as nothing, and `--key` would take the value for the key.
+            if (const auto* k = socketley::json::member(v, "key");
+                k && k->k == socketley::json::jvalue::kind::string && !k->s.empty())
                 ipc_frame::append_arg(command += " --key ", k->s);
             if (const auto* h = socketley::json::member(v, "headers"); h && h->k == socketley::json::jvalue::kind::object)
                 for (const auto& [hk, hv] : h->members)
