@@ -3,8 +3,8 @@
 # (search_sdk_known/<lang>.txt, one test id a line, a reason after `#`).
 #
 # SOCKETLEY_SEARCH_SDKS names a directory holding sdk/<lang> (the SDK checked out at the tag its list names) and
-# tools/ (the toolchains: go, rust, ruby, jdk, dotnet, swift, dart-sdk; node_modules in sdk/js, the venv beside, the
-# PHP extensions in phpext).  Without it, or without the language's, the test is skipped with a notice.
+# tools/ (the toolchains: go, rust, ruby, jdk, dotnet, swift, dart-sdk, and node and php where the system has none;
+# node_modules in sdk/js, the venv beside, the PHP extensions in phpext).  Without it, or without the language's, the test is skipped with a notice.
 # SDK_URL runs the suite against a server already up instead: Meilisearch itself started with --master-key $SDK_KEY,
 # for the list.  The suites hardcode the key `masterKey`, shorter than the 16 characters --keys asks for, so each runs
 # on a copy whose integration tests name SDK_KEY instead (unit tests with mocked answers keep theirs).
@@ -130,7 +130,8 @@ sdk_run_js() {
     mkdir -p "$w" && cp -r "$SDK_SRC/src" "$SDK_SRC/tests" "$SDK_SRC/package.json" "$SDK_SRC/vite.config.ts" \
         "$SDK_SRC/tsconfig.json" "$w/" && ln -s "$SDK_SRC/node_modules" "$w/node_modules" &&
         sed -i "s/^const MASTER_KEY = \"masterKey\";/const MASTER_KEY = \"$SDK_KEY\";/" "$w/tests/utils/meilisearch-test-utils.ts"
-    cd "$w" && MEILISEARCH_URL="$1" MEILISEARCH_URL_2="http://127.0.0.1:9" node node_modules/vitest/vitest.mjs run \
+    cd "$w" && PATH="$SDK_TOOLS/node/bin:$PATH" MEILISEARCH_URL="$1" MEILISEARCH_URL_2="http://127.0.0.1:9" \
+        node node_modules/vitest/vitest.mjs run \
         --reporter=junit --outputFile.junit="$OUT/raw.xml"
 }
 
@@ -154,7 +155,7 @@ PY
 }
 
 sdk_run_php() {
-    cd "$SDK_SRC" && PHP_INI_SCAN_DIR="/etc/php/8.3/cli/conf.d:$SDK_DIR/phpext/conf.d" MEILISEARCH_URL="$1" \
+    cd "$SDK_SRC" && PATH="$SDK_TOOLS/php/bin:$PATH" PHP_INI_SCAN_DIR="/etc/php/8.3/cli/conf.d:$SDK_DIR/phpext/conf.d" MEILISEARCH_URL="$1" \
         MEILISEARCH_API_KEY="$SDK_KEY" \
         php vendor/bin/phpunit --log-junit "$OUT/raw.xml"
 }
