@@ -8,7 +8,8 @@
 //
 // Properties checked, beyond "did it crash":
 //   * every record that is an RPC CALL is answered once, by a REPLY of its xid, and nothing else is answered;
-//   * a COMPOUND's answer repeats the request's tag (RFC 8881 16.2.3) and has no more results than it had operations;
+//   * a COMPOUND's answer repeats the request's tag (RFC 8881 16.2.3) and has no more results than it had operations,
+//     unless it is a retry's, answered from the slot's cache;
 //   * the table holds no more clients and sessions than records it was given, and no more states than operations.
 
 #include "fuzz_common.h"
@@ -19,6 +20,7 @@
 #include "shared/util/xdr.h"
 
 #include <algorithm>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -105,6 +107,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             asked_ops = r.u32();
             ops += std::min<uint32_t>(asked_ops, 64);
         }
+        // What the slots hold before: an answer that is one of them is a retry's, of another request's ops and tag.
+        std::set<std::string> cached;
+        for (const auto& [id, ses] : st.sessions)
+            for (const state_table::slot& sl : ses.slots)
+                if (sl.replied)
+                    cached.insert(sl.reply);
         sent.clear();
         c.take(std::move(rec));
         store.wake();
@@ -123,13 +131,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         r.opaque(400);
         if (r.u32() != oncrpc::accept_success)
             continue;
+        if (cached.contains(std::string(r.rest())))
+            continue;
         r.u32();
         const std::string_view back_tag = r.opaque(64);
         const uint32_t results = r.u32();
         FUZZ_CHECK(r.ok(), "a COMPOUND answer that does not read");
-        // A retry answered from the slot's cache carries the first request's tag.
-        if (back_tag != tag)
-            continue;
+        FUZZ_CHECK(back_tag == tag, "an answer that does not repeat its request's tag");
         FUZZ_CHECK(results <= asked_ops, "more results than operations");
     }
     FUZZ_CHECK(st.clients.size() <= frames && st.sessions.size() <= frames, "more clients or sessions than records");
