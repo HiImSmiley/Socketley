@@ -289,6 +289,9 @@ public:
 
     // Segments wholly older than the retention, or beyond its size, and those below `start`, let go.
     void retain(int64_t now_ms);
+    // Whether retain() has anything to do now: a segment let go whose delay is over, or one past the time or the
+    // size the log keeps, or below its start. Cheap (no allocation), for a caller that looks often.
+    bool retain_due(int64_t now_ms) const;
     // Retention lets go only of segments wholly below `offset` (tiered storage: what is uploaded); INT64_MAX: no limit.
     void set_retain_limit(int64_t offset) { m_retain_limit = offset; }
     // DeleteRecords: the log starts at `offset` (bounded by the high watermark); false when it is out of range.

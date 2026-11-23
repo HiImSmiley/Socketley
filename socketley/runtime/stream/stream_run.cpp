@@ -64,7 +64,10 @@ constexpr uint32_t cold_chunk = 1u << 20;
 // Reads of cold_chunk a connection keeps out at once, so one behind the page cache reads at the disk's pace, not
 // a chunk's round trip.
 constexpr size_t cold_window = 4;
+// Compaction and the groups' offsets looked at every 30 s; a log's retention every second, and only where it has
+// something to do (log::retain_due), and its size the moment a segment rolls.
 constexpr int64_t retain_every_ms = 30000;
+constexpr int64_t retention_tick_ms = 1000;
 
 // The ACL operations that change what the stream holds or who may do what: their refusals go in the audit.
 bool changes_something(acl_op op)
@@ -845,13 +848,17 @@ void stream_run::tick()
         for (auto& f : after)
             f();
     }
+    if (!m_hold_until_ms && now - m_last_retention_ms >= retention_tick_ms)
+    {
+        m_last_retention_ms = now;
+        for (auto& [name, parts] : m_parts)
+            for (auto& p : parts)
+                if (p && p->log && p->log->retain_due(now))
+                    p->log->retain(now);
+    }
     if (!m_hold_until_ms && now - m_last_retain_ms >= retain_every_ms)
     {
         m_last_retain_ms = now;
-        for (auto& [name, parts] : m_parts)
-            for (auto& p : parts)
-                if (p && p->log)
-                    p->log->retain(now);
         compact_next(now);
         // The offsets of groups empty for offsets.retention.minutes tombstoned, checked each minute.
         if (now - m_last_offset_expiry_ms >= std::min<int64_t>(60000, m_offsets_retention_ms))
@@ -1632,6 +1639,14 @@ bool stream_run::open_partitions(std::string& why)
                 // A tiered topic's segment goes to the bucket.
                 if (m_tier)
                     m_tier->sealed(raw->topic, raw->index, base, end, path);
+                // A roll is when the log's size grows past retention.bytes: let go at once, not at the next tick,
+                // once the append that rolled it is done (retain() drops segments the roll still refers to).
+                later([this, alive = m_alive, topic = raw->topic, index = raw->index] {
+                    if (!*alive || m_hold_until_ms)
+                        return;
+                    if (partition* q = local(topic, index); q && q->log && q->log->retain_due(wall::now_ms_coarse()))
+                        q->log->retain(wall::now_ms_coarse());
+                });
             });
             // Transactions open here at the stop, and the aborted ones a read_committed reader skips.
             for (const auto& [pid, e] : raw->producers)

@@ -1478,6 +1478,7 @@ private:
     uint64_t m_produce_answers{0};
     bool m_tick_armed{false};
     int64_t m_last_retain_ms{0};
+    int64_t m_last_retention_ms{0};
 
     struct counters
     {

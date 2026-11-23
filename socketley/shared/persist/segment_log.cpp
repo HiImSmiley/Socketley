@@ -2018,6 +2018,21 @@ bool log::apply_compaction(compaction& c, int64_t now_ms)
 
 // ─── retention ──────────────────────────────────────────────────────────────
 
+bool log::retain_due(int64_t now_ms) const
+{
+    for (const auto& d : m_doomed)
+        if (d.first <= now_ms)
+            return true;
+    if (m_offline || m_destroyed || m_segs.size() < 2)
+        return false;
+    const segment& f = m_segs.front();
+    if (m_opt.retention_ms >= 0 && f.max_ts >= 0 && f.max_ts < now_ms - m_opt.retention_ms)
+        return true;
+    if (m_opt.retention_bytes >= 0 && bytes() - f.size >= static_cast<uint64_t>(m_opt.retention_bytes))
+        return true;
+    return m_segs[1].base <= m_start;
+}
+
 void log::retain(int64_t now_ms)
 {
     for (auto it = m_doomed.begin(); it != m_doomed.end();)
