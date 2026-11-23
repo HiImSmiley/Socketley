@@ -3725,8 +3725,16 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 opened(n, fresh, n.directory);
             return;
         }
-        // A new folder is its marker, made before the answer.
-        m_store.make_folder(who, share, key + "/", [this, alive, opened, r](fs::fs_err e)
+        // A new folder is its marker, made before the answer; made under the client's directory lease of the folder
+        // it is in (a v2 lease's ParentLeaseKey), that lease sees it unbroken.
+        fs::who maker = who;
+        for (const create_context& cc : q.contexts)
+            if (lease_ctx l; cc.name == "RqLs" && parse_lease_ctx(cc.data, l) && l.v2 && (l.flags & lease_flag_parent_key))
+            {
+                maker.parent_lease.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
+                maker.parent_lease.append(reinterpret_cast<const char*>(l.parent.data()), 16);
+            }
+        m_store.make_folder(maker, share, key + "/", [this, alive, opened, r](fs::fs_err e)
         {
             if (!*alive)
                 return;

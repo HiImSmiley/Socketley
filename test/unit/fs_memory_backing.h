@@ -126,10 +126,23 @@ public:
         cb(fs_err::ok, off >= it->second.size() ? std::string{} : it->second.substr(off, len));
     }
 
+    // A name under a folder made, written, removed: the folder's directory leases broken but for `spared`, the
+    // changer's own (its ParentLeaseKey), as the storage's change hook breaks them.
+    void child_touched(std::string key, const std::string& spared)
+    {
+        if (!key.empty() && key.back() == '/')
+            key.pop_back();
+        const size_t slash = key.rfind('/');
+        const std::string folder = slash == std::string::npos ? std::string() : key.substr(0, slash + 1);
+        breaks_sent(handles->child_changed(folder, now_ms, spared));
+    }
+
     struct mem_staging : staging
     {
         memory_backing* b;
         std::string key, bytes;
+        // The directory lease of its writers' client (fs::who::parent_lease), none once two name different ones.
+        std::string parent;
         void write(uint64_t off, std::string_view d, std::function<void(fs_err)> cb) override
         {
             // A disk that holds writes up: each one is on the file and answered only at release_writes().
@@ -157,6 +170,7 @@ public:
         {
             b->objects[key] = bytes;
             ++b->commits;
+            b->child_touched(key, parent);
             cb(fs_err::ok);
         }
     };
@@ -172,12 +186,14 @@ public:
 
     // The staging every open of a key writes while any has it, as the storage keeps one a shard.
     std::map<std::string, std::weak_ptr<mem_staging>> live;
-    void stage(const who&, const share&, std::string key, bool keep,
+    void stage(const who& w, const share&, std::string key, bool keep,
                std::function<void(fs_err, std::shared_ptr<staging>)> cb) override
     {
         if (const auto it = live.find(key); it != live.end())
             if (const auto l = it->second.lock())
             {
+                if (l->parent != w.parent_lease)
+                    l->parent.clear();
                 if (!keep)
                     l->bytes.clear();
                 cb(fs_err::ok, l);
@@ -187,15 +203,17 @@ public:
         live[key] = s;
         s->b = this;
         s->key = key;
+        s->parent = w.parent_lease;
         if (keep)
             if (const auto it = objects.find(key); it != objects.end())
                 s->bytes = it->second;
         cb(fs_err::ok, s);
     }
 
-    void make_folder(const who&, const share&, std::string key, std::function<void(fs_err)> cb) override
+    void make_folder(const who& w, const share&, std::string key, std::function<void(fs_err)> cb) override
     {
         objects[key] = {};
+        child_touched(key, w.parent_lease);
         cb(fs_err::ok);
     }
 

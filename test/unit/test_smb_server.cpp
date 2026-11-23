@@ -109,7 +109,8 @@ struct client
     }
     std::string last_request, last_answer;
 
-    void negotiate(std::vector<uint16_t> dialects)
+    // With `posix`, the SMB3 POSIX extensions' context beside the others (3.1.1).
+    void negotiate(std::vector<uint16_t> dialects, bool posix = false)
     {
         std::string b;
         p16(b, 36);
@@ -132,7 +133,7 @@ struct client
             const uint32_t at = static_cast<uint32_t>(header_size + b.size());
             for (int i = 0; i < 4; ++i)
                 b[ctx_field + static_cast<size_t>(i)] = static_cast<char>((at >> (8 * i)) & 0xff);
-            b[ctx_field + 4] = 2;
+            b[ctx_field + 4] = posix ? 3 : 2;
             p16(b, ctx_preauth);
             p16(b, 38);
             p32(b, 0);
@@ -147,6 +148,15 @@ struct client
             p32(b, 0);
             p16(b, 1);
             p16(b, sign_aes_gmac);
+            if (posix)
+            {
+                while ((header_size + b.size()) % 8)
+                    b += '\0';
+                p16(b, ctx_posix);
+                p16(b, 16);
+                p32(b, 0);
+                b += std::string(posix_guid);
+            }
         }
         header h;
         const std::string body = send(cmd::negotiate, b, h, false);
@@ -1628,6 +1638,283 @@ TEST_CASE("NETWORK_INTERFACE_INFO names the bound address, loopback too, and eve
         }
     }
     CHECK(network_interface_info("203.0.113.77").empty());
+
+namespace
+{
+
+// One create context: Next (0 for the last), its name, its data, each at its 8-byte place.
+std::string ctx_entry(const std::string& name, const std::string& data, bool last)
+{
+    const size_t data_off = (16 + name.size() + 7) & ~size_t{7};
+    const size_t total = data_off + data.size();
+    const size_t next = last ? 0 : (total + 7) & ~size_t{7};
+    std::string e;
+    p32(e, static_cast<uint32_t>(next));
+    p16(e, 16);
+    p16(e, static_cast<uint16_t>(name.size()));
+    p16(e, 0);
+    p16(e, static_cast<uint16_t>(data.empty() ? 0 : data_off));
+    p32(e, static_cast<uint32_t>(data.size()));
+    e += name;
+    e.resize(data_off, '\0');
+    e += data;
+    if (!last)
+        e.resize(next, '\0');
+    return e;
+}
+
+// A v2 RqLs (52 bytes): its key, the state asked, a ParentLeaseKey where `parent` is given.
+std::string lease_v2(const std::string& key, uint32_t state, const std::string& parent = {})
+{
+    std::string d = key;
+    p32(d, state);
+    p32(d, parent.empty() ? 0 : lease_flag_parent_key);
+    p64(d, 0);
+    d += parent.empty() ? std::string(16, '\0') : parent;
+    p16(d, 0);
+    p16(d, 0);
+    return d;
+}
+
+// A CREATE with the create contexts `ctxs`; its header in `h`, the body back.
+std::string create_with(client& c, const std::string& name, uint32_t disposition, uint32_t options, uint8_t oplock,
+                        const std::string& ctxs, header& h, uint32_t access = 0x0012019f)
+{
+    const std::string n = u16(name);
+    std::string b;
+    p16(b, 57);
+    b += '\0';
+    b += static_cast<char>(oplock);
+    p32(b, 2);
+    p64(b, 0);
+    p64(b, 0);
+    p32(b, access);
+    p32(b, 0);
+    p32(b, 7);
+    p32(b, disposition);
+    p32(b, options);
+    p16(b, 64 + 56);
+    p16(b, static_cast<uint16_t>(n.size()));
+    std::string tail = n;
+    while ((56 + tail.size()) % 8)
+        tail += '\0';
+    p32(b, ctxs.empty() ? 0 : static_cast<uint32_t>(64 + 56 + tail.size()));
+    p32(b, static_cast<uint32_t>(ctxs.size()));
+    return c.send(cmd::create, b + tail + ctxs, h);
+}
+
+// The lease breaks a connection was told: each its key and the state it goes to.
+std::vector<std::pair<std::string, uint32_t>> breaks_in(const std::vector<std::string>& sent)
+{
+    std::vector<std::pair<std::string, uint32_t>> out;
+    for (const std::string& f : sent)
+    {
+        header bh;
+        if (f.size() < 4 + header_size || !parse_header(f.substr(4), bh) ||
+            bh.command != static_cast<uint16_t>(cmd::oplock_break))
+            continue;
+        const std::string nb = f.substr(4 + header_size);
+        if (nb.size() >= 32 && g16(nb, 0) == 44)
+            out.emplace_back(nb.substr(8, 16), g32(nb, 28));
+    }
+    return out;
+}
+
+void signed_in(client& c, const std::string& share, bool posix = false)
+{
+    c.negotiate({dialect_311}, posix);
+    REQUIRE(c.sign_in("ann", "a-secret-of-twenty-chars-or-more") == status::success);
+    REQUIRE(c.connect(share) == status::success);
+}
+
+// A pipe's transceive: the DCE/RPC fragment in, the answer's.
+std::string transceive(client& c, const file_id& id, const std::string& in, header& h)
+{
+    std::string b;
+    p16(b, 57);
+    p16(b, 0);
+    p32(b, fsctl_pipe_transceive);
+    b += client::id_bytes(id);
+    p32(b, 64 + 56);
+    p32(b, static_cast<uint32_t>(in.size()));
+    p32(b, 0);
+    p32(b, 0);
+    p32(b, 0);
+    p32(b, 65536);
+    p32(b, 1);
+    p32(b, 0);
+    const std::string body = c.send(cmd::ioctl, b + in, h);
+    return body.size() >= 48 ? body.substr(48, g32(body, 36)) : std::string{};
+}
+
+// A BIND to lsarpc 0.0 under NDR.
+std::string rpc_bind_lsa()
+{
+    std::string b;
+    p16(b, 4280);
+    p16(b, 4280);
+    p32(b, 0);
+    b += std::string("\x01\0\0\0", 4);
+    p16(b, 0);
+    b += std::string("\x01\0", 2);
+    b += std::string("\x78\x57\x34\x12\x34\x12\xcd\xab\xef\x00\x01\x23\x45\x67\x89\xab", 16);
+    p32(b, 0);
+    b += std::string("\x04\x5d\x88\x8a\xeb\x1c\xc9\x11\x9f\xe8\x08\x00\x2b\x10\x48\x60", 16);
+    p32(b, 2);
+    return rpc_pdu(11, b);
+}
+
+}   // namespace
+
+TEST_CASE("directory leases: a folder's v2 lease granted; another client's change in it breaks it, its own under ParentLeaseKey does not")
+{
+    client a;
+    client b(&a.store);
+    signed_in(a, "files");
+    signed_in(b, "files");
+    constexpr uint32_t R = 1, H = 2;
+    const std::string dir_key(16, '\x31'), file_key(16, '\x32');
+    header h;
+    std::string body = create_with(a, "docs", disp_open, opt_directory, oplock_lease,
+                                   ctx_entry("RqLs", lease_v2(dir_key, R | H), true), h);
+    REQUIRE(h.status == status::success);
+    CHECK(client::lease_of(body) == (R | H));
+    // a's own new file in the folder, under its lease of the folder: committed, and a's folder lease stays.
+    body = create_with(a, "docs\\mine.txt", disp_create, 0, oplock_lease,
+                       ctx_entry("RqLs", lease_v2(file_key, R | H, dir_key), true), h);
+    REQUIRE(h.status == status::success);
+    const file_id mine{g64(body, 64), g64(body, 72)};
+    a.sent.clear();
+    REQUIRE(a.close(mine) == status::success);
+    a.store.wake();
+    for (const auto& [k, to] : breaks_in(a.sent))
+        CHECK_MESSAGE(k != dir_key, "a's own change broke its folder lease to ", to);
+    // Another client's new file there: a's folder lease loses its read caching.
+    file_id theirs;
+    REQUIRE(b.create("docs\\theirs.txt", disp_create, 0, theirs) == status::success);
+    a.sent.clear();
+    REQUIRE(b.close(theirs) == status::success);
+    a.store.wake();
+    bool broken = false;
+    for (const auto& [k, to] : breaks_in(a.sent))
+        if (k == dir_key)
+        {
+            broken = true;
+            CHECK(to == H);
+        }
+    CHECK(broken);
+}
+
+TEST_CASE("lsarpc: LookupNames3 resolves the names it knows, LookupSids3 needs no policy handle")
+{
+    client c;
+    signed_in(c, "IPC$");
+    file_id pipe;
+    REQUIRE(c.create("lsarpc", disp_open, 0, pipe) == status::success);
+    header h;
+    const std::string ack = transceive(c, pipe, rpc_bind_lsa(), h);
+    REQUIRE(h.status == status::success);
+    REQUIRE(ack.size() > 3);
+    CHECK(static_cast<uint8_t>(ack[2]) == 12);
+    // LookupNames3: a handle, two names (one known, one not), an empty TranslatedSids, level, count, options, revision.
+    std::string stub(20, '\0');
+    const std::vector<std::string> names{"Everyone", "nobody-at-all"};
+    p32(stub, 2);
+    p32(stub, 2);
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        p16(stub, static_cast<uint16_t>(2 * names[i].size()));
+        p16(stub, static_cast<uint16_t>(2 * names[i].size()));
+        p32(stub, 0x20000 + 4 * static_cast<uint32_t>(i));
+    }
+    for (const std::string& nm : names)
+    {
+        p32(stub, static_cast<uint32_t>(nm.size()));
+        p32(stub, 0);
+        p32(stub, static_cast<uint32_t>(nm.size()));
+        stub += u16(nm);
+        while (stub.size() % 4)
+            stub += '\0';
+    }
+    p32(stub, 0);
+    p32(stub, 0);
+    p16(stub, 1);
+    p16(stub, 0);
+    p32(stub, 0);
+    p32(stub, 0);
+    p32(stub, 2);
+    std::string answer = transceive(c, pipe, rpc_request(68, stub), h);
+    REQUIRE(answer.size() >= 32);
+    CHECK(static_cast<uint8_t>(answer[2]) == 2);   // a RESPONSE, no FAULT
+    CHECK(g32(answer, answer.size() - 8) == 1);    // mapped
+    CHECK(g32(answer, answer.size() - 4) == 0x00000107u);   // STATUS_SOME_NOT_MAPPED
+    CHECK(answer.find(std::string("\x01\x01\0\0\0\0\0\x01\0\0\0\0", 12)) != std::string::npos);   // S-1-1-0
+    // LookupSids3 of S-1-1-0, its SidEnumBuffer first, no handle.
+    std::string sids;
+    p32(sids, 1);
+    p32(sids, 0x20000);
+    p32(sids, 1);
+    p32(sids, 0x20004);
+    p32(sids, 1);
+    sids += std::string("\x01\x01\0\0\0\0\0\x01\0\0\0\0", 12);
+    p32(sids, 0);
+    p32(sids, 0);
+    p16(sids, 1);
+    p16(sids, 0);
+    p32(sids, 0);
+    p32(sids, 0);
+    p32(sids, 2);
+    answer = transceive(c, pipe, rpc_request(76, sids), h);
+    REQUIRE(answer.size() >= 32);
+    CHECK(static_cast<uint8_t>(answer[2]) == 2);
+    CHECK(g32(answer, answer.size() - 4) == 0u);
+    CHECK(answer.find(u16("Everyone")) != std::string::npos);
+}
+
+TEST_CASE("QUERY_QUOTA_INFO: the user's entry from the share's space, then the end")
+{
+    client c;
+    signed_in(c, "files");
+    file_id f;
+    REQUIRE(c.create("readme.txt", disp_open, 0, f) == status::success);
+    std::string out;
+    REQUIRE(c.query_info(f, info_quota, 0, out) == status::success);
+    REQUIRE(out.size() >= 40 + 12);
+    CHECK(g32(out, 0) == 0);
+    const uint32_t sid_len = g32(out, 4);
+    CHECK(out.size() == 40 + sid_len);
+    CHECK(g64(out, 16) == c.store.total - c.store.free);   // used
+    CHECK(g64(out, 24) == c.store.total);                  // threshold
+    CHECK(g64(out, 32) == c.store.total);                  // limit
+    CHECK(c.query_info(f, info_quota, 0, out) == status::no_more_entries);
+}
+
+TEST_CASE("SMB3 POSIX: negotiated, a name as written, POSIX info with the mode and the owner's Unix SID")
+{
+    client c;
+    signed_in(c, "files", true);
+    std::string mode;
+    p32(mode, 0644);
+    header h;
+    // A ':' is a name's own under the POSIX context, where a Windows path takes it for a stream.
+    const std::string body = create_with(c, "x:y.txt", disp_create, 0, 0, ctx_entry(std::string(posix_guid), mode, true), h);
+    REQUIRE(h.status == status::success);
+    const file_id f{g64(body, 64), g64(body, 72)};
+    std::string info;
+    REQUIRE(c.query_info(f, info_file, fi_posix, info) == status::success);
+    // The four times, EndOfFile, AllocationSize, attributes, inode, device, a zero; then links, reparse tag, mode, SIDs.
+    REQUIRE(info.size() >= 80 + 16);
+    CHECK(g32(info, 68) == 1);
+    CHECK((g32(info, 76) & 0777) == 0644u);
+    // The owner: S-1-22-1-1000.
+    CHECK(info.substr(80, 16) == std::string("\x01\x02\0\0\0\0\0\x16\x01\0\0\0\xe8\x03\0\0", 16));
+    REQUIRE(c.close(f) == status::success);
+    CHECK(c.store.objects.contains("x:y.txt"));
+    // Without the context the same kind of name is a stream of a file, never a key of its own.
+    file_id g;
+    if (c.create("u:v.txt", disp_create, 0, g) == status::success)
+        c.close(g);
+    CHECK_FALSE(c.store.objects.contains("u:v.txt"));
 }
 
 TEST_CASE("a session ID carries its shard in its top byte, random bits beside it, and is another for every sign-in")
