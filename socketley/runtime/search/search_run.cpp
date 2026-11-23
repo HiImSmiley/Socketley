@@ -306,6 +306,9 @@ bool search_run::answered_here(const request& r)
     const auto& p = r.parts;
     if (p.size() == 1)
         return p[0] == "health" || p[0] == "version" || p[0] == "multi-search";
+    // A task stream is held on the shard its client reached, which shard 0 tells of every task's end.
+    if (p.size() == 2 && p[0] == "tasks" && p[1] == "events")
+        return r.method == "GET";
     return p.size() == 3 && p[0] == "indexes" && (p[2] == "search" || p[2] == "facet-search");
 }
 
