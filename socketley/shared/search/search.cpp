@@ -1232,11 +1232,15 @@ private:
     const scope_set& scope()
     {
         const bool bucket = m_scope_bucket >= 0 && static_cast<size_t>(m_scope_bucket) < m_bucket_docs.size();
-        const size_t at = bucket ? static_cast<size_t>(m_scope_bucket) + 1 : 0;
+        return set_of(bucket ? static_cast<size_t>(m_scope_bucket) + 1 : 0);
+    }
+    // Bucket b's documents (b + 1), or every candidate (0), as one bit each.
+    const scope_set& set_of(size_t at)
+    {
         if (m_scopes.size() <= at)
             m_scopes.resize(at + 1);
         if (!m_scopes[at])
-            m_scopes[at] = std::make_unique<scope_set>(bucket ? m_bucket_docs[at - 1] : m_universe);
+            m_scopes[at] = std::make_unique<scope_set>(at ? m_bucket_docs[at - 1] : m_universe);
         return *m_scopes[at];
     }
     uint64_t scope_key() const { return static_cast<uint64_t>(m_scope_bucket + 1) << 40; }
@@ -1722,7 +1726,7 @@ doc_match& searcher::match_of(ordinal o)
     {
         const node& nd = m_nodes[0];
         const uint32_t l = level_of(nd, o);
-        if (l > 2 || !m_bucket_docs[0].contains(o))
+        if (l > 2 || !set_of(1).contains(o))
             return m;
         m.words_bucket = 0;
         if (m_active[0][0])
@@ -1733,7 +1737,7 @@ doc_match& searcher::match_of(ordinal o)
         return m;
     }
     for (size_t b = 0; b < m_bucket_docs.size(); ++b)
-        if (m_bucket_docs[b].contains(o))
+        if (set_of(b + 1).contains(o))
         {
             m.words_bucket = static_cast<int>(b);
             break;
