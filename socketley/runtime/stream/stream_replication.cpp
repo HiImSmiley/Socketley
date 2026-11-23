@@ -52,7 +52,10 @@ void stream_run::refresh_roles()
                 const int32_t lb = leader_broker(t->owners[static_cast<size_t>(p->index)]);
                 const bool was = p->role_known && p->leader;
                 p->role_known = true;
-                p->leader = !p->releasing && lb == me && (!m_clustered || m_meta_caught_up);
+                // A replicated partition only on metadata caught up with the controller's (a partition of one replica
+                // has nobody else to lead it, and is written without the lease as well).
+                p->leader = !p->releasing && lb == me &&
+                            (!m_clustered || m_meta_caught_up || replicas_of(*t, static_cast<size_t>(p->index)).size() <= 1);
                 p->leader_broker = lb;
                 // The coordinators follow the internal topics' leaders.
                 if (m_clustered && name == "__consumer_offsets" && p->log)

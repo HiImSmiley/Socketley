@@ -10,6 +10,8 @@
 #     queue workload as acknowledged records lost and offsets holding two values after every node was killed, the one
 #     restarted behind having led on its old view
 #   * a node that caught up never leading again
+#   * a node paused past its fence and let go on acting on its old roles (partitions, groups, transactions) before
+#     it has caught up
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -71,6 +73,28 @@ agrees() { "$BIN" ra partitions 2>/dev/null | awk -F'\t' '$1=="t" { n++; if ($9 
                                                      END { exit !(n == 6 && bad == 0) }'; }
 for _ in $(seq 1 160); do agrees && break; sleep 0.25; done
 agrees && ok || bad "once caught up, it leads what the metadata gives it and follows the rest" \
+    "$("$BIN" ra partitions 2>/dev/null | awk -F'\t' '$1=="t" {print $2, $8, $9}' | tr '\n' ';')"
+
+# Paused, not restarted: a, leading again (the preferred leaders given back), stopped long enough to be fenced, its
+# partitions led elsewhere; then b and c stopped and a let go on. Its lease lapsed and its copy is behind: it lets its
+# roles go (groups' and transactions' coordinators among them) until it has caught up, not acting on the old ones.
+"$BIN" ra elect >/dev/null 2>&1
+for _ in $(seq 1 120); do [ "$(leads_a)" -ge 1 ] && break; sleep 0.25; done
+[ "$(leads_a)" -ge 1 ] && ok || bad "a leads again once the preferred leaders are given back" "$(leads_a)"
+pa=$(worker "$CA"); pb=$(worker "$CB"); pc=$(worker "$CC")
+kill -STOP "$pa"; PAUSED="$pa"
+led_by_a_at_b() { "$BIN" rb partitions 2>/dev/null | awk -F'\t' '$1=="t" && $9==0' | wc -l; }
+for _ in $(seq 1 160); do [ "$(led_by_a_at_b)" = 0 ] && break; sleep 0.25; done
+[ "$(led_by_a_at_b)" = 0 ] && ok || bad "with a stopped, its partitions are led elsewhere" "$(led_by_a_at_b) still a's at b"
+kill -STOP $pb $pc; PAUSED="$pa $pb $pc"
+kill -CONT "$pa"; PAUSED="$pb $pc"
+sleep 2
+stale=$(leads_a)
+[ "$stale" = 0 ] && ok || bad "let go on out of the controller's reach, a acts on none of its old roles" \
+    "it leads $stale: $("$BIN" ra partitions 2>/dev/null | awk -F'\t' '$1=="t" {print $2":"$8}' | tr '\n' ' ')"
+kill -CONT $pb $pc; PAUSED=""
+for _ in $(seq 1 160); do agrees && break; sleep 0.25; done
+agrees && ok || bad "and once caught up it acts on the metadata as it now is" \
     "$("$BIN" ra partitions 2>/dev/null | awk -F'\t' '$1=="t" {print $2, $8, $9}' | tr '\n' ';')"
 
 echo

@@ -23790,7 +23790,9 @@ take its replicas out of every in-sync set (a controlled shutdown, at most five
 seconds).
 A node that starts leads nothing until it has caught up with the controller's
 metadata, whatever its own copy says, so one that was down while the cluster
-went on never writes on what it last knew.
+went on never writes on what it last knew; one whose lease from the controller
+lapsed (paused, or cut off) lets its partitions and its groups' and
+transactions' coordinators go until it has caught up again.
 A node listens for the others' links on every address of its machine at the
 port its line names, or under
 .B \-\-bind

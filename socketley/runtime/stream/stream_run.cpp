@@ -719,6 +719,16 @@ void stream_run::tick()
     pump_fetchers(now);
     check_isr(now);
     watch_nodes(now);
+    // A node whose lease lapsed (paused, or cut off from the controller) lets its roles go, the groups' and the
+    // transactions' coordinators with its partitions: it takes them again only with a new lease, which it gets once it
+    // has applied the controller's log up to the controller's commit, so it never acts on roles moved meanwhile.
+    if (m_clustered && m_meta_caught_up && m_lease_until_ms > 0 && now > m_lease_until_ms)
+    {
+        m_meta_caught_up = false;
+        LOG_INFO(("stream " + std::string(m_owner.get_name()) +
+                  ": the controller's lease lapsed; this node leads nothing until it has caught up again").c_str());
+        refresh_roles();
+    }
     pump_releases(now);
     balance_shards(now);
     node_tick(now);
