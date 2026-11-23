@@ -17,6 +17,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
@@ -1471,4 +1472,214 @@ TEST_CASE("one short start, the whole query, ranks by the groups its segments ke
             CHECK(a.size() > 500);
             CHECK(a == ids(*ix->current(), each));
         }
+}
+
+TEST_CASE("the ranked hits of words with a common word: each in its words bucket, in rule order, the same page by "
+          "page, without details as with, run again on the thread, on another thread and through a small cache")
+{
+    // Three-letter words: no word has a typo (that takes five letters), no two joined make a word or a word's prefix,
+    // so a document's words bucket is the largest k such that it holds the query's first k terms, the last of all n
+    // terms as a prefix.  "the" is in nine documents of ten, as the common words of the W3 queries are.
+    const std::vector<std::string> vocab = {"the", "abc", "abd", "bcd", "cde", "def", "efg", "fgh", "ghi", "hij",
+                                            "ijk", "jkl", "klm", "lmn", "mno", "nop", "opq", "pqr", "qrs", "rst"};
+    std::mt19937 rng(41);
+    char tmpl[] = "/tmp/skl-search-rank-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    size_t checked = 0, ranked = 0;
+    for (const bool disk : {false, true})
+    {
+        std::string why;
+        search_index::options o;
+        if (disk)
+        {
+            o.dir = std::string(tmpl) + "/i";
+            o.sync = false;
+            o.max_segments = 4;
+        }
+        auto ix = search_index::create(o, std::string("id"), why);
+        REQUIRE(ix);
+        std::map<std::string, std::vector<std::string>> live;   // id -> its words, both fields
+        for (int batch = 0; batch < 6; ++batch)
+        {
+            std::vector<std::string> docs;
+            for (int i = 0; i < 400; ++i)
+            {
+                const std::string id = std::to_string(rng() % 1800);
+                std::vector<std::string> words;
+                std::string a, b;
+                const size_t na = 2 + rng() % 12, nb = rng() % 4;
+                for (size_t k = 0; k < na + nb; ++k)
+                {
+                    const std::string& w = (rng() % 10 < 3) ? vocab[0] : vocab[1 + rng() % (vocab.size() - 1)];
+                    words.push_back(w);
+                    std::string& f = k < na ? a : b;
+                    f += (f.empty() ? "" : " ") + w;
+                }
+                if (rng() % 10 != 0 && std::find(words.begin(), words.end(), "the") == words.end())
+                {
+                    words.push_back("the");
+                    a += " the";
+                }
+                docs.push_back("{\"id\":\"" + id + "\",\"a\":\"" + a + "\",\"b\":\"" + b + "\"}");
+                live[id] = words;
+            }
+            add(*ix, docs);
+            for (int k = 0; k < 25; ++k)
+            {
+                const std::string id = std::to_string(rng() % 1800);
+                remove(*ix, id);
+                live.erase(id);
+            }
+            if (batch % 2 == 1)
+                if (auto m = ix->plan_merge())
+                {
+                    REQUIRE(m->ok);
+                    ix->publish_merge(*m);
+                }
+            ix->collect();
+        }
+        const auto vw = ix->current();
+        // The words bucket of a document for terms t: the largest k whose first k terms it holds; 0 is none.
+        const auto bucket_of = [](const std::vector<std::string>& words, const std::vector<std::string>& t) {
+            const auto holds = [&](const std::string& term, bool prefix) {
+                for (const auto& w : words)
+                    if (prefix ? w.compare(0, term.size(), term) == 0 : w == term)
+                        return true;
+                return false;
+            };
+            for (size_t k = t.size(); k > 0; --k)
+            {
+                bool all = true;
+                for (size_t i = 0; i < k && all; ++i)
+                    all = holds(t[i], k == t.size() && i + 1 == t.size());
+                if (all)
+                    return k;
+            }
+            return size_t{0};
+        };
+        struct answer
+        {
+            uint64_t total;
+            std::vector<std::string> ids;
+            std::vector<std::vector<std::pair<uint64_t, uint64_t>>> parts;
+        };
+        // With details every document is ranked rule by rule; without, the search takes its quicker ways (the words
+        // buckets in turn, a typo level at a time, kept groups, stopping at a full page) and must answer the same.
+        const auto ask = [&](const std::string& text, size_t offset, size_t limit, bool details = false) {
+            search_request r = q(text);
+            r.offset = offset;
+            r.limit = limit;
+            r.show_details = details;
+            search_result res;
+            search_error err;
+            REQUIRE(run_search(*vw, r, res, err, "t"));
+            answer a{res.total, {}, {}};
+            for (const auto& h : res.hits)
+            {
+                a.ids.push_back(value_at(parse(h.json), "id")->s);
+                std::vector<std::pair<uint64_t, uint64_t>> ps;
+                for (const auto& p : h.parts)
+                    ps.emplace_back(p.rank, p.max_rank);
+                a.parts.push_back(std::move(ps));
+            }
+            return a;
+        };
+        for (int round = 0; round < 120; ++round)
+        {
+            // "the" first, then rare words; now and then a typed prefix as the last word, or "the" alone.
+            std::vector<std::string> t;
+            const size_t n = round % 10 == 0 ? 1 : 1 + rng() % 3;
+            if (round % 10 == 0 || rng() % 4 != 0)
+                t.push_back("the");
+            while (t.size() < n)
+            {
+                const std::string& w = vocab[1 + rng() % (vocab.size() - 1)];
+                if (std::find(t.begin(), t.end(), w) == t.end())
+                    t.push_back(w);
+            }
+            if (t.size() > 1 && rng() % 3 == 0)
+                t.back() = t.back().substr(0, 2);
+            std::string text;
+            for (const auto& w : t)
+                text += (text.empty() ? "" : " ") + w;
+            CAPTURE(disk);
+            CAPTURE(text);
+            const answer all = ask(text, 0, 2000, true);
+            const answer quick = ask(text, 0, 2000);
+            CHECK(quick.total == all.total);
+            CHECK(quick.ids == all.ids);
+            // The total: every live document in some words bucket.
+            size_t want_total = 0;
+            for (const auto& [id, words] : live)
+                want_total += bucket_of(words, t) > 0;
+            CHECK(all.total == want_total);
+            REQUIRE(all.ids.size() == std::min<size_t>(want_total, 1000));
+            for (size_t i = 0; i < all.ids.size(); ++i)
+            {
+                REQUIRE(!all.parts[i].empty());
+                // The words rule first: its rank is the document's bucket, of all the query's terms.
+                CHECK(all.parts[i][0].first == bucket_of(live.at(all.ids[i]), t));
+                CHECK(all.parts[i][0].second == t.size());
+                // Rule after rule, no hit ranks above the one before it.
+                if (i > 0)
+                {
+                    const auto& x = all.parts[i - 1];
+                    const auto& y = all.parts[i];
+                    for (size_t r = 0; r < std::min(x.size(), y.size()); ++r)
+                    {
+                        const double a = static_cast<double>(x[r].first) * static_cast<double>(y[r].second),
+                                     b = static_cast<double>(y[r].first) * static_cast<double>(x[r].second);
+                        if (a != b)
+                        {
+                            CHECK(a > b);
+                            break;
+                        }
+                    }
+                }
+            }
+            // Page by page (the search stops when a page is full): the same hits in the same order.
+            std::vector<std::string> paged;
+            for (size_t off = 0; off < std::min<size_t>(all.ids.size(), 120); off += 7)
+            {
+                const answer p = ask(text, off, 7);
+                CHECK(p.total == all.total);
+                paged.insert(paged.end(), p.ids.begin(), p.ids.end());
+            }
+            paged.resize(std::min(paged.size(), all.ids.size()));
+            CHECK(paged == std::vector<std::string>(all.ids.begin(), all.ids.begin() + paged.size()));
+            // Again on this thread after another search (its per-document arrays reused), and on a new thread.
+            ask("abc def ghi", 0, 50);
+            const answer again = ask(text, 0, 2000, true);
+            CHECK(again.ids == all.ids);
+            CHECK(again.parts == all.parts);
+            CHECK(ask(text, 0, 2000).ids == all.ids);
+            answer other;
+            std::thread th([&] {
+                search_request r = q(text);
+                r.limit = 2000;
+                search_result res;
+                search_error err;
+                if (run_search(*vw, r, res, err, "t"))
+                    for (const auto& h : res.hits)
+                        other.ids.push_back(value_at(parse(h.json), "id")->s);
+            });
+            th.join();
+            CHECK(other.ids == all.ids);
+            // Through a cache of a few pages (evicting all the time) on an index on disk: the same answer.
+            if (disk && round % 4 == 0)
+            {
+                set_doc_cache_bytes(64 * 1024);
+                const answer small = ask(text, 0, 2000, true), small_quick = ask(text, 0, 2000);
+                set_doc_cache_bytes(64u << 20);
+                CHECK(small.ids == all.ids);
+                CHECK(small.parts == all.parts);
+                CHECK(small_quick.ids == all.ids);
+            }
+            ++checked;
+            ranked += all.ids.size();
+        }
+    }
+    CHECK(checked == 240);
+    CHECK(ranked > 50000);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
