@@ -3994,6 +3994,15 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
                     else if (op != 0 && op != 1)
                         why = "APPEND and SUBTRACT take a list setting, and group.max.size is none";
                 }
+                else if (key == "replica.alter.log.dirs.io.max.bytes.per.second")
+                {
+                    // kafka-reassign-partitions.sh --verify clears it with the replication throttles; a move between
+                    // directories here is a rename or a copy with the partition held, which a rate would only hold
+                    // longer, so there is nothing to clear and nothing to set.
+                    if (op != 1)
+                        why = key + " is not taken: a move between directories is a rename, or a copy with the "
+                                    "partition held, and is not throttled";
+                }
                 else if (key != "leader.replication.throttled.rate" && key != "follower.replication.throttled.rate")
                     why = key + " is the runtime's flag or not one this broker has: change flags with socketley edit";
                 else if (op == 0)
@@ -4016,7 +4025,8 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         else if (res.error == err::none && !validate_only)
         {
             for (const auto& [key, value, op] : ops)
-                m_topics.set_broker(key, op == 0 && value != "0" ? value : std::string());
+                if (key != "replica.alter.log.dirs.io.max.bytes.per.second")
+                    m_topics.set_broker(key, op == 0 && value != "0" ? value : std::string());
             changed = true;
         }
         results.push_back(res);
