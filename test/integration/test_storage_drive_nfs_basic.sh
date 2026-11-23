@@ -97,6 +97,9 @@ sudo -n rm -r "$MNT/tree"
 check "rm -r leaves no key of the tree" "$(s3 "$ANN" "$U/fotos?list-type=2&prefix=tree/" | grep -c '<Key>')" 0
 check "and the rest is there" "$(cat "$MNT/early.txt")" "put over S3"
 
+sudo -n chmod 0640 "$MNT/early.txt"
+check "chmod 0640 is kept (SETATTR mode)" "$(stat -c %a "$MNT/early.txt")" 640
+sudo -n chmod 0644 "$MNT/early.txt"
 sudo -n ln -s early.txt "$MNT/link.txt"
 check "a symbolic link reads back its target" "$(readlink "$MNT/link.txt")" "early.txt"
 check "and is followed by the client" "$(cat "$MNT/link.txt")" "put over S3"

@@ -83,6 +83,8 @@ if command -v smbcacls >/dev/null 2>&1; then
         check "lookupsids names the owner the descriptor gave" "$(grep "^$owner " <<<"$ls" | grep -vc unknown)" 1
         check "and Administrators" "$(grep -c 'S-1-5-32-544 BUILTIN\\Administrators' <<<"$ls")" 1
         check "and not a SID it never gave" "$(grep 'S-1-5-21-1-2-3-4242' <<<"$ls" | grep -ciE 'unknown|\*unknown\*')" 1
+        ln=$(rpcclient 127.0.0.1 -p "$PS" -U "$KA%$SA" -c "lookupnames ben" 2>&1)
+        check "lookupnames gives the share file's user a SID" "$(grep -cE '^ben S-1-5-21-[0-9-]+ \(User' <<<"$ln")" 1
         check "wkssvc answers NetWkstaGetInfo" "$(rpcclient 127.0.0.1 -p "$PS" -U "$KA%$SA" -c 'wkssvc_wkstagetinfo' 2>&1 | grep -ciE 'platform|server name|domain')" 1
     fi
 fi
@@ -132,5 +134,23 @@ fd = os.open(sys.argv[1], os.O_RDONLY)
 print(os.lseek(fd, 0, os.SEEK_HOLE))' "$MNT/h.bin")" $((1 << 20))
     for _ in $(seq 1 30); do [ "$(s3 "$ANN" "$U/fotos/h.bin" | sha256sum | cut -d' ' -f1)" = "$(sha "$T/h.want")" ] && break; sleep 0.2; done
     check "and S3 reads the zeros" "$(s3 "$ANN" "$U/fotos/h.bin" | sha256sum | cut -d' ' -f1)" "$(sha "$T/h.want")"
+fi
+# SMB3 POSIX extensions (cifs -o posix): names as written, mode and owner kept.
+if command -v mount.cifs >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    PM=$(mktemp -d /tmp/socketley-cifsposix-XXXXXX)
+    if sudo -n mount -t cifs "//127.0.0.1/fotos" "$PM" \
+        -o "port=$PS,username=$KA,password=$SA,vers=3.1.1,posix,cache=none,actimeo=0" >"$T/pmount.out" 2>&1; then
+        echo upper | sudo -n tee "$PM/Case.txt" >/dev/null
+        echo lower | sudo -n tee "$PM/case.txt" >/dev/null
+        check "posix: two names apart in case only are two files" "$(cat "$PM/Case.txt") $(cat "$PM/case.txt")" "upper lower"
+        echo colon | sudo -n tee "$PM/a:b.txt" >/dev/null
+        check "and a name with a colon is a file, not a stream" "$(s3 "$ANN" "$U/fotos/a:b.txt")" colon
+        sudo -n chmod 0600 "$PM/case.txt"
+        check "and its mode is kept" "$(stat -c %a "$PM/case.txt")" 600
+        sudo -n umount "$PM"
+    else
+        check "a cifs mount with posix" "$(head -1 "$T/pmount.out")" mounted
+    fi
+    rmdir "$PM"
 fi
 drive_done

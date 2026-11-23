@@ -122,7 +122,8 @@ def ctx(name, data):
     c["buffer_name"] = name
     c["buffer_data"] = data
     return c
-d = Drive(P, KA, SA, "fotos")
+client = uuid.uuid4()
+d = Drive(P, KA, SA, "fotos", client)
 guid = uuid.uuid4().bytes
 dh = SMB2CreateDurableHandleRequestV2(); dh["timeout"] = 60000; dh["create_guid"] = guid
 lease = SMB2CreateRequestLeaseV2(); lease["lease_key"] = uuid.uuid4().bytes; lease["lease_state"] = 7; lease["parent_lease_key"] = b"\0" * 16
@@ -134,7 +135,7 @@ o.write(b"durable!", 0)
 fid = o.file_id
 d.drop()
 def reconnect(user, secret, g):
-    d2 = Drive(P, user, secret, "fotos")
+    d2 = Drive(P, user, secret, "fotos", client)
     rc = SMB2CreateDurableHandleReconnectV2(); rc["file_id"] = fid; rc["create_guid"] = g
     l2 = SMB2CreateRequestLeaseV2(); l2["lease_key"] = lease["lease_key"].get_value(); l2["lease_state"] = 7; l2["parent_lease_key"] = b"\0" * 16
     try:
@@ -150,13 +151,13 @@ r, o2 = reconnect(KA, SA, guid)
 print("reconnected=" + r)
 if o2: o2.close()
 # Resilient: an open without a lease.
-d = Drive(P, KA, SA, "fotos")
+d = Drive(P, KA, SA, "fotos", client)
 o, _ = d.open("f.txt", access=READ)
 print("resilient_too_long=%x" % d.ioctl(o, 0x001401D4, struct.pack("<II", 300001, 0), 0)[0])
 print("resilient=%x" % d.ioctl(o, 0x001401D4, struct.pack("<II", 30000, 0), 0)[0])
 fid = o.file_id
 d.drop()
-d3 = Drive(P, KA, SA, "fotos")
+d3 = Drive(P, KA, SA, "fotos", client)
 rc = SMB2CreateDurableHandleReconnect(); rc["data"] = fid
 try:
     o3, _ = d3.open("f.txt", contexts=[ctx(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RECONNECT, rc)])

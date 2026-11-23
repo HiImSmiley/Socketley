@@ -23,8 +23,9 @@ OK = 0
 
 
 class Drive:
-    def __init__(self, port, user, secret, share):
-        self.conn = Connection(uuid.uuid4(), "127.0.0.1", int(port))
+    def __init__(self, port, user, secret, share, client_guid=None):
+        # A client's GUID is the same on all its connections (Windows, cifs): the server keeps them on one shard.
+        self.conn = Connection(client_guid or uuid.uuid4(), "127.0.0.1", int(port))
         self.conn.connect()
         self.session = Session(self.conn, user, secret)
         self.session.connect()
