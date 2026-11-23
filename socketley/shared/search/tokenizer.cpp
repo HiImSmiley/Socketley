@@ -332,15 +332,20 @@ private:
                 stop = m_b[j + 1];
                 ++j;
             }
-            at.push_back(stop);
-            const size_t chars = at.size() - 1;
-            if (!m_o.cjk_bigrams || chars == 1)
-                for (size_t c = 0; c < chars; ++c)
-                    emit(at[c], at[c + 1], token::kind::cjk_unigram, m_pos++, false);
-            else
-                for (size_t c = 0; c + 1 < chars; ++c)
-                    emit(at[c], at[c + 2], token::kind::cjk_bigram, m_pos++, false);
-            return j;
+            // A first segment with other letters in it (a Hangul syllable and a Latin letter, which UAX #29 joins)
+            // is read as a word below; returning here would leave the position where it was.
+            if (!at.empty())
+            {
+                at.push_back(stop);
+                const size_t chars = at.size() - 1;
+                if (!m_o.cjk_bigrams || chars == 1)
+                    for (size_t c = 0; c < chars; ++c)
+                        emit(at[c], at[c + 1], token::kind::cjk_unigram, m_pos++, false);
+                else
+                    for (size_t c = 0; c + 1 < chars; ++c)
+                        emit(at[c], at[c + 2], token::kind::cjk_bigram, m_pos++, false);
+                return j;
+            }
         }
         if (!letter_like(prop, script))
             return i + 1;
