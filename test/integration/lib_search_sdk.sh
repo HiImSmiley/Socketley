@@ -6,8 +6,9 @@
 # tools/ (the toolchains: go, rust, ruby, jdk, dotnet, swift, dart-sdk, and node and php where the system has none;
 # node_modules in sdk/js, the venv beside, the PHP extensions in phpext).  Without it, or without the language's, the test is skipped with a notice.
 # SDK_URL runs the suite against a server already up instead: Meilisearch itself started with --master-key $SDK_KEY,
-# for the list.  The suites hardcode the key `masterKey`, shorter than the 16 characters --keys asks for, so each runs
-# on a copy whose integration tests name SDK_KEY instead (unit tests with mocked answers keep theirs).
+# for the list (SDK_URL2 a second one, for meilisearch-dotnet's proxied-path fixture).  The suites hardcode the key
+# `masterKey`, shorter than the 16 characters --keys asks for, so each runs on a copy whose integration tests name
+# SDK_KEY instead (unit tests with mocked answers keep theirs).
 # SDK_KEEP=<dir> keeps the suite's raw output and the ids it failed there.
 
 sdk_main() {
@@ -33,6 +34,14 @@ sdk_main() {
             { echo "  FAIL: create: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
         url="http://127.0.0.1:$P"
         for _ in $(seq 100); do curl -s -o /dev/null "$url/health" && break; sleep 0.1; done
+        # meilisearch-dotnet runs its suite a second time against a second server behind a path (its nginx's /api/,
+        # which strips it): a second runtime here, as the server sees no path either way.
+        if [ "$lang" = dotnet ]; then
+            "$BIN" create search s2 -p "$((P + 1))" --keys "$T/keys" --dir "$T/s2" -s >/dev/null 2>&1 ||
+                { echo "  FAIL: create s2: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
+            SDK_URL2="http://127.0.0.1:$((P + 1))"
+            for _ in $(seq 100); do curl -s -o /dev/null "$SDK_URL2/health" && break; sleep 0.1; done
+        fi
     else
         trap 'rm -rf "$OUT"' EXIT
     fi
@@ -94,7 +103,9 @@ sdk_ruby_env() {
 sdk_run_ruby() {
     local hp=${1#http://}
     sdk_ruby_env
-    sdk_copy spec/spec_helper.rb && ruby "$SDK_TOOLS/ruby/bin/bundle" install --quiet &&
+    # Ruby 4.0 ships logger as a bundled gem, which bundler loads only where the Gemfile names it; the SDK's is older.
+    sdk_copy spec/spec_helper.rb && { grep -q "gem 'logger'" Gemfile || echo "gem 'logger'" >>Gemfile; } &&
+        ruby "$SDK_TOOLS/ruby/bin/bundle" install --quiet &&
         MEILISEARCH_URL=${hp%:*} MEILISEARCH_PORT=${hp##*:} ruby "$SDK_TOOLS/ruby/bin/bundle" exec rspec \
             --format json --out "$OUT/raw.json"
 }
@@ -109,7 +120,7 @@ sdk_run_java() {
 sdk_run_dotnet() {
     sdk_copy tests/Meilisearch.Tests/Fixtures/MeilisearchClientFixture.cs tests/Meilisearch.Tests/TenantTokenTests.cs &&
         DOTNET_ROOT="$SDK_TOOLS/dotnet" PATH="$SDK_TOOLS/dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1 \
-        DOTNET_NOLOGO=1 NUGET_PACKAGES="$SDK_TOOLS/nuget" MEILISEARCH_URL="$1/" \
+        DOTNET_NOLOGO=1 NUGET_PACKAGES="$SDK_TOOLS/nuget" MEILISEARCH_URL="$1/" PROXIED_MEILISEARCH="${SDK_URL2:-$1}/" \
         dotnet test tests/Meilisearch.Tests --logger "trx;LogFileName=$OUT/raw.trx"
 }
 
