@@ -313,8 +313,9 @@ void storage_run::zip_start(const std::shared_ptr<conn>& c, std::string bucket, 
                 if (!asked)
                     continue;
             }
-            // What only its client's key opens cannot be read here, and what the user may not read is not given.
-            if (sse_mode_of(e.meta) == sse_mode::c ||
+            // What only its client's key opens cannot be read here, and what the user may not read is not given, nor what
+            // clamd found something in (--clamav) to anyone but an admin.
+            if (sse_mode_of(e.meta) == sse_mode::c || (!av_found(e.meta).empty() && !av_admits(*c)) ||
                 !(as ? link_allows(c, *as, "GET", bucket, e.key) : app_allowed(c, "GET", bucket, e.key, {}, &e.meta)))
             {
                 ++skipped;

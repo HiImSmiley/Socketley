@@ -1075,6 +1075,12 @@ void storage_run::op_media(const std::shared_ptr<conn>& c)
             app_reply(cc, 415, "An object only its client's key opens is not made into media.\n");
             return;
         }
+        // What clamd found something in is read by an admin alone, its stills and web copies too.
+        if (const std::string virus = av_found(m); !virus.empty() && !av_admits(*cc))
+        {
+            app_reply(cc, 403, "ClamAV found " + virus + " in this file; only an admin may read it.\n");
+            return;
+        }
         if (!media_dir_made())
         {
             app_reply(cc, 500, "The media cache cannot be made.\n");
