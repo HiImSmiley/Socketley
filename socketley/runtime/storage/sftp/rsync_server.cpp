@@ -1,0 +1,1747 @@
+#include "rsync_server.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <unordered_map>
+
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
+namespace socketley::storage::sftp
+{
+
+namespace
+{
+
+constexpr int32_t protocol = 31;
+// The compat flags rsync's server sets from the client's -e.<letters> (compat.c); incremental recursion is not granted.
+constexpr uint32_t cf_safe_flist = 1u << 3, cf_avoid_xattr = 1u << 4, cf_seed_fix = 1u << 5,
+                   cf_inplace_partial = 1u << 6, cf_varint_flags = 1u << 7, cf_id0_names = 1u << 8;
+// The file list's flags (rsync.h XMIT_*).
+constexpr uint32_t x_top_dir = 1u << 0, x_same_mode = 1u << 1, x_extended = 1u << 2, x_same_uid = 1u << 3,
+                   x_same_gid = 1u << 4, x_same_name = 1u << 5, x_long_name = 1u << 6, x_same_time = 1u << 7,
+                   x_same_rdev_major = 1u << 8, x_hlinked = 1u << 9, x_user_name = 1u << 10,
+                   x_group_name = 1u << 11, x_hlink_first = 1u << 12, x_mod_nsec = 1u << 13,
+                   x_same_atime = 1u << 14, x_crtime_eq = 1u << 17;
+// What a generator says of an entry (rsync.h ITEM_*).
+constexpr uint16_t it_report_change = 1u << 1, it_report_size = 1u << 2, it_report_time = 1u << 3,
+                   it_basis_follows = 1u << 11, it_xname_follows = 1u << 12, it_is_new = 1u << 13,
+                   it_local_change = 1u << 14, it_transfer = 1u << 15;
+constexpr uint32_t s_ifmt = 0170000, s_ifdir = 0040000, s_ifreg = 0100000, s_iflnk = 0120000;
+constexpr size_t chunk = 32u << 10;
+constexpr size_t read_piece = 256u << 10;
+// A file the delta search holds whole in memory at most; a larger one is sent as it is.
+constexpr uint64_t delta_max = 256ull << 20;
+constexpr size_t max_entries = 1'000'000;
+
+std::vector<std::string> words_of(std::string_view s)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_word = false;
+    char quote = 0;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        const char c = s[i];
+        if (quote)
+        {
+            if (c == quote)
+                quote = 0;
+            else if (c == '\\' && quote == '"' && i + 1 < s.size())
+                cur += s[++i];
+            else
+                cur += c;
+            continue;
+        }
+        if (c == ' ' || c == '\t')
+        {
+            if (in_word)
+                out.push_back(std::move(cur));
+            cur.clear();
+            in_word = false;
+            continue;
+        }
+        in_word = true;
+        if (c == '\'' || c == '"')
+            quote = c;
+        else if (c == '\\' && i + 1 < s.size())
+            cur += s[++i];
+        else
+            cur += c;
+    }
+    if (in_word)
+        out.push_back(std::move(cur));
+    return out;
+}
+
+// rsync's rolling checksum (checksum.c get_checksum1): over signed bytes.
+uint32_t sum1(const char* p, size_t n)
+{
+    uint32_t s1 = 0, s2 = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        s1 += static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(p[i])));
+        s2 += s1;
+    }
+    return (s1 & 0xffff) + (s2 << 16);
+}
+
+// A block's strong checksum: MD5 of the seed (little-endian, where there is one) and the block, as protocol 30's
+// proper seed order has it.
+std::string sum2(const char* p, size_t n, uint32_t seed)
+{
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    EVP_MD_CTX* c = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(c, EVP_md5(), nullptr);
+    if (seed)
+    {
+        const unsigned char s[4] = {static_cast<unsigned char>(seed), static_cast<unsigned char>(seed >> 8),
+                                    static_cast<unsigned char>(seed >> 16), static_cast<unsigned char>(seed >> 24)};
+        EVP_DigestUpdate(c, s, 4);
+    }
+    EVP_DigestUpdate(c, p, n);
+    EVP_DigestFinal_ex(c, out, &len);
+    EVP_MD_CTX_free(c);
+    return std::string(reinterpret_cast<char*>(out), len);
+}
+
+bool is_dir(uint32_t mode) { return (mode & s_ifmt) == s_ifdir; }
+bool is_reg(uint32_t mode) { return (mode & s_ifmt) == s_ifreg; }
+bool is_link(uint32_t mode) { return (mode & s_ifmt) == s_iflnk; }
+
+// A file's x-amz-meta-mtime as rclone writes it: seconds since 1970, a fraction allowed.
+bool mtime_of(const std::vector<std::pair<std::string, std::string>>& xa, int64_t& out)
+{
+    for (const auto& [k, v] : xa)
+        if (k == "user.mtime" || k == "mtime")
+        {
+            int64_t s = 0;
+            const auto r = std::from_chars(v.data(), v.data() + v.size(), s);
+            if (r.ec == std::errc{})
+            {
+                out = s;
+                return true;
+            }
+        }
+    return false;
+}
+
+}   // namespace
+
+struct md5_state
+{
+    EVP_MD_CTX* c{EVP_MD_CTX_new()};
+    md5_state() { EVP_DigestInit_ex(c, EVP_md5(), nullptr); }
+    ~md5_state() { EVP_MD_CTX_free(c); }
+    md5_state(const md5_state&) = delete;
+    md5_state& operator=(const md5_state&) = delete;
+    void add(std::string_view b) { EVP_DigestUpdate(c, b.data(), b.size()); }
+    std::string end()
+    {
+        unsigned char out[EVP_MAX_MD_SIZE];
+        unsigned int len = 0;
+        EVP_DigestFinal_ex(c, out, &len);
+        return std::string(reinterpret_cast<char*>(out), len);
+    }
+};
+
+bool rsync_server::before(const entry& a, const entry& b)
+{
+    if (a.name == b.name)
+        return false;
+    if (a.name == ".")
+        return true;
+    if (b.name == ".")
+        return false;
+    // Component by component: a folder (a parent, or the entry itself when it is one) after a file, then by its bytes,
+    // a folder's with '/' after them.
+    std::string_view x = a.name, y = b.name;
+    while (true)
+    {
+        const size_t xs = x.find('/'), ys = y.find('/');
+        const bool xdir = xs != std::string_view::npos || is_dir(a.mode);
+        const bool ydir = ys != std::string_view::npos || is_dir(b.mode);
+        if (xdir != ydir)
+            return !xdir;
+        std::string xc(x.substr(0, xs)), yc(y.substr(0, ys));
+        if (xdir)
+            xc += '/', yc += '/';
+        if (xc != yc)
+            return std::lexicographical_compare(xc.begin(), xc.end(), yc.begin(), yc.end(),
+                                                [](char p, char q) {
+                                                    return static_cast<unsigned char>(p) < static_cast<unsigned char>(q);
+                                                });
+        if (xs == std::string_view::npos || ys == std::string_view::npos)
+            return xs == std::string_view::npos && ys != std::string_view::npos;
+        x.remove_prefix(xs + 1);
+        y.remove_prefix(ys + 1);
+    }
+}
+
+std::unique_ptr<rsync_server> rsync_server::make(fs::backing& store, fs::who who, uint32_t uid, uint32_t gid,
+                                                 std::string_view command, ssh::channel_out& out,
+                                                 std::function<void()> kick)
+{
+    const std::vector<std::string> w = words_of(command);
+    if (w.size() < 3 || (w[0] != "rsync" && !w[0].ends_with("/rsync")) || w[1] != "--server")
+        return nullptr;
+    auto s = std::make_unique<rsync_server>(store, std::move(who), uid, gid, out, std::move(kick));
+    bool dot = false;
+    std::string refused;
+    for (size_t i = 2; i < w.size(); ++i)
+    {
+        const std::string& a = w[i];
+        if (dot)
+        {
+            s->m_args.push_back(a);
+            continue;
+        }
+        if (a == ".")
+        {
+            dot = true;
+            continue;
+        }
+        if (a == "--sender")
+            s->m_sender = true;
+        else if (a == "--delete" || a == "--delete-during" || a == "--delete-delay" || a == "--delete-after" ||
+                 a == "--delete-before")
+            s->m_delete = true;
+        else if (a == "--numeric-ids")
+            s->m_numeric = true;
+        else if (a == "--ignore-times")
+            s->m_ignore_times = true;
+        else if (a.starts_with("--")) {}
+        else if (a.size() > 1 && a[0] == '-')
+        {
+            for (size_t k = 1; k < a.size(); ++k)
+            {
+                const char c = a[k];
+                if (c == 'e')
+                {
+                    s->m_caps = a.substr(k + 1);
+                    break;
+                }
+                switch (c)
+                {
+                    case 'r': s->m_recursive = true; break;
+                    case 'd': s->m_dirs = true; break;
+                    case 'l': s->m_links = true; break;
+                    case 'p': s->m_perms = true; break;
+                    case 't': s->m_times = true; break;
+                    case 'o': s->m_owner = true; break;
+                    case 'g': s->m_group = true; break;
+                    case 'I': s->m_ignore_times = true; break;
+                    case 'W': s->m_whole = true; break;
+                    case 'c': s->m_checksum = true; break;
+                    case 'n': s->m_dry = true; break;
+                    case 'z': s->m_compress = true; break;
+                    case 'H': refused = "hard links (-H) are not kept on this drive"; break;
+                    case 'A': refused = "ACLs (-A) are not kept on this drive"; break;
+                    case 'X': refused = "extended attributes (-X) are not kept on this drive"; break;
+                    default: break;   // -v, -i, -D, -x and the like change nothing the server does here
+                }
+            }
+        }
+    }
+    if (!dot || s->m_args.empty())
+        return nullptr;
+    // The client's version first, ours beside it, as both sides send theirs at once.
+    s->m_w.i32(protocol);
+    s->m_out.send(s->m_w.take());
+    if (!refused.empty())
+        s->m_args.insert(s->m_args.begin(), "\x01" + refused);
+    return s;
+}
+
+rsync_server::rsync_server(fs::backing& store, fs::who who, uint32_t uid, uint32_t gid, ssh::channel_out& out,
+                           std::function<void()> kick)
+    : m_store(store), m_who(std::move(who)), m_uid(uid), m_gid(gid), m_out(out), m_kick(std::move(kick)),
+      m_alive(std::make_shared<bool>(true))
+{
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(&m_seed), sizeof m_seed) != 1 || m_seed == 0)
+        m_seed = 0x5eed5eed;
+}
+
+rsync_server::~rsync_server()
+{
+    *m_alive = false;
+}
+
+void rsync_server::kick()
+{
+    if (m_kick)
+        m_kick();
+}
+
+void rsync_server::put(std::string_view bytes)
+{
+    // Every byte after the handshake goes in MSG_DATA frames.
+    while (!bytes.empty())
+    {
+        const size_t n = std::min<size_t>(bytes.size(), 0xFFFFFF);
+        m_out.send(rsync::mux_header(rsync::msg_data, static_cast<uint32_t>(n)));
+        m_out.send(bytes.substr(0, n));
+        bytes.remove_prefix(n);
+    }
+}
+
+void rsync_server::put_msg(uint8_t tag, std::string_view text)
+{
+    m_out.send(rsync::mux_header(tag, static_cast<uint32_t>(text.size())));
+    m_out.send(text);
+}
+
+void rsync_server::fail(std::string why)
+{
+    if (m_stage == stage::done)
+        return;
+    m_failed = true;
+    // An error the client prints as rsync's own ("rsync: ..."), then the exit status rsync gives a protocol error.
+    if (m_muxed_in || m_stage >= stage::filters)
+        put_msg(rsync::msg_error, "rsync: " + why + "\n");
+    else
+        m_out.send_stderr("rsync: " + why + "\n");
+    finish(12);
+}
+
+void rsync_server::finish(int status)
+{
+    if (m_stage == stage::done)
+        return;
+    m_stage = stage::done;
+    m_out.exit(static_cast<uint32_t>(status));
+}
+
+void rsync_server::data(std::string_view bytes)
+{
+    if (m_stage == stage::done)
+        return;
+    m_raw.append(bytes);
+    run();
+}
+
+void rsync_server::eof()
+{
+    m_eof = true;
+    // A client that went away after the last goodbye has nothing more to say.
+    if (m_stage == stage::goodbye && !m_busy)
+        finish(m_failed ? 23 : 0);
+}
+
+void rsync_server::drained()
+{
+    if (auto more = std::exchange(m_more, {}))
+        more();
+}
+
+// The raw bytes as the handshake reads them, or their MSG_DATA once the client multiplexes; false on a bad frame.
+bool rsync_server::take_raw()
+{
+    if (!m_muxed_in)
+        return true;
+    while (true)
+    {
+        uint8_t tag = 0;
+        std::string_view payload;
+        size_t used = 0;
+        bool bad = false;
+        if (!rsync::take_mux(m_raw, tag, payload, used, bad))
+        {
+            if (bad)
+            {
+                fail("a frame of the protocol that is none");
+                return false;
+            }
+            return true;
+        }
+        if (tag == rsync::msg_data)
+            m_in.append(payload);
+        else if (tag == rsync::msg_error || tag == rsync::msg_error_exit)
+            m_failed = true;
+        m_raw.erase(0, used);
+    }
+}
+
+void rsync_server::run()
+{
+    while (!m_busy && m_stage != stage::done)
+    {
+        if (m_stage == stage::version)
+        {
+            if (m_raw.size() < 4)
+                return;
+            rsync::reader r(m_raw);
+            int32_t v = 0;
+            r.i32(v);
+            m_raw.erase(0, 4);
+            if (v < 30)
+            {
+                fail("this server speaks rsync protocol 30 and later (rsync 3.0 on); the client has " +
+                     std::to_string(v));
+                return;
+            }
+            if (!m_args.empty() && m_args.front().starts_with('\x01'))
+            {
+                fail(m_args.front().substr(1));
+                return;
+            }
+            uint32_t cf = 0;
+            const auto has = [&](char c) { return m_caps.find(c) != std::string::npos; };
+            if (has('f'))
+                cf |= cf_safe_flist;
+            if (has('x'))
+                cf |= cf_avoid_xattr;
+            if (has('C'))
+                cf |= cf_seed_fix;
+            if (has('I'))
+                cf |= cf_inplace_partial;
+            if (has('u'))
+                cf |= cf_id0_names;
+            if (!has('v'))
+            {
+                fail("this server takes rsync 3.2 and later, which negotiate their checksum");
+                return;
+            }
+            cf |= cf_varint_flags;
+            m_caps_flags = cf;
+            m_w.varint(static_cast<int32_t>(cf));
+            // The checksums, and the compressions where -z asked for one: MD5 alone, none of them.
+            m_w.vstring("md5");
+            if (m_compress)
+                m_w.vstring("none");
+            m_out.send(m_w.take());
+            m_stage = stage::strings;
+            continue;
+        }
+        if (m_stage == stage::strings)
+        {
+            rsync::reader r(m_raw);
+            std::string sums, zips;
+            if (!r.vstring(sums, 1024) || (m_compress && !r.vstring(zips, 1024)))
+                return;
+            m_raw.erase(0, r.used());
+            if (sums.find("md5") == std::string::npos)
+            {
+                fail("the client offers no checksum this server has (MD5)");
+                return;
+            }
+            m_w.i32(static_cast<int32_t>(m_seed));
+            m_out.send(m_w.take());
+            m_muxed_in = true;
+            // A sender reads the client's filter rules always, a receiver where it deletes by them.
+            m_stage = m_sender || m_delete ? stage::filters : stage::flist;
+            continue;
+        }
+        if (!take_raw())
+            return;
+        bool progressed = false;
+        switch (m_stage)
+        {
+            case stage::filters:
+                progressed = read_filters();
+                break;
+            case stage::flist:
+                progressed = read_flist();
+                break;
+            case stage::ids:
+                progressed = read_ids();
+                break;
+            case stage::files:
+                progressed = read_files();
+                break;
+            case stage::sending:
+                progressed = serve_requests();
+                break;
+            case stage::goodbye:
+            {
+                rsync::reader r(m_in);
+                auto st = m_rd_ndx;
+                int32_t n = 0;
+                if (!r.ndx(st, n))
+                    return;
+                m_in.erase(0, r.used());
+                m_rd_ndx = st;
+                progressed = true;
+                if (m_sender)
+                {
+                    // The client's goodbye, ours back, and its last.
+                    if (++m_dones_in == 1)
+                    {
+                        m_w.ndx(rsync::ndx_done);
+                        put(m_w.take());
+                    }
+                    else
+                        finish(m_failed ? 23 : 0);
+                }
+                else
+                    finish(m_failed ? 23 : 0);
+                break;
+            }
+            default:
+                return;
+        }
+        if (!progressed)
+            return;
+    }
+}
+
+// ─── receiving ──────────────────────────────────────────────────────────────
+
+bool rsync_server::read_filters()
+{
+    // The client's filter rules, each a length and its text, ended by a length of 0.
+    while (true)
+    {
+        if (m_in.size() < 4)
+            return false;
+        rsync::reader r(m_in);
+        int32_t len = 0;
+        r.i32(len);
+        if (len < 0 || len > 4096)
+        {
+            fail("a filter rule that is none");
+            return false;
+        }
+        if (len == 0)
+        {
+            m_in.erase(0, 4);
+            break;
+        }
+        if (m_in.size() < 4 + static_cast<size_t>(len))
+            return false;
+        m_filters.emplace_back(m_in.substr(4, static_cast<size_t>(len)));
+        m_in.erase(0, 4 + static_cast<size_t>(len));
+    }
+    if (m_sender)
+    {
+        m_busy = true;
+        build_list(0);
+        return false;
+    }
+    m_stage = stage::flist;
+    return true;
+}
+
+bool rsync_server::read_flist()
+{
+    while (true)
+    {
+        rsync::reader r(m_in);
+        int32_t flags = 0;
+        if (!r.varint(flags))
+            return false;
+        if (flags == 0)
+        {
+            int32_t err = 0;
+            if (!r.varint(err))
+                return false;
+            m_in.erase(0, r.used());
+            m_ids_left = (m_owner && !m_numeric ? 1 : 0) + (m_group && !m_numeric ? 1 : 0);
+            m_stage = stage::ids;
+            return true;
+        }
+        const auto xf = static_cast<uint32_t>(flags);
+        uint8_t l1 = 0;
+        int32_t l2 = 0;
+        if (xf & x_same_name)
+        {
+            if (!r.u8(l1))
+                return false;
+        }
+        if (xf & x_long_name)
+        {
+            if (!r.varint(l2))
+                return false;
+        }
+        else
+        {
+            uint8_t b = 0;
+            if (!r.u8(b))
+                return false;
+            l2 = b;
+        }
+        std::string_view tail;
+        if (l1 > m_last_name.size() || l2 < 0 || l2 > 4096 || !r.raw(static_cast<size_t>(l2), tail))
+        {
+            if (l1 > m_last_name.size() || l2 < 0 || l2 > 4096)
+                fail("a file list entry whose name is none");
+            return false;
+        }
+        entry e;
+        e.name = m_last_name.substr(0, l1) + std::string(tail);
+        if (xf & (x_hlinked | x_hlink_first))
+        {
+            fail("hard links are not kept on this drive");
+            return false;
+        }
+        int64_t size = 0;
+        if (!r.varlong(size, 3))
+            return false;
+        e.size = static_cast<uint64_t>(std::max<int64_t>(0, size));
+        const entry* prev = m_list.empty() ? nullptr : &m_list.back();
+        if (!(xf & x_same_time))
+        {
+            if (!r.varlong(e.mtime, 4))
+                return false;
+        }
+        else
+            e.mtime = prev ? prev->mtime : 0;
+        if (xf & x_mod_nsec)
+        {
+            int32_t ns = 0;
+            if (!r.varint(ns))
+                return false;
+        }
+        if (!(xf & x_same_mode))
+        {
+            int32_t m = 0;
+            if (!r.i32(m))
+                return false;
+            e.mode = static_cast<uint32_t>(m);
+        }
+        else
+            e.mode = prev ? prev->mode : 0;
+        if (m_owner && !(xf & x_same_uid))
+        {
+            int32_t id = 0;
+            if (!r.varint(id))
+                return false;
+            if (xf & x_user_name)
+            {
+                uint8_t n = 0;
+                std::string_view nm;
+                if (!r.u8(n) || !r.raw(n, nm))
+                    return false;
+            }
+        }
+        if (m_group && !(xf & x_same_gid))
+        {
+            int32_t id = 0;
+            if (!r.varint(id))
+                return false;
+            if (xf & x_group_name)
+            {
+                uint8_t n = 0;
+                std::string_view nm;
+                if (!r.u8(n) || !r.raw(n, nm))
+                    return false;
+            }
+        }
+        // A device or a special file's numbers, which a drive keeps no such file for.
+        if ((e.mode & s_ifmt) == 0020000 || (e.mode & s_ifmt) == 0060000)
+        {
+            int32_t major = 0, minor = 0;
+            if (!(xf & x_same_rdev_major) && !r.varint(major))
+                return false;
+            if (!r.varint(minor))
+                return false;
+        }
+        if (m_links && is_link(e.mode))
+        {
+            int32_t n = 0;
+            std::string_view to;
+            if (!r.varint(n) || n < 0 || n > 4096 || !r.raw(static_cast<size_t>(n), to))
+                return false;
+            e.link = std::string(to);
+        }
+        if (m_checksum && is_reg(e.mode))
+        {
+            std::string_view sum;
+            if (!r.raw(16, sum))
+                return false;
+        }
+        m_in.erase(0, r.used());
+        m_last_name = e.name;
+        // A name that climbs, or begins at the root, is refused, as rsync's own receiver refuses it.
+        if (e.name.empty() || e.name.front() == '/' || e.name == ".." || e.name.starts_with("../") ||
+            e.name.find("/../") != std::string::npos || e.name.ends_with("/.."))
+        {
+            fail("a file name that leaves the destination: " + e.name);
+            return false;
+        }
+        e.top = (xf & x_top_dir) != 0;
+        m_list.push_back(std::move(e));
+        if (m_list.size() > max_entries)
+        {
+            fail("more than a million files in one run");
+            return false;
+        }
+    }
+}
+
+bool rsync_server::read_ids()
+{
+    // Each id list: an id and its name, ended by 0, then the name of id 0 where the client sends it.
+    while (m_ids_left > 0)
+    {
+        rsync::reader r(m_in);
+        while (true)
+        {
+            int32_t id = 0;
+            if (!r.varint(id))
+                return false;
+            if (id == 0)
+                break;
+            uint8_t n = 0;
+            std::string_view nm;
+            if (!r.u8(n) || !r.raw(n, nm))
+                return false;
+        }
+        if (m_caps_flags & cf_id0_names)
+        {
+            uint8_t n = 0;
+            std::string_view nm;
+            if (!r.u8(n) || !r.raw(n, nm))
+                return false;
+        }
+        m_in.erase(0, r.used());
+        --m_ids_left;
+    }
+    // Both sides number the entries in rsync's order.
+    std::stable_sort(m_list.begin(), m_list.end(), before);
+    m_list.erase(std::unique(m_list.begin(), m_list.end(),
+                             [](const entry& a, const entry& b) { return a.name == b.name; }),
+                 m_list.end());
+    if (!resolve_path(m_store, m_who, m_args.back(), m_dest, true))
+    {
+        fail(m_args.back() + ": the destination is no share of yours");
+        return false;
+    }
+    m_stage = stage::generate;
+    m_busy = true;
+    // One file and a destination that is no folder: the file goes to the destination's name.
+    const bool one_file = m_list.size() == 1 && !is_dir(m_list[0].mode);
+    if (m_dest.root || m_dest.share_root)
+    {
+        m_dest_is_dir = true;
+        generate(0);
+        return false;
+    }
+    auto alive = m_alive;
+    m_store.stat(m_who, m_dest.share, m_dest.key, [this, alive, one_file](fs::node n)
+    {
+        if (!*alive)
+            return;
+        m_dest_is_dir = !(one_file && (n.err != fs::fs_err::ok || !n.directory));
+        if (!m_dest_is_dir)
+        {
+            generate(0);
+            return;
+        }
+        if (n.err == fs::fs_err::ok && n.directory)
+        {
+            generate(0);
+            return;
+        }
+        m_store.make_folder(m_who, m_dest.share, m_dest.key, [this, alive](fs::fs_err e)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok && e != fs::fs_err::exists)
+            {
+                fail(m_args.back() + ": the destination folder cannot be made");
+                return;
+            }
+            generate(0);
+        });
+    });
+    return false;
+}
+
+// The drive's key of an entry under the destination.
+std::string rsync_server::key_of_entry(const entry& e) const
+{
+    if (!m_dest_is_dir)
+        return m_dest.key;
+    std::string base = m_dest.key;
+    if (!base.empty() && base.back() != '/')
+        base += '/';
+    return e.name == "." ? base : base + e.name + (is_dir(e.mode) ? "/" : "");
+}
+
+bool rsync_server::dest_target(const entry& e, target& t, bool folder) const
+{
+    if (!m_dest_is_dir)
+    {
+        t = m_dest;
+        return true;
+    }
+    const std::string path = m_dest.path == "/" ? "/" + e.name : m_dest.path + "/" + e.name;
+    return resolve_path(m_store, m_who, e.name == "." ? m_dest.path : path, t, folder);
+}
+
+// The entries one after the other: folders made, links set, files asked for where they differ.
+void rsync_server::generate(size_t i)
+{
+    if (m_stage == stage::done)
+        return;
+    if (i == m_list.size())
+    {
+        // The end of the first phase; the client then sends what was asked for.
+        m_w.ndx(rsync::ndx_done);
+        put(m_w.take());
+        m_stage = stage::files;
+        m_busy = false;
+        run();
+        kick();
+        return;
+    }
+    const entry& e = m_list[i];
+    auto alive = m_alive;
+    const auto next = [this, alive, i]()
+    {
+        if (*alive)
+            generate(i + 1);
+    };
+    target t;
+    if (!dest_target(e, t, is_dir(e.mode)))
+    {
+        put_msg(rsync::msg_error, "rsync: " + e.name + ": no name this drive can keep\n");
+        m_failed = true;
+        next();
+        return;
+    }
+    const auto itemize = [this, i](uint16_t iflags)
+    {
+        m_w.ndx(static_cast<int32_t>(i));
+        m_w.u8(static_cast<uint8_t>(iflags));
+        m_w.u8(static_cast<uint8_t>(iflags >> 8));
+        put(m_w.take());
+    };
+    if (is_dir(e.mode))
+    {
+        if (t.root || t.share_root || e.name == ".")
+        {
+            delete_extras(i, next);
+            return;
+        }
+        if (t.share.read_only)
+        {
+            put_msg(rsync::msg_error, "rsync: " + e.name + ": the share is read-only\n");
+            m_failed = true;
+            next();
+            return;
+        }
+        m_store.make_folder(m_who, t.share, t.key, [this, alive, i, itemize, next](fs::fs_err err)
+        {
+            if (!*alive)
+                return;
+            if (err == fs::fs_err::ok)
+                itemize(it_local_change | it_is_new);
+            else if (err != fs::fs_err::exists)
+            {
+                put_msg(rsync::msg_error, "rsync: " + m_list[i].name + ": the folder cannot be made\n");
+                m_failed = true;
+            }
+            delete_extras(i, next);
+        });
+        return;
+    }
+    if (t.root || t.share_root)
+    {
+        next();
+        return;
+    }
+    if (is_link(e.mode))
+    {
+        if (!m_links || m_dry)
+        {
+            next();
+            return;
+        }
+        const std::string to = e.link;
+        m_store.stage(m_who, t.share, t.key, false, [this, alive, t, to, itemize, next](fs::fs_err err, std::shared_ptr<fs::staging> st)
+        {
+            if (!*alive)
+                return;
+            if (err != fs::fs_err::ok || !st)
+            {
+                next();
+                return;
+            }
+            st->commit([this, alive, t, to, st, itemize, next](fs::fs_err ce)
+            {
+                if (!*alive)
+                    return;
+                if (ce != fs::fs_err::ok)
+                {
+                    next();
+                    return;
+                }
+                m_store.set_link(m_who, t.share, t.key, (to.starts_with("/") ? "abs:" : "rel:") + to,
+                                 [alive, itemize, next](fs::fs_err)
+                {
+                    if (!*alive)
+                        return;
+                    itemize(it_local_change | it_is_new | it_report_change);
+                    next();
+                });
+            });
+        });
+        return;
+    }
+    if (!is_reg(e.mode))
+    {
+        next();
+        return;
+    }
+    generate_file(i, t, next);
+}
+
+void rsync_server::generate_file(size_t i, const target& t, std::function<void()> next)
+{
+    auto alive = m_alive;
+    m_store.stat(m_who, t.share, t.key, [this, alive, i, t, next](fs::node n)
+    {
+        if (!*alive)
+            return;
+        const entry& e = m_list[i];
+        const bool exists = n.err == fs::fs_err::ok && !n.directory;
+        const auto ask = [this, i, exists, next]()
+        {
+            const entry& f = m_list[i];
+            if (m_dry)
+            {
+                next();
+                return;
+            }
+            m_w.ndx(static_cast<int32_t>(i));
+            const uint16_t iflags = static_cast<uint16_t>(it_transfer | (exists ? it_report_size | it_report_time : it_is_new));
+            m_w.u8(static_cast<uint8_t>(iflags));
+            m_w.u8(static_cast<uint8_t>(iflags >> 8));
+            // No blocks of a basis: the client sends the file whole.
+            for (int k = 0; k < 4; ++k)
+                m_w.i32(0);
+            put(m_w.take());
+            m_total_size += f.size;
+            next();
+        };
+        if (!exists || m_ignore_times || n.size != e.size)
+        {
+            ask();
+            return;
+        }
+        // The same size: the same time too (the one rsync last kept, or the object's), and the file is as it is.
+        m_store.xattrs(m_who, t.share, t.key, [this, alive, i, n, ask, next](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa)
+        {
+            if (!*alive)
+                return;
+            int64_t kept = n.mtime_ms / 1000;
+            if (xe == fs::fs_err::ok)
+                mtime_of(xa, kept);
+            if (m_times && kept == m_list[i].mtime)
+                next();
+            else
+                ask();
+        });
+    });
+}
+
+// With --delete: what the destination folder of entry `dir` holds that the list does not name, removed.
+void rsync_server::delete_extras(size_t dir, std::function<void()> next)
+{
+    if (!m_delete || m_dry || !m_filters.empty() || !(m_recursive || m_dirs))
+    {
+        next();
+        return;
+    }
+    const entry& d = m_list[dir];
+    const std::string prefix = d.name == "." ? std::string() : d.name + "/";
+    std::set<std::string> named;
+    for (const entry& e : m_list)
+        if (e.name.size() > prefix.size() && e.name.compare(0, prefix.size(), prefix) == 0 &&
+            e.name.find('/', prefix.size()) == std::string::npos)
+            named.insert(e.name.substr(prefix.size()));
+    target t;
+    if (!dest_target(d, t, true))
+    {
+        next();
+        return;
+    }
+    struct pass
+    {
+        std::vector<std::string> gone;
+        std::vector<bool> folder;
+        std::string cursor;
+    };
+    auto p = std::make_shared<pass>();
+    auto alive = m_alive;
+    auto page = std::make_shared<std::function<void()>>();
+    auto remove_all = std::make_shared<std::function<void(size_t)>>();
+    *remove_all = [this, alive, t, p, next, remove_all](size_t k)
+    {
+        if (!*alive)
+            return;
+        if (k == p->gone.size())
+        {
+            next();
+            return;
+        }
+        std::string key = t.key;
+        if (!key.empty() && key.back() != '/')
+            key += '/';
+        key += p->gone[k] + (p->folder[k] ? "/" : "");
+        m_store.remove(m_who, t.share, key, p->folder[k], [alive, k, remove_all](fs::fs_err)
+        {
+            if (*alive)
+                (*remove_all)(k + 1);
+        });
+    };
+    *page = [this, alive, t, p, named, page, remove_all]()
+    {
+        m_store.list(m_who, t.share, t.key, p->cursor, 1000,
+                     [alive, p, named, page, remove_all](fs::fs_err e, std::vector<fs::entry> got, std::string nx)
+        {
+            if (!*alive)
+                return;
+            if (e == fs::fs_err::ok)
+                for (const fs::entry& x : got)
+                    if (!named.contains(x.name))
+                    {
+                        p->gone.push_back(x.name);
+                        p->folder.push_back(x.n.directory);
+                    }
+            if (e == fs::fs_err::ok && !nx.empty())
+            {
+                p->cursor = std::move(nx);
+                (*page)();
+                return;
+            }
+            (*remove_all)(0);
+        });
+    };
+    (*page)();
+}
+
+bool rsync_server::read_files()
+{
+    while (!m_busy)
+    {
+        if (m_in_file)
+        {
+            // Tokens: a literal's length and its bytes, 0 at the end, then the file's MD5.
+            rsync::reader r(m_in);
+            int32_t tok = 0;
+            if (!r.i32(tok))
+                return false;
+            if (tok < 0)
+            {
+                fail("the client sent a block this server did not offer");
+                return false;
+            }
+            if (tok == 0)
+            {
+                std::string_view sum;
+                if (!r.raw(16, sum))
+                    return false;
+                const std::string want(sum);
+                m_in.erase(0, r.used());
+                m_in_file = false;
+                file_done(m_md5 && m_md5->end() == want);
+                return true;
+            }
+            if (static_cast<size_t>(tok) > (1u << 20))
+            {
+                fail("a piece of a file larger than a MiB");
+                return false;
+            }
+            std::string_view bytes;
+            if (!r.raw(static_cast<size_t>(tok), bytes))
+                return false;
+            std::string piece(bytes);
+            m_in.erase(0, r.used());
+            m_md5->add(piece);
+            write_piece(std::move(piece), [this]() { run(); });
+            return true;
+        }
+        rsync::reader r(m_in);
+        auto st = m_rd_ndx;
+        int32_t n = 0;
+        if (!r.ndx(st, n))
+            return false;
+        if (n == rsync::ndx_done)
+        {
+            m_in.erase(0, r.used());
+            m_rd_ndx = st;
+            answer_done();
+            return true;
+        }
+        uint8_t lo = 0, hi = 0;
+        if (!r.u8(lo) || !r.u8(hi))
+            return false;
+        const auto iflags = static_cast<uint16_t>(lo | hi << 8);
+        if (iflags & it_basis_follows)
+        {
+            uint8_t b = 0;
+            if (!r.u8(b))
+                return false;
+        }
+        if (iflags & it_xname_follows)
+        {
+            std::string x;
+            if (!r.vstring(x, 4096))
+                return false;
+        }
+        if (n < 0 || static_cast<size_t>(n) >= m_list.size())
+        {
+            fail("an index the file list does not have");
+            return false;
+        }
+        if (!(iflags & it_transfer))
+        {
+            // The client's echo of what the generator said of an entry.
+            m_in.erase(0, r.used());
+            m_rd_ndx = st;
+            continue;
+        }
+        int32_t count = 0, blength = 0, s2 = 0, rem = 0;
+        if (!r.i32(count) || !r.i32(blength) || !r.i32(s2) || !r.i32(rem))
+            return false;
+        m_in.erase(0, r.used());
+        m_rd_ndx = st;
+        m_file = static_cast<size_t>(n);
+        m_file_off = 0;
+        m_md5 = std::make_shared<md5_state>();
+        target t;
+        if (!dest_target(m_list[m_file], t, false) || t.share.read_only)
+        {
+            fail(m_list[m_file].name + ": cannot be written here");
+            return false;
+        }
+        m_busy = true;
+        auto alive = m_alive;
+        m_store.stage(m_who, t.share, t.key, false, [this, alive](fs::fs_err e, std::shared_ptr<fs::staging> sg)
+        {
+            if (!*alive)
+                return;
+            m_busy = false;
+            if (e != fs::fs_err::ok || !sg)
+            {
+                fail(m_list[m_file].name + ": cannot be written here");
+                return;
+            }
+            m_staging = std::move(sg);
+            m_in_file = true;
+            run();
+            kick();
+        });
+        return false;
+    }
+    return false;
+}
+
+void rsync_server::write_piece(std::string bytes, std::function<void()> then)
+{
+    m_busy = true;
+    auto alive = m_alive;
+    auto held = std::make_shared<std::string>(std::move(bytes));
+    const uint64_t off = m_file_off;
+    m_file_off += held->size();
+    m_staging->write_kept(off, *held, held, [this, alive, then](fs::fs_err e)
+    {
+        if (!*alive)
+            return;
+        m_busy = false;
+        if (e != fs::fs_err::ok)
+        {
+            fail(m_list[m_file].name + ": the write failed");
+            return;
+        }
+        then();
+        kick();
+    });
+}
+
+void rsync_server::file_done(bool sum_ok)
+{
+    auto sg = std::exchange(m_staging, {});
+    if (!sum_ok)
+    {
+        // A file whose bytes are not what the client read: not kept, said, and the run ends in error.
+        put_msg(rsync::msg_error, "rsync: " + m_list[m_file].name + ": its checksum did not match; not kept\n");
+        m_failed = true;
+        return;
+    }
+    m_busy = true;
+    auto alive = m_alive;
+    const size_t i = m_file;
+    sg->commit([this, alive, sg, i](fs::fs_err e)
+    {
+        if (!*alive)
+            return;
+        target t;
+        dest_target(m_list[i], t, false);
+        const auto done = [this, alive]()
+        {
+            if (!*alive)
+                return;
+            m_busy = false;
+            run();
+            kick();
+        };
+        if (e != fs::fs_err::ok)
+        {
+            put_msg(rsync::msg_error, "rsync: " + m_list[i].name + ": cannot be kept (" +
+                                          std::to_string(static_cast<int>(e)) + ")\n");
+            m_failed = true;
+            done();
+            return;
+        }
+        // Its time as the client had it, then its permissions.
+        const auto perms = [this, alive, t, i, done]()
+        {
+            if (!m_perms)
+            {
+                done();
+                return;
+            }
+            m_store.set_posix(m_who, t.share, t.key, true, m_list[i].mode & 07777, false, 0, 0,
+                              [done](fs::fs_err) { done(); });
+        };
+        if (!m_times)
+        {
+            perms();
+            return;
+        }
+        m_store.set_xattr(m_who, t.share, t.key, "mtime", std::to_string(m_list[i].mtime),
+                          [perms](fs::fs_err) { perms(); });
+    });
+}
+
+// The client ended a phase: the next of ours, and after its last the goodbye.
+void rsync_server::answer_done()
+{
+    ++m_dones_in;
+    m_w.ndx(rsync::ndx_done);
+    put(m_w.take());
+    if (m_dones_in >= 4)
+        finish(m_failed ? 23 : 0);
+}
+
+// ─── sending ────────────────────────────────────────────────────────────────
+
+void rsync_server::with_mtime(entry e, std::function<void(entry)> then)
+{
+    if (!is_reg(e.mode))
+    {
+        then(std::move(e));
+        return;
+    }
+    auto alive = m_alive;
+    const target t = e.where;
+    m_store.xattrs(m_who, t.share, t.key, [alive, e = std::move(e), then](fs::fs_err xe, std::vector<std::pair<std::string, std::string>> xa) mutable
+    {
+        if (!*alive)
+            return;
+        if (xe == fs::fs_err::ok)
+            mtime_of(xa, e.mtime);
+        then(std::move(e));
+    });
+}
+
+void rsync_server::build_list(size_t arg)
+{
+    if (arg == m_args.size())
+    {
+        std::stable_sort(m_list.begin(), m_list.end(), before);
+        m_list.erase(std::unique(m_list.begin(), m_list.end(),
+                                 [](const entry& a, const entry& b) { return a.name == b.name; }),
+                     m_list.end());
+        send_list();
+        return;
+    }
+    std::string path = m_args[arg];
+    const bool contents = path.ends_with("/") || path == "." || path.ends_with("/.");
+    target t;
+    if (!resolve_path(m_store, m_who, path, t))
+    {
+        put_msg(rsync::msg_error, "rsync: " + path + ": no such share or file\n");
+        m_failed = true;
+        build_list(arg + 1);
+        return;
+    }
+    auto alive = m_alive;
+    const auto folder = [this, alive, arg, t, contents](bool)
+    {
+        entry top;
+        const size_t slash = t.path.rfind('/');
+        const std::string base = t.path == "/" ? std::string(".") : t.path.substr(slash + 1);
+        top.name = contents ? "." : base;
+        top.mode = s_ifdir | 0755;
+        top.top = true;
+        top.where = t;
+        if (!m_recursive && !m_dirs && !contents)
+        {
+            put_msg(rsync::msg_info, "skipping directory " + base + "\n");
+            build_list(arg + 1);
+            return;
+        }
+        m_list.push_back(top);
+        if (!m_recursive)
+        {
+            build_list(arg + 1);
+            return;
+        }
+        walk(t, contents ? std::string() : base + "/", [this, alive, arg](bool)
+        {
+            if (*alive)
+                build_list(arg + 1);
+        });
+    };
+    if (t.root || t.share_root)
+    {
+        folder(true);
+        return;
+    }
+    m_store.stat(m_who, t.share, t.key, [this, alive, arg, t, folder](fs::node n)
+    {
+        if (!*alive)
+            return;
+        if (n.err != fs::fs_err::ok)
+        {
+            put_msg(rsync::msg_error, "rsync: " + t.path + ": no such file\n");
+            m_failed = true;
+            build_list(arg + 1);
+            return;
+        }
+        if (n.directory)
+        {
+            folder(true);
+            return;
+        }
+        entry e;
+        e.name = t.path.substr(t.path.rfind('/') + 1);
+        e.mode = (n.link.empty() ? s_ifreg : s_iflnk) | (n.has_posix ? (n.mode & 07777) : 0644);
+        e.size = n.size;
+        e.mtime = n.mtime_ms / 1000;
+        e.link = n.link.size() > 4 ? n.link.substr(4) : std::string();
+        e.where = t;
+        with_mtime(std::move(e), [this, alive, arg](entry got)
+        {
+            if (!*alive)
+                return;
+            m_list.push_back(std::move(got));
+            build_list(arg + 1);
+        });
+    });
+}
+
+// The entries under folder `t`, named under `name` ("" for the top's contents), folders walked in turn.
+void rsync_server::walk(target t, std::string name, std::function<void(bool)> done)
+{
+    struct pass
+    {
+        target t;
+        std::string name, cursor;
+        std::vector<fs::entry> got;
+    };
+    auto p = std::make_shared<pass>();
+    p->t = std::move(t);
+    if (!p->t.key.empty() && p->t.key.back() != '/')
+        p->t.key += '/';
+    p->name = std::move(name);
+    auto alive = m_alive;
+    auto page = std::make_shared<std::function<void()>>();
+    auto each = std::make_shared<std::function<void(size_t)>>();
+    *each = [this, alive, p, each, done](size_t k)
+    {
+        if (!*alive)
+            return;
+        if (k == p->got.size() || m_list.size() > max_entries)
+        {
+            done(m_list.size() <= max_entries);
+            return;
+        }
+        const fs::entry& x = p->got[k];
+        entry e;
+        e.name = p->name + x.name;
+        e.where = p->t;
+        e.where.key = p->t.key + x.name + (x.n.directory ? "/" : "");
+        e.where.path = (p->t.path == "/" ? std::string() : p->t.path) + "/" + x.name;
+        e.where.root = e.where.share_root = false;
+        e.size = x.n.directory ? 0 : x.n.size;
+        e.mtime = x.n.mtime_ms / 1000;
+        if (x.n.directory)
+        {
+            e.mode = s_ifdir | 0755;
+            m_list.push_back(e);
+            walk(e.where, e.name + "/", [alive, each, k](bool)
+            {
+                if (*alive)
+                    (*each)(k + 1);
+            });
+            return;
+        }
+        const bool link = !x.n.link.empty();
+        if (link && !m_links)
+        {
+            (*each)(k + 1);
+            return;
+        }
+        e.mode = (link ? s_iflnk | 0777 : s_ifreg | (x.n.has_posix ? (x.n.mode & 07777) : 0644));
+        e.link = link && x.n.link.size() > 4 ? x.n.link.substr(4) : std::string();
+        with_mtime(std::move(e), [this, alive, each, k](entry got)
+        {
+            if (!*alive)
+                return;
+            m_list.push_back(std::move(got));
+            (*each)(k + 1);
+        });
+    };
+    *page = [this, alive, p, page, each]()
+    {
+        m_store.list(m_who, p->t.share, p->t.key, p->cursor, 1000,
+                     [alive, p, page, each](fs::fs_err e, std::vector<fs::entry> got, std::string nx)
+        {
+            if (!*alive)
+                return;
+            if (e == fs::fs_err::ok)
+                for (auto& x : got)
+                    p->got.push_back(std::move(x));
+            if (e == fs::fs_err::ok && !nx.empty())
+            {
+                p->cursor = std::move(nx);
+                (*page)();
+                return;
+            }
+            (*each)(0);
+        });
+    };
+    (*page)();
+}
+
+void rsync_server::send_list()
+{
+    std::string last;
+    for (size_t i = 0; i < m_list.size(); ++i)
+    {
+        const entry& e = m_list[i];
+        uint32_t xf = 0;
+        if (e.top && is_dir(e.mode))
+            xf |= x_top_dir;
+        if (i > 0 && (m_owner || m_group))
+            xf |= (m_owner ? x_same_uid : 0) | (m_group ? x_same_gid : 0);
+        // The part of its name it shares with the one before.
+        size_t l1 = 0;
+        while (l1 < last.size() && l1 < e.name.size() && l1 < 255 && last[l1] == e.name[l1])
+            ++l1;
+        if (l1)
+            xf |= x_same_name;
+        const size_t l2 = e.name.size() - l1;
+        if (l2 > 255)
+            xf |= x_long_name;
+        m_w.varint(static_cast<int32_t>(xf ? xf : x_extended));
+        if (xf & x_same_name)
+            m_w.u8(static_cast<uint8_t>(l1));
+        if (xf & x_long_name)
+            m_w.varint(static_cast<int32_t>(l2));
+        else
+            m_w.u8(static_cast<uint8_t>(l2));
+        m_w.raw(std::string_view(e.name).substr(l1));
+        m_w.varlong(static_cast<int64_t>(e.size), 3);
+        m_w.varlong(e.mtime, 4);
+        m_w.i32(static_cast<int32_t>(e.mode));
+        if (m_owner && i == 0)
+            m_w.varint(static_cast<int32_t>(m_uid));
+        if (m_group && i == 0)
+            m_w.varint(static_cast<int32_t>(m_gid));
+        if (m_links && is_link(e.mode))
+        {
+            m_w.varint(static_cast<int32_t>(e.link.size()));
+            m_w.raw(e.link);
+        }
+        last = e.name;
+        if (is_reg(e.mode))
+            m_total_size += e.size;
+    }
+    m_w.varint(0);
+    m_w.varint(0);
+    // The id lists: none, the client keeps the numbers (and the name of 0 where it asks for one).
+    for (int k = 0; k < (m_owner && !m_numeric ? 1 : 0) + (m_group && !m_numeric ? 1 : 0); ++k)
+    {
+        m_w.varint(0);
+        if (m_caps_flags & cf_id0_names)
+            m_w.vstring("root");
+    }
+    put(m_w.take());
+    m_stage = stage::sending;
+    m_busy = false;
+    run();
+    kick();
+}
+
+bool rsync_server::serve_requests()
+{
+    while (!m_busy)
+    {
+        rsync::reader r(m_in);
+        auto st = m_rd_ndx;
+        int32_t n = 0;
+        if (!r.ndx(st, n))
+            return false;
+        if (n == rsync::ndx_done)
+        {
+            m_in.erase(0, r.used());
+            m_rd_ndx = st;
+            if (++m_phase > 2)
+            {
+                // The end of the files, the totals, and the client's goodbye.
+                m_w.ndx(rsync::ndx_done);
+                m_w.varlong(0, 3);
+                m_w.varlong(static_cast<int64_t>(m_total_size), 3);
+                m_w.varlong(static_cast<int64_t>(m_total_size), 3);
+                m_w.varlong(0, 3);
+                m_w.varlong(0, 3);
+                put(m_w.take());
+                m_stage = stage::goodbye;
+                m_dones_in = 0;
+                return true;
+            }
+            m_w.ndx(rsync::ndx_done);
+            put(m_w.take());
+            continue;
+        }
+        uint8_t lo = 0, hi = 0;
+        if (!r.u8(lo) || !r.u8(hi))
+            return false;
+        const auto iflags = static_cast<uint16_t>(lo | hi << 8);
+        std::string head;
+        {
+            rsync::writer hw;
+            hw.u8(lo);
+            hw.u8(hi);
+            if (iflags & it_basis_follows)
+            {
+                uint8_t b = 0;
+                if (!r.u8(b))
+                    return false;
+                hw.u8(b);
+            }
+            if (iflags & it_xname_follows)
+            {
+                std::string x;
+                if (!r.vstring(x, 4096))
+                    return false;
+                hw.vstring(x);
+            }
+            head = hw.take();
+        }
+        if (n < 0 || static_cast<size_t>(n) >= m_list.size())
+        {
+            fail("an index the file list does not have");
+            return false;
+        }
+        if (!(iflags & it_transfer))
+        {
+            m_in.erase(0, r.used());
+            m_rd_ndx = st;
+            m_w.ndx(n);
+            m_w.raw(head);
+            put(m_w.take());
+            continue;
+        }
+        int32_t count = 0, blength = 0, s2 = 0, rem = 0;
+        if (!r.i32(count) || !r.i32(blength) || !r.i32(s2) || !r.i32(rem))
+            return false;
+        if (count < 0 || count > (1 << 24) || s2 < 0 || s2 > 16 || blength < 0 || blength > (1 << 17))
+        {
+            fail("block sums that are none");
+            return false;
+        }
+        auto sums = std::make_shared<std::vector<std::pair<uint32_t, std::string>>>();
+        sums->reserve(static_cast<size_t>(count));
+        for (int32_t k = 0; k < count; ++k)
+        {
+            int32_t s1 = 0;
+            std::string_view strong;
+            if (!r.i32(s1) || !r.raw(static_cast<size_t>(s2), strong))
+                return false;
+            sums->emplace_back(static_cast<uint32_t>(s1), std::string(strong));
+        }
+        m_in.erase(0, r.used());
+        m_rd_ndx = st;
+        // The head as it came, with the sums' head after it.
+        rsync::writer sh;
+        sh.i32(count);
+        sh.i32(blength);
+        sh.i32(s2);
+        sh.i32(rem);
+        head += sh.take();
+        m_busy = true;
+        send_file(static_cast<size_t>(n), iflags, std::move(head), sums, blength, rem);
+        return false;
+    }
+    return false;
+}
+
+// A file read whole where the client offered blocks (it is matched against them), else read and sent a piece at a
+// time; tokens as rsync's simple_send_token writes them, the file's MD5 after.
+void rsync_server::send_file(size_t ndx, uint16_t iflags, std::string head,
+                             std::shared_ptr<std::vector<std::pair<uint32_t, std::string>>> sums, int32_t blength,
+                             int32_t remainder)
+{
+    (void)iflags;
+    const entry& e = m_list[ndx];
+    m_w.ndx(static_cast<int32_t>(ndx));
+    m_w.raw(head);
+    put(m_w.take());
+    auto alive = m_alive;
+    auto md5 = std::make_shared<md5_state>();
+    const target t = e.where;
+    const uint64_t size = e.size;
+    const bool delta = !sums->empty() && blength > 0 && size <= delta_max;
+    auto whole = std::make_shared<std::string>();
+    auto off = std::make_shared<uint64_t>(0);
+    auto step = std::make_shared<std::function<void()>>();
+    const auto end_file = [this, alive, md5]()
+    {
+        m_w.i32(0);
+        m_w.raw(md5->end());
+        put(m_w.take());
+        m_busy = false;
+        run();
+        kick();
+    };
+    const auto matched = [this, alive, md5, whole, sums, blength, remainder, end_file]()
+    {
+        // The client's blocks by their rolling sum; the file searched a byte at a time where none matches.
+        std::unordered_multimap<uint32_t, size_t> by;
+        by.reserve(sums->size());
+        for (size_t k = 0; k < sums->size(); ++k)
+            by.emplace((*sums)[k].first, k);
+        const std::string& f = *whole;
+        md5->add(f);
+        const size_t bl = static_cast<size_t>(blength);
+        const size_t last_len = remainder ? static_cast<size_t>(remainder) : bl;
+        size_t lit = 0, i = 0;
+        const auto literal = [this](std::string_view bytes)
+        {
+            while (!bytes.empty())
+            {
+                const size_t n = std::min(bytes.size(), chunk);
+                m_w.i32(static_cast<int32_t>(n));
+                m_w.raw(bytes.substr(0, n));
+                bytes.remove_prefix(n);
+            }
+        };
+        const auto byte = [&f](size_t at) {
+            return static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(f[at])));
+        };
+        // A block's sums at `i`, rolled on a byte at a time (s1 the bytes' sum, s2 the sum of the running sums).
+        const auto match_at = [&](size_t at, size_t len) -> int64_t
+        {
+            const uint32_t s = sum1(f.data() + at, len);
+            const auto range = by.equal_range(s);
+            for (auto it = range.first; it != range.second; ++it)
+            {
+                const size_t k = it->second;
+                if ((k + 1 == sums->size() ? last_len : bl) != len)
+                    continue;
+                const std::string& strong = (*sums)[k].second;
+                if (sum2(f.data() + at, len, m_seed).compare(0, strong.size(), strong) == 0)
+                    return static_cast<int64_t>(k);
+            }
+            return -1;
+        };
+        uint32_t s1 = 0, s2 = 0;
+        bool rolled = false;
+        while (i + bl <= f.size())
+        {
+            if (!rolled)
+            {
+                s1 = s2 = 0;
+                for (size_t j = 0; j < bl; ++j)
+                {
+                    s1 += byte(i + j);
+                    s2 += s1;
+                }
+                rolled = true;
+            }
+            int64_t k = -1;
+            if (const auto range = by.equal_range((s1 & 0xffff) + (s2 << 16)); range.first != range.second)
+                k = match_at(i, bl);
+            if (k >= 0)
+            {
+                literal(std::string_view(f).substr(lit, i - lit));
+                m_w.i32(-static_cast<int32_t>(k) - 1);
+                i += bl;
+                lit = i;
+                rolled = false;
+                continue;
+            }
+            if (i + bl == f.size())
+                break;
+            const uint32_t out = byte(i), in = byte(i + bl);
+            s1 = s1 - out + in;
+            s2 = s2 - static_cast<uint32_t>(bl) * out + s1;
+            ++i;
+        }
+        // The client's short last block, where the file ends with it.
+        if (last_len != bl && f.size() >= lit + last_len)
+            if (const int64_t k = match_at(f.size() - last_len, last_len); k >= 0)
+            {
+                literal(std::string_view(f).substr(lit, f.size() - last_len - lit));
+                m_w.i32(-static_cast<int32_t>(k) - 1);
+                lit = f.size();
+            }
+        literal(std::string_view(f).substr(lit));
+        put(m_w.take());
+        end_file();
+    };
+    *step = [this, alive, t, size, delta, md5, whole, off, step, matched, end_file]()
+    {
+        if (!*alive)
+            return;
+        if (*off >= size)
+        {
+            if (delta)
+                matched();
+            else
+                end_file();
+            return;
+        }
+        const auto len = static_cast<uint32_t>(std::min<uint64_t>(read_piece, size - *off));
+        m_store.read(m_who, t.share, t.key, *off, len, [this, alive, delta, md5, whole, off, step, end_file](fs::fs_err e, std::string got)
+        {
+            if (!*alive)
+                return;
+            if (e != fs::fs_err::ok || got.empty())
+            {
+                // A file that changed or went: what was sent ends here, which the client's checksum then refuses.
+                put_msg(rsync::msg_error, "rsync: a file could not be read to its end\n");
+                m_failed = true;
+                end_file();
+                return;
+            }
+            *off += got.size();
+            if (delta)
+            {
+                whole->append(got);
+                (*step)();
+                return;
+            }
+            md5->add(got);
+            std::string_view rest = got;
+            while (!rest.empty())
+            {
+                const size_t n = std::min(rest.size(), chunk);
+                m_w.i32(static_cast<int32_t>(n));
+                m_w.raw(rest.substr(0, n));
+                rest.remove_prefix(n);
+            }
+            put(m_w.take());
+            // The next piece once the client's window has room for it.
+            if (m_out.pending() > (4u << 20))
+            {
+                m_more = [step]() { (*step)(); };
+                return;
+            }
+            (*step)();
+        });
+    };
+    (*step)();
+}
+
+}   // namespace socketley::storage::sftp

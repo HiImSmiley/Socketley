@@ -1,7 +1,7 @@
 #pragma once
 // SFTP's port in the storage worker (share_P76 6.7): the connections conn_server accepts, each an SSH session --
 // transport, user authentication, session channels -- whose `subsystem sftp` runs sftp::session and whose
-// `exec scp -t/-f` runs legacy SCP, both on the file layer as the signed-in user.
+// `exec scp -t/-f` runs legacy SCP and `exec rsync --server` rsync's own protocol, all on the file layer as the signed-in user.
 #include <cstdint>
 #include <functional>
 #include <memory>

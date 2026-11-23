@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include "rsync_server.h"
 #include "scp.h"
 #include "sftp_server.h"
 #include "../../../shared/util/wall_clock.h"
@@ -151,7 +152,11 @@ void listener::run(const std::shared_ptr<http::server_conn>& sc)
                     if (kind == "subsystem" && arg == "sftp")
                         return std::make_unique<sftp::session>(m_store, std::move(who), uid, gid, out, kick);
                     if (kind == "exec")
+                    {
+                        if (auto r = rsync_server::make(m_store, who, uid, gid, arg, out, kick))
+                            return r;
                         return scp::make(m_store, std::move(who), arg, out, kick);
+                    }
                     return nullptr;
                 });
             }
