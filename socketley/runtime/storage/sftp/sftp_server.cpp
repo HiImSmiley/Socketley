@@ -27,6 +27,8 @@ enum : uint8_t
 
 constexpr uint32_t fx_ok = 0, fx_eof = 1, fx_no_such_file = 2, fx_permission_denied = 3, fx_failure = 4,
                    fx_bad_message = 5, fx_op_unsupported = 8;
+// The most bytes of hashes one check-file reply carries: well inside the 256 KiB packet OpenSSH takes.
+constexpr uint64_t max_hashes_bytes = 192 * 1024;
 constexpr uint32_t pf_read = 1, pf_write = 2, pf_append = 4, pf_creat = 8, pf_trunc = 0x10, pf_excl = 0x20;
 constexpr uint32_t attr_size = 1, attr_uidgid = 2, attr_permissions = 4, attr_acmodtime = 8,
                    attr_extended = 0x80000000u;
@@ -1469,6 +1471,13 @@ void session::do_check_file(const req_ptr& q, bool by_handle)
         status(q, fx_op_unsupported, "No hash of those");
         return;
     }
+    // A block is the whole range (0) or 256 bytes at least (draft-ietf-secsh-filexfer-extensions 3): smaller ones would
+    // ask a hash of every few bytes.
+    if (block != 0 && block < 256)
+    {
+        status(q, fx_failure, "A block is 256 bytes at least");
+        return;
+    }
     fs::share share;
     std::string key;
     if (by_handle)
@@ -1504,6 +1513,14 @@ void session::do_check_file(const req_ptr& q, bool by_handle)
             return;
         }
         const uint64_t end = length == 0 ? n.size : std::min<uint64_t>(n.size, start + length);
+        // The hashes go in one reply, which has to fit a packet.
+        const uint64_t md_len = algo == "md5" ? 16 : algo == "sha1" ? 20 : algo == "sha256" ? 32 : 64;
+        const uint64_t blocks = block && end > start ? (end - start + block - 1) / block : 1;
+        if (blocks * md_len > max_hashes_bytes)
+        {
+            status(q, fx_failure, "That many hashes do not fit one reply; ask for larger blocks");
+            return;
+        }
         const auto answer = [this, q, algo](const std::string& hashes)
         {
             ssh::wire_writer w;

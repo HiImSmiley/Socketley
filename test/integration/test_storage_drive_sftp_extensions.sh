@@ -12,7 +12,8 @@
 #   * a stream that does not inflate to what was deflated: the file differs,
 #     or the session ends on a MAC or decompression error
 #   * check-file not answered, a hash of other bytes, blocks not cut where
-#     asked, an algorithm it has not answered as one it has
+#     asked, an algorithm it has not answered as one it has, or a block of a
+#     byte answered with a hash of every byte (a reply of gigabytes)
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -72,5 +73,9 @@ blocks=$(python3 -c "import hashlib,sys; d=open(sys.argv[1],'rb').read(); print(
 check "block by block, one hash a MiB" "$(sed -n 's/^name //p' <<<"$(cf /fotos/one.txt sha1 1048576)")" "sha1 $blocks"
 check "an algorithm it has not is refused (OP_UNSUPPORTED)" "$(sed -n 's/^name //p' <<<"$(cf /fotos/one.txt crc32 0)")" "status 8"
 check "a file that is not there is NO_SUCH_FILE" "$(sed -n 's/^name //p' <<<"$(cf /fotos/none.txt md5 0)")" "status 2"
+check "a block under 256 bytes is refused (FAILURE), not a hash of every byte" \
+    "$(sed -n 's/^name //p' <<<"$(cf /fotos/one.txt md5 1)")" "status 4"
+check "and so are more hashes than one reply holds (6 MiB in 256-byte SHA-512 blocks)" \
+    "$(sed -n 's/^name //p' <<<"$(cf /fotos/one.txt sha512 256)")" "status 4"
 
 drive_done
