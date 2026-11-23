@@ -518,7 +518,7 @@ bool hnsw::read(std::string_view in, std::shared_ptr<const seg_file> file, uint6
     size_t at = 0;
     uint32_t dim = 0, form = 0, M = 0, n = 0, entry = 0, top = 0;
     if (!get32(in, at, dim) || !get32(in, at, form) || !get32(in, at, M) || !get32(in, at, n) ||
-        !get32(in, at, entry) || !get32(in, at, top) || dim > 65536 || M == 0 || M > 1024)
+        !get32(in, at, entry) || !get32(in, at, top) || dim > 65536 || M == 0 || M > 1024 || top > 64)
         return false;
     const uint32_t metric = form & 0xff, quant = (form >> 8) & 0xff;
     if (metric > 2 || quant > 2 || (form & ~(0xffffu | form_half | form_page_crcs)) != 0)

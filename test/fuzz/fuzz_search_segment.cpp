@@ -4,7 +4,8 @@
 // its arrays (every word's entries, every entry's positions, every document's fields), and written again it reads back
 // to the same documents and words. An input that starts with 'D' is instead documents, one JSON object a line, built
 // into a segment as an index builds one: written and read it holds every array it was built with, and merged alone it
-// keeps every word, entry and position.
+// keeps every word, entry and position. An input that starts with 'V' is a segment's vectors file (seg-N.v): one that
+// reads holds graphs whose every search answers ids it holds, no more than asked, and that read again once written.
 //
 // WHAT THIS TARGET DOES NOT COVER: the manifest (JSON, read by json_reader).
 
@@ -85,6 +86,31 @@ void built(std::string_view in)
                "merged alone it keeps every word, entry and position");
 }
 
+void vectors(std::string_view in)
+{
+    using namespace socketley::search;
+    segment s;
+    if (!segment::read_vectors(in, s))
+        return;
+    for (const auto& [name, g] : s.vectors)
+    {
+        FUZZ_CHECK(g->ids().size() == g->size(), "an id per node");
+        const std::vector<float> q(g->dim(), 0.5f);
+        for (const auto& found : {g->search(q, 5, 32), g->search_exact(q, 5)})
+        {
+            FUZZ_CHECK(found.size() <= 5, "no more than asked");
+            for (const auto& [id, sim] : found)
+                FUZZ_CHECK(g->node_of(id) < g->size(), "only ids the graph holds");
+        }
+        std::string again;
+        g->write(again);
+        hnsw back;
+        FUZZ_CHECK(back.read(again), "a graph written again reads again");
+        FUZZ_CHECK(back.size() == g->size() && back.dim() == g->dim() && back.quant() == g->quant(),
+                   "and holds as many vectors, as long, kept the same way");
+    }
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -95,6 +121,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (!raw.empty() && raw[0] == 'D')
     {
         built(raw.substr(1));
+        return 0;
+    }
+    if (!raw.empty() && raw[0] == 'V')
+    {
+        // As it is, then with its checksum made right so a mutation reaches the graphs' own checks.
+        std::string v(raw.substr(1));
+        if (v.size() >= 12)
+            socketley::bytes::store32(v.data() + v.size() - 4,
+                                      socketley::crc::crc32c(std::string_view(v).substr(8, v.size() - 12)));
+        vectors(raw.substr(1));
+        vectors(v);
         return 0;
     }
     // The input as it is, then with its checksum made right, so a mutation reaches the body's own checks.
