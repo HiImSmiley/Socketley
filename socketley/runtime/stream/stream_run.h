@@ -301,6 +301,19 @@ struct part_got
 
 // A fetch session (KIP-227): the partitions a consumer fetches and what it was last told of each, so its next fetch
 // names only what changed on its side and is answered only with what changed on ours.
+// The partition of an internal topic (__consumer_offsets, __transaction_state, __share_group_state) a key's state is
+// kept in and whose leader coordinates it: FNV-1a 64 of the key, as FindCoordinator answers and the coordinator checks.
+inline size_t internal_partition_of(std::string_view key, size_t partitions)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (const char c : key)
+    {
+        h ^= static_cast<uint8_t>(c);
+        h *= 1099511628211ull;
+    }
+    return partitions ? static_cast<size_t>(h % partitions) : 0;
+}
+
 struct fetch_session
 {
     int32_t id{0};
