@@ -1373,7 +1373,9 @@ std::string search_run::es_hit_json(const es_hit& h, const source_filter_spec& s
     const std::string src = source_of(*h.v, stored.text, f, &id);
     std::string out = "{\"_index\":" + q(h.index) + ",\"_id\":" + q(id) + ",\"_score\":" +
                       (res.sorted_by_score ? java_double(h.score) : std::string("null"));
-    if (!f.none)
+    // An index that stores no field (_source off) shows none, as Elasticsearch leaves _source out.
+    const bool kept_none = h.v->settings && h.v->settings->roles.stored && h.v->settings->roles.stored->empty();
+    if (!f.none && !kept_none)
         out += ",\"_source\":" + src;
     if (h.group && !res.collapse_field.empty())
         out += ",\"fields\":{" + q(res.collapse_field) + ":[" + q(*h.group) + "]}";

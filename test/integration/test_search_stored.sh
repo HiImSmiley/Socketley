@@ -68,7 +68,7 @@ E() { local m=$1 p=$2; shift 2; curl -s -X "$m" -H "Authorization: ApiKey $SKEY"
 E PUT /logs --data '{"mappings":{"_source":{"enabled":false},"properties":{"msg":{"type":"text"}}}}' >/dev/null
 E PUT '/logs/_doc/1?refresh=wait_for' --data '{"msg":"disk quota exceeded on vault"}' >/dev/null
 same "an Elasticsearch index with _source off finds by the field" "$(E POST /logs/_search --data '{"query":{"match":{"msg":"quota"}}}' | jq_py 'print(d["hits"]["total"]["value"])')" "1"
-same "and keeps none of it" "$(E POST /logs/_search --data '{"query":{"match":{"msg":"quota"}}}' | jq_py 'print("msg" in (d["hits"]["hits"][0].get("_source") or {}))')" "False"
+same "and keeps none of it, its hits without _source as Elasticsearch's" "$(E POST /logs/_search --data '{"query":{"match":{"msg":"quota"}}}' | jq_py 'print("_source" in d["hits"]["hits"][0])')" "False"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 11 ] || exit 1
