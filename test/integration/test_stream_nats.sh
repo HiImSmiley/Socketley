@@ -250,6 +250,29 @@ asyncio.run(main())
 PY
 )
 
+# ─── a control line past 4 KiB, its CRLF in the same read ───
+out=$(timeout 20 python3 - "$N" <<'PY' 2>&1
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+s.recv(65536)   # INFO
+s.sendall(b'CONNECT {"verbose":false,"user":"app","pass":"app-pencil-long"}\r\nPING\r\n')
+time.sleep(0.3); s.recv(65536)
+s.sendall(b"SUB " + b"x" * 5000 + b" 1\r\nPING\r\n")
+got = b""
+try:
+    while True:
+        b = s.recv(65536)
+        if not b:
+            got += b"<closed>"; break
+        got += b
+except socket.timeout:
+    pass
+print(got.decode(errors="replace"))
+PY
+)
+grep -q "Maximum Control Line Exceeded" <<<"$out" && grep -q '<closed>' <<<"$out" && ok \
+    || bad "a control line past 4 KiB is refused and the connection closed, however its bytes arrive" "$(head -c 300 <<<"$out")"
+
 # ─── the Kafka side ───
 KC=(-b "127.0.0.1:$P" -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=SCRAM-SHA-512 -X sasl.username=app -X sasl.password=app-pencil-long)
 if command -v kcat >/dev/null 2>&1; then

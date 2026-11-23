@@ -4396,6 +4396,7 @@ def nats_seeds():
         "bad_args": b"\x00\x10" + b"SUB a\r\nUNSUB\r\nPUB\r\nUNSUB 1 x\r\nPING\r\n",
         "unknown_and_empty": b"\x00\x10" + b"\r\nINFO {}\r\n  \t \r\nMSG a 1 2\r\nhi\r\n",
         "long_line_whole": b"\x00\xff" + b"SUB " + b"x" * 5000 + b" 1\r\n",
+        "long_line_cut": b"\x00\xf0" + b"SUB " + b"x" * 5000 + b" 1\r\n",
         "subjects_star": b"\x01" + b"orders.*\x00orders.new",
         "subjects_gt": b"\x01" + b"a.>\x00a.b.c",
         "subjects_gt_alone": b"\x01" + b">\x00x",

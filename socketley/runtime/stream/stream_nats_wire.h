@@ -122,6 +122,13 @@ inline op next(std::string_view in, size_t max_line, uint64_t max_payload)
         o.k = in.size() > max_line ? kind::line_too_long : kind::need_more;
         return o;
     }
+    // Past the limit whether its CRLF has come or not: how the bytes arrived decides nothing (nats-server's
+    // max_control_line).
+    if (nl > max_line)
+    {
+        o.k = kind::line_too_long;
+        return o;
+    }
     const std::string_view line = in.substr(0, nl);
     const auto f = split_ws(line);
     o.used = nl + 2;
