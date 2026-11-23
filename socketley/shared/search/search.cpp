@@ -1047,11 +1047,12 @@ void searcher::build_nodes()
             if (m_v.cutter->normalize(off) == w)
                 return 0;
         const size_t chars = text::chars(w);
-        if (chars < m_s.one_typo)
+        const uint8_t most = m_r.max_typos < 0 ? 2 : static_cast<uint8_t>(std::min(m_r.max_typos, 2));
+        if (chars < (m_r.one_typo ? m_r.one_typo : m_s.one_typo))
             return 0;
-        if (chars < m_s.two_typos)
-            return 1;
-        return 2;
+        if (chars < (m_r.two_typos ? m_r.two_typos : m_s.two_typos))
+            return std::min<uint8_t>(1, most);
+        return most;
     };
     const auto add_word = [&](node& n, const std::string& w, uint8_t typos, bool exact, bool prefix_of,
                               bool normal_only, const std::string& typed) {
@@ -3024,6 +3025,12 @@ bool searcher::run(search_result& out, search_error& err)
                 if (!m_q.terms[i].phrase && (i > 0 || any_phrase))
                     groups.push_back({i});
         }
+        else if (m_r.strategy == matching::first)
+        {
+            for (uint32_t i = 0; i < n; ++i)
+                if (!m_q.terms[i].phrase && (i + 1 < n || any_phrase))
+                    groups.push_back({i});
+        }
         else if (m_r.strategy == matching::frequency)
         {
             std::map<uint64_t, std::vector<uint32_t>, std::greater<uint64_t>> by;
@@ -3339,11 +3346,47 @@ int compare_merge_values(const std::vector<merge_value>& av, double ascore, cons
     return 0;
 }
 
+namespace
+{
+
+bool run_parts(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
+               search_error& err, const std::string& index_uid);
+
+}   // namespace
+
 bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
                 search_error& err, const std::string& index_uid)
 {
-    // One budget over every partition the search reads.
+    // One budget over every partition the search reads, in every stage.
     const cache_budget budget(cache_budget::query());
+    if (!r.staged || !r.q || r.q->empty())
+        return run_parts(parts, r, out, err, index_uid);
+    search_request s = r;
+    s.strategy = matching::all;
+    s.max_typos = 0;
+    if (!run_parts(parts, s, out, err, index_uid))
+        return false;
+    if (out.total < r.typo_threshold && r.max_typos != 0)
+    {
+        s.max_typos = r.max_typos;
+        if (!run_parts(parts, s, out, err, index_uid))
+            return false;
+    }
+    if (out.total < r.drop_threshold && r.strategy != matching::all)
+    {
+        s.strategy = r.strategy;
+        if (!run_parts(parts, s, out, err, index_uid))
+            return false;
+    }
+    return true;
+}
+
+namespace
+{
+
+bool run_parts(const std::vector<std::shared_ptr<const view>>& parts, const search_request& r, search_result& out,
+               search_error& err, const std::string& index_uid)
+{
     if (parts.size() == 1)
         return run_search(*parts[0], r, out, err, index_uid);
     out = search_result{};
@@ -3411,6 +3454,8 @@ bool run_search(const std::vector<std::shared_ptr<const view>>& parts, const sea
     count_facets(counted, r, *parts[0]->settings, out);
     return true;
 }
+
+}   // namespace
 
 std::vector<std::pair<std::string, uint64_t>> facet_values_matching(const view& v, const std::string& facet,
                                                                     const std::string& query, const bitmap& docs,

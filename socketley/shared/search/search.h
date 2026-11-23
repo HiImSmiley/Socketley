@@ -16,7 +16,8 @@
 namespace socketley::search
 {
 
-enum class matching : uint8_t { last, all, frequency };
+// `first` drops the leftmost words first, as Typesense's drop_tokens_mode left_to_right does.
+enum class matching : uint8_t { last, all, frequency, first };
 
 struct search_request
 {
@@ -37,6 +38,14 @@ struct search_request
     std::optional<std::string> distinct;
     std::vector<std::string> search_on;   // attributesToSearchOn; empty: all searchable
     matching strategy{matching::last};
+    // Typos for this search over the index's typoTolerance: at most `max_typos` a word (-1: the index's), one from
+    // `one_typo` code points and two from `two_typos` (0: the index's), as a Typesense query sets them.
+    int max_typos{-1};
+    size_t one_typo{0}, two_typos{0};
+    // Typesense's stages, where `staged`: every word and no typos first; typos up to max_typos only while fewer than
+    // `typo_threshold` are found; words dropped as `strategy` drops them only while fewer than `drop_threshold`.
+    bool staged{false};
+    uint64_t typo_threshold{0}, drop_threshold{0};
     bool contains_enabled{false};
     // Documents only these may see, for rights; null: all.
     const bitmap* allowed{nullptr};

@@ -228,6 +228,39 @@ std::vector<std::string> marked_tokens(std::string_view s)
     return out;
 }
 
+// A highlighted field as Typesense snippets it: whole up to `threshold` words, else from `affix` words before the first
+// <mark>ed word to `affix` after the last one that follows within 2 * affix words of the one before.
+std::string snippet_of(std::string_view s, size_t threshold, size_t affix)
+{
+    std::vector<std::pair<size_t, size_t>> words;
+    for (size_t i = 0; i < s.size();)
+    {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r'))
+            ++i;
+        const size_t b = i;
+        while (i < s.size() && s[i] != ' ' && s[i] != '\n' && s[i] != '\t' && s[i] != '\r')
+            ++i;
+        if (i > b)
+            words.push_back({b, i});
+    }
+    if (words.size() <= threshold)
+        return std::string(s);
+    const auto marked = [&](size_t k) {
+        return s.substr(words[k].first, words[k].second - words[k].first).find("<mark>") != std::string_view::npos;
+    };
+    size_t first = 0;
+    while (first < words.size() && !marked(first))
+        ++first;
+    if (first == words.size())
+        first = 0;
+    size_t last = first;
+    for (size_t k = first + 1; k < words.size() && k <= last + 2 * affix; ++k)
+        if (marked(k))
+            last = k;
+    const size_t from = first > affix ? first - affix : 0, to = std::min(words.size() - 1, last + affix);
+    return std::string(s.substr(words[from].first, words[to].second - words[from].first));
+}
+
 }   // namespace
 
 std::string search_run::ts_schema(const api_index& ix) const
@@ -1301,6 +1334,34 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     }());
     if (sp.count("include_fields"))
         mq.members.emplace_back("attributesToRetrieve", list(split(sp["include_fields"], ',')));
+    // Typesense's stages, run as one search: every word without typos; typos only while fewer than
+    // typo_tokens_threshold are found; words dropped (from the right, or the left for left_to_right) only while fewer
+    // than drop_tokens_threshold.
+    const auto param = [&](const char* k, uint64_t dflt) {
+        return sp.count(k) && !sp[k].empty() ? std::strtoull(sp[k].c_str(), nullptr, 10) : dflt;
+    };
+    if (!text.empty())
+    {
+        uint64_t num_typos = 0;
+        for (const std::string& t : split(sp.count("num_typos") ? sp["num_typos"] : std::string("2"), ','))
+            num_typos = std::max<uint64_t>(num_typos, std::strtoull(t.c_str(), nullptr, 10));
+        jvalue typos, stages;
+        typos.k = stages.k = jvalue::kind::object;
+        typos.members.emplace_back("max", num(std::min<uint64_t>(num_typos, 2)));
+        typos.members.emplace_back("oneTypo", num(param("min_len_1typo", 4)));
+        typos.members.emplace_back("twoTypos", num(param("min_len_2typo", 7)));
+        stages.members.emplace_back("typos", num(param("typo_tokens_threshold", 1)));
+        stages.members.emplace_back("drops", num(param("drop_tokens_threshold", 1)));
+        mq.members.emplace_back("x-socketley-typos", std::move(typos));
+        mq.members.emplace_back("x-socketley-stages", std::move(stages));
+        if (sp.count("drop_tokens_mode") && sp["drop_tokens_mode"] == "left_to_right")
+            mq.members.emplace_back("x-socketley-dropFirst", [] {
+                jvalue b;
+                b.k = jvalue::kind::boolean;
+                b.b = true;
+                return b;
+            }());
+    }
     std::string body;
     search_result res;
     api_error err;
@@ -1312,6 +1373,7 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
     jvalue mr;
     json::json_reader(body + "}", json::json_policy{64, true, false, false}).document(mr);
     const std::vector<std::string> exclude = sp.count("exclude_fields") ? split(sp["exclude_fields"], ',') : std::vector<std::string>{};
+    const size_t snippet_threshold = param("snippet_threshold", 30), affix = param("highlight_affix_num_tokens", 4);
     // Each Meilisearch hit as Typesense's: the document, its highlights, its text_match.
     const auto ts_hit = [&](const jvalue& h) {
         jvalue doc;
@@ -1345,9 +1407,10 @@ std::string search_run::ts_search(const std::string& uid, std::map<std::string, 
                     for (size_t i = 0; i < tokens.size(); ++i)
                         mt += (i ? "," : "") + q(tokens[i]);
                     mt += "]";
-                    hl += (hl.size() > 1 ? "," : "") + q(f) + ":{\"matched_tokens\":" + mt + ",\"snippet\":" + q(fv->s) + "}";
+                    const std::string snip = snippet_of(fv->s, snippet_threshold, affix);
+                    hl += (hl.size() > 1 ? "," : "") + q(f) + ":{\"matched_tokens\":" + mt + ",\"snippet\":" + q(snip) + "}";
                     hls += (hls.size() > 1 ? "," : "") + std::string("{\"field\":") + q(f) + ",\"matched_tokens\":" + mt +
-                           ",\"snippet\":" + q(fv->s) + "}";
+                           ",\"snippet\":" + q(snip) + "}";
                 }
         std::string d;
         write_json(d, doc);

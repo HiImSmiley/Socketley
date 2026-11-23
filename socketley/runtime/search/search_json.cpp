@@ -1289,7 +1289,7 @@ bool read_search(const jvalue& body, search_request& out, api_error& err, std::s
         "sort", "distinct", "facets", "matchingStrategy", "attributesToSearchOn", "rankingScoreThreshold", "locales",
         "hybrid", "vector", "retrieveVectors", "media", "personalize", "useNetwork", "showRankingScore",
         "showRankingScoreDetails", "showPerformanceDetails", "inlineRule", "x-socketley-disjunctiveFacets",
-        "x-socketley-hierarchicalFacets"};
+        "x-socketley-hierarchicalFacets", "x-socketley-typos", "x-socketley-dropFirst", "x-socketley-stages"};
     const std::string prefix = where.empty() ? std::string() : "Inside `" + std::string(where) + "`: ";
     if (body.k != jvalue::kind::object)
     {
@@ -1416,6 +1416,47 @@ bool read_search(const jvalue& body, search_request& out, api_error& err, std::s
                                       ? "Unknown value `" + v.s + "` at `.matchingStrategy`: expected one of `last`, `all`, `frequency`"
                                       : type_error(at, "a string", v));
             out.strategy = v.s == "all" ? matching::all : v.s == "frequency" ? matching::frequency : matching::last;
+        }
+        // A Typesense query's typo rules: {"max": n, "oneTypo": chars, "twoTypos": chars}, each optional.
+        else if (name == "x-socketley-typos")
+        {
+            if (v.k != jvalue::kind::object)
+                return fail(name, type_error(at, "an object", v));
+            for (const auto& [k, x] : v.members)
+            {
+                uint64_t n = 0;
+                if ((k != "max" && k != "oneTypo" && k != "twoTypos") || !is_uint(x, n) || n > 1000)
+                    return fail(name, "Invalid value at `.x-socketley-typos." + k + "`: expected `max`, `oneTypo` or "
+                                      "`twoTypos` as a positive integer");
+                if (k == "max")
+                    out.max_typos = static_cast<int>(std::min<uint64_t>(n, 2));
+                else
+                    (k == "oneTypo" ? out.one_typo : out.two_typos) = std::max<size_t>(1, static_cast<size_t>(n));
+            }
+        }
+        // Typesense's stages: {"typos": typo_tokens_threshold, "drops": drop_tokens_threshold}.
+        else if (name == "x-socketley-stages")
+        {
+            if (v.k != jvalue::kind::object)
+                return fail(name, type_error(at, "an object", v));
+            out.staged = true;
+            for (const auto& [k, x] : v.members)
+            {
+                uint64_t n = 0;
+                if ((k != "typos" && k != "drops") || !is_uint(x, n))
+                    return fail(name, "Invalid value at `.x-socketley-stages." + k + "`: expected `typos` or `drops` "
+                                      "as a positive integer");
+                (k == "typos" ? out.typo_threshold : out.drop_threshold) = n;
+            }
+        }
+        // Words dropped from the left, as Typesense's drop_tokens_mode left_to_right does.
+        else if (name == "x-socketley-dropFirst")
+        {
+            bool first = false;
+            if (!bool_of(first))
+                return false;
+            if (first)
+                out.strategy = matching::first;
         }
         else if (name == "rankingScoreThreshold")
         {
