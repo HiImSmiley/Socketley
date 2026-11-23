@@ -3068,6 +3068,14 @@ std::string stream_run::consume_records(partition& part, int64_t from, uint32_t 
             const char* bad = nullptr;
             if (!seglog::batch_view::parse(buf.data() + at, buf.size() - at, b, bad) || b.base_offset >= end)
                 break;
+            // A transaction's marker is the broker's, never a record a consumer is given.
+            if (b.control())
+            {
+                next = std::max(next, b.last_offset() + 1);
+                at += b.size();
+                progressed = true;
+                continue;
+            }
             const char* bad_open = nullptr;
             seglog::for_each_record_opened(buf.data() + at, b, opened, [&](const seglog::record_view& rec) {
                 if (rec.offset < next || n >= count)

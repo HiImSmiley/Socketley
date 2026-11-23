@@ -2613,6 +2613,20 @@ static std::string listing_arg_refusal(const char* verb, std::string_view arg)
 
 namespace
 {
+// Bytes of a record put into a text answer: the control socket ends an answer at a NUL, so one is written as U+FFFD
+// (--format json keeps every byte).
+std::string answer_text(std::string_view b)
+{
+    std::string out;
+    out.reserve(b.size());
+    for (const char ch : b)
+        if (ch == '\0')
+            out += "\xEF\xBF\xBD";
+        else
+            out += ch;
+    return out;
+}
+
 // A stream's logs and groups as its shards last reported them, for ls --json and ps --json: topics as any shard has
 // them, the rest summed over the shards; empty for every other runtime.
 std::string stream_json_block(const runtime_instance& instance)
@@ -4791,8 +4805,8 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                     }
                     if (!replay)
                     {
-                        out += std::to_string(part) + ":" + std::to_string(off) + "\t" + origin + "\t" + reason + "\t" +
-                               value + "\n";
+                        out += std::to_string(part) + ":" + std::to_string(off) + "\t" + answer_text(origin) + "\t" +
+                               answer_text(reason) + "\t" + answer_text(value) + "\n";
                         continue;
                     }
                     std::string target = to.empty() ? origin.substr(0, origin.find('/')) : to;
@@ -5672,19 +5686,29 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 }
                 else
                 {
+                    const auto raw = [&](std::string_view b) { out += answer_text(b); };
                     if (print_offset)
                         out += std::to_string(part) + ":" + std::to_string(off) + "\t";
                     if (print_time)
                         out += socketley::civil::iso8601_of(static_cast<int64_t>(ts)) + "\t";
                     if (print_key)
-                        out += key + "\t";
+                    {
+                        raw(key);
+                        out += "\t";
+                    }
                     if (print_headers)
                     {
                         for (size_t j = 0; j < hs.size(); ++j)
-                            out += (j ? "," : "") + hs[j].first + "=" + hs[j].second;
+                        {
+                            out += j ? "," : "";
+                            raw(hs[j].first);
+                            out += "=";
+                            raw(hs[j].second);
+                        }
                         out += "\t";
                     }
-                    out += value + "\n";
+                    raw(value);
+                    out += "\n";
                 }
                 last_printed = static_cast<int64_t>(off);
                 ++got;
