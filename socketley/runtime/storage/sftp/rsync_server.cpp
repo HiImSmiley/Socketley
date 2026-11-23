@@ -39,6 +39,8 @@ constexpr size_t max_entries = 1'000'000;
 constexpr int32_t ndx_flist_eof = -2, ndx_flist_offset = -101;
 // The files the sender keeps in lists ahead of what the client has asked for.
 constexpr size_t lookahead = 1000;
+// Files received and being committed at once.
+constexpr size_t settling_max = 32;
 
 std::vector<std::string> words_of(std::string_view s)
 {
@@ -464,7 +466,8 @@ void rsync_server::data(std::string_view bytes)
 void rsync_server::eof()
 {
     m_eof = true;
-    if (m_busy)
+    // Asked again once the files being committed are (settled).
+    if (m_busy || m_settling > 0)
         return;
     // A client that closed its side has nothing more to say: done where it may end (an empty list, the goodbye),
     // cut short anywhere else.
@@ -1934,7 +1937,12 @@ void rsync_server::file_done(bool sum_ok)
         lists_done();
         return;
     }
-    m_busy = true;
+    // Committed while the next file comes, as a drive's commit waits for the disk: at most settling_max at once.
+    if (++m_settling >= static_cast<int>(settling_max))
+    {
+        m_settle_wait = true;
+        m_busy = true;
+    }
     auto alive = m_alive;
     const size_t i = m_file;
     // The staging let go of once committed, before its time and mode are set, so those are no other client's change.
@@ -1969,9 +1977,21 @@ void rsync_server::settled(size_t i, const target& t, fs::fs_err e)
     {
         if (!*alive)
             return;
-        m_busy = false;
+        --m_settling;
+        if (std::exchange(m_settle_wait, false))
+            m_busy = false;
         count_got(i);
         lists_done();
+        if (m_settling == 0 && m_finish_owed)
+        {
+            finish(m_failed ? 23 : 0);
+            return;
+        }
+        if (m_eof && !m_busy && m_settling == 0)
+        {
+            eof();
+            return;
+        }
         run();
         kick();
     };
@@ -2010,7 +2030,13 @@ void rsync_server::answer_done()
     m_w.ndx(rsync::ndx_done);
     put(m_w.take());
     if (m_dones_in >= 4)
-        finish(m_failed ? 23 : 0);
+    {
+        // Every file committed first, so a failure can still be said.
+        if (m_settling > 0)
+            m_finish_owed = true;
+        else
+            finish(m_failed ? 23 : 0);
+    }
 }
 
 // ─── sending ────────────────────────────────────────────────────────────────

@@ -167,6 +167,9 @@ private:
     uint64_t m_file_off{0};
     std::shared_ptr<struct md5_state> m_md5;
     int m_dones_in{0};
+    // Files received whose commits are still on their way; whether the reading waits for one, or the end for all.
+    int m_settling{0};
+    bool m_settle_wait{false}, m_finish_owed{false};
 
     // ─── incremental recursion (CF_INC_RECURSE) ───
     // A list of the run: where its entries begin, how many, and on the receiving side how many of its files were
