@@ -1246,6 +1246,14 @@ void searcher::build_nodes()
             std::string st = m_stems->stem(w);
             if (!st.empty())
             {
+                // A word that is its own stem is kept as the word alone, so the stem as a word finds it too.
+                if (st != w && !m_words.docs(st, false).empty())
+                {
+                    deriv d;
+                    d.words = {st};
+                    d.typos = 1;
+                    n.derivs.push_back(std::move(d));
+                }
                 st.insert(st.begin(), '\x01');
                 if (!m_words.docs(st, false).empty())
                 {
