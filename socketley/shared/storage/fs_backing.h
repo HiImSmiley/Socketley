@@ -71,6 +71,8 @@ struct share
     int64_t     versions_ms{0};
     // `commit_after`: the quiet that commits a file still open for writing.
     int64_t     commit_after_ms{1000};
+    // `time_machine`: the size a Mac's Time Machine sees as the volume, 0 for a share that is none.
+    uint64_t    time_machine_bytes{0};
 };
 
 // What a key is: a file, a folder (its marker or what lies under it), or nothing.

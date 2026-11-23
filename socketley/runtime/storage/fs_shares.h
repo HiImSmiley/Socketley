@@ -36,6 +36,8 @@ struct share_rule
     // `commit_after`: how long a file open for writing stays quiet before its writes are committed while it is still
     // open (a close commits at once).
     int64_t commit_after_ms{1000};
+    // `time_machine = <size>`: a share a Mac backs up to with Time Machine, its volume this size (0: none).
+    uint64_t time_machine_bytes{0};
     // The addresses it is offered to; empty for any the listener admits.
     std::vector<ip_block> from;
     // Users the share lets read, write (and remove), or do anything to its files, beside what IAM and the bucket's

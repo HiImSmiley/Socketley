@@ -81,7 +81,7 @@ bool block_is_private(const ip_block& b)
 // Settings of 8.3.2 that no network drive here acts on yet: refused by name, so a file never seems to do what it does
 // not.
 constexpr std::string_view not_yet[] = {
-    "bind_user", "mesh_login", "encrypt", "recycle", "worm", "time_machine", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
+    "bind_user", "mesh_login", "encrypt", "recycle", "worm", "quota", "home", "hide_dot", "veto", "extensions_denied", "max_file",
     "audit", "av", "squash", "tls_user", "lock_home", "ftp_ports", "keytab"};
 
 }   // namespace
@@ -162,6 +162,20 @@ bool parse_shares(std::string_view text, share_set& out, std::string& why)
         }
         else if (key == "comment")
             cur->comment = std::string(value);
+        else if (key == "time_machine")
+        {
+            // A size: a number and K, M, G or T (powers of 1024), at least 1G.
+            uint64_t n = 0;
+            size_t i = 0;
+            while (i < value.size() && value[i] >= '0' && value[i] <= '9' && n < (1ull << 40))
+                n = n * 10 + static_cast<uint64_t>(value[i++] - '0');
+            const std::string_view unit = value.substr(i);
+            const uint64_t mult = unit == "K" ? 1ull << 10 : unit == "M" ? 1ull << 20 : unit == "G" ? 1ull << 30
+                                : unit == "T" ? 1ull << 40 : 0;
+            if (i == 0 || !mult || n == 0 || n >= (1ull << 40) || n * mult < (1ull << 30) || n > UINT64_MAX / mult)
+                return fail("time_machine is the size the backups may take, 1G or more, such as 2T, not " + std::string(value));
+            cur->time_machine_bytes = n * mult;
+        }
         else if (key == "commit_after")
         {
             // 100ms to 1h: ms, s or m.

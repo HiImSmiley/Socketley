@@ -2919,6 +2919,7 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         s.guest_writes = guest_share && std::find(r.write.begin(), r.write.end(), "*") != r.write.end();
         s.versions_ms = r.versions_ms;
         s.commit_after_ms = r.commit_after_ms;
+        s.time_machine_bytes = r.time_machine_bytes;
         s.comment    = r.comment;
         s.browseable = r.browseable;
         s.grants     = grants;
@@ -4715,7 +4716,9 @@ void storage_backing::space(const fs::who&, const fs::share& s, std::function<vo
     // refused there all the same.
     auto sum = std::make_shared<object_store::space_report>(m_run.m_store.space_of(s.bucket));
     const std::string dir = m_run.m_store.options().dir;
-    const auto give = [sum, dir, cb]()
+    // A Time Machine share is a volume of its size, less what its bucket holds: a Mac thins its backups to fit it.
+    const uint64_t tm = s.time_machine_bytes;
+    const auto give = [sum, dir, tm, cb]()
     {
         struct statvfs v{};
         uint64_t total = 0, free = 0;
@@ -4734,6 +4737,7 @@ void storage_backing::space(const fs::who&, const fs::share& s, std::function<vo
         limit(sum->bucket_limit, sum->bucket_bytes);
         limit(sum->owner_limit, sum->owner_bytes);
         limit(sum->store_limit, sum->store_bytes);
+        limit(tm, sum->bucket_bytes);
         cb(total, std::min(free, total));
     };
     if (m_run.m_store.shards() <= 1)

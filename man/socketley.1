@@ -15743,6 +15743,16 @@ restart, or saves landing on two shards, make a version each.
 .B off
 (the null version) is refused, as this release does not take it.
 .TP
+.B time_machine
+A size (such as
+.BR 2T ,
+1G at least): the share is a Mac's Time Machine destination, seen as a volume
+of that size, less what its bucket holds, so Time Machine thins its oldest
+backups to fit it. Durable handles and leases, which Time Machine needs, are
+there. Give it a bucket that keeps no versions: Time Machine rewrites the
+bands of its sparse bundle all the time, and a versioned bucket would keep
+every one it replaced.
+.TP
 .B commit_after
 How long a file open for writing stays quiet before its writes are committed
 while the client still holds it open, from
