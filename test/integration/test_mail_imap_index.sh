@@ -216,10 +216,14 @@ elif step == "lost":
     import urllib.request
     b = C(("bob", "bobpassword12")); b.cmd("SELECT INBOX")
     # Taken from the storage after SELECT listed the folder, as a disk that lost it would.
-    req = urllib.request.Request("http://127.0.0.1:%d/mail/%s" % (storage_port, sys.argv[6]), method="DELETE")
-    urllib.request.urlopen(req).read()
+    obj = "http://127.0.0.1:%d/mail/%s" % (storage_port, sys.argv[6])
+    kept = urllib.request.urlopen(obj).read()
+    urllib.request.urlopen(urllib.request.Request(obj, method="DELETE")).read()
     r = b.cmd("UID FETCH %s (BODY.PEEK[])" % sys.argv[5])
     say("a message the storage lost is answered NO [UNAVAILABLE], not as empty", "[UNAVAILABLE]" in r[-1], r)
+    # Given back: a search of the folder later reads what the index has not taken in yet, and an index that takes
+    # messages in on a pool may not have taken this one in before it was lost.
+    urllib.request.urlopen(urllib.request.Request(obj, data=kept, method="PUT")).read()
 elif step == "quota":
     a = C(("alice", "alicepassword1")); a.cmd("SELECT INBOX")
     used = lambda: int(re.search(r"STORAGE (\d+)", "\n".join(a.cmd("GETQUOTAROOT INBOX"))).group(1))
