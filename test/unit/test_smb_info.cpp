@@ -99,6 +99,11 @@ TEST_CASE("a file's QUERY_INFO classes and a file system's, each at its size, an
     CHECK(fs_info(fs_size, v).size() == 24);
     CHECK(fs_info(fs_device, v).size() == 8);
     CHECK(fs_info(fs_attribute, v).size() == 12 + 8);
+    // Reparse points among the attributes, which Linux's cifs asks before it makes a symbolic link; EAs and ACLs too.
+    const uint32_t fs_attrs = g32(fs_info(fs_attribute, v), 0);
+    CHECK((fs_attrs & 0x80) != 0);
+    CHECK((fs_attrs & 0x800000) != 0);
+    CHECK((fs_attrs & 0x8) != 0);
     const std::string full = fs_info(fs_full_size, v);
     REQUIRE(full.size() == 32);
     CHECK(g32(full, 8) == 300);

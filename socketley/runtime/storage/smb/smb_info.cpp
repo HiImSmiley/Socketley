@@ -273,9 +273,10 @@ std::string fs_info(uint8_t c, const volume& v)
         case fs_attribute:
         {
             // Case preserved, Unicode on disk, ACLs (computed, shown on the Security tab), quotas (the share's space,
-            // shown on the Quota tab), sparse files, object IDs, extended attributes: an NTFS that a client treats as one.
+            // shown on the Quota tab), sparse files, reparse points (symbolic links), object IDs, extended attributes:
+            // an NTFS that a client treats as one. Linux's cifs makes no symbolic link without the reparse points.
             const std::string name = wide("NTFS");
-            put32(out, 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x10000 | 0x800000);
+            put32(out, 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x80 | 0x10000 | 0x800000);
             put32(out, 255);
             put32(out, static_cast<uint32_t>(name.size()));
             out += name;
