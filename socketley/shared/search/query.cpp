@@ -947,20 +947,34 @@ namespace
 class segment_cursor final : public bm25_cursor
 {
 public:
-    segment_cursor(const segment& s, size_t w)
+    // `gone` and `live` (null where every entry is live): an entry of a document not live is passed over.
+    segment_cursor(const segment& s, size_t w, const bitmap* gone, const bitmap* live)
         : m_s(s), m_w(w), m_from(s.word_post[w]), m_n(s.word_post[w + 1] - s.word_post[w]),
           m_docs(s.post_doc.range(m_from, m_from + m_n)), m_bounds(s.post_pos.range(m_from, m_from + m_n + 1)),
-          m_bmax(s.post_bmax.range(s.bmax_at[w], s.bmax_at[w + 1]))
+          m_bmax(s.post_bmax.range(s.bmax_at[w], s.bmax_at[w + 1])), m_gone(gone), m_live(live)
     {
         for (const uint32_t b : m_bmax)
             m_max = std::max(m_max, b);
         m_ok = m_docs.size() == m_n && m_bounds.size() == m_n + 1 && m_bmax.size() == s.bmax_at[w + 1] - s.bmax_at[w];
+        if (m_ok)
+            skip_dead();
+    }
+    // Its live entries, counted over the list.
+    uint64_t live_entries() const
+    {
+        if (!m_live)
+            return m_n;
+        uint64_t n = 0;
+        for (size_t e = 0; e < m_n; ++e)
+            n += alive(m_docs[e]);
+        return n;
     }
     bool ok() const { return m_ok; }
     uint32_t doc() const override { return m_e < m_n ? m_docs[m_e] : end; }
     uint32_t next() override
     {
         ++m_e;
+        skip_dead();
         return doc();
     }
     uint32_t advance(uint32_t target) override
@@ -968,8 +982,10 @@ public:
         if (m_e >= m_n || m_docs[m_e] >= target)
             return doc();
         m_e = static_cast<size_t>(std::lower_bound(m_docs.begin() + m_e, m_docs.end(), target) - m_docs.begin());
+        skip_dead();
         return doc();
     }
+    bool alive(uint32_t o) const { return !m_live || ((m_gone->empty() || !m_gone->contains(o)) && m_live->contains(o)); }
     uint32_t freq() const override { return m_bounds[m_e + 1] - m_bounds[m_e]; }
     uint32_t block_max() const override { return m_bmax[m_e / segment::stat_block]; }
     uint32_t max_freq() const override { return m_max; }
@@ -977,9 +993,16 @@ public:
     const u32_view& docs() const { return m_docs; }
 
 private:
+    void skip_dead()
+    {
+        while (m_live && m_e < m_n && !alive(m_docs[m_e]))
+            ++m_e;
+    }
     const segment& m_s;
     size_t m_w, m_from, m_n, m_e{0};
     u32_view m_docs, m_bounds, m_bmax;
+    const bitmap* m_gone;
+    const bitmap* m_live;
     uint32_t m_max{0};
     bool m_ok{false};
 };
@@ -1011,7 +1034,15 @@ scored_docs run_query_top(const view& v, const query_node& q, const field_stats&
     const int fid = simple ? v.fields->find(q.fields[0].first) : -1;
     simple = simple && fid >= 0;
     for (size_t si = 0; simple && si < v.segs.size(); ++si)
-        simple = v.segs[si]->has_term_stats() && v.deleted[si]->empty();
+        simple = v.segs[si]->has_term_stats();
+    // A segment some of whose documents are no longer live has its entries checked, and its words' documents counted.
+    std::vector<bool> checked(v.segs.size(), false);
+    for (size_t si = 0; simple && si < v.segs.size(); ++si)
+    {
+        const segment& s = *v.segs[si];
+        checked[si] = !v.deleted[si]->empty() ||
+                      std::any_of(s.ordinals.begin(), s.ordinals.end(), [&](ordinal o) { return !v.live.contains(o); });
+    }
     struct where
     {
         size_t seg, word;
@@ -1028,7 +1059,10 @@ scored_docs run_query_top(const view& v, const query_node& q, const field_stats&
                 continue;
             const size_t n = only_in(s, w, static_cast<uint16_t>(fid));
             simple = n != SIZE_MAX;
-            df[j] += n;
+            if (simple && checked[si])
+                df[j] += segment_cursor(s, w, v.deleted[si].get(), &v.live).live_entries();
+            else
+                df[j] += n;
             found[j].push_back({si, w});
         }
     if (!simple)
@@ -1051,7 +1085,8 @@ scored_docs run_query_top(const view& v, const query_node& q, const field_stats&
             for (const where& at : found[j])
                 if (at.seg == si)
                 {
-                    cursors.push_back(std::make_unique<segment_cursor>(s, at.word));
+                    cursors.push_back(std::make_unique<segment_cursor>(s, at.word, checked[si] ? v.deleted[si].get() : nullptr,
+                                                                       checked[si] ? &v.live : nullptr));
                     if (!cursors.back()->ok())
                         return run_query(v, q, stats);
                     terms.push_back({cursors.back().get(), df[j], q.fields[0].second * q.terms[j].words[0].second});
@@ -1122,8 +1157,12 @@ scored_docs run_query_top(const view& v, const query_node& q, const field_stats&
             {
                 uint32_t m = UINT32_MAX;
                 for (size_t i = 0; i < cursors.size(); ++i)
+                {
+                    while (at[i] < cursors[i]->size() && !cursors[i]->alive(cursors[i]->docs()[at[i]]))
+                        ++at[i];
                     if (at[i] < cursors[i]->size())
                         m = std::min(m, cursors[i]->docs()[at[i]]);
+                }
                 if (m == UINT32_MAX)
                     break;
                 ++matched;

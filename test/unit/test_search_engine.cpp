@@ -1239,12 +1239,13 @@ TEST_CASE("a top-k search by block-max WAND (any word) or leapfrogging (every wo
     size_t topped = 0;
     for (const bool disk : {false, true})
         for (const bool two_fields : {false, true})
+            for (const bool churn : {false, true})
         {
             std::string why;
             search_index::options o;
             if (disk)
             {
-                o.dir = std::string(tmpl) + (two_fields ? "/two" : "/one");
+                o.dir = std::string(tmpl) + (two_fields ? "/two" : "/one") + (churn ? "c" : "");
                 o.sync = false;
                 o.max_segments = 3;
             }
@@ -1258,6 +1259,16 @@ TEST_CASE("a top-k search by block-max WAND (any word) or leapfrogging (every wo
                     docs.push_back("{\"id\":\"" + std::to_string(id) + "\",\"a\":\"" + text(1 + rng() % 40) + "\"" +
                                    (two_fields ? ",\"b\":\"" + text(1 + rng() % 5) + "\"" : std::string()) + "}");
                 add(*ix, docs);
+                // Documents replaced and deleted, so segments hold entries that are no longer live.
+                if (churn && id > 400)
+                {
+                    std::vector<std::string> again;
+                    for (int i = 0; i < 60; ++i)
+                        again.push_back("{\"id\":\"" + std::to_string(rng() % id) + "\",\"a\":\"" + text(1 + rng() % 40) + "\"}");
+                    add(*ix, again);
+                    for (int i = 0; i < 25; ++i)
+                        remove(*ix, std::to_string(rng() % id));
+                }
                 if (auto m = ix->plan_merge())
                 {
                     REQUIRE(m->ok);
@@ -1292,6 +1303,7 @@ TEST_CASE("a top-k search by block-max WAND (any word) or leapfrogging (every wo
                 const size_t k = 1 + rng() % 20;
                 CAPTURE(disk);
                 CAPTURE(two_fields);
+                CAPTURE(churn);
                 CAPTURE(round);
                 CAPTURE(qn.need);
                 const scored_docs whole = run_query(*vw, qn, stats);
@@ -1324,6 +1336,6 @@ TEST_CASE("a top-k search by block-max WAND (any word) or leapfrogging (every wo
                 }
             }
         }
-    CHECK(topped == 400);
+    CHECK(topped == 800);
     if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
 }
