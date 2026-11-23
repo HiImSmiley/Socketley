@@ -2716,6 +2716,8 @@ def dns_seeds():
         "rec_mesh": _recursion("mesh", "100.64.0.0/10,fd7a:115c:a1e0::/48", 0, [100, 64, 3, 4]),
         "rec_wide": _recursion("0.0.0.0/0", "", 0, [1, 2, 3, 4]),
         "rec_unix": _recursion("10.0.0.0/8", "", 2, []),
+        # No client byte at all (found by the jetson's fuzz run: the harness copied from an empty address).
+        "rec_no_client": b"\x02local\n\n",
         "a": _dns_query("example.com", 1),
         "alias": _dns_query("www.example.com", 1),
         "wildcard": _dns_query("x.w.example.com", 1),

@@ -196,13 +196,15 @@ void check_recursion(const uint8_t* d, size_t n)
     {
         auto& v4 = reinterpret_cast<sockaddr_in&>(peer);
         v4.sin_family = AF_INET;
-        std::memcpy(&v4.sin_addr, addr.data(), std::min<size_t>(addr.size(), 4));
+        if (!addr.empty())
+            std::memcpy(&v4.sin_addr, addr.data(), std::min<size_t>(addr.size(), 4));
     }
     else if (kind == 1)
     {
         auto& v6 = reinterpret_cast<sockaddr_in6&>(peer);
         v6.sin6_family = AF_INET6;
-        std::memcpy(&v6.sin6_addr, addr.data(), std::min<size_t>(addr.size(), 16));
+        if (!addr.empty())
+            std::memcpy(&v6.sin6_addr, addr.data(), std::min<size_t>(addr.size(), 16));
     }
     else
         peer.ss_family = AF_UNIX;
