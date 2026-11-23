@@ -258,6 +258,10 @@ private:
     // nothing on disk is answered by its first run, or by a second one with its searches run here.
     response pooled(request& r, std::string_view api, const std::function<response()>& handler);
     static response refused(const api_error& e);
+    // A handler that only reads, run first with every read that misses the cache put off: those are read on the query
+    // pool and the handler runs again on what is then in memory, up to three rounds (8.3.6: plan, fetch, evaluate).
+    // A handler that misses nothing is answered by its first run.
+    response fetched(request& r, std::string_view api, const std::function<response()>& handler, int round = 0);
     struct replay_state
     {
         bool collecting{false};
@@ -435,8 +439,13 @@ private:
         std::vector<std::shared_ptr<const view>> views;
         std::vector<std::pair<uint32_t, uint32_t>> docs;
         size_t at{0};
+        // A page of documents being read on the query pool, and the one read, to send next.
+        uint64_t id{0};
+        bool reading{false};
+        std::string ready;
     };
     std::vector<replica_stream> m_replica_streams;
+    uint64_t m_replica_next{0};
     uint64_t m_replica_mark{0};    // every task up to it has ended
     uint64_t m_replica_floor{0};   // the last task deleted from the list; a replica before it is sent a copy
     std::string m_replica_id;      // this runtime's replication id, kept in <dir>/replication-id

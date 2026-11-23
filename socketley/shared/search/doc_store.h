@@ -58,7 +58,7 @@ private:
 };
 
 // A segment's document file, open for reading.
-class doc_file
+class doc_file : public std::enable_shared_from_this<doc_file>
 {
 public:
     // Null with `why` where the file cannot be opened or is not as long as the table says.

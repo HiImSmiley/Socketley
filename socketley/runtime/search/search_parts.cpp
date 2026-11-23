@@ -1,6 +1,7 @@
 // An index in partitions over a runtime's shards: shard 0 runs each task and gives every partition its share, the
 // shard that writes a partition applies it, and every shard reads the others' partitions again once a task is done.
 #include "search_run.h"
+#include "../../shared/search/block_cache.h"
 
 #include <sys/stat.h>
 
@@ -388,20 +389,24 @@ void search_run::repartition(std::vector<task*> batch, batch_fail fail_all, batc
     a->created_ns = ix->created_ns;
     a->settings_json = ix->settings_json;
     const auto pk = ix->current()->primary_key;
-    std::vector<write_op> ops;
-    for (const auto& v : ix->views())
-        v->live.each([&](uint32_t o) {
-            write_op op;
-            json::json_reader(v->doc(o).text, json::json_policy{128, true, false, false}).document(op.doc);
-            ops.push_back(std::move(op));
-            return true;
-        });
+    // Every document read on the lane, which clears the new index's place first, not on the loop.
+    auto ops = std::make_shared<std::vector<write_op>>();
     jvalue s;
     json::json_reader(ix->settings_json, json::json_policy{64, true, false, false}).document(s);
     auto settings = std::make_shared<index_settings>(typed_settings(s, dictionaries_dir()));
     const std::string settings_text = ix->settings_json;
     auto b = std::make_shared<std::vector<task*>>(std::move(batch));
-    m_lane.submit(0, [dir = index_dir(tmp)] { remove_tree(dir); }, [=, this, a = std::shared_ptr<api_index>(std::move(a))]() mutable {
+    m_lane.submit(0, [dir = index_dir(tmp), views = ix->views(), ops] {
+        remove_tree(dir);
+        const cache_budget keep_none(0);
+        for (const auto& v : views)
+            v->live.each([&](uint32_t o) {
+                write_op op;
+                json::json_reader(v->doc(o).text, json::json_policy{128, true, false, false}).document(op.doc);
+                ops->push_back(std::move(op));
+                return true;
+            });
+    }, [=, this, a = std::shared_ptr<api_index>(std::move(a))]() mutable {
         std::string why;
         if (!open_parts(*a, pk, true, why))
         {
@@ -409,7 +414,7 @@ void search_run::repartition(std::vector<task*> batch, batch_fail fail_all, batc
             return;
         }
         m_indexes[tmp] = std::make_unique<api_index>(std::move(*a));
-        distribute(tmp, P, std::move(ops), pk, false, settings, settings_text, {},
+        distribute(tmp, P, std::move(*ops), pk, false, settings, settings_text, {},
                    [this, b, uid, tmp, P, details, fail_all, done_all](std::string code, std::string error, uint64_t) {
             // The new index's partitions are let go everywhere before its files are taken away or moved.
             m_indexes.erase(tmp);

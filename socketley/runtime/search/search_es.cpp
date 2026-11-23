@@ -3004,7 +3004,22 @@ search_run::response search_run::es_scroll(request& r, const std::map<std::strin
     for (const es_hit& h : page.hits)
         page.max_score = std::max(page.max_score, h.score);
     s.at = to;
-    return es_out(r, 200, es_result_json(page, s.body, s.params, 0, "\"_scroll_id\":" + q(id) + ","));
+    // The page's documents read on the pool where they are in files, the answer made here once they are in memory.
+    bool disk = false;
+    for (const es_hit& h : page.hits)
+        for (const auto& sg : h.v->segs)
+            disk = disk || sg->stored != nullptr;
+    auto held = std::make_shared<es_result>(std::move(page));
+    const auto finish = [this, rq = r, held, body = s.body, params = s.params, id]() {
+        return es_out(rq, 200, es_result_json(*held, body, params, 0, "\"_scroll_id\":" + q(id) + ","));
+    };
+    if (disk && off_loop(r, "elasticsearch", [this, held] { es_warm(*held); }, finish))
+    {
+        response later;
+        later.deferred = true;
+        return later;
+    }
+    return finish();
 }
 
 void search_run::es_expire()

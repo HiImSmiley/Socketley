@@ -304,14 +304,14 @@ void search_run::apply_source(const std::string& uid, db_source& s)
     // The copy's end: what it did not bring is no longer the collection's.
     if (copy_done)
     {
+        // By the keys every segment holds in memory: no document is read from its file for it.
         std::vector<std::string> stale;
         if (const api_index* ix = find_index(uid))
             for (const auto& v : ix->views())
                 v->live.each([&](uint32_t o) {
-                    json::jvalue d;
-                    if (json::json_reader(v->doc(o).text, json::json_policy{64, true, false, false}).document(d))
-                        if (const json::jvalue* k = value_at(d, pk); k && !s.seen.count(key_text(*k)))
-                            stale.push_back(key_text(*k));
+                    size_t sg = 0, l = 0;
+                    if (v->locate(o, sg, l) && !s.seen.count(v->segs[sg]->keys[l]))
+                        stale.push_back(v->segs[sg]->keys[l]);
                     return true;
                 });
         gone = std::move(stale);

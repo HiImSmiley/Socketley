@@ -10,6 +10,7 @@
 #include "search_instance.h"
 #include "search_json.h"
 #include "../../shared/json/json_escape.h"
+#include "../../shared/search/block_cache.h"
 #include "../../shared/util/version.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -2336,7 +2337,14 @@ bool search_run::off_loop(const request& r, std::string_view api, std::function<
     auto run = std::make_shared<std::function<void()>>(std::move(work));
     m_query_pool->submit(m_query_next++, [run] { (*run)(); },
                          [this, c, counted, origin = r.origin, api = std::string(api), done = std::move(done), t0]() {
+                             if (c->dead)
+                                 return;
+                             // `done` may go off the loop once more for the same client, which answers it then.
+                             m_serving = c;
                              const response out = done();
+                             m_serving.reset();
+                             if (out.deferred)
+                                 return;
                              count_request(counted, api, out.status, t0);
                              c->waiting = false;
                              if (c->dead)
@@ -2353,6 +2361,37 @@ search_run::response search_run::refused(const api_error& e)
     out.status = e.status;
     out.body = e.json();
     return out;
+}
+
+search_run::response search_run::fetched(request& r, std::string_view api, const std::function<response()>& handler,
+                                         int round)
+{
+    if (!m_query_pool || !m_serving)
+        return handler();
+    std::vector<std::function<void()>> reads;
+    response first;
+    {
+        const cache_deferring finding;
+        first = handler();
+        reads = finding.take();
+    }
+    if (reads.empty() || first.deferred)
+        return first;
+    // What it read from the files is read on the pool; the third pass reads what it still lacks there and then.
+    auto todo = std::make_shared<std::vector<std::function<void()>>>(std::move(reads));
+    const auto fetch = [todo] {
+        const cache_budget budget(cache_budget::query());
+        for (const auto& read : *todo)
+            read();
+    };
+    const auto again = [this, rq = r, api = std::string(api), handler, round]() mutable {
+        return round < 2 ? fetched(rq, api, handler, round + 1) : handler();
+    };
+    if (!off_loop(r, api, fetch, again))
+        return handler();
+    response later;
+    later.deferred = true;
+    return later;
 }
 
 search_run::response search_run::pooled(request& r, std::string_view api, const std::function<response()>& handler)

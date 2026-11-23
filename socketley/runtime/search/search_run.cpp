@@ -1651,7 +1651,12 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                                             [this, rq = r, key = std::string(ts_key)]() mutable {
                                                 return route_typesense(rq, key);
                                             })
-                                   : route_typesense(r, ts_key);
+                                   : r.method == "GET" && tp.size() == 4 && tp[0] == "collections" && tp[2] == "documents"
+                                       ? fetched(r, "typesense",
+                                                 [this, rq = r, key = std::string(ts_key)]() mutable {
+                                                     return route_typesense(rq, key);
+                                                 })
+                                       : route_typesense(r, ts_key);
                 m_serving.reset();
                 if (out.deferred)
                 {
@@ -1673,7 +1678,13 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                 r.local = socketley::is_entrance_hop(c->peer) && r.forwarded_for.empty();
                 const int64_t started = now_ns();
                 m_serving = c;
-                const response out = route_es(r);
+                // A document read (_doc, _source, _mget) reads its blocks on the pool.
+                const auto names = [&](std::string_view x) {
+                    return std::find(r.parts.begin(), r.parts.end(), x) != r.parts.end();
+                };
+                const bool es_reads = names("_mget") || (r.method == "GET" && (names("_doc") || names("_source")));
+                const response out =
+                    es_reads ? fetched(r, "elasticsearch", [this, rq = r]() mutable { return route_es(rq); }) : route_es(r);
                 m_serving.reset();
                 if (out.deferred)
                 {
@@ -1722,7 +1733,11 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
         }
         const int64_t started = now_ns();
         m_serving = c;
-        const response out = route(r);
+        // A document read, or a page of them, finds out first which blocks it needs and has the pool read them.
+        const bool doc_reads = r.parts.size() >= 3 && r.parts[0] == "indexes" && r.parts[2] == "documents" &&
+                               (r.method == "GET" || (r.method == "POST" && r.parts.size() == 4 && r.parts[3] == "fetch"));
+        const response out = doc_reads ? fetched(r, "meilisearch", [this, rq = r]() mutable { return route(rq); })
+                                       : route(r);
         m_serving.reset();
         // A search on the query pool answers when it is done; nothing more is read off the connection meanwhile.
         if (out.deferred)

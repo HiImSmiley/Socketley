@@ -159,20 +159,39 @@ bool u32_array::load(std::string_view bytes, size_t count, std::string_view inde
     return true;
 }
 
+namespace
+{
+
+// A page read from its file, checked and decoded, and kept in the cache under `key`.
+std::shared_ptr<const std::vector<uint32_t>> read_page(const seg_file& f, const std::string& key, uint64_t at,
+                                                       uint64_t len, uint32_t crc, size_t n)
+{
+    std::string bytes;
+    if (!read_at(f.fd, at, len, bytes) || crc::crc32c(bytes) != crc)
+        return nullptr;
+    auto values = std::make_shared<std::vector<uint32_t>>();
+    if (!decode(bytes, n, *values))
+        return nullptr;
+    const size_t weight = values->size() * 4 + 64;
+    return std::static_pointer_cast<const std::vector<uint32_t>>(cache_put(key, std::move(values), weight));
+}
+
+}   // namespace
+
 std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
 {
     const std::string key = cache_key(m_file->id, m_part, static_cast<uint32_t>(p));
     if (auto held = cache_get(key))
         return std::static_pointer_cast<const std::vector<uint32_t>>(held);
-    std::string bytes;
-    if (p + 1 >= m_at.size() || !read_at(m_file->fd, m_base + m_at[p], m_at[p + 1] - m_at[p], bytes) ||
-        crc::crc32c(bytes) != m_crc[p])
+    if (p + 1 >= m_at.size())
         return nullptr;
-    auto values = std::make_shared<std::vector<uint32_t>>();
-    if (!decode(bytes, std::min(page_values, m_count - p * page_values), *values))
+    const uint64_t at = m_base + m_at[p], len = m_at[p + 1] - m_at[p];
+    const uint32_t crc = m_crc[p];
+    const size_t n = std::min(page_values, m_count - p * page_values);
+    // A pass that only finds out what it needs: the read left to the pool.
+    if (cache_defer(key, [f = m_file, key, at, len, crc, n] { (void)read_page(*f, key, at, len, crc, n); }))
         return nullptr;
-    const size_t weight = values->size() * 4 + 64;
-    return std::static_pointer_cast<const std::vector<uint32_t>>(cache_put(key, std::move(values), weight));
+    return read_page(*m_file, key, at, len, crc, n);
 }
 
 u32_view u32_array::range(size_t a, size_t b) const

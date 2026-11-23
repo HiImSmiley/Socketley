@@ -2297,11 +2297,15 @@ namespace
 
 // A group part of a segment on disk, decoded through the cache.
 template <class T, class Read>
-std::shared_ptr<const T> load_part(const seg_file& f, const segment::lazy_part& p, Read&& read)
+std::shared_ptr<const T> load_part(const std::shared_ptr<const seg_file>& file, const segment::lazy_part& p, Read read)
 {
+    const seg_file& f = *file;
     const std::string key = cache_key(f.id, p.kind, 0);
     if (auto held = cache_get(key))
         return std::static_pointer_cast<const T>(held);
+    // A pass that only finds out what it needs: the read left to the pool.
+    if (cache_defer(key, [file, p, read] { (void)load_part<T>(file, p, read); }))
+        return nullptr;
     std::string bytes;
     if (!read_at(f.fd, p.at, p.len, bytes) || crc::crc32c(bytes) != p.crc)
         return nullptr;
@@ -2320,7 +2324,7 @@ segment::part_ref<segment::gram_set> segment::grams() const
     const auto it = file ? lazy.find("grams") : lazy.end();
     if (it == lazy.end())
         return {file ? &none : &gs, nullptr};
-    auto p = load_part<gram_set>(*file, it->second, read_grams_part);
+    auto p = load_part<gram_set>(file, it->second, read_grams_part);
     return p ? part_ref<gram_set>{p.get(), p} : part_ref<gram_set>{&none, nullptr};
 }
 
@@ -2330,7 +2334,7 @@ segment::part_ref<segment::run_set> segment::run_postings() const
     const auto it = file ? lazy.find("runs") : lazy.end();
     if (it == lazy.end())
         return {file ? &none : &rs, nullptr};
-    auto p = load_part<run_set>(*file, it->second, read_runs_part);
+    auto p = load_part<run_set>(file, it->second, read_runs_part);
     return p ? part_ref<run_set>{p.get(), p} : part_ref<run_set>{&none, nullptr};
 }
 
@@ -2340,7 +2344,7 @@ segment::part_ref<segment::geo_set> segment::geo_points() const
     const auto it = file ? lazy.find("geo") : lazy.end();
     if (it == lazy.end())
         return {file ? &none : &geo, nullptr};
-    auto p = load_part<geo_set>(*file, it->second, read_geo_part);
+    auto p = load_part<geo_set>(file, it->second, read_geo_part);
     return p ? part_ref<geo_set>{p.get(), p} : part_ref<geo_set>{&none, nullptr};
 }
 
@@ -2354,7 +2358,7 @@ segment::part_ref<segment::facet> segment::facet_of(uint16_t fid) const
     const auto it = lazy.find("facet." + std::to_string(fid));
     if (it == lazy.end())
         return {};
-    auto p = load_part<facet>(*file, it->second, read_facet_part);
+    auto p = load_part<facet>(file, it->second, read_facet_part);
     return p ? part_ref<facet>{p.get(), p} : part_ref<facet>{};
 }
 

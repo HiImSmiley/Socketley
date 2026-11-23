@@ -6,6 +6,7 @@
 // after that task's own record, so a restart of either side goes on where it was.  It answers searches and refuses
 // writes with 403 and the place to make them.  Each side indexes for itself, so a replica's embedders embed again.
 #include "search_run.h"
+#include "../../shared/search/block_cache.h"
 
 #include <charconv>
 #include <cstring>
@@ -94,6 +95,7 @@ void search_run::open_replica_stream(const std::shared_ptr<socketley::http::serv
     }
     c->waiting = true;
     c->keep_alive = true;
+    s.id = ++m_replica_next;
     m_replica_streams.push_back(std::move(s));
     feed_replicas();
     m_http.flush(c);
@@ -149,21 +151,72 @@ bool search_run::feed_replica(replica_stream& s, socketley::http::server_conn& c
                 s.docs.clear();
                 continue;
             }
-            std::string d = "{\"uid\":" + jstr(s.uid) + ",\"docs\":[";
-            size_t n = 0;
-            for (; s.at < s.docs.size() && n < page_docs && d.size() < page_bytes; ++s.at)
+            if (!s.ready.empty())
             {
-                const auto& [k, o] = s.docs[s.at];
-                const doc_text held = s.views[k]->doc(o);
-                if (held.text.empty() || held.text == "{\"_cut\":true}")
-                    continue;
-                if (n++)
-                    d += ',';
-                d += held.text;
+                socketley::http::sse::event(c.out, {}, "docs", s.ready);
+                s.ready.clear();
+                wrote = true;
+                continue;
             }
-            d += "]}";
-            if (n)
-                socketley::http::sse::event(c.out, {}, "docs", d);
+            if (s.reading)
+                break;
+            // A page of the documents, read on the query pool where they are in files: the loop sends it once read.
+            struct page
+            {
+                std::string d;
+                size_t n{0}, taken{0};
+            };
+            const auto build = [uid = s.uid](const std::vector<std::shared_ptr<const view>>& views,
+                                             const std::vector<std::pair<uint32_t, uint32_t>>& docs, size_t at, page& pg) {
+                pg.d = "{\"uid\":" + jstr(uid) + ",\"docs\":[";
+                for (; at + pg.taken < docs.size() && pg.n < page_docs && pg.d.size() < page_bytes; ++pg.taken)
+                {
+                    const auto& [k, o] = docs[at + pg.taken];
+                    const doc_text held = views[k]->doc(o);
+                    if (held.text.empty() || held.text == "{\"_cut\":true}")
+                        continue;
+                    if (pg.n++)
+                        pg.d += ',';
+                    pg.d += held.text;
+                }
+                pg.d += "]}";
+            };
+            bool disk = false;
+            for (const auto& v : s.views)
+                for (const auto& sg : v->segs)
+                    disk = disk || sg->stored != nullptr;
+            if (disk && m_query_pool)
+            {
+                s.reading = true;
+                auto pg = std::make_shared<page>();
+                const size_t at = s.at;
+                const size_t end = std::min(s.docs.size(), at + page_docs);
+                std::vector<std::pair<uint32_t, uint32_t>> slice(s.docs.begin() + static_cast<ptrdiff_t>(at),
+                                                                 s.docs.begin() + static_cast<ptrdiff_t>(end));
+                m_query_pool->submit(
+                    m_query_next++,
+                    [views = s.views, slice = std::move(slice), pg, build] {
+                        const cache_budget budget(cache_budget::query());
+                        build(views, slice, 0, *pg);
+                    },
+                    [this, id = s.id, pg] {
+                        for (replica_stream& r : m_replica_streams)
+                            if (r.id == id)
+                            {
+                                r.reading = false;
+                                r.at += pg->taken;
+                                if (pg->n)
+                                    r.ready = std::move(pg->d);
+                            }
+                        feed_replicas();
+                    });
+                break;
+            }
+            page pg;
+            build(s.views, s.docs, s.at, pg);
+            s.at += pg.taken;
+            if (pg.n)
+                socketley::http::sse::event(c.out, {}, "docs", pg.d);
             wrote = true;
             continue;
         }

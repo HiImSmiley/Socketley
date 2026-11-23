@@ -98,6 +98,9 @@ std::shared_ptr<const std::string> doc_file::block(uint32_t b) const
     const std::string key = cache_key(m_id, 0, b);
     if (auto held = cache_get(key))
         return std::static_pointer_cast<const std::string>(held);
+    // A pass that only finds out what it needs: the read left to the pool.
+    if (cache_defer(key, [self = shared_from_this(), b] { (void)self->block(b); }))
+        return nullptr;
     const uint64_t at = m_table.block_at[b], len = m_table.block_at[b + 1] - at;
     std::string packed;
     if (!read_at(m_fd, at, len, packed) || crc::crc32c(packed) != m_table.block_crc[b])

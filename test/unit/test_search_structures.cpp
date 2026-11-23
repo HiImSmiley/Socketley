@@ -7,6 +7,7 @@
 #include "../../socketley/shared/search/dates.h"
 #include "../../socketley/shared/search/embedder.h"
 #include "../../socketley/shared/search/fst.h"
+#include "../../socketley/shared/search/paged_array.h"
 #include "../../socketley/shared/search/postings.h"
 #include "../../socketley/shared/search/segment.h"
 #include "../../socketley/shared/util/crc.h"
@@ -395,4 +396,42 @@ TEST_CASE("a document's length is scored as Lucene's one-byte norm keeps it")
     s.avg_len = 50;
     const double idf = bm25_idf(1000, 10);
     CHECK(bm25_score(idf, 1, 100, s, {}) == doctest::Approx(idf * 2.2 / (1 + 1.2 * (0.25 + 0.75 * 96 / 50.0))));
+}
+
+TEST_CASE("a pass that defers its reads gets nothing from a file and records the read, which the next pass finds done")
+{
+    std::vector<uint32_t> values;
+    for (uint32_t i = 0; i < 10000; ++i)
+        values.push_back(i * 3);
+    std::string bytes, index;
+    u32_array::write_pages(values, bytes, index);
+    const std::string path = temp_file("deferred_pages", bytes);
+    std::string why;
+    auto file = seg_file::open(path, why);
+    REQUIRE(file);
+    u32_array a;
+    REQUIRE(a.page_from(file, 1, 0, values.size(), index));
+    std::vector<std::function<void()>> reads;
+    {
+        const cache_deferring finding;
+        CHECK(a.range(4096, 4100).empty());
+        CHECK(a.range(4097, 4099).empty());   // the same page: put off once
+        CHECK(a.at(9000) == 0);
+        reads = finding.take();
+    }
+    CHECK(reads.size() == 2);
+    for (const auto& read : reads)
+        read();
+    {
+        const cache_deferring finding;
+        const u32_view v = a.range(4096, 4100);
+        REQUIRE(v.size() == 4);
+        CHECK(v[0] == 4096 * 3);
+        CHECK(a.at(9000) == 27000);
+        CHECK(finding.take().empty());
+    }
+    // Outside such a pass a miss is read there and then.
+    CHECK(a.at(10) == 30);
+    file.reset();
+    ::unlink(path.c_str());
 }

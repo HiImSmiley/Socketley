@@ -128,19 +128,18 @@ size_t hnsw::rows_per_page() const
     return std::max<size_t>(16384 / row, 1);
 }
 
-std::shared_ptr<const std::vector<float>> hnsw::page(size_t p) const
+namespace
 {
-    const std::string key = cache_key(m_file->id, m_kind, static_cast<uint32_t>(p));
-    if (auto held = cache_get(key))
-        return std::static_pointer_cast<const std::vector<float>>(held);
-    const size_t rpp = rows_per_page(), elem = m_half ? 2 : 4;
-    const size_t first = p * rpp, rows = std::min(rpp, m_ids.size() - first);
+
+// A page of vectors read from its file, checked, widened to f32 and kept in the cache under `key`.
+std::shared_ptr<const std::vector<float>> read_vec_page(const seg_file& f, const std::string& key, uint64_t at,
+                                                        size_t values_n, bool half, uint32_t crc)
+{
     std::string bytes;
-    if (p >= m_page_crc.size() || !read_at(m_file->fd, m_vec_at + first * m_dim * elem, rows * m_dim * elem, bytes) ||
-        crc::crc32c(bytes) != m_page_crc[p])
+    if (!read_at(f.fd, at, values_n * (half ? 2 : 4), bytes) || crc::crc32c(bytes) != crc)
         return nullptr;
-    auto values = std::make_shared<std::vector<float>>(rows * m_dim);
-    if (m_half)
+    auto values = std::make_shared<std::vector<float>>(values_n);
+    if (half)
         for (size_t i = 0; i < values->size(); ++i)
         {
             uint16_t h = 0;
@@ -151,6 +150,27 @@ std::shared_ptr<const std::vector<float>> hnsw::page(size_t p) const
         std::memcpy(values->data(), bytes.data(), bytes.size());
     const size_t weight = values->size() * 4 + 64;
     return std::static_pointer_cast<const std::vector<float>>(cache_put(key, std::move(values), weight));
+}
+
+}   // namespace
+
+std::shared_ptr<const std::vector<float>> hnsw::page(size_t p) const
+{
+    const std::string key = cache_key(m_file->id, m_kind, static_cast<uint32_t>(p));
+    if (auto held = cache_get(key))
+        return std::static_pointer_cast<const std::vector<float>>(held);
+    if (p >= m_page_crc.size())
+        return nullptr;
+    const size_t rpp = rows_per_page(), elem = m_half ? 2 : 4;
+    const size_t first = p * rpp, rows = std::min(rpp, m_ids.size() - first);
+    const uint64_t at = m_vec_at + first * m_dim * elem;
+    const size_t n = rows * m_dim;
+    const bool half = m_half;
+    const uint32_t crc = m_page_crc[p];
+    // A pass that only finds out what it needs: the read left to the pool.
+    if (cache_defer(key, [f = m_file, key, at, n, half, crc] { (void)read_vec_page(*f, key, at, n, half, crc); }))
+        return nullptr;
+    return read_vec_page(*m_file, key, at, n, half, crc);
 }
 
 vec_view hnsw::vector_at(size_t node) const

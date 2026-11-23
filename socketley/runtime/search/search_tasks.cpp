@@ -1,4 +1,5 @@
 #include "search_run.h"
+#include "../../shared/search/block_cache.h"
 
 #include "../../shared/search/cjk_dict.h"
 
@@ -420,9 +421,11 @@ void search_run::run_batch(std::vector<task*> batch)
                           t.tm_hour, t.tm_min, t.tm_sec, static_cast<int>((now_ns() / 1000000) % 1000));
             return std::string(b);
         }();
+        // Each index's views taken here; its documents read on the lane, which writes them, not on the loop.
         struct part
         {
-            std::string uid, settings, docs, meta;
+            std::string uid, settings, meta;
+            std::vector<std::shared_ptr<const view>> views;
         };
         std::vector<part> parts;
         for (const auto& [name, ix] : m_indexes)
@@ -430,12 +433,7 @@ void search_run::run_batch(std::vector<task*> batch)
             part p;
             p.uid = name;
             p.settings = shown_settings(ix->settings_json);
-            for (const auto& v : ix->views())
-                v->live.each([&](uint32_t o) {
-                    p.docs.append(v->doc(o));
-                    p.docs += '\n';
-                    return true;
-                });
+            p.views = ix->views();
             const auto v = ix->current();
             p.meta = "{\"uid\":" + jstr(name) + ",\"primaryKey\":" + (v->primary_key ? jstr(*v->primary_key) : "null") +
                      ",\"createdAt\":\"" + rfc3339(ix->created_ns) + "\",\"updatedAt\":\"" + rfc3339(ix->updated_ns) + "\"}";
@@ -447,12 +445,21 @@ void search_run::run_batch(std::vector<task*> batch)
             for (const std::string& d : {dir.substr(0, dir.rfind('/')), dir, dir + "/indexes"})
                 ::mkdir(d.c_str(), 0700);
             replace_file(dir + "/metadata.json", "{\"dumpVersion\":\"V6\",\"dbVersion\":\"1.56.2\"}", durability::data);
+            // Every document read once: none of it kept in the cache searches read through.
+            const cache_budget keep_none(0);
             for (const auto& p : parts)
             {
                 const std::string at = dir + "/indexes/" + p.uid;
                 ::mkdir(at.c_str(), 0700);
                 replace_file(at + "/settings.json", p.settings, durability::data);
-                replace_file(at + "/documents.jsonl", p.docs, durability::data);
+                std::string docs;
+                for (const auto& v : p.views)
+                    v->live.each([&](uint32_t o) {
+                        docs.append(v->doc(o));
+                        docs += '\n';
+                        return true;
+                    });
+                replace_file(at + "/documents.jsonl", docs, durability::data);
                 replace_file(at + "/metadata.json", p.meta, durability::data);
             }
         }, [this, b, dump_uid, done_all]() mutable {

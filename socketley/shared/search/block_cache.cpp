@@ -50,6 +50,11 @@ thread_local size_t t_budget_left = 0;
 thread_local std::array<std::pair<std::string, std::shared_ptr<const void>>, 4> t_recent;
 thread_local size_t t_recent_next = 0;
 
+// The reads a deferring scope put off, and their keys.
+thread_local bool t_deferring = false;
+thread_local std::vector<std::function<void()>>* t_deferred = nullptr;
+thread_local std::unordered_set<std::string>* t_deferred_keys = nullptr;
+
 std::shared_ptr<const void> recent(const std::string& key)
 {
     for (const auto& [k, v] : t_recent)
@@ -117,6 +122,46 @@ cache_budget::~cache_budget()
     t_budget_left = m_prev_on ? m_prev_left - std::min(used, m_prev_left) : m_prev_left;
     if (!m_prev_on)
         t_recent = {};
+}
+
+cache_deferring::cache_deferring() : m_outer(!t_deferring)
+{
+    if (!m_outer)
+        return;
+    t_deferring = true;
+    t_deferred = new std::vector<std::function<void()>>();
+    t_deferred_keys = new std::unordered_set<std::string>();
+}
+
+cache_deferring::~cache_deferring()
+{
+    if (!m_outer)
+        return;
+    t_deferring = false;
+    delete t_deferred;
+    delete t_deferred_keys;
+    t_deferred = nullptr;
+    t_deferred_keys = nullptr;
+}
+
+std::vector<std::function<void()>> cache_deferring::take() const
+{
+    std::vector<std::function<void()>> out;
+    if (t_deferred)
+    {
+        out.swap(*t_deferred);
+        t_deferred_keys->clear();
+    }
+    return out;
+}
+
+bool cache_defer(const std::string& key, std::function<void()> read)
+{
+    if (!t_deferring)
+        return false;
+    if (t_deferred_keys->insert(key).second)
+        t_deferred->push_back(std::move(read));
+    return true;
 }
 
 size_t cache_budget::query()
