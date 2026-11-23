@@ -315,6 +315,12 @@ void stream_run::advance_hw(partition& p)
     std::vector<int32_t> in_sync;
     for (const int32_t r : isr_of(*t, static_cast<size_t>(p.index)))
         in_sync.push_back(leader_broker(r));
+    // KIP-966: the high watermark moves only while the in-sync set holds min.insync.replicas (or every replica, where
+    // there are fewer). Else a record no acks=all producer was told of became readable on the leader alone, and the
+    // eligible replica elected after it may never have had it: read once, then gone.
+    const auto replicas = replicas_of(*t, static_cast<size_t>(p.index)).size();
+    if (static_cast<int64_t>(in_sync.size()) < std::min<int64_t>(min_insync(*t), static_cast<int64_t>(replicas)))
+        return;
     const int64_t hw = isr::watermark(p.hw, p.log->high_watermark(), broker_id(m_shard), in_sync, followers_of(p));
     if (hw <= p.hw)
         return;
