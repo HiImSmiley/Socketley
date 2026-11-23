@@ -405,6 +405,56 @@ public:
         }
     }
 
+    // The same, of the entries whose document `only` holds alone: an entry of another is passed over before any of
+    // its positions is read, and a word's positions are read entry by entry, not whole.
+    template <typename F>
+    void each_range_position_in(const std::string& prefix, const bitmap& only, F&& fn)
+    {
+        const auto ranges = prefix_range(prefix);
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+            for (size_t at = ranges[i].first; at < ranges[i].second; ++at)
+                each_entry_in(i, at, only, fn);
+    }
+    template <typename F>
+    void each_position_in(const std::string& w, const bitmap& only, F&& fn)
+    {
+        for (size_t i = 0; i < m_v.segs.size(); ++i)
+        {
+            const segment& s = *m_v.segs[i];
+            const size_t at = s.first_word_at_or_after(w);
+            if (at < s.words.size() && s.words[at] == w)
+                each_entry_in(i, at, only, fn);
+        }
+    }
+    template <typename F>
+    void each_entry_in(size_t i, size_t at, const bitmap& only, F&& fn)
+    {
+        const segment& s = *m_v.segs[i];
+        const bitmap& gone = *m_v.deleted[i];
+        const size_t from = s.word_post[at], n = s.word_post[at + 1] - from;
+        const u32_view docs = s.post_doc.range(from, from + n);
+        u32_view bounds;
+        for (size_t e = 0; e < docs.size(); ++e)
+        {
+            const ordinal o = docs[e];
+            if (!only.contains(o) || (!gone.empty() && gone.contains(o)))
+                continue;
+            if (bounds.empty())
+            {
+                bounds = s.post_pos.range(from, from + n + 1);
+                if (bounds.size() != n + 1)
+                    return;
+            }
+            const u32_view ps = s.positions.range(bounds[e], bounds[e + 1]);
+            for (const uint32_t p : ps)
+            {
+                const uint16_t fid = pos_fid(p);
+                if (fid < m_f.searchable.size() && m_f.searchable[fid])
+                    fn(o, p);
+            }
+        }
+    }
+
     // Every (document, place) of `w` through the fields a search reads, sorted; made once a search.
     const std::vector<std::pair<ordinal, uint32_t>>& pairs(const std::string& w)
     {
@@ -1628,12 +1678,13 @@ const term_reach* searcher::reach_of(size_t node_index, uint8_t level)
                 kept_d = dist;
         };
         // A term at the query's start needs no more of a field than its least position: the prefix summaries have it.
+        // Otherwise only the search's candidates are walked, the only documents ever ranked.
         if (d.range && qpos == 0)
             m_words.each_range_least_position(d.words[0], take);
         else if (d.range)
-            m_words.each_range_position(d.words[0], take);
+            m_words.each_range_position_in(d.words[0], m_universe, take);
         else
-            m_words.each_position(d.words[k], take);
+            m_words.each_position_in(d.words[k], m_universe, take);
     }
     return &r;
 }
