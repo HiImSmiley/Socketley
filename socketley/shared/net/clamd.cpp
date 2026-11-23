@@ -213,7 +213,7 @@ struct clamd_scan : std::enable_shared_from_this<clamd_scan>
         finished = true;
         if (timed_out && !v.scanned)
             v.why = "it did not answer in time";
-        source = {};
+        // The source stays until the scan goes: finish() may run inside a call of it.
         auto cb = std::move(done);
         done = {};
         if (cb)
