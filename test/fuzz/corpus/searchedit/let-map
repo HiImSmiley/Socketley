@@ -1,0 +1,1 @@
+let x = doc.n; x += 2; doc.out = #{a: [x, doc.s.sub_string(1, 2), doc.s[0]], "b": doc.m.keys()}; doc.tags.push(type_of(x))

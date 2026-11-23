@@ -1,0 +1,1 @@
+doc.title = `✨ ${doc.title.to_upper()} ✨`

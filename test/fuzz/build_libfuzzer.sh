@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_tunnel_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft fuzz_search_edit fuzz_body_coding"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 # Every target premake builds is built here, from the same sources (check_libfuzzer_sources.py).
@@ -183,6 +183,17 @@ want fuzz_search_ts_filter && build fuzz_search_ts_filter "$ROOT/test/fuzz/fuzz_
     "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
     "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
     "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/runtime/search/ts_filter.cpp"
+want fuzz_search_edit && build fuzz_search_edit "$ROOT/test/fuzz/fuzz_search_edit.cpp" \
+    "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
+    "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \
+    "$ROOT/socketley/shared/search/segment.cpp" "$ROOT/socketley/shared/search/stem.cpp" \
+    "$ROOT/socketley/shared/search/decompound.cpp" "$ROOT/socketley/shared/search/hnsw.cpp" \
+    "$ROOT/socketley/shared/search/embedder.cpp" "$ROOT/socketley/shared/search/dates.cpp" \
+    "$ROOT/socketley/shared/search/vectors.cpp" "$ROOT/socketley/shared/search/doc_store.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp" "$ROOT/socketley/shared/search/text.cpp" \
+    "$ROOT/socketley/shared/search/cjk_dict.cpp" "$ROOT/socketley/shared/search/block_cache.cpp" \
+    "$ROOT/socketley/shared/search/paged_array.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
+    "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/runtime/search/search_edit.cpp"
 want fuzz_search_es_dsl && build fuzz_search_es_dsl "$ROOT/test/fuzz/fuzz_search_es_dsl.cpp" \
     "$ROOT/socketley/shared/search/bitmap.cpp" "$ROOT/socketley/shared/search/filter.cpp" \
     "$ROOT/socketley/shared/search/index.cpp" "$ROOT/socketley/shared/search/search.cpp" \

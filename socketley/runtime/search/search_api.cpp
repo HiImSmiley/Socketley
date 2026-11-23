@@ -1217,16 +1217,10 @@ search_run::response search_run::route(request& r)
             action = "documents.delete";
         if (auto e = auth(action))
             return fail(*e);
+        else if (p.size() == 4 && p[3] == "edit")
+            action = "documents.*";
         if (auto e = may_index(w, uid, false))
             return fail(*e);
-        // editDocumentsByFunction runs a Rhai function over the documents; the runtime runs no scripts of any kind.
-        if (p.size() == 4 && p[3] == "edit")
-        {
-            api_error e = api_fail("not_implemented", "Editing documents by a function is not done here: socketley runs no "
-                                                      "scripts. Fetch the documents, change them and send them again.");
-            e.status = 501;
-            return fail(e);
-        }
         if (!index_uid_valid(uid))
             return fail(api_fail("invalid_index_uid", "`" + uid + "` is not a valid index uid. Index uid can be an integer or a "
                                                                   "string containing only alphanumeric characters, hyphens (-) "
@@ -1942,6 +1936,62 @@ search_run::response search_run::r_documents(request& r, who& w, api_index* ix, 
     }
     out.status = 405;
     out.extra = "Allow: GET, POST, PUT, DELETE\r\n";
+    if (m == "POST" && p.size() == 4 && p[3] == "edit")
+    {
+        // Each document the filter leaves run through a function (search_edit.h), in a task of its own.
+        if (!m_features["editDocumentsByFunction"])
+            return fail(api_fail("feature_not_enabled", "Using the documents edit route requires enabling the `edit "
+                                                        "documents by function` experimental feature. See "
+                                                        "https://github.com/orgs/meilisearch/discussions/762"));
+        bool good = false;
+        const jvalue body = parse_json(r.body, good);
+        if (!good || body.k != jvalue::kind::object)
+            return fail(api_fail("bad_request", "Invalid value type: expected an object"));
+        const jvalue *fn = nullptr, *f = nullptr, *ctx = nullptr;
+        for (const auto& [name, v] : body.members)
+        {
+            if (name == "function")
+                fn = &v;
+            else if (name == "filter")
+                f = &v;
+            else if (name == "context")
+                ctx = &v;
+            else
+                return fail(api_fail("bad_request", "Unknown field `" + name + "`: expected one of `filter`, `context`, `function`"));
+        }
+        if (!fn)
+            return fail(api_fail("missing_document_edition_function", "Missing field `function`"));
+        if (fn->k != jvalue::kind::string)
+            return fail(api_fail("invalid_document_edition_function_filter",
+                                 "Invalid value type at `.function`: expected a string, but found " + found(*fn)));
+        if (ctx && ctx->k != jvalue::kind::null && ctx->k != jvalue::kind::object)
+            return fail(api_fail("invalid_document_edition_context",
+                                 "Invalid value type at `.context`: expected an object, but found " + found(*ctx)));
+        if (f && f->k == jvalue::kind::null)
+            f = nullptr;
+        std::string filter_text = "null";
+        if (f)
+        {
+            std::vector<filter_node> parsed;
+            api_error ferr;
+            if (!read_filter(*f, parsed, ferr, "invalid_document_filter"))
+                return fail(ferr);
+            filter_text.clear();
+            write_json(filter_text, *f);
+        }
+        std::string context_text = "null";
+        if (ctx && ctx->k == jvalue::kind::object)
+        {
+            context_text.clear();
+            write_json(context_text, *ctx);
+        }
+        t.type = "documentEdition";
+        t.body = "edit\n{\"function\":" + jstr(fn->s) + ",\"filter\":" + filter_text + ",\"context\":" + context_text + "}";
+        t.details = "{\"editedDocuments\":null,\"deletedDocuments\":null,\"originalFilter\":" +
+                    (f ? jstr(filter_text) : std::string("null")) + ",\"context\":" + context_text +
+                    ",\"function\":" + jstr(fn->s) + "}";
+        return enqueue(std::move(t));
+    }
     return out;
 }
 

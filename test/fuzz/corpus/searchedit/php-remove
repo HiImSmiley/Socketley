@@ -1,0 +1,5 @@
+if doc.id % 3 == 0 {
+ doc.title = `kefir would read ${doc.title}`;
+};
+doc.remove("comment");
+doc.remove("genre");

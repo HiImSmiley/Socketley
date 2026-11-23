@@ -1,0 +1,5 @@
+if doc.id >= context.id {
+ doc = ()
+} else {
+ doc.title = `* ${doc.title} *`
+}

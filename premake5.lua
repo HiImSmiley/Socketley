@@ -965,6 +965,9 @@ search_unit "test_search_engine"
 search_unit "test_search_analysis"
 search_unit "test_search_structures"
 search_unit "test_search_vectors"
+-- The function documents/edit runs (runtime/search/search_edit.cpp), which reads the library's JSON alone.
+search_unit "test_search_edit"
+    files { "socketley/runtime/search/search_edit.cpp" }
 
 -- ─── Test: flag value parsers ───
 --
@@ -2143,6 +2146,38 @@ project "fuzz_search_ts_filter"
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/crc.cpp",
         "socketley/runtime/search/ts_filter.cpp",
+    }
+    fuzz_target_settings()
+
+project "fuzz_search_edit"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { "socketley", "test/fuzz" }
+    files {
+        "test/fuzz/fuzz_search_edit.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/search/bitmap.cpp",
+        "socketley/shared/search/filter.cpp",
+        "socketley/shared/search/index.cpp",
+        "socketley/shared/search/search.cpp",
+        "socketley/shared/search/segment.cpp",
+        "socketley/shared/search/stem.cpp",
+        "socketley/shared/search/decompound.cpp",
+        "socketley/shared/search/hnsw.cpp",
+        "socketley/shared/search/embedder.cpp",
+        "socketley/shared/search/dates.cpp",
+        "socketley/shared/search/vectors.cpp",
+        "socketley/shared/search/doc_store.cpp",
+        "socketley/shared/util/lz4.cpp",
+        "socketley/shared/search/text.cpp",
+        "socketley/shared/search/cjk_dict.cpp",
+        "socketley/shared/search/block_cache.cpp",
+        "socketley/shared/search/paged_array.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/runtime/search/search_edit.cpp",
     }
     fuzz_target_settings()
 

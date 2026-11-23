@@ -1,0 +1,1 @@
+if doc.tags.contains("a") && !doc.s.ends_with("x") || doc.n > 1 { doc.s.replace("l", "L"); doc.s.trim() } else if doc.n < 0 { doc.q = parse_int("12") / 0 }

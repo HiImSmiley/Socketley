@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "search_edit.h"
 #include "search_instance.h"
 #include "search_json.h"
 #include "../../shared/loop/blocking_write.h"
@@ -363,7 +364,7 @@ void search_run::run_batch(std::vector<task*> batch)
         for (task* t : b)
         {
             std::string d = t->details;
-            for (const char* slot : {"\"indexedDocuments\":null", "\"deletedDocuments\":null"})
+            for (const char* slot : {"\"indexedDocuments\":null", "\"deletedDocuments\":null", "\"editedDocuments\":null"})
                 if (const size_t at = d.find(slot); at != std::string::npos)
                     d.replace(at, std::strlen(slot), std::string(slot).substr(0, std::strlen(slot) - 4) + "0");
             finish(*t, d, e.json());
@@ -616,7 +617,7 @@ void search_run::run_batch(std::vector<task*> batch)
         return;
     }
     // Every other task writes to an index, made first where a document or setting names one not there.
-    if (!ix && head.type != "indexUpdate" && !(head.type == "documentDeletion"))
+    if (!ix && head.type != "indexUpdate" && head.type != "documentDeletion" && head.type != "documentEdition")
     {
         std::string why;
         ix = make_index(uid, std::nullopt, why);
@@ -834,6 +835,118 @@ void search_run::run_batch(std::vector<task*> batch)
             }
         }
     }
+    else if (head.type == "documentEdition")
+    {
+        // The function run over each document the filter leaves, here on the loop as the documents stand once every
+        // task before it is done: an edited one replaced, one it set to () deleted.
+        jvalue spec;
+        json::json_reader(std::string_view(head.body).substr(head.body.find('\n') + 1),
+                          json::json_policy{64, false, false, true})
+            .document(spec);
+        const jvalue* fn = value_at(spec, "function");
+        const jvalue* f = value_at(spec, "filter");
+        const jvalue* ctx = value_at(spec, "context");
+        const jvalue none;
+        doc_function edit;
+        std::string why;
+        if (!fn || fn->k != jvalue::kind::string || !edit.compile(fn->s, why))
+        {
+            fail_all(batch, api_fail("edit_documents_by_function_error", "Error while compiling the function: " + why + "."));
+            return;
+        }
+        std::vector<filter_node> fs;
+        if (f && f->k != jvalue::kind::null)
+        {
+            api_error err;
+            if (!read_filter(*f, fs, err, "invalid_document_filter"))
+            {
+                fail_all(batch, err);
+                return;
+            }
+            const auto& s = *ix->current()->settings;
+            for (const auto& node : fs)
+            {
+                std::vector<const filter_node*> leaves;
+                filter_fields(node, leaves);
+                for (const filter_node* l : leaves)
+                {
+                    bool fine = false;
+                    for (const auto& r : s.filterable)
+                        fine = fine || pattern_matches(r.pattern, l->field);
+                    if (!fine)
+                    {
+                        fail_all(batch, api_fail("invalid_document_filter", "Index `" + uid + "`: Attribute `" + l->field +
+                                                                                "` is not filterable."));
+                        return;
+                    }
+                }
+            }
+        }
+        const std::optional<std::string> pk = ix->current()->primary_key;
+        uint64_t edited = 0, deleted = 0;
+        std::string error;
+        for (const auto& part : ix->parts)
+        {
+            if (!part || !error.empty())
+                continue;
+            const auto v = part->current();
+            bitmap docs = v->live;
+            for (const auto& node : fs)
+                docs &= v->filtered(node, m_features["containsFilter"]);
+            docs.each([&](uint32_t o) {
+                jvalue d;
+                if (!json::json_reader(v->doc(o), json::json_policy{128, true, false, false}).document(d))
+                    return true;
+                const jvalue* id = pk ? value_at(d, *pk) : nullptr;
+                const std::string key = id ? key_text(*id) : std::string();
+                switch (edit.run(d, ctx && ctx->k == jvalue::kind::object ? *ctx : none, why))
+                {
+                case doc_function::outcome::kept: break;
+                case doc_function::outcome::failed:
+                    error = "Error while executing the function on the document `" + key + "`: " + why + ".";
+                    return false;
+                case doc_function::outcome::deleted:
+                {
+                    write_op op;
+                    op.k = write_op::kind::remove;
+                    op.key = key;
+                    ops.push_back(std::move(op));
+                    ++deleted;
+                    break;
+                }
+                case doc_function::outcome::edited:
+                {
+                    const jvalue* now = pk ? value_at(d, *pk) : nullptr;
+                    if (!now || key_text(*now) != key)
+                    {
+                        error = "The function changed the primary key of the document `" + key +
+                                "`; a document edition cannot modify the primary key.";
+                        return false;
+                    }
+                    write_op op;
+                    op.k = write_op::kind::replace;
+                    op.doc = std::move(d);
+                    ops.push_back(std::move(op));
+                    ++edited;
+                    break;
+                }
+                }
+                return true;
+            });
+        }
+        if (!error.empty())
+        {
+            fail_all(batch, api_fail("edit_documents_by_function_error", error));
+            return;
+        }
+        pk_hint = pk;
+        // Known now, so written now: the pipeline below fills no slot of this type.
+        for (const auto& [slot, n] : {std::pair<std::string_view, uint64_t>{"\"editedDocuments\":null", edited},
+                                      {"\"deletedDocuments\":null", deleted}})
+            if (const size_t at = head.details.find(slot); at != std::string::npos)
+                head.details.replace(at, slot.size(), std::string(slot.substr(0, slot.size() - 4)) + std::to_string(n));
+        indexed = edited + deleted;
+    }
     else if (head.type == "settingsUpdate")
     {
         const std::string key = head.body.substr(0, head.body.find('\n'));
@@ -892,7 +1005,8 @@ void search_run::run_batch(std::vector<task*> batch)
     }
     // With one shard, documents are answered once their journal record is synced, held in a RAM segment until a
     // flush writes the segment file (8.3.3).
-    if (ix->journal && (head.type == "documentAdditionOrUpdate" || head.type == "documentDeletion"))
+    if (ix->journal && (head.type == "documentAdditionOrUpdate" || head.type == "documentDeletion" ||
+                        head.type == "documentEdition"))
     {
         journal_batch jb;
         jb.pk = pk_hint;
