@@ -336,8 +336,9 @@ std::unique_ptr<rsync_server> rsync_server::make(fs::backing& store, fs::who who
         }
         if (a == "--sender")
             s->m_sender = true;
+        // rsync sends --delete-excluded alone where nothing else names when to delete: it deletes too.
         else if (a == "--delete" || a == "--delete-during" || a == "--delete-delay" || a == "--delete-after" ||
-                 a == "--delete-before")
+                 a == "--delete-before" || a == "--delete-excluded")
         {
             s->m_delete = true;
             // Deletes before or after the transfer, and updates moved at the end, need the whole list at once.
