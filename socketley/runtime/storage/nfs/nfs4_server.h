@@ -281,6 +281,15 @@ private:
     void do_verify(const std::shared_ptr<compound>& c, bool want_same);
     // NFSv4.2.
     void do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum);
+    // ALLOCATE's or DEALLOCATE's work on a staging of the file.
+    static void allocate_on(const std::shared_ptr<fs::staging>& st, uint32_t opnum, uint64_t off, uint64_t len,
+                            std::function<void(fs::fs_err)> answer);
+    // A WRITE or (DE)ALLOCATE under a special stateid (RFC 8881 8.2.3), of the current file: through an open made for
+    // it that writes and lets every use be, NFS4ERR_LOCKED where another's share reservation or byte-range lock is
+    // in its way, its bytes committed before `answer` (no state keeps them for a later COMMIT or CLOSE).
+    void special_io(const std::shared_ptr<compound>& c, uint32_t opnum, uint64_t off, uint64_t len,
+                    std::function<void(const std::shared_ptr<fs::staging>&, std::function<void(fs::fs_err)>)> work,
+                    std::function<void()> answer);
     void do_copy(const std::shared_ptr<compound>& c, bool clone);
     void do_seek(const std::shared_ptr<compound>& c);
     void do_read_plus(const std::shared_ptr<compound>& c);

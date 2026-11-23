@@ -1305,3 +1305,52 @@ TEST_CASE("the current stateid (RFC 8881 16.2.3.1.2): OPEN's taken by WRITE and 
         CHECK(q.next(op_free_stateid, bad_stateid));
     }
 }
+
+TEST_CASE("special stateids (RFC 8881 8.2.3): an anonymous WRITE or ALLOCATE of a file nobody opened is the store's, "
+          "and LOCKED where another's share reservation denies writing")
+{
+    client a;
+    a.open_session();
+    const auto write_with = [&a](const std::string& sid, uint64_t off, const std::string& data)
+    {
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "a.txt", n));
+        w.u32(op_write);
+        w.fixed(sid);
+        w.u64(off);
+        w.u32(unstable4);
+        w.opaque(data);
+        result r = a.run(w.out(), n + 1);
+        skip_to_file(r);
+        CHECK(r.r->u32() == op_write);
+        return r.r->u32();
+    };
+    const std::string anonymous(16, '\0');
+    const std::string bypass = std::string(4, '\xff') + std::string(12, '\xff');
+    // pynfs OPEN31: WRITE under the anonymous stateid; committed at once, as no state keeps it for a COMMIT.
+    CHECK(write_with(anonymous, 0, "ALPHA") == ok);
+    CHECK(a.store.objects["a.txt"] == "ALPHA");
+    CHECK(write_with(bypass, 5, "!") == ok);
+    CHECK(a.store.objects["a.txt"] == "ALPHA!");
+    {
+        // ALLOC2: ALLOCATE under the anonymous stateid makes the file longer.
+        uint32_t n = 0;
+        xdr::writer w;
+        w.raw(at_file(a, "a.txt", n));
+        w.u32(op_allocate);
+        w.fixed(anonymous);
+        w.u64(0);
+        w.u64(10);
+        result r = a.run(w.out(), n + 1, 2);
+        skip_to_file(r);
+        CHECK(r.next(op_allocate, ok));
+        CHECK(a.store.objects["a.txt"].size() == 10);
+    }
+    // Another client's open that denies writing is in the anonymous owner's way too.
+    client b(a, "another client");
+    b.open_session();
+    REQUIRE(open_file(b, "a.txt", share_access_read, share_access_write, false).status == ok);
+    CHECK(write_with(anonymous, 0, "no") == locked);
+    CHECK(a.store.objects["a.txt"].substr(0, 6) == "ALPHA!");
+}

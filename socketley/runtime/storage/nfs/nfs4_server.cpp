@@ -30,6 +30,15 @@ constexpr uint32_t max_io = 1u << 20;
 // The "other" of the special stateids: all zero (anonymous) and all ones (READ bypass).
 const std::string zero12(12, '\0');
 const std::string ones12(12, '\xff');
+// The anonymous stateid (all zeros) or the READ bypass one (all ones), which name no state (RFC 8881 8.2.3).
+bool special_stateid(std::string_view sid)
+{
+    if (sid.size() != 16)
+        return false;
+    const std::string_view other = sid.substr(4);
+    const uint32_t seqid = bytes::load_be32(sid.data());
+    return (seqid == 0 && other == zero12) || (seqid == ~0u && other == ones12);
+}
 
 std::string random_bytes(size_t n)
 {
@@ -2361,12 +2370,13 @@ void connection::do_write(const std::shared_ptr<compound>& c)
         return;
     }
     state_table::open_state* s = state_of(sid);
-    if (!s)
+    const bool special = !s && special_stateid(sid);
+    if (!s && !special)
     {
         done(c, op_write, bad_stateid);
         return;
     }
-    if (!s->write)
+    if (s && !s->write)
     {
         done(c, op_write, openmode);
         return;
@@ -2376,6 +2386,24 @@ void connection::do_write(const std::shared_ptr<compound>& c)
     if (const uint64_t max = m_store.max_file_bytes(); off > max || data.size() > max - off)
     {
         done(c, op_write, fbig);
+        return;
+    }
+    if (special)
+    {
+        // The bytes are the record's, which the compound keeps until it is answered.
+        special_io(c, op_write, off, data.size(), [c, off, data](const std::shared_ptr<fs::staging>& st,
+                                                                  std::function<void(fs::fs_err)> then)
+        {
+            std::shared_ptr<const void> keep = c;
+            st->write_kept(off, data, keep, std::move(then));
+        }, [this, c, n = data.size()]()
+        {
+            xdr::writer w;
+            w.u32(static_cast<uint32_t>(n));
+            w.u32(file_sync4);
+            w.fixed(m_cfg.write_verifier);
+            done(c, op_write, ok, w.out());
+        });
         return;
     }
     const std::string other = sid.substr(4);
@@ -3553,6 +3581,15 @@ void connection::do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum)
     }
     const std::string open = open_of(sid);
     const auto it = m_st.states.find(open);
+    if (it == m_st.states.end() && special_stateid(sid))
+    {
+        special_io(c, opnum, off, len, [opnum, off, len](const std::shared_ptr<fs::staging>& st,
+                                                        std::function<void(fs::fs_err)> then)
+        {
+            allocate_on(st, opnum, off, len, std::move(then));
+        }, [this, c, opnum]() { done(c, opnum, ok); });
+        return;
+    }
     if (it == m_st.states.end())
     {
         done(c, opnum, bad_stateid);
@@ -3577,54 +3614,158 @@ void connection::do_allocate(const std::shared_ptr<compound>& c, uint32_t opnum)
             if (s->second.handle)
                 s->second.handle->written();
         }
-        const auto answer = [this, alive, c, opnum](fs::fs_err e2)
+        allocate_on(st, opnum, off, len, [this, alive, c, opnum](fs::fs_err e2)
         {
             if (*alive)
                 done(c, opnum, e2 == fs::fs_err::ok ? ok : status_of(e2));
+        });
+    });
+}
+
+void connection::special_io(const std::shared_ptr<compound>& c, uint32_t opnum, uint64_t off, uint64_t len,
+                            std::function<void(const std::shared_ptr<fs::staging>&,
+                                               std::function<void(fs::fs_err)>)> work,
+                            std::function<void()> answer)
+{
+    if (!c->has_cur)
+    {
+        done(c, opnum, nofilehandle);
+        return;
+    }
+    if (c->cur.directory || c->cur.pseudo_root)
+    {
+        done(c, opnum, isdir);
+        return;
+    }
+    fs::open_ask ask;
+    ask.uses = fs::use_write;
+    ask.shares = fs::use_all;
+    ask.may_wait = false;
+    auto alive = m_alive;
+    const fh f = c->cur;
+    m_store.open(who_for(f.share), f.share, f.key, ask,
+                 [this, alive, c, opnum, off, len, f, work = std::move(work), answer = std::move(answer)](
+                     fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
+    {
+        const auto let_go = [h]()
+        {
+            if (h)
+                h->closing([](bool, bool) {});
         };
-        const uint64_t size = st->size();
-        // ALLOCATE: what lies past the end makes the file longer (RFC 7862 15.1.3); the store allocates as it writes.
-        if (opnum == op_allocate)
+        if (!*alive)
         {
-            if (off + len > size)
-                st->truncate(off + len, answer);
-            else
-                answer(fs::fs_err::ok);
+            let_go();
             return;
         }
-        // DEALLOCATE: a hole within the size, or zeros written where the file holds none; the size stays.
-        if (off >= size)
+        // Another open's deny, or a lock of another's over the range: the special stateid's I/O is the anonymous
+        // owner's, held to both (RFC 8881 9.1.4.3, 9.7).
+        if (e == fs::fs_err::sharing || (e == fs::fs_err::ok && h && h->blocked(off, len, true)))
         {
-            answer(fs::fs_err::ok);
+            let_go();
+            done(c, opnum, locked);
             return;
         }
-        const uint64_t n = std::min(len, size - off);
-        st->zero(off, n, [st, off, n, answer](fs::fs_err ze)
+        // A lease being broken for it: asked again later.
+        if (e == fs::fs_err::breaking)
         {
-            if (ze != fs::fs_err::not_supported)
+            let_go();
+            done(c, opnum, delay);
+            return;
+        }
+        if (e != fs::fs_err::ok || !h)
+        {
+            let_go();
+            done(c, opnum, status_of(e != fs::fs_err::ok ? e : fs::fs_err::io));
+            return;
+        }
+        m_store.stage(who_for(f.share), f.share, f.key, true,
+                      [this, alive, c, opnum, h, let_go, work, answer](fs::fs_err se, std::shared_ptr<fs::staging> st)
+        {
+            if (!*alive)
             {
-                answer(ze);
+                let_go();
                 return;
             }
-            // Zeros a megabyte at a time.
-            auto at = std::make_shared<uint64_t>(off);
-            auto next = std::make_shared<std::function<void(fs::fs_err)>>();
-            *next = [st, at, end = off + n, answer, weak = std::weak_ptr<std::function<void(fs::fs_err)>>(next)](
-                        fs::fs_err we)
+            if (se != fs::fs_err::ok || !st)
             {
-                auto self = weak.lock();
-                if (we != fs::fs_err::ok || *at >= end || !self)
+                let_go();
+                done(c, opnum, status_of(se != fs::fs_err::ok ? se : fs::fs_err::io));
+                return;
+            }
+            h->written();
+            work(st, [this, alive, c, opnum, st, let_go, answer](fs::fs_err we)
+            {
+                if (!*alive)
                 {
-                    answer(we);
+                    let_go();
                     return;
                 }
-                const uint64_t piece = std::min<uint64_t>(end - *at, zeros().size());
-                const uint64_t from = *at;
-                *at += piece;
-                st->write(from, std::string_view(zeros()).substr(0, piece), [self](fs::fs_err e3) { (*self)(e3); });
-            };
-            (*next)(fs::fs_err::ok);
+                if (we != fs::fs_err::ok)
+                {
+                    let_go();
+                    done(c, opnum, status_of(we));
+                    return;
+                }
+                st->commit([this, alive, c, opnum, let_go, answer](fs::fs_err ce)
+                {
+                    let_go();
+                    if (!*alive)
+                        return;
+                    if (ce != fs::fs_err::ok)
+                        done(c, opnum, status_of(ce));
+                    else
+                        answer();
+                });
+            });
         });
+    });
+}
+
+void connection::allocate_on(const std::shared_ptr<fs::staging>& st, uint32_t opnum, uint64_t off, uint64_t len,
+                             std::function<void(fs::fs_err)> answer)
+{
+    const uint64_t size = st->size();
+    // ALLOCATE: what lies past the end makes the file longer (RFC 7862 15.1.3); the store allocates as it writes.
+    if (opnum == op_allocate)
+    {
+        if (off + len > size)
+            st->truncate(off + len, answer);
+        else
+            answer(fs::fs_err::ok);
+        return;
+    }
+    // DEALLOCATE: a hole within the size, or zeros written where the file holds none; the size stays.
+    if (off >= size)
+    {
+        answer(fs::fs_err::ok);
+        return;
+    }
+    const uint64_t n = std::min(len, size - off);
+    st->zero(off, n, [st, off, n, answer](fs::fs_err ze)
+    {
+        if (ze != fs::fs_err::not_supported)
+        {
+            answer(ze);
+            return;
+        }
+        // Zeros a megabyte at a time.
+        auto at = std::make_shared<uint64_t>(off);
+        auto next = std::make_shared<std::function<void(fs::fs_err)>>();
+        *next = [st, at, end = off + n, answer, weak = std::weak_ptr<std::function<void(fs::fs_err)>>(next)](
+                    fs::fs_err we)
+        {
+            auto self = weak.lock();
+            if (we != fs::fs_err::ok || *at >= end || !self)
+            {
+                answer(we);
+                return;
+            }
+            const uint64_t piece = std::min<uint64_t>(end - *at, zeros().size());
+            const uint64_t from = *at;
+            *at += piece;
+            st->write(from, std::string_view(zeros()).substr(0, piece), [self](fs::fs_err e3) { (*self)(e3); });
+        };
+        (*next)(fs::fs_err::ok);
     });
 }
 
