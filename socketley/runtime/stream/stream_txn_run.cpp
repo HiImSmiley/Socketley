@@ -39,16 +39,6 @@ constexpr const char* txn_topic_name = "__transaction_state";
 constexpr int32_t max_txn_timeout_ms = 900000;
 constexpr int64_t txn_id_expiration_ms = 7ll * 86400000;
 
-uint64_t fnv_of(std::string_view s)
-{
-    uint64_t h = 1469598103934665603ull;
-    for (const unsigned char c : s)
-    {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
-    return h;
-}
 }   // namespace
 
 // ─── between brokers ────────────────────────────────────────────────────────
@@ -203,7 +193,7 @@ bool stream_run::coordinates_txn(std::string_view id) const
     const topic_meta* t = m_topics.find(txn_topic_name);
     if (!t || t->owners.empty())
         return false;
-    const auto idx = static_cast<int32_t>(fnv_of(id) % t->owners.size());
+    const auto idx = static_cast<int32_t>(key_partition(id, t->owners.size()));
     auto it = m_parts.find(txn_topic_name);
     if (it == m_parts.end() || static_cast<size_t>(idx) >= it->second.size() || !it->second[idx])
         return false;
@@ -265,7 +255,7 @@ void stream_run::persist_txn(const txn::meta& m, std::function<void(bool)> done)
     const topic_meta* t = m_topics.find(txn_topic_name);
     if (!t || t->owners.empty())
         return done(false);
-    const auto idx = static_cast<int32_t>(fnv_of(m.id) % t->owners.size());
+    const auto idx = static_cast<int32_t>(key_partition(m.id, t->owners.size()));
     partition* p = local(txn_topic_name, idx);
     if (!p || !p->leader || !p->log || p->log->offline())
         return done(false);
@@ -299,7 +289,7 @@ void stream_run::took_txn_partition(partition& p)
 {
     std::erase_if(m_txns, [&](const auto& kv) {
         const topic_meta* t = m_topics.find(txn_topic_name);
-        return t && !t->owners.empty() && static_cast<int32_t>(fnv_of(kv.first) % t->owners.size()) == p.index;
+        return t && !t->owners.empty() && static_cast<int32_t>(key_partition(kv.first, t->owners.size())) == p.index;
     });
     std::string opened;
     p.log->replay([this, &opened](const char* bp, const seglog::batch_view& b) {
@@ -339,7 +329,7 @@ void stream_run::left_txn_partition(const partition& p)
 {
     std::erase_if(m_txns, [&](const auto& kv) {
         const topic_meta* t = m_topics.find(txn_topic_name);
-        return !t || t->owners.empty() || static_cast<int32_t>(fnv_of(kv.first) % t->owners.size()) == p.index;
+        return !t || t->owners.empty() || static_cast<int32_t>(key_partition(kv.first, t->owners.size())) == p.index;
     });
 }
 
@@ -354,7 +344,7 @@ void stream_run::write_markers(const std::string& id)
         return;
     const topic_meta* tt = m_topics.find(txn_topic_name);
     const int32_t coordinator_epoch =
-        tt && !tt->owners.empty() ? epoch_of(*tt, fnv_of(id) % tt->owners.size()) : 0;
+        tt && !tt->owners.empty() ? epoch_of(*tt, key_partition(id, tt->owners.size())) : 0;
     m_txn_marking.insert(id);
     auto left = std::make_shared<size_t>(m.markers_due.size() + m.groups_due.size() + 1);
     const auto one_done = [this, alive = m_alive, id, left, commit] {

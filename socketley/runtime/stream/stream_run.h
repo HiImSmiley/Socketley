@@ -990,6 +990,9 @@ private:
     // The broker coordinating a key of an internal topic (`topic` __consumer_offsets or __transaction_state), -1 when
     // the topic is not there yet.
     int32_t coordinator_broker(std::string_view topic, std::string_view key) const;
+    // The partition of an internal topic (__consumer_offsets, __transaction_state, __share_group_state) that holds a
+    // key: one hash for FindCoordinator, the coordinators and the state they write.
+    static size_t key_partition(std::string_view key, size_t partitions);
     // At the controller's leader: the internal topics made when the cluster has none (compacted, 50 partitions, as
     // many replicas as min(3, nodes)).
     void ensure_internal_topics();

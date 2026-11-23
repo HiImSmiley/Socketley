@@ -35,16 +35,6 @@ constexpr int64_t share_member_timeout_ms = 45000;
 constexpr int32_t share_heartbeat_ms = 5000;
 constexpr int64_t share_session_idle_ms = 120000;
 
-uint64_t fnv_of(std::string_view s)
-{
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (const char c : s)
-    {
-        h ^= static_cast<uint8_t>(c);
-        h *= 0x100000001b3ull;
-    }
-    return h;
-}
 
 std::string share_key(std::string_view group, std::string_view topic, int32_t p)
 {
@@ -144,7 +134,7 @@ void stream_run::took_share_state_partition(partition& p)
 {
     const topic_meta* t = m_topics.find(share_topic_name);
     std::erase_if(m_share_states, [&](const auto& kv) {
-        return t && !t->owners.empty() && static_cast<int32_t>(fnv_of(kv.first) % t->owners.size()) == p.index;
+        return t && !t->owners.empty() && static_cast<int32_t>(key_partition(kv.first, t->owners.size())) == p.index;
     });
     std::string opened;
     p.log->replay([this, &opened](const char* bp, const seglog::batch_view& b) {
@@ -164,7 +154,7 @@ void stream_run::left_share_state_partition(const partition& p)
 {
     const topic_meta* t = m_topics.find(share_topic_name);
     std::erase_if(m_share_states, [&](const auto& kv) {
-        return !t || t->owners.empty() || static_cast<int32_t>(fnv_of(kv.first) % t->owners.size()) == p.index;
+        return !t || t->owners.empty() || static_cast<int32_t>(key_partition(kv.first, t->owners.size())) == p.index;
     });
 }
 
@@ -1161,7 +1151,7 @@ void stream_run::share_verb(uint64_t ticket, std::string_view payload)
             if (!r.bytes(key, 1024))
                 return answer("error: the command is cut off");
             const topic_meta* t = m_topics.find(share_topic_name);
-            partition* p = t && !t->owners.empty() ? local(share_topic_name, static_cast<int32_t>(fnv_of(key) % t->owners.size()))
+            partition* p = t && !t->owners.empty() ? local(share_topic_name, static_cast<int32_t>(key_partition(key, t->owners.size())))
                                                     : nullptr;
             if (!p || !p->leader)
                 return answer("error: not led here");
@@ -1174,7 +1164,7 @@ void stream_run::share_verb(uint64_t ticket, std::string_view payload)
             if (!r.bytes(key, 1024) || !r.bytes(value, 16u << 20))
                 return answer("error: the command is cut off");
             const topic_meta* t = m_topics.find(share_topic_name);
-            const auto idx = t && !t->owners.empty() ? static_cast<int32_t>(fnv_of(key) % t->owners.size()) : -1;
+            const auto idx = t && !t->owners.empty() ? static_cast<int32_t>(key_partition(key, t->owners.size())) : -1;
             partition* p = idx >= 0 ? local(share_topic_name, idx) : nullptr;
             if (!p || !p->leader || !p->log || p->log->offline())
                 return answer("error: not led here");

@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# Transactions in a cluster, as librdkafka runs them: three nodes (stream runtimes of this daemon on loopback, one
+# shard each), twelve transactional ids, so their coordinators lie on every node, each committing to six partitions
+# led across the nodes; one more transaction aborted. A read_committed consumer then reads every committed record
+# and none of the aborted one.
+#
+# What each part would catch:
+#   * FindCoordinator naming one broker and that broker taking another for the id's coordinator (NOT_COORDINATOR
+#     to InitProducerId for good: two hashes of the id, seen by the Jepsen queue workload with --txn)
+#   * a marker not written on a partition another node leads, so its last stable offset never moves and a
+#     read_committed reader gets nothing past the transaction
+#   * an aborted transaction's records given to a read_committed reader
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(readlink -f "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_ports.sh"
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); }
+bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
+. "$HERE/lib_verdicts.sh"
+
+echo "=== Integration: transactions across a cluster's nodes ==="
+python3 -c 'import confluent_kafka' 2>/dev/null || { echo "  SKIP: python3 with confluent_kafka is required"; exit 0; }
+daemon_isolate streamtxncluster
+T=$SOCKETLEY_TMPD
+B=$((SL_PORT_BASE + 1653))
+CA=$B; CB=$((B + 1)); CC=$((B + 2)); NA=$((B + 3)); NB=$((B + 4)); NC=$((B + 5))
+trap 'daemon_stop' EXIT
+daemon_start "$BIN"
+for n in a b c; do
+    { echo "self $n"
+      printf 'node a 127.0.0.1:%s 127.0.0.1:%s\nnode b 127.0.0.1:%s 127.0.0.1:%s\nnode c 127.0.0.1:%s 127.0.0.1:%s\n' \
+          "$CA" "$NA" "$CB" "$NB" "$CC" "$NC"
+      echo "voters a b c"; echo "key cluster txnclustertestsecrettxnclustertest01"; } > "$T/$n.nodes"
+    chmod 600 "$T/$n.nodes"
+    eval port=\$C$(echo $n | tr a-z A-Z)
+    "$BIN" create stream "r$n" -p "$port" --nodes "$T/$n.nodes" --shards 1 --replicas 3 --anonymous --dir "$T/$n" -s \
+        >/dev/null 2>&1 || bad "node $n is made" "$(tail -3 "$SOCKETLEY_DLOG")"
+done
+for _ in $(seq 1 120); do "$BIN" ra nodes 2>/dev/null | grep -q controller && break; sleep 0.25; done
+"$BIN" ra topic create t --partitions 6 >/dev/null 2>&1 || bad "a topic of six partitions" ""
+leaders=$(for n in ra rb rc; do "$BIN" "$n" partitions 2>/dev/null | awk -F'\t' '$1=="t" && $8=="leader" {print $9}'; done | sort -u | wc -l)
+[ "$leaders" = 3 ] && ok || bad "its partitions are led on all three nodes" "$leaders leaders"
+
+p0=$((PASS + FAIL))
+tally < <(timeout 330 python3 -u - "$CA,$CB,$CC" 2>&1 <<'PY'
+import sys, time
+from confluent_kafka import Producer, Consumer, TopicPartition
+bs = ",".join("127.0.0.1:" + p for p in sys.argv[1].split(","))
+def check(name, cond, detail=""):
+    print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)[:600]), flush=True)
+def producer(tid, wait):
+    deadline = time.time() + wait
+    while True:
+        p = Producer({"bootstrap.servers": bs, "transactional.id": tid, "log_level": 3})
+        try:
+            p.init_transactions(20)
+            return p, None
+        except Exception as e:
+            if time.time() > deadline:
+                return None, e
+
+committed, failures = set(), []
+for i in range(12):
+    tid = "tx-%d" % i
+    # The first waits for __transaction_state to be made and placed; an id refused for good after that is a defect.
+    p, e = producer(tid, 60 if i == 0 else 15)
+    if p is None:
+        failures.append((tid, "init", str(e)))
+        continue
+    try:
+        p.begin_transaction()
+        for part in range(6):
+            v = b"%s-%d" % (tid.encode(), part)
+            p.produce("t", value=v, partition=part)
+        p.commit_transaction(30)
+        committed.update(b"%s-%d" % (tid.encode(), part) for part in range(6))
+    except Exception as e:
+        failures.append((tid, "commit", str(e)))
+check("twelve transactional ids, their coordinators on every node, each commits", not failures, failures)
+
+p, e = producer("tx-abort", 15)
+aborted = set()
+if p is not None:
+    p.begin_transaction()
+    for part in range(6):
+        p.produce("t", value=b"aborted-%d" % part, partition=part)
+        aborted.add(b"aborted-%d" % part)
+    p.flush(30)
+    p.abort_transaction(30)
+check("a transaction is aborted", p is not None and aborted, e)
+
+c = Consumer({"bootstrap.servers": bs, "group.id": "g-rc", "isolation.level": "read_committed",
+              "auto.offset.reset": "earliest", "enable.auto.commit": False, "log_level": 3})
+c.assign([TopicPartition("t", i, 0) for i in range(6)])
+got = set()
+deadline = time.time() + 30
+while time.time() < deadline and not committed <= got:
+    m = c.poll(0.5)
+    if m is not None and not m.error():
+        got.add(m.value())
+# A little longer, for an aborted record that would come after the last committed one.
+end = time.time() + 2
+while time.time() < end:
+    m = c.poll(0.2)
+    if m is not None and not m.error():
+        got.add(m.value())
+c.close()
+check("read_committed reads every committed record", committed and committed <= got, sorted(committed - got)[:12])
+check("and none of the aborted transaction", not (got & aborted), sorted(got & aborted))
+PY
+)
+# A script killed by its timeout prints nothing more: every check it did not reach is counted as failed.
+[ $((PASS + FAIL - p0)) -ge 4 ] || bad "the Python checks all ran" "$((PASS + FAIL - p0)) of 4"
+
+echo
+echo "=== Results: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

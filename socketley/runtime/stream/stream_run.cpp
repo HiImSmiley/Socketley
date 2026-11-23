@@ -1380,7 +1380,7 @@ uint32_t stream_run::coordinator_shard(std::string_view group) const
 
 int32_t stream_run::offsets_partition_of(std::string_view key) const
 {
-    return static_cast<int32_t>(fnv(key) % static_cast<uint64_t>(offsets_partitions));
+    return static_cast<int32_t>(key_partition(key, static_cast<size_t>(offsets_partitions)));
 }
 
 int32_t stream_run::coordinator_broker(std::string_view topic, std::string_view key) const
@@ -1388,7 +1388,12 @@ int32_t stream_run::coordinator_broker(std::string_view topic, std::string_view 
     const topic_meta* t = m_topics.find(topic);
     if (!t || t->owners.empty())
         return -1;
-    return leader_broker(t->owners[fnv(key) % t->owners.size()]);
+    return leader_broker(t->owners[key_partition(key, t->owners.size())]);
+}
+
+size_t stream_run::key_partition(std::string_view key, size_t partitions)
+{
+    return partitions ? static_cast<size_t>(fnv(key) % partitions) : 0;
 }
 
 partition* stream_run::local(std::string_view topic, int32_t index)
