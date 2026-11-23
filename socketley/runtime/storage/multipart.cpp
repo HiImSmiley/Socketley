@@ -277,9 +277,6 @@ multipart_store::multipart_store(event_loop& loop, file_io& io, object_store& st
 multipart_store::~multipart_store()
 {
     *m_alive = false;
-    for (auto& [k, up] : m_uploads)
-        if (up->dir_fd >= 0)
-            ::close(up->dir_fd);
 }
 
 multipart_store::key_t multipart_store::key_of(std::string_view bucket, std::string_view id)
@@ -532,12 +529,6 @@ bool multipart_store::recover_bucket(const std::string& bucket, std::string& err
             else
                 ++it;
         }
-        up->dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (up->dir_fd < 0)
-        {
-            err = "cannot open " + dir.string() + ": " + std::strerror(errno);
-            return false;
-        }
         // A body another shard was writing into the data file when this one stopped may still be.
         up->place_frozen = true;
         struct stat data_sb{};
@@ -731,9 +722,7 @@ void multipart_store::create(std::string bucket, std::string key, object_meta me
             return;
         --m_inflight;
         const bool gone = r >= 0 && !m_store->has_bucket(s->bucket);
-        // The directory descriptor is the upload's from here.
-        const int up_dir = r >= 0 && !gone ? ::dup(*s->dir_fd) : -1;
-        if (up_dir < 0)
+        if (r < 0 || gone)
         {
             // Nothing was promised, so what was made is taken back where it can be: the files first, and the
             // directory once both have gone, or its removal finds them still there.
@@ -762,7 +751,6 @@ void multipart_store::create(std::string bucket, std::string key, object_meta me
         up->initiated_ms = s->initiated;
         up->algo         = s->algo;
         up->place_base   = place_base_of(s->key, s->meta, s->algo);
-        up->dir_fd       = up_dir;
         place(std::move(up), s->bucket);
         s->cb(st::ok, s->id);
     });
@@ -912,17 +900,20 @@ void multipart_store::run_part_commit(std::shared_ptr<part_commit> pc)
         return m_io->renameat(AT_FDCWD, pc->tmp_path, AT_FDCWD, pc->part_path,
                               [renamed, d](int64_t r) { *renamed = r >= 0; d(r); });
     });
-    // The upload's directory, so the part is still there after a crash.
-    ch->then([this, pc](file_io::done d)
+    // The upload's directory, so the part is still there after a crash: opened for this alone, as an upload holds no
+    // descriptor while it is open -- one each made a few thousand begun uploads every descriptor the process may have.
+    auto dir_fd = hold_fd(m_loop, m_alive, -1);
+    ch->then([this, pc, dir_fd](file_io::done d)
     {
-        mpu_upload* u = find_mut(pc->bucket, pc->id);
-        if (!u || u->dir_fd < 0)
+        if (!find_mut(pc->bucket, pc->id))
         {
             d(-ENOENT);
             return true;
         }
-        return m_io->sync(u->dir_fd, false, std::move(d));
+        return m_io->openat(AT_FDCWD, upload_path(pc->bucket, pc->id), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0,
+                            [dir_fd, d](int64_t r) { if (r >= 0) *dir_fd = static_cast<int>(r); d(r < 0 ? r : 0); });
     });
+    ch->then([this, dir_fd](file_io::done d) { return m_io->sync(*dir_fd, false, std::move(d)); });
     ch->run([this, alive = m_alive, pc, renamed](int64_t r)
     {
         if (!*alive)
@@ -1774,8 +1765,6 @@ void multipart_store::forget(const std::string& bucket, const std::string& id)
     m_uploads.erase(it);
     m_order.erase(order_t{bucket, up->key, up->initiated_ms, up->id});
     m_store->release_bytes(up->held);
-    if (up->dir_fd >= 0)
-        m_loop->close_fd(up->dir_fd);
     // Commits waiting behind another find the upload gone and drop their file.
     for (auto& [n, waiting] : up->lanes)
         for (auto& fn : waiting)

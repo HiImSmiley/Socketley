@@ -106,7 +106,6 @@ struct mpu_upload
     int64_t     initiated_ms{0};
     checksum_algo algo{checksum_algo::none};
     std::map<uint32_t, mpu_part> parts;
-    int         dir_fd{-1};
     mpu_state   state{mpu_state::open};
     // Bytes of parts counted against the quota.
     uint64_t    held{0};
