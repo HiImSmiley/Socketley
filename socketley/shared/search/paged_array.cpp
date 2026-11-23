@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 #include "block_cache.h"
@@ -179,11 +180,41 @@ std::shared_ptr<const std::vector<uint32_t>> read_page(const seg_file& f, const 
 
 }   // namespace
 
+namespace
+{
+
+// The pages this thread used last, by (file, part, page), in front of the shared cache: a search looks the same few
+// pages up again for every posting it reads (at 1 M documents some 80,000 lookups a search), and a shared lookup
+// takes the cache's lock and makes a string key.  A segment file's pages never change, so nothing here goes stale;
+// it holds at most 128 pages (2 MiB) a thread, beside the bound of --cache.
+struct near_page
+{
+    uint64_t file{0};
+    uint32_t part{0};
+    uint32_t page{UINT32_MAX};
+    std::shared_ptr<const std::vector<uint32_t>> values;
+};
+thread_local std::array<near_page, 128> t_near;
+
+near_page& near_slot(uint64_t file, uint32_t part, size_t p)
+{
+    const uint64_t h = (file * 0x9E3779B97F4A7C15ull) ^ (uint64_t{part} * 0xC2B2AE3D27D4EB4Full) ^ (p * 0x165667B19E3779F9ull);
+    return t_near[h >> 57];
+}
+
+}   // namespace
+
 std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
 {
+    near_page& near = near_slot(m_file->id, m_part, p);
+    if (near.values && near.file == m_file->id && near.part == m_part && near.page == p)
+        return near.values;
     const std::string key = cache_key(m_file->id, m_part, static_cast<uint32_t>(p));
     if (auto held = cache_get(key))
-        return std::static_pointer_cast<const std::vector<uint32_t>>(held);
+    {
+        near = {m_file->id, m_part, static_cast<uint32_t>(p), std::static_pointer_cast<const std::vector<uint32_t>>(held)};
+        return near.values;
+    }
     if (p + 1 >= m_at.size())
         return nullptr;
     const uint64_t at = m_base + m_at[p], len = m_at[p + 1] - m_at[p];
@@ -192,7 +223,10 @@ std::shared_ptr<const std::vector<uint32_t>> u32_array::page(size_t p) const
     // A pass that only finds out what it needs: the read left to the pool.
     if (cache_defer(key, [f = m_file, key, at, len, crc, n] { (void)read_page(*f, key, at, len, crc, n); }))
         return nullptr;
-    return read_page(*m_file, key, at, len, crc, n);
+    auto read = read_page(*m_file, key, at, len, crc, n);
+    if (read)
+        near = {m_file->id, m_part, static_cast<uint32_t>(p), read};
+    return read;
 }
 
 u32_view u32_array::range(size_t a, size_t b) const
