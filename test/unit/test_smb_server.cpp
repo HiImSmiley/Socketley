@@ -644,6 +644,8 @@ void conversation(std::vector<uint16_t> dialects, uint16_t want)
     CHECK(g64(info, 8) == 20);
     REQUIRE(c.query_info(id, info_filesystem, fs_full_size, info) == status::success);
     CHECK(info.size() == 32);
+    // No 8.3 name: not supported, which smbclient's allinfo passes over (an unknown class ends it).
+    CHECK(c.query_info(id, info_file, fi_alternate_name, info) == status::not_supported);
     REQUIRE(c.close(id) == status::success);
     CHECK(c.conn->opens() == 0);
 

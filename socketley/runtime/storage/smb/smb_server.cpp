@@ -4549,6 +4549,13 @@ void connection::do_query_info(uint64_t vid, std::string_view msg, reply r)
             });
             return;
         }
+        // No file has an 8.3 name (listings give none): not supported, which smbclient's allinfo and Windows' dir /x
+        // pass over, where an unknown class ends allinfo.
+        if (q.info_class == fi_alternate_name)
+        {
+            r(status::not_supported, {});
+            return;
+        }
         // A folder's streams are none, which is an answer and not an unknown class.
         if (q.info_class == fi_stream && o->directory)
         {
