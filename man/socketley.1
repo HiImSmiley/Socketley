@@ -16755,7 +16755,10 @@ addresses (IPv4 and IPv6 without one) instead of on 127.0.0.1, answers
 HTTP/2 or HTTP/1.1 as the client's ALPN chooses, and takes no connection from
 an entrance, as
 .B \-\-dot
-does; a certificate that does not load refuses the start.
+does; a certificate that does not load refuses the start. Either way a client's
+connection that has asked nothing for
+.B \-\-idle\-timeout
+(default 30s), with no answer owed on it, is closed, as a DoT connection is.
 .IP
 A
 .B GET

@@ -535,7 +535,9 @@ bool doh_server::on_cqe(io_request* req, struct io_uring_cqe* cqe)
 void doh_server::tick(int64_t now_sec)
 {
     m_http.sweep(now_sec, idle_secs);
-    m_https.sweep(now_sec, idle_secs);
+    // The connections of DoH's clients are quiet for --idle-timeout, as DoT's; the entrance's pooled ones on loopback for
+    // the listener's own time.
+    m_https.sweep(now_sec, m_owner.get_idle_timeout() ? m_owner.get_idle_timeout() : idle_secs);
     // A certificate the entrance's ACME has still to write is looked for again, and the entrances connected meanwhile
     // are told once it is there; until then they answer DoH's connections themselves.
     if (m_tls_wanted && !m_tls && now_sec >= m_tls_retry)
@@ -571,6 +573,19 @@ bool doh_server::keeps_open(const socketley::http::server_conn& sc) const
     // An HTTP/2 session stays open between its streams, until it said GOAWAY for an error.
     const auto& c = static_cast<const conn&>(sc);
     return c.h2 && !c.h2->s.close_when_flushed;
+}
+
+bool doh_server::closes_idle(const socketley::http::server_conn& sc) const
+{
+    // An HTTP/2 session quiet for the idle time is closed as DoT's are, unless the resolver still owes one of its
+    // streams an answer; a stream the client opened and never finished does not hold it.
+    const auto& c = static_cast<const conn&>(sc);
+    if (!c.h2)
+        return true;
+    for (const auto& [sid, st] : c.h2->owned)
+        if (st->asked)
+            return false;
+    return true;
 }
 
 void doh_server::closing(const std::shared_ptr<socketley::http::server_conn>& sc)

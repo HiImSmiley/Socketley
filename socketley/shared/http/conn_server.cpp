@@ -907,7 +907,7 @@ void conn_server::sweep(int64_t now, int64_t idle_secs)
     std::vector<std::shared_ptr<server_conn>> idle;
     // Idle with nothing owed, or owed answers the client has not read a byte of for as long.
     for (auto& [id, c] : m_conns)
-        if (now - c->last > idle_secs && !m_hooks.keeps_open(*c) && (c->unsent() > 0 || !c->waiting))
+        if (now - c->last > idle_secs && m_hooks.closes_idle(*c) && (c->unsent() > 0 || !c->waiting))
             idle.push_back(c);
     for (auto& c : idle)
         close_conn(c);

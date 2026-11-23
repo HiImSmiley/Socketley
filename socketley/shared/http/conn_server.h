@@ -130,6 +130,8 @@ public:
     virtual void wrote(const std::shared_ptr<server_conn>&, size_t /*n*/) {}
     // Whether a connection stays open with nothing left to write and no keep-alive, as a stream does.
     virtual bool keeps_open(const server_conn&) const { return false; }
+    // Whether a connection quiet for the idle time is closed; by default one that keeps_open stays.
+    virtual bool closes_idle(const server_conn& c) const { return !keeps_open(c); }
     // Called as a connection is let go, before its descriptor closes.
     virtual void closing(const std::shared_ptr<server_conn>&) {}
     // The far side wrote its last; true keeps the connection open for what is still to be written, which the runtime

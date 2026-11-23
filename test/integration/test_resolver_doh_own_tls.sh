@@ -12,6 +12,7 @@
 #             without --domain, NODATA
 #   profile   `profile <device>` gives a link that serves a .mobileconfig once (plistlib reads it), 404 after;
 #             --dot names the device's DoT name; a token of the wrong shape is 404
+#   idle      an HTTP/2 session left quiet is closed after --idle-timeout, as a DoT connection is, not held for ever
 #
 # Everything is asked of the lab of lib_lab_dns.sh: nothing goes to the internet.
 set -uo pipefail
@@ -36,7 +37,7 @@ done
 
 daemon_isolate resolver_doh_own
 T="$SOCKETLEY_TMPD"
-RS="home bare badcert"
+RS="home bare badcert quiet"
 cleanup() {
     for r in $RS $(lab_runtimes); do "$BIN" stop "$r" >/dev/null 2>&1; done
     for r in $RS $(lab_runtimes); do "$BIN" remove "$r" >/dev/null 2>&1; done
@@ -158,6 +159,25 @@ c=plistlib.load(open(sys.argv[1],"rb"))["PayloadContent"][0]
 print(c["DNSSettings"]["DNSProtocol"], c["DNSSettings"]["ServerName"])' "$T/p2" 2>&1)
 expect "--dot: a DoT profile for the device's name" "$pl" "TLS k7m2q9x4w8r3t6y5u1i0o2p4a6.dns.home.lab"
 has "no profile for a device the policy has not" "$("$BIN" home profile nobody 2>&1)" "nobody"
+
+# ── idle ────────────────────────────────────────────────────────────────────
+"$BIN" create dns quiet -p 5397 --bind 127.0.0.1 --recursion local --doh 8446 --tls --cert "$T/rs.pem" --key "$T/rs.key" \
+    --idle-timeout 2s --proxy none -s >/dev/null 2>&1
+lab_wait 127.0.0.1 8446 tcp || bad "the quiet resolver's DoH bound" "$(tail -3 "$SOCKETLEY_DLOG")"
+# An HTTP/2 session opened (preface and SETTINGS) and then left quiet: the seconds until the resolver closes it.
+read -r alpn took <<<"$(python3 -c 'import socket,ssl,sys,time
+ctx=ssl.create_default_context(cafile=sys.argv[1]); ctx.set_alpn_protocols(["h2"])
+t=ctx.wrap_socket(socket.create_connection(("127.0.0.1",8446),5),server_hostname="dns.home.lab")
+t.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"+bytes([0,0,0,4,0,0,0,0,0]))
+t.settimeout(20); at=time.time()
+try:
+    while t.recv(4096): pass
+except (socket.timeout,ssl.SSLError,OSError): pass
+print(t.selected_alpn_protocol(), int(time.time()-at))' "$T/ca.pem" 2>&1)"
+expect "the quiet session spoke HTTP/2" "$alpn" "h2"
+if [ "${took:-99}" -ge 2 ] 2>/dev/null && [ "$took" -le 8 ]; then
+    ok "a quiet HTTP/2 session is closed after --idle-timeout 2s (${took} s)"; else
+    bad "a quiet HTTP/2 session is closed after --idle-timeout 2s" "closed after ${took:-?} s (20 = never)"; fi
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ]

@@ -60,6 +60,7 @@ public:
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
     bool keeps_open(const socketley::http::server_conn& c) const override;
+    bool closes_idle(const socketley::http::server_conn& c) const override;
     void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
     // Whether client connections are taken over the mailbox: a certificate was loaded.
