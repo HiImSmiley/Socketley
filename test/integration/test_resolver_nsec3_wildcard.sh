@@ -5,7 +5,8 @@
 # What it would catch: the proof of an expansion looked for an NSEC3 record matching the closest encloser, which an
 # expansion does not carry (the encloser is what its RRSIG's labels say); it was found only when the span over the
 # next closer name happened to begin at the encloser's hash, so most names under an NSEC3 zone's wildcard were
-# answered SERVFAIL. n3z.lab here is signed by lib_nsec3_zone.py with NSEC3 records of TTL 0, so none is kept to answer
+# answered SERVFAIL; and a type the wildcard does not have, which a validator took to need the wildcard covered, was
+# SERVFAIL for every name under it. n3z.lab here is signed by lib_nsec3_zone.py with NSEC3 records of TTL 0, so none is kept to answer
 # from (RFC 8198) and every name is asked and validated.
 set -uo pipefail
 
@@ -65,6 +66,9 @@ expect "twenty names under n3z.lab's wildcard: each its address, secure" \
     "$(count 'w%d.many.n3z.lab' 20 '198.18.3.2' A)" 20
 expect "ten names n3z.lab does not have: NXDOMAIN, secure" "$(count 'gone%d.n3z.lab' 10 'status: NXDOMAIN' A)" 10
 expect "a type www.n3z.lab does not have: NODATA, secure" "$(count 'www.n3z.lab' 1 'ANSWER: 0' TXT)" 1
+# RFC 5155 7.2.5: the encloser, the span over the next closer name and the wildcard's own record without the type.
+expect "a type the wildcard does not have, of names under it: NODATA, secure" \
+    "$(count 'x%d.many.n3z.lab' 5 'ANSWER: 0' TXT)" 5
 expect "every one of them asked of n3z.lab, none answered from what is kept" \
     "$(grep '^w[0-9]*\.many\.n3z\.lab\. A$' "$T/n3z.log" | sort -u | wc -l)" 20
 
