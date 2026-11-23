@@ -10710,7 +10710,17 @@ and the old protocol of
 .BR "scp \-O" )
 on this port, such as
 .BR 2222 ,
-on every shard. There is no shell: a session that asks for one is told so and
+on every shard, and rsync's own protocol (31) for
+.B rsync \-a
+in both directions with no rsync on this machine: a file's modification time is
+kept as its
+.B x\-amz\-meta\-mtime
+(as rclone keeps it), a pull is matched against the client's blocks, and
+.BR \-H ,
+.B \-A
+and
+.B \-X
+are refused. There is no shell: a session that asks for one is told so and
 ends. A user signs in with a key the credentials file names
 .RB ( "ssh_key = ssh\-ed25519 AAAA..." ),
 with a certificate of the
@@ -15999,6 +16009,21 @@ pairs: the user an NFS client whose certificate
 verified, by its subject's CN, is;
 .B *
 for any name, and a name no pair has is the user of that name.
+.TP
+.B lock_home
+A node of the
+.B \-\-nodes
+file whose table decides, for every node, the opens of the share's bucket that
+write or remove and their byte-range locks, as for an office at two sites that
+work on the same files: a file one site has open for writing is in use for the
+other. A node that is not the home grants no lease on the bucket and asks the
+home over the cluster's signed link; while the home does not answer, each node
+decides alone, counted as
+.B cluster_lock_home_unreached
+in
+.B stats
+and said in the log. Two shares of one bucket may not name two homes. Opens for
+reading and WebDAV locks stay on each node.
 .TP
 .B audit
 .BR off ,
