@@ -654,33 +654,61 @@ void mirror::tick(int64_t now_ms)
 }
 
 void mirror::partitions_of(const std::string& source, const std::string& topic,
-                           std::function<void(int32_t, std::string)> done)
+                           std::function<void(int32_t, std::string, std::string)> done)
 {
     auto it = m_sources.find(source);
     if (it == m_sources.end())
-        return done(-1, "no source named " + source + " in --replicate");
+        return done(-1, "no source named " + source + " in --replicate", {});
     source_state& s = *it->second;
     if (!s.boot || s.boot->dead())
         s.boot = dial(s, s.cfg.host, s.cfg.port);
     if (!s.boot)
-        return done(-1, "the source " + source + " cannot be reached");
+        return done(-1, "the source " + source + " cannot be reached", {});
     k::MetadataRequest q;
     q.allow_auto_topic_creation = false;
     q.topics.push_back({k::uuid{}, topic, false});
     k::writer w;
     q.encode(w, 12);
-    s.boot->request(3, 12, w.out(), [alive = m_alive, topic, done](bool ok, std::string_view body) {
+    kafka_client* boot = s.boot.get();
+    s.boot->request(3, 12, w.out(), [alive = m_alive, boot, &s, topic, done](bool ok, std::string_view body) {
         if (!*alive)
             return;
         k::MetadataResponse resp;
         k::reader r(body);
         if (!ok || !resp.decode(r, 12))
-            return done(-1, "the source did not answer its metadata");
+            return done(-1, "the source did not answer its metadata", {});
+        int32_t n = -1;
         for (const auto& t : resp.topics)
             if (t.name == topic)
-                return t.error_code ? done(-1, "the source has no topic " + topic + " (error " + std::to_string(t.error_code) + ")")
-                                    : done(static_cast<int32_t>(t.partitions.size()), {});
-        done(-1, "the source has no topic " + topic);
+            {
+                if (t.error_code)
+                    return done(-1, "the source has no topic " + topic + " (error " + std::to_string(t.error_code) + ")", {});
+                n = static_cast<int32_t>(t.partitions.size());
+            }
+        if (n < 0)
+            return done(-1, "the source has no topic " + topic, {});
+        const std::string cluster = resp.cluster_id_null ? std::string() : std::string(resp.cluster_id);
+        // The topic's mirror.origin, which only a socketley stream has; any other source is the origin itself.
+        if (s.boot.get() != boot || boot->dead())
+            return done(n, {}, cluster);
+        k::DescribeConfigsRequest dq;
+        dq.resources.push_back({2, topic, {"mirror.origin"}, false});
+        k::writer dw;
+        dq.encode(dw, 4);
+        boot->request(32, 4, dw.out(), [alive, n, cluster, done](bool ok2, std::string_view body2) {
+            if (!*alive)
+                return;
+            std::string origin = cluster;
+            k::DescribeConfigsResponse dr;
+            k::reader r2(body2);
+            if (ok2 && dr.decode(r2, 4))
+                for (const auto& res : dr.results)
+                    if (!res.error_code)
+                        for (const auto& c : res.configs)
+                            if (c.name == "mirror.origin" && !c.value_null && !c.value.empty())
+                                origin = std::string(c.value);
+            done(n, {}, origin);
+        });
     });
 }
 
@@ -743,6 +771,8 @@ void stream_run::mirror_verb(uint64_t ticket, std::string_view payload)
         topic_meta* t = m_topics.find_mut(topic);
         if (!t || !t->configs.erase("mirror"))
             return complete(ticket, "error: " + topic + " is no mirror");
+        // Its records from here on are written here.
+        t->configs.erase("mirror.origin");
         audit("mirror.promote", "topic:" + topic, true);
         topics_saved();
         return when_meta_done([this, alive = m_alive, ticket](bool ok) {
@@ -760,17 +790,26 @@ void stream_run::mirror_verb(uint64_t ticket, std::string_view payload)
     if (m_topics.find(topic))
         return complete(ticket, "error: topic " + topic + " exists; a mirror is made new");
     // The source's partitions, then the topic made with as many, mirroring it.
-    m_mirror->partitions_of(source, from, [this, alive = m_alive, ticket, topic, source, from](int32_t n, std::string why) {
+    m_mirror->partitions_of(source, from, [this, alive = m_alive, ticket, topic, source, from](int32_t n, std::string why,
+                                                                                           std::string origin) {
         if (!*alive)
             return;
         if (n < 1)
             return complete(ticket, "error: " + why);
+        // Active-active's loop: the source's topic holds this site's own records (it mirrors one of ours).
+        if (!origin.empty() && origin == m_cluster_id)
+            return complete(ticket, "error: " + source + ":" + from + " is a mirror of this site's own records; "
+                                    "mirroring it back would copy them in a loop");
         std::string err_why;
         const int16_t e = create_topic(topic, n, {}, false, err_why, -1);
         if (e)
             return complete(ticket, "error: " + err_why);
         if (topic_meta* t = m_topics.find_mut(topic))
+        {
             t->configs["mirror"] = source + ":" + from;
+            if (!origin.empty())
+                t->configs["mirror.origin"] = origin;
+        }
         topics_saved();
         when_meta_done([this, alive, ticket](bool ok) {
             if (*alive)

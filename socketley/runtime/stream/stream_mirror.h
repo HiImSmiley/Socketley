@@ -58,9 +58,11 @@ public:
 
     // `mirror list`: a line a mirrored partition led here: topic, partition, source:topic, local end, source end, lag.
     std::string list() const;
-    // The source topic's partition count, asked of the source (for `mirror add`); -1 with `why`.
+    // The source topic's partition count, asked of the source (for `mirror add`), and the cluster its records were
+    // first written at: the topic's own mirror.origin when it is a mirror itself, else the source's cluster id (empty
+    // when the source names none); -1 with `why`.
     void partitions_of(const std::string& source, const std::string& topic,
-                       std::function<void(int32_t, std::string)> done);
+                       std::function<void(int32_t, std::string, std::string)> done);
     bool has_source(std::string_view name) const;
 
     uint64_t lag() const;

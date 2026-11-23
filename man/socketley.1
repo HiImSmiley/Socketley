@@ -23195,7 +23195,20 @@ shows each mirrored partition's end against the source's and the lag;
 .I topic
 .B \-\-from
 .IR source [: topic ]
-makes a mirror with the source's partitions.
+makes a mirror with the source's partitions. Two sites may mirror each other
+(active-active, each mirror under a name of its own such as
+.BR branch.orders ):
+each mirror keeps
+.B mirror.origin ,
+the cluster id of the site its records were first written at, carried along a
+chain of mirrors, and
+.B mirror add
+refuses a source topic whose records came from this site, so none is copied
+back in a loop.
+.B mirror promote
+lets go of it with the
+.B mirror
+setting, the records written after it being this site's own.
 .TP
 .BI "\-\-replicate\-key " file
 A line a source:

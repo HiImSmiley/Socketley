@@ -46,6 +46,9 @@ const std::vector<config_key>& topic_config_keys()
         {"validate", "", config_key::text},
         // A mirror (P3, 6.10): <source>:<topic> of --replicate, copied with its offsets; read-only until promoted.
         {"mirror", "", config_key::text},
+        // The cluster id of the site a mirror's records were first written at, carried along a chain of mirrors, so a
+        // site never mirrors its own records back (active-active's loop).
+        {"mirror.origin", "", config_key::text},
     };
     return keys;
 }
