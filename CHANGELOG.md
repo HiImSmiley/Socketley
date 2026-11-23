@@ -325,9 +325,12 @@ file holding one keeps the lines read before it, as any refused file does.
   runtime and the alert.
 - stream: a cluster (`--nodes`): nodes with racks, a controller on Raft among one, three or five voters, replicas
   fetched as Kafka's followers fetch, the in-sync set, `min.insync.replicas`, eligible leaders (KIP-966), leader
-  leases and controlled shutdown, partition reassignment under the replication throttle, preferred leaders
-  rebalanced, producer-id blocks, `nodes [promote]`, `partitions`, `move`, `elect`; KIP-848 groups migrate online
-  both ways; `group.max.size` (1000 members a group unless an admin sets it with `kafka-configs.sh`).
+  leases and controlled shutdown (a node that stops leaves every in-sync set at once, leading or only following),
+  partition reassignment under the replication throttle, preferred leaders rebalanced, producer-id blocks,
+  `nodes [promote]`, `partitions`, `move`, `elect`; KIP-848 groups migrate online both ways; `group.max.size` (1000
+  members a group unless an admin sets it with `kafka-configs.sh`). The node port listens where the Kafka port does:
+  on every address, or under `--bind` on that one alone. Checked with Jepsen's Kafka queue workload (pause and
+  kill of nodes, with and without transactions).
 - stream: nodes added and removed while it runs: `nodes reload` (a line appended to every node's file, the voters
   changed one server at a time), `nodes drain|undrain|remove`, `nodes balance [--dry-run]` (replicas spread by bytes
   and write rate), each move under the replication throttle.
@@ -336,7 +339,7 @@ file holding one keeps the lines read before it, as any refused file does.
   `before`) and `source=storage://` (NDJSON objects in a bucket), Lua `transform` and `validate=lua`, OAUTHBEARER
   with an idp and its groups, `--principal-rules`, `socketley.audit`, lag in time and `lag.alert.ms`.
 - stream: transactions and exactly once (KIP-98, KIP-447, KIP-890 both parts: `transaction.version` 2, epochs
-  raised at every end), share groups (KIP-932, `share-groups`), Kafka clients' own metrics into a metrics runtime
+  raised at every end; one past `transaction.timeout.ms` aborted within ten seconds after, as Kafka does), share groups (KIP-932, `share-groups`), Kafka clients' own metrics into a metrics runtime
   (KIP-714, `--client-metrics`).
 - stream: tiered storage (KIP-405) in a storage runtime's bucket or any S3 (`--storage`, `--credentials`,
   `--cache`, `tier status|restore`), mirrors between sites with the same offsets (`--replicate`, `mirror
