@@ -72,6 +72,10 @@ bool view::locate(ordinal o, size_t& seg, size_t& local) const
 {
     for (size_t i = segs.size(); i-- > 0;)
     {
+        // A segment's ordinals ascend: one whose span does not hold `o` is passed over without its binary search.
+        const auto& ords = segs[i]->ordinals;
+        if (ords.empty() || o < ords.front() || o > ords.back())
+            continue;
         const int64_t l = segs[i]->local(o);
         if (l >= 0 && !deleted[i]->contains(o))
         {
